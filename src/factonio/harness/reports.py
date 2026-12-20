@@ -37,6 +37,8 @@ from ..foundation.registries import (
     MAX_QUARANTINE_HORIZON_DAYS, REPORT_PARSER_REGISTRY, scrub_public, validate_report_config,
 )
 from .journey_eval import evaluate_journeys
+from .schema_parts.batches import hooks_by_name
+
 
 @dataclass(frozen=True)
 class JourneyRun:
@@ -334,15 +336,6 @@ def _report_reasons(base_hook: Mapping[str, Any], live_hook: Mapping[str, Any]) 
     return quarantined + (reasons or _threshold_loosening(base["thresholds"], live["thresholds"]) + dropped)
 
 
-def _by_name(hooks: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
-    out: dict[str, Mapping[str, Any]] = {}
-    for hook in hooks:
-        name = str(hook.get("name") or "").strip() if isinstance(hook, Mapping) else ""
-        if name:
-            out.setdefault(name, hook)
-    return out
-
-
 def report_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> list[dict[str, Any]]:
     """``[{name, reason}]``: every way a live hook (matched by name) weakens the ``report`` of the committed hook:
     removing it, changing its ``parser`` or ``path``, replacing it with an invalid one, raising / unbounding a
@@ -352,9 +345,9 @@ def report_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> li
     without one) or moving a committed quarantine's ``expires_at`` later. Adding a ``report`` without quarantines,
     tightening a threshold, adding a required attribute, event or event attribute, or dropping / shortening a
     quarantine is no finding; a removed hook is reported elsewhere."""
-    live = _by_name(live_hooks)
+    live = hooks_by_name(live_hooks)
     out: list[dict[str, Any]] = []
-    for name, hook in _by_name(base_hooks).items():
+    for name, hook in hooks_by_name(base_hooks).items():
         current = live.get(name)
         if current is None:
             continue

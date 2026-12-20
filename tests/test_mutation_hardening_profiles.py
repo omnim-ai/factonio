@@ -1044,7 +1044,7 @@ class TestHarnessSchemaReportHardening(unittest.TestCase):
         hooks = [self._hook(), self._hook("r", report={}), "junk", {"report": None}]
         want = [f"L[1].report requires a schema_version 3 harness.json ({hs.MIGRATE_HINT})",
                 f"L[3].report requires a schema_version 3 harness.json ({hs.MIGRATE_HINT})"]
-        for manifest in (None, [3], {}, {"schema_version": 2}, {"schema_version": 3.0}, {"schema_version": 5}):
+        for manifest in (None, [3], {}, {"schema_version": 2}, {"schema_version": 3.0}, {"schema_version": 6}):
             with self.subTest(manifest=manifest):
                 self.assertEqual(hs.hook_report_version_errors(manifest, hooks, "L"), want)
         self.assertEqual(hs.hook_report_version_errors({"schema_version": 3}, hooks, "L"), [])
@@ -1078,7 +1078,7 @@ class TestHarnessSchemaReportHardening(unittest.TestCase):
 
     def test_unknown_hook_keys_are_rejected_with_the_allowed_list(self) -> None:
         self.assertEqual(hs.HOOK_KEYS, ("name", "kind", "command", "optional", "timeout", "description", "report",
-                                        "exclusive", *hs.HOOK_META_KEYS))
+                                        "exclusive", "batch", *hs.HOOK_META_KEYS))
         with self.assertRaises(ValueError) as ctx:
             hs.validate_hooks([self._hook(), self._hook("u", zeta=1, alpha=None)])
         self.assertEqual(str(ctx.exception), f"hooks[1] (u) has unknown key(s) 'alpha', 'zeta'; allowed: "
@@ -1105,7 +1105,7 @@ def _v3(**kw: Any) -> dict[str, Any]:
 
 class TestSchemaVersions(unittest.TestCase):
     def test_constants(self) -> None:
-        self.assertEqual((hs.HARNESS_SCHEMA_VERSION, hs.SUPPORTED_HARNESS_SCHEMA_VERSIONS), (4, (3, 4)))
+        self.assertEqual((hs.HARNESS_SCHEMA_VERSION, hs.SUPPORTED_HARNESS_SCHEMA_VERSIONS), (4, (3, 4, 5)))
         self.assertEqual(hs.SUPPORTED_RUNTIME_RUNNERS, ("host", "mise", "devcontainer"))
         self.assertEqual(hs.V3_ONLY_MANIFEST_KEYS,
                          {"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs", "dep_cache"})
@@ -1113,7 +1113,7 @@ class TestSchemaVersions(unittest.TestCase):
         self.assertNotIn("setup_command", hs.V3_MANIFEST_KEYS)
 
     def test_v3_validates_while_v1_retired_v2_and_unknown_versions_fail_closed(self) -> None:
-        retired = ("harness.json schema_version 2 is retired (schema_version must be 3 or 4): "
+        retired = ("harness.json schema_version 2 is retired (schema_version must be 3, 4 or 5): "
                    "run `hermes factonio harness migrate <repo>`")
         self.assertEqual(hs.validate_manifest(_v2(setup_command=["make"])), [retired])
         self.assertEqual(hs.validate_manifest(_v2(setup_command=["make"]), allow_legacy_v2=True), [])
@@ -1121,7 +1121,7 @@ class TestSchemaVersions(unittest.TestCase):
                    watched_files=["Makefile", "ci/**"], cache_env={"UV_CACHE_DIR": "{cache_dir}/uv"},
                    regenerable_dirs=["build"], setup_timeout=30, pure_core_globs=["core/**"])
         self.assertEqual(hs.validate_manifest(full), [])
-        for bad in (1, 5, "3", 3.0, True, None):
+        for bad in (1, 6, "3", 3.0, True, None):
             self.assertTrue(hs.validate_manifest({**full, "schema_version": bad}), bad)
             self.assertEqual(hs.version_key_errors({**full, "schema_version": bad}), [])
 

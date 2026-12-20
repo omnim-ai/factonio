@@ -163,6 +163,8 @@ def _print_harness_check(res: dict[str, Any]) -> None:
             name = r.get("name") or r["command"]
             print(f"  {label}: [{'OK  ' if r['ok'] else 'FAIL'}] {name} (exit {r['exit_code']})")
             _print_journey_results((r.get("report") or {}).get("journeys") or {}, "    ")
+    for name in (res.get("hook_results") or {}).get("not_run") or []:
+        print(f"  Hooks: [NOT RUN] {name} (a required hook failed in an earlier batch)")
     for inv in (res.get("formal_invariants") or {}).get("invariants") or []:
         since = f" since {str(inv.get('sync_commit'))[:12]}" if inv.get("sync_commit") else ""
         print(f"  formal_spec: [{inv.get('status')}] {inv.get('name')} covers {', '.join(inv.get('covers') or [])}{since}")
@@ -227,6 +229,10 @@ def _print_harness_run_mechanical_checks(res: dict[str, Any]) -> None:
         print(f"  {key}: {la.get(key)}")
     for err in res.get("errors") or []:
         print(f"  Error: {err}")
+    for opt in res.get("optional_hook_results") or []:
+        print(f"  Optional: [{'OK  ' if opt.get('ok') else 'FAIL'}] {opt.get('name')} (display-only, never blocks)")
+    for name in res.get("not_run_hooks") or []:
+        print(f"  Not run: {name} (a required hook failed in an earlier batch)")
 
 
 def _fmt_cmd(cmd: Any) -> str:
@@ -244,6 +250,8 @@ def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
     for probe in commands.get("sensitivity_probes") or []:
         pair = f"{_fmt_cmd(probe.get('command'))} / {_fmt_cmd(probe.get('negative_command'))}"
         lines.append(f"  sensitivity_probes: {pair}")
+    lines += [f"  hook_batches: batch {e.get('batch')} {e.get('hook')}{' (optional)' if e.get('optional') else ''}"
+              for e in commands.get("hook_batches") or [] if isinstance(e, dict)]
     return lines
 
 

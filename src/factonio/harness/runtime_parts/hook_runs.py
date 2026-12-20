@@ -89,14 +89,16 @@ def resolve_parallel_hooks(parallel_hooks: bool = False, env_value: Optional[str
     return bool(parallel_hooks) or (env_value or "").strip().lower() in ("1", "true", "yes")
 
 
-def hook_schedule(hooks: Sequence[Mapping[str, Any]], parallel: bool) -> list[tuple[int, ...]]:
-    """The batches of ``hooks`` indexes `run_harness_hooks` runs one after another: without ``parallel`` each hook
-    alone in manifest order; with it each ``exclusive`` hook alone (manifest order), then one concurrent batch of all
-    the others, so no hook overlaps an exclusive one."""
+def hook_schedule(hooks: Sequence[Mapping[str, Any]], parallel: bool,
+                  indices: Optional[Sequence[int]] = None) -> list[tuple[int, ...]]:
+    """The waves of ``hooks`` indexes (only ``indices``, e.g. one `batch_groups` group, when given) `run_harness_hooks`
+    runs one after another: without ``parallel`` each hook alone in manifest order; with it each ``exclusive`` hook
+    alone (manifest order), then one concurrent wave of all the others, so no hook overlaps an exclusive one."""
+    order = range(len(hooks)) if indices is None else indices
     if not parallel:
-        return [(index,) for index in range(len(hooks))]
-    solo: list[tuple[int, ...]] = [(index,) for index, hook in enumerate(hooks) if hook.get("exclusive") is True]
-    pooled = tuple(index for index, hook in enumerate(hooks) if hook.get("exclusive") is not True)
+        return [(index,) for index in order]
+    solo: list[tuple[int, ...]] = [(index,) for index in order if hooks[index].get("exclusive") is True]
+    pooled = tuple(index for index in order if hooks[index].get("exclusive") is not True)
     return [*solo, pooled] if pooled else solo
 
 
@@ -120,9 +122,12 @@ def _hook_failure_reason(entry: Mapping[str, Any]) -> str:
     return reason if command_ok or report.get("error_code") == "stale" else f"{why}; {reason}"
 
 
-def summarize_hook_results(entries: list[dict[str, Any]], warnings_first: Sequence[str] = ()) -> dict[str, Any]:
+def summarize_hook_results(entries: list[dict[str, Any]], warnings_first: Sequence[str] = (),
+                           not_run: Sequence[str] = ()) -> dict[str, Any]:
     """The `run_harness_hooks` report of per-hook ``entries``, every list in ``entries`` order. A failed hook report
-    is named in ``warnings`` (required hooks too, which also land in ``failed_required``) after ``warnings_first``."""
+    is named in ``warnings`` (required hooks too, which also land in ``failed_required``) after ``warnings_first``.
+    ``not_run`` (the hooks a required failure in an earlier batch blocked, in manifest order) is reported only when
+    non-empty and never counts toward ``ran`` / ``passed`` / ``failed_required``; it always fails the report."""
     warnings: list[str] = list(warnings_first)
     failed_required: list[str] = []
     for entry in entries:
@@ -136,12 +141,13 @@ def summarize_hook_results(entries: list[dict[str, Any]], warnings_first: Sequen
             if "report" in entry:
                 warnings.append(f"Required hook {entry['name']!r} ({entry['kind']}) failed: {why}")
     return {
-        "ok": not failed_required,
+        "ok": not failed_required and not not_run,
         "ran": len(entries),
         "passed": sum(1 for e in entries if e["ok"]),
         "failed_required": failed_required,
         "warnings": warnings,
         "results": entries,
+        **({"not_run": list(not_run)} if not_run else {}),
     }
 
 

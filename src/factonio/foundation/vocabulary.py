@@ -102,7 +102,7 @@ FLAG_STARTER_STACKS: tuple[str, ...] = ("python", "js_ts", "go", "rust")
 # Verification gaps a schema-v4 `gap_waivers` entry may waive: every hook kind except `custom`.
 GAP_IDS: tuple[str, ...] = tuple(k for k in HOOK_KINDS if k != "custom")
 # Harness schema versions carrying every schema-v3 feature (setup_steps, runtime, cache_env, dep_cache, report hooks).
-V3_PLUS_SCHEMA_VERSIONS: tuple[int, ...] = (3, 4)
+V3_PLUS_SCHEMA_VERSIONS: tuple[int, ...] = (3, 4, 5)
 
 
 def is_v3_plus_manifest(manifest: Any) -> bool:

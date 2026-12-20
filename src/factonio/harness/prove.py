@@ -67,7 +67,8 @@ from .prove_parts.proof_runs import (
 )
 from .prove_parts.bootstrap_steps import (
     apply_carried_fields, bootstrap_dry_run, bootstrap_manifest, bootstrap_probes, prior_hooks, prior_setup_fields,
-    proof_failed_result, refused, require_real_harness_paths, write_harness_with_rollback, written_result,
+    proof_failed_result, refuse_invalid_batch_plan, refused, require_real_harness_paths, write_harness_with_rollback,
+    written_result,
     dry_run_proof_manifest as dry_run_proof_manifest, migrate_approval_reminder as migrate_approval_reminder,
     migrate_harness as migrate_harness, prior_sensitivity_probes as prior_sensitivity_probes,
     toolkit_for_stack as toolkit_for_stack, write_harness as write_harness,
@@ -239,6 +240,8 @@ def bootstrap_verify_harness(
     validate_sensitivity_probes(sensitivity_probes)
     require_real_harness_paths(hdir, (harness_json, verify_md), dry_run=dry_run)
     existing = [str(p) for p in (verify_md, harness_json) if p.exists()]
+    if existing:
+        refuse_invalid_batch_plan(discover_harness(repo_path))
     base = {
         "repo": target["repo"],
         "repo_path": str(repo_path),

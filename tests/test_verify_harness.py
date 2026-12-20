@@ -484,7 +484,7 @@ class TestDiscoverCheckHooks(unittest.TestCase):
             md_path.write_text(md_path.read_text(encoding="utf-8").replace("## Cleanup", "## Teardown"), encoding="utf-8")
             hj = repo / ".factonio" / "harness.json"
             manifest = json.loads(hj.read_text(encoding="utf-8"))
-            manifest["schema_version"] = 5
+            manifest["schema_version"] = 6
             manifest["feature_map"].append({"id": "ghost", "paths": ["ghost/**"]})
             hj.write_text(json.dumps(manifest), encoding="utf-8")
             chk = check_harness(str(repo))

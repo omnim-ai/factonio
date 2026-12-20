@@ -48,9 +48,10 @@ from .reports import (
 )
 from .schema import (
     DEFAULT_HOOK_TIMEOUT, DEFAULT_SETUP_TIMEOUT, HARNESS_DIR_NAME, INVARIANT_SKIP_DIRS, MAX_DEPTH, MAX_OUTPUT_CHARS,
-    MAX_SCAN_FILES, SKIP_DIRS, VERIFY_MD_NAME, cache_env_subpaths, is_v3_plus_manifest as is_v3_plus_manifest,
+    MAX_SCAN_FILES, SKIP_DIRS, VERIFY_MD_NAME, batch_groups, blocked_names, cache_env_subpaths,
+    is_v3_plus_manifest as is_v3_plus_manifest,
     normalize_setup_receipt, normalize_setup_steps as normalize_setup_steps, pruned_path_filter,
-    resolve_container_cache_env as resolve_container_cache_env, resolve_dead_globs, validate_ref,
+    resolve_container_cache_env as resolve_container_cache_env, resolve_dead_globs, stops_after, validate_ref,
     validate_setup_timeout,
 )
 from .runtime_parts.fs_primitives import (
@@ -62,8 +63,9 @@ from .runtime_parts.fs_primitives import (
     restore_entry as restore_entry, restore_tree as restore_tree,
 )
 from .runtime_parts.harness_files import (
-    SETUP_ENV_DEFAULTS, SETUP_MUTATION_ERROR, discover_harness_dir, read_harness_file, read_text, selected_hooks,
-    setup_mutation_message, setup_state_changes, tail, UNREADABLE_HARNESS_ERROR as UNREADABLE_HARNESS_ERROR,
+    SETUP_ENV_DEFAULTS, SETUP_MUTATION_ERROR, discover_harness_dir, read_harness_file, read_text,
+    harness_plan_errors as harness_plan_errors, selected_hooks, setup_mutation_message,
+    setup_state_changes, tail, UNREADABLE_HARNESS_ERROR as UNREADABLE_HARNESS_ERROR,
     UNREADABLE_MANIFEST_ERROR as UNREADABLE_MANIFEST_ERROR, discovered_probes as discovered_probes,
     harness_dir_bad as harness_dir_bad, harness_paths as harness_paths, load_json as load_json,
     summarize_harness_readonly as summarize_harness_readonly,
@@ -764,7 +766,9 @@ def run_harness_hooks(
     reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base, and on a non-container
     session as the read-only list `FACTONIO_CHANGED_FILES_FILE` (`write_changed_files_file`). ``parallel_hooks``
     (or `FACTONIO_PARALLEL_HOOKS=1`) runs each ``exclusive`` hook alone, then the others in a bounded thread pool
-    (`hook_schedule`); the report keeps manifest order. Each hook
+    (`hook_schedule`); the report keeps manifest order. Schema-v5 ``batch`` groups (`batch_groups`) run in ascending
+    order, each joined before the next starts; once a group's completed required hook fails (`stops_after`) no later
+    hook starts and their names land in ``not_run`` (`blocked_names`). Each hook
     gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards; the
     schema-v3 ``cache_env`` templates (default: `effective_stack_metadata` of the discovered manifest when ``hooks``
     is None, else none) resolve below the caller's ``cache_root``, else ONE `cache_root_scope` root shared by every
@@ -800,6 +804,7 @@ def run_harness_hooks(
         progress_cb = serialized_progress(progress_cb)
     aborted, lock = threading.Event(), threading.Lock()
     completed: dict[int, dict[str, Any]] = {}  # manifest index -> result of each hook that finished
+    not_run: list[str] = []
     cache_warnings: list[str] = []
     try:
         with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
@@ -823,19 +828,38 @@ def run_harness_hooks(
                 with lock:
                     completed[index] = entry
 
-            for batch in hook_schedule(hook_list, parallel):
-                if len(batch) == 1:
-                    run((batch[0], planned[batch[0]]))
-                    continue
-                workers = max(1, min(len(batch), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
-                # each hook thread runs in its own copy of this context, so a `failure_log` collector sees it
-                contexts = [contextvars.copy_context() for _ in batch]
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    list(pool.map(lambda ctx, index: ctx.run(run, (index, planned[index])), contexts, batch))
+            not_run = _run_batches(run, hook_list, planned, parallel, completed)
     except EnvRunnerError as exc:
         done = summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
         return {**done, "ok": False, "error": owned_session_failure(exc, runner_session)}
-    return summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
+    return summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings, not_run)
+
+
+def _run_batches(run: Callable[[tuple[int, tuple[dict[str, Any], int]]], None], hook_list: list[dict[str, Any]],
+                 planned: list[tuple[dict[str, Any], int]], parallel: bool,
+                 completed: Mapping[int, Mapping[str, Any]]) -> list[str]:
+    """Run each `batch_groups` group's `hook_schedule` waves, joining it before the next; the names of the hooks a
+    completed required failure (`stops_after`) kept from starting, in manifest order (``[]`` when none)."""
+    groups = batch_groups(hook_list)
+    for number, group in enumerate(groups):
+        for wave in hook_schedule(hook_list, parallel, group):
+            _run_wave(run, wave, planned)
+        if stops_after(completed[i] for i in group if i in completed):
+            return blocked_names(hook_list, groups[number + 1:])
+    return []
+
+
+def _run_wave(run: Callable[[tuple[int, tuple[dict[str, Any], int]]], None], wave: tuple[int, ...],
+              planned: list[tuple[dict[str, Any], int]]) -> None:
+    """Run one `hook_schedule` wave: a lone hook inline, else every hook concurrently in a bounded pool, joined."""
+    if len(wave) == 1:
+        run((wave[0], planned[wave[0]]))
+        return
+    workers = max(1, min(len(wave), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
+    # each hook thread runs in its own copy of this context, so a `failure_log` collector sees it
+    contexts = [contextvars.copy_context() for _ in wave]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(lambda ctx, index: ctx.run(run, (index, planned[index])), contexts, wave))
 
 
 def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT, *,

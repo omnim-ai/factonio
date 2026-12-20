@@ -173,8 +173,9 @@ PUBLISH_CHANGE_PARAMETERS: dict[str, Any] = {
 
 BOOTSTRAP_VERIFY_DESCRIPTION = (
     "Manage a Repository's git-tracked Harness under `.factonio/` (`verify.md` "
-    "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2, v3 or v4; "
-    "live schema v1 / `invariant` hooks fail closed with a migration error; action=migrate upgrades v2/v3 to v4, "
+    "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2, v3, v4 or v5 (v5: ordered hook `batch` "
+    "groups); live schema v1 / `invariant` hooks fail closed with a migration error; action=migrate upgrades v2/v3 to v4 "
+    "and keeps v5, "
     "owner-only unless dry_run). action=init auto-detects "
     "stack/routes/CLI and writes it (refuses to overwrite unless force; dry_run previews; prove runs Doctor, "
     "required hooks, every formal_spec mutation_proof and an evidence-survival probe and fails closed with "
@@ -224,6 +225,12 @@ BOOTSTRAP_VERIFY_PARAMETERS: dict[str, Any] = {
                     "command": {"type": "string", "description": "Shell command run in the Repository root."},
                     "optional": {"type": "boolean", "default": False},
                     "timeout": {"type": "integer", "minimum": 1},
+                    "batch": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Opt-in ordered batch (writes a schema v5 harness): give every hook one; equal "
+                        "numbers run together, batches run 1..N in order and a required failure stops later batches.",
+                    },
                     "covers": {
                         "type": "array",
                         "items": {"type": "string"},

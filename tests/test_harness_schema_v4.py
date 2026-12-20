@@ -250,7 +250,7 @@ class TestSchemaV4Harness(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             data = {k: v for k, v in _load(repo).items() if k not in hs.V3_ONLY_MANIFEST_KEYS}
-            for version in ("4", 5, None, "omitted"):
+            for version in ("4", 6, None, "omitted"):
                 for bad in bad_fields:
                     manifest = {**data, **bad, "schema_version": version}
                     if version == "omitted":

@@ -225,7 +225,7 @@ hermes factonio harness approve owner/repo
 hermes factonio harness check owner/repo --run-doctor --run-hooks --json
 ```
 
-- `harness init` writes v4. A v3 manifest stays supported without `toolkit` / `gap_waivers` / the schema-v4-only kinds.
+- `harness init` writes v4 (v5 when the given hooks declare a `batch`, see [Ordered check batches](#ordered-check-batches-schema-v5)). A v3 manifest stays supported without `toolkit` / `gap_waivers` / the schema-v4-only kinds.
 - **`runtime`:** the Env Runner (`host` by default, or `mise` / `devcontainer`, see below).
 - **`setup_steps`:** argv install steps with a `cwd` (e.g. `["npm", "ci"]`). Each runs with `HUSKY=0` so a `prepare` script cannot rewrite the checkout's `core.hooksPath`, and an `env HUSKY=1 ...` argv prefix overrides it.
 - **`cache_env`:** tool caches redirected to `{cache_dir}/<name>`, one persistent per-repository root `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval key)[:16]>/` (mode `0700`), shared by setup, hooks, read-only probes and later runs.
@@ -261,7 +261,7 @@ hermes factonio harness check owner/repo --run-doctor --run-hooks --json
   - No two entries share a (`gap`, `stack`) pair. An all-stacks waiver (no `stack`) excludes stack-scoped waivers of the same `gap`.
 - `harness init --force` keeps `toolkit` and `gap_waivers` verbatim, plus each prior `stack` token that selects a Stack Pack they reference but auto-detection no longer finds. It refuses (writing nothing, `--dry-run` included) when the regenerated manifest would not validate.
 - A live schema v2 manifest fails closed (`schema_version 2 is retired`) in `harness check`, `audit`, `show` and [Mechanical Verification](https://factonio.omnim.ai/docs/reference/glossary/#term-mechanical-verification) before anything runs.
-- `hermes factonio harness migrate <repo>` converts a schema v2 or v3 Harness to schema v4, keeping every key verbatim. `--dry-run --json` prints the migrated manifest, `from_schema_version`, `already_current` and an `approval_reminder` (`null` when the digest is unchanged, as for v3 -> v4).
+- `hermes factonio harness migrate <repo>` converts a schema v2 or v3 Harness to schema v4, keeping every key verbatim. A v5 Harness is already current: never downgraded, its schedule kept. `--dry-run --json` prints the migrated manifest, `from_schema_version`, `already_current` and an `approval_reminder` (`null` when the digest is unchanged, as for v3 -> v4).
 - `hermes factonio harness approve <repo>` pins the exact SHA-256 digest of the auto-executed commands, and nothing runs until the live digest matches.
 
 ### Stack Packs
@@ -811,6 +811,31 @@ A hook that cannot share the machine runs alone first ([Manual](https://factonio
 - A run nested in a hook that holds the lock reuses it (`lock: "inherited"`). A hook whose lock cannot be opened or taken fails without running (`hook did not run: host hook lock unavailable: ...`).
 - Each hook result carries `host`: `lock`, `lock_wait_s`, `started_at` / `ended_at`, `load_1m` (at start and end) and `cpus`. A failing hook's Mechanical Verification receipt error ends with `; host: load 1m <start>→<end> on <cpus> CPUs, <lock> lock after <wait> s wait`.
 - The report keeps manifest order. `exclusive` never changes the owner approval digest, and toggling it is not gate loosening.
+
+### Ordered check batches (schema v5)
+
+Cheap checks gate expensive ones: a later batch starts only after every earlier check finished and every required one passed.
+
+```json
+{"schema_version": 5, "hooks": [
+  {"name": "lint", "kind": "static_check", "command": ["make", "lint"], "batch": 1},
+  {"name": "db", "kind": "custom", "command": ["make", "test-db"], "batch": 2},
+  {"name": "playwright", "kind": "custom", "command": ["npx", "playwright", "test"], "batch": 2}
+]}
+```
+
+- Batches are all or none: opt in with `schema_version: 5` and a `batch` on **every** hook in `harness.json` (v5 keeps every v4 capability). A v5 manifest with no `batch` at all is valid and runs flat. Equal numbers form one batch, and batches run in ascending order whatever the declaration order. Above, neither suite starts before lint finishes, and both may then run together.
+- The whole schedule is validated before setup, Doctor or any hook runs: positive JSON integers from 1 to N without gaps (one batch is valid). A hook run with an explicit selection (some hooks or kinds) runs only once the complete declared plan validates.
+- Batches live only in `harness.json` `hooks` (a JSON list or a JSON-string list). Only a `batch:` metadata key counts, never `batch:` text inside a backticked value (such as a report reason) or prose. A `verify.md` hook line declaring one is refused (`declare batches in .factonio/harness.json hooks`) by `check`, Mechanical Checks, Mechanical Verification, every hook run and `harness init` (`--force` and `--dry-run` included), before anything runs or is written. A v5 `harness.json` without `hooks` whose `verify.md` hooks carry no `batch` runs flat.
+- A partial assignment (some hooks batched, some not), a gap, `null`, booleans, strings, fractions, zero, negatives or a repeated `batch` key is a `manifest_errors` entry, and nothing runs. So is a v3 / v4 hook declaring `batch`. `harness init --force` keeps a valid `harness.json` schedule and refuses (writing nothing, `--dry-run` included) to regenerate over an invalid one.
+- Each batch finishes before the next is admitted. Serial runs keep declaration order inside a batch. With parallel hooks each exclusive hook runs alone first, then the rest of that batch shares the bounded pool and host lock.
+- A required failure (exit, timeout, failed report or flaky outcome) still lets its batch peers finish, then stops every later batch and fails the run. Optional failures stay visible as warnings (and as display-only `optional_hook_results` in Mechanical Checks and Mechanical Verification) and never block. A runner abort stays a session error.
+- Results list only completed checks (`ran`, `passed` and `failed_required` count nothing else). On a batch stop `check --run-hooks --json` adds `hook_results.not_run`, every blocked name in manifest order, and text output prints them as `[NOT RUN]`.
+- Mechanical Checks, Mechanical Verification and its saved receipt add `not_run_hooks` and keep the full `required_hooks`, so missing evidence never passes or earns a fast path. The receipt also names them in `public_errors`.
+- Without any `batch` (v3, v4, or v5), execution, digest and results are unchanged: every hook runs, even after a required failure, and a flat v5 manifest has the same approval digest as its v4 equivalent.
+- Adding, editing or removing a `batch` changes the owner approval digest (`hook_batches`: name, command, requiredness and batch), so `hermes factonio harness approve <repo>` is needed again. A run cannot move an approved hook to another batch.
+- Gate loosening compares the committed schedule by hook name. A required hook that had to pass before another hook could start must stay required and in a strictly earlier batch.
+- Merging it into its successor's batch is loosening even when it stays first in the file or exclusive. Splitting later checks into more batches, or moving it while it still precedes them, is not. Approval never overrides loosening.
 
 ### Changed-files hand-off
 

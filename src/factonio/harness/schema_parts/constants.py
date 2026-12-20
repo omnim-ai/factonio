@@ -18,7 +18,7 @@ HARNESS_JSON_NAME = "harness.json"
 HARNESS_SCHEMA_VERSION = 4
 
 
-SUPPORTED_HARNESS_SCHEMA_VERSIONS: tuple[int, ...] = (3, 4)
+SUPPORTED_HARNESS_SCHEMA_VERSIONS: tuple[int, ...] = (3, 4, 5)
 
 
 SUPPORTED_RUNTIME_RUNNERS: tuple[str, ...] = ("host", "mise", "devcontainer")
@@ -45,6 +45,18 @@ V4_ONLY_MANIFEST_KEYS = frozenset({"toolkit", "gap_waivers"})
 V4_MANIFEST_KEYS = V3_MANIFEST_KEYS | V4_ONLY_MANIFEST_KEYS
 
 
+# Schema v5 adds only the opt-in hook `batch` (ordered check batches) to every schema-v4 capability.
+V5_SCHEMA_VERSION = 5
+
+
+V4_PLUS_SCHEMA_VERSIONS: tuple[int, ...] = (V4_SCHEMA_VERSION, V5_SCHEMA_VERSION)
+
+
+def is_v4_plus_version(version: Any) -> bool:
+    """Whether ``version`` is an ``int`` (never a ``bool``) in `V4_PLUS_SCHEMA_VERSIONS`."""
+    return type(version) is int and version in V4_PLUS_SCHEMA_VERSIONS
+
+
 MIGRATE_HINT = "run `hermes factonio harness migrate <repo>`"
 
 
@@ -68,7 +80,8 @@ SCHEMA_MIGRATION_HINT = (
 V1_MIGRATION_HINT = f"{SCHEMA_MIGRATION_HINT}, then {MIGRATE_HINT}"
 
 
-SCHEMA_V2_RETIRED_ERROR = f"harness.json schema_version 2 is retired (schema_version must be 3 or 4): {MIGRATE_HINT}"
+SCHEMA_V2_RETIRED_ERROR = (f"harness.json schema_version 2 is retired (schema_version must be 3, 4 or 5): "
+                           f"{MIGRATE_HINT}")
 
 
 REQUIRED_SECTIONS: tuple[str, ...] = ("Launch", "Doctor", "Drive", "Evidence", "Cleanup")
@@ -266,7 +279,7 @@ V3_ONLY_HOOK_KEYS: tuple[str, ...] = ("report", "exclusive")
 # Every key a hook may declare: any other key is rejected rather than silently dropped, so a gate a newer Factonio
 # adds (like `report`) can never run ungated on a version that does not know it.
 HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "optional", "timeout", "description", *V3_ONLY_HOOK_KEYS,
-                              *HOOK_META_KEYS)
+                              "batch", *HOOK_META_KEYS)
 
 
 META_OWNERS: dict[str, tuple[str, ...]] = {
