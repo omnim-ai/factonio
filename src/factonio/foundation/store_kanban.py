@@ -441,10 +441,8 @@ def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Seq
 
 
 def _file_problem(path: Path) -> Optional[str]:
-    """`store_health`'s file checks: a regular, non-empty, non-symlink file whose file and directory are readable and
-    writable, and whose existing sidecars are too. Metadata only (``lstat`` / ``access``): this process may hold
-    SQLite connections on these files, and closing any descriptor of their inodes would drop SQLite's POSIX record
-    locks (`tests/test_store_health_wal.py`), so only SQLite ever opens them."""
+    """`store_health`'s file checks, by ``lstat`` / ``access`` only (closing any descriptor of these files would drop
+    this process's SQLite record locks): a non-empty store, its directory and every existing sidecar usable."""
     problem, size = _entry_problem(path)
     if problem is not None:
         return problem
@@ -460,8 +458,7 @@ def _file_problem(path: Path) -> Optional[str]:
 
 
 def _entry_problem(path: Path) -> tuple[Optional[str], int]:
-    """``("missing", 0)``, or why ``path`` is not a regular, non-symlink file this process may read and write
-    (never following its final component nor opening it), with its size."""
+    """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
