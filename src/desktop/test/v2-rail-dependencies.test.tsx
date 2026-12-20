@@ -47,7 +47,7 @@ const INBOX = { scope: 'session', version: 'i', summary: { need_you_count: 0, ru
 
 let served: Rec = LIST()
 
-function mountRail(list: Rec): Mounted {
+function mountRail(list: Rec, ctx?: Rec): Mounted {
   served = list
   const status = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: { need_you_count: 0, running_count: 0, preview: [] } }
   env.queryData = { v2: (o: UseQueryOptions<unknown>) => {
@@ -55,7 +55,7 @@ function mountRail(list: Rec): Mounted {
     const k = (o.queryKey as QueryKey).slice(2).join('/')
     return (Object.hasOwn(answers, k) ? { data: answers[k], isLoading: false, isError: false } : { data: undefined, isLoading: true, isError: false }) as QueryResult
   } }
-  return mountArea('pane', { focused: S, storage: makeStorage() })
+  return mountArea('pane', { focused: S, storage: makeStorage(), ...(ctx === undefined ? {} : { ctx }) })
 }
 
 const section = (tree: unknown, id = 'alpha') => get(tree, n => n.type === 'section' && n.props['data-ws'] === id, `workstream ${id}`)
@@ -230,5 +230,40 @@ describe('rail Unit dependencies', () => {
     expect(rule('.fc2-dep-ref')).toContain('overflow-wrap: anywhere;')
     expect(rule('.fc2-dep-planned')).toContain('1px dashed')
     expect(rule('.fc2-rws-units > .fc2-u[data-lit="true"]')).toContain('box-shadow: inset 3px 0 0')
+  })
+
+  test('a stack_parent reason: the reference opens the exact PR and the parent Unit link reaches its card, inline and in Dependencies', async () => {
+    const PR = 'https://github.com/omnim-ai/factonio/pull/568'
+    const STACKED = "Its Build passed. It's stacked on #568, which hasn't landed yet."
+    const stacked = (unitKey: string | null) => ({ kind: 'stack_parent', sentence: STACKED, on: [], parent: { ref: '#568', url: PR, unit_key: unitKey } })
+    const units = (r: unknown) => UNITS.map(u => (u['key'] === 'pr:570' ? { ...u, queue_reason: r } : u))
+    const controls = (n: HostNode) => findAll(n, h => h.type === 'button').map(h => [h.node.props['data-action'], normText(h.node)])
+    for (const [plan, key, wanted] of [[null, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]], [PLAN, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]],
+      [null, null, [['open-parent-change', '#568']]]] as const) {
+      const opened: string[] = []
+      const m = mountRail(LIST(ws('alpha', units(stacked(key)), { dependency_plan: plan })), { os: { openExternal: async (u: string) => { opened.push(u); return true } } })
+      fire(find(card(section(m.render()), 'pr:570'), byAttr('data-action', 'why')))
+      const why = must(lines(section(m.render()), 'pr:570')).node
+      expect([normText(get(why, hasCls('fc2-dep-why'))).replace('#568 ,', '#568,'), controls(why).slice(0, plan === null ? undefined : wanted.length)]).toEqual([STACKED, wanted]) // then plan parents
+      fire(find(why, byAttr('data-action', 'open-parent-change')))
+      await Promise.resolve(); await Promise.resolve()
+      expect([opened, env.navigations.length]).toEqual([[PR], 0])
+      if (key !== null) {
+        fire(find(must(lines(section(m.render()), 'pr:570')).node, byAttr('data-action', 'go-unit')))
+        m.render()
+        expect([m.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([T2, T2])
+      }
+    }
+    // An old payload without parent data is the plain sentence; a refresh to the ordinary reason drops both links.
+    const { parent: _drop, ...old } = stacked('pr:568')
+    const m = mountRail(LIST(ws('alpha', units(old))))
+    fire(find(card(section(m.render()), 'pr:570'), byAttr('data-action', 'why')))
+    expect(controls(must(lines(section(m.render()), 'pr:570')).node)).toEqual([])
+    served = LIST(ws('alpha', units(stacked('pr:568'))))
+    expect(findAll(section(m.render()), byAttr('data-action', 'open-parent-change')).length).toBe(1)
+    served = LIST(ws('alpha', units(reason('verify_not_started', VERIFY))))
+    expect([find(section(m.render()), byAttr('data-action', 'open-parent-change')), normText(must(lines(section(m.render()), 'pr:570')).node)]).toEqual([null, VERIFY])
+    const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
+    expect(rule('.fc2-reason-change, .fc2-unit-reason > .fc2-link')).toMatch(/min-width: 24px; min-height: 24px;.* overflow-wrap: anywhere;/)
   })
 })
