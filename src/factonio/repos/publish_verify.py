@@ -608,6 +608,7 @@ def verify_gate(
     return countersign_acceptance(outcome, full_repo=full_repo, change_id=change_id, live_head=live_head,
                                   bind=bind), outcome
 
+
 def branch_countersign_gate(
     full_repo: str, forge: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
 ) -> tuple[Optional[str], VerifyOutcome]:
