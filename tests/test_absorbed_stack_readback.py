@@ -355,3 +355,40 @@ class TestSettlementSafety(_Case):
         with _world() as home:
             stack, rc, res = _run(self, home)
             self.assertEqual(_summary(stack, rc, res), BOTH, res)
+
+
+class TestRecordedObjectDecoding(unittest.TestCase):
+    """`parse_json_dict` (ordinary metadata reads) and `readable_handoffs` (absorption identity) on every value shape:
+    an object is kept by identity; only `parse_json_dict` reads an unreadable value as ``{}``."""
+
+    def test_objects_absences_and_unreadable_values(self) -> None:
+        from factonio.repos.build_records import readable_handoffs
+        from factonio.verification.panel import parse_json_dict
+
+        for obj in ({}, {"a": 1}):
+            self.assertIs(parse_json_dict(obj), obj)
+            self.assertIs(readable_handoffs([{"metadata": obj}])[0], obj)
+        cases: dict[str, tuple[Any, dict[str, Any], Optional[dict[str, Any]]]] = {
+            "object text": ('{"a": 2}', {"a": 2}, {"a": 2}),
+            "empty object text": ("{}", {}, {}),
+            "padded object text": (' {"a": 3} ', {"a": 3}, {"a": 3}),
+            "python None": (None, {}, {}),
+            "empty text": ("", {}, {}),
+            "blank text": (" \t\n", {}, {}),
+            "JSON null": ("null", {}, None),
+            "empty array": ("[]", {}, None),
+            "array": ("[7]", {}, None),
+            "array value": ([1], {}, None),
+            "bytes": (b'{"a": 1}', {}, None),
+            "false": (False, {}, None),
+            "zero": (0, {}, None),
+            "JSON false": ("false", {}, None),
+            "JSON string": ('"x"', {}, None),
+            "malformed": ("nope", {}, None),
+            "truncated": ('{"a": ', {}, None),
+        }
+        for name, (raw, ordinary, readable) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(parse_json_dict(raw), ordinary)
+                self.assertEqual(readable_handoffs([{"metadata": raw}]), [readable])
+        self.assertEqual(readable_handoffs([{}, {"metadata": "[]"}, {"metadata": '{"b": 1}'}]), [{}, None, {"b": 1}])
