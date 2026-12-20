@@ -133,21 +133,40 @@ class _BranchCase(unittest.TestCase):
     def rows(self) -> list[dict]:
         return _trail_rows("countersign_rejection")
 
+    def signed(self, *args: str) -> dict:
+        """`countersign` with ``args`` succeeds; returns the new or covering decision."""
+        rc, res = self.countersign(*args, *_WHY)
+        self.assertEqual(rc, 0, res)
+        return res["countersign"]
+
+    def sign_refused(self, fragment: str, *args: str) -> dict:
+        """`countersign` with ``args`` refuses naming ``fragment`` and records no decision."""
+        before = len(self.rows())
+        rc, res = self.countersign(*args, *_WHY)
+        self.assertEqual(rc, 1, res)
+        self.assertIn(fragment, res["error"])
+        self.assertEqual(len(self.rows()), before)
+        return res
+
+    def assert_published(self, decision_id: str, *args: str) -> dict:
+        """`publish` pushes the exact head under the countersign ``decision_id``; returns the result."""
+        rc, published = self.publish(*args)
+        self.assertEqual((rc, published.get("published"), published.get("countersign_decision_id")),
+                         (0, True, decision_id), published)
+        self.assertEqual(self.fx.origin_ref("feat/x"), self.fx.sha)
+        return published
+
 
 class TestBranchCountersignGates(_BranchCase):
     def test_exact_failing_set_repeat_and_revoke(self):
         code, behavior = self.card("code", "pass"), self.card("behavior", "reject")
-        rc, res = self.countersign("--card", code, *_WHY)
-        self.assertEqual(rc, 1, res)
-        self.assertIn(f"failing set is verify_card_ids ['{behavior}']", res["error"])
+        self.sign_refused(f"failing set is verify_card_ids ['{behavior}']", "--card", code)
         rc, out, err = self.cli("countersign", self.repo, "feat/x", "--expected-head-sha", self.fx.sha,
                                 "--card", behavior, "--confirm", "--json")
         self.assertEqual(rc, 1, out + err)
         self.assertIn("--why", out + err)
         self.assertEqual(self.rows(), [])
-        rc, res = self.countersign("--card", behavior, *_WHY)
-        self.assertEqual(rc, 0, res)
-        first = res["countersign"]
+        first = self.signed("--card", behavior)
         ev = first["evidence"]
         self.assertEqual((ev["repo"], ev["forge"], ev["change_id"], ev["base_branch"], ev["head_sha"],
                           ev["verify_card_ids"], ev["verdicts"]),
@@ -158,12 +177,7 @@ class TestBranchCountersignGates(_BranchCase):
         rc, gone = self.run_json("countersign", self.repo, "feat/x", "--revoke", first["id"], *_WHY)
         self.assertEqual((rc, gone["revoked"]["supersedes_id"]), (0, first["id"]), gone)
         refused = self.assert_local_verification_refused()
-        rc, res = self.countersign("--card", behavior, *_WHY)
-        self.assertEqual(rc, 0, res)
-        rc, published = self.publish()
-        self.assertEqual((rc, published["published"], published["countersign_decision_id"]),
-                         (0, True, res["countersign"]["id"]), published)
-        self.assertEqual(self.fx.origin_ref("feat/x"), self.fx.sha)
+        published = self.assert_published(self.signed("--card", behavior)["id"])
         self.assertEqual(published["verification"]["consensus"], refused["verification"]["consensus"])
 
     def test_drift_base_missing_branch_and_uncovered_failure_refuse_before_push(self):
@@ -200,12 +214,10 @@ class TestBranchCountersignGates(_BranchCase):
         self.gh.base = "release"
         behavior = self.card("behavior", "reject", base="release")
         self.card("code", "pass", base="release")
-        rc, res = self.countersign("--card", behavior, *_WHY)
-        self.assertEqual((rc, res["countersign"]["evidence"]["base_branch"]), (0, "release"), res)
+        decision = self.signed("--card", behavior)
+        self.assertEqual(decision["evidence"]["base_branch"], "release")
         self.assert_local_verification_refused()
-        rc, published = self.publish("--base", "release")
-        self.assertEqual((rc, published.get("published"), published.get("countersign_decision_id")),
-                         (0, True, res["countersign"]["id"]), published)
+        self.assert_published(decision["id"], "--base", "release")
 
     def test_mechanical_hold_is_never_covered(self):
         from tests._mechanical_verify import _ci
@@ -220,21 +232,18 @@ class TestBranchCountersignGates(_BranchCase):
         behavior = self.card("behavior", "reject")
         self.card("code", "pass")
         receipt(False)
-        rc, res = self.countersign("--card", behavior, *_WHY)
-        self.assertEqual(rc, 0, res)
+        decision = self.signed("--card", behavior)
         receipt(True)
         self.assert_local_verification_refused()
         receipt(False)
-        rc, published = self.publish()
-        self.assertEqual((rc, published.get("published")), (0, True), published)
+        self.assert_published(decision["id"])
 
     def test_unreadable_or_mismatched_decisions_fail_closed(self):
         from factonio.repos import publish_verify
 
         behavior = self.card("behavior", "reject")
         self.card("code", "pass")
-        rc, res = self.countersign("--card", behavior, *_WHY)
-        self.assertEqual(rc, 0, res)
+        decision = self.signed("--card", behavior)
         real = publish_verify.find_countersigns
         rows = real(self.repo, "feat/x")
         for name, found in (("unreadable", None), ("other forge", [{**rows[0], "evidence": {
@@ -243,8 +252,7 @@ class TestBranchCountersignGates(_BranchCase):
             with self.subTest(name), mock.patch.object(publish_verify, "find_countersigns", return_value=found):
                 self.assert_local_verification_refused()
         with mock.patch.object(publish_verify, "find_countersigns", return_value=rows):
-            rc, published = self.publish()
-        self.assertEqual((rc, published.get("published")), (0, True), published)
+            self.assert_published(decision["id"])
 
     def test_acceptance_is_not_publish_consent_or_specialist_approval(self):
         from factonio import repos
@@ -362,38 +370,26 @@ class TestBranchCountersignCoverage(_BranchCase):
     def test_a_panel_acceptance_never_clears_a_standard_failure_it_does_not_name(self):
         panel = _rejected_panel(self.repo, self.fx.sha)
         extra = self.card("code", "reject")
-        rc, res = self.countersign("--panel", panel, *_WHY)
-        self.assertEqual(rc, 1, res)
-        self.assertIn(f"failing set is verify_card_ids ['{extra}'], panel_id '{panel}'", res["error"])
+        self.sign_refused(f"failing set is verify_card_ids ['{extra}'], panel_id '{panel}'", "--panel", panel)
         self.assertEqual(self.rows(), [])
         self.assert_local_verification_refused()
-        rc, res = self.countersign("--panel", panel, "--card", extra, *_WHY)
-        self.assertEqual(rc, 0, res)
-        ev = res["countersign"]["evidence"]
+        decision = self.signed("--panel", panel, "--card", extra)
+        ev = decision["evidence"]
         self.assertEqual((ev["verify_card_ids"], ev["verdicts"], ev["panel_id"], ev["panel_consensus"]),
                          ([extra], {extra: "reject"}, panel, "reject"))
-        rc, published = self.publish()
-        self.assertEqual((rc, published.get("countersign_decision_id")), (0, res["countersign"]["id"]), published)
+        self.assert_published(decision["id"])
 
     def test_a_standard_failure_recorded_after_a_panel_acceptance_blocks_publication(self):
         panel = _rejected_panel(self.repo, self.fx.sha)
-        rc, res = self.countersign("--panel", panel, *_WHY)
-        self.assertEqual(rc, 0, res)
+        self.signed("--panel", panel)
         later = self.card("behavior", "inconclusive")
         self.assert_local_verification_refused()
-        rc, again = self.countersign("--panel", panel, *_WHY)
-        self.assertEqual(rc, 1, again)
-        self.assertIn(later, again["error"])
-        rc, res = self.countersign("--panel", panel, "--card", later, *_WHY)
-        self.assertEqual(rc, 0, res)
-        rc, published = self.publish()
-        self.assertEqual((rc, published.get("countersign_decision_id")), (0, res["countersign"]["id"]), published)
+        self.sign_refused(later, "--panel", panel)
+        self.assert_published(self.signed("--panel", panel, "--card", later)["id"])
 
     def test_a_panel_lane_without_a_verdict_is_never_countersignable(self):
         panel = _rejected_panel(self.repo, self.fx.sha, unfinished=True)
-        rc, res = self.countersign("--panel", panel, *_WHY)
-        self.assertEqual(rc, 1, res)
-        self.assertIn("Only a rejected or inconclusive verdict can be countersigned", res["error"])
+        self.sign_refused("Only a rejected or inconclusive verdict can be countersigned", "--panel", panel)
         self.assertEqual(self.rows(), [])
         self.assert_local_verification_refused()
 
@@ -406,11 +402,8 @@ class TestBranchCountersignCoverage(_BranchCase):
         code = self.card("code", "reject")
         stale = self.card("behavior", "inconclusive", created_at=100, **deferral(named_check_example()))
         self.card("behavior", "pass", created_at=101, **deferral(aggregate_pass_example()))
-        rc, res = self.countersign("--card", code, "--card", stale, *_WHY)
-        self.assertEqual(rc, 1, res)
-        self.assertIn(f"failing set is verify_card_ids ['{code}']", res["error"])
-        rc, res = self.countersign("--card", code, *_WHY)
-        self.assertEqual((rc, res.get("countersign", {}).get("evidence", {}).get("verify_card_ids")), (0, [code]), res)
+        self.sign_refused(f"failing set is verify_card_ids ['{code}']", "--card", code, "--card", stale)
+        self.assertEqual(self.signed("--card", code)["evidence"]["verify_card_ids"], [code])
 
     def test_a_decision_for_an_older_verified_base_is_never_reported_as_current(self):
         from factonio.repos import CountersignConflictError, countersign_change
@@ -441,8 +434,7 @@ class TestBranchCountersignCoverage(_BranchCase):
         self.assertEqual((rc, again.get("already_countersigned"), again["countersign"]["id"]),
                          (0, True, res["countersign"]["id"]))
         self.gh.base = "release"
-        rc, published = self.publish("--base", "release")
-        self.assertEqual((rc, published.get("countersign_decision_id")), (0, res["countersign"]["id"]), published)
+        self.assert_published(res["countersign"]["id"], "--base", "release")
 
     def test_a_decision_never_outlives_its_repository_registration(self):
         from factonio.repos import add_repo, remove_repo
@@ -450,8 +442,7 @@ class TestBranchCountersignCoverage(_BranchCase):
 
         behavior = self.card("behavior", "reject")
         self.card("code", "pass")
-        rc, first = self.countersign("--card", behavior, *_WHY)
-        self.assertEqual(rc, 0, first)
+        self.signed("--card", behavior)
         for forge, host in (("github", "ghe.example.com"), ("gitlab", None)):
             with self.subTest(forge=forge, host=host):
                 remove_repo("acme-sample")
