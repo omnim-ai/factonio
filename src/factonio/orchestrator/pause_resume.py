@@ -422,8 +422,8 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
     not get past its row), else ``(None, pause row, plan)`` with the resume row committed, then the hold Card
     present and every earlier unfinished Verify Card archived. Nothing is created before the row commits, so a Trail
     that refuses it leaves no replacement hold behind."""
-    state = read_state(conn, workstream)  # once it is known, an archived Workstream is refused before any row
-    if (archive := archived_refusal(conn, workstream)) is not None:
+    state = read_state(conn, workstream)  # archived: refused before any row, unless its resume row is recorded
+    if not state.get("resuming") and (archive := archived_refusal(conn, workstream)) is not None:
         return archive, None, None
     row = state["decision"]
     if not state["paused"]:

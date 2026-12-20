@@ -21,7 +21,8 @@ from tests import test_findings_ledger as ledger  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
 from tests.test_retry_limit import (_amend, _cards, _db, _define_card, _open_non_code, _rows, _spawn,  # noqa: E402
                                    at_limit)
-from tests.test_workstream_pause import PANEL, WS, _board, _create, _open_holds  # noqa: E402
+from tests.test_workstream_pause import PANEL, WS, _board, _create, _open_holds, _status  # noqa: E402
+from tests.test_workstream_pause import _rows as _pause_rows  # noqa: E402
 from tests.test_workstream_pause_gate import _started  # noqa: E402
 from tests.test_workstream_pause_stores import _cli, _tool  # noqa: E402
 
@@ -149,6 +150,43 @@ class TestArchivedWorkstreamRefusesEverySurface(unittest.TestCase):
                 with self.subTest(name):
                     self.assert_refused(run(), before, name != "build")
             self.assertEqual(_open_holds(), [])
+
+    def test_a_recorded_resume_finishes_on_retry_after_its_own_archiving_archived_the_workstream(self):
+        """The paused Workstream's only live worker Card is an unfinished Verify Card: the interrupted resume records
+        its row and archives that Card, so every worker Card is archived. The owner's retry still finishes that
+        recorded resume (no second row, no new Card); afterwards the archived Workstream refuses again."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
+
+        with _started() as ctx:
+            with _board() as conn:
+                kb.archive_task(conn, ctx["queued"])
+                verify = _create(conn, "[verify:code] unit-a", skill="factonio:verify-code")
+            pause = A.pause_workstream(WS)
+            self.assertTrue(pause["ok"], pause)
+            [hold] = _open_holds()
+            with mock.patch.object(R, "_finish", side_effect=sqlite3.DatabaseError("database disk image is malformed")):
+                first = R.resume_workstream(WS)
+            self.assertEqual((first["ok"], first["paused"], first["resume_incomplete"]), (False, True, True), first)
+            [row] = _pause_rows("resume_workstream")
+            with _board() as conn:
+                statuses = [r[0] for r in conn.execute("SELECT status FROM tasks WHERE tenant = ? AND assignee = ?",
+                                                       (WS, "factonio"))]
+            self.assertEqual((_status(verify), set(statuses), _open_holds()), ("archived", {"archived"}, [hold]))
+            (cards, trail_ids) = _snapshot()
+            second = R.resume_workstream(WS)
+            self.assertEqual((second["ok"], second["paused"], second["resume_incomplete"], second["decision_id"]),
+                             (True, False, False, row["id"]), second)
+            after_cards, after_trail = _snapshot()
+            self.assertEqual([c for c, _ in after_cards], [c for c, _ in cards])
+            self.assertEqual(dict(after_cards), {**dict(cards), hold: "done"})
+            self.assertEqual((after_trail, _open_holds(), [r["id"] for r in _pause_rows("resume_workstream")]),
+                             (trail_ids, [], [row["id"]]))
+            before = _snapshot()
+            for name, run in (("resume", lambda: _cli("resume", WS)), ("pause", lambda: _cli("pause", WS))):
+                with self.subTest(name):
+                    self.assert_refused(run(), before, True)
 
     def test_the_locked_creation_boundary_refuses_a_pause_hold_of_an_archived_workstream(self):
         """The pause exemption is not an archive exemption: the owner's own (replacement) hold Card, created under the
