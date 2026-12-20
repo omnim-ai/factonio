@@ -871,6 +871,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "verification.findings_ledger": frozenset(),
     "verification.rounds": frozenset(),
     "verification.retry_assessment": frozenset(),
+    "verification.retry_wake_notice": frozenset(),
     "verification.review_correction": frozenset(),
 }
 
@@ -1382,7 +1383,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy",
               "owner_release_workflows", "verify_fixture"),
-    **_domain("repos", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
+    **_domain("repos", "absorbed_stack", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
               "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
               "specialist_examples"),

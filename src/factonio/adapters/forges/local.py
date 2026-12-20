@@ -20,6 +20,7 @@ from typing import Optional
 from ...foundation.git_cli import dirty_status_entries, run_git, run_git_ro
 from ...foundation.ports import (
     ChangeId,
+    ChangeMerge,
     ChangeState,
     ChangeSummary,
     CloseChangeReq,
@@ -469,6 +470,9 @@ class LocalForgeAdapter:
     def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
         """Local branches keep no merged / closed history: only the open ones, all same-repository."""
         return tuple(replace(c, is_cross_repository=False) for c in self.list_open_changes(repo, checkout=checkout))
+
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+        raise ForgeError("a local branch has no forge merge record")
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         return None

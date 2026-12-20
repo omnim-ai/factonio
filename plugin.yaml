@@ -34,6 +34,7 @@ provides_tools:
   - factonio_publish_change
   - factonio_log_decision
   - factonio_record_retry_decision
+  - factonio_spawn_amendment
   - factonio_bootstrap_verify
   - factonio_restack_change
   - factonio_evaluate_panel

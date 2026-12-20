@@ -81,7 +81,7 @@ Fill these only where they apply:
 
 ## Full `spec.md` template
 
-Write a concise, concrete Markdown file at the exact `spec.md` path named in the Card body:
+Write a concise, concrete Markdown file at the exact `spec.md` path named in the Card body. State each rule as its target behaviour; a prohibition only as a hard guardrail, paired with its target:
 
 ```markdown
 # <Title>
@@ -257,6 +257,10 @@ The Dashboard/API scrub any string naming a restricted scenario path or term to 
 - Use neutral wording: "authored 4 hidden verification scenarios" or "4 prose verification scenarios", with zero scenario paths or names.
 - Keep Unit slugs, Build Card titles, and follow-up or reconciliation Card titles barrier-clean the same way.
 - Structured metadata stays allowed: the integer `holdout_count` is a count, not text, and is never blocked.
+
+## Amendment Cards (long form)
+
+An `[amend]` Card (`- Amendment:` stamp) amends the outputs it declares; its hidden scenario directory is the Unit's. With a `- Promise digest:` stamp, `kanban_complete` is refused with `promise_changed` unless the `## Goals and acceptance criteria` and `## Non-goals` of `spec.md` keep that digest (trailing whitespace aside). A promise that must change goes to the owner (`needs_input`), who approves it for this Card only (`retry-decision --approve-promise <card_id>`); duplicated or malformed stamps never hand off. Complete as §4 with the whole Task DAG's `planned_units`.
 
 ## Error handling (long form)
 

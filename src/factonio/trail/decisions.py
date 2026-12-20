@@ -87,8 +87,9 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
     "countersign_rejection", "countersign_specialist",
     # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
-    # `retry-decision` CLI / approval-gated `factonio_record_retry_decision`, the Dashboard plan decision; their spawns.
-    "update_specialist_policy", "retry_limit_decision", "spawn_assessment", "spawn_amendment", "plan_decision", "spawn_plan_revision",
+    # `retry-decision` CLI (`--approve-promise`), gated `factonio_record_retry_decision`, Dashboard plan decision; spawns.
+    "update_specialist_policy", "retry_limit_decision", "promise_approval", "spawn_assessment", "spawn_amendment",
+    "plan_decision", "spawn_plan_revision",
     # Owner-only: written by `hermes factonio harness approve --accept-journey-loosening`, never by an agent tool.
     JOURNEY_ACCEPTANCE_DECISION,
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).
@@ -122,8 +123,7 @@ class DecisionNotFoundError(LookupError, ValueError):
 
 
 def _check_supersedes_target(conn: sqlite3.Connection, sup: str, *, reject_reserved: bool) -> None:
-    """``DecisionNotFoundError`` unless ``sup`` names an existing row; ``ValueError`` when (``reject_reserved``) it
-    is a reserved system decision."""
+    """``DecisionNotFoundError`` unless ``sup`` names an existing row; ``ValueError`` for a reserved one (``reject_reserved``)."""
     row = conn.execute("SELECT decision FROM decisions WHERE id = ?", (sup,)).fetchone()
     if row is None:
         raise DecisionNotFoundError(f"supersedes_id {sup!r} does not reference an existing decision")

@@ -15,29 +15,19 @@ from contextlib import closing
 from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
-from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN,
-    CardStateUnknown,
-    forge_gate_refusal,
-    load_runs_by_task,
-    open_board_ro,
-    task_workstream,
-)
-from ..foundation.vocabulary import WORKER_PROFILE, StateUnknown
+from ..foundation.store_kanban import CardStateUnknown, forge_gate_refusal, task_workstream
+from ..foundation.vocabulary import StateUnknown
 from ..trail.audit import ACTIVE_DV_SQL
 from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_health
-from ..verification.panel import card_targets, parse_json_dict
-from ..verification.pause import build_handoff, build_target, card_phase
+from .build_records import board_builds, recorded_target
 
 
 def _records(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: Optional[str], change: Any) -> bool:
     """Whether a Build Card recorded ``change`` (a branch name, or a Change number) of ``repo``: in its trusted stamp
     or handoff, or as its worktree branch. A Build that recorded no repository matches any, and one whose recorded
     target cannot be parsed matches too (its Workstream is then checked: fail closed)."""
-    handoff = build_handoff([parse_json_dict(r.get("metadata")) for r in runs])
     try:
-        pr, local = card_targets(dict(task), runs)
-        target = build_target(pr, local, handoff)
+        handoff, pr, target = recorded_target(task, runs)
     except (TypeError, ValueError):
         return True
     recorded = {str(r).lower() for r in (target["repo"], handoff.get("repo"), (pr or {}).get("repo")) if r}
@@ -84,11 +74,7 @@ def recording_workstreams(repo: Optional[str], change: Any) -> list[str]:
     `CardStateUnknown` when the board or the Trail is missing, unreadable or corrupt (a record there may name it)."""
     named, branches = _published(repo, change)
     try:
-        with open_board_ro() as conn:
-            rows = conn.execute(f"SELECT * FROM tasks WHERE assignee = ? AND COALESCE({KANBAN_WORKSTREAM_COLUMN}, '') "
-                                "!= ''", (WORKER_PROFILE,)).fetchall()
-            builds = [dict(r) for r in rows if card_phase(dict(r)) == "build"]
-            runs = load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}
+        builds, runs = board_builds()
     except (sqlite3.Error, OSError) as exc:
         raise CardStateUnknown(f"the board kanban.db is unreadable ({exc})") from None
     targets = [change, *sorted(branches)]

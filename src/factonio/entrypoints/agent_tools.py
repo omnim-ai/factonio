@@ -41,7 +41,7 @@ from .agent_tools_common import json_err, json_ok, passthrough, present, strict_
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
     assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
-    RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate,
+    RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate, SPAWN_AMENDMENT_TOOL,
 )
 from .agent_tools_verify_handoff import verify_handoff_gate
 from ..projections.interventions import parse_run_id
@@ -890,6 +890,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     _RESTACK_CHANGE_TOOL,
     _LOG_DECISION_TOOL,
     _RECORD_RETRY_DECISION_TOOL,
+    SPAWN_AMENDMENT_TOOL,
     _TRIAGE_ISSUES_TOOL,
     REQUEST_INTERVENTION_TOOL,
 )
