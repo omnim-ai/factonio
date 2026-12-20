@@ -32,6 +32,7 @@ from ..trail.countersign import (
     mechanical_verify_rows,
 )
 from ..foundation.validators import is_full_sha
+from .absorption import exact_verified_head
 from ..verification.panel import (
     expected_panel_lane_ids,
     explicit_verify_verdict,
@@ -250,13 +251,13 @@ HeadBinding = Callable[[Any], Optional[str]]
 
 def _verified_head_refusal(
     recorded: Any, *, live_head: Optional[str], allow_patch_continuity: bool, cwd: Optional[Path],
-    base_branch: Optional[str],
+    base_branch: Optional[str], pinned: bool = False,
 ) -> Optional[str]:
     """Why a Verify verdict recorded for head ``recorded`` cannot vouch for the live PR head (``None`` when it can,
-    or when nothing is recorded). A different head passes only with ``allow_patch_continuity`` and a local
-    `git patch-id --stable` proof that it carries the identical verified patch."""
+    or when nothing is recorded unless ``pinned``). A different head passes only with ``allow_patch_continuity`` and a
+    local `git patch-id --stable` proof that it carries the identical verified patch."""
     if not isinstance(recorded, str) or not recorded.strip() or not live_head:
-        return None
+        return "the verdict records no head; an exact-head proof needs one" if pinned else None
     verified, live = recorded.strip().lower(), str(live_head).lower()
     if not is_full_sha(verified) or not is_full_sha(live):
         return "the verdict head or the live PR head is not a full commit SHA; re-verify"
@@ -358,10 +359,11 @@ def _active_round_outcome(row: Mapping[str, Any], cards: CardRuns, bind: HeadBin
 
 def head_binding(
     live_head: Optional[str], *, allow_patch_continuity: bool, cwd: Optional[Path], base_branch: Optional[str],
+    pinned: bool = False,
 ) -> HeadBinding:
     def bind(recorded: Any) -> Optional[str]:
         return _verified_head_refusal(recorded, live_head=live_head, allow_patch_continuity=allow_patch_continuity,
-                                      cwd=cwd, base_branch=base_branch)
+                                      cwd=cwd, base_branch=base_branch, pinned=pinned)
     return bind
 
 
@@ -377,7 +379,7 @@ def verify_state_refusal(
 def verify_state_outcome(
     full_repo: str, pr_number: int, *, head_sha: Optional[str] = None, allow_patch_continuity: bool = False,
     cwd: Optional[Path] = None, base_branch: Optional[str] = None,
-    spawn: Optional[tuple[bool, Optional[dict[str, Any]]]] = None,
+    spawn: Optional[tuple[bool, Optional[dict[str, Any]]]] = None, pinned: bool = False,
 ) -> VerifyOutcome:
     """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
     or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller workstream.
@@ -389,7 +391,8 @@ def verify_state_outcome(
     match the live ``head_sha`` unless ``allow_patch_continuity`` proves a mechanical rebase in ``cwd``. Unreadable
     state refuses. Strictly read-only. Only the newest active round's rejected / inconclusive verdict or consensus
     carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none. ``spawn`` is a
-    `_latest_spawn_verify` result the caller already read (``None``: read it here)."""
+    `_latest_spawn_verify` result the caller already read (``None``: read it here). ``pinned`` also refuses a deciding
+    verdict or round that records no head (positive exact-head proof, `absorption.exact_verified_head`)."""
     cards = _read_verify_cards()
     readable, row = spawn if spawn is not None else _latest_spawn_verify(full_repo, pr_number)
     if cards is None or not readable:
@@ -399,7 +402,8 @@ def verify_state_outcome(
     active = sorted(str(t["id"]) for t, _ in mine if t.get("status") not in INACTIVE_CARD_STATUSES)
     if active:
         return VerifyOutcome(f"Verification is pending: card(s) {', '.join(active)} are still active")
-    bind = head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
+    bind = head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch,
+                        pinned=pinned)
     if row is not None:
         outcome = _active_round_outcome(row, mine, bind)
         refs = _receipt_refs(row["evidence"], [r for t, r in mine if str(t["id"]) in _round_card_ids(row["evidence"])])
@@ -414,6 +418,20 @@ def verify_state_outcome(
     if not mine:
         return VerifyOutcome(None, untracked=True)
     return VerifyOutcome(_newest_per_phase_refusal(mine) or _legacy_head_refusal(mine, bind))
+
+
+def exact_head_proof(full_repo: str, change_id: Any, outcome: VerifyOutcome, *, head_sha: Any,
+                     base_branch: Optional[str], countersigned: bool, allow_patch_continuity: bool) -> Optional[str]:
+    """The landed head a parent's Verify positively proves, for absorption only: ``head_sha`` when the gate's
+    ``outcome`` is a clean exact pass there and a re-read requiring every deciding Verdict, or the round, to name
+    exactly that head (`verify_state_outcome` ``pinned``) passes too; else ``None``. A legacy Verdict
+    that recorded no head still lands its Change but proves no head."""
+    proven = exact_verified_head(outcome, countersigned=countersigned, head_sha=head_sha,
+                                 allow_patch_continuity=allow_patch_continuity)
+    if proven is None or isinstance(change_id, bool) or not isinstance(change_id, int):
+        return None
+    pinned = verify_state_outcome(full_repo, change_id, head_sha=proven, base_branch=base_branch, pinned=True)
+    return exact_verified_head(pinned, countersigned=False, head_sha=proven, allow_patch_continuity=False)
 
 
 _RECEIPT_REF_KEYS = ("mechanical_verify_decision_id", "phase_3a_decision_id", "mechanical_verify_receipt")

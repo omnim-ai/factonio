@@ -151,16 +151,24 @@ def _revoke(unit: Mapping[str, Any], facts: WorkstreamFacts) -> list[dict[str, A
     return [actions.revoke_countersign_action(repo=slug, change_id=change[1], countersign_id=cid)]
 
 
-def _refresh_gate(unit: Mapping[str, Any], facts: WorkstreamFacts) -> list[dict[str, Any]]:
-    """Refresh of the unit's open numbered remote Change (`WorkstreamFacts.gate_targets`: registered on GitHub /
-    GitLab, not local-only, not merged), pinned to the unit's head when it has one."""
+def refresh_target(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[Mapping[str, Any]]:
+    """The unit's open numbered remote Change target (`WorkstreamFacts.gate_targets`: registered on GitHub / GitLab,
+    not local-only, not merged), else ``None``."""
     repo = str(unit.get("repo") or "").strip().lower()
     for target in facts.gate_targets if unit["kind"] == "pr" else ():
         if target["change_id"] == unit["number"] and not target.get("merged") and repo in (
                 str(target["repo"]).strip().lower(), str(target["repo_slug"]).strip().lower()):
-            return [actions.refresh_gate_action(slug=str(target["repo_slug"]), change_id=unit["number"],
-                                                expected_head_sha=unit_head(unit["cards"]), workstream=facts.workstream)]
-    return []
+            return target
+    return None
+
+
+def _refresh_gate(unit: Mapping[str, Any], facts: WorkstreamFacts) -> list[dict[str, Any]]:
+    """Refresh of the unit's `refresh_target`, pinned to the unit's head when it has one."""
+    target = refresh_target(unit, facts)
+    if target is None:
+        return []
+    return [actions.refresh_gate_action(slug=str(target["repo_slug"]), change_id=unit["number"],
+                                        expected_head_sha=unit_head(unit["cards"]), workstream=facts.workstream)]
 
 
 def _recheck_panel(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:

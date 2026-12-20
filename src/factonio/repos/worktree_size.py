@@ -9,7 +9,6 @@ import time
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional, Sequence
 
-from ..foundation.validators import validate_full_sha
 from ..harness.schema import pruned_path_filter
 
 
@@ -126,14 +125,6 @@ def dir_size_bytes(path: Path, regenerable: Sequence[str] = ()) -> SizeReport:
     the Repository's effective ``regenerable_dirs`` (`pruned_path_filter`) cover it."""
     pruned = pruned_path_filter((), regenerable)
     return logical_size(path, lambda rel: match_regenerable_ignored(rel + "/") is not None or pruned(rel + "/"))
-
-
-def full_sha(value: Optional[str]) -> Optional[str]:
-    """``value`` as a full commit id (`validate_full_sha`), else None: only one reaches ``git show`` as a revision."""
-    try:
-        return validate_full_sha(value, "head_sha")
-    except ValueError:
-        return None
 
 
 def _matches_any(name: str, patterns: tuple[str, ...]) -> bool:

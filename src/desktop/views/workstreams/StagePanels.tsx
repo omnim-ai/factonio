@@ -7,6 +7,8 @@ import { openExternalUrl } from '../../api/host'
 import { RETRY_STAGE } from '../../api/routes'
 import { ActionControl } from '../../components/ActionControl'
 import { Cell, ToneGlyph } from '../../components/Cell'
+import { CiNote, LastChecked, STALE_GATE, gateHead, lastOf, useCiView } from '../../components/CiEvidence'
+import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { CopyCommand } from '../../components/CopyCommand'
 import { KeyValue } from '../../components/KeyValue'
 import { GATE_SETTLED, Spine, gateIdle, stageStateWord } from '../../components/Spine'
@@ -81,21 +83,26 @@ function BuildPanel({ unit }: { unit: UnitDetailV2 }) {
   return rounds.length > 0 ? <RoundList rounds={rounds} keep={isBuild} /> : <NotStarted>{'Not started. Build begins when the unit is planned.'}</NotStarted>
 }
 
-function CheckRow({ ctx, check }: { ctx: PluginContext; check: CheckV2 }) {
-  return <li className="fc2-check" data-state={check.state} data-name={check.name}>
-    <Spine key="g" states={[check.state]} labels={[check.name]} />
+/** One check row; a CI row of historical evidence (`last`) keeps its word as `Last: …` beside a static ring. */
+function CheckRow({ ctx, check, last }: { ctx: PluginContext; check: CheckV2; last: CiView | null }) {
+  const old = check.group === 'ci' && last?.historical === true
+  return <li className="fc2-check" data-state={old ? 'pending' : check.state} data-name={check.name}>
+    <Spine key="g" states={[old ? 'pending' : check.state]} labels={[check.name]} />
     <span key="n" className="fc2-check-name">
       <span key="g" className="fc2-help">{check.group}</span>
       <code key="c" className="fc2-mono">{check.name}</code>
+      {old ? <span key="l" className="fc2-ci-last">{lastOf(last, capitalized(stageStateWord(check.state)))}</span> : null}
     </span>
     {check.url ? <button key="u" type="button" className="fc2-link" data-action="open-run" onClick={() => openExternalUrl(ctx, check.url ?? '')}>{'Open the run'}</button> : null}
     {check.repro_command ? <CopyCommand key="r" ctx={ctx} command={check.repro_command} what="repro command" /> : null}
   </li>
 }
 
-function MechanicalPanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
+const capitalized = (word: string) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`
+
+function MechanicalPanel({ ctx, unit, ci }: { ctx: PluginContext; unit: UnitDetailV2; ci: CiShownAt }) {
   if (unit.checks.length === 0) return <NotStarted>{'Not started. It runs the approved harness commands and the Formal Check when Build finishes.'}</NotStarted>
-  return <ul className="fc2-checks">{unit.checks.map(c => <CheckRow key={`${c.group}/${c.name}`} ctx={ctx} check={c} />)}</ul>
+  return <ul className="fc2-checks">{unit.checks.map(c => <CheckRow key={`${c.group}/${c.name}`} ctx={ctx} check={c} last={ci.view} />)}</ul>
 }
 
 function PanelLanes({ panel }: { panel: PanelV2 }) {
@@ -128,34 +135,50 @@ function AiPanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   </>
 }
 
-function GateFacts({ gate }: { gate: MergeGateV2 }) {
-  const rows: [string, ReactNode][] = [['State', stageStateWord(gate.state)], ['Method', gate.method ?? '—']]
-  rows.push(['Head', gate.head_sha ? <code key="sha" className="fc2-mono">{shortSha(gate.head_sha)}</code> : '—'])
-  rows.push(['Checked', msAgo(gate.snapshot_ms)])
+/** State, Method and Head (of historical evidence: `Unconfirmed` and the `Observed head`); `Checked` only without
+ * served freshness (else `Last checked` above). */
+function GateFacts({ gate, ci }: { gate: MergeGateV2; ci: CiView | null }) {
+  const old = ci?.historical === true
+  const rows: [string, ReactNode][] = [['State', old ? 'Unconfirmed' : stageStateWord(gate.state)], ['Method', gate.method ?? '—']]
+  const head = gateHead(gate, ci)
+  rows.push([old ? 'Observed head' : 'Head', head ? <code key="sha" className="fc2-mono">{shortSha(head)}</code> : '—'])
+  if (ci === null) rows.push(['Checked', msAgo(gate.snapshot_ms)])
   return <KeyValue rows={rows} />
 }
 
-function GatePanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
+function GatePanel({ ctx, unit, ci }: { ctx: PluginContext; unit: UnitDetailV2; ci: CiShownAt }) {
   const gate = unit.merge_gate
+  const v = ci.view
   const acts = <StageActions key="acts" ctx={ctx} unit={unit} stage="merge_gate" />
-  if (gate === null) return <>{acts}<NotStarted key="n">{gateIdle(unit)}</NotStarted></>
+  const lead = [<CiNote key="ci" view={v} />, <LastChecked key="t" view={v} nowMs={ci.nowMs} />]
+  if (gate === null) return <>{acts}{lead}<NotStarted key="n">{gateIdle(unit)}</NotStarted></>
   return <>
     {acts}
-    {gate.stale ? <p key="stale" className="fc2-note" data-tone="warn" role="status">{'This Merge Gate snapshot is stale; a refresh is under way.'}</p> : null}
-    <GateFacts key="f" gate={gate} />
+    {v === null && gate.stale ? <p key="stale" className="fc2-note" data-tone="warn" role="status">{STALE_GATE}</p> : null}
+    {lead}
+    <GateFacts key="f" gate={gate} ci={v} />
     {unit.state === 'merged' && gate.cells.length === 0 ? <NotStarted key="m">{GATE_SETTLED}</NotStarted> : null}
-    <div key="cells" className="fc2-cells">{gate.cells.map(c => <Cell key={c.key} glyph={<ToneGlyph tone={c.state} />} label={c.label} value={c.value} />)}</div>
+    <div key="cells" className="fc2-cells">{gate.cells.map(c => (v?.historical === true
+      ? <Cell key={c.key} glyph={null} label={c.label} value={c.value ? lastOf(v, c.value) : null} tone="muted" />
+      : <Cell key={c.key} glyph={<ToneGlyph tone={c.state} />} label={c.label} value={c.value} />))}</div>
   </>
 }
 
 export interface PanelProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null }
+type UnitPanelProps = PanelProps & { unit: UnitDetailV2; ci: CiShownAt }
 
-const PANELS: Readonly<Record<string, (p: PanelProps & { unit: UnitDetailV2 }) => ReactNode>> = {
+const PANELS: Readonly<Record<string, (p: UnitPanelProps) => ReactNode>> = {
   build: BuildPanel,
   mechanical_verification: MechanicalPanel,
   ai_verification: AiPanel,
   merge_gate: GatePanel,
   [RETRY_STAGE]: RetryPanel,
+}
+
+/** A unit stage panel, with the unit's CI evidence at its Workstream's clock (watching only: the Inspector asks). */
+function UnitPanel({ Panel, ...p }: PanelProps & { unit: UnitDetailV2; Panel: (p: UnitPanelProps) => ReactNode }) {
+  const ci = useCiView(p.ctx, p.detail.workstream, p.unit, false)
+  return <Panel {...p} ci={ci} />
 }
 
 type StagePanelProps = PanelProps & { stage: string; title: string; framing: readonly FramingStepV2[]; designItem: InboxItemV2 | undefined }
@@ -167,6 +190,6 @@ export function StagePanel({ stage, title, framing, designItem, ...p }: StagePan
   return <section className="fc2-stage-panel" id="fc2-stage-panel" role="tabpanel" aria-labelledby={`fc2-step-${stage}`} data-stage={stage}>
     <h3 key="h" className="fc2-stage-title">{title}</h3>
     {step !== undefined ? <FramingPanel key="b" ctx={p.ctx} detail={p.detail} step={step} item={designItem} />
-      : Panel !== undefined && p.unit !== null ? <Panel key="b" {...p} unit={p.unit} /> : null}
+      : Panel !== undefined && p.unit !== null ? <UnitPanel key="b" {...p} unit={p.unit} Panel={Panel} /> : null}
   </section>
 }

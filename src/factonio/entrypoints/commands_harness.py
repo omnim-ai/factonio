@@ -248,13 +248,21 @@ def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
 
 
 def _print_harness_approve(res: dict[str, Any]) -> None:
+    change = res.get("approval_change")
     if res.get("revoked"):
-        print(f"REVOKED: {res['repo']} harness approval ({res['approval_key']}; previous digest "
-              f"{res.get('previous_digest') or '-'})")
+        removed = res.get("revoked_digests") or []
+        if change == "unchanged":
+            print(f"UNCHANGED: {res['repo']} has no harness approval to revoke ({res['approval_key']})")
+        else:
+            print(f"REVOKED: every {res['repo']} harness approval ({res['approval_key']}; {len(removed)} digest(s))")
+        for digest in removed:
+            print(f"  revoked: {digest}")
         return
-    at = f" at {res['ref']} ({str(res.get('commit') or '')[:12]})" if res.get("ref") else ""
-    print(f"APPROVED: {res['repo']} harness commands{at} ({res['approval_key']})")
+    at = f" at {res['ref']} (commit {res.get('commit')})" if res.get("ref") else ""
+    print(f"APPROVED: {res['repo']} harness commands{at} ({res['approval_key']}; {change})")
     print(f"  sha256: {res['digest']}")
+    for digest in res.get("approved_digests") or []:
+        print(f"  approved digest: {digest}{' (this approval)' if digest == res['digest'] else ''}")
     for line in _approval_command_lines(res.get("commands") or {}) or ["  (no auto-executed commands)"]:
         print(line)
     accepted = res.get("journey_acceptance")
@@ -502,7 +510,7 @@ def build_harness_parser(p: Any) -> Any:
     p.add_argument("--ref", default=None,
                    help="approve: approve the harness committed at this git ref (read with git show; the checkout "
                    "is never touched) instead of the working tree.")
-    p.add_argument("--revoke", action="store_true", help="approve: clear the Repository's active approval.")
+    p.add_argument("--revoke", action="store_true", help="approve: clear every approved digest of the Repository.")
     p.add_argument("--accept-journey-loosening", dest="accept_journey_loosening", action="store_true",
                    help="approve (owner only): with --ref <full head SHA>, --base <ref> and --why, record one reserved "
                    "journey_contract_acceptance of exactly that head's journey-contract loosening against the base, "

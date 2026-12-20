@@ -1,6 +1,7 @@
 """Retry-limit agent surfaces: the approval-gated ``factonio_record_retry_decision`` tool, its ``pre_tool_call``
-gate, and the ``kanban_complete`` gate of the read-only assessment Card. Policy lives in `verification.retry_assessment`
-and `orchestrator.retry_limit`; this module only binds arguments and renders directives."""
+gate, the ``kanban_complete`` gate of the read-only assessment Card and the ``factonio_spawn_amendment`` tool. Policy
+lives in `verification.retry_assessment` and `orchestrator.retry_limit`; this module only binds arguments and renders
+directives."""
 
 from __future__ import annotations
 
@@ -10,12 +11,13 @@ from typing import Any, Callable, Optional
 
 from ..config.config import in_worker_context, is_worker_profile
 from ..orchestrator.retry_limit import (
-    OWNER_SURFACES, load_assessment_card, record_retry_decision, validate_retry_decision,
+    OWNER_SURFACES, load_assessment_card, record_retry_decision, spawn_amendment, validate_retry_decision,
 )
 from ..verification.retry_assessment import (
-    OUTCOMES, assessment_handoff_failures, ledger_open_code_ids, recurrence_handoff_failures, requires_diagnosis,
+    AMENDMENT_REASONS, OUTCOMES, assessment_handoff_failures, ledger_open_code_ids, recurrence_handoff_failures,
+    requires_diagnosis,
 )
-from .agent_tools_common import completion_metadata, UNIT_SCHEMA
+from .agent_tools_common import completion_metadata, ToolSpec, UNIT_SCHEMA
 from .agent_tools_policy import approve_directive, decide_policy_gate, registered_entry
 
 RECORD_RETRY_DECISION = "factonio_record_retry_decision"
@@ -125,3 +127,39 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
         "a recommendation, for complete_fix the full inventory and, for a repeated defect, its diagnosis: "
         f"{'; '.join(failures)}. Fix the metadata and "
         "retry kanban_complete.")}
+
+
+SPAWN_AMENDMENT = "factonio_spawn_amendment"
+_SPAWN_AMENDMENT_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
+        "workstream": {"type": "string", "description": "Workstream slug."},
+        "unit": {**UNIT_SCHEMA, "description": "Unit slug; omit for the Workstream's implicit Unit."},
+        "reason": {"type": "string", "enum": list(AMENDMENT_REASONS), "description": (
+            "approach: the owner chose different_approach; spec_conflict: the owner chose spec_conflict; scenario_fix: "
+            "the Unit's ledger has an open non-code finding.")},
+        "brief": {"type": "string", "description": "What the amendment must change and why."},
+        "idempotency_key": {"type": "string", "description": (
+            "scenario_fix only: replay key. approach / spec_conflict are idempotent per owner decision.")},
+    },
+    "required": ["repo", "workstream", "reason", "brief"],
+}
+
+
+def _tool_spawn_amendment(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    return spawn_amendment(args.get("repo"), args.get("workstream"), args.get("unit"), args.get("reason"),
+                           args.get("brief"), idempotency_key=args.get("idempotency_key"),
+                           session_id=kwargs.get("session_id"))
+
+
+SPAWN_AMENDMENT_TOOL = ToolSpec(
+    name=SPAWN_AMENDMENT,
+    description=(
+        "Create the Define amendment Card ([define] [amend], factonio:define) of a Unit in its Workstream: it amends "
+        "spec.md, acceptance.md and the Unit's hidden scenarios together, and Build then continues on the Unit's "
+        "Change. Refused for a closed or paused Workstream and unless the reason holds; an approach or scenario_fix "
+        "amendment must keep the promised Goals and Non-goals."),
+    parameters=_SPAWN_AMENDMENT_PARAMETERS,
+    handler=_tool_spawn_amendment,
+)

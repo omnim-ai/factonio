@@ -82,6 +82,8 @@ PAUSE_HOLD_KEY_PREFIX = "factonio-pause:"
 RESUME_CARD_KEY_PREFIX = "factonio-resume:"
 JOURNEY_ACCEPTANCE_ACTOR = "cli"  # only the owner CLI writes one
 WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
+# The modes whose Define Card writes `spec.md`, `acceptance.md` and hidden scenarios.
+SPEC_MODES: tuple[str, ...] = ("feature", "bug", "refactor", "perf")
 # Global `otlp_export` setting: which live pipeline-trace sinks run (`off` is the default).
 OTLP_EXPORT_MODES: tuple[str, ...] = ("off", "file", "http", "both")
 ARENA_TARGETS: tuple[str, ...] = ("define", "design")

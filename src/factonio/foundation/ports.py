@@ -167,6 +167,7 @@ class LandResult:
     landed_sha: Optional[str] = None
     url: Optional[str] = None
     error: Optional[str] = None
+    merged_at: Optional[str] = None
     refused: bool = field(init=False)
     state: str = field(init=False)
 
@@ -175,6 +176,23 @@ class LandResult:
         state = "MERGED" if self.merged else ("REFUSED" if refused else "QUEUED")
         object.__setattr__(self, "refused", refused)
         object.__setattr__(self, "state", state)
+
+
+@dataclass(frozen=True)
+class ChangeMerge:
+    """How one Change merged, as its forge attests it: ``merged_at`` (the forge's timestamp text) and ``merge_sha`` (the
+    full commit the merge put on ``base_branch``) are ``None`` when the forge does not attest them; an unknown
+    ``is_cross_repository`` is ``None`` (callers treat that as a fork)."""
+
+    change_id: ChangeId
+    state: str
+    head_branch: str
+    base_branch: str
+    head_sha: str = ""
+    merged_at: Optional[str] = None
+    merge_sha: Optional[str] = None
+    is_cross_repository: Optional[bool] = None
+    url: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +281,10 @@ class ForgeAdapter(Protocol):
         self, repo: RepoIdentity, change_id: ChangeId, *, checkout: Optional[Path] = None,
         base_branch: Optional[str] = None,
     ) -> ChangeState: ...
+
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+        """One targeted read of how ``change_id`` merged (`ChangeMerge`); `ForgeError` when it cannot be read."""
+        ...
 
     def create_change(self, req: CreateChangeReq) -> ChangeSummary: ...
 
