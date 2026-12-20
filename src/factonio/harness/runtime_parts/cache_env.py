@@ -128,6 +128,11 @@ def cache_root_path(hermes_root: Path, approval_key: str) -> Path:
     return Path(hermes_root) / "plugin-data" / PLUGIN_ID / "caches" / digest
 
 
+def host_cache_root(approval_key: str) -> Path:
+    """`cache_root_path` of ``approval_key`` under this host's root Hermes home."""
+    return cache_root_path(get_root_hermes_home_path(), approval_key)
+
+
 def _check_owned_dir(path: str | Path) -> None:
     """`OSError` unless ``path`` is a real directory (never a symlink) owned by the current uid."""
     _require_owned_dir(os.lstat(path), path)

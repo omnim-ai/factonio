@@ -85,6 +85,8 @@ from .policies import (
 )
 from .settings import (
     AUX_TASK_SPECS as AUX_TASK_SPECS,
+    resolve_host_resources as resolve_host_resources,
+    resource_settings_write as resource_settings_write,
     DEFAULT_INITIAL_PROGRESS_MINUTES as DEFAULT_INITIAL_PROGRESS_MINUTES,
     DEFAULT_SETTINGS as DEFAULT_SETTINGS,
     DEFAULT_STALE_HEARTBEAT_MINUTES as DEFAULT_STALE_HEARTBEAT_MINUTES,

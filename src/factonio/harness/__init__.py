@@ -81,7 +81,6 @@ from .markdown import (
 )
 from .runtime import (
     discover_harness as discover_harness,
-    harness_resources as harness_resources,
     harness_env as harness_env,
     harness_setup as harness_setup,
     resolve_cache_env as resolve_cache_env,
@@ -107,6 +106,7 @@ from .loosening import (
 )
 from .check import (
     check_harness as check_harness,
+    harness_resources as harness_resources,
     harness_run_hooks as harness_run_hooks,
     list_journeys as list_journeys,
 )

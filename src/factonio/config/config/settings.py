@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ...foundation.store_kanban import get_root_hermes_home_path
-from ...foundation.validators import safe_workstream_dirname
+from ...foundation.validators import compact_host_resources, safe_workstream_dirname, validate_host_resources
 from ...foundation.vocabulary import PLUGIN_ID
 
 
@@ -398,3 +398,27 @@ def registered_entry(repos: Mapping[str, Any], needle: str) -> Optional[dict[str
             entry.setdefault("slug", slug)
             return entry
     return None
+
+
+def resolve_host_resources() -> dict[str, tuple[str, ...]]:
+    """Owner-set ``settings.resources`` from the root config.yaml (read-only): ``{name: slot labels}``, ``{}`` when
+    absent. Only the host owner sets it: a Repository, branch, profile override or worker can never raise capacity.
+    A corrupt or unreadable config or an invalid value raises ``ValueError``."""
+    raw = read_plugin_settings_strict()
+    if raw is None:
+        raise ValueError("settings.resources: root config.yaml is unreadable or malformed")
+    return validate_host_resources(raw.get("resources"))
+
+
+def resource_settings_write(updates: Mapping[str, Any]) -> dict[str, Any]:
+    """The settings write of an owner's ``{resources?, tab?}`` edit (``settings.resources`` and
+    ``settings.resources_tab``), validated whole (`validate_host_resources`, stored compactly; ``tab`` a real bool):
+    ``ValueError`` on anything invalid, so nothing is written."""
+    write: dict[str, Any] = {}
+    if "resources" in updates:
+        write["resources"] = compact_host_resources(validate_host_resources(updates["resources"]))
+    if "tab" in updates:
+        if not isinstance(updates["tab"], bool):
+            raise ValueError("settings.resources_tab must be true or false")
+        write["resources_tab"] = updates["tab"]
+    return write

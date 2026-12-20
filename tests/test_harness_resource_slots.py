@@ -29,7 +29,7 @@ def write_resources(home: Path, body: str) -> None:
 
 class TestHostResources(unittest.TestCase):
     def test_absent_is_empty_and_values_are_parsed(self):
-        from factonio.config.config.resources import resolve_host_resources
+        from factonio.config.config import resolve_host_resources
 
         with isolated_hermes_home() as home:
             self.assertEqual(resolve_host_resources(), {})
@@ -37,7 +37,7 @@ class TestHostResources(unittest.TestCase):
             self.assertEqual(resolve_host_resources(), {"browser": ("0",), "port": ("10001",)})
 
     def test_corrupt_config_or_bad_value_raises(self):
-        from factonio.config.config.resources import resolve_host_resources
+        from factonio.config.config import resolve_host_resources
 
         with isolated_hermes_home() as home:
             for body in ("        resources: 3\n", "        resources:\n          browser: 0\n"):
@@ -49,7 +49,7 @@ class TestHostResources(unittest.TestCase):
                 resolve_host_resources()
 
     def test_settings_write_validates_whole_and_compacts(self):
-        from factonio.config.config.resources import resource_settings_write
+        from factonio.config.config import resource_settings_write
 
         self.assertEqual(resource_settings_write({"resources": {"browser": ["0"], "Port": ["10001", "10002"]},
                                                   "tab": True}),

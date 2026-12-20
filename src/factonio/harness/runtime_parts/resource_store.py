@@ -25,8 +25,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
-from ...config.config import PLUGIN_ID, get_root_hermes_home_path
-from ...config.config.resources import resolve_host_resources
+from ...config.config import PLUGIN_ID, get_root_hermes_home_path, resolve_host_resources
 from ...foundation.sqlite_store import ensure_schema, immediate, open_ro, open_rw
 from . import resource_slots as core
 
@@ -252,6 +251,13 @@ def _runner_gone_ro(hold: str) -> bool:
     if fd is not None:
         os.close(fd)
     return free
+
+
+def live_board() -> dict[str, dict[str, Any]]:
+    """`resource_slots.board` of this host's capacity and one live snapshot (read-only). ``ValueError`` for an invalid
+    ``settings.resources``, `ResourceStoreError` for an unreadable store."""
+    capacities = resolve_host_resources()
+    return core.board(live_rows(), capacities)
 
 
 def waiting_card_ids() -> frozenset[str]:

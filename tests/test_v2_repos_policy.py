@@ -814,16 +814,16 @@ class TestSharedResources(unittest.TestCase):
             self.assertEqual({k: v for k, v in _snapshot(home).items() if "resources.db" not in k}, before)
             self.assertEqual(resource_store_rows(), rows)  # a read changes no slot row
             held.close()
-            self.assertEqual(items, [{"name": "browser", "slots": ["0"], "in_use": 0, "queued": 0, "busy": []},
+            self.assertEqual(items, [{"name": "browser", "slots": ["0"], "in_use": 0, "queued": 0, "busy": [], "retiring": []},
                                      {"name": "port", "slots": ["10001", "10002"], "in_use": 1, "queued": 0,
-                                      "busy": ["10001"]}])
+                                      "busy": ["10001"], "retiring": []}])
             _write_settings(home, {"resources": {"browser": 0}})
             broken = client.get(f"{API}/v2/policy").json()["resources"]
             self.assertEqual(broken["items"], [])
             self.assertIn("settings.resources.browser", broken["error"])
 
     def test_put_saves_validated_resources_and_keeps_unrelated_settings(self):
-        from factonio.config.config.resources import resolve_host_resources
+        from factonio.config.config import resolve_host_resources
 
         with _home() as (home, client, _):
             _write_settings(home, {"stale_heartbeat_minutes": 30})

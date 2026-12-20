@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..config import config
-from ..config.config.resources import resource_settings_write
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.validators import is_local_only_entry, validate_opt_in
 from ..foundation.vocabulary import (
@@ -757,7 +756,7 @@ def save_resources(body: Mapping[str, Any]) -> dict[str, Any]:
         settings = config.read_plugin_settings_strict()
         if settings is None:
             raise StoreUnavailableError("config.yaml is unreadable")
-        write = resource_settings_write(body)
+        write = config.resource_settings_write(body)
         old, _ = _capacities(settings)
         new = validate_host_resources(body["resources"]) if "resources" in body else old
         removed = resource_slots.removed_labels(old, new)
