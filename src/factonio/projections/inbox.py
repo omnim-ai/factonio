@@ -165,23 +165,34 @@ def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], comm
     state = (facts or {}).get("state")
     if facts is None or (state == "owner_decision" and not any(a["enabled"] for a in acts)):
         return []
-    ident, reason = (common["workstream"], unit["key"], facts["card_id"]), retry_limit.LANE_REASONS[facts["status"]]
+    reason = retry_limit.ARCHIVED_SENTENCE if facts.get("archived") else retry_limit.LANE_REASONS[facts["status"]]
+    ident = (common["workstream"], unit["key"], facts["card_id"])
     kw = {**common, "card_id": facts["card_id"], "created_ms": facts["created_ms"] or common["created_ms"]}
     if state != "owner_decision":
         item = make_item("retry_limit_decision", ident, lane="handled", lane_reason=reason, context=reason, **kw)
         return [{**item, "sentence": reason}]
     item = make_item("retry_limit_decision", ident, context=common["title"], actions_=acts,
                      reason=SENTENCES["retry_limit_decision"], **kw)
-    why = f"Round {facts['round']} was rejected" if facts["round"] else "The newest round was rejected"
     repeated = facts.get("repeated") is True
-    budget = f"the Retry limit is {facts['limit']} Retries" if not repeated else \
-        f"a repeated blocking defect stopped the next repair before the Retry limit of {facts['limit']} Retries"
     brief = {**item["intervention"], "type": "decision",
              "headline": retry_limit.REPEAT_HEADLINE if repeated else retry_limit.HEADLINE,
-             "who_can_act": retry_limit.WHO_CAN_ACT, "options": [],
-             "why": f"{why} after {facts['used']} Retries; {budget}.",
+             "who_can_act": retry_limit.WHO_CAN_ACT, "options": [], "why": _retry_why(facts, repeated),
              "recommendation": {"option_id": facts["outcome"], "why": facts["recommendation"]}}
     return [{**item, "intervention": brief}]
+
+
+def _retry_why(facts: Mapping[str, Any], repeated: bool) -> str:
+    """Why the episode stopped, with the counts its assessment Card was stamped with when it did (never today's
+    settings), then the live budget when it has changed since."""
+    used, limit = facts.get("stop_counts") or (None, None)
+    why = f"Round {facts['round']} was rejected" if facts["round"] else "The newest round was rejected"
+    after = f"{used} Retries" if used is not None else "an unrecorded number of Retries"
+    cap = f"{limit} Retries" if limit is not None else "an unrecorded number of Retries"
+    budget = f"the Retry limit is {cap}" if not repeated else \
+        f"a repeated blocking defect stopped the next repair before the Retry limit of {cap}"
+    now = "" if (used, limit) == (facts["used"], facts["limit"]) else \
+        f" Now {facts['used']} of {facts['limit']} Retries are used."
+    return f"{why} after {after}; {budget}.{now}"
 
 
 def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],

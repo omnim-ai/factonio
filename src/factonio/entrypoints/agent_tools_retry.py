@@ -14,8 +14,7 @@ from ..orchestrator.retry_limit import (
     OWNER_SURFACES, load_assessment_card, record_retry_decision, spawn_amendment, validate_retry_decision,
 )
 from ..verification.retry_assessment import (
-    AMENDMENT_REASONS, OUTCOMES, assessment_handoff_failures, ledger_open_code_ids, recurrence_handoff_failures,
-    requires_diagnosis,
+    AMENDMENT_REASONS, OUTCOMES, assessment_result_failures,
 )
 from .agent_tools_common import completion_metadata, ToolSpec, UNIT_SCHEMA
 from .agent_tools_policy import approve_directive, decide_policy_gate, registered_entry
@@ -110,16 +109,13 @@ def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any,
 
 def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own assessment Card: block until its
-    metadata holds a valid outcome (`retry_assessment.assessment_handoff_failures`) and, on a repeated-defect
-    assessment (`retry_assessment.requires_diagnosis`), its diagnosis (`retry_assessment.recurrence_handoff_failures`);
-    ``None`` for any other Card."""
+    metadata holds a valid outcome and, on a repeated-defect assessment, its diagnosis
+    (`retry_assessment.assessment_result_failures`); ``None`` for any other Card."""
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_assessment_card(card_id) if card_id else None
     if card is None:
         return None
-    meta, body = completion_metadata(args), card.get("body")
-    failures = assessment_handoff_failures(meta, ledger_open_code_ids(body))
-    failures += recurrence_handoff_failures(meta) if requires_diagnosis(body) else []
+    failures = assessment_result_failures(completion_metadata(args), card.get("body"))
     if not failures:
         return None
     return {"action": "block", "message": (

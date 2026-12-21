@@ -4,6 +4,7 @@ advisory-only and repeated-defect reads of the Retry-limit guard."""
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -29,9 +30,10 @@ from ..verification.findings_ledger import (
     build_findings_ledger, has_build_card, newest_round_passed, open_advisories_only, open_non_code_only,
     render_findings_ledger, unfinished_verify_cards,
 )
+from ..verification.recurrence import RepeatEvidence, repeat_evidence
 from ..verification.retry_assessment import (
-    PROMISE_APPROVAL_DECISION, AmendmentStamps, advisory_only_retry, assessment_idempotency_key, early_stop, keyed_card,
-    promise_approved, recurrence_links, scoped_assessment,
+    PROMISE_APPROVAL_DECISION, AmendmentStamps, advisory_only_retry, assessment_idempotency_key, change_scope,
+    keyed_card, promise_approved, repeat_decision, scoped_assessment,
 )
 from .common import facade
 
@@ -265,20 +267,30 @@ def refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[s
                          "created.")
 
 
+_CARD_ID_RE = re.compile(r"[td]_[A-Za-z0-9_]{1,64}")
+
+
 def repeat_stop(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
-                decision: Optional[Mapping[str, Any]], keyed: Optional[Mapping[str, Any]]
-                ) -> tuple[list[dict[str, Any]], Optional[str]]:
-    """The Retry-limit guard's repeated-defect read, ``(links, stop)``: the newest round's evidenced repeats
-    (`retry_assessment.recurrence_links`; ``[]`` with an unfinished Verify Card, which the complete-round guard
-    refuses) and how they or the newest Build's pending repeated-defect assessment (``keyed``, its key's Card in the
-    guard's snapshot) stop this repair (`early_stop`; ``None``: they do not)."""
+                tasks: list[dict[str, Any]], runs: Mapping[str, Any], decision: Optional[Mapping[str, Any]],
+                keyed: Optional[Mapping[str, Any]]) -> tuple[RepeatEvidence, Optional[str]]:
+    """The Retry-limit guard's repeated-defect read, ``(evidence, stop)``: what the governing rounds prove
+    (`recurrence.repeat_evidence` in the Repository's `recurrence.change_scope`; nothing with an unfinished Verify
+    Card, which the complete-round guard refuses) and `retry_assessment.repeat_decision` over it and the newest
+    Build's assessment (``keyed``, its key's Card in the guard's snapshot); ``stop`` ``None``: nothing stops."""
     unfinished = unfinished_verify_cards(tasks, unit)
-    links = recurrence_links(linked_cards(board, tasks), runs, unit=unit, repo=repo.get("repo")) \
-        if builds and not unfinished else []
+    evidence = repeat_evidence(linked_cards(board, tasks), runs, unit=unit, scope=change_scope(repo),
+                               unfinished=unfinished)
     current = scoped_assessment(keyed, repo=repo.get("repo"), workstream=workstream, unit=unit)
-    stop = early_stop(links, unfinished=unfinished, decision=decision, current=current)
-    return (links if stop else []), stop
+    return evidence, repeat_decision(evidence, unfinished=unfinished, decision=decision, current=current)
+
+
+def unavailable_evidence(unit: Optional[str], evidence: RepeatEvidence) -> "RetryStoreUnavailable":
+    """The refusal while governing evidence cannot be read: nothing is created, decided or spent."""
+    ids = ", ".join(i for i in evidence.unreadable if _CARD_ID_RE.fullmatch(i)) or "a governing Card"
+    return RetryStoreUnavailable(
+        f"{unit_label(unit)}: the completed run record of {ids} cannot be read, so whether a repeated defect stops "
+        "this repair is unknown. No Build Card or assessment Card was created, nothing was decided and no Retry was "
+        "spent; retry once that record reads again.")
 
 
 class RetryStoreUnavailable(ValueError):

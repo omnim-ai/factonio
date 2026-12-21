@@ -21,7 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.verification import findings_ledger as fl, retry_assessment as ra, retry_wake_notice as wn  # noqa: E402
-from factonio.verification import review_correction as rc, rounds as vr  # noqa: E402
+from factonio.verification import recurrence as rec, review_correction as rc, rounds as vr  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, SHA4, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 
@@ -1157,6 +1157,7 @@ OPEN_F1 = {"id": "t_v1#1", "status": "open", "evidence": "pytest -k join still f
 FIXED_F1 = {**OPEN_F1, "status": "fixed", "evidence": "pytest -k join passes"}
 REOPENED = {"verdict": "reject", "findings": [], "prior_findings": [OPEN_F1]}
 LINKED = {"verdict": "reject", "findings": [{**SIBLING, "related_prior": LINK}], "prior_findings": [FIXED_F1]}
+SCOPE = vr.ChangeScope(REPO, "github", "github.com")
 PANEL = "- Verification panel: `vp_{0}` (rigor=`high`, vendor=`{1}`, model=`m`)\n"
 
 
@@ -1192,7 +1193,7 @@ def repeat_round(second: dict[str, Any], *, header: Optional[str] = None, lane: 
 
 
 def links_of(board: tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]) -> list[dict[str, Any]]:
-    return ra.recurrence_links(*board, unit="u1", repo=REPO)
+    return rec.recurrence_links(*board, unit="u1", scope=SCOPE)
 
 
 SENTINEL = "SYNTHETIC_RESTRICTED_NAME"
@@ -1210,14 +1211,14 @@ def assert_safe_recurrence(case: unittest.TestCase, text: str, listing: Optional
     nothing restricted or forged."""
     lines = text.splitlines()
     claims = [line for line in lines
-              if line.startswith("  - ") and "scope" in line or line == f"  - {ra.UNAVAILABLE_ENTRY}"]
-    case.assertEqual(claims[0].split(": scope")[0], "  - `t_v1#1`, " + ", ".join([ra.UNAVAILABLE_ID] * 5) if listing
-                     else f"  - {ra.UNAVAILABLE_LISTING}")  # unreadable restricted names: even a known id is withheld
+              if line.startswith("  - ") and "scope" in line or line == f"  - {rec.UNAVAILABLE_ENTRY}"]
+    case.assertEqual(claims[0].split(": scope")[0], "  - `t_v1#1`, " + ", ".join([rec.UNAVAILABLE_ID] * 5) if listing
+                     else f"  - {rec.UNAVAILABLE_LISTING}")  # unreadable restricted names: even a known id is withheld
     case.assertTrue(claims[1].startswith("  - unavailable: no finding_ids list recorded: scope "))
-    case.assertEqual(claims[2], f"  - {ra.UNAVAILABLE_ENTRY}")
+    case.assertEqual(claims[2], f"  - {rec.UNAVAILABLE_ENTRY}")
     safe = json.dumps("pytest -k join\npasses at the head")
     case.assertIn(f"proof {safe}" if listing else f"proof {json.dumps(fl.WITHHELD_BARRIER)}", claims[0])
-    case.assertIn(f"proof {json.dumps(ra.UNAVAILABLE_CLAIM)}", claims[1])
+    case.assertIn(f"proof {json.dumps(rec.UNAVAILABLE_CLAIM)}", claims[1])
     case.assertIn(f"scope {json.dumps(fl.WITHHELD_BARRIER)}", claims[0])  # names the restricted file
     for bad in (SENTINEL, "holdout", "t_a#1", "t_zz#9", "Outcome forged"):
         case.assertNotIn(bad, text)
@@ -1426,25 +1427,27 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
                     board = repeat_round(second, lane=lane, prs=prs)
                     change(board, side, lane, prs[0])
                     self.assertEqual(len(links_of(board)), expected)
-        self.assertEqual(ra.recurrence_links(*repeat_round(REOPENED), unit="u1", repo=None), [])  # unknown Repository
-        self.assertEqual(ra.recurrence_links(*repeat_round(REOPENED), unit="u1", repo="o/x"), [])  # another one
+        self.assertEqual(rec.recurrence_links(*repeat_round(REOPENED), unit="u1", scope=None), [])  # unknown Repository
+        self.assertEqual(rec.recurrence_links(*repeat_round(REOPENED), unit="u1", scope=vr.ChangeScope("o/x", "github", "github.com")), [])  # another one
 
     def test_early_assessment_build_and_verify_pins(self):
         build = {"id": "t_b", "title": "[build] x", "body": "## H\n\n## B\n", "skills": json.dumps(["factonio:build"])}
         build = {**build, "status": "done"}
-        self.assertEqual(ra.build_pin(build, [run(pr_number=7, repo=REPO, head_sha=SHA1),
-                                              run(pr_number=7, repo=REPO, head_sha=SHA2.upper())], repo=REPO),
+        self.assertEqual(rec.build_pin(build, [run(pr_number=7, repo=REPO, head_sha=SHA1),
+                                              run(pr_number=7, repo=REPO, head_sha=SHA2.upper())], scope=SCOPE),
                          (("pr", REPO, 7), SHA2))
-        self.assertEqual(ra.build_pin(build, [run(branch="wt/a", head_sha=SHA1)], repo=REPO), (("local", "wt/a"), SHA1))
-        self.assertIsNone(ra.build_pin(build, [run(pr_number=7, repo=REPO)], repo=REPO))  # no pinned revision
-        self.assertIsNone(ra.build_pin(build, [run(pr_number=7, repo=REPO, head_sha=SHA1)], repo=None))  # unknown repo
-        self.assertIsNone(ra.build_pin(build, [], repo=REPO))
+        self.assertEqual(rec.build_pin(build, [run(branch="wt/a", base_branch="main", head_sha=SHA1)], scope=SCOPE),
+                         (("local", "wt/a", "main"), SHA1))
+        self.assertIsNone(rec.build_pin(build, [run(branch="wt/a", head_sha=SHA1)], scope=SCOPE))  # no base: no target
+        self.assertIsNone(rec.build_pin(build, [run(pr_number=7, repo=REPO)], scope=SCOPE))  # no pinned revision
+        self.assertIsNone(rec.build_pin(build, [run(pr_number=7, repo=REPO, head_sha=SHA1)], scope=None))  # unknown repo
+        self.assertIsNone(rec.build_pin(build, [], scope=SCOPE))
         stamped = f"## Factonio Card\n{target_stamp(7, SHA1, 0)}\n## Unit\n"
-        self.assertEqual(ra.verify_pin(stamped, {}, repo=REPO), (("pr", REPO, 7), SHA1))
+        self.assertEqual(rec.verify_pin(stamped, {}, scope=SCOPE), (("pr", REPO, 7), SHA1))
         no_head = f"## Factonio Card\n- Pull Request: `{REPO}#7`\n\n## U\n"
-        self.assertIsNone(ra.verify_pin(no_head, {}, repo=REPO))
-        self.assertIsNone(ra.verify_pin("## Factonio Card\n\n## U\n" + target_stamp(7, SHA1, 0), {}, repo=REPO))  # below
-        self.assertIsNone(ra.verify_pin(stamped, {"head_sha": None}, repo=REPO))
+        self.assertIsNone(rec.verify_pin(no_head, {}, scope=SCOPE))
+        self.assertIsNone(rec.verify_pin("## Factonio Card\n\n## U\n" + target_stamp(7, SHA1, 0), {}, scope=SCOPE))  # below
+        self.assertIsNone(rec.verify_pin(stamped, {"head_sha": None}, scope=SCOPE))
 
     def test_early_assessment_a_superseded_rerun_or_one_rounds_duplicate_votes_never_link(self):
         tasks, runs = repeat_round(REOPENED)
@@ -1555,7 +1558,7 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
         [linked] = links_of(repeat_round(LINKED))
         behavior = {**reopened, "lane": "behavior", "evidence": "SECRET-SYMPTOM"}
         claims = [run(corrections=[{"finding_ids": ["t_v1#1"], "scope": "a.py and b.py", "proof": "pytest -k join"}])]
-        text = ra.render_recurrence([reopened, linked, behavior], [("t_b2", claims), ("t_b3", [])], [],
+        text = rec.render_recurrence([reopened, linked, behavior], [("t_b2", claims), ("t_b3", [])], [],
                                    known_ids={"t_v1#1"})
         for needle in (f"`t_v1#1` (lane `code`; Card `t_v1`, round 1, head `{SHA1}`) re-reported open by Card `t_v2`",
                        f"recurred as new finding `t_v2#1` of Card `t_v2`, round 2, head `{SHA2}`",
@@ -1563,24 +1566,24 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
                        "- repair Build `t_b2`: corrections\n  - `t_v1#1`: scope \"a.py and b.py\"; proof \"pytest -k join\"",
                        "- repair Build `t_b3`: no correction report recorded"):
             self.assertIn(needle, text)
-        self.assertTrue(text.startswith(f"\n{ra.RECURRENCE_HEADING}\n"))
+        self.assertTrue(text.startswith(f"\n{rec.RECURRENCE_HEADING}\n"))
         self.assertNotIn("SECRET-SYMPTOM", text)
 
     def test_early_assessment_renderer_keeps_legacy_correction_claims_inert(self):
         [link] = links_of(repeat_round(REOPENED))
         for listing in ([SENTINEL], None):
             with self.subTest(listing=listing):
-                text = ra.render_recurrence([link], [("t_b2", [run(corrections=UNSAFE_CORRECTIONS)])], listing,
+                text = rec.render_recurrence([link], [("t_b2", [run(corrections=UNSAFE_CORRECTIONS)])], listing,
                                             known_ids={"t_v1#1"})
-                assert_safe_recurrence(self, text.split(f"\n{ra.RECURRENCE_HEADING}\n", 1)[1], listing)
+                assert_safe_recurrence(self, text.split(f"\n{rec.RECURRENCE_HEADING}\n", 1)[1], listing)
         # a known id is still withheld when it names a restricted file
-        named = ra.render_recurrence([link], [("t_b2", [run(corrections=[{"finding_ids": ["t_v1#1"]}])])], ["t_v1"],
+        named = rec.render_recurrence([link], [("t_b2", [run(corrections=[{"finding_ids": ["t_v1#1"]}])])], ["t_v1"],
                                      known_ids={"t_v1#1"})
-        self.assertIn(f"  - {ra.UNAVAILABLE_ID}: scope", named)
-        empty = ra.render_recurrence([link], [("t_b2", [run(corrections=[{"finding_ids": [], "scope": "s"}])])], [],
+        self.assertIn(f"  - {rec.UNAVAILABLE_ID}: scope", named)
+        empty = rec.render_recurrence([link], [("t_b2", [run(corrections=[{"finding_ids": [], "scope": "s"}])])], [],
                                      known_ids={"t_v1#1"})
         self.assertIn('  - unavailable: no finding_ids list recorded: scope "s"; proof '
-                      f"{json.dumps(ra.UNAVAILABLE_CLAIM)}", empty)
+                      f"{json.dumps(rec.UNAVAILABLE_CLAIM)}", empty)
 
 
 def repeat_board(second: dict[str, Any], *, corrections: Optional[list[Any]] = None, **kw: Any) -> None:
@@ -1635,7 +1638,7 @@ class TestEarlyAssessmentFlow(unittest.TestCase):
                 body = row["body"]
                 self.assertTrue(ra.requires_diagnosis(body))
                 self.assertEqual(ra.ledger_open_code_ids(body), owed)
-                for text in ("- Retry assessment: retries 1 of 3", ra.RECURRENCE_HEADING, f"Card `t_v1`, round 1, head "
+                for text in ("- Retry assessment: retries 1 of 3", rec.RECURRENCE_HEADING, f"Card `t_v1`, round 1, head "
                              f"`{SHA1}`", f"Card `t_v2`, round 2, head `{SHA2}`", "repair Build `t_b2`",
                              json.dumps(second["prior_findings"][0]["evidence"] if second is REOPENED
                                         else LINK["evidence"]), "`overlooked_sibling`"):
@@ -1836,7 +1839,7 @@ class TestEarlyAssessmentFlow(unittest.TestCase):
                 repeat_board(REOPENED, corrections=UNSAFE_CORRECTIONS)
                 limit = _spawn(_tools())["retry_limit"]
                 body = _cards()[limit["assessment_task_id"]]["body"]
-                assert_safe_recurrence(self, body.split(f"\n{ra.RECURRENCE_HEADING}\n", 1)[1], listing)
+                assert_safe_recurrence(self, body.split(f"\n{rec.RECURRENCE_HEADING}\n", 1)[1], listing)
                 headings = [line for line in body.splitlines() if line.startswith("## ")]
                 self.assertEqual(headings.count("## Assessment"), 1)
 
@@ -1962,7 +1965,7 @@ def _earlier_episode_decision(aid: str) -> str:
 
     old = {**card("t_as0", "build", 50), "title": "[assess] Retry limit: u1",
            "skills": json.dumps([ra.ASSESS_SKILL]), "body": _cards()[aid]["body"]}
-    _seed([old], {"t_as0": [run(**_full_fix(aid))]})
+    _seed([old], {"t_as0": [run(**_full_fix(aid), **DIAGNOSIS)]})  # a valid result of its own repeat contract
     row = trail.log_decision(ra.RETRY_LIMIT_DECISION, workstream=WS, repo_slug="acme-svc", phase="build",
                              card_id="t_as0", actor="human", why="earlier", result="recorded",
                              evidence={"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": "t_as0",
@@ -1982,9 +1985,11 @@ def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
 def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: Optional[str]) -> unittest.TestSuite:
     """The zero-I/O cases first, so a failfast mutation run (`mutation-core`) kills a pure-core mutant before the
     slower shell cases run."""
+    from tests import retry_repeat_evidence_cases as persisted  # its persisted-board `early_assessment` cases
+
     first = [loader.loadTestsFromTestCase(case) for case in PURE_CORE_CASES]
     rest = [test for test in _cases(tests) if not isinstance(test, PURE_CORE_CASES)]
-    return unittest.TestSuite([*first, unittest.TestSuite(rest)])
+    return unittest.TestSuite([*first, unittest.TestSuite(rest), *map(loader.loadTestsFromTestCase, persisted._cases())])
 
 
 if __name__ == "__main__":

@@ -28,19 +28,21 @@ from ..verification.findings_ledger import (
 from ..verification.panel import (
     card_targets, check_unit_retry_budget, classify_phase_from_card, summarize_unit_retries,
 )
+from ..verification.recurrence import UNAVAILABLE, RepeatEvidence, render_recurrence
 from ..verification.retry_assessment import (
     AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PENDING_EPISODE, PROMISE_APPROVAL_DECISION,
-    PROMISE_APPROVAL_SURFACE, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, amendment_binding_failures,
-    amendment_done, amendment_idempotency_key, amendment_refusal, amendment_stamp_lines, amendment_stamps,
-    assessment_awaiting, assessment_idempotency_key, assessment_metadata, assessment_trigger, bound_decision,
-    can_assess, change_diff_command, decision_binding_failures, ledger_open_code_ids, newest_assessment,
+    PROMISE_APPROVAL_SURFACE, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, UNAVAILABLE_EPISODE,
+    amendment_binding_failures, amendment_done, amendment_idempotency_key, amendment_refusal, amendment_stamp_lines,
+    amendment_stamps, assessment_awaiting, assessment_idempotency_key, assessment_metadata, assessment_result_failures,
+    assessment_trigger, bound_decision, can_assess, change_diff_command, decision_binding_failures, newest_assessment,
     newest_run_id, promise_approval_failures, promise_digest, render_amendment_card, render_assessment_card,
-    render_fix_inventory, render_recurrence, retry_allowance, retry_choice_failures,
+    render_fix_inventory, retry_allowance,
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
     RetryStoreUnavailable, closure_cards, guard_closed_workstream, keyed_assessment, ledger_snapshot, linked_cards,
-    mechanical_receipts, refuse_advisory_only, repeat_stop, restricted_scenario_names, unit_label, workstream_mode,
+    mechanical_receipts, refuse_advisory_only, repeat_stop, restricted_scenario_names, unavailable_evidence, unit_label,
+    workstream_mode,
 )
 
 OWNER_SURFACES = ("the Desktop Inbox (the dashboard's Retry assessment step), `hermes factonio retry-decision <repo> --workstream W "
@@ -98,8 +100,11 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     keyed = keyed_assessment(workstream, board, unit, tasks, builds)
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=runs)
-    links, stop = repeat_stop(workstream, board, repo, unit, tasks, runs, builds, decision, keyed) if verdict["allowed"] \
-        else ([], None)
+    evidence, stop = repeat_stop(workstream, board, repo, unit, tasks, runs, decision, keyed)
+    stop = stop if verdict["allowed"] else None
+    if stop == UNAVAILABLE_EPISODE:
+        raise unavailable_evidence(unit, evidence)
+    links = evidence.links if stop else []
     if verdict["allowed"] and stop is None:
         return {"entry": entry, "decision_id": verdict["decision_id"],
                 "fix_inventory": _fix_inventory(decision, runs) if decision else ""}
@@ -108,7 +113,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                "trigger": REPEATED_DEFECT if stop else RETRY_LIMIT}
     if verdict["limit"] or stop:
         payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, links, keyed,
-                                         pending=stop == PENDING_EPISODE))
+                                         pending=stop == PENDING_EPISODE, evidence=evidence))
     reason = _repeat_reason(links, payload, decision) if stop else verdict["reason"]
     if payload["trigger"] == RETRY_LIMIT and links:
         reason = (f"{reason}; the newest Build's Retry-limit assessment Card {payload['assessment_task_id']}, created "
@@ -151,17 +156,20 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
 def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
                       payload: Mapping[str, Any], links: list[dict[str, Any]], keyed: Optional[Mapping[str, Any]],
-                      *, pending: bool = False) -> dict[str, Any]:
+                      *, pending: bool = False, evidence: RepeatEvidence) -> dict[str, Any]:
     """``{awaiting, assessment_task_id, trigger}`` at the limit or a repeat (``links``): ``verify`` with nothing to
     assess yet, else the one Card of the newest Build (one key, so a repeat and the limit never assess it twice). A
     reused Card keeps the trigger it was created for (`assessment_trigger`), whatever the Retry limit is now; a
-    ``pending`` one (`early_stop`) is served as it stands, even while a newer Verify Card is unfinished."""
+    ``pending`` one (`early_stop`) is served as it stands, even while a newer Verify Card is unfinished. No Card is
+    created while governing ``evidence`` cannot be read, even at the limit (`guards.unavailable_evidence`)."""
     linked, receipts = linked_cards(board, tasks), mechanical_receipts(workstream)
     newest = builds[-1] if builds else None
     if newest is None or not pending and not can_assess(
             newest, runs=runs.get(newest["id"]), unfinished=unfinished_verify_cards(tasks, unit),
             has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit)):
         return {"awaiting": "verify"}
+    if keyed is None and evidence.status == UNAVAILABLE:
+        raise unavailable_evidence(unit, evidence)
     if keyed is None:
         key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
         names = restricted_scenario_names(workstream)
@@ -268,12 +276,11 @@ def _require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], uni
     if expected_run_id is not None and newest_run is not None and newest_run != expected_run_id:  # before not-done:
         raise RetryDecisionConflict(f"assessment Card {card_id} was re-run since run {expected_run_id}; refresh and "
                                     "decide on its newest outcome")  # a re-run still in flight is a conflict too
-    if str(card.get("status") or "").strip().lower() != "done":
+    if str(card.get("status") or "").strip().lower() != "done":  # an archived one is neither queued nor decidable
         raise ValueError(f"assessment Card {card_id} is not done (status {card.get('status')!r})")
     if expected_run_id is not None and newest_run != expected_run_id:
         raise ValueError(f"assessment Card {card_id} has no run {expected_run_id} to decide on")
-    failures = retry_choice_failures(assessment_metadata(runs.get(card["id"])), ledger_open_code_ids(card.get("body")),
-                                     choice)
+    failures = assessment_result_failures(assessment_metadata(runs.get(card["id"])), card.get("body"), choice)
     if failures:
         raise ValueError(f"assessment Card {card_id} holds no valid outcome for {choice}: {'; '.join(failures)}")
 

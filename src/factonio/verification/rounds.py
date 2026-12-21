@@ -5,8 +5,8 @@ and the ledger reads which recorded run of a Card a later Card saw: `stamped_run
 later Card's header recorded when its prior findings were read (`prior_sources_stamp`), else (a Card created before
 that stamp) `run_seen` from the board's run ids and timestamps. A round counts as completed only on its Card's newest
 completed run (`settled_run`), and `pin_of` reduces the target claims of a Build or a Verify report (`header_claims`
-and the run claims `retry_assessment` reads) to the one Change and revision they agree on, failing closed on any
-conflict.
+and the run claims `recurrence` reads) to the one Change and revision they agree on in the registered scope (forge,
+host, Repository), failing closed on any conflict.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import normalize_card_phase
@@ -181,7 +181,15 @@ def settled_run(card: Mapping[str, Any], runs: Any) -> Optional[Mapping[str, Any
         else None
 
 
-Pin = tuple[tuple[Any, ...], str]  # ((``pr``, repo, number) | (``local``, branch), full head SHA)
+class ChangeScope(NamedTuple):
+    """The registered target every claim must name: Repository, forge id and host (with any port; ``None``: local)."""
+
+    repo: str
+    forge: str
+    host: Optional[str]
+
+
+Pin = tuple[tuple[Any, ...], str]  # ((``pr``, repo, number) | (``local``, branch, base), full head SHA)
 _PR_STAMP_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$")
 _LOCAL_STAMP_RE = re.compile(r"^- Local branch target: `([^`\n]+)` \(base=`([^`\n]+)`, head=`([^`\n]+)`\)$")
 _HEAD_STAMP_RE = re.compile(r"^- Expected HEAD SHA: `([^`\n]+)`$")
@@ -194,10 +202,6 @@ def full_sha(value: Any) -> Optional[str]:
     return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value) else None
 
 
-def pr_claim(pr: Optional[Mapping[str, Any]]) -> Optional[tuple[Any, ...]]:
-    return ("pr", str(pr["repo"]).casefold(), pr["number"]) if pr else None
-
-
 def repo_claim(value: Any) -> Optional[tuple[Any, ...]]:
     return ("repo", value.casefold()) if isinstance(value, str) and value and value == value.strip() else None
 
@@ -207,10 +211,16 @@ def branch_claim(value: Any) -> Optional[tuple[Any, ...]]:
     return ("branch", value) if ok else None
 
 
+def _local_claims(branch: str, base: str, head: str) -> set[Optional[tuple[Any, ...]]]:
+    base_ok = branch_claim(base)
+    return {("local",), branch_claim(branch), ("base", base) if base_ok else None,
+            ("head", full_sha(head)) if full_sha(head) else None}
+
+
 def header_claims(header: str) -> Optional[set[tuple[Any, ...]]]:
     """Every target claim of a Card's trusted ``header`` (`card_header_block`): each ``- Pull Request:``, ``- Local
-    branch target:``, ``- Expected HEAD SHA:`` and ``- Repository:`` stamp, as ``pr`` / ``local`` / ``branch`` /
-    ``head`` / ``repo`` claims; ``None`` when any of them is malformed."""
+    branch target:`` (branch, base and head), ``- Expected HEAD SHA:`` and ``- Repository:`` stamp, as ``pr`` /
+    ``local`` / ``branch`` / ``base`` / ``head`` / ``repo`` claims; ``None`` when any of them is malformed."""
     out: set[Optional[tuple[Any, ...]]] = set()
     for line in (raw.strip() for raw in header.splitlines()):
         if not line.startswith(_STAMP_LABELS):
@@ -220,7 +230,7 @@ def header_claims(header: str) -> Optional[set[tuple[Any, ...]]]:
         if pr:
             out |= {("pr", pr[1].casefold(), int(pr[2])), repo_claim(pr[1])}
         elif local:
-            out |= {("local",), branch_claim(local[1]), ("head", full_sha(local[3])) if full_sha(local[3]) else None}
+            out |= _local_claims(local[1], local[2], local[3])
         elif head:
             out.add(("head", full_sha(head[1])) if full_sha(head[1]) else None)
         else:
@@ -228,25 +238,34 @@ def header_claims(header: str) -> Optional[set[tuple[Any, ...]]]:
     return None if None in out else {k for k in out if k is not None}
 
 
-def pin_of(claims: Optional[set[tuple[Any, ...]]], repo: Optional[str]) -> Optional[Pin]:
-    """The one Change and revision ``claims`` name together, in Repository ``repo``: exactly one PR (and no local
-    target) or exactly one local branch, exactly one head, every repository claim ``repo``; else ``None``."""
-    expected = repo_claim(repo)
-    if claims is None or expected is None:
+def _scope_conflicts(kinds: Mapping[str, set[tuple[Any, ...]]], scope: ChangeScope) -> bool:
+    """Does any claim name another Repository, forge or host than ``scope``?"""
+    repos = {c[1] for c in kinds.get("repo", set()) | kinds.get("pr", set())}
+    forges = kinds.get("forge", set())
+    host = scope.host.casefold() if isinstance(scope.host, str) else None
+    return bool(repos - {scope.repo.casefold()}) or any(f != ("forge", scope.forge, host) for f in forges)
+
+
+def pin_of(claims: Optional[set[tuple[Any, ...]]], scope: Optional[ChangeScope]) -> Optional[Pin]:
+    """The one Change and revision ``claims`` name together in ``scope`` (Repository, forge and host): exactly one PR (and no local target), or exactly one local branch with exactly one base; exactly
+    one head; every Repository, forge and host claim the scope's. ``None`` otherwise, and for no scope."""
+    if claims is None or scope is None or repo_claim(scope.repo) is None:
         return None
     kinds: dict[str, set[tuple[Any, ...]]] = {}
     for claim in claims:
         kinds.setdefault(claim[0], set()).add(claim)
-    prs, branches, heads = kinds.get("pr", set()), kinds.get("branch", set()), kinds.get("head", set())
-    repos = {c[1] for c in kinds.get("repo", set()) | prs}
-    if repos - {expected[1]} or len(heads) != 1 or len(branches) > 1:
+    prs, branches, heads, bases = (kinds.get(k, set()) for k in ("pr", "branch", "head", "base"))
+    if _scope_conflicts(kinds, scope) or len(heads) != 1 or len(branches) > 1 or len(bases) > 1:
         return None
     head = next(iter(heads))[1]
     if prs:
         return (next(iter(prs)), head) if len(prs) == 1 and "local" not in kinds else None
-    return ((("local", next(iter(branches))[1])), head) if branches else None
+    if not branches or not bases:
+        return None
+    return ("local", next(iter(branches))[1], next(iter(bases))[1]), head
 
 
 def same_change(a: Pin, b: Pin) -> bool:
-    """Do two Build rounds' pins name one Change: the same PR, or local continuation (two local branches)?"""
-    return a[0] == b[0] if a[0][0] == "pr" else b[0][0] == "local"
+    """Do two Build rounds' pins name one Change: the same PR, or local continuation (two local branches on one
+    base)?"""
+    return a[0] == b[0] if a[0][0] == "pr" else b[0][0] == "local" and a[0][2] == b[0][2]
