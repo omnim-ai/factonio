@@ -190,7 +190,9 @@ class TestLedgerRules(unittest.TestCase):
                      card("t_new", lane, 2, header=header)]
             runs = {"t_old": [reviewed("reject", [{"rule": "r", "input": "i", "observed": "o", "expected": "e"}])],
                     "t_new": [reviewed("pass", [], prior_findings=[FIXED("t_old#1")])]}
-            self.assertEqual(status_of(tasks, runs, "t_old#1"), "fixed", lane)
+            # a specialist finding is decided only through its recorded rounds (`rounds.binder`), which this has none
+            # of: `retry_eligibility_cases.assert_specialist_status` holds its bound card-order cases
+            self.assertEqual(status_of(tasks, runs, "t_old#1"), "open" if lane == "specialist" else "fixed", lane)
         tasks = [card("t_b1", "build", 0), card("t_old", "code", 1), panel_lane("t_n1", 2, "openai", "vp_new"),
                  panel_lane("t_n2", 3, "anthropic", "vp_new")]
         runs = {"t_old": [run("reject", ["bad"])], "t_n1": [run("pass", [])], "t_n2": [run("pass", [])]}
@@ -286,8 +288,8 @@ class TestLedgerRules(unittest.TestCase):
         self.assertEqual([(e["id"], e["lane"], e["status"], e["severity"]) for e in ledger["entries"]],
                          [("t_s1#1", "specialist:sec", "open", "blocking"),
                           ("t_a1#1", "specialist:sec", "open", "non-blocking")])  # a pass is no recorded fix
-        for mark, want in (("open", "open"), ("fixed", "fixed")):
-            with self.subTest(status=mark):  # the same reviewer's evidenced per-id status decides, for either role
+        for mark, want in (("open", "open"), ("fixed", "open")):
+            with self.subTest(status=mark):  # without a recorded round binding it no status decides, for either role
                 runs["t_s2"] = [reviewed("pass", [], prior_findings=[{**FIXED("t_s1#1"), "status": mark},
                                                                     {**FIXED("t_a1#1"), "status": mark}])]
                 self.assertEqual({e["id"]: e["status"] for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")[
@@ -298,10 +300,9 @@ class TestLedgerRules(unittest.TestCase):
         groups = fl.ledger_groups(ledger := fl.build_findings_ledger(tasks, runs, [], unit="u1"))
         self.assertEqual([[e["id"] for e in groups[g]] for g in (fl.GROUP_OPEN_CODE, fl.GROUP_OPEN_ADVISORY)],
                          [["t_s1#1", "t_s2#1"], ["t_a1#1"]])
-        text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3, optional=["t_a1#1"])
-        self.assertIn("Open advisories are optional. This Retry was requested for the open advisories `t_a1#1`; "
-                      "fixing them stays optional.", text)
-        self.assertNotIn("requested for", fl.render_findings_ledger(ledger, retry_number=1, max_retries=3))
+        text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3, qualifying=["t_s1#1", "t_s2#1"])
+        self.assertIn(f"\n{fl.QUALIFYING_LABEL} `t_s1#1`, `t_s2#1`.\nResolve every", text)
+        self.assertNotIn(fl.QUALIFYING_LABEL, fl.render_findings_ledger(ledger, retry_number=1, max_retries=3))
         self.assertIn('"finding": "style"', text.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
         self.assertEqual(fl.unfinished_verify_cards([{**tasks[2], "status": "running"}], "u1"), [])
         self.assertEqual((fl.card_lane(tasks[2]), fl.card_lane(tasks[2], advisory=True)), (None, "specialist:sec"))
@@ -316,8 +317,8 @@ class TestLedgerRules(unittest.TestCase):
         self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
         tasks[4] = {**tasks[4], "parents": ["t_b1"]}  # a late Card of an older Build may reopen, never fix
         self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
-        runs["t_s3"] = [reviewed("pass", [])]  # it decides nothing: the earlier evidenced fix stands
-        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "fixed")
+        runs["t_s3"] = [reviewed("pass", [])]  # no recorded round binds the evidenced fix: it stays owed (the bound
+        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")  # card-order cases: `assert_specialist_status`)
         runs["t_s2"] = [reviewed("reject", [])]
         self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
 
@@ -640,10 +641,14 @@ class TestRetryBuildCards(unittest.TestCase):
                 if lane == "specialist":  # a specialist's finding is a reject's text (the `land_gate` result shape)
                     runs["t_m_find"] = [run("reject", ["leak"])]
                 seed_numbered(tasks, runs)  # inserted oldest first: rowid is the true creation order
+                if lane == "behavior":  # Behavior Check never drives a Retry: an independent reason carries it
+                    with self.assertRaisesRegex(ValueError, r"t_m_find#1 are not bound"):
+                        spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
+                    mechanical_failure("t_a_new")
                 task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
                 body = _bodies()[task_id]
                 ledger = body[body.index(fl.LEDGER_HEADING):]
-                self.assertIn("Counts: open code 1, open non-code 0, fixed 0;", ledger)
+                self.assertIn(f"Counts: open code {2 if lane == 'behavior' else 1}, open non-code 0, fixed 0;", ledger)
                 open_code = ledger.split(f"### {fl.GROUP_OPEN_CODE}", 1)[1].split("\n### ", 1)[0]
                 self.assertIn("`t_m_find#1` (lane `", open_code)
                 self.assertIn(", round 2,", open_code)
@@ -659,6 +664,7 @@ class TestRetryBuildCards(unittest.TestCase):
             finding = {"rule": "checkout-flow.md", "kind": "code", "input": "step 2 of checkout-flow.md",
                        "observed": "checkout-flow.md", "expected": "checkout-flow.md passes"}
             seed_numbered([card("t_b1", "build", 0), card("t_beh", "behavior", 1)], {"t_beh": [run("reject", [finding])]})
+            mechanical_failure("t_b1")  # Behavior Check never drives a Retry: an independent reason carries it
             task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
             body = _bodies()[task_id]
             self.assertNotIn("checkout-flow", body)
@@ -1967,7 +1973,6 @@ class TestRetryEvidenceClassification(unittest.TestCase):
 
 # retry_evidence cases kept apart for this file's size cap; imported so this suite (the mutation-core one) runs them.
 from tests.findings_ledger_review_cases import (  # noqa: E402,F401
-    TestSpecialistStatusDeciders,
     TestRetryEvidenceEarlierSlot, TestRetryEvidencePanelVotes, TestRetryEvidenceReadBinding,
     TestRetryEvidenceRestrictedNames, TestRetryEvidenceSeverityProjection, TestRetryEvidenceUnorderableRuns,
 )

@@ -4,6 +4,7 @@ use, so no test module imports another's TestCase classes in a cycle."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from typing import Any, Optional
@@ -79,18 +80,20 @@ def _rostered(task: dict[str, Any]) -> Optional[dict[str, Any]]:
     return {"id": m[1], "role": m[2], "brief_sha256": m[3], "card_id": task["id"]} if m else None
 
 
+def _stamp(task: dict[str, Any], header: str) -> None:
+    """``task``'s header gains each line of ``header`` whose label it lacks."""
+    missing = "".join(line + "\n" for line in header.splitlines() if line.split("`")[0] not in task["body"])
+    task["body"] = task["body"].replace("## Factonio Card\n", "## Factonio Card\n" + missing, 1)
+
+
 def numbered(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]], *, unit: Optional[str] = "u1",
              pr: int = 7) -> list[dict[str, Any]]:
     """Give a board fixture the evidence a normal numbered producer records, in place: each Build Card its header
-    scope, each Verify Card its Change stamps at its newest run's head (else its Build's; else the Build's own
+    scope (a verified one also its Change at its round's head, `orchestrator.build.stamp_build_target`), each Verify Card its Change stamps at its newest run's head (else its Build's; else the Build's own
     ``N…`` head) and a link to the Build it verified (its parent, else the newest Build created before it), each
     specialist its roster entry, each verified Build without a run one completed run, and every Build and Verify
     report the Change's fields (explicit ones kept). Returns
     the `record_round` arguments: one round per Build naming its newest Cards."""
-    def stamp(task: dict[str, Any], header: str) -> None:
-        missing = "".join(line + "\n" for line in header.splitlines() if line.split("`")[0] not in task["body"])
-        task["body"] = task["body"].replace("## Factonio Card\n", "## Factonio Card\n" + missing, 1)
-
     def fill(cid: str, **extra: Any) -> None:
         for r in runs.get(cid, []):
             r["metadata"] = json.dumps({**change_fields(unit, pr), **extra, **json.loads(r["metadata"])})
@@ -101,12 +104,12 @@ def numbered(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]],
         kind, cid = _kind(task), task["id"]
         if kind == "build":
             builds[cid] = _head(runs.get(cid, [])) or str(len(builds) + 1) * 40
-            stamp(task, BUILD_HEADER)
+            _stamp(task, BUILD_HEADER)
         elif kind is not None and builds and runs.get(cid):
             build = next((p for p in task.get("parents") or () if p in builds), list(builds)[-1])
             task["parents"] = task.get("parents") or (build,)
             head = _head(runs[cid]) or builds[build]
-            stamp(task, verify_header(head, pr))
+            _stamp(task, verify_header(head, pr))
             got = rounds.setdefault(build, {"build": build, "unit": unit, "pr": pr, "head": head})
             if kind == "specialist" and (entry := _rostered(task)):
                 fill(cid, head_sha=head, reviewer_id=entry["id"], reason="found")
@@ -118,6 +121,8 @@ def numbered(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]],
     for build, head in builds.items():
         runs[build] = runs.get(build) or ([run()] if build in rounds else [])  # a verified Build reported its Change
         fill(build, head_sha=rounds[build]["head"] if build in rounds else head)
+    for task in (t for t in tasks if t["id"] in rounds):  # its numbered handoff stamped the Change it verified
+        _stamp(task, verify_header(rounds[task["id"]]["head"], pr))
     return list(rounds.values())
 
 
@@ -127,9 +132,41 @@ def seed_numbered(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, An
 
     rounds = numbered(tasks, runs, **kw)
     _seed(tasks, runs)
+    _stamp_prior_sources()
     for r in rounds:
         record_round(r["build"], r["head"], code=r.get("code"), behavior=r.get("behavior"), unit=r["unit"], pr=r["pr"],
                      specialists=r.get("specialists"))
+
+
+def _stamp_prior_sources() -> None:
+    """Each seeded Verify Card listing prior findings without a sources stamp gains the one its producer writes in the
+    same read (`verify_prior`, `rounds.prior_sources_stamp`): each id's source Card's newest run ended by then and its
+    stamped head."""
+    import os
+    import sqlite3
+
+    from factonio.verification import rounds as rd
+    from factonio.verification.panel_parts.stamps import card_header_block
+
+    with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+        bodies = dict(conn.execute("SELECT id, body FROM tasks"))
+        created = dict(conn.execute("SELECT id, created_at FROM tasks"))
+        for cid, body in bodies.items():
+            # the run each source Card had when this Card was created (its producer's read)
+            newest = dict(conn.execute("SELECT task_id, MAX(id) FROM task_runs WHERE ended_at <= ? GROUP BY task_id",
+                                       (created[cid],)))
+            listed = rd.parse_prior_findings_stamp(body)
+            if not listed or rd.PRIOR_SOURCES_LABEL in card_header_block(body):
+                continue
+            sources = {}
+            for fid in listed:
+                src = fid.split("#")[0]
+                head = re.search(r"- Expected HEAD SHA: `([0-9a-f]{40})`", card_header_block(bodies.get(src, "")))
+                sources[fid] = (str(newest.get(src)), head.group(1) if head else None)
+            stamp = rd.prior_sources_stamp(sources)
+            label = rd.PRIOR_FINDINGS_LABEL
+            line = next(x for x in body.splitlines() if x.startswith(label))
+            conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body.replace(line + "\n", line + "\n" + stamp, 1), cid))
 
 
 def mechanical_failure(build: str, *, unit: Optional[str] = "u1") -> str:

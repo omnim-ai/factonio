@@ -13,10 +13,9 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   verified (its **round**, `unit_rounds`) may set the finding ``open`` but never ``fixed``.
 - **Head**: the target stamp the Verify Card was created with, else its run's metadata (history: the earlier run's).
 - **Status** is exactly ``fixed`` or ``open`` (`_verify_status`; a receipt's: ``fixed`` once a later receipt passes); a
-  specialist's finding (either role) follows the same Card-order rule per reviewer, decided only by a valid result of
-  that reviewer on the same numbered target (`_valid_decider`) and, like an advisory, ``fixed`` only by an evidenced
-  ``fixed`` status: a specialist pass is never a fix (landing's required-review decision is `specialist_gate`'s).
-  A Card whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence; a stamped
+  specialist's finding (either role) stays ``open`` until the same reviewer, still required, records
+  a valid per-id status (`_specialist_status`): an advisory Card, a pass or an invalid report never votes, and nothing
+  decides without the shell's `rounds.binder` (landing's required-review decision is `specialist_gate`'s). A Card whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence; a stamped
   Card that does not list it decides nothing, so an earlier resolution stands. An unstamped (legacy) ``pass`` without
   a status, or legacy ``fixed`` status, fixes every finding but an **advisory** (`is_advisory`), which only that
   evidenced ``fixed`` status fixes: a pass is never itself a fix. Only a Card that saw the finding's own run decides,
@@ -26,7 +25,7 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   entry, a count or a repair), decides nothing and stays as history.
 - **Advisory:** a built-in lane's finding recorded explicitly as ``kind: code`` and ``severity: non-blocking``, or a
   finding of an advisory specialist's ``reject``. It may stay ``open`` beside a ``pass``, is listed apart from the
-  repairs a Retry owes and never counts toward them; whether it may drive a Retry is `retry_assessment.retry_eligibility`.
+  repairs a Retry owes and never counts toward them, and never drives a Retry (`retry_assessment.retry_eligibility`).
 - **Barrier** (`vocabulary.barrier_text`): an entry carries explicit text fields only (Behavior Check: ``rule``,
   ``input``, ``observed``, ``expected``; else ``rule``, ``severity`` (a `SEVERITIES` value, else unavailable),
   `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's ``cause``, ``regression`` and ``repro_detail``
@@ -59,13 +58,14 @@ from .panel_parts.stamps import card_header_block, parse_specialist_stamp
 from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
-from .rounds import (
-    board_order, full_sha as _full_sha, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, run_seen,
-    specialist_identity, stamped_run_seen, unit_rounds,
+from .rounds import (  # the prior-finding stamps live beside the rounds they bind (re-exported here)
+    FINDING_ID_PATTERN, FINDING_KINDS as FINDING_KINDS, PRIOR_FINDINGS_LABEL as PRIOR_FINDINGS_LABEL,
+    SEVERITIES as SEVERITIES, board_order, full_sha as _full_sha, parse_prior_findings_stamp as parse_prior_findings_stamp,
+    parse_prior_sources_stamp as parse_prior_sources_stamp, prior_findings_stamp as prior_findings_stamp,
+    prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds,
 )
 
 LEDGER_HEADING = "## Findings Ledger"
-FINDING_KINDS = ("code", "scenario", "verification")
 FINDING_STATUSES = ("fixed", "open")
 BEHAVIOR_SYMPTOMS = ("input", "observed", "expected")
 CODE_EVIDENCE = ("location", "issue", "repro", "attribution", "fix")
@@ -88,6 +88,7 @@ GROUP_OPEN_CODE = "Open: fix in this Change"
 GROUP_OPEN_NON_CODE = "Open: routed to a scenario or verification fix (change no code for these)"
 GROUP_OPEN_ADVISORY = "Open advisories: optional, no repair owed (they stay listed until a Verdict reports them fixed)"
 GROUP_FIXED = "Fixed in earlier rounds (keep fixed)"
+QUALIFYING_LABEL = "Qualifying findings (this Retry's reason; their repairs are listed below):"
 GROUP_HISTORY = "History: a reported id its Card's selected run does not record (no repair owed, never counted or decided)"
 NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or CLI flag that the Specification does "
                           "not ask for.")
@@ -185,7 +186,7 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
                     "target": (target := card_target_head(card.get("body"))),
                     "head_sha": target or _full_sha(meta.get("head_sha")),
                     "completed": str(card.get("status") or "").strip().lower() in _COMPLETED_STATUSES,
-                    "advisory": card_lane(card) is None, "decider": specialist_identity(card, meta, lane or "", target)})
+                    "advisory": card_lane(card) is None})
     return out
 
 
@@ -209,13 +210,6 @@ def _decides_after(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> boo
     """``verdict`` may report on ``source``'s findings: same lane, a later Card, outside ``source``'s panel."""
     return verdict["lane"] == source["lane"] and verdict["index"] > source["index"] \
         and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"])
-
-
-def _valid_decider(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
-    """Only for a specialist finding (either role): ``verdict`` decides its status only as a valid result of the same
-    reviewer on the same numbered target (`rounds.specialist_identity`)."""
-    return not source["lane"].startswith("specialist:") \
-        or source["decider"] is not None and verdict["decider"] == source["decider"]
 
 
 def _card_stamp(parse: Callable[[Any], Any], card: Mapping[str, Any]) -> Any:
@@ -280,8 +274,7 @@ def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequenc
     older decider. With none: ``open``."""
     def bound(v: Mapping[str, Any]) -> bool:
         return _seen(v, source, finding_id)[0] == "bound"
-    later = [v for v in verdicts
-             if v["completed"] and _decides_after(v, source) and _valid_decider(v, source) and bound(v)]
+    later = [v for v in verdicts if v["completed"] and _decides_after(v, source) and bound(v)]
     for decider in sorted(later, key=lambda v: v["index"], reverse=True):
         deciding = [v for v in verdicts if v["completed"] and v["lane"] == decider["lane"]
                     and v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
@@ -290,6 +283,28 @@ def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequenc
         if outcome == "open" or (outcome == "fixed" and len(voting) == len(deciding)
                                  and all(v["round"] >= source["round"] for v in deciding)):
             return outcome
+    return "open"
+
+
+def _specialist_status(finding_id: str, ordinal: int, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
+                       stamp: tuple[str, str], bind: Optional[Callable[..., Any]]) -> str:
+    """A specialist finding (either role) stays ``open`` until the newest valid per-id status of the same reviewer,
+    still required: a later completed Card of its lane that ``bind`` (`rounds.binder`) binds, like the finding's own
+    report, to a round of the same numbered Change (each at its own head), whose stamps list the id as ``stamp`` read
+    from the finding's run (`_seen`) and whose report records it once ``open`` or ``fixed`` with non-blank evidence.
+    An advisory Card, a pass alone or an invalid report votes in neither direction."""
+    origin = bind(source["card_id"], None, source["run"], ordinal, origin=True, required=False)[0] if bind else None
+    if bind is None or origin is None:
+        return "open"
+    later = [v for v in verdicts if v["completed"] and _decides_after(v, source)]
+    for v in sorted(later, key=lambda v: v["index"], reverse=True):
+        change, mine = bind(v["card_id"], None, v["run"], origin=True)[0], [
+            i for i in _prior_items(v["meta"]) if i.get("id") == finding_id]
+        if change is not None and change[:4] == origin[:4] and isinstance(v["prior"], dict) \
+                and v["prior"].get(finding_id) == stamp and isinstance(v["sources"], dict) \
+                and _seen(v, source, finding_id)[0] == "bound" and len(mine) == 1 and _nonblank(mine[0].get("evidence")) \
+                and mine[0].get("status") in FINDING_STATUSES:
+            return str(mine[0]["status"])
     return "open"
 
 
@@ -434,13 +449,14 @@ def _history(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
 
 
 def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], rounds: Mapping[str, int],
-                  restricted_names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
+                  restricted_names: Optional[Sequence[str]], bind: Optional[Callable[..., Any]]) -> list[dict[str, Any]]:
     lane, out = source["lane"], []
     siblings = cause_siblings(_findings(source["meta"])) if lane == "code" else {}  # one report's shared causes
+    stamp = ("code", "non-blocking" if source["advisory"] else "blocking")
     for n, item in enumerate(_findings(source["meta"]), start=1):
         fid = f"{source['card_id']}#{n}"
-        # A specialist's finding (either role) is no built-in advisory, yet like one only an evidenced fix closes it.
-        status = _verify_status(fid, source, verdicts, is_advisory(lane, item) or lane.startswith("specialist:"))
+        status = _specialist_status(fid, n, source, verdicts, stamp, bind) if lane.startswith("specialist:") \
+            else _verify_status(fid, source, verdicts, is_advisory(lane, item))
         where = {"card_id": source["card_id"], "run_id": source["run_id"], "ordinal": n}
         out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=source["head_sha"],
                           status=status, source=where, reports=_status_reports(fid, source, verdicts, restricted_names),
@@ -516,18 +532,19 @@ def _unit_rounds(tasks: Any, runs_by_task: Any, unit: Optional[str], advisory: b
 
 
 def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str],
-                          restricted_names: Optional[Sequence[str]] = ()) -> dict[str, Any]:
+                          restricted_names: Optional[Sequence[str]] = (), bind: Optional[Callable[..., Any]] = None
+                          ) -> dict[str, Any]:
     """``{unit, entries}``: one entry ``{id, lane, round, head_sha, kind, rule, status, details}`` per finding.
 
     ``tasks`` are the Workstream's cards in creation order, ``receipts`` its Mechanical Verification trail rows
     oldest first, ``restricted_names`` the basenames of its hidden scenario files (``None``: unknown). Entries list
     Verify Card findings in card order (an advisory specialist's only from a ``reject``), then receipt findings in
-    receipt order.
+    receipt order. ``bind`` (`rounds.binder` of the Unit's recorded rounds) is what lets a specialist finding be decided.
     """
     runs, cards, numbers = _unit_rounds(tasks, runs_by_task, unit, advisory=True)
     verdicts = _verdicts(cards, runs, numbers)
     entries = [e for source in verdicts if not source["advisory"] or source["verdict"] == "reject"
-               for e in _card_entries(source, verdicts, numbers, restricted_names)]
+               for e in _card_entries(source, verdicts, numbers, restricted_names, bind)]
     entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, numbers, restricted_names)
     return {"unit": unit, "entries": entries,
             "history": [h for source in verdicts for h in _history(source, verdicts, restricted_names)]}
@@ -663,22 +680,21 @@ def render_finding_evidence(ledger: Mapping[str, Any], snapshot: Optional[Mappin
 
 
 def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
-                           snapshot: Optional[Mapping[str, Any]] = None, optional: Sequence[str] = ()) -> str:
-    """The generated ``## Findings Ledger`` section of a Retry Build Card (counts line, then four groups, then the
-    `render_finding_evidence` of every entry); ``optional`` names the open advisories this Retry was requested for
-    (`retry_assessment.retry_eligibility`), still optional."""
+                           snapshot: Optional[Mapping[str, Any]] = None, qualifying: Sequence[str] = ()) -> str:
+    """The generated ``## Findings Ledger`` section of a Retry Build Card (counts line, the ``qualifying`` ids that
+    are this Retry's reason when any (`retry_assessment.retry_eligibility`), then four groups, then the
+    `render_finding_evidence` of every entry)."""
     groups = ledger_groups(ledger)
     counts = (f"Counts: open code {len(groups[GROUP_OPEN_CODE])}, open non-code {len(groups[GROUP_OPEN_NON_CODE])}, "
               f"fixed {len(groups[GROUP_FIXED])}; this is Retry {retry_number} of max_retries {max_retries}. "
               f"Open advisories (no repair owed): {len(groups[GROUP_OPEN_ADVISORY])}.")
-    chosen = (f" This Retry was requested for the open advisories {', '.join(f'`{i}`' for i in optional)}; fixing them "
-              "stays optional.") if optional else ""
+    chosen = f"{QUALIFYING_LABEL} {', '.join(f'`{i}`' for i in qualifying)}.\n" if qualifying else ""
     parts = [
         f"\n{LEDGER_HEADING}\n",
         "Generated by Factonio from the recorded Verdicts and Mechanical Verification receipts of this Unit.\n",
-        f"{counts}\n",
+        f"{counts}\n{chosen}",
         f"Resolve every `{GROUP_OPEN_CODE}` entry (each with a test or a stated proof) and keep every `Fixed` entry "
-        f"fixed. Open advisories are optional.{chosen} {NO_UNREQUESTED_SURFACE}\n",
+        f"fixed. Open advisories are optional. {NO_UNREQUESTED_SURFACE}\n",
     ]
     for title, entries in groups.items():
         body = "\n".join(render_entry(e) for e in entries) if entries else "none"
@@ -689,15 +705,11 @@ def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: int, max_
 # --- Verify Cards: Prior Findings and the Verify handoff ---------------------------------------------------------
 
 PRIOR_FINDINGS_HEADING = "## Prior Findings"
-PRIOR_FINDINGS_LABEL = "- Prior findings:"
 VERIFY_HANDOFF_PREFIX = "BLOCKED: kanban_complete verify handoff:"
 VERIFY_LANES = ("code", "behavior")
 LANE_VERDICTS = {"code": ("pass", "reject"), "behavior": ("pass", "reject", "inconclusive")}
 LANE_KINDS = {"code": ("code",), "behavior": FINDING_KINDS}
-SEVERITIES = ("blocking", "non-blocking")
-_FINDING_ID = r"[td]_[A-Za-z0-9_]+#[1-9][0-9]*"
-_FINDING_ID_RE = re.compile(_FINDING_ID)
-_PRIOR_STAMP_RE = re.compile(rf"`({_FINDING_ID})`=({'|'.join(FINDING_KINDS)})/({'|'.join(SEVERITIES)})")
+_FINDING_ID_RE = re.compile(FINDING_ID_PATTERN)
 
 
 def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> frozenset[str]:
@@ -763,34 +775,6 @@ def render_prior_line(entry: Mapping[str, Any]) -> str:
     head = entry["head_sha"][:12] if entry.get("head_sha") else "unknown"
     round_no = entry["round"] if entry.get("round") is not None else "unknown"
     return f"`{entry['id']}` (round {round_no}, head `{head}`, kind `{entry['kind']}`): {_prior_text(entry)}"
-
-
-def prior_findings_stamp(entries: Sequence[Mapping[str, Any]]) -> str:
-    """The Card header stamp the Verify handoff gate reads: every listed id with its kind and severity, or
-    ``none``."""
-    tokens = " ".join(f"`{e['id']}`={e['kind']}/{e['severity']}" for e in entries)
-    return f"{PRIOR_FINDINGS_LABEL} {tokens or 'none'}\n"
-
-
-def parse_prior_findings_stamp(body: Any) -> Optional[dict[str, tuple[str, str]]]:
-    """``{finding id: (kind, severity)}`` from the Card header's one ``- Prior findings:`` stamp (``{}`` for
-    ``none``); ``None`` without a stamp. A repeated or malformed stamp raises ``ValueError`` (the gate fails
-    closed)."""
-    stamps = [line.strip() for line in card_header_block(body).splitlines()
-              if line.strip().startswith(PRIOR_FINDINGS_LABEL)]
-    if not stamps:
-        return None
-    rest = stamps[0][len(PRIOR_FINDINGS_LABEL):].strip()
-    found = _PRIOR_STAMP_RE.findall(rest)
-    if len(stamps) > 1 or (rest != "none" and (not found or " ".join(f"`{i}`={k}/{s}" for i, k, s in found) != rest)) \
-            or len({i for i, _, _ in found}) != len(found):
-        raise ValueError("the Card's Prior findings stamp is malformed")
-    return {i: (k, s) for i, k, s in found}
-
-
-def parse_prior_sources_stamp(body: Any) -> Optional[dict[str, tuple[Optional[str], Optional[str]]]]:
-    """The Card header's `prior_sources_stamp` (`rounds.parse_prior_sources`): ``None`` without one."""
-    return parse_prior_sources(card_header_block(body))
 
 
 def render_prior_findings(entries: Sequence[Mapping[str, Any]]) -> str:

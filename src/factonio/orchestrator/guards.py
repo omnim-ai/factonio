@@ -11,6 +11,7 @@ from typing import Any, Mapping, Optional, Sequence
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.registries import resolve_repo_forge_id
+from ..foundation.validators import DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, validate_forge_host
 from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
@@ -26,7 +27,7 @@ from ..verification.panel import (
 from ..verification.findings_ledger import (
     build_findings_ledger, has_build_card, render_findings_ledger, unfinished_verify_cards,
 )
-from ..verification.rounds import ROUND_DECISION
+from ..verification.rounds import ROUND_DECISION, Evidence, binder
 from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, AmendmentStamps, promise_approved, retry_eligibility,
 )
@@ -205,20 +206,31 @@ def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit
     return {"board": board or current_board(), "repository": repository, "workstream": workstream, "unit": unit}
 
 
+def registered_scope(repo: Mapping[str, Any]) -> dict[str, Any]:
+    """The registry entry with its resolved ``forge`` and effective ``host`` (its own, else the forge's default host):
+    what every Change URL of Retry evidence must name (`rounds.binder`). An unknown forge or a malformed host names no
+    Change (both blank: every finding stays unbound)."""
+    try:
+        forge = resolve_repo_forge_id(repo)
+        host = validate_forge_host(repo["host"], "repos.host") if repo.get("host") is not None \
+            else {"github": DEFAULT_GITHUB_HOST, "gitlab": DEFAULT_GITLAB_HOST}.get(forge)
+    except ValueError:
+        forge, host = "", None
+    return {**repo, "forge": forge, "host": host}
+
+
 def unit_eligibility(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                      tasks: list[dict[str, Any]], runs: Mapping[str, Any], *,
                      restricted_names: Optional[Sequence[str]] = ()) -> tuple[dict[str, Any], dict[str, list[str]]]:
     """``(findings ledger, retry_assessment.retry_eligibility)`` of the Unit from the board's linked Cards, the
-    Mechanical Verification receipts and the Verify rounds, read-only."""
-    linked, rounds = linked_cards(board, tasks), verify_rounds(workstream, repo)
+    Mechanical Verification receipts and the Verify rounds, read-only: one binding (`rounds.binder`) decides both the
+    ledger's specialist status and the Retry reasons, so the Build, assessment and amendment agree."""
+    linked = linked_cards(board, tasks)
+    evidence = Evidence(linked, runs, verify_rounds(workstream, repo), registered_scope(repo), workstream, unit)
+    bound = binder(evidence)
     ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit,
-                                   restricted_names=restricted_names)
-    try:
-        registered = {**repo, "forge": resolve_repo_forge_id(repo)}
-    except ValueError:  # an unknown forge names no Change: every finding stays unbound
-        registered = {**repo, "forge": ""}
-    return ledger, retry_eligibility(ledger, tasks=linked, runs=runs, rounds=rounds, repo=registered,
-                                     workstream=workstream, unit=unit)
+                                   restricted_names=restricted_names, bind=bound)
+    return ledger, retry_eligibility(ledger, evidence, bound)
 
 
 def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
@@ -228,7 +240,7 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
 
     A Retry is any Build after an earlier Build Card of the Unit (archived or not), whatever Retry budget that Card's runs
     spent. Refuses (``ValueError``) while any Verify Card of the Unit is unfinished, so a Retry starts from complete
-    rounds. It names the open advisories `retry_eligibility` admits as this Retry's reason, still optional.
+    rounds. It names the findings `retry_eligibility` qualifies as this Retry's reason apart from the repairs owed.
     """
     if not has_build_card(tasks, unit):
         return ""
@@ -242,30 +254,34 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
                                         restricted_names=restricted_scenario_names(workstream))
     return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries,
                                   snapshot=ledger_snapshot(board, str(repo["repo"]), workstream, unit),
-                                  optional=eligible["optional"])
+                                  qualifying=eligible["reasons"])
 
 
 def guard_non_code_only(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                         tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> None:
     """Refuse (``ValueError``) a Retry Build while the Unit's complete ledger holds open non-code findings and gives no
-    reason for a Build (`retry_eligibility`: no open code finding, no bound advisory): a Build cannot fix them, so
-    they never spend a Retry. Runs before the Retry limit, so the refusal spawns no assessment either; with an
-    unfinished Verify Card the later guards refuse instead."""
+    reason for a Build (`retry_eligibility`): a Build cannot fix them, so they never spend a Retry. Runs before the
+    Retry limit, so the refusal spawns no assessment either; with an unfinished Verify Card the later guards refuse
+    instead."""
     if not has_build_card(tasks, unit) or unfinished_verify_cards(tasks, unit):
         return
     eligible = unit_eligibility(workstream, board, repo, unit, tasks, runs)[1]
     ids = eligible["non_code_only"]
     if ids:
         raise ValueError(
-            f"{unit_label(unit)}: open findings {', '.join(ids)} are scenario or verification findings and no open "
-            "code finding of the Unit's reviewed Change gives a Build a reason; they go to a scenario fix or a "
-            f"verification fix, never a Build Retry.{local_target_note(eligible['local_target'])} No Build Card was "
-            "created."
+            f"{unit_label(unit)}: open findings {', '.join(ids)} are scenario or verification findings and no "
+            f"qualifying finding of the Unit's reviewed Change gives a Build a reason ({QUALIFYING}); they go to a "
+            f"scenario fix or a verification fix, never a Build Retry.{local_target_note(eligible['local_target'])} "
+            "No Build Card was created."
         )
 
 
+QUALIFYING = ("only a required specialist's rejection or a Code Check rejection with an open blocking code finding "
+              "does")
+
+
 def local_target_note(ids: Sequence[str]) -> str:
-    """Why open advisories ``ids`` (`retry_eligibility`'s ``local_target``) give no reason (``""`` for none)."""
+    """Why findings ``ids`` (`retry_eligibility`'s ``local_target``) give no reason (``""`` for none)."""
     return (f" {', '.join(ids)} concern a local branch target: a finding drives a Retry only on a numbered Change (a "
             "Pull Request at one full head), never an unpublished branch, even once published." if ids else "")
 

@@ -1,11 +1,14 @@
-"""Retry eligibility pure-core cases (#651, owner decision `d_61e8b5e4f4d1`): a finding drives a Retry only when every
-source names one numbered Change at one full head on its own; first panel member aliases, selected-run validation,
-board links, local targets, admission and specialist status, with the bound-round fixtures they share.
+"""Retry eligibility pure-core cases (#651, owner decisions `d_61e8b5e4f4d1` and `d_670f1fb5f865`): only a required
+specialist's rejection or a Code Check rejection with an open blocking code finding (fresh, or an earlier blocker it
+validly reports still open) qualifies, and only when every source names one numbered Change at one full head on its
+own; advice, an advisory specialist and Behavior Check never do. Specialist status changes only through the same
+required reviewer's valid per-id report. First panel member aliases, selected-run validation, board links, local
+targets, admission, prior-open stamps and the Build header stamps, with the bound-round fixtures they share.
 
-Not a ``test_*`` module: `tests.test_retry_limit` (the `mutation-core` suite of `retry_assessment.py`, among its pure
-cases) and `tests.test_findings_ledger` (that of `rounds.py`) import `TestRetryEligibilityBinding` so the full suite
-and each mutation run execute it; `tests.test_retry_eligibility` holds the public-tool spawns, the focused
-`TestNumberedRetry` targets (each running one of the ``assert_*`` matrices below) and negative controls.
+Not a ``test_*`` module: `tests.test_retry_limit` (the `mutation-core` suite of `retry_assessment.py`) and
+`tests.test_findings_ledger` (that of `rounds.py` and `findings_ledger.py`) import `TestRetryEligibilityBinding` so
+the full suite and each mutation run execute it; `tests.test_retry_eligibility` holds the public-tool spawns, the
+focused `TestNumberedRetry` targets (each running one of the ``assert_*`` matrices below) and negative controls.
 """
 
 from __future__ import annotations
@@ -21,57 +24,67 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.verification import findings_ledger as fl, retry_assessment as ra, rounds  # noqa: E402  (sys.path set)
-from tests._ledger_fixtures import REPO, SHA1, SHA2, SHA3, SPECIALIST, WS, card, run  # noqa: E402
+from tests._ledger_fixtures import REPO, SHA1, SHA2, SHA3, SHA4, SPECIALIST, WS, card, run  # noqa: E402
 
+BLOCKER = {"rule": "bound", "kind": "code", "severity": "blocking", "issue": "the bound is checked after use"}
 ADVICE = {"rule": "advice", "kind": "code", "severity": "non-blocking", "issue": "could be tidier"}
-BEHAVIOR_ADVICE = {"rule": "b", "kind": "code", "severity": "non-blocking", "input": "i", "observed": "o", "expected": "e"}
+BEHAVIOR_BLOCKER = {"rule": "b", "kind": "code", "severity": "blocking", "input": "i", "observed": "o", "expected": "e"}
 Round = tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]]]
 
-SLUG = {"slug": "svc", "repo": REPO, "forge": "github"}  # the registry entry, its forge resolved by the shell
+# The registry entry, its forge and effective host resolved by the shell (`guards.registered_scope`).
+SLUG = {"slug": "svc", "repo": REPO, "forge": "github", "host": "github.com"}
 # What every report of Change 7 states beside its full head (the producers ask each Card for exactly these).
 CHANGE = {"repo": REPO, "pr_number": 7, "workstream": WS, "unit": "u1"}
-BUILD = f"- Repository: `{REPO}` (`/x`)\n- Workstream: `{WS}`\n"
-HEADER = f"- Repository: `{REPO}` (`/x`)\n- Pull Request: `{REPO}#7`\n- Expected HEAD SHA: `{SHA2}`\n- Workstream: `{WS}`\n"
+
+
+def header(head: str, pr: int = 7) -> str:
+    """A Build or Verify Card's trusted target stamps for Change ``pr`` at ``head`` (a Build's: its numbered handoff,
+    `orchestrator.build.stamp_build_target`)."""
+    return (f"- Repository: `{REPO}` (`/x`)\n- Pull Request: `{REPO}#{pr}`\n- Expected HEAD SHA: `{head}`\n"
+            f"- Workstream: `{WS}`\n")
+
+
+HEADER = header(SHA2)
 SEC = {"verdict": "reject", "reviewer_id": "sec", "head_sha": SHA2, "reason": "unsafe", "findings": ["leak"], **CHANGE}
-NONE_OPEN: dict[str, list[str]] = {"owed": [], "reasons": [], "optional": [], "non_code_only": [], "advice_only": [],
-                                   "unbound": [], "local_target": []}
+NONE_OPEN: dict[str, list[str]] = {"owed": [], "reasons": [], "non_code_only": [], "ineligible": [],
+                                   "local_target": []}
 UNRELATED_LOCAL = {"branch": "other-change", "base_branch": "other-base"}
 PULL = "https://github.com/" + REPO + "/pull/{}"
-OTHER_WS, LANES = "other-workstream", ("t_c2", "t_h2", "t_s2")
+OTHER_WS, LANES = "other-workstream", ("t_c2", "t_s2")
 LOCAL = (f"- Repository: `{REPO}` (`/x`)\n- Local branch target: `feat` (base=`main`, head=`{SHA2}`)\n"
          f"- Expected HEAD SHA: `{SHA2}`\n- Workstream: `{WS}`\n")
 
 
-def admitted(optional: tuple[str, ...] = (), owed: tuple[str, ...] = ()) -> dict[str, list[str]]:
-    """The eligibility of a request whose ``owed`` findings and ``optional`` advisories are all bound reasons."""
-    return {**NONE_OPEN, "owed": list(owed), "optional": list(optional), "reasons": [*owed, *optional]}
+def admitted(*reasons: str, owed: Optional[tuple[str, ...]] = None) -> dict[str, list[str]]:
+    """The eligibility of a request whose ``reasons`` qualify (each a repair owed unless ``owed`` says otherwise)."""
+    return {**NONE_OPEN, "owed": list(reasons if owed is None else owed), "reasons": list(reasons)}
 
 
-def unbound(fid: str, *, owed: bool = False, local: bool = False) -> dict[str, list[str]]:
-    """The eligibility of a request whose only open finding ``fid`` is unbound (``owed``: a repair; else advice)."""
-    return {**NONE_OPEN, **({"owed": [fid], "unbound": [fid]} if owed else {"advice_only": [fid]}),
-            "local_target": [fid] if local else []}
+def refused(*ids: str, owed: tuple[str, ...] = (), local: tuple[str, ...] = ()) -> dict[str, list[str]]:
+    """The eligibility of a request whose open findings ``ids`` give no reason (``owed`` of them repairs)."""
+    return {**NONE_OPEN, "owed": list(owed), "ineligible": list(ids), "local_target": list(local)}
 
 
-def bound_round(advisory: Optional[dict[str, Any]] = ADVICE, *, specialist: Optional[dict[str, Any]] = None,
+def bound_round(code: Optional[dict[str, Any]] = BLOCKER, *, verdict: str = "reject",
+                specialist: Optional[dict[str, Any]] = None, role: str = "required",
                 behavior: tuple[str, list[Any]] = ("pass", [])) -> Round:
     """``(tasks, runs, spawn_verify rows)``: Build ``t_b2`` of Change 7 at ``SHA2`` verified by the one recorded round
-    of Code Check ``t_c2`` (passing with ``advisory``), Behavior Check ``t_h2`` and advisory reviewer ``sec``'s Card
-    ``t_s2`` (``specialist``: its completion; ``None``: no reviewer), each linked to ``t_b2``. Every source states
-    Change 7 completely on its own (a Build header its scope: it is written before its Change exists)."""
-    extra = (("t_s2", "specialist", 5, SPECIALIST.format(role="advisory")),) if specialist else ()
-    tasks = [card("t_b1", "build", 0, header=BUILD), card("t_c1", "code", 1, header=HEADER.replace(SHA2, SHA1)),
-             card("t_b2", "build", 2, header=BUILD), *(card(cid, kind, n, header=HEADER + more) for cid, kind, n, more in (
+    of Code Check ``t_c2`` (``verdict`` with ``code``), Behavior Check ``t_h2`` and reviewer ``sec``'s (``role``)
+    Card ``t_s2`` (``specialist``: its completion; ``None``: no reviewer), each linked to ``t_b2``. Every source
+    states Change 7 completely on its own, the Build header too (its numbered handoff)."""
+    extra = (("t_s2", "specialist", 5, SPECIALIST.format(role=role)),) if specialist else ()
+    tasks = [card("t_b1", "build", 0, header=header(SHA1)), card("t_c1", "code", 1, header=header(SHA1)),
+             card("t_b2", "build", 2, header=HEADER), *(card(cid, kind, n, header=HEADER + more) for cid, kind, n, more in (
                  ("t_c2", "code", 3, ""), ("t_h2", "behavior", 4, ""), *extra))]
     for t in tasks[3:]:
         t["parents"] = ("t_b2",)
     runs = {"t_b1": [run(head_sha=SHA1, **CHANGE)], "t_b2": [run(head_sha=SHA2, **CHANGE)],
             "t_c1": [run("pass", [], head_sha=SHA1, **CHANGE)],
-            "t_c2": [run("pass", [advisory] if advisory else [], head_sha=SHA2, **CHANGE)],
+            "t_c2": [run(verdict, [code] if code else [], head_sha=SHA2, **CHANGE)],
             "t_h2": [run(*behavior, head_sha=SHA2, **CHANGE)], **({"t_s2": [run(**specialist)]} if specialist else {})}
     runs = {cid: [{**r, "id": n} for r in rs] for n, (cid, rs) in enumerate(runs.items(), start=1)}
     roster = {"schema_version": 1, "policy_revision": None, "base_branch": "main", "reviewers": [
-        {"id": "sec", "role": "advisory", "brief_sha256": "a" * 64, "card_id": "t_s2"}]}
+        {"id": "sec", "role": role, "brief_sha256": "a" * 64, "card_id": "t_s2"}]}
     evidence = {"pr_number": 7, "target_mode": "pr", "branch": None, "base_branch": None, "head_sha": SHA2,
                 "unit": "u1", "verify_code_task_id": "t_c2", "verify_behavior_task_id": "t_h2",
                 **({"specialists": roster} if specialist else {})}
@@ -79,14 +92,27 @@ def bound_round(advisory: Optional[dict[str, Any]] = ADVICE, *, specialist: Opti
                           "workstream": WS, "evidence": evidence}]
 
 
-def eligible(tasks: list[dict[str, Any]], runs: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, list[str]]:
-    ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
-    return ra.retry_eligibility(ledger, tasks=tasks, runs=runs, rounds=rows, repo=SLUG, workstream=WS, unit="u1")
+def evidence_of(tasks: list[Any], runs: dict[str, Any], rows: list[Any], **over: Any) -> rounds.Evidence:
+    args: dict[str, Any] = {"repo": SLUG, "workstream": WS, "unit": "u1", **over}
+    return rounds.Evidence(tasks, runs, rows, args["repo"], args["workstream"], args["unit"])
 
 
-def ledger_of(tasks: list[Any], runs: dict[str, Any], _rows: Any = None) -> dict[str, tuple[str, str]]:
-    """Each ledger entry's ``(status, severity)``; the ledger reads no Trail round (``_rows`` is ignored)."""
-    return {e["id"]: (e["status"], e["severity"]) for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}
+def ledger(tasks: list[Any], runs: dict[str, Any], rows: list[Any], **over: Any) -> dict[str, Any]:
+    """The Unit's ledger built with the binding of its recorded ``rows`` (`rounds.binder`), as the shell builds it."""
+    bound = rounds.binder(evidence_of(tasks, runs, rows, **over))
+    return fl.build_findings_ledger(tasks, runs, [], unit="u1", bind=bound)
+
+
+def eligible(tasks: list[dict[str, Any]], runs: dict[str, Any], rows: list[dict[str, Any]], **over: Any
+             ) -> dict[str, list[str]]:
+    ev = evidence_of(tasks, runs, rows, **over)
+    bound = rounds.binder(ev)
+    return ra.retry_eligibility(fl.build_findings_ledger(tasks, runs, [], unit="u1", bind=bound), ev, bound)
+
+
+def ledger_of(tasks: list[Any], runs: dict[str, Any], rows: list[Any]) -> dict[str, tuple[str, str]]:
+    """Each ledger entry's ``(status, severity)``."""
+    return {e["id"]: (e["status"], e["severity"]) for e in ledger(tasks, runs, rows)["entries"]}
 
 
 def _evidence(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -105,15 +131,20 @@ def set_report(runs: dict[str, Any], cid: str, **meta: Any) -> None:
 
 def panel(on: str, finding: dict[str, Any]) -> Callable[[list[Any], dict[str, Any], list[Any]], None]:
     """Make `bound_round`'s round the two-member high-rigor panel `spawn_panel_verify` records (member 0: ``t_c2`` /
-    ``t_h2``, also at the top level; member 1: ``t_c3`` / ``t_h3``) with ``finding`` on Card ``on``'s report."""
+    ``t_h2``, also at the top level; member 1: ``t_c3`` / ``t_h3``) with ``finding`` on Card ``on``'s rejection."""
     from factonio.orchestrator.verify import LANE_ID_KEYS, LANE_MODEL_KEYS, blackbox_fields
     from factonio.orchestrator.verify_cards import verify_models, verify_task_ids
 
+    def tag(vendor: str) -> str:
+        return f"- Verification panel: `vp_x` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n"
+
     def change(tasks: list[Any], runs: dict[str, Any], rows: list[Any]) -> None:
+        for cid in ("t_c2", "t_h2"):
+            edit_header(by_id(tasks, cid), lambda h: h + tag("openai"))
         for cid, kind, n in (("t_c3", "code", 6), ("t_h3", "behavior", 7)):
-            tasks.append({**card(cid, kind, n, header=HEADER), "parents": ("t_b2",)})
+            tasks.append({**card(cid, kind, n, header=HEADER + tag("anthropic")), "parents": ("t_b2",)})
             runs[cid] = [{**run("pass", [], head_sha=SHA2, **CHANGE), "id": 20 + n}]
-        set_report(runs, on, verdict="pass", findings=[finding])
+        set_report(runs, on, verdict="reject", findings=[finding])
         lanes = [{"vendor": v, "label": v, **verify_task_ids(c, h), **verify_models("m", "m")}
                  for v, c, h in (("openai", "t_c2", "t_h2"), ("anthropic", "t_c3", "t_h3"))]
         _evidence(rows).update({**verify_task_ids("t_c2", "t_h2"), **verify_models("m", "m"),
@@ -127,78 +158,81 @@ def panel(on: str, finding: dict[str, Any]) -> Callable[[list[Any], dict[str, An
 def edit_header(task: dict[str, Any], edit: Callable[[str], str]) -> None:
     """Apply ``edit`` to the trusted header (between the Card heading and ``## Unit``) of ``task``."""
     head, _, rest = task["body"].partition("\n## Unit\n")
-    title, _, header = head.partition("\n")
-    task["body"] = f"{title}\n{edit(header + chr(10))}\n## Unit\n{rest}"
+    title, _, block = head.partition("\n")
+    task["body"] = f"{title}\n{edit(block + chr(10))}\n## Unit\n{rest}"
 
 
-def lane_round(cid: str, *, local: bool = False) -> Round:
-    """`bound_round` whose only finding is on ``cid`` (``t_c2`` / ``t_h2`` advice, ``t_s2`` an advisory rejection);
-    ``local``: the same evidence on local branch ``feat`` (base ``main``) at ``SHA2`` (Build, round and every Verify
-    Card header and report)."""
-    tasks, runs, rows = bound_round(ADVICE if cid == "t_c2" else None, specialist=SEC if cid == "t_s2" else None,
-                                    behavior=("pass", [BEHAVIOR_ADVICE] if cid == "t_h2" else []))
+def lane_round(cid: str, *, local: bool = False, finding: Optional[dict[str, Any]] = None,
+               role: str = "required") -> Round:
+    """`bound_round` whose only finding is on ``cid``: a Code Check ``t_c2`` rejection (``finding``, default a
+    blocker), a Behavior Check ``t_h2`` rejection (default a blocking code finding) or reviewer ``sec``'s (``role``)
+    ``t_s2`` rejection; ``local``: the same evidence on local branch ``feat`` (base ``main``) at ``SHA2`` (Build,
+    round and every Verify Card header and report)."""
+    tasks, runs, rows = bound_round((finding or BLOCKER) if cid == "t_c2" else None,
+                                    specialist=SEC if cid == "t_s2" else None, role=role,
+                                    behavior=("reject", [finding or BEHAVIOR_BLOCKER]) if cid == "t_h2" else ("pass", []))
     if local:
         for t in tasks:
             t["body"] = t["body"].replace(HEADER, LOCAL)
-        for c in ("t_b2", *LANES):
+        for c in ("t_b2", "t_c2", "t_h2", "t_s2"):
             if c in runs:
                 set_report(runs, c, pr_number=None, branch="feat", base_branch="main")
         _evidence(rows).update(target_mode="local", pr_number=None, branch="feat", base_branch="main")
     return tasks, runs, rows
 
 
+def stamp_prior(task: dict[str, Any], fid: str, kind_severity: str, source: str, head: str) -> None:
+    """``task``'s trusted header lists prior finding ``fid`` (``kind/severity``) read from run ``source`` at ``head``."""
+    edit_header(task, lambda h: h + f"- Prior findings: `{fid}`={kind_severity}\n"
+                + f"- Prior finding sources: `{fid}`=`{source}`@`{head}`\n")
+
+
 def prior_round(cid: str, *, local: bool = False) -> Round:
-    """`lane_round` with no finding of its own: Card ``cid`` (``t_c2`` / ``t_h2``) reports its earlier same-lane Card's
-    (``t_c1`` / ``t_h1``, of Change 7 at ``SHA1``, linked to Build ``t_b1`` and listed by that Build's own recorded
-    round ``d_r0``, the last row) finding still open."""
+    """`lane_round` with no finding of its own: Card ``cid`` (``t_c2`` / ``t_h2``) rejects reporting its earlier
+    same-lane Card's (``t_c1`` / ``t_h1``, of Change 7 at ``SHA1``, linked to Build ``t_b1`` and listed by that Build's
+    own recorded round ``d_r0``, the last row) blocking finding still open, its stamps naming that id and run."""
     tasks, runs, rows = lane_round("", local=local)
-    old, finding = ("t_c1", ADVICE) if cid == "t_c2" else ("t_h1", BEHAVIOR_ADVICE)
+    old, finding = ("t_c1", BLOCKER) if cid == "t_c2" else ("t_h1", BEHAVIOR_BLOCKER)
     if old == "t_h1":
-        tasks.insert(2, card("t_h1", "behavior", 1, header=HEADER.replace(SHA2, SHA1)))
+        tasks.insert(2, card("t_h1", "behavior", 1, header=header(SHA1)))
     by_id(tasks, old)["parents"] = ("t_b1",)
-    runs[old] = [{**run("pass", [finding], head_sha=SHA1, **CHANGE), "id": 90}]
-    edit_header(by_id(tasks, cid), lambda h: h + f"- Prior findings: `{old}#1`=code/non-blocking\n")
-    set_report(runs, cid, prior_findings=[{"id": f"{old}#1", "status": "open", "evidence": "ran it"}])
+    runs[old] = [{**run("reject", [finding], head_sha=SHA1, **CHANGE), "id": 90}]
+    stamp_prior(by_id(tasks, cid), f"{old}#1", "code/blocking", "90", SHA1)
+    set_report(runs, cid, verdict="reject", prior_findings=[{"id": f"{old}#1", "status": "open", "evidence": "ran it"}])
     key = "verify_code_task_id" if old == "t_c1" else "verify_behavior_task_id"
     rows.append({**rows[0], "id": "d_r0", "card_id": "t_b1", "evidence": {
         **{k: v for k, v in _evidence(rows).items() if not k.startswith("verify_")}, "head_sha": SHA1, key: old}})
     return tasks, runs, rows
 
 
-# ``(path, fixture, the finding it may bind)``: the Code, Behavior and advisory specialist sources and both built-in
-# prior-open reports.
+# ``(path, fixture, the finding it may qualify)``: the qualifying sources, then negative controls with the same
+# complete evidence that never qualify (Behavior Check, advice, an advisory specialist, a Behavior prior-open report).
 IDENTITY_PATHS: dict[str, tuple[str, Callable[..., Round], str]] = {
-    "code": ("t_c2", lane_round, "t_c2#1"), "behavior": ("t_h2", lane_round, "t_h2#1"),
-    "specialist": ("t_s2", lane_round, "t_s2#1"), "prior-open code": ("t_c2", prior_round, "t_c1#1"),
-    "prior-open behavior": ("t_h2", prior_round, "t_h1#1")}
+    "code": ("t_c2", lane_round, "t_c2#1"), "specialist": ("t_s2", lane_round, "t_s2#1"),
+    "prior-open code": ("t_c2", prior_round, "t_c1#1")}
+CONTROLS: dict[str, tuple[Callable[[], Round], str, tuple[str, ...]]] = {
+    "Behavior Check blocker": (lambda: lane_round("t_h2"), "t_h2#1", ("t_h2#1",)),
+    "Behavior Check prior-open blocker": (lambda: prior_round("t_h2"), "t_h1#1", ("t_h1#1",)),
+    "Code Check advice on a rejection": (lambda: lane_round("t_c2", finding=ADVICE), "t_c2#1", ()),
+    "Code Check advice on a pass": (lambda: bound_round(ADVICE, verdict="pass"), "t_c2#1", ()),
+    "a blocking code finding on a Code Check pass": (lambda: bound_round(BLOCKER, verdict="pass"), "t_c2#1", ("t_c2#1",)),
+    "an advisory specialist rejection": (lambda: lane_round("t_s2", role="advisory"), "t_s2#1", ())}
 
 
-def superseded(role: str, decider: str = "advisory", **over: Any) -> Round:
-    """`bound_round` whose reviewer ``sec`` (``role``) rejects on ``t_s2`` (round ``d_r1``), then passes as
-    ``decider`` on ``t_s3`` at ``SHA3`` of the same Change, rostered by round ``d_r2`` of Build ``t_b3``: ``over``
-    edits ``t_s3``'s ``result`` or Build ``t_b3``'s ``build`` report."""
-    tasks, runs, rows = bound_round(None, specialist=SEC)
-    tasks[-1]["body"] = tasks[-1]["body"].replace(SPECIALIST.format(role="advisory"), SPECIALIST.format(role=role))
-    _evidence(rows)["specialists"]["reviewers"][0]["role"] = role
-    tasks += [card("t_b3", "build", 8, header=BUILD),
-              {**card("t_s3", "specialist", 9, header=HEADER.replace(SHA2, SHA3) + SPECIALIST.format(role=decider)),
-               "parents": ("t_b3",)}]
-    result = {"verdict": "pass", "reviewer_id": "sec", "head_sha": SHA3, "reason": "fixed", "findings": [], **CHANGE,
-              **over.get("result", {})}
-    runs.update(t_b3=[{**run(**{"head_sha": SHA3, **CHANGE, **over.get("build", {})}), "id": 30}],
-                t_s3=[{**run(**result), "id": 31}])
-    reviewer = {"id": "sec", "role": decider, "brief_sha256": "a" * 64, "card_id": "t_s3"}
-    rows.append({"id": "d_r2", "decision": "spawn_verify", "repo_slug": "svc", "card_id": "t_b3", "workstream": WS,
-                 "evidence": {**_evidence(rows), "head_sha": SHA3, "verify_code_task_id": None,
-                              "verify_behavior_task_id": None,
-                              "specialists": {**_evidence(rows)["specialists"], "reviewers": [reviewer]}}})
-    return tasks, runs, rows
+def reasons_after(path: str, edit: Optional[Callable[[Round], None]] = None, *, local: bool = False,
+                  **over: Any) -> list[str]:
+    cid, fixture, _ = IDENTITY_PATHS[path]
+    found = fixture(cid, local=local)
+    if edit is not None:
+        edit(found)
+    return eligible(*found, **over)["reasons"]
 
 
-def mark_prior(tasks: list[Any], runs: dict[str, Any], cid: str, fid: str, severity: str, status: str) -> None:
-    """Card ``cid``'s header stamps prior finding ``fid`` and its report records ``status`` for it with evidence."""
-    edit_header(by_id(tasks, cid), lambda h: h + f"- Prior findings: `{fid}`=code/{severity}\n")
-    set_report(runs, cid, prior_findings=[{"id": fid, "status": status, "evidence": "Reproduced the original case"}])
+def assert_controls(tc: unittest.TestCase) -> None:
+    """Complete evidence on a non-qualifying source never authorizes a Retry; a blocker stays owed."""
+    for name, (make, fid, owed) in CONTROLS.items():
+        with tc.subTest(control=name):
+            tc.assertEqual(eligible(*make()), refused(fid, owed=owed))
 
 
 # --- One numbered Change across every source (`rounds.numbered_change`) -------------------------------------------
@@ -213,10 +247,10 @@ _HEADER_LINES: dict[str, Callable[[Any], str]] = {
     "unit": lambda v: f"- Unit: `{v}`", "change": lambda v: f"- Pull Request: `{REPO}#{v}`",
     "head": lambda v: f"- Expected HEAD SHA: `{v}`"}
 # The values each source must state itself (`rounds.card_sources`, `rounds.round_claims`: the round's Repository is
-# its registered slug's); a source may also declare the others (a Build header's Pull Request, a round's ``repo``),
-# which must then agree.
+# its registered slug's); a round may also declare its ``repo``, which must then agree. A Build header states all of
+# them: a legacy one missing its Pull Request or head stamp binds nothing.
 REQUIRED: dict[str, tuple[str, ...]] = {
-    "round": ("workstream", "unit", "change", "head"), "Build header": ("repo", "workstream", "unit"),
+    "round": ("workstream", "unit", "change", "head"), "Build header": rounds.NUMBERED,
     "Build report": rounds.NUMBERED, "source header": rounds.NUMBERED, "source report": rounds.NUMBERED}
 
 
@@ -249,26 +283,31 @@ IDENTITY_SOURCES: dict[str, Callable[[Round, str, str, Any], None]] = {
     "source report": lambda r, cid, dim, value: set_report(r[1], cid, **{_REPORT_KEYS[dim]: value}),
 }
 # Alternate representations a report or a round may add, ``(fields, binds)``: each must name this Change of this
-# Repository on its forge.
+# Repository on its forge and host.
 ALTERNATES: dict[str, tuple[dict[str, Any], bool]] = {
     "its own Change's URL": ({"published_pr": PULL.format(7)}, True),
     "another Change's URL": ({"published_pr": PULL.format(8)}, False),
     "another Repository's URL": ({"pr_url": "https://github.com/acme/other/pull/7"}, False),
     "another forge's URL": ({"pr_url": "https://gitlab.com/acme/svc/-/merge_requests/7"}, False),
-    "another forge": ({"forge": "gitlab"}, False), "a malformed URL": ({"pr_url": "not a url"}, False),
+    "another host's URL": ({"published_pr": "https://ghe.example.com/acme/svc/pull/7"}, False),
+    "another forge": ({"forge": "gitlab"}, False), "another host": ({"host": "ghe.example.com"}, False),
+    "its own host": ({"host": "github.com"}, True), "a malformed URL": ({"pr_url": "not a url"}, False),
     "a malformed Change": ({"pr_number": "7"}, False), "Change 0": ({"pr_number": 0}, False),
     "a short head": ({"head_sha": SHA2[:12]}, False), "a blank Workstream": ({"workstream": " "}, False),
     "a NUL in the Unit": ({"unit": "u1\x00"}, False)}
 REPORT_MODES: dict[str, tuple[dict[str, Any], bool]] = {"pr mode": ({"target_mode": "pr"}, True),
                                                          "another mode": ({"target_mode": "bogus"}, False)}
-
-
-def optional_after(path: str, edit: Optional[Callable[[Round], None]] = None, *, local: bool = False) -> list[str]:
-    cid, fixture, _ = IDENTITY_PATHS[path]
-    found = fixture(cid, local=local)
-    if edit is not None:
-        edit(found)
-    return eligible(*found)["optional"]
+# The request's registered scope (`guards.registered_scope`), ``(over, binds)``.
+REQUESTS: dict[str, tuple[dict[str, Any], bool]] = {
+    "another Workstream": ({"workstream": OTHER_WS}, False), "the implicit Unit": ({"unit": None}, False),
+    "an unresolved forge": ({"repo": {**SLUG, "forge": ""}}, False), "no host": ({"repo": {**SLUG, "host": None}}, False),
+    "a self-hosted registry entry": ({"repo": {**SLUG, "host": "ghe.example.com"}}, True),
+    "a self-hosted GitLab entry": ({"repo": {**SLUG, "forge": "gitlab", "host": "gitlab.internal"}}, True)}
+GHE_PULL = "https://ghe.example.com/acme/svc/pull/7"
+# Each self-hosted request's own Change URL, then the same path and number on the forge's public host (t_9f9c74f9).
+SELF_HOSTED = {"a self-hosted registry entry": (GHE_PULL, PULL.format(7)),
+               "a self-hosted GitLab entry": ("https://gitlab.internal/acme/svc/-/merge_requests/7",
+                                              "https://gitlab.com/acme/svc/-/merge_requests/7")}
 
 
 def _alternate(where: str, meta: dict[str, Any]) -> Callable[[Round], None]:
@@ -281,45 +320,57 @@ def _alternate(where: str, meta: dict[str, Any]) -> Callable[[Round], None]:
 
 
 def assert_complete_evidence(tc: unittest.TestCase) -> None:
-    """Every path binds with complete evidence; deleting a value one source must state, or stating another value of
-    any dimension (or an alternate representation of another Change) in one source, binds nothing (every source x
-    dimension x path, one change at a time: no source fills another's gap)."""
+    """Every qualifying path binds with complete evidence; deleting a value one source must state, or stating another
+    value of any dimension (or an alternate representation of another Change, forge or host) in one source, binds
+    nothing (every source x dimension x path, one change at a time: no source fills another's gap)."""
+    assert_controls(tc)
     for path, (cid, _, fid) in IDENTITY_PATHS.items():
         with tc.subTest(path=path, case="complete"):
-            tc.assertEqual(optional_after(path), [fid])
+            tc.assertEqual(reasons_after(path), [fid])
         for source, declare in IDENTITY_SOURCES.items():
             for dim, (same, other) in DIMENSION_VALUES.items():
                 cases = [(same, [fid]), (other, [])] + ([(None, [])] if dim in REQUIRED[source] else [(None, [fid])])
-                if (source, dim, path[:5]) == ("Build header", "unit", "prior"):
-                    # ``t_b2`` leaves the Unit: ``t_b1`` is its newest Build and its own round binds the finding
+                if (source, dim, path) == ("Build header", "unit", "prior-open code"):
+                    # ``t_b2`` leaves the Unit: ``t_b1`` is its newest Build and its own round's rejection qualifies
                     cases = [(same, [fid]), (other, [fid]), (None, [fid])]
                 for value, want in cases:
                     with tc.subTest(path=path, source=source, dimension=dim, value=value):
-                        tc.assertEqual(optional_after(path, lambda r, f=declare, c=cid, d=dim, v=value: f(r, c, d, v)), want)
+                        tc.assertEqual(reasons_after(path, lambda r, f=declare, c=cid, d=dim, v=value: f(r, c, d, v)),
+                                       want)
         for where in (cid, "t_b2", "round"):
             for name, (meta, binds) in {**ALTERNATES, **({} if where == "round" else REPORT_MODES)}.items():
                 with tc.subTest(path=path, where=where, alternate=name):
-                    tc.assertEqual(optional_after(path, _alternate(where, meta)), [fid] if binds else [])
+                    tc.assertEqual(reasons_after(path, _alternate(where, meta)), [fid] if binds else [])
         with tc.subTest(path=path, round="another Repository's slug"):
-            tc.assertEqual(optional_after(path, lambda r: r[2][0].update(repo_slug="other")), [])
-    tasks, runs, rows = lane_round("t_c2")
-    ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
-    for name, kw in {"another Workstream": {"workstream": OTHER_WS}, "the implicit Unit": {"unit": None},
-                     "an unresolved forge": {"repo": {**SLUG, "forge": ""}}}.items():
-        args: dict[str, Any] = {"repo": SLUG, "workstream": WS, "unit": "u1", **kw}
-        with tc.subTest(request=name):
-            tc.assertEqual(ra.retry_eligibility(ledger, tasks=tasks, runs=runs, rounds=rows, **args)["optional"], [])
+            tc.assertEqual(reasons_after(path, lambda r: r[2][0].update(repo_slug="other")), [])
+        _assert_requests(tc, path, cid, fid)
+
+
+def _assert_requests(tc: unittest.TestCase, path: str, cid: str, fid: str) -> None:
+    """The request's own scope: another Workstream, the implicit Unit or an unresolved forge or host binds nothing;
+    a self-hosted Repository's own host's URL binds, the same path and number on github.com does not."""
+    for name, (over, binds) in REQUESTS.items():
+        with tc.subTest(path=path, request=name):
+            tc.assertEqual(reasons_after(path, **over), [fid] if binds else [])
+        own, public = SELF_HOSTED[name] if binds else (None, None)
+        for url, want in ((own, [fid]), (public, [])) if binds else ():
+            for where in (cid, "t_b2"):
+                with tc.subTest(path=path, request=name, url=url, where=where):
+                    tc.assertEqual(reasons_after(path, _alternate(where, {"published_pr": url}), **over), want)
+
+
+LOCAL_DECLARATIONS = {"a branch": {"branch": "other"}, "a lone base": {"base_branch": "dev"},
+                      "a branch and base": {"branch": "feat", "base_branch": "main"},
+                      "local mode": {"target_mode": "local"}}
 
 
 def assert_round_target(tc: unittest.TestCase) -> None:
     """A Pull Request round, Build report or source report (and a prior-open finding's originating report or round)
     beside any local declaration (a branch, a lone base, local mode) binds nothing in any path and explains the
     numbered-Change requirement; null placeholders do not, and another or no round mode binds nothing."""
-    local = {"a branch": {"branch": "other"}, "a lone base": {"base_branch": "dev"},
-             "a branch and base": {"branch": "feat", "base_branch": "main"}, "local mode": {"target_mode": "local"}}
     for path, (cid, fixture, fid) in IDENTITY_PATHS.items():
         with tc.subTest(path=path, round="null placeholders"):
-            tc.assertEqual(optional_after(path, lambda r: _evidence(r[2]).update(branch=None, base_branch=None)), [fid])
+            tc.assertEqual(reasons_after(path, lambda r: _evidence(r[2]).update(branch=None, base_branch=None)), [fid])
         sources: dict[str, Callable[[Round, dict[str, Any]], None]] = {
             "round": lambda r, ev: _evidence(r[2]).update(ev),
             "Build report": lambda r, ev: set_report(r[1], "t_b2", **ev),
@@ -328,25 +379,67 @@ def assert_round_target(tc: unittest.TestCase) -> None:
             sources["originating report"] = lambda r, ev, f=fid: set_report(r[1], f[:4], **ev)
             sources["originating round"] = lambda r, ev: r[2][-1]["evidence"].update(ev)
         for where, declare in sources.items():
-            for name, ev in local.items():
+            for name, ev in LOCAL_DECLARATIONS.items():
                 found = fixture(cid)
                 declare(found, ev)
                 with tc.subTest(path=path, where=where, local=name):
                     tc.assertEqual(_evidence(found[2])["pr_number"], 7)  # the Change stays recorded beside it
-                    tc.assertEqual(eligible(*found), unbound(fid, local=True))
+                    tc.assertEqual(eligible(*found), refused(fid, owed=(fid,), local=(fid,)))
         for mode in ("bogus", None):
             found = fixture(cid)
             _evidence(found[2]).update(target_mode=mode)
             with tc.subTest(path=path, round_mode=mode):
-                tc.assertEqual(eligible(*found), unbound(fid))
+                tc.assertEqual(eligible(*found), refused(fid, owed=(fid,)))
+    assert_prior_open(tc)
+
+
+# Breaks of a prior-open claim (`prior_round("t_c2")`), each alone: none supports the old blocker.
+PRIOR_OPEN_BREAKS: dict[str, Callable[[Round], None]] = {
+    "a stamp naming none": lambda r: edit_header(by_id(r[0], "t_c2"), lambda h: h.replace(
+        "- Prior findings: `t_c1#1`=code/blocking", "- Prior findings: none").replace(
+        "- Prior finding sources: `t_c1#1`=`90`@`" + SHA1 + "`", "- Prior finding sources: none")),
+    "a stamp naming another id": lambda r: edit_header(by_id(r[0], "t_c2"), lambda h: h.replace("t_c1#1", "t_c1#2")),
+    "a stamp naming another kind": lambda r: edit_header(by_id(r[0], "t_c2"), lambda h: h.replace(
+        "=code/blocking", "=verification/blocking")),
+    "a stamp naming another severity": lambda r: edit_header(by_id(r[0], "t_c2"), lambda h: h.replace(
+        "=code/blocking", "=code/non-blocking")),
+    "a repeated stamp": lambda r: edit_header(by_id(r[0], "t_c2"), lambda h: h + "- Prior findings: none\n"),
+    "a malformed stamp": lambda r: edit_header(by_id(r[0], "t_c2"), lambda h: h.replace("=code/blocking", "=code")),
+    "no sources stamp": lambda r: edit_header(by_id(r[0], "t_c2"), lambda h: "".join(
+        f"{x}\n" for x in h.rstrip("\n").split("\n") if not x.startswith("- Prior finding sources:"))),
+    "a stale source run": lambda r: edit_header(by_id(r[0], "t_c2"), lambda h: h.replace("`90`@", "`89`@")),
+    "a stale source head": lambda r: edit_header(by_id(r[0], "t_c2"), lambda h: h.replace(f"@`{SHA1}`", f"@`{SHA3}`")),
+    "no evidence": lambda r: set_report(r[1], "t_c2", prior_findings=[{"id": "t_c1#1", "status": "open"}]),
+    "blank evidence": lambda r: set_report(r[1], "t_c2", prior_findings=[
+        {"id": "t_c1#1", "status": "open", "evidence": " "}]),
+    "the id reported twice": lambda r: set_report(r[1], "t_c2", prior_findings=[
+        {"id": "t_c1#1", "status": "open", "evidence": "a"}, {"id": "t_c1#1", "status": "open", "evidence": "b"}]),
+    "no status report": lambda r: set_report(r[1], "t_c2", prior_findings=[]),
+    "a pass reporting it open": lambda r: set_report(r[1], "t_c2", verdict="pass"),
+    "a current Card of another Change": lambda r: set_report(r[1], "t_c2", pr_number=8),
+    "an originating report that is no blocker": lambda r: set_report(r[1], "t_c1", findings=[ADVICE])}
+
+
+def assert_prior_open(tc: unittest.TestCase) -> None:
+    """A current Code Check rejection carries an earlier Code Check blocker forward only with a valid evidenced
+    ``open`` report its trusted stamps authorize; any one break leaves the blocker owed, never a reason."""
+    tc.assertEqual(eligible(*prior_round("t_c2")), admitted("t_c1#1"))
+    for name, edit in PRIOR_OPEN_BREAKS.items():
+        found = prior_round("t_c2")
+        edit(found)
+        with tc.subTest(prior_open=name):
+            out = eligible(*found)
+            tc.assertEqual(out["reasons"], [])
+            if name != "an originating report that is no blocker":
+                tc.assertEqual(out, refused("t_c1#1", owed=("t_c1#1",)))
 
 
 def assert_local_target(tc: unittest.TestCase) -> None:
     """Local targets anywhere (every evidence fully local, or one source's header or report alone) refuse with the
-    numbered-Change reason; a blocking finding on one stays owed, yet is no reason either."""
-    for path, (cid, _, fid) in IDENTITY_PATHS.items():
+    numbered-Change reason; the finding stays owed, yet is no reason either."""
+    for path, (cid, fixture, fid) in IDENTITY_PATHS.items():
         with tc.subTest(path=path, target="every source local"):
-            tc.assertEqual(eligible(*IDENTITY_PATHS[path][1](cid, local=True)), unbound(fid, local=True))
+            tc.assertEqual(eligible(*fixture(cid, local=True)), refused(fid, owed=(fid,), local=(fid,)))
         edits: dict[str, Callable[[Round], None]] = {
             "the source header": lambda r, c=cid: edit_header(by_id(r[0], c), lambda h: h.replace(HEADER, LOCAL)),
             "a source header's added local target": lambda r, c=cid: edit_header(
@@ -362,13 +455,7 @@ def assert_local_target(tc: unittest.TestCase) -> None:
                 by_id(r[0], "t_b2"), lambda h: h + f"- Local branch target: `feat` (base=`main`, head=`{SHA2}`)\n")}
         for name, edit in edits.items():
             with tc.subTest(path=path, target=name):
-                tc.assertEqual(optional_after(path, edit), [])
-    for cid in ("t_c2", "t_h2"):
-        tasks, runs, rows = lane_round(cid, local=True)
-        set_report(runs, cid, verdict="reject", findings=[{**(ADVICE if cid == "t_c2" else BEHAVIOR_ADVICE),
-                                                           "severity": "blocking"}])
-        with tc.subTest(lane=cid, finding="blocking on the local target"):
-            tc.assertEqual(eligible(tasks, runs, rows), unbound(f"{cid}#1", owed=True, local=True))
+                tc.assertEqual(reasons_after(path, edit), [])
     tc.assertEqual(rounds.numbered_change([(rounds.LOCAL_TARGET, ()), (rounds.INVALID, ())]),
                    (None, rounds.LOCAL_TARGET))
 
@@ -377,8 +464,8 @@ def assert_board_links(tc: unittest.TestCase) -> None:
     """The board agrees: a source Card (and a prior-open finding's originating Card) is linked to the Build its round
     names and to no other Build; a missing, foreign or unknown parent binds nothing, a known non-Build one is fine."""
     for path, (cid, fixture, fid) in IDENTITY_PATHS.items():
-        cards = {cid: ("t_b2", "t_b1")} | ({fid[:4]: ("t_b1", "t_b2")} if fixture is prior_round else {})
-        for linked, (own, other) in cards.items():
+        linked_cards = {cid: ("t_b2", "t_b1")} | ({fid[:4]: ("t_b1", "t_b2")} if fixture is prior_round else {})
+        for linked, (own, other) in linked_cards.items():
             links: dict[str, tuple[tuple[str, ...], bool]] = {
                 "its Build": ((own,), True), "its Build and a hold Card": ((own, "t_hold"), True),
                 "no parent": ((), False), "another Build of the Unit": ((other,), False),
@@ -388,100 +475,189 @@ def assert_board_links(tc: unittest.TestCase) -> None:
             for name, (parents, binds) in links.items():
                 tasks, runs, rows = fixture(cid)
                 tasks += [{**card("t_hold", "code", 20, unit=None), "skills": "[]", "title": "hold"},
-                          card("t_bu2", "build", 21, unit="u2", header=BUILD)]
+                          card("t_bu2", "build", 21, unit="u2", header=HEADER)]
                 by_id(tasks, linked)["parents"] = parents
                 with tc.subTest(path=path, card=linked, parents=name):
-                    tc.assertEqual(eligible(tasks, runs, rows)["optional"], [fid] if binds else [])
+                    tc.assertEqual(eligible(tasks, runs, rows)["reasons"], [fid] if binds else [])
 
 
-# A conflicting associated Build report (`superseded`'s ``build``), crossed with both roles.
+# --- Specialist status: only the same required reviewer's valid per-id report decides ----------------------------
+
+
+def add_reviewer(found: Round, n: int, role: str, head: str, *, result: Optional[dict[str, Any]] = None,
+                 mark: Optional[str] = None, evidence: str = "Reproduced the original case") -> None:
+    """Reviewer ``sec`` (``role``) reviews again on Card ``t_s<n>`` at ``head`` of the same Change, rostered by round
+    ``d_r<n>`` of a new Build ``t_b<n>`` (numbered at that head): ``result`` its completion (default a pass);
+    ``mark`` its stamped, evidenced per-id status of ``t_s2#1`` (read from ``t_s2``'s run at ``SHA2``)."""
+    tasks, runs, rows = found
+    cid, build = f"t_s{n}", f"t_b{n}"
+    tasks += [card(build, "build", 10 * n, header=header(head)),
+              {**card(cid, "specialist", 10 * n + 1, header=header(head) + SPECIALIST.format(role=role)),
+               "parents": (build,)}]
+    runs[build] = [{**run(head_sha=head, **CHANGE), "id": 10 * n}]
+    runs[cid] = [{**run(**{"verdict": "pass", "reviewer_id": "sec", "head_sha": head, "reason": "re-reviewed",
+                           "findings": [], **CHANGE, **(result or {})}), "id": 10 * n + 1}]
+    if mark is not None:
+        severity = "non-blocking" if role_of(found, "t_s2") == "advisory" else "blocking"
+        stamp_prior(by_id(tasks, cid), "t_s2#1", f"code/{severity}", str(runs["t_s2"][-1]["id"]), SHA2)
+        set_report(runs, cid, prior_findings=[{"id": "t_s2#1", "status": mark, "evidence": evidence}])
+    reviewer = {"id": "sec", "role": role, "brief_sha256": "a" * 64, "card_id": cid}
+    rows.append({"id": f"d_r{n}", "decision": "spawn_verify", "repo_slug": "svc", "card_id": build, "workstream": WS,
+                 "evidence": {**_evidence(rows), "head_sha": head, "verify_code_task_id": None,
+                              "verify_behavior_task_id": None,
+                              "specialists": {**_evidence(rows)["specialists"], "reviewers": [reviewer]}}})
+
+
+def role_of(found: Round, cid: str) -> str:
+    return "advisory" if "role=`advisory`" in by_id(found[0], cid)["body"] else "required"
+
+
+def superseded(role: str, decider: str = "required", mark: Optional[str] = "fixed") -> Round:
+    """Reviewer ``sec`` (``role``) rejects on ``t_s2`` (round ``d_r1``), then reviews again as ``decider`` on ``t_s3``
+    at ``SHA3`` of the same Change (`add_reviewer`), reporting ``t_s2#1`` ``mark``."""
+    found = bound_round(None, specialist=SEC, role=role)
+    add_reviewer(found, 3, decider, SHA3, mark=mark)
+    return found
+
+
+# A conflicting associated Build report (of the deciding round's Build), each alone.
 BUILD_REPORT_CONFLICTS: dict[str, dict[str, Any]] = {
     "another Change": {"pr_number": 8}, "another head": {"head_sha": SHA1}, "another Repository": {"repo": "acme/other"},
     "another Workstream": {"workstream": OTHER_WS}, "another Unit": {"unit": "u2"},
     "an unlinked local target": {"branch": "feat", "base_branch": "main"}, "no Change": {"pr_number": None},
     "local mode": {"target_mode": "local"}}
-# Specialist deciders whose result or header is not that reviewer's on the same Change: they decide nothing.
+
+
+def _round(n: int) -> Callable[[Round], dict[str, Any]]:
+    return lambda r: next(row for row in r[2] if row["id"] == f"d_r{n}")["evidence"]
+
+
+def _swap_severity(text: str) -> str:
+    return text.replace("=code/non-blocking", "=code/SWAP").replace("=code/blocking", "=code/non-blocking").replace(
+        "=code/SWAP", "=code/blocking")
+
+
+# Specialist status reports that are not the same required reviewer's valid per-id report on this Change, each one
+# change from the valid evidenced fix of `superseded`: they decide nothing.
 INVALID_DECIDERS: dict[str, Callable[[Round], None]] = {
+    **{f"a Build report of {n}": (lambda r, m=m: set_report(r[1], "t_b3", **m)) for n, m in BUILD_REPORT_CONFLICTS.items()},
+    "a mixed round": lambda r: _round(3)(r).update(branch="other", base_branch="dev"),
+    "a local round": lambda r: _round(3)(r).update(target_mode="local"),
+    "a round of another Change": lambda r: _round(3)(r).update(pr_number=8),
+    "a legacy Build header without its Change": lambda r: declare_header(by_id(r[0], "t_b3"), "change", None),
+    "a legacy Build header without its head": lambda r: declare_header(by_id(r[0], "t_b3"), "head", None),
+    "a report of another Change": lambda r: set_report(r[1], "t_s3", pr_number=8),
+    "a report of another Workstream": lambda r: set_report(r[1], "t_s3", workstream=OTHER_WS),
+    "a local report": lambda r: set_report(r[1], "t_s3", target_mode="local"),
     "another reviewer": lambda r: set_report(r[1], "t_s3", reviewer_id="not-sec"),
     "another head": lambda r: set_report(r[1], "t_s3", head_sha=SHA1),
-    "another Change": lambda r: edit_header(by_id(r[0], "t_s3"), lambda h: h.replace("#7`", "#8`")),
-    "an unpublished target": lambda r: edit_header(by_id(r[0], "t_s3"), lambda h: h + "- Change: none\n"),
-    "no evidence": lambda r: set_report(r[1], "t_s3", prior_findings=[{"id": "t_s2#1", "status": "fixed"}])}
+    "a header of another Change": lambda r: edit_header(by_id(r[0], "t_s3"), lambda h: h.replace("#7`", "#8`")),
+    "an unpublished header": lambda r: edit_header(by_id(r[0], "t_s3"), lambda h: h + "- Change: none\n"),
+    "no parent": lambda r: by_id(r[0], "t_s3").update(parents=()),
+    "the wrong parent": lambda r: by_id(r[0], "t_s3").update(parents=("t_b2",)),
+    "a crashed run": lambda r: r[1]["t_s3"][-1].update(outcome="crashed"),
+    "a cancelled Card": lambda r: by_id(r[0], "t_s3").update(status="cancelled"),
+    "an archived Card": lambda r: by_id(r[0], "t_s3").update(status="archived"),  # bound sources are ``done``
+    "a newer crashed run": lambda r: r[1]["t_s3"].append({"id": 99, "outcome": "crashed", "metadata": "{}"}),
+    "another roster brief": lambda r: _round(3)(r)["specialists"]["reviewers"][0].update(brief_sha256="b" * 64),
+    "an advisory roster entry": lambda r: _round(3)(r)["specialists"]["reviewers"][0].update(role="advisory"),
+    "no sources stamp": lambda r: edit_header(by_id(r[0], "t_s3"), lambda h: "".join(
+        f"{x}\n" for x in h.rstrip("\n").split("\n") if not x.startswith("- Prior finding sources:"))),
+    "a stale source run": lambda r: edit_header(by_id(r[0], "t_s3"), lambda h: h.replace("`6`@", "`5`@")),
+    "another stamped severity": lambda r: edit_header(by_id(r[0], "t_s3"), _swap_severity),
+    "no stamp": lambda r: edit_header(by_id(r[0], "t_s3"), lambda h: "".join(
+        f"{x}\n" for x in h.rstrip("\n").split("\n") if not x.startswith("- Prior"))),
+    "no evidence": lambda r: set_report(r[1], "t_s3", prior_findings=[{"id": "t_s2#1", "status": "fixed"}]),
+    "the id reported twice": lambda r: set_report(r[1], "t_s3", prior_findings=[
+        {"id": "t_s2#1", "status": "fixed", "evidence": "a"}, {"id": "t_s2#1", "status": "open", "evidence": "b"}]),
+    "an unknown status": lambda r: set_report(r[1], "t_s3", prior_findings=[
+        {"id": "t_s2#1", "status": "resolved", "evidence": "a"}])}
 
 
 def assert_specialist_status(tc: unittest.TestCase) -> None:
-    """A conflicting associated Build report never qualifies a specialist finding. A specialist pass, matching or
-    conflicting, retires nothing in either role (a required finding stays owed); only that reviewer's valid later
-    result on the same Change recording the id ``fixed`` with evidence fixes it, an explicit ``open`` keeps it open, and
-    an invalid decider decides nothing. A built-in advisory likewise needs its explicit recorded status."""
+    """A specialist finding (either role) changes status only through the same reviewer, still required, recording a
+    valid evidenced per-id status on the same numbered Change. An advisory Card (explicit ``fixed``, explicit ``open``
+    or an unstamped rejection), a pass alone or any invalid report votes in neither direction, also after a valid
+    fix; a required finding stays owed while open, never a reason once its round is superseded."""
+    for source in ("required", "advisory"):
+        sev = "blocking" if source == "required" else "non-blocking"
+        owed = ("t_s2#1",) if source == "required" else ()
+        cases: dict[str, tuple[str, Optional[str], Optional[Callable[[Round], None]], str]] = {
+            "a required evidenced fix": ("required", "fixed", None, "fixed"),
+            "an advisory evidenced fix": ("advisory", "fixed", None, "open"),
+            "a required pass alone": ("required", None, None, "open"),
+            "an advisory pass alone": ("advisory", None, None, "open"),
+            "a required explicit open": ("required", "open", None, "open"),
+            **{f"a fix by {n}": ("required", "fixed", e, "open") for n, e in INVALID_DECIDERS.items()}}
+        for name, (decider, mark, edit, want) in cases.items():
+            found = superseded(source, decider, mark)
+            if edit is not None:
+                edit(found)
+            with tc.subTest(source=source, decider_evidence=name):
+                tc.assertEqual(ledger_of(*found)["t_s2#1"], (want, sev))
+                tc.assertEqual(eligible(*found), refused("t_s2#1", owed=owed) if want == "open" else NONE_OPEN)
+        later: dict[str, tuple[str, dict[str, Any], Optional[str], str, str]] = {
+            "an advisory rejection, unstamped": ("advisory", {"verdict": "reject", "reason": "x", "findings": ["y"]},
+                                                 None, "x", "fixed"),
+            "an advisory explicit open": ("advisory", {}, "open", "x", "fixed"),
+            "a required pass alone": ("required", {}, None, "x", "fixed"),
+            "a required open without evidence": ("required", {}, "open", " ", "fixed"),
+            "a required evidenced open": ("required", {}, "open", "re-ran it: still leaks", "open")}
+        for name, (role, result, mark, evidence, want) in later.items():
+            found = superseded(source)
+            add_reviewer(found, 4, role, SHA4, result=result, mark=mark, evidence=evidence)
+            with tc.subTest(source=source, after_a_fix=name):  # a resolved correction reopens only validly
+                tc.assertEqual(ledger_of(*found)["t_s2#1"], (want, sev))
     for name, meta in BUILD_REPORT_CONFLICTS.items():
         tasks, runs, rows = lane_round("t_s2")
         set_report(runs, "t_b2", **meta)
-        with tc.subTest(source_build=name):
-            tc.assertEqual(eligible(tasks, runs, rows)["optional"], [])
-    for source in ("required", "advisory"):
-        sev = "blocking" if source == "required" else "non-blocking"
-        for decider in ("required", "advisory"):
-            cases: dict[str, tuple[dict[str, Any], Optional[str], Optional[Callable[[Round], None]], str]] = {
-                "a matching pass": ({}, None, None, "open"),
-                **{f"a pass beside {n}": ({"build": m}, None, None, "open") for n, m in BUILD_REPORT_CONFLICTS.items()},
-                "a conflicting round": ({}, None, lambda r: r[2][-1]["evidence"].update(branch="other",
-                                                                                        base_branch="dev"), "open"),
-                "an explicit open": ({}, "open", None, "open"), "an evidenced fix": ({}, "fixed", None, "fixed"),
-                **{f"a fix by {n}": ({}, "fixed", e, "open") for n, e in INVALID_DECIDERS.items()}}
-            for name, (over, mark, edit, want) in cases.items():
-                found = superseded(source, decider, **over)
-                if mark is not None:
-                    mark_prior(found[0], found[1], "t_s3", "t_s2#1", sev, mark)
-                if edit is not None:
-                    edit(found)
-                with tc.subTest(source=source, decider=decider, decider_evidence=name):
-                    tc.assertEqual(ledger_of(*found)["t_s2#1"], (want, sev))
-                    if want == "open":  # never a reason (its round verified an older Build), still a repair owed
-                        tc.assertEqual(eligible(*found), unbound("t_s2#1", owed=source == "required"))
-    for mark, want in (("open", "open"), ("fixed", "fixed")):
-        tasks, runs, rows = prior_round("t_c2")
-        set_report(runs, "t_c2", prior_findings=[{"id": "t_c1#1", "status": mark, "evidence": "re-ran it"}])
-        tc.assertEqual(ledger_of(tasks, runs)["t_c1#1"][0], want)
-    tc.assertEqual(eligible(tasks, runs, rows), NONE_OPEN)
+        with tc.subTest(source_build=name):  # a conflicting Build report never qualifies the rejection itself
+            tc.assertEqual(eligible(tasks, runs, rows)["reasons"], [])
+    tasks, runs, rows = superseded("required")
+    tc.assertEqual(ledger_of(tasks, runs, [])["t_s2#1"], ("open", "blocking"))  # no recorded round: nothing decides
 
 
 def assert_admission(tc: unittest.TestCase) -> None:
-    """Owed findings are obligations, never a reason by themselves: a blocking Code or Behavior finding, or a required
-    specialist's, admits a Retry only when bound; a conflicting one stays owed without a reason, whatever the round's
-    verdict, and a Mechanical Verification finding stays an independent reason."""
+    """Owed findings are obligations, never a reason by themselves: a Code Check blocker on a rejection or a required
+    specialist's rejection qualifies only when bound; a conflicting one stays owed without a reason, whatever the
+    round's verdict; advice and scenario work ride beside a reason; a Mechanical Verification finding stays an
+    independent reason."""
     for cid in LANES:
         for name, conflict in {"bound": None, "another full head": {"head_sha": SHA3},
                                "a local target": UNRELATED_LOCAL, "local mode": {"target_mode": "local"},
                                "no Unit": {"unit": None}}.items():
             tasks, runs, rows = lane_round(cid)
-            if cid == "t_s2":
-                by_id(tasks, cid)["body"] = by_id(tasks, cid)["body"].replace("role=`advisory`", "role=`required`")
-                _evidence(rows)["specialists"]["reviewers"][0]["role"] = "required"
-            else:
-                finding = {**(ADVICE if cid == "t_c2" else BEHAVIOR_ADVICE), "severity": "blocking"}
-                set_report(runs, cid, verdict="reject", findings=[finding])
             if conflict:
                 set_report(runs, cid, **conflict)
-            local = name in ("a local target", "local mode")
+            local = (f"{cid}#1",) if name in ("a local target", "local mode") else ()
             with tc.subTest(lane=cid, evidence=name):
-                tc.assertEqual(eligible(tasks, runs, rows), admitted(owed=(f"{cid}#1",)) if conflict is None
-                               else unbound(f"{cid}#1", owed=True, local=local))
+                tc.assertEqual(eligible(tasks, runs, rows), admitted(f"{cid}#1") if conflict is None
+                               else refused(f"{cid}#1", owed=(f"{cid}#1",), local=local))
     for verdict in ("pass", "reject", "inconclusive"):
         tasks, runs, rows = lane_round("t_c2")
         _evidence(rows)["pr_number"] = 8
         set_report(runs, "t_c2", verdict=verdict)
         with tc.subTest(round_change=8, verdict=verdict):
-            tc.assertEqual(eligible(tasks, runs, rows), unbound("t_c2#1"))
-    ledger = {"entries": [{"id": "d_m#1", "lane": "mechanical", "kind": "code", "severity": "blocking",
-                           "status": "open", "status_reports": [], "source": {"receipt_id": "d_m", "ordinal": 1}}]}
-    tc.assertEqual(ra.retry_eligibility(ledger, tasks=[], runs={}, rounds=[], repo=SLUG, workstream=WS, unit="u1"),
-                   admitted(owed=("d_m#1",)))
+            tc.assertEqual(eligible(tasks, runs, rows), refused("t_c2#1", owed=("t_c2#1",)))
+    gap = {"rule": "g", "kind": "verification", "severity": "non-blocking", "input": "i", "observed": "o",
+           "expected": "e"}
+    tasks, runs, rows = bound_round(specialist=SEC, behavior=("inconclusive", [gap]))
+    set_report(runs, "t_c2", findings=[BLOCKER, ADVICE])
+    tc.assertEqual(eligible(tasks, runs, rows), admitted("t_c2#1", "t_s2#1"))  # advice and the gap ride beside
+    tasks, runs, rows = bound_round(None, specialist=SEC, behavior=("inconclusive", [gap]))
+    set_report(runs, "t_s2", findings=["leak"])
+    tc.assertEqual(eligible(tasks, runs, rows), admitted("t_s2#1"))
+    tasks, runs, rows = lane_round("t_c2", finding=ADVICE)
+    runs["t_h2"] = [{**run("inconclusive", [gap], head_sha=SHA2, **CHANGE), "id": 5}]
+    tc.assertEqual(eligible(tasks, runs, rows), {**NONE_OPEN, "non_code_only": ["t_h2#1"]})
+    mech = {"entries": [{"id": "d_m#1", "lane": "mechanical", "kind": "code", "severity": "blocking",
+                         "status": "open", "status_reports": [], "source": {"receipt_id": "d_m", "ordinal": 1}}]}
+    tc.assertEqual(ra.retry_eligibility(mech, evidence_of([], {}, [])), admitted("d_m#1"))
 
 
 class TestRetryEligibilityBinding(unittest.TestCase):
     """Pure core: numbered-Change binding, first panel member aliases, selected-run validation, board links, local
-    targets, admission and specialist status."""
+    targets, prior-open stamps, admission, specialist status and the Build header stamps."""
 
     def test_retry_eligibility_complete_numbered_evidence_binds_and_any_gap_or_difference_refuses(self):
         assert_complete_evidence(self)
@@ -489,10 +665,13 @@ class TestRetryEligibilityBinding(unittest.TestCase):
     def test_retry_eligibility_a_pull_request_round_beside_a_local_declaration_refuses(self):
         assert_round_target(self)
 
+    def test_retry_eligibility_a_prior_open_blocker_needs_its_validly_stamped_evidenced_report(self):
+        assert_prior_open(self)
+
     def test_retry_eligibility_a_local_target_never_binds(self):
         assert_local_target(self)
 
-    def test_retry_eligibility_specialist_status_needs_a_recorded_status_not_a_pass(self):
+    def test_retry_eligibility_specialist_status_needs_the_same_required_reviewers_valid_report(self):
         assert_specialist_status(self)
 
     def test_retry_eligibility_a_source_binds_only_through_its_board_link_to_the_rounds_build(self):
@@ -501,13 +680,18 @@ class TestRetryEligibilityBinding(unittest.TestCase):
     def test_retry_eligibility_owed_findings_are_reasons_only_when_bound(self):
         assert_admission(self)
 
+    def test_retry_eligibility_only_qualifying_sources_authorize_a_retry(self):
+        assert_controls(self)
+
     def test_retry_eligibility_every_panel_member_binds_once_through_its_round(self):
-        for on, finding in (("t_c2", ADVICE), ("t_h2", BEHAVIOR_ADVICE), ("t_c3", ADVICE), ("t_h3", BEHAVIOR_ADVICE)):
-            tasks, runs, rows = bound_round(None)
+        for on, finding, qualifies in (("t_c2", BLOCKER, True), ("t_c3", BLOCKER, True),
+                                       ("t_h2", BEHAVIOR_BLOCKER, False), ("t_h3", BEHAVIOR_BLOCKER, False)):
+            tasks, runs, rows = bound_round(None, verdict="pass")
             panel(on, finding)(tasks, runs, rows)
             with self.subTest(on=on):
-                self.assertEqual(eligible(tasks, runs, rows), admitted((f"{on}#1",)))
-        self.assertEqual(ra.round_cards(rows[0]).count(("t_c2", "code")), 1)
+                self.assertEqual(eligible(tasks, runs, rows), admitted(f"{on}#1") if qualifies
+                                 else refused(f"{on}#1", owed=(f"{on}#1",)))
+        self.assertEqual(rounds.round_cards(rows[0]).count(("t_c2", "code")), 1)
 
     def test_retry_eligibility_conflicting_panel_rows_memberships_and_duplicates_still_refuse(self):
         def lanes(rows: list[Any]) -> list[dict[str, Any]]:
@@ -522,18 +706,18 @@ class TestRetryEligibilityBinding(unittest.TestCase):
             "a newer round of the same Build": lambda rows: rows.append({**rows[0], "id": "d_r2", "evidence": {}}),
         }
         for name, edit in broken.items():
-            tasks, runs, rows = bound_round(None)
-            panel("t_c2", ADVICE)(tasks, runs, rows)
+            tasks, runs, rows = bound_round(None, verdict="pass")
+            panel("t_c2", BLOCKER)(tasks, runs, rows)
             edit(rows)
             with self.subTest(name):
-                self.assertEqual(eligible(tasks, runs, rows), unbound("t_c2#1"))
+                self.assertEqual(eligible(tasks, runs, rows), refused("t_c2#1", owed=("t_c2#1",)))
         for key in ("verify_blackbox_task_id", "blackbox_card_id", "behavior_card_id"):
             tasks, runs, rows = bound_round()
             _evidence(rows)[key] = "t_c2"  # a legacy membership naming the Code Check Card as the Behavior Check
             with self.subTest(legacy=key):
-                self.assertEqual(eligible(tasks, runs, rows), unbound("t_c2#1"))
+                self.assertEqual(eligible(tasks, runs, rows), refused("t_c2#1", owed=("t_c2#1",)))
             _evidence(rows)[key] = "t_h2"  # the same Card under both keys is one membership
-            self.assertEqual(eligible(tasks, runs, rows), admitted(("t_c2#1",)))
+            self.assertEqual(eligible(tasks, runs, rows), admitted("t_c2#1"))
         self.assertEqual([e[1] for e in rounds.round_card_entries({"verify_behavior_task_id": "a",
                                                                    "blackbox_card_id": "b"})], ["conflict"] * 2)
 
@@ -552,10 +736,10 @@ class TestRetryEligibilityBinding(unittest.TestCase):
                                "another Change": {"pr_number": 8}, "another Repository": {"repo": "acme/other"},
                                "a branch target": {"pr_number": None, "branch": "feat"}}.items():
                 tasks, runs, rows = lane_round(cid)
-                self.assertEqual(eligible(tasks, runs, rows)["optional"], [f"{cid}#1"])  # the consistent control
+                self.assertEqual(eligible(tasks, runs, rows)["reasons"], [f"{cid}#1"])  # the consistent control
                 set_report(runs, cid, **meta)
                 with self.subTest(cid=cid, report=name):
-                    self.assertEqual(eligible(tasks, runs, rows)["optional"], [])
+                    self.assertEqual(eligible(tasks, runs, rows)["reasons"], [])
             for name, newer in {"a crashed run": None, "a newer completed run without a Verdict": 99,
                                 "a newer run without an id": None, "a newer run of no recorded id": "none"}.items():
                 tasks, runs, rows = lane_round(cid)
@@ -565,60 +749,34 @@ class TestRetryEligibilityBinding(unittest.TestCase):
                     runs[cid].append({"metadata": json.dumps({"note": "re-run"}), "outcome": "completed",
                                       "id": None if newer in (None, "none") else newer})
                 with self.subTest(cid=cid, run=name):
-                    self.assertEqual(eligible(tasks, runs, rows)["optional"], [])
+                    self.assertEqual(eligible(tasks, runs, rows)["reasons"], [])
         tasks, runs, rows = bound_round()
         # Each source edit breaks one check alone: the id names another ordinal, or the ordinal (with a matching id)
         # is past the selected run's findings.
         for fid, ordinal in (("t_c2#1", 2), ("t_c2#9", 1), ("t_c2#2", 2)):
-            ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
-            entry = ledger["entries"][-1]
+            found = ledger(tasks, runs, rows)
+            entry = next(e for e in found["entries"] if e["id"] == "t_c2#1")
             entry["id"], entry["source"]["ordinal"] = fid, ordinal
             with self.subTest(id=fid, ordinal=ordinal):
-                self.assertEqual(ra.retry_eligibility(ledger, tasks=tasks, runs=runs, rounds=rows, repo=SLUG,
-                                                      workstream=WS, unit="u1"), unbound(fid))
-
-    def test_retry_eligibility_a_prior_open_report_binds_only_through_its_own_consistent_run_and_origin(self):
-        for cid in ("t_c2", "t_h2"):
-            fid = "t_c1#1" if cid == "t_c2" else "t_h1#1"
-            old = fid[:4]
-            cases: dict[str, tuple[Callable[[Round], None], list[str]]] = {
-                "its own report": (lambda r: None, [fid]),
-                "another head": (lambda r, c=cid: set_report(r[1], c, head_sha=SHA3), []),
-                "an unrelated local branch": (lambda r, c=cid: set_report(r[1], c, **UNRELATED_LOCAL), []),
-                "an originating report of another Change": (lambda r, o=old: set_report(r[1], o, pr_number=8), []),
-                "an originating report with no Repository": (lambda r, o=old: set_report(r[1], o, repo=None), []),
-                "an originating local branch": (lambda r, o=old: set_report(r[1], o, branch="feat"), []),
-                "an originating Build report of another Change": (lambda r: set_report(r[1], "t_b1", pr_number=8), []),
-                "an originating round of another Change": (lambda r: r[2][-1]["evidence"].update(pr_number=8), []),
-                "an originating round of another Build": (lambda r: r[2][-1].update(card_id="t_b2"), []),
-                "no originating round": (lambda r: r[2].pop(), []),
-                "an originating round that moved": (lambda r: r[2].append({**r[2][-1], "id": "d_r3", "evidence": {}}),
-                                                    [])}
-            for name, (edit, want) in cases.items():
-                found = prior_round(cid)
-                edit(found)
-                with self.subTest(cid=cid, report=name):
-                    self.assertEqual(eligible(*found)["optional"], want)
+                self.assertEqual(ra.retry_eligibility(found, evidence_of(tasks, runs, rows)),
+                                 refused(fid, owed=(fid,)))
 
     def test_retry_eligibility_an_unrelated_advisory_pass_keeps_a_required_rejection_owed(self):
-        other = HEADER.replace(SHA2, SHA3).replace("#7", "#8") + SPECIALIST.format(role="advisory")
-        tasks = [card("t_b1", "build", 0), card("t_s1", "specialist", 1, header=HEADER + SPECIALIST.format(role="required")),
-                 card("t_other", "specialist", 2, header=other)]
-        runs = {"t_s1": [run("reject", ["leak"], reviewer_id="sec", head_sha=SHA2, reason="unsafe")],
-                "t_other": [run("pass", [], reviewer_id="not-sec", head_sha=SHA3, reason="unrelated")]}
-        groups = fl.ledger_groups(fl.build_findings_ledger(tasks, runs, [], unit="u1"))
-        self.assertEqual([(e["id"], e["status"]) for e in groups[fl.GROUP_OPEN_CODE]], [("t_s1#1", "open")])
+        found = bound_round(None, specialist=SEC)
+        add_reviewer(found, 3, "advisory", SHA3, result={"reviewer_id": "not-sec"}, mark="fixed")
+        groups = fl.ledger_groups(ledger(*found))
+        self.assertEqual([(e["id"], e["status"]) for e in groups[fl.GROUP_OPEN_CODE]], [("t_s2#1", "open")])
 
     def test_retry_eligibility_advice_is_optional_and_a_blocking_code_finding_stays_owed(self):
-        self.assertEqual(eligible(*bound_round()), admitted(("t_c2#1",)))
-        ledger = fl.build_findings_ledger(*bound_round()[:2], [], unit="u1")
-        self.assertEqual([e["id"] for e in fl.ledger_groups(ledger)[fl.GROUP_OPEN_CODE]], [])
-        blocking = {**ADVICE, "severity": "blocking"}
-        self.assertEqual(eligible(*bound_round(blocking)), admitted(owed=("t_c2#1",)))
+        found = fl.ledger_groups(ledger(*lane_round("t_c2", finding=ADVICE)))
+        self.assertEqual(([e["id"] for e in found[fl.GROUP_OPEN_CODE]], [e["id"] for e in found[fl.GROUP_OPEN_ADVISORY]]),
+                         ([], ["t_c2#1"]))
+        self.assertEqual(eligible(*lane_round("t_c2", finding=ADVICE)), refused("t_c2#1"))
+        self.assertEqual(eligible(*bound_round()), admitted("t_c2#1"))
 
     def test_retry_eligibility_a_card_declaring_a_repeated_or_malformed_identity_binds_in_no_lane(self):
-        """Every lane's source Card: a repeated, malformed or indented header declaration, or a Workstream other
-        than its board's, binds nothing."""
+        """Every qualifying lane's source Card: a repeated, malformed or indented header declaration, or a Workstream
+        other than its board's, binds nothing."""
         edits: dict[str, Callable[[str], str]] = {
             "a second Workstream": lambda h: h + f"- Workstream: `{OTHER_WS}`\n",
             "its Workstream twice": lambda h: h + f"- Workstream: `{WS}`\n",
@@ -632,20 +790,21 @@ class TestRetryEligibilityBinding(unittest.TestCase):
             "a short Expected HEAD SHA": lambda h: h.replace(f"`{SHA2}`", f"`{SHA2[:12]}`"),
             "an indented stamp": lambda h: h + f"  - Workstream: `{WS}`\n",
             "its Unit twice": lambda h: h + "- Unit: `u1`\n"}
-        for cid in LANES:
+        for cid in (*LANES, "t_b2"):
             for name, edit in {**edits, "a Card on another Workstream's board": None}.items():
-                tasks, runs, rows = lane_round(cid)
+                source = "t_c2" if cid == "t_b2" else cid
+                tasks, runs, rows = lane_round(source)
                 if edit is None:
                     by_id(tasks, cid).update(workstream=OTHER_WS)
                 else:
                     edit_header(by_id(tasks, cid), edit)
-                with self.subTest(lane=cid, header=name):
-                    self.assertEqual(eligible(tasks, runs, rows), unbound(f"{cid}#1"))
+                with self.subTest(card=cid, header=name):
+                    self.assertEqual(eligible(tasks, runs, rows), refused(f"{source}#1", owed=(f"{source}#1",)))
         self.assertIs(rounds.header_declarations("## X\n- Unit: `u1`\n- Unit: `u1`\n")["unit"], rounds.INVALID)
         self.assertEqual(rounds.round_card_entries({"verify_code_task_id": "", "verify_behavior_task_id": "t_h"}),
                          [("t_h", "behavior", None)])
         self.assertEqual(rounds.round_card_entries({"specialists": {"reviewers": [{"card_id": ""}]}}), [])
-        self.assertIsNone(ra._run_of({"t_c2": [{"id": None}]}, "t_c2", None))  # no recorded run id selects nothing
+        self.assertIsNone(rounds.run_of({"t_c2": [{"id": None}]}, "t_c2", None))  # no recorded run id selects nothing
 
     def test_retry_eligibility_a_build_reporting_a_conflicting_identity_binds_nothing(self):
         """The current Build's report: its Change by number (and any URL), its head and Repository must be the
@@ -655,6 +814,7 @@ class TestRetryEligibilityBinding(unittest.TestCase):
         conflicts = {"Change 8 beside Change 7's URL": {"pr_number": 8, "published_pr": PULL.format(7)},
                      "Change 7 beside Change 8's URL": {"published_pr": PULL.format(8)},
                      "another Repository's URL": {"pr_number": None, "published_pr": "https://github.com/acme/other/pull/7"},
+                     "another host's URL": {"pr_number": None, "published_pr": "https://ghe.example.com/acme/svc/pull/7"},
                      "a malformed Change": {"pr_number": "7"}, "a malformed URL": {"published_pr": "not a url"},
                      "a malformed Repository": {"repo": 7}}
         for cid in LANES:
@@ -662,29 +822,54 @@ class TestRetryEligibilityBinding(unittest.TestCase):
                 tasks, runs, rows = lane_round(cid)
                 set_report(runs, "t_b2", **meta)
                 with self.subTest(lane=cid, build=name):
-                    self.assertEqual(eligible(tasks, runs, rows)["optional"], [f"{cid}#1"] if name in binds else [])
+                    self.assertEqual(eligible(tasks, runs, rows)["reasons"], [f"{cid}#1"] if name in binds else [])
             tasks, runs, rows = lane_round(cid)
             runs["t_b2"].append({**run(head_sha=SHA2, **CHANGE), "id": 99, "outcome": "crashed"})
             with self.subTest(lane=cid, build="a crashed newest run"):
-                self.assertEqual(eligible(tasks, runs, rows)["optional"], [])
+                self.assertEqual(eligible(tasks, runs, rows)["reasons"], [])
 
-    def test_retry_eligibility_specialist_results_bind_only_their_rostered_reviewer(self):
+    def test_retry_eligibility_specialist_results_bind_only_their_rostered_required_reviewer(self):
         for name, meta in {"another reviewer": {"reviewer_id": "x"}, "another head": {"head_sha": SHA1},
                            "a blank finding": {"findings": [" "]}, "a finding that is no text": {"findings": [{}]},
                            "a blank reason": {"reason": " "}}.items():
             with self.subTest(specialist=name):
-                self.assertEqual(eligible(*bound_round(None, specialist={**SEC, **meta}))["optional"], [])
-        for verdict in ("pass", "inconclusive"):  # notes beside a pass or an inconclusive are no rejection at all
+                self.assertEqual(eligible(*bound_round(None, specialist={**SEC, **meta}))["reasons"], [])
+        for verdict in ("pass", "inconclusive"):  # notes beside a pass or an inconclusive: owed, yet no rejection
             with self.subTest(verdict=verdict):
-                self.assertEqual(eligible(*bound_round(None, specialist={**SEC, "verdict": verdict})), NONE_OPEN)
-        for name, value in {"role": "required", "brief_sha256": "b" * 64, "id": "other"}.items():
+                self.assertEqual(eligible(*bound_round(None, specialist={**SEC, "verdict": verdict})),
+                                 refused("t_s2#1", owed=("t_s2#1",)))
+        for name, value in {"role": "advisory", "brief_sha256": "b" * 64, "id": "other"}.items():
             tasks, runs, rows = bound_round(None, specialist=SEC)
             _evidence(rows)["specialists"]["reviewers"][0][name] = value
             with self.subTest(roster=name):
-                self.assertEqual(eligible(tasks, runs, rows), unbound("t_s2#1"))
+                self.assertEqual(eligible(tasks, runs, rows), refused("t_s2#1", owed=("t_s2#1",)))
         for name, extra in {"the reviewer twice": {"id": "sec", "card_id": "t_x"},
                             "the Card twice": {"id": "ops", "card_id": "t_s2"}}.items():
             tasks, runs, rows = bound_round(None, specialist=SEC)
             _evidence(rows)["specialists"]["reviewers"].append({"role": "advisory", "brief_sha256": "c" * 64, **extra})
             with self.subTest(roster=name):
-                self.assertEqual(eligible(tasks, runs, rows), unbound("t_s2#1"))
+                self.assertEqual(eligible(tasks, runs, rows), refused("t_s2#1", owed=("t_s2#1",)))
+
+    def test_retry_eligibility_the_numbered_build_header_is_stamped_once_and_never_overwritten(self):
+        legacy = card("t_b", "build", 0, header=f"- Repository: `{REPO}` (`/x`)\n- Workstream: `{WS}`\n")["body"]
+        stamped = rounds.numbered_header(legacy, REPO, 7, SHA2)
+        self.assertIsNotNone(stamped)
+        self.assertIsNotNone(rounds.numbered_header(legacy, REPO, 1, SHA2))  # Change 1 is a Change
+        found = rounds.header_declarations(stamped)
+        self.assertEqual((found["pr"], found["head"], found["unit"]), ((REPO, 7), SHA2, "u1"))
+        self.assertEqual(stamped.replace(f"- Pull Request: `{REPO}#7`\n- Expected HEAD SHA: `{SHA2}`\n", ""), legacy)
+        self.assertEqual(rounds.numbered_header(stamped, REPO, 7, SHA2.upper()), stamped)  # replay: unchanged
+        half = legacy.replace(f"- Workstream: `{WS}`\n", f"- Workstream: `{WS}`\n- Pull Request: `{REPO}#7`\n")
+        self.assertEqual(rounds.header_declarations(rounds.numbered_header(half, REPO, 7, SHA2))["head"], SHA2)
+        for name, body, args in (("another Change", stamped, (REPO, 8, SHA2)), ("another head", stamped, (REPO, 7, SHA3)),
+                                 ("another Repository", stamped, ("acme/other", 7, SHA2)),
+                                 ("a short head", legacy, (REPO, 7, SHA2[:12])), ("Change 0", legacy, (REPO, 0, SHA2)),
+                                 ("a repeated stamp", stamped + "", (REPO, 7, SHA2)),
+                                 ("a local target", legacy.replace("## Unit", f"- Local branch target: `f` (base=`m`, "
+                                                                   f"head=`{SHA2}`)\n\n## Unit"), (REPO, 7, SHA2)),
+                                 ("no header", "## Unit\nwork\n", (REPO, 7, SHA2)),
+                                 ("CRLF", legacy.replace("\n", "\r\n"), (REPO, 7, SHA2))):
+            if name == "a repeated stamp":
+                body = stamped.replace("## Unit", f"- Pull Request: `{REPO}#7`\n## Unit")
+            with self.subTest(refused=name):
+                self.assertIsNone(rounds.numbered_header(body, *args))

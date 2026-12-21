@@ -53,6 +53,7 @@ from .common import (
     unit_line,
 )
 from ..verification.retry_assessment import ledger_open_code_ids, retry_decision_stamp_line
+from ..verification.rounds import numbered_header
 from ..verification.review_correction import correction_section, mandatory_findings_stamp, parse_mandatory_findings
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
@@ -435,3 +436,22 @@ def spawn_build_locked(
         "worktrees_excluded": worktrees_excluded,
         **unit_field(clean_unit),
     }
+
+
+def stamp_build_target(board: Optional[str], build_id: Optional[str], *, workstream: str, full_repo: str,
+                       pr: Optional[int], head: Optional[str]) -> bool:
+    """The numbered Build handoff (Verify of Change ``pr`` at its reviewed full ``head``): Build ``build_id``'s trusted
+    header gains its ``- Pull Request:`` and ``- Expected HEAD SHA:`` stamps (`rounds.numbered_header`) through Hermes
+    ``kanban_db.edit_task``, every other line kept. Idempotent; a header stating another target is never overwritten.
+    ``False`` when nothing is persisted (a local target, no Build or full head, no such Build of the Workstream, a
+    conflicting header): that Build then names no numbered Change, so its findings give no Retry reason."""
+    from hermes_cli import kanban_db as kb
+
+    if pr is None or not build_id or head is None:
+        return False
+    with open_board(board) as conn:
+        task = kb.get_task(conn, build_id)
+        if task is None or task.tenant != workstream or "factonio:build" not in (task.skills or []):
+            return False
+        body = numbered_header(task.body, full_repo, pr, head)
+        return body is not None and (body == task.body or bool(kb.edit_task(conn, build_id, body=body)))

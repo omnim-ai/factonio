@@ -25,11 +25,12 @@ from tests.test_findings_ledger import (  # noqa: E402
 )
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 from tests._ledger_fixtures import (  # noqa: E402
-    BUILD_HEADER, change_fields, record_round, seed_numbered, verify_header,
+    change_fields, record_round, seed_numbered, verify_header,
 )
+from factonio.verification import rounds  # noqa: E402
 from tests.retry_eligibility_cases import (  # noqa: E402
-    ADVICE, CHANGE, HEADER, NONE_OPEN, SEC, SLUG, TestRetryEligibilityBinding, _evidence, admitted, bound_round, by_id,
-    edit_header, eligible, prior_round, set_report, unbound,
+    ADVICE, BLOCKER, CHANGE, HEADER, NONE_OPEN, SEC, SLUG, TestRetryEligibilityBinding, _evidence, admitted,
+    bound_round, by_id, edit_header, eligible, ledger, prior_round, refused, set_report,
 )
 
 D1, D2 = "d_" + "a" * 12, "d_" + "b" * 12
@@ -354,9 +355,9 @@ def at_limit(*, newest_status: str = "done", verify_status: str = "done", unit: 
     its recorded Verify round, every record naming the Change (`record_round`), so the newest finding is a bound
     reason. The implicit Unit names no Change, so (as with ``mechanical``: legacy records naming no Change, no round
     recorded) a failing Mechanical Verification receipt of ``t_b2`` is its reason instead."""
-    build_header, stamp = ("", lambda head: "") if mechanical else (BUILD_HEADER, verify_header)
-    b1 = card("t_b1", "build", 0, unit=unit, header=build_header)
-    b2 = card("t_b2", "build", 2, status=newest_status, unit=unit, header=build_header)
+    stamp = (lambda head: "") if mechanical else verify_header  # a verified Build's header: its numbered handoff
+    b1 = card("t_b1", "build", 0, unit=unit, header=stamp(SHA1))
+    b2 = card("t_b2", "build", 2, status=newest_status, unit=unit, header=stamp(SHA2))
     tasks = [b1, card("t_c1", "code", 1, unit=unit, header=stamp(SHA1)), b2,
              card("t_c2", "code", 3, status=verify_status, unit=unit, header=stamp(SHA2))]
     tasks[1]["parents"], tasks[3]["parents"] = ("t_b1",), ("t_b2",)
@@ -387,9 +388,12 @@ def verifying(build_id: str, card_id: str = "t_c3", head: str = SHA3) -> None:
 def verified(build_id: str, card_id: str = "t_c3", head: str = SHA3) -> None:
     """Spawned Build ``build_id`` completes Change 7 at ``head`` and its recorded round's Code Check ``card_id``
     (`verifying`) rejects it again: a bound reason for the next Build."""
+    from factonio.orchestrator.build import stamp_build_target
+
     if card_id not in _cards():
         verifying(build_id, card_id, head)
     _complete(build_id, {"head_sha": head, **change_fields()})
+    assert stamp_build_target(None, build_id, workstream=WS, full_repo=REPO, pr=7, head=head)  # its numbered handoff
     _complete(card_id, {"verdict": "reject", "findings": REJECT_AGAIN, "head_sha": head, **change_fields()})
     record_round(build_id, head, code=card_id)
 
@@ -1593,34 +1597,36 @@ UNBINDINGS: dict[str, Any] = {
     "Cards linked to an older Build": lambda t, r, rows: [c.update(parents=("t_b1",)) for c in t[3:]],
     "Cards not done": lambda t, r, rows: [c.update(status="archived") for c in t[3:]],
     "a header for another head": lambda t, r, rows: [c.update(body=c["body"].replace(SHA2, SHA3)) for c in t[3:]],
+    "a legacy Build header": lambda t, r, rows: t[2].update(body=t[2]["body"].replace(f"- Pull Request: `{REPO}#7`\n", "")),
     "a local round for a published Change": lambda t, r, rows: _evidence(rows).update(
         target_mode="local", pr_number=None, branch="feat", base_branch="main"),
 }
 
 
 class TestRetryEligibility(unittest.TestCase):
-    """`retry_eligibility`: one decision for the guards and the Retry Card; bound advisories are reasons, not repairs."""
+    """`retry_eligibility`: one decision for the guards and the Retry Card; only a bound Code Check blocker on a
+    rejection or a required specialist's rejection is a reason, apart from the repairs owed."""
 
-    def test_retry_eligibility_bound_advice_of_either_kind_is_an_optional_reason(self):
-        self.assertEqual(eligible(*bound_round(None, specialist=SEC)), admitted(("t_s2#1",)))
-        self.assertEqual(eligible(*bound_round()), admitted(("t_c2#1",)))
+    def test_retry_eligibility_only_the_two_qualifying_rejections_are_reasons(self):
+        self.assertEqual(eligible(*bound_round(None, specialist=SEC)), admitted("t_s2#1"))
+        self.assertEqual(eligible(*bound_round()), admitted("t_c2#1"))
         gap = {**NC_SCENARIO, "kind": "verification", "severity": "non-blocking"}
         mixed = eligible(*bound_round(specialist=SEC, behavior=("inconclusive", [gap])))
-        self.assertEqual(mixed, admitted(("t_c2#1", "t_s2#1")))
-        blocking = {"rule": "r", "kind": "code", "severity": "blocking", "issue": "x"}
-        self.assertEqual(eligible(*bound_round(blocking)), admitted(owed=("t_c2#1",)))
+        self.assertEqual(mixed, admitted("t_c2#1", "t_s2#1"))
+        self.assertEqual(eligible(*bound_round(ADVICE)), refused("t_c2#1"))  # advice alone never authorizes
+        self.assertEqual(eligible(*bound_round(None, specialist=SEC, role="advisory")), refused("t_s2#1"))
 
-    def test_retry_eligibility_each_broken_binding_leaves_only_unbound_advice(self):
+    def test_retry_eligibility_each_broken_binding_leaves_only_owed_findings(self):
         for name, change in UNBINDINGS.items():
             tasks, runs, rows = bound_round(specialist=SEC)
             change(tasks, runs, rows)
-            local = ["t_c2#1", "t_s2#1"] if name == "a local round for a published Change" else []
+            local = ("t_c2#1", "t_s2#1") if name == "a local round for a published Change" else ()
             with self.subTest(name):
-                self.assertEqual(eligible(tasks, runs, rows),
-                                 {**NONE_OPEN, "advice_only": ["t_c2#1", "t_s2#1"], "local_target": local})
+                self.assertEqual(eligible(tasks, runs, rows), refused("t_c2#1", "t_s2#1", owed=("t_c2#1", "t_s2#1"),
+                                                                      local=local))
         tasks, runs, rows = bound_round(None, specialist=SEC)
         runs["t_s2"] = [{**runs["t_s2"][0], "outcome": "crashed"}]
-        self.assertEqual(eligible(tasks, runs, rows)["optional"], [])
+        self.assertEqual(eligible(tasks, runs, rows)["reasons"], [])
 
     def test_retry_eligibility_a_local_target_binds_on_no_branch_or_base(self):
         local = (f"- Repository: `{REPO}` (`/x`)\n- Local branch target: `feat` (base=`main`, head=`{SHA2}`)\n"
@@ -1631,18 +1637,18 @@ class TestRetryEligibility(unittest.TestCase):
             for t in tasks[3:]:
                 t["body"] = t["body"].replace(HEADER, local)
             runs["t_b2"] = [{**run(repo=REPO, branch="feat", base_branch=base, head_sha=SHA2), "id": 2}]
-            runs["t_c2"] = [{**run("pass", [ADVICE], repo=REPO, branch="feat", base_branch="main", head_sha=SHA2),
+            runs["t_c2"] = [{**run("reject", [BLOCKER], repo=REPO, branch="feat", base_branch="main", head_sha=SHA2),
                              "id": 3}]
             _evidence(rows).update(target_mode="local", pr_number=None, branch="feat", base_branch="main")
             with self.subTest(base=base):
-                self.assertEqual(eligible(tasks, runs, rows),
-                                 {**NONE_OPEN, "advice_only": ["t_c2#1"], "local_target": ["t_c2#1"]})
+                self.assertEqual(eligible(tasks, runs, rows), refused("t_c2#1", owed=("t_c2#1",), local=("t_c2#1",)))
 
-    def test_retry_eligibility_a_prior_advisory_qualifies_only_when_reported_open_on_the_reviewed_change(self):
-        for mark, want in (("open", admitted(("t_c1#1",))), ("fixed", NONE_OPEN), (None, unbound("t_c1#1"))):
+    def test_retry_eligibility_a_prior_blocker_qualifies_only_when_validly_reported_open_on_the_reviewed_change(self):
+        for mark, want in (("open", admitted("t_c1#1")), ("fixed", NONE_OPEN), (None, refused("t_c1#1", owed=("t_c1#1",)))):
             tasks, runs, rows = prior_round("t_c2")
-            if mark is None:  # an unstamped later pass reporting nothing: no status, no binding
-                edit_header(by_id(tasks, "t_c2"), lambda h: h.replace("- Prior findings: `t_c1#1`=code/non-blocking\n", ""))
+            if mark is None:  # an unstamped later rejection reporting nothing: no status, no reason
+                edit_header(by_id(tasks, "t_c2"), lambda h: "".join(
+                    f"{x}\n" for x in h.rstrip("\n").split("\n") if not x.startswith("- Prior")))
             set_report(runs, "t_c2", prior_findings=None if mark is None else [
                 {"id": "t_c1#1", "status": mark, "evidence": "ran it"}])
             with self.subTest(mark=mark):
@@ -1650,39 +1656,36 @@ class TestRetryEligibility(unittest.TestCase):
 
     def test_retry_eligibility_non_code_findings_alone_are_refused_and_never_veto_a_reason(self):
         self.assertEqual(eligible(*nc_first_round(), []), {**NONE_OPEN, "non_code_only": ["t_b1#1"]})
-        blocking = {"rule": "x", "kind": "code", "severity": "blocking", "issue": "bad"}
-        tasks, runs, rows = bound_round(blocking, behavior=("inconclusive", [NC_SCENARIO]))
-        self.assertEqual(eligible(tasks, runs, rows), admitted(owed=("t_c2#1",)))  # a bound repair: a reason
-        groups = fl.ledger_groups(fl.build_findings_ledger(tasks, runs, [], unit="u1"))
+        tasks, runs, rows = bound_round(behavior=("inconclusive", [NC_SCENARIO]))
+        self.assertEqual(eligible(tasks, runs, rows), admitted("t_c2#1"))  # a qualifying rejection: a reason
+        groups = fl.ledger_groups(ledger(tasks, runs, rows))
         self.assertEqual([e["id"] for e in groups[fl.GROUP_OPEN_NON_CODE]], ["t_h2#1"])  # still routed beside it
         self.assertEqual(eligible(tasks, runs, []), {**NONE_OPEN, "owed": ["t_c2#1"], "non_code_only": ["t_h2#1"]})
         self.assertEqual(eligible(*nc_reverified("fixed"), []), NONE_OPEN)
         legacy = eligible(*nc_first_round({"rule": "r", "kind": "bogus"}, "reject"), [])
-        self.assertEqual((legacy["non_code_only"], legacy["unbound"]), ([], ["t_b1#1"]))  # an invalid kind reads as code
-        self.assertEqual(ra.retry_eligibility({"entries": []}, tasks=[], runs={}, rounds=[], repo=SLUG, workstream=WS,
-                                              unit="u1"), NONE_OPEN)
+        self.assertEqual((legacy["non_code_only"], legacy["ineligible"]), ([], ["t_b1#1"]))  # an invalid kind reads as code
+        self.assertEqual(ra.retry_eligibility({"entries": []}, rounds.Evidence([], {}, [], SLUG, WS, "u1")), NONE_OPEN)
 
-    def test_retry_eligibility_unbound_findings_are_listed_until_a_reason_or_non_code_work_is_open(self):
+    def test_retry_eligibility_ineligible_findings_are_listed_until_a_reason_or_non_code_work_is_open(self):
         def entry(eid: str, lane: str = "code", kind: str = "code", sev: Optional[str] = "non-blocking",
                   st: str = "open", **more: Any) -> dict[str, Any]:
             return {"id": eid, "lane": lane, "kind": kind, "severity": sev, "status": st, "status_reports": [],
                     "source": {"card_id": eid.split("#")[0], "run_id": None, "ordinal": 1}, **more}
 
         def listed(*entries: dict[str, Any]) -> tuple[list[str], list[str]]:
-            out = ra.retry_eligibility({"entries": list(entries)}, tasks=[], runs={}, rounds=[], repo=SLUG,
-                                       workstream=WS, unit="u1")
-            return out["advice_only"], out["unbound"]
+            out = ra.retry_eligibility({"entries": list(entries)}, rounds.Evidence([], {}, [], SLUG, WS, "u1"))
+            return out["ineligible"], out["owed"]
 
         alone = [entry("a#1"), entry("b#1", lane="behavior"), entry("s#1", lane="specialist:sec", advisory=True),
                  entry("f#1", sev=None, st="fixed")]
         self.assertEqual(listed(*alone), (["a#1", "b#1", "s#1"], []))
         for owed in (entry("c#1", sev=None), entry("c#2", sev="blocking"), entry("r#1", lane="specialist:sec")):
             with self.subTest(owed=owed["id"]):  # an unbound repair stays owed and is no reason either
-                self.assertEqual(listed(*alone, owed), (["a#1", "b#1", "s#1"], [owed["id"]]))
-        for other in (entry("m#1", lane="mechanical"), entry("n#1", kind="scenario"),
-                      entry("v#1", lane="behavior", kind="verification")):
+                self.assertEqual(listed(*alone, owed), ([owed["id"], "a#1", "b#1", "s#1"], [owed["id"]]))
+        for other, owed_ids in ((entry("m#1", lane="mechanical"), ["m#1"]), (entry("n#1", kind="scenario"), []),
+                                (entry("v#1", lane="behavior", kind="verification"), [])):
             with self.subTest(other=other["id"]):
-                self.assertEqual(listed(*alone, other), ([], []))
+                self.assertEqual(listed(*alone, other), ([], owed_ids))
         self.assertEqual(listed(entry("f#1", st="fixed")), ([], []))
 
 

@@ -1,10 +1,12 @@
-"""Unit `retry-eligibility` (#651, owner decision `d_61e8b5e4f4d1`): a specialist rejection or a code finding at either
-severity drives one bounded same-Change Retry through the public `factonio_spawn_build` tool on an isolated board and
-Decision Trail only when every source names one numbered Change at one full head; non-code, unbound or local-target
-findings alone still refuse, and replay and the Retry limit behave as before (pure core:
+"""Unit `retry-eligibility` (#651, owner decisions `d_61e8b5e4f4d1` and `d_670f1fb5f865`): only a required
+specialist's rejection or a Code Check rejection with an open blocking code finding drives one bounded same-Change
+Retry through the public `factonio_spawn_build` tool on an isolated board and Decision Trail, and only when every
+source names one numbered Change at one full head; advice, an advisory specialist and Behavior Check alone refuse
+before any assessment or spend, and replay and the Retry limit behave as before (pure core:
 tests/retry_eligibility_cases.py, tests/test_retry_limit.py `TestRetryEligibility`).
 
-`TestNumberedRetry` holds the focused targets: each runs its pure matrix, then the public spawns.
+`TestNumberedRetry` holds the focused targets: each runs its pure matrix, then the public spawns. Every refusal goes
+through one assertion (`SpawnAssertions.assert_refused`): ``ok: false``, its explanation, nothing persisted.
 
 Negative controls (`NEGATIVE_CONTROLS`): with ``FACTONIO_RETRY_ELIGIBILITY_FAULT=<name>`` this module runs with that
 rule disabled, and each named test then fails (`test_retry_eligibility_each_negative_control_fails_its_named_tests`
@@ -15,6 +17,7 @@ tests.test_retry_eligibility`` exits nonzero where the unfaulted run exits 0.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sys
 import unittest
@@ -30,23 +33,28 @@ from factonio.verification import findings_ledger as fl, retry_assessment as ra,
 from factonio.verification.panel import parse_json_dict  # noqa: E402
 from factonio.verification.panel_parts.stamps import card_header_block  # noqa: E402
 from factonio.verification.review_correction import parse_mandatory_findings  # noqa: E402
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 from tests.test_findings_ledger import NC_SCENARIO, REPO, SHA2, SHA3, WS, _register, _seed  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
 from tests.retry_eligibility_cases import (  # noqa: E402,F401  (the pure cases run here too, faulted or not)
-    ADVICE, BEHAVIOR_ADVICE, HEADER, SEC, UNRELATED_LOCAL, TestRetryEligibilityBinding, assert_admission,
-    assert_board_links, assert_complete_evidence, assert_local_target, assert_round_target, assert_specialist_status,
-    bound_round, by_id, lane_round, panel, prior_round, set_report, superseded,
+    ADVICE, BEHAVIOR_BLOCKER, BLOCKER, CHANGE, LOCAL_DECLARATIONS, SEC, TestRetryEligibilityBinding, add_reviewer,
+    assert_admission, assert_board_links, assert_complete_evidence, assert_local_target, assert_round_target,
+    assert_specialist_status, bound_round, by_id, edit_header, header, lane_round, panel, prior_round, set_report,
+    superseded,
 )
 from tests._ledger_fixtures import card, run  # noqa: E402
-from tests.test_retry_limit import _amend, _cards, _define_card, _rows  # noqa: E402
+from tests.test_retry_limit import _amend, _cards, _complete, _db, _define_card, _rows  # noqa: E402
 
+setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 GAP = {**NC_SCENARIO, "kind": "verification", "severity": "non-blocking"}
 BOARD = {"t_b1", "t_c1", "t_b2", "t_c2", "t_h2"}
 NUMBERED = "a finding drives a Retry only on a numbered Change"
+NO_REASON = "give no reason to spend a Retry or start an assessment"
 Edit = Callable[[list[Any], dict[str, Any], list[Any]], None]
+POLICY = [{"id": "sec", "name": "Security", "role": "required", "brief": "Flag leaked secrets.", "model": None}]
 
 
-def seed_round(advisory: Optional[dict[str, Any]] = None, *, specialist: Optional[dict[str, Any]] = None,
+def seed_round(code: Optional[dict[str, Any]] = BLOCKER, *, specialist: Optional[dict[str, Any]] = None,
                behavior: tuple[str, list[Any]] = ("pass", []), round_change: Optional[dict[str, Any]] = None,
                change: Optional[Edit] = None, fixture: Optional[Callable[[], Any]] = None,
                trail_rows: tuple[dict[str, Any], ...] = ()) -> None:
@@ -57,10 +65,17 @@ def seed_round(advisory: Optional[dict[str, Any]] = None, *, specialist: Optiona
     from factonio.orchestrator.common import facade
     from factonio.orchestrator.verify import record_spawn_verify
 
-    tasks, runs, rows = fixture() if fixture else bound_round(advisory, specialist=specialist, behavior=behavior)
+    tasks, runs, rows = fixture() if fixture else bound_round(code, specialist=specialist, behavior=behavior)
     if change is not None:
         change(tasks, runs, rows)
-    _seed(tasks, runs)
+    _seed(tasks, {})
+    with contextlib.closing(_db()) as conn, conn:  # each run keeps its fixture id: stamps name the run they read
+        for t in tasks:
+            for r in runs.get(t["id"], []):
+                conn.execute("INSERT INTO task_runs (id, task_id, profile, status, started_at, ended_at, outcome, "
+                             "metadata) VALUES (?, ?, 'factonio', ?, ?, ?, ?, ?)",
+                             (r.get("id"), t["id"], r["outcome"], t["created_at"], t["created_at"] + 1, r["outcome"],
+                              r["metadata"]))
     slug = str(facade().get_repo(REPO)["slug"])
     for row in rows:
         ev = {**row["evidence"], **(round_change or {})}
@@ -94,33 +109,38 @@ def persisted() -> tuple[set[str], int, int]:
     return set(_cards()), len(_rows("spawn_build")), len(_rows("spawn_assessment"))
 
 
+def group(body: str, title: str) -> list[str]:
+    section = body.split(f"\n### {title}\n", 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
+    return [line.split("`")[1] for line in section.splitlines() if line.startswith("- `")]
+
+
 class SpawnAssertions(unittest.TestCase):
-    def assert_retry(self, out: dict[str, Any], optional: list[str], *, owed: tuple[str, ...] = (),
-                     non_code: tuple[str, ...] = (), board: frozenset[str] = frozenset()) -> str:
-        """One Build on Unit ``u1`` naming ``optional`` (with its safe evidence) apart from the ``owed`` repairs and
-        the ``non_code`` work; nothing else persisted."""
+    def assert_retry(self, out: dict[str, Any], reasons: list[str], *, owed: Optional[tuple[str, ...]] = None,
+                     advice: tuple[str, ...] = (), non_code: tuple[str, ...] = (), board: frozenset[str] = frozenset(),
+                     spent: int = 1) -> str:
+        """One Build on Unit ``u1`` naming its qualifying ``reasons`` apart from the ``owed`` repairs (default: the
+        reasons), the optional ``advice`` (with its safe evidence) and the ``non_code`` work; nothing else
+        persisted."""
         self.assertEqual((out["ok"], out["phase"], out["unit"]), (True, "build", "u1"), out)
         body = _cards()[out["task_id"]]["body"]
         ledger = body[body.index(fl.LEDGER_HEADING):]
+        owed = tuple(reasons) if owed is None else owed
         self.assertEqual(parse_mandatory_findings(body), list(owed))  # optional advice is never a mandatory correction
         self.assertEqual(ra.ledger_open_code_ids(body), list(owed))
-        if optional:
-            self.assertIn(f"requested for the open advisories {', '.join(f'`{i}`' for i in optional)}; fixing them "
-                          "stays optional.", ledger)
+        if reasons:
+            self.assertIn(f"{fl.QUALIFYING_LABEL} {', '.join(f'`{i}`' for i in reasons)}.\n", ledger)
         else:
-            self.assertNotIn("requested for the open advisories", ledger)
-        advisories = ledger.split(f"### {fl.GROUP_OPEN_ADVISORY}\n", 1)[1].split("\n### ", 1)[0]
-        for fid in optional:
-            self.assertIn(f"`{fid}`", advisories)
+            self.assertNotIn(fl.QUALIFYING_LABEL, ledger)
+        self.assertEqual(group(ledger, fl.GROUP_OPEN_ADVISORY), list(advice))
+        for fid in advice:
             self.assertIn(f"#### `{fid}`\n- group: {fl.GROUP_OPEN_ADVISORY}", ledger)  # its safe evidence
-        non_code_group = ledger.split(f"### {fl.GROUP_OPEN_NON_CODE}\n", 1)[1].split("\n### ", 1)[0]
-        self.assertEqual([i for i in non_code if f"`{i}`" in non_code_group], list(non_code))
-        seeded = BOARD | board | ({"t_s2"} if "t_s2#1" in optional else set())
-        self.assertEqual(persisted(), (seeded | {out["task_id"]}, 1, 0))
+        self.assertEqual(group(ledger, fl.GROUP_OPEN_NON_CODE), list(non_code))
+        self.assertEqual(persisted(), (BOARD | board | {out["task_id"]}, spent, 0))
         return body
 
     def assert_refused(self, tools: dict[str, Any], *phrases: str) -> None:
-        """The request returns ``ok: false`` with ``phrases`` in its error and persists no Card, assessment or spend."""
+        """The shared refusal: the request returns ``ok: false`` with ``phrases`` in its error and persists no Card,
+        assessment or spend."""
         before = persisted()
         out = spawn(tools)
         self.assertEqual((out["ok"], "retry_limit" in out, "task_id" in out), (False, False, False), out)
@@ -128,8 +148,10 @@ class SpawnAssertions(unittest.TestCase):
             self.assertIn(phrase, out["error"])
         self.assertEqual(persisted(), before)
 
-    def spawned(self, max_retries: int = 3, **seed: Any) -> tuple[dict[str, Any], Any]:
-        """The public tools on a fresh isolated home (the previous one closed) holding ``seed_round(**seed)``."""
+    def spawned(self, max_retries: int = 3, *, policy: Optional[list[Any]] = None, seed: bool = True,
+                **kw: Any) -> tuple[dict[str, Any], Any]:
+        """The public tools on a fresh isolated home (the previous one closed) holding ``seed_round(**kw)``
+        (``policy``: the Repository's specialist reviewers)."""
         tools = _tools()
         if getattr(self, "_home", None) is not None:
             self._home.close()
@@ -137,7 +159,14 @@ class SpawnAssertions(unittest.TestCase):
         self.addCleanup(self._home.close)
         path = self._home.enter_context(isolated_hermes_home())
         _register(path, max_retries=max_retries)
-        seed_round(**seed)
+        if policy is not None:
+            registry = path / "plugin-data" / "factonio" / "repos.json"
+            entries = json.loads(registry.read_text(encoding="utf-8"))
+            for entry in entries.values():
+                entry["specialist_reviewers"] = policy
+            registry.write_text(json.dumps(entries), encoding="utf-8")
+        if seed:
+            seed_round(**kw)
         return tools, path
 
 
@@ -150,41 +179,93 @@ def _fixture(make: Callable[..., Any], cid: str, edit: Optional[Edit] = None, **
     return build
 
 
+def _header(body: str) -> dict[str, Any]:
+    found = rounds.header_declarations(body)
+    return {k: found[k] for k in ("repo", "workstream", "unit", "pr", "head")}
+
+
 class TestNumberedRetry(SpawnAssertions):
     """The four focused acceptance targets of the numbered-Change contract."""
 
+    def produce(self, role: str) -> dict[str, Any]:
+        """A normal numbered Build of Unit ``u1`` handed off to Verify (`spawn_verification_pair` on Change 7 at
+        ``SHA2``), its saved Build header read back fresh, and its round's Verdicts completed: ``role`` ``code``
+        rejects with a blocker, ``specialist`` (required reviewer ``sec``) rejects beside a passing built-in round.
+        Returns ``{tools, build, code, behavior, specialist}``."""
+        from factonio.orchestrator import spawn_verification_pair
+        from factonio.orchestrator.build import stamp_build_target
+
+        tools, _ = self.spawned(policy=POLICY if role == "specialist" else None, seed=False)
+        build = spawn(tools)["task_id"]  # the Unit's first Build: no ledger, no finding
+        self.assertEqual(_header(_cards()[build]["body"])["pr"], None)  # created before its Change exists
+        _complete(build, {"head_sha": SHA2, **CHANGE})
+        out = spawn_verification_pair(REPO, WS, 7, impl_card_id=build, head_sha=SHA2, unit="u1")
+        self.assertEqual(_header(_cards()[build]["body"]), {"repo": REPO, "workstream": WS, "unit": "u1",
+                                                            "pr": (REPO, 7), "head": SHA2})  # the saved header itself
+        saved = _cards()[build]["body"]
+        self.assertIs(stamp_build_target(None, build, workstream=WS, full_repo=REPO, pr=7, head=SHA2), True)
+        self.assertEqual(_cards()[build]["body"], saved)  # a replayed handoff changes nothing
+        self.assertIs(stamp_build_target(None, build, workstream=WS, full_repo=REPO, pr=8, head=SHA2), False)
+        self.assertEqual(_cards()[build]["body"], saved)  # a conflicting one is never written
+        code, behavior = out["verify_code_task_id"], out["verify_behavior_task_id"]
+        _complete(code, {"verdict": "reject" if role == "code" else "pass", "findings": [BLOCKER] if role == "code"
+                         else [], "head_sha": SHA2, **CHANGE})
+        _complete(behavior, {"verdict": "pass", "findings": [], "head_sha": SHA2, "scenarios_run": [], **CHANGE})
+        specialist = (out.get("specialist_cards") or [None])[0]
+        if specialist is not None:
+            _complete(specialist, {**SEC, "head_sha": SHA2})
+        return {"tools": tools, "build": build, "code": code, "behavior": behavior, "specialist": specialist}
+
     def test_complete_evidence(self):
         assert_complete_evidence(self)
-        for name, cid, make, optional in (("specialist", "t_s2", lane_round, "t_s2#1"),
-                                          ("code", "t_c2", lane_round, "t_c2#1"),
-                                          ("behavior", "t_h2", lane_round, "t_h2#1"),
-                                          ("prior-open code", "t_c2", prior_round, "t_c1#1")):
-            with self.subTest(path=name):
-                tools, _ = self.spawned(fixture=_fixture(make, cid))
-                body = self.assert_retry(spawn(tools), [optional])
-                if cid == "t_s2":
-                    self.assertIn('"finding": "leak"', body)
-        with self.subTest("a code finding and a specialist rejection beside a verification gap"):
-            tools, _ = self.spawned(advisory=ADVICE, specialist=SEC, behavior=("inconclusive", [GAP]))
-            self.assert_retry(spawn(tools), ["t_c2#1", "t_s2#1"], non_code=("t_h2#1",))
-        with self.subTest("a blocking code finding stays owed beside optional advice"):
-            tools, _ = self.spawned(advisory={**ADVICE, "severity": "blocking"}, specialist=SEC)
-            self.assert_retry(spawn(tools), ["t_s2#1"], owed=("t_c2#1",))
+        assert_admission(self)
+        for role in ("code", "specialist"):
+            with self.subTest(producer=role):
+                made = self.produce(role)
+                fid = f"{made[role]}#1"
+                before = persisted()
+                out = spawn(made["tools"])
+                self.assertEqual((out["ok"], persisted()[1:]), (True, (before[1] + 1, 0)), out)
+                body = _cards()[out["task_id"]]["body"]
+                self.assertEqual(parse_mandatory_findings(body), [fid])
+                self.assertIn(f"{fl.QUALIFYING_LABEL} `{fid}`.\n", body)
+        with self.subTest("a Code Check blocker beside advice, a required rejection and a verification gap"):
+            tools, _ = self.spawned(specialist=SEC, behavior=("inconclusive", [GAP]),
+                                    change=lambda t, r, rows: set_report(r, "t_c2", findings=[BLOCKER, ADVICE]))
+            self.assert_retry(spawn(tools), ["t_c2#1", "t_s2#1"], advice=("t_c2#2",), non_code=("t_h2#1",),
+                              board=frozenset({"t_s2"}))
+        with self.subTest("a required rejection beside a passing built-in round"):
+            tools, _ = self.spawned(code=None, specialist=SEC)
+            body = self.assert_retry(spawn(tools), ["t_s2#1"], board=frozenset({"t_s2"}))
+            self.assertIn('"finding": "leak"', body)
+        with self.subTest("a prior Code Check blocker reported open"):
+            tools, _ = self.spawned(fixture=_fixture(prior_round, "t_c2"))
+            self.assert_retry(spawn(tools), ["t_c1#1"])
+        advice_only = "remain and no repair is owed; an advisory is optional and never spends a Retry"
+        for name, fixture, phrase in (("advice", _fixture(lane_round, "t_c2", finding=ADVICE), advice_only),
+                                      ("Behavior Check", _fixture(lane_round, "t_h2"), NO_REASON),
+                                      ("an advisory specialist", _fixture(lane_round, "t_s2", role="advisory"),
+                                       advice_only)):
+            for limit in (3, 1):
+                with self.subTest(f"{name} alone", max_retries=limit):  # no spend, no assessment, whatever the budget
+                    tools, _ = self.spawned(max_retries=limit, fixture=fixture)
+                    self.assert_refused(tools, phrase, "only a required specialist's rejection or a Code Check "
+                                        "rejection with an open blocking code finding does")
         with self.subTest("replay"):
-            tools, _ = self.spawned(specialist=SEC)
+            tools, _ = self.spawned(code=None, specialist=SEC)
             first = spawn(tools, idempotency_key="k-651")
             again = spawn(tools, idempotency_key="k-651")
             self.assertEqual((again["ok"], again["task_id"]), (True, first["task_id"]))
             self.assertEqual((persisted()[0], persisted()[2]), (BOARD | {"t_s2", first["task_id"]}, 0))
         with self.subTest("a duplicate round"):
-            tools, _ = self.spawned(specialist=SEC, change=lambda t, r, rows: rows.append({**rows[0], "id": "d_r2"}))
-            self.assert_refused(tools, "only open advisories t_s2#1 remain and no repair is owed")
+            tools, _ = self.spawned(change=lambda t, r, rows: rows.append({**rows[0], "id": "d_r2"}))
+            self.assert_refused(tools, "t_c2#1", NO_REASON)
         with self.subTest("one missing value"):
             tools, _ = self.spawned(fixture=_fixture(lane_round, "t_c2", lambda t, r, rows: set_report(
                 r, "t_c2", repo=None)))
-            self.assert_refused(tools, "only open advisories t_c2#1 remain")
+            self.assert_refused(tools, "t_c2#1", NO_REASON)
         with self.subTest("the exhausted budget"):
-            tools, _ = self.spawned(max_retries=1, specialist=SEC)
+            tools, _ = self.spawned(max_retries=1, code=None, specialist=SEC)
             out = spawn(tools)
             self.assertIs(out["ok"], False, out)
             limit = out["retry_limit"]
@@ -195,11 +276,24 @@ class TestNumberedRetry(SpawnAssertions):
 
     def test_round_target(self):
         assert_round_target(self)
-        for name, cid, make in (("specialist", "t_s2", lane_round), ("prior-open behavior", "t_h2", prior_round)):
-            for declared in ({"branch": "other", "base_branch": "dev"}, {"base_branch": "dev"}):
+        for name, cid, make in (("specialist", "t_s2", lane_round), ("code", "t_c2", lane_round),
+                                ("prior-open code", "t_c2", prior_round)):
+            for declared in ({"branch": "other", "base_branch": "dev"}, {"base_branch": "dev"},
+                             LOCAL_DECLARATIONS["local mode"]):
                 with self.subTest(path=name, round=declared):
                     tools, _ = self.spawned(fixture=_fixture(make, cid), round_change=declared)
-                    self.assert_refused(tools, "only open advisories", NUMBERED)
+                    self.assert_refused(tools, NO_REASON, NUMBERED)
+            with self.subTest(path=name, url="the same path and number on another host"):
+                tools, _ = self.spawned(fixture=_fixture(make, cid, lambda t, r, rows, c=cid: set_report(
+                    r, c, published_pr="https://ghe.example.com/acme/svc/pull/7")))
+                self.assert_refused(tools, NO_REASON)
+        with self.subTest("a later Code Check rejecting on an old id whose prior stamp says none"):
+            def none(t: list[Any], r: dict[str, Any], rows: list[Any]) -> None:
+                edit_header(by_id(t, "t_c2"), lambda h: "".join(
+                    f"{x}\n" for x in h.rstrip("\n").split("\n") if not x.startswith("- Prior"))
+                    + "- Prior findings: none\n- Prior finding sources: none\n")
+            tools, _ = self.spawned(fixture=_fixture(prior_round, "t_c2", none))
+            self.assert_refused(tools, "t_c1#1", NO_REASON)
         with self.subTest("scenario work beside a rejection of another Change"):
             tools, _ = self.spawned(specialist=SEC, behavior=("inconclusive", [{**NC_SCENARIO, "severity": "non-blocking"}]),
                                     round_change={"pr_number": 8})
@@ -207,102 +301,113 @@ class TestNumberedRetry(SpawnAssertions):
 
     def test_specialist_status(self):
         assert_specialist_status(self)
-        for name, meta in (("another Change", {"pr_number": 8}), ("an unlinked local target", UNRELATED_LOCAL)):
-            with self.subTest(build_report=name):
-                tools, _ = self.spawned(fixture=_fixture(lane_round, "t_s2", lambda t, r, rows, m=meta: set_report(
-                    r, "t_b2", **m)))
-                self.assert_refused(tools, "only open advisories t_s2#1 remain")
-        def gap(t: list[Any], r: dict[str, Any], rows: list[Any]) -> None:
-            set_report(r, "t_h2", verdict="inconclusive", findings=[NC_SCENARIO])
-        tools, _ = self.spawned(fixture=_fixture(lambda cid: superseded("advisory"), "", gap))
-        _seed([_define_card()], {})
-        out = _amend(tools, "scenario_fix")
-        self.assertIs(out["ok"], True, out)
-        body = _cards()[out["task_id"]]["body"]
-        groups = {g: body.split(f"### {g}\n", 1)[1].split("\n### ", 1)[0] for g in (fl.GROUP_FIXED, fl.GROUP_OPEN_ADVISORY)}
-        self.assertNotIn("`t_s2#1`", groups[fl.GROUP_FIXED])  # a pass, however matching, is no recorded fix
-        self.assertIn("`t_s2#1`", groups[fl.GROUP_OPEN_ADVISORY])
-        self.assertIn("`t_h2#1`", body.split(f"### {fl.GROUP_OPEN_NON_CODE}\n", 1)[1].split("\n### ", 1)[0])
+
+        def authorized(source: str, decider: str, mark: Optional[str], *more: Callable[[Any], None]) -> Callable[[], Any]:
+            """`superseded` (then ``more``), and a Code Check blocker ``t_c9`` on the newest round: an independent
+            qualifying reason."""
+            def make() -> Any:
+                found = superseded(source, decider, mark)
+                for edit in more:
+                    edit(found)
+                tasks, runs, rows = found
+                build, head = rows[-1]["card_id"], rows[-1]["evidence"]["head_sha"]
+                tasks.append({**card("t_c9", "code", 90, header=header(head)), "parents": (build,)})
+                runs["t_c9"] = [{**run("reject", [BLOCKER], head_sha=head, **CHANGE), "id": 91}]
+                rows[-1]["evidence"]["verify_code_task_id"] = "t_c9"
+                return found
+            return make
+        board = frozenset({"t_s2", "t_b3", "t_s3", "t_c9"})
+        with self.subTest("the same required reviewer's valid fix resolves it"):
+            tools, _ = self.spawned(fixture=authorized("required", "required", "fixed"))
+            body = self.assert_retry(spawn(tools), ["t_c9#1"], board=board)
+            self.assertIn("t_s2#1", group(body, fl.GROUP_FIXED))
+        for name, decider, mark in (("an advisory Card claiming it fixed", "advisory", "fixed"),
+                                    ("a required pass alone", "required", None)):
+            with self.subTest(f"{name} leaves it owed"):
+                tools, _ = self.spawned(fixture=authorized("required", decider, mark))
+                self.assert_retry(spawn(tools), ["t_c9#1"], owed=("t_s2#1", "t_c9#1"), board=board)
+        with self.subTest("a valid fix stays fixed past an unstamped advisory rejection, in the assessment too"):
+            later = {"verdict": "reject", "reason": "x", "findings": ["y"]}
+            tools, _ = self.spawned(max_retries=1, fixture=authorized(
+                "required", "required", "fixed",
+                lambda f: add_reviewer(f, 5, "advisory", "5" * 40, result=later)))
+            out = spawn(tools)
+            assessment = _cards()[out["retry_limit"]["assessment_task_id"]]["body"]
+            self.assertIn("t_s2#1", group(assessment, fl.GROUP_FIXED))
+            self.assertNotIn("t_s2#1", ra.ledger_open_code_ids(assessment))
+        with self.subTest("the amendment agrees"):
+            def gap(t: list[Any], r: dict[str, Any], rows: list[Any]) -> None:
+                set_report(r, "t_h2", verdict="inconclusive", findings=[NC_SCENARIO])
+            for decider, fixed in (("required", True), ("advisory", False)):
+                tools, _ = self.spawned(fixture=_fixture(lambda _c, d=decider: superseded("required", d), "", gap))
+                _seed([_define_card()], {})
+                out = _amend(tools, "scenario_fix")
+                self.assertIs(out["ok"], True, out)
+                body = _cards()[out["task_id"]]["body"]
+                self.assertEqual("t_s2#1" in group(body, fl.GROUP_FIXED), fixed)
+                self.assertEqual("t_s2#1" in group(body, fl.GROUP_OPEN_CODE), not fixed)
+                self.assertIn("t_h2#1", group(body, fl.GROUP_OPEN_NON_CODE))
 
     def test_local_target(self):
         assert_local_target(self)
         for cid in ("t_c2", "t_s2"):
-            with self.subTest(lane=cid, link="a matching publication receipt"):
-                tools, _ = self.spawned(fixture=_fixture(lane_round, cid, local=True), trail_rows=(published(),))
-                self.assert_refused(tools, f"only open advisories {cid}#1 remain", NUMBERED, "never an unpublished branch")
-
-        def blocking(t: list[Any], r: dict[str, Any], rows: list[Any]) -> None:
-            set_report(r, "t_c2", verdict="reject", findings=[{**ADVICE, "severity": "blocking"}])
-        for limit in (3, 1):
-            with self.subTest("a blocking finding on the local target is owed, never a reason", max_retries=limit):
-                tools, _ = self.spawned(max_retries=limit, fixture=_fixture(lane_round, "t_c2", blocking, local=True),
-                                        trail_rows=(published(),))
-                self.assert_refused(tools, "t_c2#1 are not bound to the Unit's reviewed Change", NUMBERED)
+            for limit in (3, 1):
+                with self.subTest(lane=cid, link="a matching publication receipt", max_retries=limit):
+                    tools, _ = self.spawned(max_retries=limit, fixture=_fixture(lane_round, cid, local=True),
+                                            trail_rows=(published(),))
+                    self.assert_refused(tools, f"{cid}#1", NO_REASON, NUMBERED, "never an unpublished branch")
         with self.subTest("an independent reason: a Mechanical Verification failure"):
-            tools, _ = self.spawned(fixture=_fixture(lane_round, "t_c2", blocking, local=True),
-                                    trail_rows=(mechanical_failure(),))
+            tools, _ = self.spawned(fixture=_fixture(lane_round, "t_c2", local=True), trail_rows=(mechanical_failure(),))
             receipt = next(r["id"] for r in _rows("mechanical_verify"))
-            self.assert_retry(spawn(tools), [], owed=("t_c2#1", f"{receipt}#1"))
+            self.assert_retry(spawn(tools), [f"{receipt}#1"], owed=("t_c2#1", f"{receipt}#1"))
 
 
 class TestRetryEligibilitySpawns(SpawnAssertions):
     def test_retry_eligibility_a_first_panel_member_code_finding_starts_one_build(self):
-        tools, _ = self.spawned(change=panel("t_c2", ADVICE))
+        tools, _ = self.spawned(code=None, change=panel("t_c2", BLOCKER))
         self.assert_retry(spawn(tools), ["t_c2#1"], board=frozenset({"t_c3", "t_h3"}))
 
-    def test_retry_eligibility_a_later_panel_member_behavior_code_finding_starts_one_build(self):
-        tools, _ = self.spawned(change=panel("t_h3", BEHAVIOR_ADVICE))
-        self.assert_retry(spawn(tools), ["t_h3#1"], board=frozenset({"t_c3", "t_h3"}))
+    def test_retry_eligibility_a_later_panel_member_code_finding_starts_one_build(self):
+        tools, _ = self.spawned(code=None, change=panel("t_c3", BLOCKER))
+        self.assert_retry(spawn(tools), ["t_c3#1"], board=frozenset({"t_c3", "t_h3"}))
 
-    def test_retry_eligibility_a_non_blocking_code_finding_on_a_pass_starts_one_build(self):
-        tools, _ = self.spawned(advisory={"rule": "doc", "kind": "code", "severity": "non-blocking", "issue": "stale"})
-        self.assert_retry(spawn(tools), ["t_c2#1"])
+    def test_retry_eligibility_a_panel_behavior_finding_starts_nothing(self):
+        tools, _ = self.spawned(code=None, change=panel("t_h3", BEHAVIOR_BLOCKER))
+        self.assert_refused(tools, "t_h3#1", NO_REASON)
 
     def test_retry_eligibility_refuses_a_conflicting_or_crashed_report_alone(self):
         for name, edit in (("another head", lambda t, r, rows: set_report(r, "t_c2", head_sha=SHA3)),
                            ("crashed", lambda t, r, rows: r["t_c2"][0].update(outcome="crashed"))):
             with self.subTest(name):
-                tools, _ = self.spawned(advisory=ADVICE, change=edit)
-                self.assert_refused(tools)
+                tools, _ = self.spawned(change=edit)
+                self.assert_refused(tools, NO_REASON)
 
     def test_retry_eligibility_an_unlinked_source_card_refuses(self):
-        for cid in ("t_c2", "t_h2", "t_s2"):
+        for cid in ("t_c2", "t_s2"):
             for parents in ((), ("t_b1",)):
                 with self.subTest(lane=cid, parents=parents):
                     tools, _ = self.spawned(fixture=_fixture(
                         lane_round, cid, lambda t, r, rows, c=cid, p=parents: by_id(t, c).update(parents=p)))
-                    self.assert_refused(tools, f"only open advisories {cid}#1 remain")
+                    self.assert_refused(tools, f"{cid}#1", NO_REASON)
+
+    def test_retry_eligibility_a_legacy_build_header_never_qualifies(self):
+        for stamp in ("- Pull Request:", "- Expected HEAD SHA:"):
+            for cid in ("t_c2", "t_s2"):
+                with self.subTest(removed=stamp, lane=cid):
+                    tools, _ = self.spawned(fixture=_fixture(lane_round, cid, lambda t, r, rows, s=stamp: edit_header(
+                        by_id(t, "t_b2"), lambda h: "".join(f"{x}\n" for x in h.rstrip("\n").split("\n")
+                                                            if not x.startswith(s)))))
+                    self.assert_refused(tools, f"{cid}#1", NO_REASON)
 
     def test_retry_eligibility_an_unbound_finding_never_falls_through_to_a_build_or_assessment(self):
-        """A round of another Change binds nothing, whatever its verdict and the budget; a blocking finding with a
-        conflicting head stays owed, yet starts neither a Build nor an assessment."""
-        def other_change(verdict: str, blocking: bool) -> Edit:
-            def edit(t: list[Any], r: dict[str, Any], rows: list[Any]) -> None:
-                rows[0]["evidence"]["pr_number"] = 8
-                set_report(r, "t_c2", verdict=verdict, findings=[{**ADVICE, "severity": "blocking"}] if blocking else [])
-            return edit
+        """A round of another Change binds nothing, whatever its verdict and the budget; a blocking finding stays
+        owed, yet starts neither a Build nor an assessment."""
         for limit in (3, 1):
             for verdict in ("pass", "inconclusive", "reject"):
-                with self.subTest(max_retries=limit, verdict=verdict, finding="advice"):
-                    tools, _ = self.spawned(max_retries=limit, specialist=SEC, change=other_change(verdict, False))
-                    self.assert_refused(tools, "only open advisories t_s2#1 remain")
-            with self.subTest(max_retries=limit, finding="blocking"):
-                tools, _ = self.spawned(max_retries=limit, change=other_change("reject", True))
-                self.assert_refused(tools, "t_c2#1 are not bound to the Unit's reviewed Change")
-
-    def test_retry_eligibility_an_admitted_advice_retry_keeps_a_required_specialist_correction(self):
-        """A required reviewer rejects, then passes without a recorded per-id fix: its finding stays a mandatory
-        correction of the Retry an advisory Code Check finding on the newest round admits."""
-        def fixture() -> Any:
-            tasks, runs, rows = superseded("required", "required")
-            tasks.append({**card("t_c4", "code", 10, header=HEADER.replace(SHA2, SHA3)), "parents": ("t_b3",)})
-            runs["t_c4"] = [{**run("pass", [ADVICE], head_sha=SHA3, repo=REPO, pr_number=7, workstream=WS,
-                                   unit="u1"), "id": 40}]
-            rows[-1]["evidence"]["verify_code_task_id"] = "t_c4"
-            return tasks, runs, rows
-        tools, _ = self.spawned(fixture=fixture)
-        self.assert_retry(spawn(tools), ["t_c4#1"], owed=("t_s2#1",),
-                          board=frozenset({"t_s2", "t_b3", "t_s3", "t_c4"}))
+                with self.subTest(max_retries=limit, verdict=verdict):
+                    tools, _ = self.spawned(max_retries=limit, change=lambda t, r, rows, v=verdict: (
+                        rows[0]["evidence"].update(pr_number=8), set_report(r, "t_c2", verdict=v)))
+                    self.assert_refused(tools, "t_c2#1", NO_REASON)
 
 
 # --- Negative controls -------------------------------------------------------------------------------------------
@@ -323,6 +428,7 @@ def _first_declarations(body: Any) -> dict[str, Any]:
 
 
 _REPORT_PAIRS, _NUMBERED, _ROUND_CLAIMS = rounds._declaration_pairs, rounds.numbered_change, rounds.round_claims
+_URL_PAIRS, _SPECIALIST_RESULT = rounds._url_pairs, rounds._specialist_result
 
 
 def _first_change_pairs(meta: Any) -> list[Any]:
@@ -349,35 +455,48 @@ def _any_run_meta(run: Any) -> Any:
     return meta if meta.get("verdict") else None
 
 
+def _headers_state_only_their_scope(card: Any, meta: Any) -> list[Any]:
+    """The `aa52cc5d` rule: a header need not state its Change and head (the report's fill the gap)."""
+    return [(rounds.header_claims(card), ("repo", "workstream", "unit")), (rounds.report_claims(meta), rounds.NUMBERED)]
+
+
 _BINDING = "TestRetryEligibilityBinding."
+_SPAWNS = "TestRetryEligibilitySpawns."
 NEGATIVE_CONTROLS: dict[str, tuple[str, Any, tuple[str, ...]]] = {
-    "aliasing": ("factonio.verification.retry_assessment.round_cards", _naive_round_cards, (
+    "aliasing": ("factonio.verification.rounds.round_cards", _naive_round_cards, (
         _BINDING + "test_retry_eligibility_every_panel_member_binds_once_through_its_round",
-        "TestRetryEligibilitySpawns.test_retry_eligibility_a_first_panel_member_code_finding_starts_one_build")),
-    "run-validation": ("factonio.verification.retry_assessment.report_meta", _any_run_meta, (
+        _SPAWNS + "test_retry_eligibility_a_first_panel_member_code_finding_starts_one_build")),
+    "run-validation": ("factonio.verification.rounds.report_meta", _any_run_meta, (
         _BINDING + "test_retry_eligibility_only_a_completed_consistent_newest_selected_run_binds",
-        "TestRetryEligibilitySpawns.test_retry_eligibility_refuses_a_conflicting_or_crashed_report_alone")),
-    "newest-run": ("factonio.verification.retry_assessment._newest", lambda *a: True, (
+        _SPAWNS + "test_retry_eligibility_refuses_a_conflicting_or_crashed_report_alone")),
+    "newest-run": ("factonio.verification.rounds._newest", lambda *a: True, (
         _BINDING + "test_retry_eligibility_only_a_completed_consistent_newest_selected_run_binds",)),
-    "specialist-decider": ("factonio.verification.findings_ledger._valid_decider", lambda *a: True, (
-        _BINDING + "test_retry_eligibility_specialist_status_needs_a_recorded_status_not_a_pass",)),
-    "board-link": ("factonio.verification.retry_assessment._linked", lambda *a: True, (
+    "board-link": ("factonio.verification.rounds._linked", lambda *a: True, (
         _BINDING + "test_retry_eligibility_a_source_binds_only_through_its_board_link_to_the_rounds_build",
-        "TestRetryEligibilitySpawns.test_retry_eligibility_an_unlinked_source_card_refuses")),
+        _SPAWNS + "test_retry_eligibility_an_unlinked_source_card_refuses")),
     "fallthrough": ("factonio.orchestrator.retry_limit.unbound_only_retry", lambda *a, **k: [], (
-        "TestRetryEligibilitySpawns.test_retry_eligibility_an_unbound_finding_never_falls_through_to_a_build_or_"
-        "assessment",)),
+        _SPAWNS + "test_retry_eligibility_an_unbound_finding_never_falls_through_to_a_build_or_assessment",)),
     "identity-declarations": ("factonio.verification.rounds.header_declarations", _first_declarations, (
         _BINDING + "test_retry_eligibility_a_card_declaring_a_repeated_or_malformed_identity_binds_in_no_lane",)),
     "report-identity": ("factonio.verification.rounds._declaration_pairs", _first_change_pairs, (
         _BINDING + "test_retry_eligibility_a_build_reporting_a_conflicting_identity_binds_nothing",)),
-    "dimension-change": ("factonio.verification.retry_assessment.numbered_change", _numbered_ignoring_change, (
+    "dimension-change": ("factonio.verification.rounds.numbered_change", _numbered_ignoring_change, (
         _BINDING + "test_retry_eligibility_complete_numbered_evidence_binds_and_any_gap_or_difference_refuses",)),
-    "round-local": ("factonio.verification.retry_assessment.round_claims", _round_claims_ignoring_local, (
+    "round-local": ("factonio.verification.rounds.round_claims", _round_claims_ignoring_local, (
         _BINDING + "test_retry_eligibility_a_pull_request_round_beside_a_local_declaration_refuses",)),
+    "build-header": ("factonio.verification.rounds.card_sources", _headers_state_only_their_scope, (
+        _BINDING + "test_retry_eligibility_complete_numbered_evidence_binds_and_any_gap_or_difference_refuses",
+        _SPAWNS + "test_retry_eligibility_a_legacy_build_header_never_qualifies")),
+    "host": ("factonio.verification.rounds._url_pairs", lambda v: [p for p in _URL_PAIRS(v) if p[0] != "host"], (
+        _BINDING + "test_retry_eligibility_complete_numbered_evidence_binds_and_any_gap_or_difference_refuses",)),
+    "advisory-voter": ("factonio.verification.rounds._specialist_result",
+                       lambda *a: _SPECIALIST_RESULT(*a[:-1], False), (
+                           _BINDING + "test_retry_eligibility_specialist_status_needs_the_same_required_reviewers_valid_report",
+                           _BINDING + "test_retry_eligibility_only_qualifying_sources_authorize_a_retry")),
+    "prior-open": ("factonio.verification.retry_assessment._prior_open", lambda *a: None, (
+        _BINDING + "test_retry_eligibility_a_prior_open_blocker_needs_its_validly_stamped_evidenced_report",)),
     "advisory-optional": ("factonio.verification.findings_ledger._advisory_entry", lambda *a: False, (
-        _BINDING + "test_retry_eligibility_advice_is_optional_and_a_blocking_code_finding_stays_owed",
-        "TestRetryEligibilitySpawns.test_retry_eligibility_a_non_blocking_code_finding_on_a_pass_starts_one_build")),
+        _BINDING + "test_retry_eligibility_advice_is_optional_and_a_blocking_code_finding_stays_owed",)),
 }
 FAULT = os.environ.get("FACTONIO_RETRY_ELIGIBILITY_FAULT", "").strip()
 if FAULT:  # for this process only: the imported `TestRetryEligibilityBinding` runs under it too

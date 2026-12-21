@@ -24,11 +24,14 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   Card (id, Workstream, Unit, stamped digest) to hand off a changed promise, and nothing else.
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one; a header whose
   amendment stamps are duplicated or malformed fails closed (`amendment_stamps`).
-- **Eligibility** (`retry_eligibility`): the one decision whether a requested Build has a reason, apart from the
-  repairs it owes and from landing: open findings of either severity bound by recorded ids, through the Card's newest
-  completed report run, to the newest round that verified the Unit's newest Build, every source stating one numbered
-  Change at one full head on its own (`rounds.numbered_change`: never a local or mixed target), or an open Mechanical
-  Verification finding; non-code, unbound or owed-only findings alone refuse.
+- **Eligibility** (`retry_eligibility`): the one decision whether a requested Build has a finding-based reason,
+  apart from the repairs it owes and from landing: only a required specialist's rejection or a Code Check rejection
+  with an open blocking code finding (fresh, or an earlier blocker it validly reports still open), bound by recorded
+  ids through the Card's newest completed report run to the newest round that verified the Unit's newest Build, every
+  source stating one numbered Change at one full head on its own (`rounds.binder`: never a local or mixed target), or
+  an open Mechanical Verification finding. Advice, Behavior Check, non-code, unbound or owed-only findings alone
+  refuse.
+
 """
 
 from __future__ import annotations
@@ -41,19 +44,18 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import ASSESS_PHASE, contains_holdout_reference
 from .findings_ledger import (
-    GROUP_OPEN_ADVISORY, GROUP_OPEN_CODE, GROUP_OPEN_NON_CODE, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER,
-    ledger_groups, unit_builds,
+    GROUP_OPEN_ADVISORY, GROUP_OPEN_CODE, GROUP_OPEN_NON_CODE, LEDGER_HEADING, WITHHELD_BARRIER, ledger_groups,
 )
 from .panel import (
     check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
 )
-from .panel_parts.stamps import REPO_LINE_RE, card_header_block, parse_specialist_stamp
-from .land_gate import specialist_result_valid
+from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .rounds import (
-    INVALID, LOCAL_TARGET, NO_IDENTITY, NUMBERED, ROUND_DECISION, SCOPE, NumberedChange, Source, board_order,
-    build_report, card_sources, evidence_of, numbered_change, report_meta, round_card_entries, round_claims,
+    LOCAL_TARGET, UNBOUND, Evidence, NumberedChange, binder, board_order, parse_prior_findings_stamp,
+    parse_prior_sources_stamp, run_of,
 )
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
+
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 RETRY_LIMIT_DECISION = "retry_limit_decision"
@@ -305,8 +307,8 @@ def unbound_only_retry(unbound_ids: Sequence[str], builds: Sequence[Mapping[str,
     """The open findings that would be a requested Retry's only reason, else ``[]``: a non-empty result refuses the
     Build before the Retry limit, so no Card, assessment or Retry is spent on them.
 
-    ``unbound_ids`` are `retry_eligibility`'s ``advice_only`` and ``unbound`` (empty with any Retry reason or any
-    non-code finding), ``builds`` the Unit's Build Cards oldest first. Independent reasons keep the request: an
+    ``unbound_ids`` are `retry_eligibility`'s ``ineligible`` (empty with any Retry reason or any non-code finding),
+    ``builds`` the Unit's Build Cards oldest first. Independent reasons keep the request: an
     unfinished Verify Card (refused by its own guard), or the owner's governing ``decision`` with no Build stamped with
     it yet. A round without a governing pass is none: it never makes an unbound finding a reason.
     """
@@ -319,159 +321,65 @@ def unbound_only_retry(unbound_ids: Sequence[str], builds: Sequence[Mapping[str,
 
 # --- Retry eligibility -------------------------------------------------------------------------------------------
 
-UNBOUND = "unbound"
-Binding = tuple[Optional[NumberedChange], Optional[str]]
-
 
 def _rows(value: Any) -> list[Mapping[str, Any]]:
     return [v for v in value if isinstance(v, Mapping)] if isinstance(value, (list, tuple)) else []
 
 
-def round_cards(row: Mapping[str, Any]) -> list[tuple[str, Any]]:
-    """``(card id, lane)`` of every Card a ``spawn_verify`` row recorded (`rounds.round_card_entries`): ``code`` /
-    ``behavior`` for each built-in Card, the roster entry for each specialist Card. A panel round records its first
-    member's pair at the top level too: that alias of the same row counts once, and a top-level pair other than
-    exactly the first member's leaves every built-in Card of the row unbindable (lane ``None``)."""
-    ev, found = evidence_of(row), round_card_entries(evidence_of(row))
-
-    def pair(member: Optional[int]) -> list[tuple[str, Any]]:
-        return [(c, lane) for c, lane, m in found if m == member and isinstance(lane, str)]
-
-    top = pair(None)
-    if not isinstance(ev.get("panel_lanes"), list) or not top:
-        return [(c, lane) for c, lane, _ in found]
-    conflict = top != pair(0)
-    return [(c, None if conflict and isinstance(lane, str) else lane) for c, lane, m in found
-            if m is not None or not isinstance(lane, str)]
+def _run_verdict(run: Optional[Mapping[str, Any]]) -> Any:
+    """The Verdict of a run the binding already selected (`rounds.binder`)."""
+    return parse_json_dict(run.get("metadata")).get("verdict") if run is not None else None
 
 
-def _listed(meta: Mapping[str, Any], ordinal: int, specialist: bool) -> bool:
-    """Finding ``ordinal`` of a report's own ``findings``: a built-in finding object, or a specialist ``reject``'s
-    non-blank text beside a non-blank reason (the `land_gate` result shape)."""
-    found = meta["findings"] if isinstance(meta.get("findings"), list) else []
-    if not 0 < ordinal <= len(found):
-        return False
-    if not specialist:
-        return isinstance(found[ordinal - 1], Mapping)
-    return meta.get("verdict") == "reject" and not _blank(meta.get("reason")) \
-        and all(isinstance(f, str) for f in found) and not _blank(found[ordinal - 1])
+def _prior_open(entry: Mapping[str, Any], ev: Evidence, bound: Any, origin: Optional[NumberedChange]) -> Optional[str]:
+    """Does a current Code Check rejection carry the earlier Code Check blocker ``entry`` forward (its originating
+    report bound to a round of this Unit as ``origin``)? Only a Code Check Card of the newest round (``bound``) on the
+    same numbered Change, rejecting, whose trusted stamps list exactly this id with its recorded kind and severity
+    read from its source run at its head, and whose report records it once ``open`` with non-blank evidence. A
+    missing, malformed, repeated, contradictory, ``none``, other-id or stale stamp, or an ``open`` history row alone,
+    supports nothing. ``None`` when supported, else why not (`rounds.LOCAL_TARGET` when a candidate's round names a
+    local or mixed target)."""
+    fid, src, whys = entry["id"], entry["source"], set()
+    if origin is None:
+        return UNBOUND
+    for card in (t for t in ev.tasks if isinstance(t, Mapping) and t.get("id") is not None and t["id"] != src["card_id"]):
+        runs = _rows(ev.runs.get(str(card["id"])))
+        change, why = bound(str(card["id"]), "code", runs[-1]) if runs else (None, UNBOUND)
+        whys.add(why)
+        meta = parse_json_dict(runs[-1].get("metadata")) if change is not None and change[:4] == origin[:4] else None
+        try:
+            stamps = (parse_prior_findings_stamp(card.get("body")) or {}, parse_prior_sources_stamp(card.get("body")) or {})
+        except ValueError:  # a malformed or repeated stamp: contradictory, never support
+            continue
+        mine = [i for i in _rows((meta or {}).get("prior_findings")) if i.get("id") == fid]
+        if meta is not None and meta.get("verdict") == "reject" and stamps[0].get(fid) == (entry["kind"], "blocking") \
+                and stamps[1].get(fid) == (src["run_id"], entry["head_sha"]) and len(mine) == 1 \
+                and mine[0].get("status") == "open" and not _blank(mine[0].get("evidence")):
+            return None
+    return LOCAL_TARGET if LOCAL_TARGET in whys else UNBOUND
 
 
-def _roster(row: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    """A round's specialist roster when each reviewer id and Card id appears once in it, else ``None`` (ambiguous)."""
-    roster = evidence_of(row).get("specialists")
-    reviewers = _rows(roster.get("reviewers")) if isinstance(roster, Mapping) else []
-    ids, cards = [r.get("id") for r in reviewers], [r.get("card_id") for r in reviewers if r.get("card_id")]
-    return roster if isinstance(roster, Mapping) and len(set(map(str, ids))) == len(ids) \
-        and len(set(map(str, cards))) == len(cards) else None
+def retry_eligibility(ledger: Mapping[str, Any], ev: Evidence, bound: Optional[Any] = None) -> dict[str, list[str]]:
+    """The one Retry-eligibility decision over a Unit's `findings_ledger.build_findings_ledger` built with the same
+    binding (``bound``: `rounds.binder` of ``ev``), apart from the repairs a Retry owes and from landing (the Build
+    guards, the Retry Card, the assessment and the amendment read it; landing never does).
 
-
-def _specialist_reject(card: Mapping[str, Any], entry: Any, roster: Optional[Mapping[str, Any]],
-                       meta: Mapping[str, Any], head: str) -> bool:
-    """Is ``meta`` rostered reviewer ``entry``'s own completed result at ``head`` from a Card stamped for it (stamp,
-    role, policy revision, brief, reviewer, verdict, reason, findings: `land_gate.specialist_result_valid`), in an
-    unambiguous roster (`_roster`)?"""
-    return roster is not None and isinstance(entry, Mapping) and specialist_result_valid(
-        entry, parse_specialist_stamp(card.get("body")), meta, role=entry.get("role"),
-        policy_revision=roster.get("policy_revision"), head_sha=head)
-
-
-def _scope(repo: Mapping[str, Any], workstream: Any, unit: Optional[str]) -> Source:
-    """The request's own source: the registered Repository (and its forge, when the shell resolved it), the requested
-    Workstream and Unit (an implicit Unit is no identity)."""
-    forge = repo.get("forge")
-    if forge is not None and (not isinstance(forge, str) or not forge.strip()):
-        return INVALID, SCOPE  # an unresolvable forge names no Change
-    return {"repo": str(repo["repo"]).lower(), "workstream": workstream, "unit": unit,
-            **({} if forge is None else {"forge": forge})}, SCOPE
-
-
-def _linked(card: Mapping[str, Any], build: str, cards: Mapping[str, Mapping[str, Any]], builds: set[str]) -> bool:
-    """The board agrees: ``card``'s parents include ``build`` and are otherwise known Cards that are no Build."""
-    parents = {str(p) for p in card.get("parents") or ()}
-    return build in parents and all(p in cards and p not in builds for p in parents - {build})
-
-
-def _binder(tasks: Sequence[Any], runs: Mapping[str, Any], rows: Sequence[Any], repo: Mapping[str, Any],
-            workstream: Any, unit: Optional[str]) -> Any:
-    """``bound(card_id, lane, run, ordinal, origin=False)``: ``(the numbered Change, None)`` when ``run`` of the Card
-    is a report of the round that verified the Unit's newest Build (``origin``: any Build of the Unit) on one numbered
-    Change, else ``(None, why)`` (`rounds.LOCAL_TARGET`, `rounds.NO_IDENTITY` or ``"unbound"``).
-
-    The round is the one ``spawn_verify`` row of this Repository listing the Card once (`round_cards`), the newest
-    recorded for its Build, in the lane (``lane`` ``None``: the specialist roster, `_specialist_reject`); the Card is
-    ``done``, linked to that Build and no other (`_linked`), and ``run`` is its newest run, holding finding ``ordinal``
-    (``0``: a later Card's report, its finding read from its ``prior_findings``). The request scope (`_scope`), the
-    round, the Build's header and its report, and the Card's header and ``run`` each state the same Repository,
-    Workstream, Unit, Change and full head on their own (`rounds.numbered_change`)."""
-    unit_ids = [str(b["id"]) for b in unit_builds(tasks, unit)]
-    cards = {str(t["id"]): t for t in tasks if isinstance(t, Mapping) and t.get("id") is not None}
-    builds = {cid for cid, t in cards.items() if classify_phase_from_card(t) == "build"}
-    rounds = [r for r in _rows(rows) if r.get("repo_slug") == repo["slug"] and r.get("decision") == ROUND_DECISION]
-    scope, name = _scope(repo, workstream, unit), str(repo["repo"]).lower()
-
-    def bound(card_id: str, lane: Optional[str], run: Optional[Mapping[str, Any]], ordinal: int = 0, *,
-              origin: bool = False) -> Binding:
-        found = [(n, row, how) for n, row in enumerate(rounds) for cid, how in round_cards(row) if cid == card_id]
-        card, meta = cards.get(str(card_id)), report_meta(run)
-        if not unit_ids or card is None or meta is None or len(found) != 1 or not _newest(runs, card_id, run):
-            return None, UNBOUND
-        n, row, how = found[0]
-        build = str(row.get("card_id") or "")
-        if (build not in unit_ids if origin else build != unit_ids[-1]) \
-                or any(str(r.get("card_id") or "") == build for r in rounds[n + 1:]) \
-                or str(card.get("status") or "").strip().lower() != "done" or not _linked(card, build, cards, builds) \
-                or (ordinal and not _listed(meta, ordinal, lane is None)):
-            return None, UNBOUND
-        change, why = numbered_change([scope, (round_claims(row, name), NUMBERED),
-                                       *card_sources(cards[build], build_report(runs.get(build)), build=True),
-                                       *card_sources(card, meta)])
-        if change is None:
-            return None, why or NO_IDENTITY
-        ok = how == lane if lane is not None else _specialist_reject(card, how, _roster(row), meta, change.head)
-        return (change, None) if ok else (None, UNBOUND)
-    return bound
-
-
-def _run_of(runs: Mapping[str, Any], card_id: Any, run_id: Any) -> Optional[Mapping[str, Any]]:
-    """Run ``run_id`` of Card ``card_id`` as recorded on the board (``None``: unknown)."""
-    return next((r for r in _rows(runs.get(str(card_id))) if run_id is not None and str(r.get("id")) == str(run_id)),
-                None)
-
-
-def _newest(runs: Mapping[str, Any], card_id: Any, run: Optional[Mapping[str, Any]]) -> bool:
-    """``run`` is the Card's newest recorded run: a later run, whatever its outcome, supersedes it."""
-    found = _rows(runs.get(str(card_id)))
-    return run is not None and bool(found) and found[-1].get("id") is not None and found[-1].get("id") == run.get("id")
-
-
-def retry_eligibility(ledger: Mapping[str, Any], *, tasks: Sequence[Any], runs: Mapping[str, Any],
-                      rounds: Sequence[Any], repo: Mapping[str, Any], workstream: Any, unit: Optional[str]
-                      ) -> dict[str, list[str]]:
-    """The one Retry-eligibility decision over a Unit's `findings_ledger.build_findings_ledger` (the Build guards and
-    the Retry Card's ledger read it; landing never does). ``rounds`` are the Workstream's ``spawn_verify`` rows in
-    Trail append order, ``repo`` its registry entry (``slug``, full ``repo``, resolved ``forge``), ``workstream`` and
-    ``unit`` the request's.
-
-    - ``owed``: the open code findings a Retry must repair if it proceeds (required specialists included): obligations,
-      never a reason by themselves.
-    - ``reasons``: the ids that justify the request: each open Verify or specialist finding of either severity bound
-      by recorded ids to the round that verified the Unit's newest Build on one numbered Change at one full head
-      (`_binder`, by the source run and finding ordinal the ledger selected), or a built-in one whose originating
-      report is bound the same way to an earlier round of this Change and such a newest round's same-lane Verdict
-      reported ``open`` in its own run; and each open Mechanical Verification finding (its own receipt, an independent
-      reason). History, a pass, text, chronology, a shared head or a non-passing round alone binds nothing.
-    - ``optional``: the bound open advisories (a built-in non-blocking code finding, an advisory specialist's
-      ``reject`` finding), never a repair owed.
+    - ``owed``: the open code findings a Retry must repair if it proceeds: obligations, never a reason by themselves.
+    - ``reasons``: the qualifying ids. A required specialist's ``reject`` finding, or a blocking code finding of a
+      Code Check ``reject``, bound by recorded ids through the Card's newest completed report run to the round that
+      verified the Unit's newest Build, every source naming one numbered Change at one full head (`rounds.binder`);
+      an earlier Code Check blocker a current Code Check rejection validly reports still open (`_prior_open`); and
+      each open Mechanical Verification finding (an independent reason). Advice, an advisory specialist, Behavior
+      Check, history, a pass, text, chronology or a shared head never qualify.
     - ``non_code_only``: without a reason, the open scenario / verification ids (refused before any assessment); with
       a reason they stay routed beside it.
-    - ``advice_only`` / ``unbound``: without a reason or a non-code finding, the unbound open advisories / owed ids
+    - ``ineligible``: without a reason or a non-code finding, every open finding (owed or advice): the request refuses
       (`unbound_only_retry`).
-    - ``local_target``: without a reason, the unbound ids whose evidence names a local or mixed target (a refusal
-      explains that a finding drives a Retry only on a numbered Change)."""
+    - ``local_target``: without a reason, the qualifying-kind ids whose evidence names a local or mixed target (a
+      refusal explains that a finding drives a Retry only on a numbered Change)."""
+    bound = bound or binder(ev)
     groups = ledger_groups(ledger)
     owed, non_code = [e["id"] for e in groups[GROUP_OPEN_CODE]], [e["id"] for e in groups[GROUP_OPEN_NON_CODE]]
-    bound = _binder(tasks, runs, rounds, repo, workstream, unit)
 
     def refusal(entry: Mapping[str, Any]) -> Optional[str]:
         src, lane = entry["source"], entry["lane"]
@@ -479,27 +387,22 @@ def retry_eligibility(ledger: Mapping[str, Any], *, tasks: Sequence[Any], runs: 
             return None
         if "card_id" not in src or entry["id"] != f"{src['card_id']}#{src.get('ordinal')}":
             return UNBOUND
-        builtin = lane in VERIFY_LANES
-        _, why = bound(src["card_id"], lane if builtin else None, _run_of(runs, src["card_id"], src["run_id"]),
-                       src["ordinal"])
-        if why is None or not builtin:
-            return why
-        prior = [bound(str(r["card_id"]), lane, _run_of(runs, r["card_id"], r.get("run_id")))
-                 for r in entry["status_reports"] if r.get("status") == "open" and r.get("relation") == "bound"]
-        origin, origin_why = bound(src["card_id"], lane, _run_of(runs, src["card_id"], src["run_id"]), src["ordinal"],
-                                   origin=True)
-        if origin is not None and any(change is not None and change[:4] == origin[:4] for change, _ in prior):
-            return None
-        whys = (why, origin_why, *(w for _, w in prior))
-        return LOCAL_TARGET if LOCAL_TARGET in whys else why
+        run = run_of(ev.runs, src["card_id"], src["run_id"])
+        if lane.startswith("specialist:"):  # a required reviewer's rejection only (`rounds.binder`)
+            return bound(src["card_id"], None, run, src["ordinal"])[1]
+        if lane != "code" or entry.get("advisory") or entry.get("severity") != "blocking":
+            return UNBOUND  # Behavior Check and advice never authorize
+        change, why = bound(src["card_id"], "code", run, src["ordinal"])
+        if change is not None:
+            return None if _run_verdict(run) == "reject" else UNBOUND
+        origin, origin_why = bound(src["card_id"], "code", run, src["ordinal"], origin=True)
+        prior_why = _prior_open(entry, ev, bound, origin)
+        return None if prior_why is None else LOCAL_TARGET if LOCAL_TARGET in (why, origin_why, prior_why) else why
 
     refused = {e["id"]: refusal(e) for key in (GROUP_OPEN_CODE, GROUP_OPEN_ADVISORY) for e in groups[key]}
     reasons = [fid for fid, why in refused.items() if why is None]
-    optional = [e["id"] for e in groups[GROUP_OPEN_ADVISORY] if refused[e["id"]] is None]
-    quiet = bool(reasons) or bool(non_code)
-    return {"owed": owed, "reasons": reasons, "optional": optional, "non_code_only": [] if reasons else non_code,
-            "advice_only": [] if quiet else [e["id"] for e in groups[GROUP_OPEN_ADVISORY]],
-            "unbound": [] if quiet else owed,
+    return {"owed": owed, "reasons": reasons, "non_code_only": [] if reasons else non_code,
+            "ineligible": [] if reasons or non_code else list(refused),
             "local_target": [] if reasons else [fid for fid, why in refused.items() if why == LOCAL_TARGET]}
 
 

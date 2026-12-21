@@ -6,11 +6,13 @@ later Card's header recorded when its prior findings were read (`prior_sources_s
 that stamp) `run_seen` from the board's run ids and timestamps.
 
 The Cards a recorded Verify round names (`round_card_entries`, read by Retry eligibility and pause) and the one
-numbered Change a Retry's evidence must name (`numbered_change`): every source on its own (the round, `round_claims`;
-each Card's trusted header, `header_claims`, read with its cardinality by `header_declarations`; each selected report,
-`report_claims`) states the values it must (`card_sources`), and all of them agree on one Repository, Workstream,
-Unit, Pull Request number and full head. A missing, repeated, malformed or conflicting declaration binds nothing (no
-source fills another's gap), and a local or mixed target never binds.
+numbered Change a Retry's evidence must name (`numbered_change`): every source on its own (the request's registered
+Repository, forge and host, `_scope`; the round, `round_claims`; each Card's trusted header, `header_claims`, read with
+its cardinality by `header_declarations`; each selected report, `report_claims`) states the values it must
+(`card_sources`), and all of them agree on one Repository, Workstream, Unit, Pull Request number and full head. A
+missing, repeated, malformed or conflicting declaration binds nothing (no source fills another's gap), and a local or
+mixed target never binds. `binder` binds one report to its recorded round, Build and roster: the one rule for Retry
+reasons and specialist status. `numbered_header` is the Build header's stamps at its numbered handoff.
 """
 
 from __future__ import annotations
@@ -22,11 +24,19 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE
 from ..foundation.vocabulary import normalize_card_phase
-from .panel import extract_pr_ref, local_target_from_body, parse_json_dict, parse_unit_slug
-from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block
+from .land_gate import specialist_result_valid
+from .panel import classify_phase_from_card, local_target_from_body, parse_json_dict, parse_unit_slug
+from .panel_parts.stamps import (
+    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block, parse_specialist_stamp,
+)
 
 Card = Mapping[str, Any]
 PRIOR_SOURCES_LABEL = "- Prior finding sources:"
+PRIOR_FINDINGS_LABEL = "- Prior findings:"
+FINDING_KINDS = ("code", "scenario", "verification")
+SEVERITIES = ("blocking", "non-blocking")
+FINDING_ID_PATTERN = r"[td]_[A-Za-z0-9_]+#[1-9][0-9]*"
+_PRIOR_STAMP_RE = re.compile(rf"`({FINDING_ID_PATTERN})`=({'|'.join(FINDING_KINDS)})/({'|'.join(SEVERITIES)})")
 _SOURCE_RE = re.compile(r"`([td]_[A-Za-z0-9_]+#[1-9][0-9]*)`=(?:`([0-9]+)`|none)@(?:`([0-9a-f]+)`|none)")
 
 
@@ -147,6 +157,34 @@ def parse_prior_sources(header: str) -> Optional[dict[str, tuple[Optional[str], 
     return {m[1]: (m[2], m[3]) for m in found}
 
 
+def prior_findings_stamp(entries: Sequence[Mapping[str, Any]]) -> str:
+    """The Card header stamp the Verify handoff gate reads: every listed id with its kind and severity, or
+    ``none``."""
+    tokens = " ".join(f"`{e['id']}`={e['kind']}/{e['severity']}" for e in entries)
+    return f"{PRIOR_FINDINGS_LABEL} {tokens or 'none'}\n"
+
+
+def parse_prior_findings_stamp(body: Any) -> Optional[dict[str, tuple[str, str]]]:
+    """``{finding id: (kind, severity)}`` from the Card header's one ``- Prior findings:`` stamp (``{}`` for
+    ``none``); ``None`` without a stamp. A repeated or malformed stamp raises ``ValueError`` (the gate fails
+    closed)."""
+    stamps = [line.strip() for line in card_header_block(body).splitlines()
+              if line.strip().startswith(PRIOR_FINDINGS_LABEL)]
+    if not stamps:
+        return None
+    rest = stamps[0][len(PRIOR_FINDINGS_LABEL):].strip()
+    found = _PRIOR_STAMP_RE.findall(rest)
+    if len(stamps) > 1 or (rest != "none" and (not found or " ".join(f"`{i}`={k}/{s}" for i, k, s in found) != rest)) \
+            or len({i for i, _, _ in found}) != len(found):
+        raise ValueError("the Card's Prior findings stamp is malformed")
+    return {i: (k, s) for i, k, s in found}
+
+
+def parse_prior_sources_stamp(body: Any) -> Optional[dict[str, tuple[Optional[str], Optional[str]]]]:
+    """The Card header's `prior_sources_stamp` (`parse_prior_sources`): ``None`` without one."""
+    return parse_prior_sources(card_header_block(body))
+
+
 def stamped_run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, Any]],
                      stamped: Optional[tuple[Optional[str], Optional[str]]],
                      head_of: Callable[[Mapping[str, Any]], Optional[str]]) -> tuple[str, Optional[Mapping[str, Any]]]:
@@ -172,6 +210,11 @@ HEAD_LINE_RE = re.compile(r"^- Expected HEAD SHA: `(" + FULL_SHA_LOWER_PATTERN +
 _ROUND_LANES = (("code", CODE_TASK_KEYS), ("behavior", (*BEHAVIOR_TASK_KEYS, "behavior_card_id", "blackbox_card_id")))
 CONFLICT = "conflict"  # the lane of a Card whose round names that lane's Card by keys that disagree
 _VERDICTS = ("pass", "reject", "inconclusive")
+# Exactly one Change URL: a GitHub pull request (``/pull/``, an ``owner/repo`` path) or a GitLab merge request
+# (``/-/merge_requests/``) on its lowercase host (optionally ``:port``), the forge's default host or a self-hosted one.
+_CHANGE_URL_RE = re.compile(r"https://(?P<host>[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?)/"
+                            r"(?P<path>[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)/(?:(?P<pull>pull)|-/merge_requests)/"
+                            r"(?P<number>[1-9][0-9]{0,17})")
 
 
 def full_sha(value: Any) -> Optional[str]:
@@ -240,12 +283,31 @@ def header_declarations(body: Any) -> dict[str, Any]:
     return out
 
 
+def numbered_header(body: Any, repo: str, number: int, head: str) -> Optional[str]:
+    """``body`` with its trusted header stating Change ``repo#number`` at full ``head`` (the numbered Build handoff,
+    `orchestrator.build.stamp_build_target`): unchanged when it already states exactly these, ``None`` (nothing to
+    write) when it states another, a repeated or malformed one, or a local target, or has no header. Every other line
+    is kept."""
+    found, sha = header_declarations(body), full_sha(head)
+    header = card_header_block(body) if isinstance(body, str) and "\r" not in body else ""
+    want = {"pr": (repo.lower(), number), "head": sha}
+    if not header or sha is None or type(number) is not int or number < 1 \
+            or found["local"] is not None or found["unpublished"] is not None \
+            or any(found[k] not in (None, v) for k, v in want.items()):
+        return None
+    stamps = "".join(line for key, line in (("pr", f"- Pull Request: `{repo}#{number}`\n"),
+                                            ("head", f"- Expected HEAD SHA: `{sha}`\n")) if found[key] is None)
+    kept = header.rstrip("\n")
+    stamped = f"{kept}\n{stamps.rstrip(chr(10))}{header[len(kept):]}{str(body)[len(header):]}" if stamps else body
+    return stamped if all(header_declarations(stamped)[k] == v for k, v in want.items()) else None
+
+
 # One rule binds every piece of Retry evidence to one numbered Change (`numbered_change`): each source states every
-# value it must itself (`card_sources`, `round_claims`: all of `NUMBERED`, a Build header its `SCOPE`), and every
-# value any source states agrees. A local or mixed target anywhere is never a numbered Change (`LOCAL_TARGET`).
+# value it must itself (`card_sources`, `round_claims`: all of `NUMBERED`; the request its `SCOPE`), and every value
+# any source states agrees. A local or mixed target anywhere is never a numbered Change (`LOCAL_TARGET`).
 NUMBERED = ("repo", "workstream", "unit", "change", "head")
-SCOPE = ("repo", "workstream", "unit")
-LOCAL_TARGET, NO_IDENTITY = "local_target", "identity"
+SCOPE = ("repo", "workstream", "unit", "forge", "host")
+LOCAL_TARGET, NO_IDENTITY, UNBOUND = "local_target", "identity", "unbound"
 Source = tuple[Any, Sequence[str]]  # (one source's claims, the dimensions it must state itself)
 
 
@@ -257,6 +319,9 @@ class NumberedChange(NamedTuple):
     unit: str
     number: int
     head: str
+
+
+Binding = tuple[Optional[NumberedChange], Optional[str]]
 
 
 def _claims(pairs: Sequence[tuple[str, Any]]) -> Any:
@@ -277,12 +342,12 @@ def _text(value: Any, *, lower: bool = False) -> Any:
 
 
 def _url_pairs(value: Any) -> list[tuple[str, Any]]:
-    """A Change URL's Repository (lowercase), number and forge; `INVALID` unless it is exactly one PR / MR URL."""
-    found = extract_pr_ref({}, [{"metadata": {"pr_url": value}}]) if isinstance(value, str) else None
-    if found is None or found.get("url") != value:
+    """A Change URL's Repository (lowercase), number, forge and host; `INVALID` unless it is exactly one."""
+    found = _CHANGE_URL_RE.fullmatch(value) if isinstance(value, str) else None
+    if found is None or (found["pull"] is not None and found["path"].count("/") != 1):
         return [("change", INVALID)]
-    forge = "github" if value.startswith("https://github.com/") else "gitlab"
-    return [("repo", str(found["repo"]).lower()), ("change", found["number"]), ("forge", forge)]
+    return [("repo", found["path"].lower()), ("change", int(found["number"])),
+            ("forge", "github" if found["pull"] is not None else "gitlab"), ("host", found["host"])]
 
 
 def _target_mode(data: Mapping[str, Any], *, required: bool) -> Optional[str]:
@@ -295,11 +360,11 @@ def _target_mode(data: Mapping[str, Any], *, required: bool) -> Optional[str]:
 
 
 def _declaration_pairs(data: Mapping[str, Any]) -> list[tuple[str, Any]]:
-    """The identity a report or a round's evidence declares: ``repo`` (lowercase), ``workstream``, ``unit``,
-    ``forge``, a Change by ``pr_number``, ``published_pr`` or ``pr_url`` (with that URL's Repository and forge) and
-    its full ``head_sha``; each named but malformed one `INVALID`."""
-    out: list[tuple[str, Any]] = [(key, _text(data[key], lower=key in ("repo", "forge")))
-                                  for key in ("repo", "workstream", "unit", "forge") if data.get(key) is not None]
+    """The identity a report or a round's evidence declares: ``repo``, ``forge`` and ``host`` (lowercase),
+    ``workstream``, ``unit``, a Change by ``pr_number``, ``published_pr`` or ``pr_url`` (with that URL's Repository,
+    forge and host) and its full ``head_sha``; each named but malformed one `INVALID`."""
+    out: list[tuple[str, Any]] = [(key, _text(data[key], lower=key in ("repo", "forge", "host")))
+                                  for key in ("repo", "workstream", "unit", "forge", "host") if data.get(key) is not None]
     pr = data.get("pr_number")
     if pr is not None:
         out.append(("change", pr if type(pr) is int and pr > 0 else INVALID))
@@ -336,11 +401,10 @@ def header_claims(card: Optional[Mapping[str, Any]]) -> Any:
         else claims
 
 
-def card_sources(card: Optional[Mapping[str, Any]], meta: Any, *, build: bool = False) -> list[Source]:
-    """A Card's two sources, each checked on its own: its trusted header (a Build's states its `SCOPE`: it is written
-    before its Change and head exist; a Verify Card's every `NUMBERED` value) and its selected report ``meta`` (every
-    `NUMBERED` value)."""
-    return [(header_claims(card), SCOPE if build else NUMBERED), (report_claims(meta), NUMBERED)]
+def card_sources(card: Optional[Mapping[str, Any]], meta: Any) -> list[Source]:
+    """A Card's two sources, each checked on its own for every `NUMBERED` value: its trusted header (a Build's stamped
+    at its numbered handoff, `numbered_header`: a legacy one without them binds nothing) and its selected report."""
+    return [(header_claims(card), NUMBERED), (report_claims(meta), NUMBERED)]
 
 
 def round_claims(row: Mapping[str, Any], repo: str) -> Any:
@@ -374,20 +438,7 @@ def _complete(claims: Mapping[str, Any]) -> bool:
         and type(number) is int and number > 0 and full_sha(head) == head
 
 
-def specialist_identity(card: Mapping[str, Any], meta: Mapping[str, Any], lane: str, target: Optional[str]
-                         ) -> Optional[tuple[Any, ...]]:
-    """A specialist Card's own numbered target (its trusted header's Repository, Workstream, Unit and Change:
-    `header_claims`) when its result is its stamped reviewer's at its stamped head, else ``None`` (it decides
-    and is decided by nothing). Built-in lanes: ``None`` (their deciders are bound by `_seen`)."""
-    claims = header_claims(card) if lane.startswith("specialist:") else None
-    if not isinstance(claims, dict) or meta.get("reviewer_id") != lane.split(":", 1)[1] or target is None \
-            or full_sha(meta.get("head_sha")) != target or claims.get("head") != target:
-        return None
-    key = tuple(claims.get(k) for k in ("repo", "workstream", "unit", "change"))
-    return None if any(v is None for v in key) else key
-
-
-def numbered_change(sources: Sequence[Source]) -> tuple[Optional[NumberedChange], Optional[str]]:
+def numbered_change(sources: Sequence[Source]) -> Binding:
     """``(the Change, None)`` when every source (`card_sources`, `round_claims`) states each dimension it must and
     every value any source states agrees; else ``(None, why)``: `LOCAL_TARGET` when any names a local or mixed target
     (a numbered Change is required: no publication link or other source makes it one), else `NO_IDENTITY` (missing,
@@ -402,3 +453,143 @@ def numbered_change(sources: Sequence[Source]) -> tuple[Optional[NumberedChange]
     if merged is INVALID or not _complete(merged):
         return None, NO_IDENTITY
     return NumberedChange(*(merged[k] for k in NUMBERED)), None
+
+
+# --- Binding a report to its recorded round (`binder`) -----------------------------------------------------------
+
+
+class Evidence(NamedTuple):
+    """What a Retry decision reads, gathered by the shell: the Workstream's Cards (board order) and runs, its
+    ``spawn_verify`` rows in Trail append order, the registry entry (``slug``, full ``repo``, resolved ``forge`` and
+    effective ``host``) and the request's Workstream and Unit."""
+
+    tasks: Sequence[Any]
+    runs: Mapping[str, Any]
+    rounds: Sequence[Any]
+    repo: Mapping[str, Any]
+    workstream: Any
+    unit: Optional[str]
+
+
+def round_cards(row: Mapping[str, Any]) -> list[tuple[str, Any]]:
+    """``(card id, lane)`` of every Card a ``spawn_verify`` row recorded (`round_card_entries`): ``code`` /
+    ``behavior`` for each built-in Card, the roster entry for each specialist Card. A panel round records its first
+    member's pair at the top level too: that alias of the same row counts once, and a top-level pair other than
+    exactly the first member's leaves every built-in Card of the row unbindable (lane ``None``)."""
+    ev, found = evidence_of(row), round_card_entries(evidence_of(row))
+
+    def pair(member: Optional[int]) -> list[tuple[str, Any]]:
+        return [(c, lane) for c, lane, m in found if m == member and isinstance(lane, str)]
+
+    top = pair(None)
+    if not isinstance(ev.get("panel_lanes"), list) or not top:
+        return [(c, lane) for c, lane, _ in found]
+    conflict = top != pair(0)
+    return [(c, None if conflict and isinstance(lane, str) else lane) for c, lane, m in found
+            if m is not None or not isinstance(lane, str)]
+
+
+def _blank(value: Any) -> bool:
+    return not isinstance(value, str) or not value.strip()
+
+
+def _listed(meta: Mapping[str, Any], ordinal: int, specialist: bool) -> bool:
+    """Finding ``ordinal`` of a report's own ``findings``: a built-in finding object, or a specialist ``reject``'s
+    non-blank text beside a non-blank reason (the `land_gate` result shape)."""
+    found = meta["findings"] if isinstance(meta.get("findings"), list) else []
+    if not 0 < ordinal <= len(found):
+        return False
+    if not specialist:
+        return isinstance(found[ordinal - 1], Mapping)
+    return meta.get("verdict") == "reject" and not _blank(meta.get("reason")) \
+        and all(isinstance(f, str) for f in found) and not _blank(found[ordinal - 1])
+
+
+def _roster(row: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """A round's specialist roster when each reviewer id and Card id appears once in it, else ``None`` (ambiguous)."""
+    roster = evidence_of(row).get("specialists")
+    reviewers = _mappings(roster.get("reviewers")) if isinstance(roster, Mapping) else []
+    ids, cards = [r.get("id") for r in reviewers], [r.get("card_id") for r in reviewers if r.get("card_id")]
+    return roster if isinstance(roster, Mapping) and len(set(map(str, ids))) == len(ids) \
+        and len(set(map(str, cards))) == len(cards) else None
+
+
+def _specialist_result(card: Mapping[str, Any], entry: Any, roster: Optional[Mapping[str, Any]],
+                       meta: Mapping[str, Any], head: str, required: bool) -> bool:
+    """Is ``meta`` rostered reviewer ``entry``'s own completed result at ``head`` from a Card stamped for it (stamp,
+    role, policy revision, brief, reviewer, verdict, reason, findings: `land_gate.specialist_result_valid`), in an
+    unambiguous roster (`_roster`), the reviewer ``required`` there (else either role)?"""
+    role = entry.get("role") if isinstance(entry, Mapping) else None
+    return roster is not None and role in (("required",) if required else ("required", "advisory")) \
+        and specialist_result_valid(entry, parse_specialist_stamp(card.get("body")), meta, role=role,
+                                    policy_revision=roster.get("policy_revision"), head_sha=head)
+
+
+def _scope(repo: Mapping[str, Any], workstream: Any, unit: Optional[str]) -> Source:
+    """The request's own source: the registered Repository with its resolved forge and effective host (a Change URL
+    on another forge or host never names it), the requested Workstream and Unit (an implicit Unit is no identity)."""
+    forge, host = repo.get("forge"), repo.get("host")
+    return {"repo": str(repo["repo"]).lower(), "workstream": workstream, "unit": unit,
+            "forge": forge if isinstance(forge, str) and forge.strip() else None,
+            "host": host if isinstance(host, str) and host.strip() else None}, SCOPE
+
+
+def _linked(card: Mapping[str, Any], build: str, cards: Mapping[str, Mapping[str, Any]], builds: set[str]) -> bool:
+    """The board agrees: ``card``'s parents include ``build`` and are otherwise known Cards that are no Build."""
+    parents = {str(p) for p in card.get("parents") or ()}
+    return build in parents and all(p in cards and p not in builds for p in parents - {build})
+
+
+def run_of(runs: Mapping[str, Any], card_id: Any, run_id: Any) -> Optional[Mapping[str, Any]]:
+    """Run ``run_id`` of Card ``card_id`` as recorded on the board (``None``: unknown)."""
+    return next((r for r in _mappings(runs.get(str(card_id))) if run_id is not None and str(r.get("id")) == str(run_id)),
+                None)
+
+
+def _newest(runs: Mapping[str, Any], card_id: Any, run: Optional[Mapping[str, Any]]) -> bool:
+    """``run`` is the Card's newest recorded run: a later run, whatever its outcome, supersedes it."""
+    found = _mappings(runs.get(str(card_id)))
+    return run is not None and bool(found) and found[-1].get("id") is not None and found[-1].get("id") == run.get("id")
+
+
+def binder(ev: Evidence) -> Callable[..., Binding]:
+    """``bound(card_id, lane, run, ordinal=0, *, origin=False, required=True)``: ``(the numbered Change, None)`` when
+    ``run`` of the Card is a report of the round that verified the Unit's newest Build (``origin``: any Build of the
+    Unit) on one numbered Change, else ``(None, why)`` (`LOCAL_TARGET`, `NO_IDENTITY` or `UNBOUND`). The one binding
+    rule of Retry reasons (`retry_assessment.retry_eligibility`) and specialist status (`findings_ledger`).
+
+    The round is the one ``spawn_verify`` row of this Repository listing the Card once (`round_cards`), the newest
+    recorded for its Build, in the lane (``lane`` ``None``: the specialist roster, `_specialist_result`, a
+    ``required`` reviewer's); the Card is ``done``, linked to that Build and no other (`_linked`), and ``run`` is its
+    newest run, holding finding ``ordinal`` (``0``: none named). The request scope (`_scope`), the round, the Build's
+    header and its report, and the Card's header and ``run`` each state the same Repository, Workstream, Unit, Change
+    and full head on their own (`numbered_change`)."""
+    tasks = [t for t in _mappings(ev.tasks) if t.get("id") is not None]
+    unit_ids = [str(b["id"]) for b in board_order([t for t in tasks if parse_unit_slug(t.get("body")) == ev.unit
+                                                   and classify_phase_from_card(t) == "build"])]
+    cards = {str(t["id"]): t for t in tasks}
+    builds = {cid for cid, t in cards.items() if classify_phase_from_card(t) == "build"}
+    rows = [r for r in _mappings(ev.rounds) if r.get("repo_slug") == ev.repo["slug"] and r.get("decision") == ROUND_DECISION]
+    scope, name = _scope(ev.repo, ev.workstream, ev.unit), str(ev.repo["repo"]).lower()
+
+    def bound(card_id: str, lane: Optional[str], run: Optional[Mapping[str, Any]], ordinal: int = 0, *,
+              origin: bool = False, required: bool = True) -> Binding:
+        found = [(n, row, how) for n, row in enumerate(rows) for cid, how in round_cards(row) if cid == card_id]
+        card, meta = cards.get(str(card_id)), report_meta(run)
+        if not unit_ids or card is None or meta is None or len(found) != 1 or not _newest(ev.runs, card_id, run):
+            return None, UNBOUND
+        n, row, how = found[0]
+        build = str(row.get("card_id") or "")
+        if (build not in unit_ids if origin else build != unit_ids[-1]) \
+                or any(str(r.get("card_id") or "") == build for r in rows[n + 1:]) \
+                or str(card.get("status") or "").strip().lower() != "done" or not _linked(card, build, cards, builds) \
+                or (ordinal and not _listed(meta, ordinal, lane is None)):
+            return None, UNBOUND
+        change, why = numbered_change([scope, (round_claims(row, name), NUMBERED),
+                                       *card_sources(cards[build], build_report(ev.runs.get(build))),
+                                       *card_sources(card, meta)])
+        if change is None:
+            return None, why or NO_IDENTITY
+        ok = how == lane if lane is not None else _specialist_result(card, how, _roster(row), meta, change.head, required)
+        return (change, None) if ok else (None, UNBOUND)
+    return bound

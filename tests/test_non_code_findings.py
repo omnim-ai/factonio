@@ -52,9 +52,9 @@ class TestBuildRefusal(unittest.TestCase):
 
     def test_at_the_retry_limit_the_refusal_spawns_no_assessment(self):
         from factonio.orchestrator import spawn_build_card
-        from factonio.orchestrator.retry_limit import RetryLimitReached
 
-        for kind, refused in (("scenario", ValueError), ("code", RetryLimitReached)):
+        # a Behavior Check finding never drives a Retry or an assessment, whatever its kind (`retry_eligibility`)
+        for kind, refused in (("scenario", ValueError), ("code", ValueError)):
             with self.subTest(kind=kind), isolated_hermes_home() as home:
                 _register(home, max_retries=1)
                 tasks = [card("t_i1", "build", 0), card("t_c1", "code", 1), card("t_i2", "build", 2),
@@ -66,7 +66,7 @@ class TestBuildRefusal(unittest.TestCase):
                 with self.assertRaises(refused) as caught:
                     spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
                 self.assertIs(type(caught.exception), refused)
-                self.assertEqual(len(_rows("spawn_assessment")), int(kind == "code"))
+                self.assertEqual(len(_rows("spawn_assessment")), 0)
 
     def test_open_code_and_scenario_findings_allow_the_build_with_both_groups(self):
         from factonio.orchestrator import spawn_build_card
@@ -153,16 +153,20 @@ class TestOrchestratorRouting(unittest.TestCase):
         root = PLUGIN_ROOT / "skills" / "orchestrator"
         skill = (root / "SKILL.md").read_text(encoding="utf-8")
         verify = skill.split("### 4. Isolated Parallel Verify", 1)[1].split("### 5. Merge Gate", 1)[0]
-        for phrase in ("Retry on `reject` or optional advice", "(never gates landing)",
-                       "blocking code and required specialist findings stay owed"):
+        for phrase in ("Retry only on a required specialist `reject` or a Code Check blocker `reject`",
+                       "advice rides along, never a reason"):
             self.assertIn(phrase, verify)
+        self.assertNotIn("optional advice", verify)
         reference = (root / "references" / "workflow-reference.md").read_text(encoding="utf-8")
-        self.assertNotIn("advisory results never do", reference)
-        for phrase in ("Choosing what to fix is separate from what landing requires", "advisory specialist `reject`", "numbered Change (one Pull Request at one full head",
+        for gone in ("advisory results never do", "you may also request a same-Change Retry for an advisory",
+                     "Any finding, blocking or not, is a Retry reason"):
+            self.assertNotIn(gone, reference)
+        for phrase in ("Only a required specialist `reject` or a Code Check `reject` with an open blocking code finding is a "
+                       "finding-based Retry reason", "numbered Change (one Pull Request at one full head",
+                       "Advice, an advisory specialist and Behavior Check never are",
                        "never a mandatory correction or landing prerequisite", "never wait on advisory reviewers",
-                       "Any finding, blocking or not, is a Retry reason only when the guard binds it",
                        "Blocking code findings and required specialist rejections stay mandatory corrections and landing "
-                       "obligations; only advice"):
+                       "obligations; advice rides along"):
             self.assertIn(phrase, reference)
 
 

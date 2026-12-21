@@ -52,6 +52,7 @@ from .verify_cards import (
     verify_models,
     verify_task_ids,
 )
+from .build import stamp_build_target
 from .run_documents import require_linked_documents
 from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
@@ -584,6 +585,7 @@ def spawn_verification_pair(
     ctx["resume_decision"] = resume_decision_id(workstream, resume_of) if resume_of is not None else None
     plan = specialist_plan(ctx, reviewers, local["base_branch"] if local is not None else gate.get("base_branch"))
     with board_lock(board):
+        stamp_build_target(board, impl_card_id, workstream=workstream, full_repo=str(repo["repo"]), pr=pr, head=pinned)
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
         require_linked_documents(ctx, behavior=receipt is None)
         if panel is not None:
