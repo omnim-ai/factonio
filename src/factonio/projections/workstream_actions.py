@@ -21,7 +21,7 @@ from ..metrics.workstream_summary import (
     unit_rounds,
 )
 from ..metrics.workstream_summary.core import unit_slug
-from . import actions
+from . import actions, rejections
 from .served import served_text
 from .workstream_units import (Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold,
                                unit_plan)
@@ -228,7 +228,8 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
     """Countersign of the unit's settled, uncountersigned failing round (`countersign_target`, whatever its badge),
     pinned to the registered slug of the target's repository (none when it is unregistered); while a Build retry is
     queued or running it pins the previous rounds and is disabled (a newer retry in another group of the same Unit:
-    ``retired``, `retirement`), and none once a Build newer than that round superseded it."""
+    ``retired``, `retirement`), and none once a Build newer than that round superseded it. A current one is followed
+    by the owner's ``dismiss`` / ``undo`` of that exact round (`rejections.dismissal`; dismissed: disabled)."""
     if unit["countersigned"]:
         return []
     rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
@@ -244,10 +245,13 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         done, reason = retired.retirement(str(unit["key"]), start, facts.meta.get("max_retries"))
         if done and reason is None:
             return []
+    dismissed, decline = (None, []) if reason is not None else \
+        rejections.dismissal(facts, "review_rejection", unit, rejections.review_evidence(target, facts, unit),
+                             retired.units.get(str(unit["key"])))
     return [actions.countersign_action(
         repo=slug, change_id=target["change_id"], expected_head_sha=target["head_sha"],
         verify_card_ids=target["verify_card_ids"], panel_id=target["panel_id"], workstream=facts.workstream,
-        disabled_reason=reason)]
+        disabled_reason=reason or dismissed), *decline]
 
 
 def _revoke(unit: Mapping[str, Any], facts: WorkstreamFacts) -> list[dict[str, Any]]:

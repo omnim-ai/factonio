@@ -7,14 +7,17 @@ eligibility. ``disabled_reason`` is non-null iff ``enabled`` is false.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from collections.abc import Sequence
 from typing import Any, Optional
 
 CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
-    "recheck_blocker", "record_retry_decision",
+    "recheck_blocker", "record_retry_decision", "dismiss_rejection", "undo_rejection_dismissal",
 )
 WHY_MAX_LENGTH = 4000
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
@@ -23,10 +26,17 @@ RESERVED_TARGET_REASON = "A reserved system decision cannot be corrected; record
 IDEMPOTENT_ENDPOINTS: frozenset[str] = frozenset({"/trail/decisions", "/countersign", "/v2/trail/decisions"})
 _PATH_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")  # what `POST /panels/evaluate` accepts as ``panel_id``
-ITEM_ID_RE = re.compile(r"\A[a-z_]+-[0-9a-f]{16}\Z")  # an inbox item id (`inbox.item_id`)
+ITEM_ID_RE = re.compile(r"\A[a-z_]+-[0-9a-f]{16}\Z")  # an inbox item id (`item_id`)
 RECHECK_BLOCKER_BODY: tuple[str, ...] = ("confirmed",)  # what `POST /v2/inbox/{item_id}/recheck` accepts
 
 Pin = Any  # str | int | bool | list[str]; None-valued pins are dropped
+
+
+def item_id(kind: str, ident: Sequence[Any]) -> str:
+    """An inbox item's stable, path-free id (`ITEM_ID_RE`): the kind plus a digest of what identifies the item (never a
+    raw host string)."""
+    digest = hashlib.sha256(json.dumps([kind, *ident], default=str).encode("utf-8")).hexdigest()[:16]
+    return f"{kind}-{digest}"
 
 
 def text_input(name: str, label: str, *, multiline: bool = False, required: bool = True,
@@ -242,3 +252,28 @@ def record_retry_decision_action(*, repo: str, workstream: str, unit: Optional[s
     out = action("record_retry_decision", label, consequence, "/retry-decision", pins=pins,
                  disabled_reason=disabled_reason)
     return {**out, "pins": pins}
+
+
+REJECTION_BODY: tuple[str, ...] = ("workstream", "round_key", "operation", "version", "confirmed")  # what
+# `POST /v2/inbox/{item_id}/rejection` accepts: exactly the served pins plus ``confirmed``
+REJECTION_OPERATIONS: dict[str, str] = {"dismiss": "dismiss_rejection", "undo": "undo_rejection_dismissal"}
+
+
+def rejection_dismissal_action(*, item_id: str, workstream: str, round_key: str, operation: str, version: str
+                               ) -> dict[str, Any]:
+    """The owner's ``dismiss`` (``Don't accept this round``) or ``undo`` (``Undo dismissal``) of one exact rejected
+    round of inbox item ``item_id`` (`POST /v2/inbox/{item_id}/rejection`); it grants nothing. ``ValueError`` on an
+    unknown operation or an id without the inbox item id shape."""
+    if not isinstance(item_id, str) or not ITEM_ID_RE.fullmatch(item_id):
+        raise ValueError("item_id must be an inbox item id")
+    if operation not in REJECTION_OPERATIONS:
+        raise ValueError(f"operation must be one of {', '.join(REJECTION_OPERATIONS)}")
+    dismiss = operation == "dismiss"
+    return action(
+        REJECTION_OPERATIONS[operation], "Don't accept this round" if dismiss else "Undo dismissal",
+        ("Moves this rejection to Being handled without accepting it. It grants nothing: the round still blocks "
+         "landing, and no countersign, approval or retry is recorded.") if dismiss else
+        "Returns this rejection to Needs you so you can decide on it again. It grants nothing.",
+        f"/v2/inbox/{item_id}/rejection",
+        pins={"workstream": workstream, "round_key": round_key, "operation": operation, "version": version},
+    )

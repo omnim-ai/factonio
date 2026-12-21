@@ -7,7 +7,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
-import { actionId } from '../../api/actions'
+import { HANDLED_ACTIONS, actionId } from '../../api/actions'
 import { laneOf } from '../../api/lanes'
 import { useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
@@ -385,12 +385,13 @@ export function revealControl(item: InboxItemV2, actions: readonly ActionV2[], c
 
 type RespondProps = Omit<BodyProps, 'detail' | 'slot'>
 
-/** The actions and draft buttons, in order (a cleared blocker's resume draft first); the sidebar has no filled button
- * and a reveal's `focus` goes to `revealControl`'s pick. */
+/** The actions and draft buttons, in order (a cleared blocker's resume draft first); a handled item offers only its
+ * `HANDLED_ACTIONS`; the sidebar has no filled button and a reveal's `focus` goes to `revealControl`'s pick. */
 function Respond({ ctx, item, actions, compact, onDone, focus }: RespondProps) {
   const fill = emphasis(item, actions)
   const takes = revealControl(item, actions, compact)
-  const acts = <ServedActions key="acts" ctx={ctx} actions={laneOf(item) === 'handled' ? [] : actions} fill={fill.acts && !compact} onDone={onDone} compact={compact}
+  const shown = laneOf(item) === 'handled' ? actions.filter(a => HANDLED_ACTIONS.has(a.kind)) : actions
+  const acts = <ServedActions key="acts" ctx={ctx} actions={shown} fill={fill.acts && !compact} onDone={onDone} compact={compact}
     target={item.title} focus={takes === 'action' ? focus : undefined} />
   const drafts = offersDrafts(item, compact)
     ? <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} focus={takes === 'draft' ? focus : undefined} />

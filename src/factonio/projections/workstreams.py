@@ -26,10 +26,7 @@ from typing import Any, Hashable, NamedTuple, Optional, Sequence
 
 from .. import metrics, summaries, trail
 from ..config import config
-from ..foundation.store_kanban import (
-    read_snapshot,
-    resolve_kanban_db_path,
-)
+from ..foundation.store_kanban import read_snapshot, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
 from ..metrics.workstream_summary import (
@@ -481,7 +478,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
-    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items, "ci_freshness": ci_freshness.index(unit_rows, facts)}
+    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items, "ci_freshness": ci_freshness.index(unit_rows, facts), "unverified": specialists.unverified(reviewed, facts)}
 
 
 def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
@@ -722,12 +719,12 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
                    index: specialists.RosterIndex, reads: Optional[dict[str, ReadSet]] = None,
                    shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
-                   reviewed: Optional[dict[str, specialists.Reviewed]] = None) -> dict[str, WorkstreamView]:
+                   reviewed: Optional[dict[str, specialists.Reviewed]] = None, roster: Optional[specialists.RosterRuns] = None) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
     (`metrics.thread_cards` ``status_shares``), ``specs`` its `spec_inputs`, ``reviewed`` what each name's
-    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`)."""
+    `specialists.with_attempts` decided over ``index`` (`specialists.rosters`; rostered runs: the snapshot's ``roster``)."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys, snapshots = dict[str, Any](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
@@ -742,7 +739,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     humans = ledger.human_counts_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
         ws, {}).get("repo"), policies) for ws in names})
-    out = {}
+    staged = []
     for ws in names:
         mine = by_ws.get(ws, [])
         if reads is not None:
@@ -751,12 +748,15 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            facts, done = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
-                                                   repos=sorted(_card_repos(facts.cards)),
-                                                   index=index)
-            if reviewed is not None:
-                reviewed[ws] = done
-            out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0]))
+            staged.append((ws, facts, specialists.pending_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
+                                                                  repos=sorted(_card_repos(facts.cards)), index=index)))
+    rostered = (roster or specialists.RosterRuns(kconn)).of([p.decided for _, _, p in staged])  # once per snapshot
+    out = {}
+    for ws, facts, pending in staged:
+        facts, done = specialists.with_attempts(facts, pending, rostered)
+        if reviewed is not None:
+            reviewed[ws] = done
+        out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0]))
     return out
 
 
@@ -961,14 +961,14 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 index = specialists.rosters(tconn, identity=lin["ti"], upto=mark.t,
                                             anchor=lambda rowid: trail_anchor(tconn, rowid))
                 final = specialists.review_versions(grained, registry, store=mark, trail_conn=tconn, kanban_conn=kconn,
-                                                    index=index)
+                                                    index=index, runs=(roster := specialists.RosterRuns(kconn)))
                 shares: dict[str, metrics.StatusShare] = {}
                 reviewed: dict[str, specialists.Reviewed] = {}
 
                 def compute(own: list[str]) -> dict[str, Any]:
                     names_own = [n for n in own if n != _STATUS_SHARES]
                     out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed)) \
+                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed, roster)) \
                         if kconn is not None and names_own else {}
                     fresh_views.update(out)
                     if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it

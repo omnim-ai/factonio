@@ -153,14 +153,15 @@ class TestWorkstreamItems(unittest.TestCase):
         self.assertEqual((item["kind"], item["needs_you"], item["lane"], item["lane_reason"], item["context"]),
                          ("review_rejection", True, "needs_you", None, "Rejected"))
         self.assertEqual((item["sentence"], item["reason"]), (inbox.SENTENCES["review_rejection"], "AI review rejected"))
-        [sign] = item["actions"]
+        [sign, decline] = item["actions"]  # Countersign first, then the owner's "Don't accept this round"
         self.assertEqual((sign["kind"], sign["enabled"]), ("countersign", True))
+        self.assertEqual((decline["kind"], decline["enabled"]), ("dismiss_rejection", True))
         retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
         [item] = self.assert_parity(_view(retry, meta=fx.OPEN))
         self.assertEqual((item["kind"], item["needs_you"], item["context"], item["sentence"]),
                          ("review_rejection", False, "Retry 2 of 4 is running", "Retry 2 of 4 is running."))
         self.assertEqual((item["lane"], item["lane_reason"], item["reason"]), ("handled", "Retry 2 of 4 is running.", None))
-        [sign] = item["actions"]
+        [sign] = item["actions"]  # a retry outranks the dismissal: no dismiss / undo is served
         self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
         [unknown] = inbox.workstream_items(_view(retry, meta={"max_retries": None}))
         self.assertEqual((unknown["context"], unknown["sentence"]), ("Retry 2 is running", "Retry 2 is running."))

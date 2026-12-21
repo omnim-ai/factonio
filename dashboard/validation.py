@@ -124,6 +124,17 @@ def require_confirmed(payload: dict[str, Any]) -> None:
         raise unprocessable("confirmed must be the JSON boolean true for this action.")
 
 
+def require_confirmed_workstream_body(payload: Any, fields: tuple[str, ...]) -> tuple[dict[str, Any], str]:
+    """``(body, workstream)`` of a strict confirmed write: a JSON object with exactly ``fields`` (``confirmed`` and
+    ``workstream`` among them), ``confirmed`` the JSON boolean true and a valid ``workstream`` slug (422 otherwise;
+    nothing is coerced)."""
+    body = require_json_object(payload)
+    if set(body) != set(fields):
+        raise unprocessable(f"The body takes exactly: {', '.join(fields)}.")
+    require_confirmed(body)
+    return body, validate_workstream_slug(body["workstream"])
+
+
 REGISTRY_UNAVAILABLE = "repository registry (repos.json) is unreadable or corrupt"
 
 

@@ -19,6 +19,9 @@ export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['record_retr
 export const SELF_SETTLED_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
 const refreshesOnStale = (action: Pick<ActionV2, 'kind'>, error: Pick<V2ClientError, 'status'>): boolean =>
   isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind)
+/** Kinds a Being-handled item's card still renders: the owner's undo of the dismissal that put it there (every other
+ * handled action waits in its owner surface). Placement only: the server decides whether one is served and enabled. */
+export const HANDLED_ACTIONS: ReadonlySet<string> = new Set(['undo_rejection_dismissal'])
 /** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS` dropped). */
 export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.filter(a => !INSPECTOR_ONLY_ACTIONS.has(a.kind))
 

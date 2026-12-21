@@ -69,14 +69,13 @@ _report = importlib.import_module(f"{_DASHBOARD}.dashboard.report")
 _control_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.control_actions")
 _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_actions")
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
+_rejection_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_actions")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
-# The Hermes core modules every sidebar read resolves lazily (`resolve_kanban_db_path`, the worker-profile check),
-# imported once with the router so a cold first request never imports (or compiles) them under the import lock that
-# serializes concurrent readers; absent Hermes keeps the readers' own fallbacks.
+# Hermes modules sidebar reads resolve lazily, imported with the router: a cold request never compiles them under lock.
 for _hermes_module in ("hermes_cli.kanban_db", "hermes_cli.profiles"):
     with contextlib.suppress(ImportError):
         importlib.import_module(_hermes_module)
@@ -436,14 +435,8 @@ def doctor(profile: Optional[str] = Query(None)):
 
 # --- /v2 read models ------------------------------------------------------------------------------------------
 _V2_IGNORED_PARAMS = ("profile",)
-
-
 _EVENTS_WAIT_MAX_S = 25
-
-
 _EVENTS_POLL_S = 0.5
-
-
 _WAIT_RE = re.compile(r"0|[1-9][0-9]?")
 
 
@@ -613,8 +606,6 @@ def v2_trail(request: Request):
 
 
 _V2_ERROR_CODES = {403: "forbidden", 404: "not_found", 409: "conflict", 422: "invalid_request", 503: "store_unavailable"}
-
-
 _OVERRIDE_OWNER_ONLY = "Overrides are owner-only: they cannot be recorded from a Factonio worker."
 
 
@@ -960,6 +951,14 @@ def v2_decision_host_choice(probe_id: str, request: Request, response: Response,
     status, body = _decision_host.choose(probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error)
     response.status_code = status
     return _v2_public(_schemas.DecisionHostChoiceResponse, body)
+
+
+@router.post("/v2/inbox/{item_id}/rejection", **_rejection_actions.route_options(_v2_error))  # 403 then 422
+def v2_inbox_rejection(item_id: str, payload: Any = Depends(_rejection_actions.json_body(_v2_error))):
+    """The owner's dismiss / undo of one rejected round (`rejection_actions.decide`; 201, refusals write nothing)."""
+    with _as_v2_error():
+        return _v2_public(_schemas.RejectionDecisionResponseV2, _rejection_actions.decide(
+            item_id, payload, lambda: _rejection_actions.served(*_v2_store(lambda: _inbox_read(None))), _v2_error))
 
 
 @router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{

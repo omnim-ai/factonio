@@ -16,10 +16,7 @@ from typing import Any, Callable, Iterator, Optional
 
 from ..config.config import WORKSTREAM_MODES
 from ..foundation.validators import (
-    decision_request_fingerprint,
-    is_full_sha,
-    validate_decision_id,
-    validate_idempotency_key,
+    decision_request_fingerprint, is_full_sha, validate_decision_id, validate_idempotency_key,
 )
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
@@ -27,6 +24,7 @@ from ..foundation.vocabulary import (
     HOLDOUT_REDACTED,
     JOURNEY_ACCEPTANCE_DECISION,
     MECHANICAL_VERIFY_DECISIONS,
+    REJECTION_DISMISSAL_DECISIONS,
     TRAIL_SIGNALS,
     WORKSTREAM_BOARD_DECISION,
     WORKSTREAM_PAUSE_DECISIONS,
@@ -87,6 +85,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
     "countersign_rejection", "countersign_specialist",
+    *REJECTION_DISMISSAL_DECISIONS,  # Owner-only: the Dashboard's rejected-round dismissal / undo.
     # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
     # `retry-decision` CLI (also `--approve-promise`) / approval-gated `factonio_record_retry_decision`; Card spawns.
     "update_specialist_policy", "retry_limit_decision", "promise_approval", "spawn_assessment", "spawn_amendment",
@@ -228,8 +227,10 @@ def _evidence_json(plain: Any) -> str:
 
 
 def _late_values(values: tuple[Any, ...], fields: Mapping[str, Any]) -> tuple[Any, ...]:
-    """``values`` with the ``repo_slug`` and ``evidence`` a `log_decision_once` ``late`` callable decided."""
-    return (*values[:3], _public(resolve_repo_slug(fields.get("repo_slug"))), *values[4:9],
+    """``values`` with the ``repo_slug`` and ``evidence`` a `log_decision_once` ``late`` decided, its ``ts`` no earlier
+    than a given ``not_before`` (same `iso` form: a causal successor never sorts before its predecessor)."""
+    return (values[0], max(values[1], str(fields.get("not_before") or values[1])), values[2],
+            _public(resolve_repo_slug(fields.get("repo_slug"))), *values[4:9],
             _evidence_json(_decision_evidence(fields.get("evidence"))), *values[10:])
 
 
@@ -851,13 +852,14 @@ def _newest_repo_slugs(rows: Optional[Iterable[Any]], fail_closed: bool) -> dict
 
 
 # Every panel / design / publish / merge decision the workstream summary reads: the exact `spawn_verify` /
-# `verify_panel_consensus` / `countersign_rejection` names, merged `land_change` (or historical read-only `merge_pr`)
-# rows, published `publish_change` (or historical `publish_pr`) rows, plus a case-insensitive ``design`` superset of
-# the design approval / revision names (consumers re-filter).
+# `verify_panel_consensus` / `countersign_rejection` / rejection dismissal names, merged `land_change` (or historical
+# `merge_pr`) rows, published `publish_change` (or historical `publish_pr`) rows, plus a case-insensitive ``design``
+# superset of the design approval / revision names (consumers re-filter).
 # ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
-    "AND (decision IN ('spawn_verify', 'verify_panel_consensus', 'countersign_rejection') "
+    "AND (decision IN ('spawn_verify', 'verify_panel_consensus', 'countersign_rejection', 'dismiss_rejection', "
+    "'undo_rejection_dismissal') "
     "OR (decision IN ('land_change', 'merge_pr') AND result = 'merged') "
     "OR (decision IN ('publish_change', 'publish_pr') AND result = 'published') "
     "OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"

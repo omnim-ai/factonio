@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 from ...foundation.validators import FULL_SHA_RE, validate_change_id, validate_default_branch
-from ...foundation.vocabulary import contains_holdout_reference
+from ...foundation.vocabulary import REJECTION_DISMISSAL_DECISIONS, contains_holdout_reference
 from ...trail.countersign import COUNTERSIGN_ACTORS, COUNTERSIGN_DECISION
 from .core import EMPTY_COUNTS, SPAWN_LANE_KEYS
 
@@ -125,6 +125,9 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
     # Published numbered Changes only (`published_changes_from_trail`), never a branch-string change id.
     "publish_change": _PUBLISH_FIELDS,
     "publish_pr": {"pr_number": _pub_pr_number, **_PUBLISH_FIELDS},
+    # The owner's dismissal / undo of one rejected round: its opaque round key and the prior transition it follows
+    # (`trail.rejection_dismissal.fold` reads that causal chain, never timestamps).
+    **{name: {"round_key": _pub_id, "prior_id": _pub_id} for name in REJECTION_DISMISSAL_DECISIONS},
 }
 
 
@@ -149,10 +152,13 @@ def _pub_row_value(value: Any) -> Any:
 def public_governing_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """The allowlisted public shape of one governing `trail.db` row: `_GOVERNING_ROW_KEYS` path-free scalars,
     (``None`` when missing or unsafe), ``is_superseded`` and the decision-specific ``evidence``; a
-    ``countersign_rejection`` row also carries its owner ``actor`` (``cli`` / ``human``) and path-free ``why``."""
+    ``countersign_rejection`` row also carries its owner ``actor`` (``cli`` / ``human``) and path-free ``why``, a
+    rejection dismissal / undo row its ``actor`` (``human`` only)."""
     out = {k: _pub_row_value(row.get(k)) for k in _GOVERNING_ROW_KEYS}
     out["is_superseded"] = row.get("is_superseded") is True
     out["evidence"] = _public_governing_evidence(row.get("decision"), row.get("evidence"))
+    if row.get("decision") in REJECTION_DISMISSAL_DECISIONS:
+        out["actor"] = "human" if row.get("actor") == "human" else None
     if row.get("decision") == COUNTERSIGN_DECISION:
         actor, why = row.get("actor"), _pub_text(row.get("why"))
         out["actor"] = actor if actor in COUNTERSIGN_ACTORS else None

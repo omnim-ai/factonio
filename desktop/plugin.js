@@ -2563,6 +2563,7 @@ function useDesignOutcome(ctx, ws, offered) {
 var INSPECTOR_ONLY_ACTIONS = new Set(["record_retry_decision"]);
 var SELF_SETTLED_ACTIONS = new Set(["record_retry_decision"]);
 var refreshesOnStale = (action, error) => isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind);
+var HANDLED_ACTIONS = new Set(["undo_rejection_dismissal"]);
 var rowActions = (actions) => actions.filter((a) => !INSPECTOR_ONLY_ACTIONS.has(a.kind));
 var valueOf = (values, name) => {
   const v = Object.hasOwn(values, name) ? values[name] : undefined;
@@ -4190,9 +4191,10 @@ function revealControl(item, actions, compact) {
 function Respond({ ctx, item, actions, compact, onDone, focus }) {
   const fill = emphasis(item, actions);
   const takes = revealControl(item, actions, compact);
+  const shown = laneOf(item) === "handled" ? actions.filter((a) => HANDLED_ACTIONS.has(a.kind)) : actions;
   const acts = /* @__PURE__ */ jsx11(ServedActions, {
     ctx,
-    actions: laneOf(item) === "handled" ? [] : actions,
+    actions: shown,
     fill: fill.acts && !compact,
     onDone,
     compact,

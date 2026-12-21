@@ -194,7 +194,8 @@ def _review_facts(at: float = T0 + 10, round_id: str = "d_r1", card_id: Any = "t
     review = {"state": "blocked", "reason": "A required reviewer rejected.", "countersignable": True,
               "failing_reviewer_ids": ["sec"], "policy_revision": "e" * 64, "countersign_id": None, "round": roster,
               "history": [], "reviewers": [{"id": "sec", "name": "Security", "role": "required", "state": "reject",
-                                            "card_id": card_id}]}
+                                            "card_id": card_id}],
+              "_card_attempts": {card_id: [1, 1, at, at + 5]} if card_id else {}}  # `rejections.ATTEMPTS`
     return {KEY7: {"repo": "acme/api", "target": {"pr_number": 7}, "change_id": 7, "live_head": SHA,
                    "target_base": "main", "lifecycle": "open", "review": review}}
 

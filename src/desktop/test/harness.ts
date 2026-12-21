@@ -458,6 +458,14 @@ export function keydown(node: HostNode, key: string): { stopped: boolean; preven
 
 export const tick = (): Promise<void> => new Promise(r => setTimeout(r, 0))
 
+/** Open the served confirm-only action `getAction()` returns, click its confirm control (found again after the
+ * rerender) and let the request settle. */
+export async function confirmServedAction(getAction: () => HostNode): Promise<void> {
+  fire(find(getAction(), byAttr('data-action', 'open-confirm')))
+  fire(find(getAction(), byAttr('data-action', 'confirm')))
+  await tick()
+}
+
 export function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void } {
   let resolve: (v: T) => void = () => undefined
   let reject: (e: unknown) => void = () => undefined

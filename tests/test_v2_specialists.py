@@ -87,8 +87,10 @@ class TestUnitReview(_Home):
                          ("Rejected", "bad", "reject", ["removed <b>Client.close</b>"]))  # markup served as text
         self.assertEqual((rows["maint"]["label"], rows["maint"]["action"]), ("Running", None))
         self.assertEqual(rows["sdk"]["action"], "Address its findings and re-verify")
-        [act] = review["actions"]
+        [act, decline] = review["actions"]
         self.assertEqual((act["kind"], act["endpoint"], act["enabled"]), ("countersign_specialists", "/countersign", True))
+        self.assertEqual((decline["kind"], decline["enabled"], decline["pins"]["operation"]),
+                         ("dismiss_rejection", True, "dismiss"))
         self.assertEqual(act["pins"], {"repo": "acme-sample", "change_id": 21, "expected_head_sha": SHA,
                                        "specialist_reviewer_ids": ["sdk"], "policy_revision": lg._revision(POLICY),
                                        "base_branch": "main"})
@@ -265,8 +267,9 @@ class TestUnitReview(_Home):
 
         cards = lg._round(POLICY)
         lg._finish(cards["sdk"], "reject", "sdk")
-        [act] = self._unit()["specialist_review"]["actions"]
+        [act, decline] = self._unit()["specialist_review"]["actions"]
         self.assertEqual((act["kind"], act["enabled"]), ("countersign_specialists", True))
+        self.assertEqual(decline["kind"], "dismiss_rejection")
         body = {**act["pins"], "why": "accepted", "confirmed": True}
         with mock.patch.object(cs, "repo_forge", _FakeForge(state="open", head=SHA)):
             posted = self._client().post(f"{API}/countersign", json=body)
@@ -704,7 +707,8 @@ class TestLandedReview(_Home):
         lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=["removed Client.close"])
         open_ = self._unit()
         self.assertEqual((open_["change"]["state"], open_["specialist_review"]["state"]), ("open", "blocked"))
-        self.assertEqual([a["kind"] for a in open_["specialist_review"]["actions"]], ["countersign_specialists"])
+        self.assertEqual([a["kind"] for a in open_["specialist_review"]["actions"]],
+                         ["countersign_specialists", "dismiss_rejection"])
         capture_change_gate_snapshot(lg.REPO, 21, _gate_result(head_sha=SHA, state="MERGED", repo=lg.REPO),
                                      source="change_gate")  # merged outside Factonio: no land_change recorded
         unit = self._unit()

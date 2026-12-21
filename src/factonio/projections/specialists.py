@@ -4,7 +4,7 @@
 Pure core (zero I/O): `unit_request` names the target, live head and base a Unit's review is decided at,
 `review_view` serves one review decided by `repos.specialist_gate` (never re-decided here) as text with the
 server's labels, tones and pinned `ActionV2` list, and `policy_view` / `policy_summary` serve the stored policy.
-Thin shell: `with_reviews` decides the reviews of one workstream through `specialist_gate.specialist_reviews` over
+Thin shell: `pending_reviews` decides the reviews of one workstream through `specialist_gate.specialist_reviews` over
 the request's lent read snapshots, only for a Unit whose Repository stores a policy or whose exact target any
 Workstream recorded a roster for (`rosters`, one index per `trail.db` revision, extended by appended rows; otherwise
 it reads nothing); `review_versions` keys a memoized view by the reviews it decided, re-decided per read, and by
@@ -24,6 +24,7 @@ from typing import Any, NamedTuple, Optional
 
 from ..config.config import get_repo, resolve_phase_model
 from ..config.config.specialists import specialist_policy_view, stored_policy
+from ..foundation.store_kanban import load_runs_by_task
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import HOLDOUT_REDACTED
 from ..metrics.workstream_summary import (
@@ -34,7 +35,7 @@ from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
 from ..repos.specialist_gate import (
     RosterIndex, repo_spellings, review_applies, roster_index, specialist_reviews,
 )
-from . import actions
+from . import actions, rejections
 from .served import served_text
 from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
 from .workstream_units import lifecycle_unit, safe_card_id
@@ -200,7 +201,8 @@ def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retire
     """The served ``specialist_review`` of one Unit row of `workstreams.project_view` (``None`` when nothing applies),
     its countersign pinned to the registered slug of the Change's Repository, disabled while a Build retry runs
     (also a newer one of the same Unit in any group: ``retired``, `workstream_actions.Retirements`) and withdrawn
-    once a Build newer than its roster round superseded it."""
+    once a Build newer than its roster round superseded it; a current one also serves the owner's ``dismiss`` /
+    ``undo`` of that exact round (`rejections.dismissal`; dismissed: the countersign is disabled)."""
     decided = facts.specialist_reviews.get(str(unit["key"]))
     if decided is None:
         return None
@@ -212,7 +214,27 @@ def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retire
     view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=reason)
     if view is not None and reason is None and done:
         view["actions"] = [a for a in view["actions"] if a["kind"] != "countersign_specialists"]
-    return view
+    sign = [a for a in view["actions"] if a["kind"] == "countersign_specialists"] if view is not None else []
+    if view is None or reason is not None or not sign:
+        return view
+    dismissed, decline = rejections.dismissal(facts, "specialist_rejection", unit, rejections.specialist_evidence(
+        sign[0]["pins"], decided["review"], rejections.build_attempts(facts, unit)), retired.units.get(key))
+    if dismissed is not None:
+        view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=dismissed) or view
+    return {**view, "actions": [*view["actions"], *decline]}
+
+
+def unverified(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> list[str]:
+    """Ids of the ``specialist_rejection`` items of ``units`` (each with its served `unit_review`) that offer an
+    enabled Countersign whose governing attempts could not be read (`rejections.unreadable`): private, so the owner's
+    dismiss / undo on one is refused as unavailable state while the read itself stays actionable."""
+    out = []
+    for unit in units:
+        view, decided = unit.get("specialist_review"), facts.specialist_reviews.get(str(unit["key"])) or {}
+        if view is not None and rejections.unreadable(decided.get("review")) and any(
+                a["kind"] == "countersign_specialists" and a["enabled"] for a in view["actions"]):
+            out.append(rejections.item_of(facts, "specialist_rejection", unit))
+    return sorted(out)
 
 
 def _roster_cards(review: Any) -> set[str]:
@@ -254,7 +276,7 @@ def _applies(registry: Mapping[str, Any], index: RosterIndex, repo: Any, target:
 Requests = tuple[tuple[str, str], ...]  # sorted ``(Unit key, canonical JSON `unit_request`)`` of one view
 # Sorted ``(repo, canonical JSON target)`` a view left undecided.
 Skipped = tuple[tuple[str, str], ...]
-# Its requests, the digest of the reviews decided for them and its undecided targets (`with_reviews`).
+# Its requests, the digest of the reviews decided for them and its undecided targets (`with_attempts`).
 Reviewed = tuple[Requests, str, Skipped]
 
 
@@ -271,18 +293,25 @@ def _card_targets(cards: Sequence[Mapping[str, Any]]) -> set[tuple[str, str]]:
     return out
 
 
-def with_reviews(facts: WorkstreamFacts, registry: Mapping[str, Any], *, trail_conn: Optional[sqlite3.Connection],
-                 kanban_conn: Optional[sqlite3.Connection], repos: Sequence[str], index: RosterIndex
-                 ) -> tuple[WorkstreamFacts, Reviewed]:
-    """``(facts with specialist_reviews, what it decided)``: each Unit whose review may apply (`_applies` for its
-    exact target, whichever Workstream recorded the roster, linked local-first rounds included) gets `unit_request`
-    plus its ``review`` read over the lent connections (each inside the caller's read snapshot); the other targets
-    are returned as skipped, so `review_versions` re-keys the view once one gains a roster. Reads nothing when no
-    ``repos`` entry (every Repository its cards name) may need a review.
+class Pending(NamedTuple):
+    """What `pending_reviews` decided for one Workstream before its rostered Cards' attempts are read."""
+
+    requests: Mapping[str, Mapping[str, Any]]  # Unit key -> its `unit_request`
+    decided: Mapping[str, Mapping[str, Any]]  # Unit key -> its review, without `rejections.ATTEMPTS`
+    skipped: Skipped
+
+
+def pending_reviews(facts: WorkstreamFacts, registry: Mapping[str, Any], *, trail_conn: Optional[sqlite3.Connection],
+                    kanban_conn: Optional[sqlite3.Connection], repos: Sequence[str], index: RosterIndex) -> Pending:
+    """Each Unit of ``facts`` whose review may apply (`_applies` for its exact target, whichever Workstream recorded
+    the roster, linked local-first rounds included) gets `unit_request` plus its ``review`` read over the lent
+    connections (each inside the caller's read snapshot); the other targets are skipped, so `review_versions`
+    re-keys the view once one gains a roster. Reads nothing when no ``repos`` entry (every Repository its cards name)
+    may need a review. The rostered Cards' attempts are read once for a whole batch (`RosterRuns`).
     shortcut: the Units are folded twice for such a workstream (here and in `project_view`); pass the fold through
     `WorkstreamFacts` if a policy-heavy board makes it measurable."""
     if not any(_applies(registry, index, r) for r in (*repos, facts.meta.get("repo")) if r):
-        return facts, ((), "", tuple(sorted(_card_targets(facts.cards))))
+        return Pending({}, {}, tuple(sorted(_card_targets(facts.cards))))
     _, units, _ = workstream_projection(facts.workstream, facts.cards, facts.meta, facts.meta.get("governing_trail"),
                                         arenas=facts.arenas)
     requests: dict[str, dict[str, Any]] = {}
@@ -296,8 +325,61 @@ def with_reviews(facts: WorkstreamFacts, registry: Mapping[str, Any], *, trail_c
             skipped.add((str(req["repo"]), json.dumps(req["target"], sort_keys=True)))
     decided = specialist_reviews(requests, registry, trail_conn=trail_conn, kanban_conn=kanban_conn) \
         if requests else {}
-    facts = dataclasses.replace(facts, specialist_reviews={k: {**requests[k], "review": v} for k, v in decided.items()})
-    return facts, (*reviewed(facts), tuple(sorted(skipped)))
+    return Pending(requests, decided, tuple(sorted(skipped)))
+
+
+Runs = Optional[Mapping[str, Sequence[Mapping[str, Any]]]]  # rostered Card id -> its runs; ``None``: unreadable
+
+
+class RosterRuns:
+    """The runs of rostered Cards over one lent `kanban.db` read snapshot (``conn``), shared by every read of it
+    (`review_versions` and the projection batch): each Card id is read at most once, in chunked batches
+    (`load_runs_by_task`), so a scope sharing a roster reads its runs once whatever its Workstream count. Once a
+    read fails every later one is ``None`` too (one snapshot, one answer)."""
+
+    def __init__(self, conn: Optional[sqlite3.Connection]) -> None:
+        self.conn, self.known, self.failed = conn, dict[str, Sequence[Mapping[str, Any]]](), False
+
+    def of(self, decided: Sequence[Mapping[str, Any]]) -> Runs:
+        """The runs of every Card any review in ``decided`` (one mapping per Workstream or request set) rosters,
+        reading only the ids not read yet; ``None`` when this snapshot's runs read failed."""
+        missing = sorted({c for reviews in decided for review in reviews.values() for c in _roster_cards(review)}
+                         - set(self.known))
+        if missing and not self.failed and self.conn is not None:
+            try:
+                found = load_runs_by_task(self.conn, missing)
+            except (sqlite3.Error, OSError):
+                self.failed = True
+            else:
+                self.known.update({c: found.get(c) or [] for c in missing})
+        return None if self.failed else self.known
+
+
+def _attempts(decided: Mapping[str, Mapping[str, Any]], runs: Runs) -> dict[str, dict[str, Any]]:
+    """Each review of ``decided`` with the exact attempt of every Card its reviewers name (`rejections.ATTEMPTS`,
+    whichever Workstream rostered it), so both `reviewed` and `_recheck` digests change when any rostered Card
+    re-executes; `rejections.UNREADABLE` when ``runs`` could not be read (it serves no dismissal and a request on it
+    is unavailable state, never ineligible: `rejections.unreadable`)."""
+    if runs is None:
+        return {k: {**v, rejections.ATTEMPTS: rejections.UNREADABLE} for k, v in decided.items()}
+    return {k: {**v, rejections.ATTEMPTS: {c: rejections.card_attempt(runs.get(c) or ()) for c in _roster_cards(v)}}
+            for k, v in decided.items()}
+
+
+def with_attempts(facts: WorkstreamFacts, pending: Pending, runs: Runs) -> tuple[WorkstreamFacts, Reviewed]:
+    """``(facts with specialist_reviews, what it decided)`` from `pending_reviews` and the batch's `RosterRuns`."""
+    decided = _attempts(pending.decided, runs)
+    facts = dataclasses.replace(facts, specialist_reviews={k: {**pending.requests[k], "review": v}
+                                                           for k, v in decided.items()})
+    return facts, (*reviewed(facts), pending.skipped)
+
+
+def _decide(requests: Mapping[str, Mapping[str, Any]], registry: Mapping[str, Any], *,
+            trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection], runs: RosterRuns
+            ) -> dict[str, dict[str, Any]]:
+    """`specialist_reviews` of ``requests`` with their rostered Cards' attempts (`_attempts` over ``runs``)."""
+    decided = specialist_reviews(requests, registry, trail_conn=trail_conn, kanban_conn=kanban_conn)
+    return _attempts(decided, runs.of([decided]))
 
 
 def _digest(requests: Requests, decided: Mapping[str, Any]) -> str:
@@ -306,7 +388,7 @@ def _digest(requests: Requests, decided: Mapping[str, Any]) -> str:
 
 
 def reviewed(facts: WorkstreamFacts) -> tuple[Requests, str]:
-    """The requests ``facts``' reviews were decided for (`with_reviews`) and the digest of those decisions (``((),
+    """The requests ``facts``' reviews were decided for (`with_attempts`) and the digest of those decisions (``((),
     "")`` when it decided none). Pure."""
     if not facts.specialist_reviews:
         return (), ""
@@ -316,13 +398,13 @@ def reviewed(facts: WorkstreamFacts) -> tuple[Requests, str]:
 
 
 def _recheck(sets: Mapping[str, Requests], registry: Mapping[str, Any], *, trail_conn: Optional[sqlite3.Connection],
-             kanban_conn: Optional[sqlite3.Connection]) -> dict[str, str]:
+             kanban_conn: Optional[sqlite3.Connection], runs: RosterRuns) -> dict[str, str]:
     """Each name's `reviewed` digest as `specialist_reviews` decides its recorded requests now: one batched read over
     the lent snapshots, nothing read without requests."""
     flat = {f"{n}\0{k}": json.loads(r) for n, reqs in sets.items() for k, r in reqs}
     if not flat:
         return {}
-    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn)
+    decided = _decide(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, runs=runs)
     return {n: _digest(reqs, {k: decided[f"{n}\0{k}"] for k, _ in reqs}) for n, reqs in sets.items()}
 
 
@@ -362,20 +444,20 @@ def keep_rosters(identity: str, upto: int, anchor: str, index: RosterIndex) -> N
 
 def review_versions(unders: Mapping[str, Hashable], registry: Mapping[str, Any], *, store: Hashable,
                     trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection],
-                    index: RosterIndex) -> dict[str, Hashable]:
+                    index: RosterIndex, runs: RosterRuns) -> dict[str, Hashable]:
     """The memo version of each workstream view given its version ``unders[name]`` without specialist state: the
     version its last projection was stored under while the reviews it decided (its exact targets, whichever
     Workstream recorded their rounds, rostered Cards or countersigns) still decide the same over the caller's read
     snapshots and no target it left undecided may need a review now (a policy, or a roster in ``index``); else
     ``under`` plus the new decisions' digest, or, with no usable record of ``under``, plus the whole ``store`` state
     (its watermark: only reads of that exact state share the cold projection). A view that decided no review reads
-    nothing here."""
+    nothing here; rostered runs come from the snapshot's ``runs`` (`RosterRuns`)."""
     with _LOCK:
         records = {n: r for n, u in unders.items() if (r := _RECORDS.get(n)) is not None and r.under == u}
     known = {n: r for n, r in records.items()
              if not any(_applies(registry, index, repo, json.loads(t)) for repo, t in r.reviewed[2])}
     now = _recheck({n: r.reviewed[0] for n, r in known.items() if r.reviewed[0]}, registry, trail_conn=trail_conn,
-                   kanban_conn=kanban_conn)
+                   kanban_conn=kanban_conn, runs=runs)
     out: dict[str, Hashable] = {}
     inert = not index.rostered and not any(_has_policy(registry, slug) for slug in registry)
     for name, under in unders.items():

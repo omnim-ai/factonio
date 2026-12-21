@@ -57,10 +57,7 @@ WorkstreamView = tuple[Mapping[str, Any], Mapping[str, Any]]  # `workstreams.pro
 # --- item builders (pure) ----------------------------------------------------------------------------------------
 
 
-def item_id(kind: str, ident: Sequence[Any]) -> str:
-    """A stable, path-free id: the kind plus a digest of what identifies the item (never a raw host string)."""
-    digest = hashlib.sha256(json.dumps([kind, *ident], default=str).encode("utf-8")).hexdigest()[:16]
-    return f"{kind}-{digest}"
+item_id = actions.item_id  # a stable, path-free id: the kind plus a digest of what identifies the item
 
 
 ITEM_ID_MAX = 64  # the longest `KINDS` code (16 chars) + "-" + 16 hex digits is 33; anything longer is malformed
@@ -104,6 +101,11 @@ def make_item(kind: str, ident: Sequence[Any], *, title: Any, deep_link: str, la
 
 def _of_kind(unit: Mapping[str, Any], kind: str) -> list[Mapping[str, Any]]:
     return [a for a in unit["actions"] if a["kind"] == kind]
+
+
+def _declines(acts: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The owner's served dismiss / undo of a rejection's exact round (`rejections.dismissal`)."""
+    return [a for a in acts if a["kind"] in actions.REJECTION_OPERATIONS.values()]
 
 
 def _unit_ms(unit: Mapping[str, Any]) -> Optional[int]:
@@ -185,7 +187,8 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
     """``publish_change`` (a publishable unit), ``land_change`` (an enabled land action: verified, Merge Gate green at
     head, policy ``ask``), ``review_rejection`` (a countersign action, in its `rejection_lane`: while a Build retry
     runs, its disabled reason is the retry context and sentence) and ``specialist_rejection`` (the served
-    ``countersign_specialists`` action of its ``specialist_review``, in the same lanes; pending reviews have none)."""
+    ``countersign_specialists`` action of its ``specialist_review``, in the same lanes; pending reviews have none);
+    each rejection also carries the owner's served dismiss / undo of its exact round (dismissed: handled)."""
     ident = (detail["workstream"], unit["key"])
     common: dict[str, Any] = {**base, "unit_key": unit["key"], "created_ms": _unit_ms(unit), "title": unit["title"], "roots": roots}
     out = retry_item(unit, retry, common)
@@ -202,8 +205,8 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
         reason = sign[0]["disabled_reason"]
         lane, why = rejection_lane(unit.get("change"), None if sign[0]["enabled"] else reason)
         item = make_item("review_rejection", ident, lane=lane, lane_reason=why, context=reason or unit["badge"],
-                         reason=rejection_reason(unit), actions_=[*sign, *_of_kind(unit, "revoke_countersign")],
-                         **common)
+                         reason=rejection_reason(unit), actions_=[*sign, *_declines(unit["actions"]),
+                                                                  *_of_kind(unit, "revoke_countersign")], **common)
         out.append({**item, "sentence": f"{reason.rstrip('.')}."} if reason else item)
     review = unit.get("specialist_review") or {}
     sign = [a for a in review.get("actions", ()) if a["kind"] == "countersign_specialists"]
@@ -211,7 +214,7 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
         reason = sign[0]["disabled_reason"]
         lane, why = rejection_lane(unit.get("change"), None if sign[0]["enabled"] else reason)
         item = make_item("specialist_rejection", ident, lane=lane, lane_reason=why, context=review["reason"],
-                         actions_=sign, **common)
+                         actions_=[*sign, *_declines(review["actions"])], **common)
         out.append({**item, "sentence": f"{reason.rstrip('.')}."} if reason else item)
     return out
 
@@ -261,6 +264,12 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
         return [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                 for i in out]
     return out
+
+
+def unverified_items(views: Iterable[WorkstreamView]) -> frozenset[str]:
+    """Ids of the rejection items whose governing state could not be read (`specialists.unverified`): private,
+    never served, so an owner's dismiss / undo of one is refused as unavailable state rather than as ineligible."""
+    return frozenset(i for _, facts in views for i in facts.get("unverified") or ())
 
 
 def workstream_needs(view: WorkstreamView, roots: Sequence[str] = ()) -> list[dict[str, Any]]:

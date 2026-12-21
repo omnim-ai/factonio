@@ -367,7 +367,6 @@ class TestStatusAndActions(unittest.TestCase):
 
     def test_actions_validate_and_post_to_routes_accepting_their_pins(self):
         from dashboard import plugin_api as api
-
         allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
                    "/countersign": api._COUNTERSIGN_FIELDS, "/trail/decisions": api._HUMAN_DECISION_FIELDS,
                    "/changes/acme-api/7/refresh-gate": api._REFRESH_GATE_FIELDS,
@@ -379,8 +378,9 @@ class TestStatusAndActions(unittest.TestCase):
                  ws.project_workstream(_facts(rejected)),
                  ws.project_workstream(_facts([_card("t_ds", "design", "done", T0)]))]
         found = [a for d in built for a in [*d["actions"], *(a for u in d["units"] for a in u["actions"])]]
-        self.assertEqual({a["kind"] for a in found}, {"land_change", "countersign", "approve_design",
+        self.assertEqual({a["kind"] for a in found}, {"land_change", "countersign", "approve_design", "dismiss_rejection",
                                                       "request_design_revision", "refresh_gate", "recheck_panel"})
+        allowed.update({a["endpoint"]: api._rejection_actions._actions.REJECTION_BODY for a in found if "/rejection" in a["endpoint"]})
         for act in found:
             with self.subTest(kind=act["kind"]):
                 _schemas().ActionV2.model_validate(act)

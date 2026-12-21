@@ -29,7 +29,7 @@ __all__ = [
     "CountersignV2", "EarlierRunV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
     "SpecialistRoundV2", "SpecialistHistoryV2", "SpecialistReviewV2", "RetryV2", "UnitDetailV2", "ArenaV2",
     "PauseRunningV2", "PauseForgeOperationV2", "WorkstreamPauseV2", "WorkstreamDetailResponse", "PauseResponse",
-    "ResumeInvalidatedV2", "ResumeStartedV2", "ResumeResponse", "AttentionPreviewV2",
+    "ResumeInvalidatedV2", "ResumeStartedV2", "ResumeResponse", "AttentionPreviewV2", "RejectionDecisionResponseV2",
     "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse", "EvidenceDraftFlagV2",
     "EvidenceDraftRequest", "EvidenceDraftRowV2", "UnverifiedClaimV2", "DraftSourceV2", "EvidenceDraftV2",
     "DraftModelV2", "EvidenceDraftResponse", "InterventionOptionV2", "InterventionRecommendationV2",
@@ -905,6 +905,7 @@ class InterventionPriorV2(_Wire):  # ``decisions``: newest first, a page of at m
     decisions: list[InterventionPriorDecisionV2] = Field(max_length=20); decisions_total: int = Field(ge=0); decisions_next: Optional[str]
 class InterventionMetaV2(_Wire): card_id: Optional[str]; run_id: Optional[int]; request_id: Optional[str]; workstream: Optional[str]; unit_key: Optional[str]; repo: Optional[str]
 class InterventionRecheckResponse(_Wire): ok: bool; check: str; checked_ms: Optional[int]; throttled: bool
+class RejectionDecisionResponseV2(_Wire): ok: Literal[True]; decision_id: str; dismissed: bool  # `POST .../rejection`
 
 
 class InboxItemV2(_Wire):

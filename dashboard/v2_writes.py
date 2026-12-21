@@ -102,17 +102,15 @@ RECORDED_NO_WAKE = ("Decision recorded, but Factonio could not wake the Workstre
 ATTEMPTS = 3
 
 
-def retry_decision_request(body: dict[str, Any]) -> dict[str, Any]:
+def retry_decision_request(payload: Any) -> dict[str, Any]:
     """The arguments of a strictly validated `POST /retry-decision` body: exactly the served pins (``unit`` ``null``
     for the implicit Unit, ``expected_run_id`` the assessed run, a positive integer) and ``confirmed: true``
     (``HTTPException`` 422 on anything else; nothing is coerced, no why, actor or idempotency key is accepted: the
     why recorded is that run's recommendation)."""
-    if set(body) != set(RETRY_DECISION_FIELDS):
-        raise validation.unprocessable(f"The body takes exactly: {', '.join(RETRY_DECISION_FIELDS)}.")
-    validation.require_confirmed(body)
+    body, workstream = validation.require_confirmed_workstream_body(payload, RETRY_DECISION_FIELDS)
     out: dict[str, Any] = {name: validation.require_clean_str(body, name, required=True)
                            for name in ("repo", "assessment_card_id")}
-    out["workstream"] = validation.validate_workstream_slug(body["workstream"])
+    out["workstream"] = workstream
     out["unit"] = None if body["unit"] is None else validation.require_clean_str(body, "unit", required=True)
     run_id = body["expected_run_id"]
     if type(run_id) is not int or run_id < 1:
@@ -162,7 +160,7 @@ def retry_decision(payload: Any, error: Callable[[int, str, str], Exception]) ->
     """`POST /retry-decision`: the worker refusal first (``403``), then the strict body, then the one write, then the
     wake of the Workstream's driving session (``notified``: the host accepted it; never proof of a Build)."""
     refuse_retry_worker(error)
-    row = record_retry_decision(retry_decision_request(validation.require_json_object(payload)), error)
+    row = record_retry_decision(retry_decision_request(payload), error)
     notified = _retry_wake.wake_driving_session(row)
     return {**row, "notified": notified, "message": RECORDED if notified else RECORDED_NO_WAKE}
 

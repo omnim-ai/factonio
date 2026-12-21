@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, must, normText, patchHost, text, tick } from './harness'
+import { atLocation, byAttr, confirmServedAction, env, find, findAll, fire, get, hasCls, mountArea, must, normText, patchHost, text, tick } from './harness'
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -298,6 +298,43 @@ describe('Work tab: gates', () => {
     expect(m.posts()).toEqual([{ path: `/workstreams/${WS}/archive`, opts: { method: 'POST', body: { confirmed: true } } }])
     expect([normText(get(body(LAND.id), byAttr('role', 'alert'))), m.client.invalidated, env.notifications.at(-1)])
       .toEqual(['The workstream has running cards.', ['factonio/v2'], { kind: 'error', message: 'The workstream has running cards.' }])
+  })
+
+  test('a rejection\'s served "Don\'t accept this round" sits beside Countersign; a dismissed one in Being handled offers only Undo dismissal', async () => {
+    const REJ = 'review_rejection-00000000000000aa'
+    const pins = (operation: string, version: string) => ({ workstream: WS, round_key: `rk_${'a'.repeat(32)}`, operation, version })
+    const decline = (kind: string, label: string, operation: string, version: string) => action({ kind, label, endpoint: `/v2/inbox/${REJ}/rejection`, pins: pins(operation, version), confirmation: 'confirm',
+      consequence_label: 'It grants nothing: the round still blocks landing.' })
+    const sign = (over: Rec = {}) => action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign', confirmation: 'confirm', inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }], ...over })
+    const rejected = item({ id: REJ, kind: 'review_rejection', title: 'Unit 7 rejected', unit_key: 'pr:47', actions: [sign(), decline('dismiss_rejection', "Don't accept this round", 'dismiss', 'initial')] })
+    const reason = 'You did not accept this round; it still blocks landing. Undo the dismissal to decide again'
+    const dismissed = { ...rejected, needs_you: false, lane: 'handled', lane_reason: `${reason}.`, sentence: `${reason}.`,
+      actions: [sign({ enabled: false, disabled_reason: reason }), decline('undo_rejection_dismissal', 'Undo dismissal', 'undo', 'd_000000000001')] }
+    let refuse = false
+    const refusal = { status: 409, body: { detail: { code: 'conflict', message: 'This rejection changed since it was read.' } } }
+    const m = mountArea('page', { rest: () => (refuse ? Promise.reject(refusal) : Promise.resolve({ ok: true, decision_id: 'd_000000000001', dismissed: true })) })
+    const body = () => gate(at(m, `#/factonio?tab=work&item=${REJ}`))
+    v2Env(ok(inboxOf([rejected])))
+    expect(findAll(body(), hasCls('fc2-act')).map(h => [h.node.props['data-kind'], h.node.props['data-confirmation']])).toEqual([['countersign', 'confirm'], ['dismiss_rejection', 'confirm']])
+    const dismiss = () => get(body(), byAttr('data-kind', 'dismiss_rejection'))
+    fire(find(dismiss(), byAttr('data-action', 'open-confirm')))
+    fire(find(dismiss(), byAttr('data-action', 'cancel')))  // Cancel changes nothing
+    expect([m.posts(), find(dismiss(), byAttr('data-action', 'confirm'))]).toEqual([[], null])
+    await confirmServedAction(dismiss)
+    expect(m.posts()).toEqual([{ path: `/v2/inbox/${REJ}/rejection`, opts: { method: 'POST', body: { ...pins('dismiss', 'initial'), confirmed: true } } }])
+    v2Env(ok(inboxOf([dismissed])))
+    const handled = body()
+    expect([handled.props['data-lane'], findAll(handled, hasCls('fc2-act')).map(h => [h.node.props['data-kind'], h.node.props['data-state'] ?? 'enabled'])])
+      .toEqual(['handled', [['undo_rejection_dismissal', 'enabled']]])
+    const undo = () => get(body(), byAttr('data-kind', 'undo_rejection_dismissal'))
+    refuse = true  // the round moved on since this list was read
+    await confirmServedAction(undo)
+    expect(m.posts().at(-1)).toEqual({ path: `/v2/inbox/${REJ}/rejection`, opts: { method: 'POST', body: { ...pins('undo', 'd_000000000001'), confirmed: true } } })
+    expect([normText(get(undo(), byAttr('role', 'alert'))), env.notifications.at(-1)])  // a refusal never shows success
+      .toEqual(['This rejection changed since it was read.', { kind: 'error', message: 'This rejection changed since it was read.' }])
+    // An older backend serves no dismissal: the gate renders as before; the rail's handled row still offers nothing.
+    v2Env(ok(inboxOf([{ ...rejected, actions: [sign()] }])))
+    expect(findAll(body(), hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['countersign'])
   })
 
   test('loading, error (server message), stale content with the paused note, and an older backend', () => {

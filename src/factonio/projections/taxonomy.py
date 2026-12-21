@@ -66,6 +66,8 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("request_design_revision", "Design revision requested", "human", "key",
                  ("design_revision_requested",)),
     DecisionType("countersign_rejection", "Rejection countersigned", "human", "attention"),
+    DecisionType("dismiss_rejection", "Rejected round not accepted", "human", "attention"),
+    DecisionType("undo_rejection_dismissal", "Rejection dismissal undone", "human", "key"),
     DecisionType("journey_contract_acceptance", "Journey loosening accepted", "human", "attention"),
     DecisionType("harness_approval", "Harness approval", "human", "key"),
     DecisionType("update_repo", "Repository settings updated", "human", "key"),
@@ -86,12 +88,12 @@ RESULTS: tuple[tuple[str, str], ...] = (
     ("reject", "bad"), ("fail", "bad"), ("blocked", "bad"), ("refused", "bad"), ("error", "bad"),
     ("stalled", "bad"), ("dead_worker", "bad"), ("stop_the_line", "bad"), ("fix_incomplete", "bad"),
     ("no_winner", "bad"), ("proof_failed", "bad"), ("product_regression", "bad"), ("conflict", "bad"),
-    ("changes_requested", "bad"),
+    ("changes_requested", "bad"), ("dismissed", "warn"),
     ("inconclusive", "warn"), ("escalated", "warn"), ("needs_input", "warn"), ("pending", "warn"),
     ("pivot", "warn"), ("escape", "warn"), ("flaky", "warn"), ("not_reproduced", "warn"), ("tie", "warn"),
     ("harness_gap", "warn"), ("doc_drift", "warn"), ("revoked", "warn"), ("abandoned", "warn"),
     ("spawned", "info"), ("recorded", "info"), ("paused", "info"), ("resumed", "info"), ("queued", "info"), ("countersigned", "info"),
-    ("actionable", "info"), ("no_action", "info"), ("superseded", "info"), ("archived", "info"),
+    ("actionable", "info"), ("no_action", "info"), ("superseded", "info"), ("archived", "info"), ("restored", "info"),
     ("skipped", "muted"),
 )
 

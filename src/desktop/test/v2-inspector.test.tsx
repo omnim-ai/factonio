@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, mountArea, must, normText, tick } from './harness'
+import { atLocation, byAttr, confirmServedAction, env, find, findAll, fire, get, hasCls, keydown, mountArea, must, normText, tick } from './harness'
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -759,10 +759,7 @@ describe('Unit Inspector: Specialist reviews', () => {
     let tree = open(m)
     const acts = get(must(section(tree)), hasCls('fc2-sr-acts'))
     expect([get(acts, hasCls('fc2-acts')).props['data-emphasis'], findAll(acts, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual(['primary', ['countersign_specialists']])
-    fire(find(acts, byAttr('data-action', 'open-confirm')))
-    tree = open(m)
-    fire(find(must(section(tree)), byAttr('data-action', 'confirm')))
-    await tick()
+    await confirmServedAction(() => must(section(open(m))))
     tree = open(m)
     const signs = () => m.posts().filter(p => p.path === '/countersign')
     expect([signs(), normText(get(must(section(tree)), byAttr('role', 'alert')))]).toEqual([[], 'Why is required.'])
@@ -826,6 +823,37 @@ describe('Unit Inspector: Specialist reviews', () => {
     expect(section(open())).toBeNull()
     envSr(review(), { caps: CAPS })
     expect(section(open())).toBeNull()
+  })
+
+  test('a current specialist rejection serves "Don\'t accept this round" beside its countersign; dismissed, Undo dismissal is reachable here', async () => {
+    const pins = (operation: string, version: string) => ({ workstream: WS, round_key: `rk_${'b'.repeat(32)}`, operation, version })
+    const decline = (kind: string, label: string, operation: string, version: string) => action({ kind, label, endpoint: '/v2/inbox/specialist_rejection-00000000000000bb/rejection',
+      pins: pins(operation, version), confirmation: 'confirm', consequence_label: 'It grants nothing.' })
+    envSr(review({ actions: [COUNTERSIGN_SR, decline('dismiss_rejection', "Don't accept this round", 'dismiss', 'initial')] }))
+    expect(findAll(get(must(section(open())), hasCls('fc2-sr-acts')), hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['countersign_specialists', 'dismiss_rejection'])
+    const reason = 'You did not accept this round; it still blocks landing. Undo the dismissal to decide again'
+    const handled = { ...SR_ITEM, needs_you: false, lane: 'handled', lane_reason: `${reason}.`, sentence: `${reason}.` }
+    envSr(review({ actions: [{ ...COUNTERSIGN_SR, enabled: false, disabled_reason: reason }, decline('undo_rejection_dismissal', 'Undo dismissal', 'undo', 'd_000000000002')] }), { items: [handled] })
+    const m = mountArea('page', { rest: () => ({ ok: true, decision_id: 'd_000000000003', dismissed: false }) })
+    const acts = () => get(must(section(open(m))), hasCls('fc2-sr-acts'))
+    expect(findAll(acts(), hasCls('fc2-act')).map(h => [h.node.props['data-kind'], h.node.props['data-state'] ?? 'enabled'])).toEqual([['countersign_specialists', 'disabled'], ['undo_rejection_dismissal', 'enabled']])
+    await confirmServedAction(() => get(acts(), byAttr('data-kind', 'undo_rejection_dismissal')))
+    expect(m.posts().filter(p => p.path.endsWith('/rejection'))).toEqual([{ path: '/v2/inbox/specialist_rejection-00000000000000bb/rejection', opts: { method: 'POST', body: { ...pins('undo', 'd_000000000002'), confirmed: true } } }])
+  })
+})
+
+describe('Unit Inspector: a dismissed review rejection', () => {
+  test('Being handled: the dismissal reason, the disabled Countersign and the served Undo dismissal; no generic handled control is enabled', () => {
+    const reason = 'You did not accept this round; it still blocks landing. Undo the dismissal to decide again'
+    const handled = { id: 'review_rejection-1', kind: 'review_rejection', needs_you: false, lane: 'handled', lane_reason: `${reason}.`, title: 'Retry budget', sentence: `${reason}.`, context: reason,
+      workstream: WS, unit_key: 'pr:42', repo: 'acme-api', card_id: null, created_ms: null, deep_link: '', actions: [] }
+    const sign = action({ kind: 'countersign', label: 'Countersign', enabled: false, disabled_reason: reason, endpoint: '/countersign' })
+    const undo = action({ kind: 'undo_rejection_dismissal', label: 'Undo dismissal', endpoint: '/v2/inbox/review_rejection-1/rejection', confirmation: 'confirm',
+      pins: { workstream: WS, round_key: `rk_${'c'.repeat(32)}`, operation: 'undo', version: 'd_000000000004' } })
+    v2Env({ workstream: ok(detailOf({ units: [{ ...UNIT, tone: 'warn', actions: [sign, undo] }] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [handled] }) })
+    const bar = get(at(mountArea('page'), `${INSPECT}&unit=pr%3A42`), byAttr('aria-label', 'Owner action'))
+    expect([normText(get(bar, hasCls('fc2-lane-reason'))), findAll(bar, hasCls('fc2-act')).map(h => [h.node.props['data-kind'], h.node.props['data-state'] ?? 'enabled'])])
+      .toEqual([`${reason}.`, [['countersign', 'disabled'], ['undo_rejection_dismissal', 'enabled']]])
   })
 })
 

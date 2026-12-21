@@ -29,6 +29,7 @@ from ..metrics.workstream_summary.core import low_text
 from ..metrics.workstream_summary.evidence import (
     EMPTY_EVIDENCE, RoundPlan, UnitEvidence, active_checks, receipt_index, round_plan,
 )
+from ..trail.rejection_dismissal import UNTOUCHED, RoundState, fold
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.panel import summarize_unit_retries
 from . import taxonomy
@@ -189,7 +190,7 @@ class WorkstreamFacts:
     audit: Sequence[Mapping[str, Any]] = ()  # this workstream's open `trail --audit` rows (`ledger.flagged_on`)
     gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
     human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
-    specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
+    specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_attempts`
     spec_text: Optional[str] = None  # the workstream's own `spec.md` (`workstream_grains.spec_input`); None: absent
     runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # card id -> kanban runs, oldest first
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
@@ -219,6 +220,22 @@ class WorkstreamFacts:
         """``meta["merged_prs"]`` indexed once per projection, so each unit's `merged_ms` is a lookup."""
         merged = self.meta.get("merged_prs")
         return LandingIndex(merged if isinstance(merged, (list, tuple)) else ())
+
+    @cached_property
+    def card_ids(self) -> frozenset[str]:
+        """The ids of this Workstream's own ``cards``, indexed once per projection."""
+        return frozenset(str(c.get("id")) for c in self.cards)
+
+    @cached_property
+    def dismissals(self) -> dict[str, RoundState]:
+        """Each rejected round's current owner dismissal / undo (`rejection_dismissal.fold` of the governing Trail rows:
+        its causal chain, never their timestamps), indexed once per projection by round key (`rejections.round_key`)."""
+        rows = self.meta.get("governing_trail")
+        return fold(rows if isinstance(rows, (list, tuple)) else ())
+
+    def dismissal(self, round_key: str) -> RoundState:
+        """The current owner dismissal / undo of one rejected round (`dismissals`), else `UNTOUCHED`."""
+        return self.dismissals.get(round_key, UNTOUCHED)
 
 
 def stage_row(stage: str, label: str, status: str, started: Optional[int] = None,

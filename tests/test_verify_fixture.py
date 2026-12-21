@@ -877,15 +877,17 @@ class TestSeededSessions(unittest.TestCase):
             review = _unit(ready, "sdk-review")["specialist_review"]
             self.assertEqual((review["state"], review["failing_reviewer_ids"], review["countersignable"]),
                              ("blocked", ["sdk"], True))
-            [act] = review["actions"]
+            [act, decline] = review["actions"]
             self.assertEqual((act["kind"], act["enabled"]), ("countersign_specialists", True))
+            self.assertEqual((decline["kind"], decline["enabled"], decline["pins"]["operation"]),
+                             ("dismiss_rejection", True, "dismiss"))
             self.assertEqual({k: v for k, v in act["pins"].items() if k != "policy_revision"},
                              {"repo": "acme-sample", "change_id": 21, "expected_head_sha": HEAD,
                               "specialist_reviewer_ids": ["sdk"], "base_branch": "main"})
             self.assertEqual(act["pins"]["policy_revision"], review["policy_revision"])
             items = _call(ready, "/v2/inbox?scope=global")[1]["items"]
             [item] = [i for i in items if i["kind"] == "specialist_rejection"]
-            self.assertEqual((item["workstream"], item["needs_you"], item["actions"]), ("sdk-review", True, [act]))
+            self.assertEqual((item["workstream"], item["needs_you"], item["actions"]), ("sdk-review", True, [act, decline]))
             advisory = _unit(ready, "advisory-only")["specialist_review"]
             self.assertEqual((advisory["state"], advisory["actions"]), ("pass", []))
             self.assertEqual([i["workstream"] for i in items], ["sdk-review"])
