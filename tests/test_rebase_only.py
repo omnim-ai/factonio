@@ -670,6 +670,23 @@ class TestScope(Refusals, unittest.TestCase):
                                     attempted=True)
             self.assertEqual(_resolve(fx), (racer, None))  # resume reads the live head, the racer's
 
+    def test_an_unrecordable_attempt_refuses_before_the_push(self):
+        from factonio.repos import rebase_only as shell
+
+        real = shell.log_decision_once
+
+        def unrecordable(decision: str, **kw: Any) -> Any:
+            if kw.get("result") == "send_attempted":
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(decision, **kw)
+
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\nmoved\n"})
+            with mock.patch.object(shell, "log_decision_once", unrecordable):
+                out = fx.call()
+            self.assert_refused(fx, out, "cannot record the attempt verifiably")
+            self.assertEqual(out["blocked_by"], "state_unknown")
+
     def test_divergent_push_destination_refuses_before_write(self):
         configs = {"pushurl": [("remote", "set-url", "--push", "origin", "{other}")],
                    "two": [("config", "--add", "remote.origin.pushurl", "{origin}"),

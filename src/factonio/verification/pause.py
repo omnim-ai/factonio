@@ -311,8 +311,8 @@ def resolve_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]
             f"build {build.get('card_id')}: the live head of Change #{build.get('pr_number')}, which has rebase-only "
             "updates, cannot be read (reconcile_required); reconcile it, then resume again"))
     finished = str(build.get("completed_at") or "")
-    later = [r for r in restacks if r.get("decision") == "restack_change" and _head(r.get("head_sha"))
-             and str(r.get("ts") or "") >= finished]
+    later = [r for r in restacks if r.get("decision") not in (REBASE_DECISION, VERIFY_ROUND_DECISION)
+             and _head(r.get("head_sha")) and str(r.get("ts") or "") >= finished]
     newest = max((r for r in later if _same_change(r, build)), key=lambda r: str(r.get("ts")), default=None)
     return (own if newest is None else _head(newest["head_sha"])), None
 

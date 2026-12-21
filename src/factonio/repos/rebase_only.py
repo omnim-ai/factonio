@@ -376,9 +376,9 @@ def _send(ctx: Mapping[str, Any], result: dict[str, Any], git_dir: str, *, card_
         raise Refused("the Change's base moved while it was being replayed; preview again")
     _base_tip(cwd, url, result["base_branch"], result["base_sha"],
               "the Change's base moved from {pinned} to {live} while it was being replayed; preview again")
-    result["reverify_required"] = True  # from here on a send may happen: only a proven non-send clears it
-    new, evidence = result["new_head_sha"], _evidence(result, facts)
+    new, evidence = result["new_head_sha"], _evidence({**result, "reverify_required": True}, facts)
     _attempt(result, evidence, entry, card_id=card_id, actor=actor)
+    result["reverify_required"] = True  # from here on a send may have happened: only a proven non-send clears it
     try:
         push_ok = _push(cwd, git_dir, url, result["head_branch"], req.expected_head_sha, new)
         pushed = core.confirmed_send(push_ok, _readback(req, push_ok, new), new)
