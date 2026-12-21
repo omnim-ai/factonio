@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -23,7 +24,7 @@ from ..runtime_parts.harness_files import harness_paths, harness_plan_errors, lo
 from ..runtime_parts.git_repo import head_commit, is_git_repo_path, resolve_repo
 from ..schema import (
     V5_ONLY_HOOK_KEYS, DuplicateHookKeyError, HARNESS_DIR_NAME, HARNESS_JSON_NAME, HARNESS_SCHEMA_VERSION, V3_ONLY_MANIFEST_KEYS,
-    V4_ONLY_MANIFEST_KEYS, V5_SCHEMA_VERSION, parse_hooks_list,
+    V4_ONLY_MANIFEST_KEYS, V5_SCHEMA_VERSION, parse_hooks_input, parse_hooks_list,
     VERIFY_MD_NAME, is_str_list, migrate_manifest, normalize_setup_steps, schema_deprecation_error, validate_hooks,
     setup_command_errors, stack_keeping_carried_packs, validate_sensitivity_probes, schema_version_errors,
     version_key_errors,
@@ -63,15 +64,43 @@ def _declares_v5_keys(hooks: Any) -> bool:
     return any(isinstance(h, dict) and any(k in h for k in V5_ONLY_HOOK_KEYS) for h in parse_hooks_list(hooks))
 
 
+# A schema-v5 marker in text that does not decode (quotes may be escaped: a JSON-string hooks list in a broken file).
+_V5_TEXT_RE = re.compile(r'"schema_version\\?"\s*:\s*5\b|"(?:batch|resources)\\?"\s*:')
+
+
+def _may_declare_v5_keys(manifest: Mapping[str, Any]) -> bool:
+    """`_declares_v5_keys` of ``manifest``'s hooks, but a present ``hooks`` value that does not decode to a list is
+    never read as "none": it counts when the manifest is schema v5 or its text names a v5 key."""
+    hooks = manifest.get("hooks")
+    try:
+        parse_hooks_input(hooks)
+    except ValueError:
+        text = hooks if isinstance(hooks, str) else json.dumps(hooks)
+        return manifest.get("schema_version") == V5_SCHEMA_VERSION or _V5_TEXT_RE.search(text) is not None
+    return _declares_v5_keys(hooks)
+
+
+def _json_may_declare_v5_keys(info: Mapping[str, Any]) -> bool:
+    """`_may_declare_v5_keys` of the discovered harness.json; one that is not valid JSON is judged by its text."""
+    if isinstance(info.get("manifest"), dict):
+        return _may_declare_v5_keys(info["manifest"])
+    if not info.get("harness_json"):
+        return False
+    try:
+        text = Path(info["harness_json"]).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _V5_TEXT_RE.search(text) is not None
+
+
 def refuse_invalid_batch_plan(info: Mapping[str, Any]) -> None:
     """init's use of the shared complete-plan preflight (`harness_plan_errors` of the discovered ``info``):
     regeneration may repair an otherwise invalid harness, but never one declaring a ``batch`` or ``resources`` claim
     (in harness.json hooks, a JSON-string list included, or on a verify.md hook line) while its plan is invalid,
-    since regenerating would silently flatten or drop that schedule or claim. Raises ``ValueError`` before anything is
-    written, dry runs included."""
+    nor schema-v5 hooks that do not decode, since regenerating would silently flatten or drop that schedule or
+    claim. Raises ``ValueError`` before anything is written, dry runs included."""
     errors = [e for group in harness_plan_errors(info) for e in group]
-    hooks = info["manifest"].get("hooks") if isinstance(info.get("manifest"), dict) else None
-    if errors and (info.get("md_v5_key_errors") or _declares_v5_keys(hooks)):
+    if errors and (info.get("md_v5_key_errors") or _json_may_declare_v5_keys(info)):
         raise ValueError(f"Refusing to regenerate over an invalid batch schedule or resource claim: {'; '.join(errors)}")
 
 
@@ -99,7 +128,7 @@ def prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
     try:
         return validate_hooks(prior.get("hooks"))
     except ValueError as exc:
-        if _declares_v5_keys(prior.get("hooks")):
+        if _may_declare_v5_keys(prior):
             raise ValueError(f"Refusing to regenerate over an invalid batch schedule or resource claim: {exc}; pass "
                              "explicit hooks") from exc
         return []

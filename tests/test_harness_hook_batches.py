@@ -284,6 +284,62 @@ class TestHookBatchSchema(unittest.TestCase):
             self.assertEqual(bootstrap_verify_harness(str(fresh), hooks=[_plain("lint")])["manifest"]
                              ["schema_version"], 4)
 
+    def test_force_refuses_v5_hooks_it_cannot_decode_and_keeps_every_byte(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.harness.prove_parts.bootstrap_steps import prior_hooks
+
+        hooks = [{**_plain("browser", 1), "resources": {"browser": 1}}]
+        text = json.dumps(hooks)
+
+        def tree(repo: Path) -> dict[str, bytes]:
+            return {str(p): p.read_bytes() for p in (repo / ".factonio").rglob("*") if p.is_file()}
+
+        def rewrite(repo: Path, change: Any) -> None:
+            path = repo / ".factonio" / "harness.json"
+            path.write_text(change(json.loads(path.read_text(encoding="utf-8"))), encoding="utf-8")
+
+        with isolated_hermes_home() as home:
+            repo = _v5_repo(home, hooks)
+            for label, value in (("json-string", text), ("native", hooks)):  # controls: kept whole
+                rewrite(repo, lambda m, v=value: json.dumps({**m, "hooks": v}))
+                for kw in ({"dry_run": True}, {}):
+                    with self.subTest(label, kw=kw):
+                        res = bootstrap_verify_harness(str(repo), force=True, **kw)
+                        self.assertEqual([(h["name"], h["batch"], h["resources"]) for h in res["manifest"]["hooks"]],
+                                         [("browser", 1, {"browser": 1})])
+            broken = {
+                "truncated string": lambda m: json.dumps({**m, "hooks": text[:-1]}),
+                "truncated flat v5 string": lambda m: json.dumps({**m, "hooks": json.dumps([_plain("lint")])[:-1]}),
+                "not a list": lambda m: json.dumps({**m, "hooks": hooks[0]}),
+                "claims under v4": lambda m: json.dumps({**m, "schema_version": 4, "hooks": text[:-1]}),
+                "truncated file": lambda m: json.dumps({**m, "hooks": text})[:-1],
+            }
+            good = (repo / ".factonio" / "harness.json").read_bytes()
+            for label, change in broken.items():
+                (repo / ".factonio" / "harness.json").write_bytes(good)
+                rewrite(repo, change)
+                before = tree(repo)
+                for kw in ({"dry_run": True}, {}, {"hooks": [_plain("lint", 1)]}):
+                    with self.subTest(label, kw=kw):
+                        with self.assertRaisesRegex(ValueError, "Refusing to regenerate over an invalid batch schedule"):
+                            bootstrap_verify_harness(str(repo), force=True, **kw)
+                        self.assertEqual(tree(repo), before)
+            (repo / ".factonio" / "harness.json").write_bytes(good)
+            rewrite(repo, broken["truncated string"])
+            with self.assertRaisesRegex(ValueError, "Refusing to regenerate"):  # never read as "no prior hooks"
+                prior_hooks(repo, repo / ".factonio" / "harness.json")
+            legacy = {
+                "absent v5 hooks": lambda m: json.dumps({k: v for k, v in m.items() if k != "hooks"}),
+                "undecodable v4 hooks": lambda m: json.dumps({**m, "schema_version": 4,
+                                                             "hooks": json.dumps([_plain("lint")])[:-1]}),
+                "not JSON": lambda m: "{not json",
+            }
+            for label, change in legacy.items():  # nothing schema v5 to lose: --force still repairs
+                (repo / ".factonio" / "harness.json").write_bytes(good)
+                rewrite(repo, change)
+                with self.subTest(label):
+                    self.assertTrue(bootstrap_verify_harness(str(repo), force=True)["written"])
+
 
 class TestHookBatchSchedule(unittest.TestCase):
     """The pure schedule decisions every surface shares."""
