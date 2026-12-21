@@ -89,6 +89,37 @@ def _trail_rows() -> list[dict[str, Any]]:
     return list(trail.query_decisions(limit=500))
 
 
+@contextlib.contextmanager
+def _writes_nothing(test: unittest.TestCase, home: Path, repo: Path) -> Any:
+    """Fails unless the block leaves every Hermes-home file (approvals store, lock, Trail) and the Trail unchanged."""
+    rows = _trail_rows()
+    before = _home_files(home, repo)
+    yield
+    test.assertEqual(_home_files(home, repo), before, "wrote under the Hermes home")
+    test.assertEqual(_trail_rows(), rows, "wrote a Trail row")
+
+
+def _refused_cli(test: unittest.TestCase, *argv: str) -> str:
+    """``hermes factonio *argv --json`` exits 1; its error text."""
+    code, out, _ = harness_cli()(*argv, "--json")
+    test.assertEqual(code, 1, out)
+    return str(json.loads(out)["error"])
+
+
+def _git_objects(repo: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(repo)): p.read_bytes() for p in sorted((repo / ".git" / "objects").rglob("*"))
+            if p.is_file()}
+
+
+def _blob_filtered_clone(home: Path, origin: Path) -> Path:
+    """A ``--filter=blob:none`` clone of ``origin``: HEAD's blobs are checked out, older revisions' are promised."""
+    _git(origin, "config", "uploadpack.allowFilter", "true")
+    _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+    clone = home / f"{origin.name}-partial"
+    _git(home, "clone", "-q", "--filter=blob:none", origin.as_uri(), str(clone))
+    return clone
+
+
 def _register(repo: Path) -> None:
     from factonio.repos import add_repo
 
@@ -1466,11 +1497,8 @@ class TestGapWaiverApproval(unittest.TestCase):
 
 class TestApproveDryRunWritesNothing(unittest.TestCase):
     def assert_dry_run_unwritten(self, home: Path, repo: Path, *args: str) -> dict[str, Any]:
-        rows = _trail_rows()
-        before = _home_files(home, repo)
-        res = approve_cli_json(self, str(repo), *args, "--dry-run")
-        self.assertEqual(_home_files(home, repo), before, "a dry run wrote under the Hermes home")
-        self.assertEqual(_trail_rows(), rows, "a dry run wrote a Trail row")
+        with _writes_nothing(self, home, repo):
+            res = approve_cli_json(self, str(repo), *args, "--dry-run")
         self.assertIs(res["dry_run"], True)
         self.assertEqual(_git(repo, "status", "--porcelain", "--untracked-files=all"), "")
         return res
@@ -1524,16 +1552,12 @@ class TestActionsWithoutDryRunRefuseIt(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             head = _git(repo, "rev-parse", "HEAD")
-            rows = _trail_rows()
-            before = _home_files(home, repo)
-            for argv in (["audit"], ["check"], ["setup"], ["run-mechanical-checks"],
-                         ["approve", "--accept-journey-loosening", "--ref", head, "--base", head, "--why", "x"]):
-                with self.subTest(argv=argv):
-                    code, out, _ = harness_cli()("harness", argv[0], str(repo), *argv[1:], "--dry-run", "--json")
-                    self.assertEqual(code, 1, out)
-                    self.assertIn("no dry run", json.loads(out)["error"])
-            self.assertEqual(_home_files(home, repo), before)
-            self.assertEqual(_trail_rows(), rows)
+            with _writes_nothing(self, home, repo):
+                for argv in (["audit"], ["check"], ["setup"], ["run-mechanical-checks"],
+                             ["approve", "--accept-journey-loosening", "--ref", head, "--base", head, "--why", "x"]):
+                    with self.subTest(argv=argv):
+                        self.assertIn("no dry run", _refused_cli(self, "harness", argv[0], str(repo), *argv[1:],
+                                                                  "--dry-run"))
             self.assertEqual(sorted(p.name for p in (home / "m").iterdir()), [])
 
     def test_bootstrap_verify_tool_refuses_dry_run_outside_init_and_migrate(self):
@@ -1561,17 +1585,53 @@ class TestActionsWithoutDryRunRefuseIt(unittest.TestCase):
             _commit_all(repo, "harness")
             approve_harness(str(repo))  # an approved hook that writes into the checkout when the proof runs it
             files = {str(p.relative_to(repo)): p.read_bytes() for p in sorted(repo.rglob("*")) if p.is_file()}
-            rows = _trail_rows()
-            before = _home_files(home, repo)
-            code, out, _ = harness_cli()("harness", "init", str(repo), "--force", "--prove", "--dry-run", "--json")
-            self.assertEqual(code, 1, out)
-            self.assertIn("has no dry run", json.loads(out)["error"])
-            with self.assertRaisesRegex(ValueError, "refuses prove=true with dry_run=true"):
-                _tool_bootstrap_verify({"action": "init", "repo": str(repo), "force": True, "prove": True,
-                                        "dry_run": True})
+            with _writes_nothing(self, home, repo):
+                self.assertIn("has no dry run", _refused_cli(self, "harness", "init", str(repo), "--force", "--prove",
+                                                             "--dry-run"))
+                with self.assertRaisesRegex(ValueError, "refuses prove=true with dry_run=true"):
+                    _tool_bootstrap_verify({"action": "init", "repo": str(repo), "force": True, "prove": True,
+                                            "dry_run": True})
             self.assertEqual({str(p.relative_to(repo)): p.read_bytes() for p in sorted(repo.rglob("*"))
                               if p.is_file()}, files, "the checkout is byte-identical")
-            self.assertEqual((_home_files(home, repo), _trail_rows()), (before, rows))
+
+
+class TestApproveRefInPartialClone(unittest.TestCase):
+    """`approve --ref` reads `.factonio/` at an older commit whose blobs a blob-filtered clone never fetched."""
+
+    def _origin_and_clone(self, home: Path) -> tuple[Path, Path]:
+        origin = _harness_repo(home, home / "m")
+        manifest = json.loads((origin / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+        manifest["phases"]["doctor"].append("true")  # only harness.json changes, so HEAD~1's verify.md is present
+        _write(origin, ".factonio/harness.json", json.dumps(manifest))
+        _git(origin, "commit", "-qam", "edit doctor")
+        return origin, _blob_filtered_clone(home, origin)
+
+    def test_dry_run_never_lazy_fetches_and_refuses_naming_the_missing_blob(self):
+        with isolated_hermes_home() as home:
+            origin, clone = self._origin_and_clone(home)
+            complete = approve_cli_json(self, str(origin), "--ref", "HEAD~1", "--dry-run")
+            self.assertEqual((complete["dry_run"], complete["approval_change"]), (True, "added"))
+            blob = _git(origin, "rev-parse", "HEAD~1:.factonio/harness.json")
+            objects = _git_objects(clone)
+            with _writes_nothing(self, home, clone):
+                error = _refused_cli(self, "harness", "approve", str(clone), "--ref", "HEAD~1", "--dry-run")
+            self.assertIn(f".factonio/harness.json (blob {blob})", error)
+            self.assertIn("fetch it first", error)
+            self.assertEqual(_git_objects(clone), objects, "a dry run fetched into .git/objects")
+            self.assertFalse((clone / ".git" / "FETCH_HEAD").exists())
+            real = approve_cli_json(self, str(clone), "--ref", "HEAD~1")  # a real approve may lazy-fetch
+            self.assertEqual((real["approval_change"], real["digest"]), ("added", complete["digest"]))
+
+    def test_unfetchable_blob_refuses_dry_run_and_real_approve_without_fallback(self):
+        with isolated_hermes_home() as home:
+            origin, clone = self._origin_and_clone(home)
+            _git(clone, "remote", "set-url", "origin", (home / "gone").as_uri())  # fetch unavailable
+            for args in (("--dry-run",), ()):
+                with self.subTest(args=args), _writes_nothing(self, home, clone):
+                    error = _refused_cli(self, "harness", "approve", str(clone), "--ref", "HEAD~1", *args)
+                    self.assertIn("cannot read .factonio/harness.json", error)
+            self.assertFalse(_store_path(home).exists())
+            self.assertEqual(approve_cli_json(self, str(clone))["approval_change"], "added")  # HEAD is complete
 
 
 class TestJourneyLooseningAcceptanceCli(unittest.TestCase):
