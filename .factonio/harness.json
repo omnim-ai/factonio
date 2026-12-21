@@ -508,7 +508,7 @@
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json",
-      "covered_sha256": "89140bd73d49de2afec7d01f9b062728b29a3e9a585938af10bc9251babf3626"
+      "covered_sha256": "85b6d4c55a051b134da8f55a326151efec69f2f96611aafe3ee3dc11083ba780"
     },
     {
       "name": "fast-path-formal",
@@ -551,7 +551,7 @@
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/publish_merge_trace.json",
-      "covered_sha256": "d6419e83856423b8d3e178e128dc215fbcaca61e970331556212b31f93c353d2"
+      "covered_sha256": "7ed1181f650002e4fb7f60b33d02fa6769d24f48727f399e3bdfe67089d5cd76"
     },
     {
       "name": "desktop-syntax",
