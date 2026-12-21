@@ -1237,13 +1237,12 @@ class TestVerification(Refusals, unittest.TestCase):
                 self.assertEqual(_due(fx)[0], [])
 
     def test_resume_and_pause_reports_target_the_sent_head(self):
-        from factonio.orchestrator import pause_resume
         from factonio.verification import pause
 
         with fixture() as fx:
             fx.trunk({"b.txt": "b\nz\n"})
             res = fx.call()
-            facts = [f for f in pause_resume._sends(REPO) if f.get("decision") == "rebase_change"
+            facts = [f for f in _resume_facts(fx)["sends"] if f.get("decision") == "rebase_change"
                      and f["result"] == "reverify_required"]  # the pending attempt before it links nothing
             self.assertEqual([(f["evidence"]["change_id"], f["evidence"]["new_head_sha"], f["evidence"]["build_card_id"],
                                f["evidence"]["unit"], f["evidence"]["old_head_sha"], f["repo"]) for f in facts],
