@@ -507,7 +507,7 @@
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json",
-      "covered_sha256": "f8877737cc940386d519bc73b7fd694dad6bd871263225ce561978c9a4f2afe4"
+      "covered_sha256": "89140bd73d49de2afec7d01f9b062728b29a3e9a585938af10bc9251babf3626"
     },
     {
       "name": "fast-path-formal",
