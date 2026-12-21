@@ -496,6 +496,12 @@ class TestBranchCountersignCoverage(_BranchCase):
         rc, second = self.countersign("--card", behavior, *_WHY)
         self.assertEqual((rc, second.get("already_countersigned")), (0, None), second)
         self.assertEqual(self._view_actions()["revoke_countersign"]["pins"]["revoke"], second["countersign"]["id"])
+        from factonio import metrics
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        with mock.patch("factonio.metrics.list_repos", side_effect=OSError("repos.json unreadable")):
+            meta = metrics.thread_cards(resolve_kanban_db_path(), workstream="t-pub")["workstreams"]["t-pub"]
+        self.assertIsNone(meta["governing_trail"])  # unknown registrations: unavailable, never a partial trail
 
     def test_a_numbered_forge_branch_key_has_no_pre_upgrade_fingerprint(self):
         from factonio.repos import CountersignConflictError, countersign_change

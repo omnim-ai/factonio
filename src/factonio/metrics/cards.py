@@ -352,7 +352,7 @@ def _resolve_workstreams(
     ``mechanical_verifications`` merges completed receipts with active live Mechanical Verification progress per
     ``(repo_slug, target)`` (`merge_live_gates`); ``governing_trail`` is every panel, design and merged-PR `trail.db`
     row of the workstream, unwindowed and projected to its public shape (`registered_governing_rows`; ``None``:
-    `trail.db` unreadable). ``closure_inputs`` receives each workstream's `_unit_projection` closure inputs.
+    `trail.db` or `repos.json` unreadable). ``closure_inputs`` receives each workstream's `_unit_projection` closure inputs.
 
     ``snapshots`` are the workstreams' full snapshots preloaded on the caller's connection; when omitted they are
     batch-loaded over one fresh connection. A lent ``trail_conn`` serves every `trail.db` read (`lent_trail_conn`); a lent
@@ -413,7 +413,7 @@ def _resolve_workstreams(
             inputs_sink=None if closure_inputs is None else closure_inputs.setdefault(workstream, {}),
         ))
         rows = governing.get(workstream, [])
-        entry["governing_trail"] = None if rows is None else registered_governing_rows(rows, repos)
+        entry["governing_trail"] = None if rows is None or registry is None else registered_governing_rows(rows, repos)
         gate_cards = [*page_by_workstream.get(workstream, []), *(snapshot[0] if snapshot is not None else [])]
         targets = change_gate_targets(gate_cards, repos)
         if gate_targets is not None:
