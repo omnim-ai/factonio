@@ -416,20 +416,20 @@ describe('an older backend without the additions', () => {
   })
 })
 
-describe('running marks (#599): every running row spins in one phase; history stays still', () => {
-  test('the current round mark, running stages, checks and reviewers spin (decorative unless the word is a count); earlier rounds and history tables never do', () => {
+describe('running marks (#599): current work only', () => {
+  test('mark the current round, running stages, checks and reviewers (decorative unless the word is a count), never earlier rounds or history tables', () => {
     const glyphs = (n: HostNode) => findAll(n, h => typeof h.props['data-glyph'] === 'string').map(h => h.node.props['data-glyph'])
-    const spins = (n: HostNode) => findAll(n, byAttr('data-glyph', 'spinner')).map(h => h.node)
+    const marks = (n: HostNode) => findAll(n, byAttr('data-glyph', 'running')).map(h => h.node)
     const m = mount(unit({ retry_summary: { used: 1, limit: 3, rounds: ['fail', 'running'], reruns: 0 }, stage_flow: flow('pass', 'running', 'running', 'pending'),
       rounds: [round(1, [build('done', 60), code('done', 'reject', 120)], mech(6, 7, 70)), round(2, [build('done', 60), code('done', 'pass', 90), beh('running', null, 30)], { ...mech(7, 7, 78), state: 'running' })],
       specialist_review: review('blocked', [reviewer('Security', 'required', 'pending'), reviewer('Maintainability', 'advisory', 'pass')], [[1, [reviewer('Security', 'required', 'reject', ['x'])]]]) }))
     for (const c of ['build', 'mechanical_verification', 'ai_verification', 'specialist_reviews']) openStage(m, c)
-    expect(glyphs(get(rt(m) as HostNode, hasCls('fc2-rt-marks')))).toEqual(['x', 'spinner'])
-    const running = (c: string, sel: (n: HostNode) => boolean) => spins(get(peek(m, c), sel)).map(s => s.props['aria-label'] ?? s.props['aria-hidden'])
+    expect(glyphs(get(rt(m) as HostNode, hasCls('fc2-rt-marks')))).toEqual(['x', 'running'])
+    const running = (c: string, sel: (n: HostNode) => boolean) => marks(get(peek(m, c), sel)).map(s => s.props['aria-label'] ?? s.props['aria-hidden'])
     expect([running('mechanical_verification', byAttr('data-name', 'Harness')), running('ai_verification', byAttr('data-status', 'running')), running('specialist_reviews', byAttr('data-reviewer', 'security'))])
       .toEqual([['Harness running'], ['true'], ['true']])
-    expect(findAll(li(m), hasCls('fc2-hist')).flatMap(h => spins(h.node))).toEqual([])
-    expect(new Set(spins(li(m)).map(s => JSON.stringify(s.props['style']))).size).toBe(1)
+    expect(findAll(li(m), hasCls('fc2-hist')).flatMap(h => marks(h.node))).toEqual([])
+    expect(new Set(marks(li(m)).map(s => s.props['style']))).toEqual(new Set([undefined]))
     expect(findAll(li(m), byAttr('data-glyph', 'run'))).toEqual([])
   })
 })

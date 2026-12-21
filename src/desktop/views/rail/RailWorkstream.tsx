@@ -43,10 +43,10 @@ const isRunning = (ws: WorkstreamSummaryV2) => ws.running_count > 0 || ws.units.
 
 /** The row under the title, open or collapsed: the served status (its tone glyph in the gutter under the chevron) and
  * served reason, `· Quick` for a served Quick workstream, then `Units x/y` done at its end (omitted with no units). A
- * collapsed workstream with running work and no tone glyph shows the one stock spinner there (a served paused one the
+ * collapsed workstream with running work and no tone glyph shows one running mark there (a served paused one the
  * two-bar glyph instead); open, its running phase
  * or unit carries it. */
-const statusGlyph = (ws: WorkstreamSummaryV2, open: boolean) => pausedGlyph(ws.paused) ?? TONE_GLYPH[ws.tone] ?? (!open && isRunning(ws) ? 'spin' : null)
+const statusGlyph = (ws: WorkstreamSummaryV2, open: boolean) => pausedGlyph(ws.paused) ?? TONE_GLYPH[ws.tone] ?? (!open && isRunning(ws) ? 'running' : null)
 
 function Meta({ ws, open }: { ws: WorkstreamSummaryV2; open: boolean }) {
   const total = ws.planned_units ?? ws.units.length

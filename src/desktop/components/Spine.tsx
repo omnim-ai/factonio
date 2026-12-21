@@ -6,8 +6,8 @@ type StageState = UnitSummaryV2['spine'][number]
 
 const STATE_VIEW: Readonly<Record<StageState, { glyph: GlyphKind; tone: string; word: string }>> = {
   pending: { glyph: 'ring', tone: 'muted', word: 'waiting' },
-  running: { glyph: 'spin', tone: 'info', word: 'running' },
-  pass: { glyph: 'dot', tone: 'ok', word: 'passed' },
+  running: { glyph: 'running', tone: 'info', word: 'running' },
+  pass: { glyph: 'check', tone: 'ok', word: 'passed' },
   fail: { glyph: 'x', tone: 'bad', word: 'rejected' },
   warn: { glyph: 'dia', tone: 'warn', word: 'needs attention' },
   skipped: { glyph: 'dash', tone: 'muted', word: 'skipped' },
@@ -31,8 +31,8 @@ type View = Readonly<{ glyph: GlyphKind; tone: string; word: string }>
 
 const FRAMING_VIEW: Readonly<Record<FramingStatus, View>> = {
   pending: { glyph: 'ring', tone: 'muted', word: 'queued' },
-  running: { glyph: 'spin', tone: 'info', word: 'running' },
-  pass: { glyph: 'dot', tone: 'ok', word: 'done' },
+  running: { glyph: 'running', tone: 'info', word: 'running' },
+  pass: { glyph: 'check', tone: 'ok', word: 'done' },
   awaiting: { glyph: 'half', tone: 'warn', word: 'awaiting your approval' },
   warn: { glyph: 'dia', tone: 'warn', word: 'needs attention' },
   fail: { glyph: 'x', tone: 'bad', word: 'blocked' },

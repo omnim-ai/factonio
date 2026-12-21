@@ -139,14 +139,14 @@ function DraftResponses({ ctx, item, fill = false, compact = false, focus }: Dra
   </div>
 }
 
-interface CheckView { tone: string; kind: 'dia' | 'dot' | 'ring'; words: string; files: string | null }
+interface CheckView { tone: string; kind: 'dia' | 'check' | 'ring'; words: string; files: string | null }
 
 const at = (ms: number | null) => { const a = createdAgo(ms); return a ? ` ${a}` : '' }
 
 /** The state line of a `check` (`not_checked`, or no registered Repository: as reported). */
 function checkView(check: string, c: InterventionConditionV2): CheckView {
   if (check === 'present') return { tone: 'warn', kind: 'dia', words: `Still present. Checked${at(c.checked_ms)}.`, files: 'Modified now' }
-  if (check === 'cleared') return { tone: 'ok', kind: 'dot', words: `Cleared. Checked${at(c.checked_ms)}. This report is out of date.`, files: null }
+  if (check === 'cleared') return { tone: 'ok', kind: 'check', words: `Cleared. Checked${at(c.checked_ms)}. This report is out of date.`, files: null }
   if (check === 'unavailable') return { tone: 'muted', kind: 'ring', words: `The checkout could not be read. Checked${at(c.checked_ms)}.`, files: 'Last reported as modified' }
   return { tone: 'warn', kind: 'dia', words: `Reported${at(c.reported_ms)}. Not checked since.`, files: 'Reported as modified' }
 }

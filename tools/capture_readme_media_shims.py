@@ -479,8 +479,9 @@ DESKTOP_SHELL_CSS = r"""
 *::-webkit-scrollbar-track { background: transparent; }
 *::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--ui-base) 20%, transparent); border-radius: 999px; }
 
-/* Pause infinite CSS animations during deterministic frame capture */
-*, *::before, *::after { animation: none !important; transition: none !important; }
+/* Freeze screenshots, but let motion checks exercise the actual plugin styles. */
+:where(:root:not([data-live-motion])) *, :where(:root:not([data-live-motion])) *::before,
+:where(:root:not([data-live-motion])) *::after { animation: none !important; transition: none !important; }
 
 * { box-sizing: border-box; }
 html, body {
