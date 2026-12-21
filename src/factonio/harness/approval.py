@@ -703,46 +703,21 @@ def _valid_ref(ref: Any) -> str:
     return ref
 
 
-def _git_at_ref(root: Path, args: list[str], *, lazy_fetch: bool, text: bool = True) -> Any:
-    env = None if lazy_fetch else {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
-    return run_git_ro(args, cwd=root, text=text, capture_errors=True, env=env)
+def _show(repo_path: Path, commit: str, rel: str) -> Optional[str]:
+    proc = run_git_ro(["show", "--no-textconv", f"{commit}:{rel}"], cwd=repo_path, text=False, capture_errors=True)
+    return proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else None
 
 
-def _show(root: Path, commit: str, rel: str, *, lazy_fetch: bool) -> Optional[str]:
-    """``rel``'s text at ``commit`` (None = not a file there); a tree or blob that cannot be read (missing from a
-    partial clone, unfetchable) raises `HarnessApprovalError` instead of silently approving the other file alone."""
-    hint = "it could not be fetched" if lazy_fetch else "a dry run never fetches"
-    tree = _git_at_ref(root, ["ls-tree", "-z", commit, "--", rel], lazy_fetch=lazy_fetch)
-    if tree.returncode != 0:
-        raise HarnessApprovalError(f"cannot read the tree of {rel} at {commit} ({hint}); fetch {commit} first "
-                                   "and retry: nothing was approved or written")
-    entry = tree.stdout.split("\0", 1)[0]
-    meta, _, path = entry.partition("\t")
-    if path != rel or meta.split(" ")[1:2] != ["blob"]:
-        return None
-    oid = meta.split(" ")[2]
-    blob = _git_at_ref(root, ["cat-file", "blob", oid], lazy_fetch=lazy_fetch, text=False)
-    if blob.returncode != 0:
-        raise HarnessApprovalError(f"cannot read {rel} (blob {oid}) at {commit}: the object is missing locally "
-                                   f"({hint}); fetch it first (e.g. `git -C {shlex.quote(str(root))} cat-file -e "
-                                   f"{oid}` in the partial clone) and retry: nothing was approved or written")
-    return blob.stdout.decode("utf-8", errors="replace")
-
-
-def read_harness_at_ref(repo_path: str | Path, ref: str, *, lazy_fetch: bool = True
-                        ) -> tuple[Optional[dict[str, Any]], Optional[str], str]:
+def read_harness_at_ref(repo_path: str | Path, ref: str) -> tuple[Optional[dict[str, Any]], Optional[str], str]:
     """``(manifest, verify_md_text, commit)`` of `.factonio/` committed at ``ref``, read strictly read-only with
-    `git ls-tree`/`cat-file` (no checkout, index or ref is touched). ``ValueError`` when ``ref`` does not name a
-    commit; `HarnessApprovalError` when a harness file the ref holds cannot be read (never a partial command set).
-    ``lazy_fetch=False`` forbids partial-clone promisor fetches, so a missing object is an error, not a write."""
+    `git show` (no checkout, index or ref is touched). ``ValueError`` when ``ref`` does not name a commit."""
     root = Path(repo_path).expanduser()
     ref = _valid_ref(ref)
-    proc = _git_at_ref(root, ["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], lazy_fetch=lazy_fetch)
+    proc = run_git_ro(["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=root, capture_errors=True)
     commit = proc.stdout.strip() if proc.returncode == 0 else ""
     if not commit:
         raise ValueError(f"ref {ref!r} does not resolve to a commit in {root}")
-    manifest = _show(root, commit, _HARNESS_JSON_REL, lazy_fetch=lazy_fetch)
-    return _parse_manifest(manifest), _show(root, commit, _VERIFY_MD_REL, lazy_fetch=lazy_fetch), commit
+    return _parse_manifest(_show(root, commit, _HARNESS_JSON_REL)), _show(root, commit, _VERIFY_MD_REL), commit
 
 
 def _now_iso() -> str:
@@ -797,13 +772,34 @@ def _refuse_linked_worktree(repo_spec: Any, path: Path, key: str) -> None:
                          f"hermes factonio harness approve {slug}")
 
 
+_GIT_FALSE = frozenset({"false", "no", "off", "0", ""})
+
+
+def _refuse_partial_clone_ref_preview(root: Path, ref: str) -> None:
+    """`HarnessApprovalError` when ``root`` is (or may be) a partial clone: any `extensions.partialClone`, or a
+    `remote.<name>.promisor` that is not false. Reading ``ref`` there may lazily fetch promised objects on any Git
+    version, so a dry run refuses before touching the ref; an unreadable config refuses too (fail closed)."""
+    ref = _valid_ref(ref)
+    proc = run_git_ro(["config", "-z", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
+                      cwd=root, capture_errors=True)
+    partial = proc.returncode not in (0, 1)
+    for entry in filter(None, proc.stdout.split("\0") if proc.returncode == 0 else ()):
+        key, sep, value = entry.partition("\n")
+        partial |= key == "extensions.partialclone" or not sep or value.strip().lower() not in _GIT_FALSE
+    if partial:
+        raise HarnessApprovalError(f"{root} is a partial clone (or its git config is unreadable): a dry run of "
+                                   f"--ref {ref} cannot be guaranteed not to fetch missing objects; preview it from "
+                                   "a full clone, or run --dry-run without --ref (the ref was not read; nothing was "
+                                   "fetched or written)")
+
+
 def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool = False,
                     expected_digest: Optional[str] = None, actor: str = "cli", dry_run: bool = False) -> dict[str, Any]:
     """Owner-only: grant the exact auto-executed `.factonio/` command set (the live checkout, or ``ref`` read via
     `git show` and pinned to its commit) alongside the Repository's other grants, or ``revoke`` all of them. Every actor (``cli`` and the Dashboard's
     ``human``) is refused inside the factonio worker profile or a Kanban worker run; ``expected_digest`` (Dashboard) must equal the digest being
     approved, else nothing is written (``refused``). ``dry_run`` returns the same result plus ``dry_run: True`` and
-    writes nothing (the owner-only refusal still applies)."""
+    writes nothing (the owner-only refusal still applies); with ``ref`` it refuses in a partial clone."""
     if not isinstance(dry_run, bool):
         raise ValueError("dry_run must be a boolean")
     _validate_approve_args(actor, revoke, ref, expected_digest)
@@ -811,11 +807,12 @@ def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
     _refuse_linked_worktree(repo_spec, path, key)
     base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor,
             **({"dry_run": True} if dry_run else {})}
+    if dry_run and ref is not None:
+        _refuse_partial_clone_ref_preview(path, ref)
     if revoke:
         return {**base, "ok": True, "approved": False, "revoked": True, "approved_digest": None,
                 **_store_approval(key, None, dry_run=dry_run)}
-    manifest, md, commit = (read_harness_at_ref(path, ref, lazy_fetch=not dry_run) if ref is not None
-                            else (*read_live_harness(path), None))
+    manifest, md, commit = read_harness_at_ref(path, ref) if ref is not None else (*read_live_harness(path), None)
     if manifest is None and md is None:
         raise ValueError(f"No {_VERIFY_MD_REL} or {_HARNESS_JSON_REL} to approve"
                          + (f" at {ref}" if ref is not None else ""))
