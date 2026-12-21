@@ -78,7 +78,7 @@ MAX_QUERY_CHARS = 200
 
 # Decisions only Factonio itself records: user- and agent-facing logging surfaces may never forge them.
 RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
-    *MECHANICAL_VERIFY_DECISIONS, "phase_3a", "spawn_verify", "verify_panel",
+    *MECHANICAL_VERIFY_DECISIONS, "phase_3a", "spawn_verify", "verify_panel", "rebase_change",
     "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "close_change",
     # Retired system decision names stay reserved so no note can forge or supersede a historical system row.
     "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "close_workstream",

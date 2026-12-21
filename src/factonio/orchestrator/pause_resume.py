@@ -147,11 +147,11 @@ def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[li
 
 
 def _change_fact(row: Mapping[str, Any], repo: str, head: Any) -> dict[str, Any]:
-    """A ``land_change`` / ``restack_change`` row as a target fact: ``change_id`` is a branch or a Change number."""
+    """A ``land_change`` / ``restack_change`` / ``rebase_change`` row as a target fact (``change_id``: branch or number)."""
     change = _evidence(row).get("change_id")
     target: dict[str, Any] = {"branch": change} if isinstance(change, str) else {"pr_number": change}
     return {**target, "repo": _canonical_repo(_evidence(row).get("repo") or row.get("repo_slug"), repo),
-            "head_sha": head, "ts": row.get("ts")}
+            "head_sha": head, **{k: row.get(k) for k in ("id", "ts", "workstream", "decision", "result", "evidence")}}
 
 
 def _landed(repo: str) -> list[dict[str, Any]]:
@@ -159,12 +159,12 @@ def _landed(repo: str) -> list[dict[str, Any]]:
     return [_change_fact(r, repo, None) for r in query_decisions_by_name("land_change") if r.get("result") == "merged"]
 
 
-def _restacks(repo: str) -> list[dict[str, Any]]:
-    """Every sent restack of any Workstream (the owner CLI records them unscoped); a Build matches its own by
-    repository and target (`recorded_head`)."""
-    rows = [r for r in query_decisions_by_name("restack_change")
-            if r.get("result") in FORGE_DECISIONS["restack_change"] and not _evidence(r).get("dry_run")]
-    return [_change_fact(r, repo, _evidence(r).get("new_head_sha")) for r in rows]
+def _restacks(repo: str, workstream: str) -> list[dict[str, Any]]:
+    """Sent legacy restacks (any Workstream) and ``workstream``'s ``rebase_change`` rows, in Trail append order."""
+    rows = query_decisions_in_append_order(("restack_change", "rebase_change"), workstream="")
+    return [_change_fact(r, repo, _evidence(r).get("new_head_sha")) for r in rows if (r.get("workstream") == workstream
+            if r["decision"] == "rebase_change" else r.get("result") in FORGE_DECISIONS["restack_change"]
+            and not _evidence(r).get("dry_run"))]
 
 
 def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:
@@ -210,7 +210,7 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
     with store_errors(workstream):
         repo = repo_slug(workstream)
         facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
-        facts.update(landed=_landed(repo), restacks=_restacks(repo), mv_results=_mv_results(workstream, repo))
+        facts.update(landed=_landed(repo), restacks=_restacks(repo, workstream), mv_results=_mv_results(workstream, repo))
     facts["pending_decisions"] = _pending_decisions(workstream, board)
     facts["builds"] = _builds(conn, tasks, repo, facts)
     return facts

@@ -112,6 +112,7 @@
         "src/factonio/verification/deferred_criteria.py",
         "src/factonio/verification/findings_ledger.py",
         "src/factonio/verification/pause.py",
+        "src/factonio/verification/rebase_only.py",
         "src/factonio/verification/rounds.py",
         "src/factonio/verification/retry_assessment.py",
         "src/factonio/verification/retry_wake_notice.py",

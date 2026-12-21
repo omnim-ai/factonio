@@ -15,6 +15,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 from urllib.parse import urlencode
 
 from ..foundation.validators import is_full_sha
+from .rebase_only import REBASE_DECISION, SENT_RESULT, has_own_sends, is_factonio_row, sent_lineage
 from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
@@ -36,6 +37,7 @@ FORGE_DECISIONS: Mapping[str, frozenset[str]] = {
     "publish_change": frozenset({"published"}),
     "land_change": frozenset({"merged", "queued"}),
     "restack_change": frozenset({"continuous", "reverify_required"}),
+    "rebase_change": frozenset({SENT_RESULT}),
 }
 TERMINAL_STATUSES = frozenset({"done", "archived"})
 # The result the owner's resume completes a pause's hold Card with: only such a hold marks that resume finished.
@@ -283,19 +285,39 @@ def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]]) -> 
     return _target(build) is not None and any(_same_change(row, build) for row in landed)
 
 
-def recorded_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    """The head the Build recorded: the ``new_head_sha`` of the newest restack of its Change recorded after it finished
-    (``restacks``: ``repo``, ``pr_number``, ``head_sha``, ``ts``), else the full ``head_sha`` of its handoff."""
+def resolve_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]
+                 ) -> tuple[Optional[str], Optional[str]]:
+    """``(head, ambiguity)`` the Build is verified at. A Change Build with its own confirmed rebase-only sends follows
+    every confirmed send of its Change, either kind, from its recorded head in Decision Trail append order
+    (`rebase_only.sent_lineage`; ``restacks``: ``id``, ``workstream``, ``decision``, ``result``, ``repo``,
+    ``evidence``); history that cannot be placed on that chain is ``(None, why)``: reconcile, never a guessed head.
+    Otherwise the legacy contract holds: the ``new_head_sha`` of the newest legacy restack of its Change recorded
+    after it finished (``pr_number``, ``head_sha``, ``ts``), else the full ``head_sha`` of its handoff."""
+    own, card = _head(build.get("recorded_head")), build.get("card_id")
+    if build.get("pr_number") is None:
+        return own, None
+    repos = frozenset({_repo(build) or ""})
+    identity = {"repo": _repo(build), "change_id": build.get("pr_number"), "unit": build.get("unit"),
+                "build_card_id": card}
+    if own is not None and has_own_sends(restacks, identity, repos):
+        heads, ambiguity = sent_lineage(own, restacks, identity, repos)
+        return (None, f"build {card}: {ambiguity}; reconcile it, then resume again") if ambiguity else (heads[-1], None)
     finished = str(build.get("completed_at") or "")
-    later = [r for r in restacks if _head(r.get("head_sha")) and str(r.get("ts") or "") >= finished]
+    later = [r for r in restacks if r.get("decision") != REBASE_DECISION and _head(r.get("head_sha"))
+             and str(r.get("ts") or "") >= finished]
     newest = max((r for r in later if _same_change(r, build)), key=lambda r: str(r.get("ts")), default=None)
-    pr = build.get("pr_number") is not None
-    return _head(newest["head_sha"]) if pr and newest is not None else _head(build.get("recorded_head"))
+    return (own if newest is None else _head(newest["head_sha"])), None
+
+
+def recorded_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """The head `resolve_head` resolves (``None`` when none was recorded or the send history is ambiguous)."""
+    return resolve_head(build, restacks)[0]
 
 
 def needs_live_head(build: Mapping[str, Any], facts: Mapping[str, Any]) -> bool:
-    """Whether resume may read the Build's live branch: only a Build that recorded no head and has no land record."""
-    return (recorded_head(build, facts.get("restacks") or ()) is None
+    """Whether resume may read the Build's live branch: only a Build that recorded no head (not an ambiguous send
+    history) and has no land record."""
+    return (resolve_head(build, facts.get("restacks") or ()) == (None, None)
             and not is_landed(build, facts.get("landed") or ()))
 
 
@@ -308,7 +330,10 @@ def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any], completed: 
                            "its target, then resume again")
     if is_landed(build, facts.get("landed") or ()):
         return "skip", None
-    head = recorded_head(build, facts.get("restacks") or ()) or _head(build.get("live_head"))
+    head, ambiguity = resolve_head(build, facts.get("restacks") or ())
+    if ambiguity is not None:
+        return "unknown", ambiguity
+    head = head or _head(build.get("live_head"))
     if head is None:
         return "unknown", (f"build {build.get('card_id')} recorded no head and its branch cannot be resolved; "
                            "restore the branch, then resume again")
@@ -444,6 +469,8 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
         sent = FORGE_DECISIONS.get(str(row.get("decision") or ""))
         if sent is None or row.get("result") not in sent or str(row.get("ts") or "") < since:
             continue
+        if row.get("decision") == REBASE_DECISION and not is_factonio_row(row):
+            continue  # a same-named note is no Factonio send
         raw = row.get("evidence")
         evidence: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
         if evidence.get("dry_run") not in (None, False):
@@ -520,7 +547,7 @@ __all__ = [
     "forge_operations", "forge_write_intent", "hold_pause", "incomplete_result", "is_hold", "open_hold_pauses", "open_holds",
     "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
-    "pause_state", "pending_step", "counted", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
+    "pause_state", "pending_step", "counted", "recorded_head", "resolve_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key",
 ]
 

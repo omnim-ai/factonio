@@ -40,6 +40,7 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("land_change", "Change landed", "gate", "key", ("merge_pr",)),
     DecisionType("publish_change", "Change published", "gate", "key", ("publish_pr",)),
     DecisionType("restack_change", "Change restacked", "gate", "routine", ("restack_pr",)),
+    DecisionType("rebase_change", "Change rebased (no Retry)", "gate", "routine"),
     DecisionType("close_change", "Change closed", "gate", "key", ("close_pr",)),
     DecisionType("bootstrap_verify", "Bootstrap verify", "verification", "routine"),
     DecisionType("mechanical_verify", "Mechanical Verification", "verification", "key", ("deterministic_verify",)),

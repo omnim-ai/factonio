@@ -1,0 +1,915 @@
+"""Unit `rebase-only`: `factonio_restack_change` with ``rebase_only: true`` keeps one tracked, open, unstacked Change
+current on its base without a Build, by clean replay only. Real disposable Git histories with bare remotes; only the
+GitHub forge responses (and the forge identity of a filesystem remote) are simulated. Each test checks the remote
+history, the Decision Trail and the Retry budget before and after, not just response flags."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from tests._repo_fixtures import _commit, _complete, _git, _git_env, _proc, _tools  # noqa: E402
+from tests.test_stacked_prs import _isolate_tempdir, _pr_node  # noqa: E402
+
+REPO, SLUG, WS, PR, BRANCH = "acme/sample", "acme-sample", "acme-sample-rebase", 7, "feat/u1"
+LINES = "".join(f"line {i}\n" for i in range(1, 21))
+SHA_X = "a" * 40
+SECRET = "s3cr3t-token"
+
+
+def _lines(**edits: str) -> str:
+    """``LINES`` with line ``n`` (``l<n>=text``) replaced; ``"line 10\\n<extra>"`` inserts after it."""
+    rows = LINES.splitlines()
+    for key, text in edits.items():
+        rows[int(key[1:]) - 1] = text
+    return "\n".join(rows) + "\n"
+
+
+class Gh:
+    """Fake `gh` GraphQL gate of PR #7 whose head is read live from the bare origin (so a push shows up), unless
+    ``frozen`` pins the head the forge reports."""
+
+    def __init__(self, fx: "Fx") -> None:
+        self.fx, self.state, self.base = fx, "OPEN", "main"
+        self.cross: Optional[bool] = False
+        self.frozen: Optional[str] = None
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], **kwargs: Any) -> Any:
+        self.calls.append(list(args))
+        if args[:2] == ["pr", "view"]:  # only the legacy restack reads this
+            return _proc(json.dumps({"headRefOid": self.head(), "headRefName": BRANCH, "baseRefName": "main",
+                                     "state": "OPEN", "number": PR}))
+        if args[:2] != ["api", "graphql"]:
+            raise AssertionError(f"rebase-only made a forge write or unexpected call: gh {args}")
+        node = {**_pr_node(PR, BRANCH, self.head(), self.base, self.state),
+                "isCrossRepository": self.cross, "headRepository": {"nameWithOwner": REPO}}
+        repo = {"pullRequest": node, "defaultBranchRef": {"name": "main"}}
+        return _proc(json.dumps({"data": {"repository": repo}}))
+
+    def head(self) -> str:
+        return self.frozen or self.fx.origin_ref(BRANCH)
+
+
+class Fx:
+    """Bare origin + upstream `seed` clone + registered operator clone; PR #7 `feat/u1` -> `main` built by ``builds``
+    done Build Cards of Unit `u1` (the newest recorded the live head)."""
+
+    def __init__(self, home: Path, *, builds: int = 1, max_retries: int = 5, feature: Optional[list[str]] = None):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio import trail
+        from factonio.repos import add_repo
+
+        self.home, self.origin, self.seed = home, home / "origin.git", home / "seed"
+        _git(home, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        _git(home, "clone", "-q", str(self.origin), str(self.seed))
+        _git(self.seed, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.init = _commit(self.seed, {"a.txt": LINES, "b.txt": "b\n"}, "init")
+        _git(self.seed, "push", "-q", "origin", "main")
+        _git(self.seed, "checkout", "-q", "-b", BRANCH)
+        for n, text in enumerate(feature or [_lines(l5="feature line 5")]):
+            self.head = _commit(self.seed, {"a.txt": text}, f"feature {n}")
+        _git(self.seed, "push", "-q", "origin", BRANCH)
+        _git(self.seed, "checkout", "-q", "main")
+        self.local = home / "dev" / "sample"
+        self.local.parent.mkdir(parents=True, exist_ok=True)
+        _git(home, "clone", "-q", str(self.origin), str(self.local))
+        add_repo(REPO, local_path=str(self.local), clone=False, inspect_remote=False, publish_policy="auto",
+                 max_retries=max_retries)
+        with connect_closing():
+            pass
+        trail.log_decision("start_workstream", workstream=WS, repo_slug=SLUG, phase="define", result="spawned")
+        self.gh = Gh(self)
+        self.builds = [self.build(head=self.head) for _ in range(builds)]
+
+    def build(self, *, head: Optional[str] = None, unit: str = "u1", status: str = "done", ws: str = WS,
+              pr: int = PR) -> str:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        body = f"## Factonio Build Card\n- Repository: `{REPO}`\n- Unit: `{unit}`\n\n## Unit\nwork\n"
+        with connect_closing() as conn:
+            card = kb.create_task(conn, title=f"[build] {unit}", body=body, assignee="factonio", tenant=ws,
+                                  skills=["factonio:build"])
+            if status == "done":
+                kb.complete_task(conn, card, result="ok", summary="built", force=True,
+                                 metadata={"repo": REPO, "pr_number": pr, "head_sha": head or self.head,
+                                           "published_pr": f"https://github.com/{REPO}/pull/{pr}"})
+            elif status != "todo":
+                conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card))
+        return str(card)
+
+    def trunk(self, files: dict[str, str], msg: str = "trunk") -> str:
+        _git(self.seed, "checkout", "-q", "main")
+        _git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        sha = _commit(self.seed, files, msg)
+        _git(self.seed, "push", "-q", "origin", "main")
+        return sha
+
+    def push_branch(self, sha: str) -> None:
+        _git(self.seed, "push", "-q", "-f", "origin", f"{sha}:refs/heads/{BRANCH}")
+
+    def origin_ref(self, branch: str) -> str:
+        return _git(self.origin, "rev-parse", f"refs/heads/{branch}")
+
+    @contextlib.contextmanager
+    def forge(self) -> Iterator[None]:
+        """The simulated forge: `gh` answers, and the bare origin is the registered repository's remote."""
+        from factonio.repos import rebase_only as shell
+
+        real = shell.names_registered_repo
+        with mock.patch("factonio.repos._run_gh", self.gh), mock.patch.object(shell, "READBACK_DELAYS", (0, 0, 0)), \
+                mock.patch.object(shell, "names_registered_repo",
+                                  side_effect=lambda entry, url: url == str(self.origin) or real(entry, url)):
+            yield
+
+    def call(self, **args: Any) -> dict[str, Any]:
+        req = {"repo": REPO, "change_id": PR, "workstream": WS, "impl_card_id": self.builds[-1],
+               "expected_head_sha": self.head, "rebase_only": True, **args}
+        req = {k: v for k, v in req.items() if v is not None}
+        with self.forge():
+            return json.loads(_tools()["factonio_restack_change"]["handler"](req))
+
+    def legacy_restack(self) -> dict[str, Any]:
+        """A real legacy `restack_pr` of PR #7 onto its own base (no retarget)."""
+        from factonio.repos import restack_pr
+
+        with self.forge():
+            return restack_pr(REPO, PR, retarget=False, workstream=WS)
+
+
+@contextlib.contextmanager
+def fixture(**kw: Any) -> Iterator[Fx]:
+    with isolated_hermes_home(stores=True) as home, _git_env(), mock.patch.dict(os.environ):
+        for key in ("HERMES_TENANT", "HERMES_KANBAN_TASK"):
+            os.environ.pop(key, None)
+        yield Fx(home, **kw)
+
+
+def _rows(name: str) -> list[dict[str, Any]]:
+    from factonio import trail
+
+    return [r for r in trail.query_decisions(limit=500) if r["decision"] == name]
+
+
+def _board_snapshot() -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
+        return (conn.execute("SELECT id, status, title, body FROM tasks ORDER BY rowid").fetchall(),
+                conn.execute("SELECT id, task_id, status, metadata FROM task_runs ORDER BY id").fetchall())
+
+
+def _retries() -> dict[str, Any]:
+    from factonio.config.config import get_repo
+    from factonio.foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
+    from factonio.verification.panel import summarize_unit_retries
+
+    _status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=WS)
+    entry = summarize_unit_retries(tasks, runs, max_retries=get_repo(REPO)["max_retries"], implicit_unit=True)
+    unit = entry["by_unit"]["u1"]
+    return {"retries": unit["retries"], "executions": unit["executions"], "cards": unit["card_count"]}
+
+
+def _state() -> dict[str, Any]:
+    """Everything maintenance must leave alone: the board, Retry accounting and every non-rebase Trail row."""
+    from factonio import trail
+
+    rows = [(r["id"], r["decision"]) for r in trail.query_decisions(limit=500) if r["decision"] != "rebase_change"]
+    return {"board": _board_snapshot(), "retries": _retries(), "trail": rows}
+
+
+def _resolve(card: str, *, completed_at: Any = "keep", equal_to: str = "") -> tuple[Optional[str], Optional[str]]:
+    """``(head, ambiguity)`` resume resolves for Build ``card``, read from the real board and Decision Trail
+    projections, with its ``completed_at`` optionally rewritten (``None``: missing; ``"equal"``: ``equal_to``)."""
+    from datetime import datetime
+
+    from factonio.foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
+    from factonio.orchestrator import pause_resume
+    from factonio.verification import pause
+
+    if completed_at != "keep":
+        value = datetime.fromisoformat(equal_to.replace("Z", "+00:00")).timestamp() if completed_at == "equal" \
+            else completed_at
+        with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+            conn.execute("UPDATE tasks SET completed_at = ? WHERE id = ?", (value, card))
+    _, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=WS)
+    task = next(t for t in tasks if t["id"] == card)
+    return pause.resolve_head(pause_resume._build_fact(task, runs[card], REPO), pause_resume._restacks(REPO, WS))
+
+
+def _resume_head(card: str, **kw: Any) -> Optional[str]:
+    head, ambiguity = _resolve(card, **kw)
+    assert ambiguity is None, ambiguity
+    return head
+
+
+def _latest_run(fx: Fx, metadata: Optional[str]) -> None:
+    with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, outcome, metadata, started_at, ended_at)"
+                     " VALUES (?, 'factonio', 'done', 'completed', ?, 9999999999, 9999999999)", (fx.builds[-1], metadata))
+
+
+def _parents(fx: Fx, sha: str) -> list[str]:
+    return _git(fx.origin, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+
+
+def _blob(fx: Fx, sha: str, path: str = "a.txt") -> str:
+    return _git(fx.origin, "show", f"{sha}:{path}") + "\n"
+
+
+class Refusals:
+    """One shared assertion for every refusal: nothing was sent or recorded."""
+
+    def assert_refused(self, fx: Fx, out: dict[str, Any], needle: str, *, head: Optional[str] = None) -> None:
+        test: Any = self
+        test.assertEqual((out["ok"], out["pushed"], out.get("verify_handoff")), (False, False, None), out)
+        test.assertIn(needle, str(out["error"]))
+        test.assertEqual((fx.origin_ref(BRANCH), _rows("rebase_change")), (head or fx.head, []))
+
+
+class TestBudget(Refusals, unittest.TestCase):
+    """A clean replay keeps every Retry, assessment and owner decision; a conflict or a real fix still pays."""
+
+    def setUp(self) -> None:
+        _isolate_tempdir(self)
+
+    def test_disjoint_drift_at_four_of_five_advances_the_same_branch_and_leaves_the_fifth_for_a_fix(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with fixture(builds=5, max_retries=5) as fx:
+            main = fx.trunk({"b.txt": "b\ntrunk\n"})
+            before = _state()
+            self.assertEqual(before["retries"], {"retries": 4, "executions": 5, "cards": 5})
+            res = fx.call()
+            self.assertEqual((res["ok"], res["pushed"], res["rebase_only"], res["retargeted"]), (True, True, True, False),
+                             res)
+            new = res["new_head_sha"]
+            self.assertEqual((res["old_head_sha"], res["base_sha"], fx.origin_ref(BRANCH)), (fx.head, main, new))
+            self.assertEqual(_parents(fx, new), [main])
+            _git(fx.local, "fsck", "--connectivity-only", "--no-dangling")  # no checkout ref names a replay-only object
+            self.assertEqual(_blob(fx, new), _lines(l5="feature line 5"))
+            self.assertEqual(_git(fx.origin, "show", f"{new}:b.txt"), "b\ntrunk")
+            self.assertEqual(_git(fx.origin, "log", "-1", "--format=%an <%ae> %ad|%cn %cd|%B", new),
+                             _git(fx.origin, "log", "-1", "--format=%an <%ae> %ad|%cn %cd|%B", fx.head))
+            self.assertEqual(_state(), before)  # no Card, run, Retry, assessment or other Trail row
+            self.assertEqual(len(_rows("rebase_change")), 1)
+
+            fix = spawn_build_card(REPO, WS, "Fix", "Fix the finding", unit="u1")
+            self.assertTrue(fix["task_id"])
+            self.assertEqual(_retries(), {"retries": 5, "executions": 6, "cards": 6})
+
+    def test_clean_replay_at_retry_limit_requires_fresh_verify(self):
+        with fixture(builds=2, max_retries=1) as fx:
+            fx.trunk({"b.txt": "b\nexhausted\n"})
+            before = _state()
+            self.assertEqual(before["retries"]["retries"], 1)
+            res = fx.call()
+            self.assertEqual((res["ok"], res["pushed"]), (True, True), res)
+            self.assertEqual(res["before_patch_id"], res["after_patch_id"])  # the very same patch: still no carry
+            self.assertEqual((res["verdict_continuous"], res["reverify_required"]), (False, True))
+            self.assertEqual(res["verify_handoff"], {
+                "tool": "factonio_spawn_verify", "repo": REPO, "workstream": WS, "change_id": PR,
+                "head_sha": res["new_head_sha"], "impl_card_id": fx.builds[-1], "unit": "u1"})
+            self.assertEqual(_state(), before)
+            self.assertEqual((_rows("spawn_assessment"), _rows("spawn_build"), _rows("spawn_verify")), ([], [], []))
+
+    def test_a_conflict_stops_before_push_and_the_fix_spends_an_ordinary_retry(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with fixture(builds=2, max_retries=5, feature=[_lines(l10="line 10\nfeature entry")]) as fx:
+            fx.trunk({"a.txt": _lines(l10="line 10\ntrunk entry", l20="trunk far edit")})
+            before = _state()
+            stop = fx.call()
+            self.assert_refused(fx, stop, "ordinary Build Retry")
+            self.assertEqual((stop["conflict"], stop["conflicts"]), (True, [{"commit_sha": fx.head, "path": "a.txt"}]))
+            self.assertNotIn("feature entry", json.dumps(stop))  # no file bodies
+            self.assertEqual(_state(), before)  # no automatic Build, assessment or Retry
+            fix = spawn_build_card(REPO, WS, "Fix", "Resolve the conflict and rebase", unit="u1")
+            self.assertTrue(fix["task_id"])
+            self.assertEqual(_retries()["retries"], before["retries"]["retries"] + 1)
+
+    def test_a_real_fix_at_the_limit_follows_the_existing_limit_flow(self):
+        with fixture(builds=2, max_retries=1) as fx:
+            fx.trunk({"b.txt": "b\nmoved\n"})
+            self.assertTrue(fx.call()["ok"])
+            out = json.loads(_tools()["factonio_spawn_build"]["handler"](
+                {"repo": REPO, "workstream": WS, "title": "Fix", "body": "Fix + rebase", "unit": "u1"}))
+            self.assertIs(out["ok"], False)
+            self.assertEqual({k: out["retry_limit"][k] for k in ("retries_used", "max_retries")},
+                             {"retries_used": 1, "max_retries": 1})
+
+    def test_multi_commit_change_replays_every_commit_in_order(self):
+        texts = [_lines(l3="c1"), _lines(l3="c1", l7="c2"), _lines(l3="c1", l7="c2", l12="c3")]
+        with fixture(feature=texts) as fx:
+            originals = _git(fx.origin, "rev-list", "--reverse", f"main..{fx.head}").split()
+            main = fx.trunk({"b.txt": "b\nx\n"})
+            res = fx.call()
+            self.assertTrue(res["ok"], res)
+            replayed = _git(fx.origin, "rev-list", "--reverse", "--parents", f"{main}..{res['new_head_sha']}").splitlines()
+            self.assertEqual(len(replayed), 3)
+            self.assertEqual(replayed[0].split()[1], main)
+            for (old, row) in zip(originals, replayed, strict=True):
+                new = row.split()[0]
+                self.assertEqual(_git(fx.origin, "log", "-1", "--format=%B%an%ad", new),
+                                 _git(fx.origin, "log", "-1", "--format=%B%an%ad", old))
+                self.assertEqual(_blob(fx, new), _blob(fx, old))
+            self.assertEqual(res["commits"], 3)
+
+
+class TestScope(Refusals, unittest.TestCase):
+    """Invalid requests, conflicts, contamination, stale pins, handoffs, destinations and errors: nothing is sent
+    unless proven."""
+
+    def setUp(self) -> None:
+        _isolate_tempdir(self)
+
+    def test_invalid_requests_are_refused_before_any_git_or_forge_call(self):
+        res = {"commit_sha": SHA_X, "path": "a.txt", "choice": "union"}
+        bad = {
+            "string flag": {"rebase_only": "true"}, "bool change": {"change_id": True}, "text change": {"change_id": "7"},
+            "zero change": {"change_id": 0}, "short head": {"expected_head_sha": "abc123"},
+            "blank card": {"impl_card_id": " "}, "bad workstream": {"workstream": "../x"},
+            "dry_run text": {"dry_run": "yes"}, "short base": {"expected_base_sha": "abc"},
+            "resolutions": {"expected_base_sha": SHA_X, "resolutions": [res]}, "empty resolutions": {"resolutions": []},
+            **{f"legacy {k}": {k: v} for k, v in (("parent_change_id", 5), ("new_base", "main"), ("push", True),
+                                                   ("retarget", False), ("from_branch", "x"), ("old_base_sha", SHA_X),
+                                                   ("verified_head_sha", SHA_X), ("patch", "diff"))},
+        }
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\n2\n"})
+            for name, args in bad.items():
+                with self.subTest(name), mock.patch("factonio.repos.rebase_only.inspect_pr_gate") as gate:
+                    out = fx.call(**args)
+                    self.assertIs(out["ok"], False, out)
+                    gate.assert_not_called()
+            self.assertIn("impl_card_id", fx.call(impl_card_id=None)["error"])
+            for stray, needle in (({"impl_card_id": "t_x"}, "only apply with rebase_only"),
+                                  ({"expected_head_sha": SHA_X}, "only apply with rebase_only"),
+                                  ({"resolutions": []}, "resolutions is not accepted")):
+                with self.subTest(outside_mode=stray), mock.patch("factonio.entrypoints.agent_tools.restack_pr") as one:
+                    out = fx.call(rebase_only=False, **stray)
+                    self.assertIs(out["ok"], False)
+                    self.assertIn(needle, out["error"])
+                    one.assert_not_called()
+            self.assertEqual((fx.origin_ref(BRANCH), _rows("rebase_change"), fx.gh.calls), (fx.head, [], []))
+
+    def test_a_head_outside_the_lineage_is_refused_whatever_its_patch_id_or_label(self):
+        with fixture() as fx:
+            main = fx.trunk({"b.txt": "b\nnew\n"})
+            _git(fx.seed, "checkout", "-q", "-B", "manual", main)
+            clean = _commit(fx.seed, {"a.txt": _lines(l5="feature line 5")}, "feature 0")  # identical patch-id
+            dirty = _commit(fx.seed, {"a.txt": _lines(l5="feature line 5", l15="sneaky")}, "rebase only, honest")
+            for head in (clean, dirty):
+                with self.subTest(head=head):
+                    fx.push_branch(head)
+                    for expected in (fx.head, head):
+                        self.assert_refused(fx, fx.call(expected_head_sha=expected), "ordinary Retry", head=head)
+
+    def test_every_conflict_stops_before_push_and_no_driver_or_choice_resolves_it(self):
+        cases = {
+            "content": ([_lines(l5="feature 5")], {"a.txt": _lines(l5="trunk 5")}),
+            "drivers": ([_lines(l5="feature 5")], {"a.txt": _lines(l5="trunk 5"),
+                                                   ".gitattributes": "a.txt merge=union\n*.txt merge=mine\n"}),
+            "modify/delete": ([_lines(l5="feature 5")], {"a.txt": None}),
+        }
+        for name, (feature, files) in cases.items():
+            with self.subTest(name), fixture(feature=feature) as fx:
+                _git(fx.local, "config", "merge.mine.driver", "cp %B %A")  # would silently keep one side
+                _git(fx.local, "config", "rerere.enabled", "true")
+                if files.get("a.txt") is None:
+                    _git(fx.seed, "checkout", "-q", "main")
+                    _git(fx.seed, "rm", "-q", "a.txt")
+                    _commit(fx.seed, {}, "drop a")
+                    _git(fx.seed, "push", "-q", "origin", "main")
+                else:
+                    fx.trunk(files)
+                for args in ({}, {"dry_run": True}):
+                    out = fx.call(**args)
+                    self.assert_refused(fx, out, "ordinary Build Retry")
+                    self.assertEqual((out["conflict"], out["conflicts"]),
+                                     (True, [{"commit_sha": fx.head, "path": "a.txt"}]))
+                choice = fx.call(expected_base_sha=out["base_sha"],
+                                 resolutions=[{"commit_sha": fx.head, "path": "a.txt", "choice": "change"}])
+                self.assertEqual((choice["ok"], fx.origin_ref(BRANCH)), (False, fx.head))
+                self.assertIn("resolutions is not accepted", choice["error"])
+
+    def test_stale_pins_refuse_and_preserve_newer_work(self):
+        with fixture() as fx:
+            main = fx.trunk({"b.txt": "b\nfirst\n"})
+            preview = fx.call(dry_run=True)
+            self.assertEqual((preview["ok"], preview["base_sha"]), (True, main))
+            newer = fx.trunk({"b.txt": "b\nlater\n"})
+            moved = fx.call(expected_base_sha=main)
+            self.assert_refused(fx, moved, "base moved")
+            self.assertEqual(moved["base_sha"], newer)
+            _git(fx.seed, "checkout", "-q", fx.head)
+            work = _commit(fx.seed, {"c.txt": "newer work\n"}, "newer work")
+            fx.push_branch(work)
+            self.assert_refused(fx, fx.call(), "not its proven head", head=work)
+
+    def test_binding_and_change_shape_refusals_send_nothing(self):
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\n1\n"})
+            self.assert_refused(fx, fx.call(impl_card_id=fx.build(ws="acme-other")), "not a Card of Workstream")
+            self.assert_refused(fx, fx.call(impl_card_id=fx.build(pr=8)), "recorded Change #8")
+            fx.builds.append(fx.build())
+            for attr, value, needle in (("base", "feat/parent", "stacked Changes"), ("state", "CLOSED", "OPEN Change"),
+                                        ("cross", None, "fork"), ("cross", True, "fork")):
+                with self.subTest(attr=attr, value=value):
+                    setattr(fx.gh, attr, value)
+                    self.assert_refused(fx, fx.call(), needle)
+                    fx.gh.state, fx.gh.base, fx.gh.cross = "OPEN", "main", False
+            superseded = fx.builds[-1]
+            fx.builds.append(fx.build(status="running"))
+            for card, needle in ((superseded, "not the newest Build"), (fx.builds[-1], "not done")):
+                self.assert_refused(fx, fx.call(impl_card_id=card), needle)
+
+    def test_only_the_newest_completed_runs_own_change_handoff_authorizes_an_update(self):
+        url = f"https://github.com/{REPO}/pull/{PR}"
+        cases = {"unreadable": ("{bad json", "cannot be read"), "array": ("[7]", "cannot be read"),
+                 "empty": ("{}", "handed off nothing"), "missing": (None, "handed off nothing"),
+                 "other_repo": ({"repo": "evil/other"}, "no numbered Change"),
+                 "other_repo_same_change": ({"repo": "evil/other", "pr_number": PR}, "another one"),
+                 "other_change": ({"repo": REPO, "pr_number": 8}, "recorded Change #8"),
+                 "other_url": ({"repo": REPO, "pr_number": PR, "published_pr": "https://github.com/evil/other/pull/7"},
+                               "forge host"),
+                 "other_host": ({"repo": REPO, "pr_number": PR, "published_pr": f"https://ghe.example.com/{REPO}/pull/7"},
+                                "forge host"),
+                 "gitlab_url": ({"repo": REPO, "pr_number": PR, "pr_url": f"https://gitlab.com/{REPO}/-/merge_requests/7"},
+                                "forge host"),
+                 "stale_head": ({"repo": REPO, "pr_number": PR, "head_sha": SHA_X}, "not its proven head")}
+        for label, (meta, needle) in cases.items():
+            with self.subTest(label), fixture() as fx:
+                fx.trunk({"b.txt": "b\nnew\n"})
+                _latest_run(fx, json.dumps({"head_sha": fx.head, **meta}) if isinstance(meta, dict) else meta)
+                self.assert_refused(fx, fx.call(), needle)
+        with fixture() as fx:  # the agreeing control, with every identity field present, is sent
+            fx.trunk({"b.txt": "b\nnew\n"})
+            _latest_run(fx, json.dumps({"repo": REPO, "pr_number": PR, "head_sha": fx.head, "branch": BRANCH,
+                                        "published_pr": url, "pr_url": url + "/"}))
+            self.assertEqual(fx.call()["pushed"], True)
+
+    def test_a_published_local_build_is_refused_even_with_a_matching_active_publication(self):
+        from factonio import trail
+        from factonio.orchestrator import spawn_build_card
+
+        for how in ("metadata", "stamp"):
+            with self.subTest(how), fixture() as fx:
+                fx.trunk({"b.txt": "b\nnew\n"})
+                local = {"repo": REPO, "branch": BRANCH, "head_sha": fx.head, "base_branch": "main"}
+                if how == "stamp":  # a stamped local Build whose later handoff even names the Change
+                    local = {**local, "pr_number": PR}
+                    with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+                        conn.execute("UPDATE tasks SET body = replace(body, '- Unit: `u1`', ?) WHERE id = ?", (
+                            f"- Unit: `u1`\n- Local branch target: `{BRANCH}` (base=`main`, head=`{fx.head}`)",
+                            fx.builds[-1]))
+                _latest_run(fx, json.dumps(local))
+                trail.record_transition("publish_change", workstream=WS, repo_slug=SLUG, phase="gate",
+                                        result="published", evidence={"repo": REPO, "change_id": PR, "branch": BRANCH,
+                                                                      "head_sha": fx.head})
+                before = _state()
+                self.assert_refused(fx, fx.call(), "never makes a local Build eligible")
+                self.assertEqual((_state(), _resume_head(fx.builds[-1])), (before, fx.head))
+                self.assertTrue(spawn_build_card(REPO, WS, "Rebase", "Rebase the Change", unit="u1")["task_id"])
+
+    def test_unsupported_histories_and_generated_overlap_are_refused(self):
+        with fixture() as fx:
+            gen = fx.trunk({".gitattributes": "gen.txt linguist-generated=true\n", "gen.txt": LINES})
+            _git(fx.seed, "checkout", "-q", "-B", "gen", gen)
+            head = _commit(fx.seed, {"gen.txt": _lines(l3="change gen")}, "regenerate")
+            fx.push_branch(head)
+            fx.builds.append(fx.build(head=head))
+            fx.trunk({"gen.txt": _lines(l18="trunk gen")})  # a clean text merge of generated output
+            self.assert_refused(fx, fx.call(expected_head_sha=head), "only an ordinary Build Retry", head=head)
+            _git(fx.seed, "checkout", "-q", "-B", "side", gen)
+            side = _commit(fx.seed, {"s.txt": "s\n"}, "side")
+            _git(fx.seed, "checkout", "-q", head)
+            _git(fx.seed, "merge", "-q", "--no-ff", "-m", "merge side", side)
+            merged = _git(fx.seed, "rev-parse", "HEAD")
+            fx.push_branch(merged)
+            fx.builds.append(fx.build(head=merged))
+            self.assert_refused(fx, fx.call(expected_head_sha=merged), "linear", head=merged)
+
+    def test_pause_and_unknown_state_refuse_before_any_forge_call(self):
+        from factonio import trail
+        from factonio.orchestrator.pause_actions import pause_workstream
+
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\np\n"})
+            self.assertTrue(pause_workstream(WS)["ok"])
+            out = fx.call()
+            self.assertEqual((out["ok"], out.get("refused"), out["pushed"], fx.gh.calls), (False, True, False, []))
+            trail.trail_db_path().write_bytes(b"not a sqlite database")
+            out = fx.call()
+            self.assertEqual((out["ok"], out["blocked_by"], fx.gh.calls), (False, "state_unknown", []))
+            self.assertEqual(fx.origin_ref(BRANCH), fx.head)
+
+    def test_a_failed_lease_sends_nothing_and_records_nothing(self):
+        from factonio.repos import rebase_only as shell
+
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\nl\n"})
+            _git(fx.seed, "checkout", "-q", fx.head)
+            racer = _commit(fx.seed, {"r.txt": "race\n"}, "race")
+            real = shell.run_git
+
+            def racing(args: list[str], **kw: Any) -> Any:
+                if "push" in args[:2]:
+                    fx.push_branch(racer)
+                return real(args, **kw)
+
+            with mock.patch.object(shell, "run_git", racing):
+                self.assert_refused(fx, fx.call(), "nothing was sent or recorded", head=racer)
+
+    def test_divergent_push_destination_refuses_before_write(self):
+        configs = {"pushurl": [("remote", "set-url", "--push", "origin", "{other}")],
+                   "two": [("config", "--add", "remote.origin.pushurl", "{origin}"),
+                           ("config", "--add", "remote.origin.pushurl", "{other}")],
+                   "mirror": [("config", "remote.origin.mirror", "true")]}
+        for name, commands in configs.items():
+            with self.subTest(name), fixture() as fx:
+                other = fx.home / "other.git"
+                _git(fx.home, "init", "-q", "--bare", "-b", "main", str(other))
+                fx.trunk({"b.txt": "b\nmoved\n"})
+                for cmd in commands:
+                    _git(fx.local, *(c.format(other=other, origin=fx.origin) for c in cmd))
+                self.assert_refused(fx, fx.call(), "nothing was sent")
+                self.assertEqual(_git(other, "for-each-ref"), "")
+        with fixture() as fx:  # a rewrite where the push runs (the operator's global config)
+            other = fx.home / "other.git"
+            _git(fx.home, "init", "-q", "--bare", "-b", "main", str(other))
+            fx.trunk({"b.txt": "b\nmoved\n"})
+            gitconfig = fx.home / "rewrite.gitconfig"
+            gitconfig.write_text(f'[url "{other}"]\n\tpushInsteadOf = {fx.origin}\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(gitconfig)}):
+                self.assert_refused(fx, fx.call(), "nothing was sent")
+            self.assertEqual(_git(other, "for-each-ref"), "")
+
+    def test_push_errors_timeouts_and_failed_readback_never_claim_a_send_or_disclose_the_destination(self):
+        from factonio.repos import rebase_only as shell
+
+        url = f"https://x-access-token:{SECRET}@github.com/{REPO}.git"
+
+        def failing(outcome: Any) -> Any:
+            real = shell.run_git
+
+            def run(args: list[str], **kw: Any) -> Any:
+                if "push" not in args[:2]:
+                    return real(args, **kw)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return subprocess.CompletedProcess([*args, url], 128, "", f"fatal: unable to access '{url}': 403")
+            return run
+
+        for name, outcome, pushed in (("rejected", None, False),
+                                      ("timeout", subprocess.TimeoutExpired(["git", "push", url], 180), None),
+                                      ("spawn", OSError(f"cannot run git push {url}"), None)):
+            with self.subTest(name), fixture() as fx:
+                fx.trunk({"b.txt": "b\nmoved\n"})
+                with mock.patch.object(shell, "run_git", failing(outcome)):
+                    out = fx.call()
+                self.assertEqual((out["ok"], out["pushed"], out.get("reconcile_required", False)),
+                                 (False, pushed, pushed is None), out)
+                self.assertNotIn(SECRET, json.dumps(out))
+                self.assertNotIn(str(fx.origin), json.dumps(out))
+                self.assertEqual((fx.origin_ref(BRANCH), _rows("rebase_change")), (fx.head, []))
+        with fixture() as fx:  # the push lands but the registered Change never shows it: unknown, not a send
+            fx.trunk({"b.txt": "b\nmoved\n"})
+            fx.gh.frozen = fx.head
+            out = fx.call()
+            self.assertEqual((out["ok"], out["pushed"], out["reconcile_required"]), (False, None, True), out)
+            self.assertNotEqual(fx.origin_ref(BRANCH), fx.head)
+            self.assertEqual((_rows("rebase_change"), out.get("verify_handoff")), ([], None))
+
+
+class TestVerification(unittest.TestCase):
+    """The Trail decision, idempotency, previews, reserved provenance, resume lineage and fresh Verify."""
+
+    def setUp(self) -> None:
+        _isolate_tempdir(self)
+
+    def test_preview_sends_nothing_and_predicts_the_sent_head_exactly(self):
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\nq\n"})
+            refs = _git(fx.local, "for-each-ref")
+            preview = fx.call(dry_run=True)
+            self.assertEqual((preview["ok"], preview["pushed"], preview["dry_run"], preview.get("verify_handoff")),
+                             (True, False, True, None), preview)
+            self.assertEqual((fx.origin_ref(BRANCH), _rows("rebase_change"), _git(fx.local, "for-each-ref")),
+                             (fx.head, [], refs))
+            self.assertEqual(_git(fx.local, "worktree", "list", "--porcelain").count("worktree "), 1)
+            sent = fx.call()
+            self.assertEqual(sent["new_head_sha"], preview["new_head_sha"])
+
+    def test_one_system_decision_links_the_update_and_repeats_never_send_again(self):
+        from factonio.projections import taxonomy
+        from factonio.verification import rebase_only as core
+
+        with fixture() as fx:
+            main = fx.trunk({"b.txt": "b\nr\n"})
+            res = fx.call(card_id="t_orch")
+            row = _rows("rebase_change")[0]
+            self.assertEqual((row["result"], row["phase"], row["workstream"], row["card_id"], res["trail_decision_id"]),
+                             ("reverify_required", "gate", WS, "t_orch", row["id"]))
+            ev = row["evidence"]
+            self.assertEqual({k: ev[k] for k in ("repo", "change_id", "unit", "build_card_id", "head_branch",
+                                                 "old_head_sha", "new_head_sha", "base_branch", "base_sha",
+                                                 "merge_base", "proof", "pushed", "verdict_continuous",
+                                                 "reverify_required")},
+                             {"repo": REPO, "change_id": PR, "unit": "u1", "build_card_id": fx.builds[-1],
+                              "head_branch": BRANCH, "old_head_sha": fx.head, "new_head_sha": res["new_head_sha"],
+                              "base_branch": "main", "base_sha": main, "merge_base": fx.init, "proof": "clean_replay",
+                              "pushed": True, "verdict_continuous": False, "reverify_required": True})
+            self.assertEqual((row["id"], core.is_factonio_row(row)), (core.provenance_id(WS, ev), True))
+            self.assertEqual(taxonomy.classify("rebase_change").category, "gate")
+
+            again = fx.call()
+            self.assertEqual((again["ok"], again["pushed"], again["already_applied"]), (False, False, True))
+            current = fx.call(expected_head_sha=res["new_head_sha"])
+            self.assertEqual((current["ok"], current["noop"], current["pushed"], current["verdict_continuous"],
+                              current.get("verify_handoff")), (True, True, False, False, None))
+            self.assertEqual((len(_rows("rebase_change")), fx.origin_ref(BRANCH)), (1, res["new_head_sha"]))
+
+            later = fx.trunk({"b.txt": "b\nr\ns\n"})
+            second = fx.call(expected_head_sha=res["new_head_sha"])  # a proven successor rebases again
+            self.assertEqual((second["ok"], second["base_sha"], len(_rows("rebase_change"))), (True, later, 2))
+
+            log = _tools()["factonio_log_decision"]["handler"]
+            forged = json.loads(log({"decision": "rebase_change", "workstream": WS, "why": "x"}))
+            self.assertIs(forged["ok"], False)
+            self.assertEqual(len(_rows("rebase_change")), 2)
+
+    def test_a_same_named_historical_note_never_extends_lineage_or_any_gate(self):
+        from factonio import trail
+        from factonio.repos import publish_verify
+        from factonio.verification import pause
+
+        with fixture() as fx:
+            main = fx.trunk({"b.txt": "b\nmoved\n"})
+            _git(fx.seed, "checkout", "-q", "-B", "manual", main)
+            manual = _commit(fx.seed, {"a.txt": _lines(l5="feature line 5")}, "feature 0")
+            fx.push_branch(manual)
+            evidence = {"repo": REPO, "change_id": PR, "unit": "u1", "build_card_id": fx.builds[-1],
+                        "head_branch": BRANCH, "old_head_sha": fx.head, "new_head_sha": manual, "base_sha": main,
+                        "pushed": True}
+            note = trail.log_decision("rebase_change", workstream=WS, repo_slug=SLUG, phase="gate",  # pre-reservation
+                                      evidence=evidence, result="reverify_required")
+            out = fx.call(expected_head_sha=manual)
+            self.assertEqual((out["ok"], out["pushed"]), (False, False))
+            self.assertIn("not its proven head", out["error"])
+            self.assertEqual((_resume_head(fx.builds[-1]), fx.origin_ref(BRANCH)), (fx.head, manual))
+            self.assertEqual(pause.forge_operations([note], ""), [])
+            self.assertEqual(publish_verify.rebase_replaced(REPO, PR), frozenset())
+
+    def test_exact_head_verify_and_stale_landing_refusal(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.repos import publish_verify
+
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\nmoved\n"})
+            with connect_closing() as conn:
+                cards = [kb.create_task(conn, title=f"[verify:{kind}] {REPO}#{PR}", body="verify", assignee="factonio",
+                                        tenant=WS, skills=[f"factonio:verify-{kind}"]) for kind in ("code", "behavior")]
+            for card in cards:
+                _complete(card, "pass", repo=REPO, pr_number=PR, head_sha=fx.head)
+            res = fx.call()
+            new = res["new_head_sha"]
+            _git(fx.local, "fetch", "-q", "origin")
+
+            def gate(**kw: Any) -> Optional[str]:
+                return publish_verify.verify_state_refusal(REPO, PR, head_sha=new, cwd=fx.local, base_branch="main",
+                                                           **kw)
+
+            self.assertIn("re-verify", str(gate()))
+            self.assertIn("rebase-only update replaced", str(gate(allow_patch_continuity=True)))
+            with mock.patch.object(publish_verify, "rebase_replaced", return_value=frozenset()):
+                self.assertIsNone(gate(allow_patch_continuity=True))  # the patches really match: only the row refuses
+            with mock.patch.object(publish_verify, "query_decisions_by_name_safe", return_value=None):
+                self.assertIn("cannot be read", str(gate(allow_patch_continuity=True)))
+            with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+                for card in cards:  # each Check's newest run: a fresh pass at the exact new head
+                    conn.execute("INSERT INTO task_runs (task_id, profile, status, outcome, metadata, started_at,"
+                                 " ended_at) VALUES (?, 'factonio', 'done', 'completed', ?, 9999999999, 9999999999)",
+                                 (card, json.dumps({"verdict": "pass", "repo": REPO, "pr_number": PR, "head_sha": new})))
+            self.assertIsNone(gate(allow_patch_continuity=True))  # a fresh Verdict at the exact new head lands
+
+    def test_mixed_sent_updates_resume_at_the_last_link(self):
+        for order in ("maintenance_then_legacy", "legacy_then_maintenance"):
+            with self.subTest(order), fixture() as fx:
+                fx.trunk({"b.txt": "b\nfirst\n"})
+                if order == "maintenance_then_legacy":
+                    first = fx.call()
+                    self.assertTrue(first["ok"], first)
+                    self.assertEqual(_resume_head(fx.builds[-1]), first["new_head_sha"])
+                    fx.trunk({"b.txt": "b\nfirst\nsecond\n"})
+                    last = fx.legacy_restack()
+                    self.assertEqual((last["ok"], last["pushed"]), (True, True), last)
+                else:
+                    first = fx.legacy_restack()
+                    self.assertEqual((first["ok"], first["pushed"]), (True, True), first)
+                    fx.trunk({"b.txt": "b\nfirst\nsecond\n"})
+                    last = fx.call(expected_head_sha=first["new_head_sha"])  # a proven legacy send is in the lineage
+                    self.assertTrue(last["ok"], last)
+                self.assertEqual(_resume_head(fx.builds[-1]), last["new_head_sha"])
+                self.assertEqual(fx.origin_ref(BRANCH), last["new_head_sha"])
+                self.assertFalse(_needs_live(fx))
+
+    def test_ambiguous_mixed_history_requires_reconciliation(self):
+        from factonio import trail
+
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\nfirst\n"})
+            first = fx.call()
+            self.assertTrue(first["ok"], first)
+            trail.record_transition("restack_change", workstream="", repo_slug=SLUG, phase="gate", result="continuous",
+                                    evidence={"change_id": PR, "old_head_sha": fx.head, "new_head_sha": "c" * 40,
+                                              "pushed": True, "dry_run": False})  # a second send from the old head
+            head, why = _resolve(fx.builds[-1])
+            self.assertEqual(head, None)
+            self.assertIn("does not continue the proven chain", str(why))
+            out = fx.call(expected_head_sha=first["new_head_sha"])
+            self.assertIn("ambiguous", out["error"])
+            self.assertEqual((out["pushed"], len(_rows("rebase_change"))), (False, 1))
+
+    def test_resume_and_pause_reports_target_the_sent_head(self):
+        from factonio.orchestrator import pause_resume
+        from factonio.verification import pause
+
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\nz\n"})
+            res = fx.call()
+            facts = [f for f in pause_resume._restacks(REPO, WS) if f.get("decision") == "rebase_change"]
+            self.assertEqual([(f["pr_number"], f["head_sha"], f["evidence"]["build_card_id"], f["evidence"]["unit"],
+                               f["evidence"]["old_head_sha"]) for f in facts],
+                             [(PR, res["new_head_sha"], fx.builds[-1], "u1", fx.head)])
+            self.assertEqual(_resume_head(fx.builds[-1]), res["new_head_sha"])
+            ops = pause.forge_operations(_rows("rebase_change"), "")
+            self.assertEqual([(o["kind"], o["head_sha"]) for o in ops], [("rebase_change", res["new_head_sha"])])
+
+    def test_a_later_build_supersedes_earlier_maintenance_whatever_the_timestamps(self):
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\nnew\n"})
+            first = fx.call()
+            self.assertTrue(first["ok"], first)
+            _git(fx.seed, "fetch", "-q", "origin", BRANCH)
+            _git(fx.seed, "checkout", "-q", first["new_head_sha"])
+            fixed = _commit(fx.seed, {"fix.txt": "real fix\n"}, "budgeted fix")
+            fx.push_branch(fixed)
+            fx.builds.append(fx.build(head=fixed))
+            row_ts = _rows("rebase_change")[0]["ts"]
+            for completed_at in (None, "equal", 1, 9999999999):
+                with self.subTest(completed_at=completed_at):
+                    self.assertEqual(_resume_head(fx.builds[-1], completed_at=completed_at, equal_to=row_ts), fixed)
+            fx.trunk({"b.txt": "b\nnew\nmore\n"})
+            second = fx.call(expected_head_sha=fixed)  # maintenance of the later Build still advances its head
+            self.assertTrue(second["ok"], second)
+            self.assertEqual(_resume_head(fx.builds[-1], completed_at=None), second["new_head_sha"])
+            self.assertEqual(_resume_head(fx.builds[0]), first["new_head_sha"])  # each Build keeps its own chain
+
+    def test_pure_core_lineage_destination_and_send_outcomes(self):
+        from factonio.verification import rebase_only as core
+
+        ident, repos = {"repo": REPO, "change_id": PR, "unit": "u1", "build_card_id": "t_b"}, frozenset({REPO})
+        b, c, d = "b" * 40, "c" * 40, "d" * 40
+
+        def own(old: str, new: str, **extra: Any) -> dict[str, Any]:
+            ev = {"repo": "Acme/Sample", "change_id": PR, "unit": "u1", "build_card_id": "t_b", "old_head_sha": old,
+                  "new_head_sha": new, "pushed": True, **extra}
+            return {"decision": "rebase_change", "result": "reverify_required", "workstream": WS, "evidence": ev,
+                    "id": core.provenance_id(WS, ev)}
+
+        def legacy(old: str, new: str, **extra: Any) -> dict[str, Any]:
+            return {"decision": "restack_change", "result": "continuous", "repo_slug": REPO, "evidence": {
+                "change_id": PR, "old_head_sha": old, "new_head_sha": new, "pushed": True, "dry_run": False, **extra}}
+
+        ignored = [{**own(SHA_X, d), "id": "d_000000000000"}, {**own(SHA_X, d), "result": "refused"},
+                   own(SHA_X, d, build_card_id="t_other"), legacy(SHA_X, d, dry_run=True), legacy(SHA_X, d, pushed=False),
+                   legacy(d, c)]  # forged, unsent, another Build, previews and a pre-history send
+        self.assertEqual(core.sent_lineage(SHA_X, ignored, ident, repos), ([SHA_X], None))
+        for rows in ([own(SHA_X, b), legacy(b, c)], [legacy(SHA_X, b), own(b, c)], [own(SHA_X, b), own(b, c), own(b, c)]):
+            self.assertEqual(core.sent_lineage(SHA_X, [*ignored, *rows], ident, repos), ([SHA_X, b, c], None))
+        for rows in ([own(SHA_X, b), legacy(SHA_X, c)], [own(SHA_X, b), legacy(d, c)], [own(d, b)]):
+            self.assertIsNotNone(core.sent_lineage(SHA_X, rows, ident, repos)[1])
+        self.assertEqual(core.replaced_heads([*ignored, own(SHA_X, b)], frozenset({"acme/sample"}), PR),
+                         frozenset({SHA_X}))
+        self.assertEqual(core.head_refusal(SHA_X, b, [SHA_X, b])[1], True)
+        self.assertEqual(core.head_refusal(d, b, [SHA_X, b])[1], False)
+        self.assertIsNone(core.head_refusal(b, b, [SHA_X, b]))
+
+        ok = {"mirror": False, "rewritten": False, "registered": True}
+        self.assertIsNone(core.destination_refusal(["u"], **ok))
+        for urls, kw in ((["u"], {"mirror": True}), ([], {}), (["u", "v"], {}), (["u"], {"rewritten": True}),
+                         (["u"], {"registered": False})):
+            self.assertIsNotNone(core.destination_refusal(urls, **{**ok, **kw}))
+        new = "e" * 40
+        self.assertEqual([core.confirmed_send(p, r, new) for p, r in (
+            (True, new), (False, new), (None, new), (False, SHA_X), (True, SHA_X), (None, SHA_X), (False, None),
+            (True, None))], [True, True, True, False, None, None, None, None])
+
+        raw = (b"tree " + b"1" * 40 + b"\nparent " + b"2" * 40 + b"\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0000\n"
+               b"encoding ISO-8859-1\ngpgsig -----BEGIN PGP SIGNATURE-----\n sig line\n -----END PGP SIGNATURE-----\n\nmsg\n")
+        self.assertEqual(core.commit_object(raw, "3" * 40, "4" * 40),
+                         b"tree " + b"3" * 40 + b"\nparent " + b"4" * 40 + b"\nauthor A <a@x> 1 +0000\n"
+                         b"committer C <c@x> 2 +0000\nencoding ISO-8859-1\n\nmsg\n")
+        self.assertIsNone(core.commit_object(b"garbage", "3" * 40, "4" * 40))
+
+    def test_push_destination_identity_names_the_registered_repository_on_its_host(self):
+        from factonio.config.config import get_repo
+        from factonio.repos.rebase_only import names_registered_repo
+
+        with fixture() as fx:
+            entry = get_repo(REPO)
+            for url, expected in ((f"https://github.com/{REPO}.git", True), (f"git@github.com:{REPO}.git", True),
+                                  ("https://github.com/Acme/Sample", True), (f"ssh://git@github.com/{REPO}.git", True),
+                                  ("https://github.com/acme/other.git", False),
+                                  (f"https://ghe.example.com/{REPO}.git", False), (str(fx.origin), False),
+                                  (f"file://{fx.origin}", False), ("", False)):
+                with self.subTest(url):
+                    self.assertIs(names_registered_repo(entry, url), expected)
+
+    def test_pure_core_binds_only_the_recorded_change(self):
+        from factonio.verification import rebase_only as core
+
+        repos, url = frozenset({"acme/sample", "acme-sample"}), f"https://github.com/Acme/Sample/pull/{PR}"
+        urls = frozenset({f"https://github.com/acme/sample/pull/{PR}"})
+
+        def bind(handoff: Optional[dict[str, Any]], local: bool = False
+                 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
+            return core.recorded_change(handoff, repos=repos, change_urls=urls, change_id=PR, local_stamp=local)
+
+        recorded = {"repo": REPO, "pr_number": PR, "head_sha": SHA_X.upper()}
+        self.assertEqual(bind({**recorded, "branch": BRANCH}), (None, SHA_X, BRANCH))
+        self.assertEqual(bind({**recorded, "repo": "ACME-sample"}), (None, SHA_X, None))
+        self.assertEqual(bind({**recorded, "published_pr": url, "pr_url": url + "/"}), (None, SHA_X, None))
+        self.assertEqual(bind({"pr_number": PR, "published_pr": url, "head_sha": SHA_X}), (None, SHA_X, None))
+        refusals = {
+            "cannot be read": [None], "handed off nothing": [{}],
+            "never makes a local Build eligible": [{"repo": REPO, "branch": BRANCH, "head_sha": SHA_X},
+                                                   {"repo": REPO, "head_sha": SHA_X, "published_pr": url}],
+            f"the Build recorded Change #8, not #{PR}": [{**recorded, "pr_number": 8}],
+            f"the Build recorded Change '7', not #{PR}": [{**recorded, "pr_number": "7"}],
+            "the Build recorded Change True": [{**recorded, "pr_number": True}],
+            "names no repository or another one": [
+                {**recorded, "repo": "evil/fork"}, {**recorded, "repo": " "}, {**recorded, "repo": None},
+                {"pr_number": PR, "head_sha": SHA_X}, {**recorded, "repo": "evil/fork", "published_pr": url}],
+            "on its forge host": [{**recorded, "published_pr": f"https://github.com/evil/other/pull/{PR}"},
+                                  {**recorded, "published_pr": "https://github.com/acme/sample/pull/8"},
+                                  {**recorded, "published_pr": f"https://ghe.example.com/acme/sample/pull/{PR}"},
+                                  {**recorded, "pr_url": "not a url"}, {**recorded, "pr_url": None}],
+            "branch is not a branch name": [{**recorded, "branch": 3}, {**recorded, "branch": " "}],
+            "records no full head SHA": [{**recorded, "head_sha": "abc123"}, {**recorded, "head_sha": None}],
+        }
+        for message, cases in refusals.items():
+            for handoff in cases:
+                with self.subTest(message, handoff=handoff):
+                    error, head, branch = bind(handoff)
+                    self.assertIn(message, str(error))
+                    self.assertEqual((head, branch), (None, None))
+        error, head, _ = bind(recorded, local=True)  # a stamped local Build is never eligible
+        self.assertEqual((head, "never makes a local Build eligible" in str(error)), (None, True))
+
+    def test_tool_schema_and_routing_keep_the_legacy_contract(self):
+        tools = _tools()
+        schema = tools["factonio_restack_change"]["schema"]["parameters"]["properties"]
+        self.assertEqual(schema["rebase_only"]["type"], "boolean")
+        self.assertNotIn("resolutions", schema)
+        handler = tools["factonio_restack_change"]["handler"]
+        with mock.patch("factonio.entrypoints.agent_tools.restack_pr", return_value={"ok": True}) as one, \
+                mock.patch("factonio.entrypoints.agent_tools.rebase_only_change", return_value={"ok": True}) as mode:
+            handler({"repo": REPO, "change_id": PR, "workstream": WS})
+            handler({"repo": REPO, "change_id": PR, "workstream": WS, "rebase_only": False})
+            self.assertEqual((one.call_count, mode.call_count), (2, 0))
+            args = {"repo": REPO, "change_id": PR, "workstream": WS, "rebase_only": True, "card_id": "t_o"}
+            handler(args)
+        self.assertEqual(mode.call_args.args, (args,))
+        self.assertEqual(mode.call_args.kwargs["card_id"], "t_o")
+
+
+def _needs_live(fx: Fx) -> bool:
+    from factonio.foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
+    from factonio.orchestrator import pause_resume
+    from factonio.verification import pause
+
+    _, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=WS)
+    task = next(t for t in tasks if t["id"] == fx.builds[-1])
+    build = pause_resume._build_fact(task, runs[fx.builds[-1]], REPO)
+    return pause.needs_live_head(build, {"restacks": pause_resume._restacks(REPO, WS), "landed": []})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -323,7 +323,11 @@ RESTACK_CHANGE_DESCRIPTION = (
     "Restack a stacked Change (or every open child of a parent Change) onto its new base after the parent lands: "
     "rebases in a throwaway worktree with `git rebase --onto`, pushes with --force-with-lease, retargets it on "
     "its forge (GitHub PR / GitLab MR), and reports `verdict_continuous` by comparing `git patch-id --stable` "
-    "before/after."
+    "before/after. With `rebase_only: true` it instead cleanly replays one tracked, open, unstacked Change onto the "
+    "current tip of its own base without a Build (no Retry spent): pass `repo`, `change_id`, `workstream`, "
+    "`impl_card_id` (the Unit's newest done Build, whose own handoff names this Change) and `expected_head_sha`. A "
+    "conflict or anything unprovable is refused (`ok: false`, nothing sent) and goes through a Build Retry. A sent "
+    "update records `rebase_change`, never carries a Verdict and returns a `verify_handoff` for fresh Verify."
 )
 
 
@@ -341,10 +345,17 @@ RESTACK_CHANGE_PARAMETERS: dict[str, Any] = {
         "verified_head_sha": {"type": "string", "description": "HEAD the existing verdict was given on."},
         "push": {"type": "boolean", "default": True, "description": "Force-with-lease push the rebased head."},
         "retarget": {"type": "boolean", "default": True, "description": "Retarget the Change base on its forge."},
-        "dry_run": {"type": "boolean", "default": False, "description": "Refused when true, before anything runs: restack has no dry run (it fetches and may rebuild "
+        "dry_run": {"type": "boolean", "default": False, "description": "With rebase_only: preview, no push. Otherwise "
+                    "refused when true, before anything runs: restack has no dry run (it fetches and may rebuild "
                     "generated files); use push=false and retarget=false."},
-        "workstream": {"type": "string", "description": "Workstream for the Decision Trail."},
+        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (required with rebase_only)."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail."},
+        "rebase_only": {"type": "boolean", "default": False, "description": "Update one unstacked Change onto its "
+                        "base tip without a Build; only the rebase_only fields below (plus dry_run, card_id) apply."},
+        "impl_card_id": {"type": "string", "description": "rebase_only: the Unit's newest done Build Card."},
+        "expected_head_sha": {"type": "string", "description": "rebase_only: full SHA the Change head must be now."},
+        "expected_base_sha": {"type": "string",
+                              "description": "rebase_only: optional full SHA the base must still be (stale guard)."},
     },
     "required": ["repo"],
 }

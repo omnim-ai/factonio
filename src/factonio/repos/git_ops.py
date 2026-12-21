@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ..foundation.git_cli import (
     MANAGED_WORKTREES_DIR,
@@ -239,16 +239,35 @@ def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str]
         diff_args = ["diff", rev]
     else:
         diff_args = ["show", "--format=", "--patch", rev]
-    diff = _facade._run_git([*diff_args, "--"], cwd=cwd, timeout=120)
+
+    def run(args: list[str], data: Any) -> subprocess.CompletedProcess:
+        extra = {} if data is None else {"input_text": data}
+        return _facade._run_git(args, cwd=cwd, timeout=120, **extra)
+
+    return stable_patch_id(run, [*diff_args, "--"])
+
+
+def stable_patch_id(run: Callable[[list[str], Any], subprocess.CompletedProcess], diff_args: list[str]
+                    ) -> Optional[str]:
+    """The one patch-id pipeline: ``run(diff_args, None)``, then its non-empty output through ``git patch-id
+    --stable`` (``run(args, diff output)``), returning the first token; ``None`` for an empty diff. ``run`` picks
+    the repository and environment (text or bytes out); ``RuntimeError`` names a failed git step."""
+    diff = run(diff_args, None)
     if diff.returncode != 0:
-        raise RuntimeError(git_err(diff, diff_args[0]))
-    if not diff.stdout.strip():
+        raise RuntimeError(f"git {diff_args[0]} failed: {_detail(diff)}")
+    if not diff.stdout or not diff.stdout.strip():
         return None
-    pid = _facade._run_git(["patch-id", "--stable"], cwd=cwd, input_text=diff.stdout, timeout=120)
+    pid = run(["patch-id", "--stable"], diff.stdout)
     if pid.returncode != 0:
-        raise RuntimeError(git_err(pid, "patch-id"))
-    tokens = pid.stdout.split()
+        raise RuntimeError(f"git patch-id failed: {_detail(pid)}")
+    out = pid.stdout.decode("utf-8", "replace") if isinstance(pid.stdout, bytes) else str(pid.stdout or "")
+    tokens = out.split()
     return tokens[0] if tokens else None
+
+
+def _detail(proc: subprocess.CompletedProcess) -> str:
+    raw = proc.stderr or proc.stdout or f"exit {proc.returncode}"
+    return (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)).strip()
 
 
 def _resolve_commit(cwd: Path, rev: str) -> str:
@@ -344,7 +363,7 @@ def parse_check_attr_z(stdout: bytes) -> Optional[set[bytes]]:
     return generated
 
 
-def _isolated_attr_env(home: str, objects_dir: str) -> dict[str, str]:
+def isolated_attr_env(home: str, objects_dir: str) -> dict[str, str]:
     """Environment for a `git check-attr` that reads no config or attribute file outside the source tree.
 
     Drops every inherited ``GIT_*`` variable and ``XDG_CONFIG_HOME``, points ``HOME`` at an empty directory,
@@ -389,7 +408,7 @@ def _check_attr_isolated(commit: str, objects_dir: str, stdin: bytes) -> Optiona
              "-c", f"core.attributesFile={os.devnull}", "check-attr", f"--source={commit}", "--stdin", "-z",
              "linguist-generated", "--"],
             cwd=tmp, input_text=stdin, timeout=60, text=False, capture_errors=True,
-            env=_isolated_attr_env(tmp, objects_dir),
+            env=isolated_attr_env(tmp, objects_dir),
         )
     if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
         return None

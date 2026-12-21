@@ -33,11 +33,13 @@ from ..orchestrator import define_guardrails, spawn_build_card
 from ..orchestrator.design_decision import design_choice, record_design_decision
 from ..orchestrator.retry_limit import OWNER_SURFACES, RetryLimitReached
 from ..repos import inspect_change_gate, inspect_stack_gate, land_change, publish_pr, restack_pr, restack_stack
+from ..repos.rebase_only import rebase_only_change
 from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
 from ..foundation.vocabulary import contains_holdout_reference, scrub_public
 from ..trail import log_decision
 from ..evals.barrier_argv import FORGE_CLI_READ_ONLY
 from ..verification.pause import forge_write_intent
+from ..verification.rebase_only import rebase_only_requested
 from .agent_tools_common import json_err, json_ok, passthrough, present, strict_int, ToolSpec
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
@@ -738,6 +740,8 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
 
 def _tool_restack(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     trail = _trail_context(args)
+    if rebase_only_requested(args):
+        return rebase_only_change(args, card_id=trail["card_id"] or None, actor=trail["actor"])
     common = {
         "new_base": args.get("new_base") or None,
         "old_base_sha": args.get("old_base_sha") or None,
