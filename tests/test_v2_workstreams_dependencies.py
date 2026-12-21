@@ -622,14 +622,18 @@ def _stacked(stamp: Optional[str] = "acme/sample#7", *, parent_card: bool = True
     """Registered ``acme/sample`` (``forge``) and Workstream ``ws-st``: Build ``parent`` of Change #7 (unless
     ``parent_card`` is false) and the child Build of Change #8 stamped ``stamp`` (finished, no Verify; ``waiting``: a
     todo Build whose Kanban parent is the running parent Build). With a ``retry_stamp`` (``None``: unstamped) the
-    stamped Build is rejected and a later Retry Build carries that stamp."""
+    stamped Build is rejected and a later Retry Build carries that stamp. No read kicks a forge refresh: its
+    wall-clock fail-closed snapshot would replace the observation a test controls, mid-read."""
+    from unittest import mock
+
     from hermes_cli.kanban_db_connect import connect_closing
 
     from factonio.repos import add_repo
     from tests._env import isolated_hermes_home
 
     ws.memo.clear()
-    with isolated_hermes_home(stores=True) as home:
+    with isolated_hermes_home(stores=True) as home, \
+            mock.patch("factonio.repos.kick_gate_refresh_if_due", return_value=None):
         repo = home / "dev" / "sample"
         (repo / ".git").mkdir(parents=True)
         add_repo("acme/sample", local_path=str(repo), clone=False, inspect_remote=False,
@@ -917,6 +921,20 @@ class TestStackParentRetry1(unittest.TestCase):
                     self.assertNotIn(stamp, response.text)
                 want = "stack_parent" if stamp == "acme/sample#7" else "verify_not_started"
                 self.assertEqual(_stack_reads(client)[0]["kind"], want)  # shape-checked before serving
+
+    def test_stack_parent_reads_after_an_expanded_cards_fetch_never_race_a_forge_refresh(self):
+        # CI's race made deterministic: `GET /cards?workstream=` kicks a background Merge Gate refresh of #7, whose
+        # observation (STACK_T0 + 60) is stale at the wall clock; landing it before the reads must change nothing.
+        from factonio.trail.gate_snapshots import read_gate_snapshot
+        from tests._env import _join_gate_refresher
+
+        with _stacked() as (_, client):
+            _observe()
+            before = read_gate_snapshot("acme-sample", 7)
+            self.assertEqual(client.get(f"{API}/cards", params={"workstream": "ws-st"}).status_code, 200)
+            _join_gate_refresher()
+            self.assertEqual(read_gate_snapshot("acme-sample", 7), before)
+            self.assertEqual(_stack_reads(client)[0]["kind"], "stack_parent")
 
 
 def _set_run_meta(home: Path, number: int, task_id: Optional[str] = None, **extra: Any) -> None:
