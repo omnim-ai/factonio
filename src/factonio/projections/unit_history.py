@@ -285,7 +285,7 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     check Cards over every round (never Panel lanes, specialists or new rounds); ``limit`` is the effective
     ``max_retries`` (``None`` when unknown), never a round count."""
     plan = unit_plan(unit)
-    found = unit.get("round_receipts") or attribute(plan, facts.evidence.receipts)
+    found = unit["round_receipts"] if "round_receipts" in unit else attribute(plan, facts.evidence.receipts)
     prior = [[earlier_runs(facts.runs.get(str(c.get("id")), ()), c.get("status")) for c in rnd.cards] for rnd in plan]
     cards = [[{"superseded": str(c.get("id")) in rnd.superseded, "earlier_runs": before}
               for c, before in zip(rnd.cards, row, strict=True)] for rnd, row in zip(plan, prior, strict=True)]

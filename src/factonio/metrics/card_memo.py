@@ -7,9 +7,11 @@ workstream snapshots and the coverage cards. The memo is a plain dict owned by o
 
 from __future__ import annotations
 
+import sqlite3
 from functools import partial
 from typing import Any, Callable, Iterable, Mapping, Optional, Pattern
 
+from ..foundation.kanban_links import ParentLoader, board_card_parents, known_parents, load_card_parents
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
 from ..verification.panel import (card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode,
                                   required_reviewer,
@@ -130,3 +132,23 @@ def remember_cards(rows: list[dict[str, Any]], runs_by_task: dict[str, list[dict
 def known_cards(memo: Optional[CardMemo]) -> KnownCards:
     """Every card `remember_cards` recorded in this read, keyed by task id."""
     return {key[1]: value for key, value in (memo or {}).items() if key[0] == "card"}
+
+
+_PARENTS = "parents"  # `CardMemo` kind: a Card's Kanban parents, read strictly in this request's transaction
+
+
+def page_parents(conn: sqlite3.Connection, ids: list[Any], memo: Optional[CardMemo]) -> dict[str, list[str]]:
+    """The page's Kanban parents (`board_card_parents`), remembered for the snapshot read of the same transaction;
+    an unreadable link relation reads leniently (`load_card_parents`) and is remembered for nothing."""
+    try:
+        parents = board_card_parents(conn, ids)
+    except sqlite3.Error:
+        return load_card_parents(conn, ids)
+    if memo is not None:
+        memo.update({(_PARENTS, str(i)): parents.get(str(i), []) for i in ids})
+    return parents
+
+
+def memo_parents(memo: Optional[CardMemo]) -> ParentLoader:
+    """A `kanban_links.attach_card_parents` loader that reads only the Cards whose parents ``memo`` lacks."""
+    return known_parents({key[1]: value for key, value in (memo or {}).items() if key[0] == _PARENTS})

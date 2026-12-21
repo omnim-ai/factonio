@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from ...foundation.validators import FULL_SHA_RE
-from ...verification.rounds import BUILTIN_CHECKS as BUILTIN_CHECKS, active_checks, superseded_ids
+from ...verification.rounds import BUILTIN_CHECKS as BUILTIN_CHECKS, active_checks, round_windows, superseded_ids
 from .core import Card, low_text, norm_phase, positive_int, repo_key, ts_seconds
 
 Target = tuple[str, str, Any]  # (canonical repo key, target_mode, pr_number | branch)
@@ -125,6 +125,17 @@ def _round_target_base(kind: str, number: Optional[int], branch: Optional[str], 
     return target, base
 
 
+def _own_change(sources: Sequence[Card]) -> Optional[tuple[str, Optional[int], Optional[str]]]:
+    """``(kind, number, branch)`` of the one Change a round's ``sources`` name, else ``None``."""
+    named = {(kind, value) for card in sources for kind, field, key in (("pr", "pr", "number"),
+                                                                        ("local", "local_target", "branch"))
+             if isinstance(ref := card.get(field), Mapping) and isinstance(value := ref.get(key), (int, str)) and value}
+    if len(named) != 1:
+        return None
+    [(kind, value)] = named
+    return (kind, positive_int(value), None) if kind == "pr" else (kind, None, str(value))
+
+
 class RoundPlan(NamedTuple):
     cards: tuple[Card, ...]  # the round in `unit_rounds` order, Build first
     build: Optional[Card]
@@ -149,6 +160,8 @@ def round_plan(kind: str, number: Optional[int], branch: Optional[str], rounds: 
         ran = run_heads.get(str(build.get("id")), frozenset()) if build is not None else frozenset()
         governing = set().union(*(card_target_heads(c) for c in sources))
         target, base = _round_target_base(kind, number, branch, sources)
+        if target is None and (own := _own_change(sources)) is not None:  # a round on the Unit's earlier Change
+            target, base = _round_target_base(*own, sources)
         out.append(RoundPlan(tuple(rnd), build, _start(build), target,
                              frozenset(ran.union(*(card_target_heads(c) for c in rnd))), frozenset(governing | ran),
                              governing.pop() if len(governing) == 1 else None, superseded_ids(rnd), active, base))
@@ -163,23 +176,35 @@ class RoundReceipts(NamedTuple):
     earlier: tuple[Mapping[str, Any], ...]  # the distinct executions it replaced, oldest first
 
 
-def _windows(plans: Sequence[RoundPlan]) -> tuple[list[float], list[int]]:
-    """The known Build starts ascending and the round each opens (a later known start closes the window)."""
-    known = sorted((p.start, i) for i, p in enumerate(plans) if p.start is not None)
-    return [s for s, _ in known], [i for _, i in known]
+Claims = Mapping[Target, Sequence[tuple[float, str]]]  # each target's Build round starts (ascending) and Unit keys
 
 
-def _bucket(plans: Sequence[RoundPlan], index: ReceiptIndex) -> list[list[Mapping[str, Any]]]:
-    """Each round's recorded receipts in trail order: of its target, inside its window, at one of its heads."""
-    starts, owner = _windows(plans)
+def target_claims(units: Mapping[str, Sequence[RoundPlan]]) -> dict[Target, list[tuple[float, str]]]:
+    """Every Unit's (by key) round starts per target, ascending: a Workstream receipt of a target shared by several
+    Units belongs only to the Unit whose Build on it started last before the receipt (`attribute`)."""
+    out: dict[Target, list[tuple[float, str]]] = {}
+    for key, plans in units.items():
+        for plan in plans:
+            if plan.target is not None and plan.start is not None:
+                out.setdefault(plan.target, []).append((plan.start, key))
+    for starts in out.values():
+        starts.sort()
+    return out
+
+
+def _bucket(plans: Sequence[RoundPlan], index: ReceiptIndex, claimed: Callable[[Target, float], bool]
+            ) -> list[list[Mapping[str, Any]]]:
+    """Each round's recorded receipts in trail order: of its target, inside its window (`round_windows`, the charge's
+    one placement), at one of its heads, and not ``claimed`` by another Unit's later Build on that target."""
+    window = round_windows([p.start for p in plans])
     out: list[list[Mapping[str, Any]]] = [[] for _ in plans]
     for target in {p.target for p in plans if p.target is not None and p.start is not None}:
         for receipt in index.recorded.get(target, ()):
             at = ts_seconds(receipt.get("ts"))
-            slot = bisect_right(starts, at) - 1 if at is not None else -1
-            plan = plans[owner[slot]] if slot >= 0 else None
-            if plan is not None and plan.target == target and str(receipt.get("head_sha") or "").lower() in plan.heads:
-                out[owner[slot]].append(receipt)
+            slot = window(at)
+            if slot is not None and at is not None and plans[slot].target == target \
+                    and str(receipt.get("head_sha") or "").lower() in plans[slot].heads and not claimed(target, at):
+                out[slot].append(receipt)
     return out
 
 
@@ -194,12 +219,20 @@ def _live(plan: RoundPlan, index: ReceiptIndex) -> Optional[tuple[float, Mapping
     return best
 
 
-def attribute(plans: Sequence[RoundPlan], index: ReceiptIndex) -> tuple[RoundReceipts, ...]:
+def attribute(plans: Sequence[RoundPlan], index: ReceiptIndex, claims: Optional[Claims] = None, own: str = ""
+              ) -> tuple[RoundReceipts, ...]:
     """Each round's `RoundReceipts`: its newest recorded receipt at its governing head and every distinct one before
     it in trail order; the current round's live run at that head replaces that recording (and every one recorded no
-    later than its start) when it started no earlier, like `merge_live_gates`."""
+    later than its start) when it started no earlier, like `merge_live_gates`. With the Workstream's ``claims``
+    (`target_claims`), a receipt after another Unit's newer Build on the same target is that Unit's, never ``own``'s."""
+    def claimed(target: Target, at: float) -> bool:
+        starts = (claims or {}).get(target, ())
+        slot = bisect_right(starts, (at, "\uffff")) - 1
+        return slot >= 0 and starts[slot][1] != own
+
     out = []
-    for i, (plan, found) in enumerate(zip(plans, _bucket(plans, index), strict=True)):
+    for i, (plan, found) in enumerate(zip(plans, _bucket(plans, index, claimed if claims else lambda t, a: False),
+                                          strict=True)):
         at = max((j for j, r in enumerate(found) if plan.head and str(r.get("head_sha")).lower() == plan.head),
                  default=None)
         live = _live(plan, index) if i == len(plans) - 1 else None

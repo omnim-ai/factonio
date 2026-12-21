@@ -96,7 +96,8 @@ class TestReviewRejectionRetirement(unittest.TestCase):
                 self.assertEqual(view[0]["needs_you_count"], 0)
                 [unit] = [u for u in view[0]["units"] if u["key"] == KEY7]
                 self.assertEqual([a["kind"] for a in unit["actions"] if a["kind"] == "countersign"], [])
-                self.assertEqual(len(unit["rounds"]), 1)  # history stays
+                self.assertEqual([[c["id"] for c in rnd["cards"]] for rnd in unit["rounds"]],
+                                 [["t_b", "t_vc", "t_vb"], ["t_r"]])  # history stays; the newer Build is its round 2
 
     def test_a_new_change_retires_the_old_one_and_its_own_rejection_prompts_only_for_its_round(self):
         gates = [_gate(7), _gate(8, HEAD8)]
@@ -110,9 +111,11 @@ class TestReviewRejectionRetirement(unittest.TestCase):
         self.assertEqual(_rejections(view), {})  # the new review passed: the old rejection stays retired
         self.assertEqual([i["kind"] for i in inbox.workstream_items(view) if i["needs_you"]], ["land_change"])
         running = _view([*_rejected(), *new, _retry(at=T0 + 200)], gates)
-        self.assertEqual({k: i["lane"] for k, i in _rejections(running).items()},
-                         {KEY7: "handled", "pr:acme/api#8": "handled"})
-        self.assertEqual(_sign(_rejections(running)[KEY7])["disabled_reason"], "Retry 2 of 3 is running")
+        self.assertEqual({k: i["lane"] for k, i in _rejections(running).items()}, {"pr:acme/api#8": "handled"})
+        self.assertEqual(_sign(_rejections(running)["pr:acme/api#8"])["disabled_reason"], "Retry 2 of 3 is running")
+        [unit] = running[0]["units"]  # one stamped Unit: both Changes' rounds, then the repair
+        self.assertEqual((len(unit["rounds"]), unit["retry_summary"]["rounds"], unit["retry_summary"]["used"]),
+                         (3, ["fail", "fail", "running"], 2))
 
     def test_other_units_and_unrelated_or_older_builds_stay_independent(self):
         other = _rejected(unit="u2", number=9, at=T0 + 50, prefix="t_o")
@@ -149,7 +152,7 @@ class TestReviewRejectionRetirement(unittest.TestCase):
 
     def test_missing_unregistered_or_conflicting_repository_identity_never_retires(self):
         foreign_child = {**_retry(cid="t_r2", at=T0 + 101), "parents": ["t_r"], "repo_stamp": "acme/other"}
-        cases = {"unstamped": [_retry(repo_stamp=None)], "unregistered": [_retry(repo_stamp="acme/ghost")],
+        cases = {"unstamped finish": [_retry("done", repo_stamp=None)], "unregistered": [_retry(repo_stamp="acme/ghost")],
                  "foreign child alone": [foreign_child], "conflicting rejection": [_retry()]}
         for name, extra in cases.items():
             with self.subTest(name):
@@ -158,6 +161,9 @@ class TestReviewRejectionRetirement(unittest.TestCase):
                     cards = [*cards[:2], {**cards[2], "repo_stamp": "acme/other"}]
                 [item] = _rejections(_view([*cards, *extra])).values()
                 self.assertEqual((item["lane"], _sign(item)["enabled"]), ("needs_you", True))
+        # A repair naming no Repository is its stamp's (d_705c6b4dc0fc): it holds the countersign only while it waits.
+        item = _rejections(_view([*_rejected(), _retry(repo_stamp=None)]))[KEY7]
+        self.assert_handled(item, "Retry 1 of 3 is running")
         item = _rejections(_view([*_rejected(), _retry(), foreign_child]))[KEY7]  # a sibling vetoes nothing
         self.assertEqual((item["lane"], _sign(item)["enabled"]), ("handled", False))
 
@@ -239,9 +245,9 @@ class TestSpecialistRejectionRetirement(unittest.TestCase):
         view = _view([*passed, _roster(T0 + 200, "t_sp2"), _retry("done"), _retry(at=T0 + 300, cid="t_r3")],
                      specialist_reviews=_review_facts(T0 + 200, "d_r2", "t_sp2"))
         item = _rejections(view, "specialist_rejection")[KEY7]
-        # t_r recorded no head: its round's specialist result cannot be bound to it, so t_r3 is no charged Retry
+        # t_r recorded no head: no pass can be bound to replace its round's rejection, so it stands and t_r3 is charged
         self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["disabled_reason"]),
-                         ("handled", "A follow-up Build is running"))
+                         ("handled", "Retry 2 of 3 is running"))
 
 
 class TestSameSecondBoardOrder(unittest.TestCase):

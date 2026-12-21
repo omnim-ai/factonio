@@ -85,11 +85,9 @@ from .workstream_grains import (
     spec_inputs,
     stat_token as _stat_token,
 )
+from .unit_fold import fold_units
 from .workstream_units import (
-    Attempt,
-    activity_rank,
-    Card,
-    Policy,
+    Attempt, activity_rank, Card, Policy,
     UNIT_STAGES,
     WorkstreamFacts,
     card_attempts,
@@ -121,6 +119,7 @@ from .workstream_units import (
     workstream_title,
 )
 from .workstream_actions import (
+    charged_reason,
     design_actions,
     land_block_reason as land_block_reason,
     max_rounds as max_rounds,
@@ -340,7 +339,7 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
                  rounds: Optional[Sequence[Sequence[Card]]] = None, *,
                  countersigns: Optional[Any] = None, retry: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """The served detail of one Unit row whose ``merged`` is already its `lifecycle_unit` resolution."""
-    if (change := change_view(unit, facts)) is None and unit["merged"]:
+    if (change := change_view(unit.get("change_row", unit), facts)) is None and unit["merged"]:
         unit = {**unit, "merged": False}  # no servable Change to rest it on: never claim merged (fail closed)
     gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
     rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
@@ -367,7 +366,8 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         "specialist_review": unit["specialist_review"], "retry_summary": history.retry_summary,
     }
     detail = retry_limit.apply(detail, retry, facts.attempts, facts.cards)
-    return {**detail, "activity": unit_activity(detail), "status_line": status_line(detail)}
+    return {**detail, "activity": unit_activity(detail),  # a queued or running charged repair: the Inbox's sentence
+            "status_line": charged_reason(unit["cards"], facts, rounds, detail["state"]) or status_line(detail)}
 
 
 def block_message(card: Card, blocks: Mapping[str, Any], roots: Sequence[str] = ()) -> Optional[ServedLines]:
@@ -442,12 +442,13 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
                                                    arenas=facts.arenas)
     rounds, retired = unit_round_facts(units, facts)  # one retirement decision: both countersigns, counts, items
     reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts, retired)} for u in units]  # holds land
+    unit_rows, rounds = fold_units([{**u, "merged_prs": summary["merged_prs"], "actions": unit_actions(
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r, retired)}
+        for u, r in zip(reviewed, rounds, strict=True)], rounds, facts)  # one served Unit per stamp
     views = retry_limit.unit_views(facts.retry, facts.workstream, facts.cards, facts.attempts, facts.host_roots)
     retry = [retry_limit.view_of(views, u["cards"], lifecycle_unit(u, facts)["merged"] or change_lifecycle(
-        u, facts.meta.get("change_gates")) == "closed") for u in reviewed]
-    unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": [*unit_actions(
-        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r, retired), *(v["actions"] if v else ())]}
-        for u, r, v in zip(reviewed, rounds, retry, strict=True)]
+        u, facts.meta.get("change_gates")) == "closed") for u in unit_rows]
+    unit_rows = [{**u, "actions": [*u["actions"], *v["actions"]]} if v else u for u, v in zip(unit_rows, retry, strict=True)]
     closed = summary["closed"] is True
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
@@ -741,7 +742,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
     humans = ledger.human_counts_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
-        ws) or {}, policies) for ws in names})
+        ws) or {}, policies) for ws in names}, {str(c["id"]): c["parents"] for s in snapshots.values()
+                                                for c in s.get("cards") or () if "parents" in c})
     out = {}
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -752,8 +754,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq), budgets.get(ws, metrics.UNKNOWN_BUDGETS))
         if facts is not None:
             facts, done = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
-                                                   repos=sorted(_card_repos(facts.cards)),
-                                                   index=index)
+                                                   repos=sorted(_card_repos(facts.cards)), index=index)
             if reviewed is not None:
                 reviewed[ws] = done
             out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0]))

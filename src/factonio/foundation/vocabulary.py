@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Optional
@@ -264,6 +264,24 @@ def normalize_card_phase(phase: Any) -> str:
     if key not in CARD_PHASES:
         raise ValueError(f"unknown phase {phase!r}; expected one of {', '.join(CARD_PHASES)}")
     return key
+
+
+def group_rows_by_workstream(names: Iterable[str], rows: Iterable[Mapping[str, Any]]) -> dict[str, list[Any]]:
+    """``rows`` (decoded, in order) bucketed by their ``workstream``: every requested name present (``[]`` when it has
+    none), a row of another name under its own. The one Workstream grouping of Decision Trail rows."""
+    out: dict[str, list[Any]] = {str(n): [] for n in names}
+    for row in rows:
+        out.setdefault(str(row.get("workstream")), []).append(row)
+    return out
+
+
+def norm_phase(card: Mapping[str, Any]) -> Any:
+    """``card["phase"]`` folded onto its canonical key by `normalize_card_phase` (legacy spellings included); the raw
+    value when it names no phase. The one Card-phase reading of Retry charges and Workstream summaries."""
+    try:
+        return normalize_card_phase(card.get("phase"))
+    except ValueError:
+        return card.get("phase")
 
 
 # Phases `normalize_card_phase` maps to themselves (already stripped, lowercase and unaliased).

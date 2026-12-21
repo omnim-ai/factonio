@@ -1385,7 +1385,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "workstream_pause_resume", "workstream_pause_forge", "intervention_resume_environment",
               "archived_workstream_creation", "archived_workstream_admission",
               "findings_ledger", "verify_reports", "retry_limit", "quick_retry_decision", "round_charge",
-              "round_charge_evidence", "round_charge_readers", "non_code_findings", "design_decision_wake",
+              "round_charge_evidence", "round_charge_readers", "round_charge_allowance", "non_code_findings", "design_decision_wake",
               "design_decision_continuation", "design_decision_driver"),
     **_domain("plugin", "plugin_registration", "handoff_rediscovery", "plugin_load_deadline"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy", "suite_isolation",

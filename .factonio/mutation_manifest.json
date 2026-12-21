@@ -11,7 +11,7 @@
     {"path": "src/factonio/foundation/registries.py", "tests": ["tests.test_mutation_hardening_reports", "tests.test_mutation_hardening", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/foundation/validators.py", "tests": ["tests.test_mutation_hardening", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/foundation/vocabulary.py", "tests": ["tests.test_mutation_hardening"]},
-    {"path": "src/factonio/verification/panel.py", "tests": ["tests.test_round_charge", "tests.test_round_charge_evidence", "tests.test_mutation_hardening", "tests.test_findings_ledger"]},
+    {"path": "src/factonio/verification/panel.py", "tests": ["tests.test_round_charge", "tests.test_round_charge_evidence", "tests.test_round_charge_allowance", "tests.test_mutation_hardening", "tests.test_findings_ledger"]},
     {"path": "src/factonio/verification/formal.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "src/factonio/verification/formal_parts/contracts.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "src/factonio/verification/panel_parts/stamps.py", "tests": ["tests.test_mutation_hardening"]},

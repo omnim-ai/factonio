@@ -17,15 +17,16 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.metrics.kpi import unit_executions  # noqa: E402
-from factonio.verification import retry_assessment as ra  # noqa: E402
 from factonio.verification.panel import check_unit_retry_budget, summarize_unit_retries  # noqa: E402
 
 WS = "acme-svc-rounds"
 SHA1, SHA2, SHA3 = "1" * 40, "2" * 40, "3" * 40
-DECISION = "d_0123456789ab"
 SKILLS = {"build": "factonio:build", "code": "factonio:verify-code", "behavior": "factonio:verify-behavior",
           "specialist": "factonio:verify-specialist"}
 SPECIALIST = "- Specialist reviewer: `sec` (role=`{role}`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
+REPO = "acme/svc"
+PINS = f"- Pull Request: `{REPO}#1`\n- Expected HEAD SHA: `{SHA1}`\n"  # a Verify Card's trusted target (PR 1, SHA1)
+AT = {"repo": REPO, "pr_number": 1, "head_sha": SHA1}  # what a bound check run records
 
 
 def card(cid: str, kind: str, at: float, *, unit: str = "u1", status: str = "done", header: str = "",
@@ -42,13 +43,15 @@ def run(start: float, end: Optional[float], outcome: Optional[str] = "completed"
 
 
 def specialist(start: float, end: float, verdict: str, head: str = SHA1) -> dict[str, Any]:
-    """A required specialist `sec`'s well-formed completed result at ``head`` (`land_gate` validity)."""
-    return run(start, end, verdict=verdict, reviewer_id="sec", head_sha=head, reason="checked", findings=[])
+    """A required specialist `sec`'s well-formed completed result at ``head`` (`land_gate` validity), bound to PR 1."""
+    return run(start, end, verdict=verdict, reviewer_id="sec", reason="checked", findings=[], **{**AT, "head_sha": head})
 
 
-def receipt(rid: str, at: float, status: str, head: str = SHA1, unit: Optional[str] = "u1") -> dict[str, Any]:
-    return {"id": rid, "decision": "mechanical_verify", "workstream": WS, "card_id": "", "ts": at,
-            "evidence": {"status": status, "head_sha": head, "unit": unit}}
+def receipt(rid: str, at: float, status: str, head: str = SHA1, unit: Optional[str] = "u1", card_id: str = ""
+            ) -> dict[str, Any]:
+    return {"id": rid, "decision": "mechanical_verify", "workstream": WS, "card_id": card_id, "repo_slug": "acme-svc",
+            "ts": at, "evidence": {"status": status, "head_sha": head, "unit": unit, "target_mode": "pr",
+                                   "pr_number": 1, "repo": REPO}}
 
 
 # The supplied history: one Build, four review handoffs, three owner waits, four worker crashes and its current run.
@@ -66,8 +69,9 @@ def seeded_reject(card_id: str, created: float, **kw: Any) -> dict[str, Any]:
 
 def rejected_round(build: str = "b1", at: float = 0, head: str = SHA1) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """A Build at ``head`` and a Code Check rejecting it."""
-    cards = [card(build, "build", at), card(f"{build}-code", "code", at + 10, parents=[build])]
-    return cards, {build: [run(at + 1, at + 5, head_sha=head)], f"{build}-code": [run(at + 11, at + 15, verdict="reject")]}
+    cards = [card(build, "build", at), card(f"{build}-code", "code", at + 10, parents=[build], header=PINS)]
+    return cards, {build: [run(at + 1, at + 5, head_sha=head)],
+                   f"{build}-code": [run(at + 11, at + 15, verdict="reject", **AT)]}
 
 
 def entry(cards: list[dict[str, Any]], runs: dict[str, Any], limit: int = 5, **kw: Any) -> dict[str, Any]:
@@ -90,10 +94,10 @@ class TestRoundChargeUseCases(unittest.TestCase):
 
     def test_a_rejection_replaced_by_a_pass_before_the_next_build_spends_nothing_and_stays_history(self):
         cards, runs = rejected_round()
-        cards += [card("b1-code2", "code", 20, parents=["b1"]), card("b2", "build", 100)]
-        runs["b1-code2"] = [run(21, 25, verdict="pass")]
+        cards += [card("b1-code2", "code", 20, parents=["b1"], header=PINS), card("b2", "build", 100)]
+        runs["b1-code2"] = [run(21, 25, verdict="pass", **AT)]  # bound to b1, PR 1 and SHA1 like the rejection
         self.assertEqual((entry(cards, runs)["retries"], entry(cards, runs)["charged_ids"]), (0, []))
-        self.assertEqual(runs["b1-code"][0]["metadata"], json.dumps({"verdict": "reject"}))  # the rejection stays
+        self.assertEqual(json.loads(runs["b1-code"][0]["metadata"])["verdict"], "reject")  # the rejection stays
 
     def test_at_the_limit_another_qualifying_retry_is_refused_once_rejected_again(self):
         cards, runs = rejected_round()
@@ -143,35 +147,38 @@ class TestRoundChargeGoverningRejection(unittest.TestCase):
         self.assertEqual(self._charged(late, runs), 0)
 
     def test_an_earlier_panel_lane_or_replaced_check_never_governs(self):
-        lane = "- Verification panel: `vp_{p}` (rigor=`high`, vendor=`{v}`, model=`m`)\n"
-        cards = [card("b1", "build", 0), card("l1", "code", 10, header=lane.format(p="a", v="openai")),
-                 card("l2", "code", 11, header=lane.format(p="a", v="anthropic")),
-                 card("l3", "code", 20, header=lane.format(p="b", v="openai")),
-                 card("l4", "code", 21, header=lane.format(p="b", v="anthropic"))]
-        runs = {"b1": [run(1, 2)], "l1": [run(12, 13, verdict="reject")], "l2": [run(12, 13, verdict="pass")],
-                "l3": [run(22, 23, verdict="pass")], "l4": [run(22, 23, verdict="pass")]}
+        lane = PINS + "- Verification panel: `vp_{p}` (rigor=`high`, vendor=`{v}`, model=`m`)\n"
+        cards = [card("b1", "build", 0), *(card(f"l{i}", "code", at, header=lane.format(p=p, v=v), parents=["b1"])
+                                           for i, at, p, v in ((1, 10, "a", "openai"), (2, 11, "a", "anthropic"),
+                                                               (3, 20, "b", "openai"), (4, 21, "b", "anthropic")))]
+        runs = {"b1": [run(1, 2)], "l1": [run(12, 13, verdict="reject", **AT)], "l2": [run(12, 13, verdict="pass", **AT)],
+                "l3": [run(22, 23, verdict="pass", **AT)], "l4": [run(22, 23, verdict="pass", **AT)]}
         self.assertEqual(self._charged(cards, runs), 0)
-        self.assertEqual(self._charged(cards, {**runs, "l4": [run(22, 23, verdict="reject")]}), 1)
+        self.assertEqual(self._charged(cards, {**runs, "l4": [run(22, 23, verdict="reject", **AT)]}), 1)
 
     def test_only_a_required_specialists_newest_rejection_governs(self):
         base, built = [card("b1", "build", 0)], {"b1": [run(1, 2, head_sha=SHA1)]}
         for role, want in (("required", 1), ("advisory", 0)):
             with self.subTest(role=role):
-                sec = card("s1", "specialist", 10, header=SPECIALIST.format(role=role))
+                sec = card("s1", "specialist", 10, header=PINS + SPECIALIST.format(role=role), parents=["b1"])
                 self.assertEqual(self._charged([*base, sec], {**built, "s1": [specialist(11, 12, "reject")]}), want)
-        old, new = (card(i, "specialist", at, header=SPECIALIST.format(role="required")) for i, at in (("s1", 10),
-                                                                                                         ("s2", 20)))
+        old, new = (card(i, "specialist", at, header=PINS + SPECIALIST.format(role="required"), parents=["b1"])
+                    for i, at in (("s1", 10), ("s2", 20)))
         runs = {**built, "s1": [specialist(11, 12, "reject")], "s2": [specialist(21, 22, "pass")]}
         self.assertEqual(self._charged([*base, old, new], runs), 0)
 
     def test_a_failed_governing_receipt_charges_only_inside_its_rounds_window(self):
         cards, runs = [card("b1", "build", 0)], {"b1": [run(1, 5, head_sha=SHA1)]}
         self.assertEqual(self._charged(cards, runs, [receipt("d1", 9, "fail")]), 1)
-        self.assertEqual(self._charged(cards, runs, [receipt("d1", 9, "fail"), receipt("d2", 50, "pass")]), 0)
+        self.assertEqual(self._charged(cards, runs, [receipt("d1", 9, "fail", card_id="b1"),
+                                                     receipt("d2", 50, "pass", card_id="b1")]), 0)
+        for receipts in ([receipt("d1", 9, "fail"), receipt("d2", 50, "pass")],  # unbound: never clears
+                         [receipt("d1", 9, "fail", head=SHA3)],  # a failure stands whatever head it names
+                         [receipt("d1", 9, "fail"), {**receipt("d2", 50, "pending"), "supersedes_id": "d1"}]):
+            with self.subTest(receipts=receipts):
+                self.assertEqual(self._charged(cards, runs, receipts), 1)
         for receipts in ([receipt("d1", 9, "pending")], [receipt("d1", 120, "fail")],
-                         [receipt("d1", 9, "fail", head=SHA3)], [receipt("d1", 9, "fail", unit="u2")],
-                         [{**receipt("d1", 9, "fail"), "workstream": "other"}],
-                         [receipt("d1", 9, "fail"), {**receipt("d2", 50, "pending"), "supersedes_id": "d1"}],
+                         [receipt("d1", 9, "fail", unit="u2")], [{**receipt("d1", 9, "fail"), "workstream": "other"}],
                          [{**receipt("d1", 9, "fail"), "ts": None}]):
             with self.subTest(receipts=receipts):
                 self.assertEqual(self._charged(cards, runs, receipts), 0)
@@ -223,12 +230,12 @@ class TestRoundChargeEdges(unittest.TestCase):
         from factonio.verification.panel import next_retry_number
 
         cards, runs = rejected_round()
-        self.assertEqual(next_retry_number([], {}, (), workstream=WS, unit="u1", at=50), 0)
-        self.assertEqual(next_retry_number(cards[:1], runs, (), workstream=WS, unit="u1", at=50), 0)  # no check seen
+        self.assertIsNone(next_retry_number([], {}, (), workstream=WS, unit="u1", at=50))
+        self.assertIsNone(next_retry_number(cards[:1], runs, (), workstream=WS, unit="u1", at=50))  # no check seen
         self.assertEqual(next_retry_number(cards, runs, (), workstream=WS, unit="u1", at=50), 1)
-        self.assertEqual(next_retry_number(cards, runs, (), workstream=WS, unit="u2", at=50), 0)
+        self.assertIsNone(next_retry_number(cards, runs, (), workstream=WS, unit="u2", at=50))
         passed = {**runs, "b1-code": [run(11, 15, verdict="pass")]}
-        self.assertEqual(next_retry_number(cards, passed, (), workstream=WS, unit="u1", at=50), 0)
+        self.assertIsNone(next_retry_number(cards, passed, (), workstream=WS, unit="u1", at=50))
 
 
 class TestRoundChargeProperties(unittest.TestCase):
@@ -259,22 +266,6 @@ class TestRoundChargeProperties(unittest.TestCase):
         runs["c1"] = [run(6, 7, "crashed"), run(8, 9)]
         builds = [c for c in cards + clean if "build" in c["title"]]
         self.assertEqual(sorted(unit_executions(builds, runs, (cards + clean, runs, []))), [1, 2])
-
-
-class TestRoundChargeFreshAllowance(unittest.TestCase):
-    def test_a_fresh_allowance_budgets_only_its_stamped_builds_after_the_first(self):
-        stamp = ra.retry_decision_stamp_line(DECISION)
-        cards, runs = rejected_round()
-        more, extra = rejected_round("b2", 100, SHA2)
-        runs.update(extra)
-        cards += [card("b2", "build", 100, header=stamp), more[1]]
-        builds = [c for c in cards if "build" in c["title"]]
-        self.assertEqual(ra.parse_retry_decision_stamp(builds[1]["body"]), DECISION)
-        self.assertEqual(ra._fresh_budget(builds, (cards, runs, []), 1, DECISION), (True, ""))  # b2: the fresh slot
-        third = card("b3", "build", 200, header=stamp)
-        ok, why = ra._fresh_budget([*builds, third], ([*cards, third], runs, []), 1, DECISION)
-        self.assertEqual((ok, "1 of 1 retries used" in why), (False, True))  # b3 spent the one fresh Retry
-        self.assertEqual(ra._fresh_budget([*builds, third], ([*cards, third], runs, []), 2, DECISION), (True, ""))
 
 
 class TestRoundChargeStoredReaders(unittest.TestCase):

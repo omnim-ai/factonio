@@ -157,6 +157,13 @@ class TestRetrySummary(unittest.TestCase):
         # An inconclusive round is no rejection: the Build after it spends nothing.
         cards[3] = {**cards[3], "verdict": "inconclusive"}
         self.assertEqual(_unit(cards)["retry_summary"]["used"], 4)
+        # Mixed rounds keep their own marks in order; only the Builds after the two rejections are charged.
+        mixed = ("inconclusive", "reject", "inconclusive", "reject", "inconclusive")
+        for i, verdict in enumerate(mixed):
+            cards[2 * i + 1] = {**cards[2 * i + 1], "verdict": verdict}
+        summary = _unit(cards)["retry_summary"]
+        self.assertEqual(summary["rounds"], ["warn", "fail", "warn", "fail", "warn", "pending"])
+        self.assertEqual(summary["used"], 2)
 
     def test_superseded_standard_checks_count_once_and_parallel_panel_lanes_never_do(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),

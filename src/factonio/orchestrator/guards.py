@@ -10,7 +10,8 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.kanban_links import query_linked_cards
+from ..foundation.store_kanban import current_board, open_kanban_ro, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
@@ -26,6 +27,7 @@ from ..verification.findings_ledger import (
     build_findings_ledger, has_build_card, open_non_code_only, render_findings_ledger, unfinished_verify_cards,
 )
 from ..verification.retry_assessment import PROMISE_APPROVAL_DECISION, AmendmentStamps, promise_approved
+from ..verification.rounds import SPAWN_VERIFY
 from .common import facade
 
 
@@ -92,7 +94,7 @@ def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[P
                      ) -> tuple[dict[str, Any], list[dict[str, Any]], Mapping[str, Any]]:
     """``(closure status, workstream tasks, runs_by_task)`` strictly read-only; ``ok: False`` on an unreadable DB."""
     db_path = resolve_kanban_db_path(board)
-    status, tasks, runs = query_workstream_cards(db_path, workstream=workstream)
+    status, tasks, runs = query_linked_cards(db_path, workstream)
     if status == "unreadable":
         return {"ok": False, "workstream": workstream, "closed": False, "closed_reason": None,
                 "error": f"kanban.db at {db_path} is unreadable; workstream closure cannot be determined"}, [], {}
@@ -152,14 +154,23 @@ def unit_label(unit: Optional[str]) -> str:
 def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
     """The Workstream's Mechanical Verification receipts in Decision Trail append order (oldest first, whatever their
     ``ts``); ``ValueError`` when `trail.db` is unreadable."""
+    return [r for r in charge_rows(workstream) if r.get("decision") != SPAWN_VERIFY]
+
+
+def charge_rows(workstream: str) -> list[dict[str, Any]]:
+    """`mechanical_receipts` with the recorded Verify rounds (`rounds.SPAWN_VERIFY`) they interleave with: the Retry
+    round charges' Decision Trail evidence, in append order; ``ValueError`` when `trail.db` is unreadable."""
     try:
-        return query_decisions_in_append_order(MECHANICAL_VERIFY_DECISIONS, workstream=workstream)
+        return query_decisions_in_append_order((*MECHANICAL_VERIFY_DECISIONS, SPAWN_VERIFY), workstream=workstream)
     except (sqlite3.Error, OSError, ValueError):
         raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
 
 
 def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to."""
+    """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to:
+    as read with them (`query_linked_cards`), else from one strict link read."""
+    if tasks and all("parents" in t for t in tasks):
+        return tasks
     try:
         conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
         if conn is None:

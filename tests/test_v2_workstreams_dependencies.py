@@ -182,7 +182,8 @@ class TestDependencyPlan(unittest.TestCase):
     def test_ambiguous_identity_serves_no_plan(self):
         base = _four()
         cases = {
-            "two Units share a slug": base + [_card("t_x", "build", "running", T0 + 4, unit="core", pr=_pr(9))],
+            "two Units share a slug": base + [_card("t_x", "build", "running", T0 + 4, unit="core",
+                                                      pr={**_pr(9), "repo": "acme/other"})],
             "an unstamped Build while a node is unmatched": base + [_card("t_x", "build", "running", T0 + 4)],
         }
         for name, cards in cases.items():

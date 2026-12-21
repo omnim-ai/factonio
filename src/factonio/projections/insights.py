@@ -394,8 +394,8 @@ class PerformanceInputs(NamedTuple):
 
 def _read_trail(workstreams: Iterable[str], receipts: bool
                 ) -> tuple[dict[str, str], ReceiptRows, dict[str, ReceiptRows]]:
-    """Each workstream's newest ``start_workstream`` repo slug, its active Mechanical Verification rows (the Retry
-    round charges' evidence, `trail.receipt_rows_from_trail`) and, with ``receipts``, every Mechanical Verification
+    """Each workstream's newest ``start_workstream`` repo slug, its receipt and Verify round history (the Retry round
+    charges' evidence, `trail.receipt_rows_from_trail`; unreadable: ``sqlite3.Error``) and, with ``receipts``, every Mechanical Verification
     decision row, unparsed, in one read transaction, read strictly: an absent `trail.db` (or one without a
     ``decisions`` table) is empty, any read error on an existing one propagates."""
     names = list(workstreams)
@@ -404,7 +404,9 @@ def _read_trail(workstreams: Iterable[str], receipts: bool
             return {}, [], {}
         with read_snapshot(conn):
             repos = workstream_repos_on_conn(conn, names, fail_closed=True)
-            active = trail.receipt_rows_from_trail(names, conn=conn) or {}
+            active = trail.receipt_rows_from_trail(names, conn=conn)
+            if active is None:  # unreadable charge evidence is unknown: never a first pass, never cached
+                raise sqlite3.OperationalError("trail.db receipt history unreadable")
             rows = conn.execute("SELECT id, ts, repo_slug, "
                                 f"{trail.workstream_column(conn, 'decisions')} AS workstream, card_id, result, evidence_json "
                                 "FROM decisions WHERE decision IN "
@@ -422,7 +424,7 @@ def _admissions(conn: sqlite3.Connection, ids: list[Any]) -> list[dict[str, Any]
 
 
 Board = tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]],
-              Optional[str], RoundHistory]
+              Optional[str], tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]]
 
 
 def _read_board(with_performance: bool) -> Board:
@@ -431,11 +433,11 @@ def _read_board(with_performance: bool) -> Board:
     try:
         with open_kanban() as conn:
             if conn is None or not has_table(conn, "tasks"):
-                return [], [], {}, [], None, ([], {}, [])
+                return [], [], {}, [], None, ([], {})
             generation = board_generation(resolve_kanban_db_path()) if with_performance else None
             with read_snapshot(conn):
                 tasks = metric_tasks(conn, assignee=WORKER_PROFILE, workstream=None, cutoff=None)
-                history = round_history(conn, tasks, WORKER_PROFILE, None)
+                history = round_history(conn, tasks, WORKER_PROFILE)
                 workers = [dict(r) for r in conn.execute(
                     f"SELECT id, title, status, {WORKSTREAM_SELECT}, assignee, skills, created_at, body FROM tasks "
                     "WHERE assignee = ? ORDER BY created_at ASC", (WORKER_PROFILE,))] if with_performance else []
@@ -450,7 +452,7 @@ def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[Performance
     """The quality `Snapshot` and, ``with_performance``, its `PerformanceInputs`: the registry, `kanban.db` and
     `trail.db` are each read once, so both halves come from the same per-store revisions."""
     repos = read_registry()
-    tasks, workers, runs, events, generation, (history_cards, history_runs, _) = _read_board(with_performance)
+    tasks, workers, runs, events, generation, (history_cards, history_runs) = _read_board(with_performance)
     quality_runs = {t["id"]: runs[t["id"]] for t in tasks if t["id"] in runs}
     by_ws = _cards_by_workstream(tasks, quality_runs)
     worker_ws = _cards_by_workstream(workers, runs)

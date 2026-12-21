@@ -13,10 +13,13 @@ from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Union
 
 from ..foundation.validators import normalize_repo
-from ..foundation.vocabulary import RECALL_CATEGORIES, has_holdout_reference, redact_holdout_text
-from .audit import active_receipt_rows, phase_family
+from ..foundation.vocabulary import (
+    RECALL_CATEGORIES, contains_holdout_reference, group_rows_by_workstream, has_holdout_reference, redact_holdout_text,
+)
+from .audit import MECHANICAL_VERIFY_DECISIONS, phase_family, read_rows_ro, wanted_workstreams
 from .store import (
-    facade, query_trail_ro, resolve_db_path, resolve_repo_slug, row_to_dict, row_workstream, workstream_column,
+    facade, query_trail_ro, resolve_db_path, resolve_repo_slug, row_to_dict, row_workstream,
+    workstream_column,
 )
 
 RECALL_DEFAULT_LIMIT = 12
@@ -375,27 +378,29 @@ def recall_decisions(
     }
 
 
+CHARGE_DECISIONS = (*MECHANICAL_VERIFY_DECISIONS, "spawn_verify")  # receipts and the recorded Verify rounds
+_CHARGE_SQL = (f"SELECT d.* FROM decisions d WHERE d.decision IN ({','.join('?' for _ in CHARGE_DECISIONS)}) "
+               "AND d.{{ws}} IN ({wanted}) ORDER BY d.ts, d.rowid")  # superseded ones too
+
+
 def receipt_rows_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None,
                             conn: Optional[sqlite3.Connection] = None) -> Optional[dict[str, list[dict[str, Any]]]]:
-    """Each workstream's Mechanical Verification rows (`row_to_dict`), superseded ones with their ``supersedes_id``
-    included, oldest first: the Retry round charges' receipt history (`verification.rounds.unit_charges`). ``None``
-    when `trail.db` exists but is unreadable (unknown, never empty); an absent store has none. Strictly read-only."""
+    """Each workstream's Mechanical Verification rows and recorded Verify rounds (`row_to_dict`; superseded ones too),
+    oldest first: the Retry round charges' Decision Trail history (`verification.rounds.unit_charges`). ``None`` when
+    `trail.db` exists but is unreadable, a lent ``conn`` fails or its ``decisions`` relation lacks a public column
+    (unknown, never empty); an absent store or relation has none. Strictly read-only."""
     path, workstreams = resolve_db_path(db_path), list(workstreams)
-    if conn is None:
-        if not path.is_file():
-            return {str(t): [] for t in workstreams}
-        try:  # budget-aware like every query path: a held lock under `best_effort` gives up fast
-            with closing(query_trail_ro(path)) as own:
+    try:
+        if conn is None:
+            if not path.is_file():
+                return {str(t): [] for t in workstreams}
+            with closing(query_trail_ro(path)) as own:  # budget-aware: a held lock under `best_effort` gives up fast
                 return receipt_rows_from_trail(workstreams, db_path=path, conn=own)
-        except (sqlite3.Error, OSError):
-            return None
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone():
-        return {str(t): [] for t in workstreams}
-    wanted, rows = active_receipt_rows(workstreams, path, conn, history=True)
-    if rows is None:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone():
+            return {str(t): [] for t in workstreams}
+        wanted = [t for t in wanted_workstreams(workstreams) if not contains_holdout_reference(t)]
+        sql = _CHARGE_SQL.format(wanted=",".join("?" for _ in wanted))
+        rows = read_rows_ro(path, sql, [*CHARGE_DECISIONS, *wanted], conn) if wanted else []
+        return None if rows is None else group_rows_by_workstream(wanted, [row_to_dict(r) for r in rows])
+    except (sqlite3.Error, OSError, IndexError):  # `IndexError`: a row without a public column
         return None
-    out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
-    for row in rows:
-        item = row_to_dict(row)
-        out.setdefault(str(item.get("workstream")), []).append(item)
-    return out

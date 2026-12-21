@@ -42,7 +42,7 @@ from ..verification.retry_assessment import (
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    closure_cards, guard_closed_workstream, ledger_snapshot, linked_cards, mechanical_receipts,
+    charge_rows, closure_cards, guard_closed_workstream, ledger_snapshot, linked_cards, mechanical_receipts,
     restricted_scenario_names, unit_label, workstream_mode,
 )
 
@@ -103,7 +103,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     decided Build carries (`_decision_section`). Must run under `kanban_spawn_lock`.
     """
     limit = resolve_repo_max_retries(repo)
-    linked, receipts = linked_cards(board, tasks), mechanical_receipts(workstream)
+    linked, receipts = linked_cards(board, tasks), charge_rows(workstream)
     entry = unit_retry_entry(linked, runs, receipts, unit, limit)
     builds = unit_builds(tasks, unit)
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
@@ -114,7 +114,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=runs, cards=linked, receipts=receipts, mode=mode,
                               newest_rejected=directed and newest_build_rejected(
-                                  builds, newest_round_verdicts(linked_cards(board, tasks), runs, unit=unit),
+                                  builds, newest_round_verdicts(linked, runs, unit=unit),
                                   unfinished_verify_cards(tasks, unit)))
     if verdict["allowed"]:
         return {"entry": entry, "decision_id": verdict["decision_id"],
@@ -162,6 +162,7 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
                           f"with {OWNER_SURFACES}; nothing proceeds without it",
         "amendment": "a Build waits for the done amendment Card of the owner's decision (`factonio_spawn_amendment`)",
         "none": "no Build follows this decision",
+        None: "the Repository's max_retries must be a positive integer first; an unknown limit starts no assessment",
     }[awaiting]
     return (f"{unit_label(unit)}: {reason} (retries used: {payload['retries_used']}, max_retries: "
             f"{payload['max_retries']}). No Build Card was created: {nxt}.")
@@ -345,7 +346,7 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
         clean_why = recommendation.strip()
     limit = resolve_repo_max_retries(repo)
     try:
-        receipts = mechanical_receipts(workstream)
+        receipts = charge_rows(workstream)
     except ValueError as exc:  # the Retries used are unknown: unavailable, never a malformed request
         raise RetryStoreUnavailable(str(exc)) from None
     entry = unit_retry_entry(linked_cards(board, tasks), runs, receipts, clean_unit, limit)
@@ -513,7 +514,7 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
         raise ValueError(f"Workstream mode {mode!r} has no Specification to amend (only {', '.join(SPEC_MODES)})")
     digest = _spec_promise(workstream, reason)
     limit = resolve_repo_max_retries(repo)
-    entry = unit_retry_entry(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit, limit)
+    entry = unit_retry_entry(linked_cards(board, tasks), runs, charge_rows(workstream), unit, limit)
     header = {
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "mode": mode,
         "unit_line": unit_line(unit), "spec_path": spec_file_path(workstream),

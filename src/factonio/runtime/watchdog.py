@@ -24,10 +24,9 @@ from ..config.config import (
     resolve_phase_model,
     resolve_stale_heartbeat_minutes,
 )
-from ..foundation.kanban_links import board_card_parents
+from ..foundation.kanban_links import read_linked_workstreams
 from ..foundation.store_kanban import (
     open_kanban_ro,
-    query_workstreams_cards,
     read_snapshot,
     resolve_kanban_db_path,
     select_list,
@@ -232,17 +231,19 @@ def _retry_cap_reason(failures: int, unit: Optional[UnitBudget], limit: Optional
     against its Repository's limit (its failure counter never reports Unit exhaustion; unknown Retries never do
     either), any other card by its consecutive failures against ``limit``.
 
-    An unknown limit (invalid or unreadable config) fails closed: any failure or retry escalates.
+    An unknown limit (invalid or unreadable config) fails closed on what is counted: any failure of a card without a
+    Unit, any charged Retry of a Unit (a Unit with none is never capped). A Unit's unknown Retries are reported as
+    unavailable, never as a cap (`_blocked_finding`).
     """
     count = failures
     used = f"{failures} consecutive failures"
     if unit is not None:
-        if unit[0] is None:
+        if unit[0] is None:  # unknown Retries prove no Unit exhaustion
             return None
         count, limit = unit[0], unit[1]
         used += f", {count} Unit retries"
     if limit is None:
-        return f"Blocked after {used} (Retry limit unknown)" if failures or (unit and count) else None
+        return f"Blocked after {used} (Retry limit unknown)" if count else None
     if count >= limit:
         return f"Blocked after {used} (cap {limit})"
     return None
@@ -323,7 +324,7 @@ def scan_stuck_cards(
     ambiguous: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
     try:
-        with closing(conn):
+        with closing(conn), read_snapshot(conn):  # candidates, activity and charged history: one board revision
             rows, activity = _load_watched_cards(conn, assignee)
             opts["unit_retries"] = _blocked_unit_retries(db_path, conn, rows, assignee, opts["max_retries"])
             for row in rows:
@@ -373,18 +374,12 @@ def _blocked_unit_retries(db_path: Path, conn: sqlite3.Connection, rows: list[An
     names = sorted(targets)
     receipts, trail_repos = receipt_rows_from_trail(names), workstream_repos_from_trail(names)
     repos, default_max = registry_snapshot()
-    try:
-        with read_snapshot(conn):
-            status, by_ws, runs = query_workstreams_cards(db_path, workstreams=names, assignee=assignee, conn=conn)
-            ids = [t["id"] for tasks in by_ws.values() for t in tasks]
-            parents = board_card_parents(conn, ids) if status == "ok" and ids else {}
-    except sqlite3.Error:
-        status, by_ws, runs, parents = "unreadable", {}, {}, {}
+    status, by_ws, runs = read_linked_workstreams(db_path, names, assignee=assignee, conn=conn)
     out: dict[Any, UnitBudget] = {}
     for workstream, wanted in targets.items():
         tasks, rows_of = by_ws.get(workstream, []), (receipts or {}).get(workstream)
-        by_unit = summarize_unit_retries([{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks], runs,
-                                         receipts=rows_of)["by_unit"] if status == "ok" and rows_of is not None else {}
+        by_unit = summarize_unit_retries(tasks, runs, receipts=rows_of)["by_unit"] \
+            if status == "ok" and rows_of is not None else {}
         newest = list(reversed(tasks))
         limit = None if repos is None else max_retries if resolve_card_repo(
             workstream, newest, trail_repos.get(workstream), repos) is None else resolve_card_max_retries(

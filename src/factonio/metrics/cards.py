@@ -49,8 +49,8 @@ from ..verification.panel import (
     text_or_none,
 )
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
-from .card_memo import (CardMemo, decode_run_metadata, decoded_metadata, header_once, known_cards, remember_cards,
-                        header_stamps, targets_once, with_units, workstream_mode_once)
+from .card_memo import (CardMemo, decode_run_metadata, decoded_metadata, header_once, known_cards, memo_parents,
+                        page_parents, remember_cards, header_stamps, targets_once, with_units, workstream_mode_once)
 from .card_summaries import WorkstreamKeys, enrich_with_summaries, latest_run_starts
 from .workstream_summary import (
     barrier_str,
@@ -233,7 +233,7 @@ def _load_snapshots(
         decode_run_metadata(runs, memo)
         out = {t: ([_snapshot_row(r, runs.get(r["id"], []), memo) for r in tasks.get(t, [])], runs)
                if status == "ok" else None for t in workstream_ids}
-    out = with_board_parents(conn, out)
+    out = with_board_parents(conn, out, loader=memo_parents(memo))
     if strict and any(snap is None for snap in out.values()):
         raise sqlite3.DatabaseError("kanban.db workstream snapshot unreadable")
     return out
@@ -989,7 +989,7 @@ def _thread_card_page(
         parents_by_child: dict[str, list[str]] = {}
         if task_ids:
             runs_by_task = decode_run_metadata(load_runs_by_task(conn, task_ids), memo)
-            parents_by_child = load_card_parents(conn, task_ids)
+            parents_by_child = page_parents(conn, task_ids, memo)
             remember_cards(rows, runs_by_task, memo)
         card_modes = _stamp_card_modes(rows, runs_by_task, memo)
         built = _build_thread_cards(rows, runs_by_task, parents_by_child, memo)

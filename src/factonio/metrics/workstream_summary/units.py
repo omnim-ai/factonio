@@ -39,7 +39,7 @@ from .core import (
     unit_slug,
     verdict_tone,
 )
-from .evidence import UNIT_EVIDENCE, UnitEvidence, attribute, card_target_heads, round_plan
+from .evidence import UNIT_EVIDENCE, Claims, RoundPlan, UnitEvidence, attribute, card_target_heads, round_plan
 from .holds import round_checks, status_row, unit_checks, unit_gate_hold
 
 
@@ -484,23 +484,35 @@ def _countersign_panel_id(countersign: Optional[Mapping[str, Any]]) -> Optional[
     return pid if isinstance(pid, str) and pid else None
 
 
+def unit_round_plan(key: str, cards: Sequence[Card], meta: Mapping[str, Any]) -> Optional[tuple[RoundPlan, ...]]:
+    """The unit's `round_plan` on its actual Change, ``None`` without served `UnitEvidence`."""
+    evidence = meta.get(UNIT_EVIDENCE)
+    if not isinstance(evidence, UnitEvidence):
+        return None
+    change = change_key(key)
+    kind = change.partition(":")[0] if ":" in change else change
+    return round_plan(kind, _unit_pr(change, cards)[0], change[len("local:"):] if kind == "local" else None,
+                      unit_rounds(cards), evidence.run_heads)
+
+
 def build_unit(key: str, cards: list[Card], scope: Scope, meta: Mapping[str, Any],
-               panels: Panels) -> dict[str, Any]:
-    """One delivery unit's status facts (``state``/``badge``/``tone``/``merged``/``is_complete`` and holds)."""
-    kind = key.partition(":")[0] if ":" in key else key
-    number, repo = _unit_pr(key, cards)
+               panels: Panels, claims: Optional[Claims] = None) -> dict[str, Any]:
+    """One delivery unit's status facts (``state``/``badge``/``tone``/``merged``/``is_complete`` and holds);
+    ``claims``: the Workstream's `target_claims`, so a receipt on a shared target reaches one Unit only."""
+    change = change_key(key)
+    kind = change.partition(":")[0] if ":" in change else change
+    number, repo = _unit_pr(change, cards)
     merged = kind == "pr" and number is not None and key_is_merged(f"pr:{repo.lower()}#{number}", scope.merged_prs)
     merged = merged or (kind == "local" and local_round_landed(cards, scope.merged_prs))
     verify = _last_round_verify(cards)
     panel_ids = _active_panel_ids(verify)
     gates = canonical_or_legacy(meta, "mechanical_verifications", "deterministic_gates")
-    branch = change_key(key)[len("local:"):] if kind == "local" else None
+    branch = change[len("local:"):] if kind == "local" else None
     # A local unit's receipt is scoped to its local target's repository, like a PR unit's to its PR's.
     scoped = str((unit_change(key, cards) or ("",))[0]) if kind == "local" else repo
-    evidence, plan, receipts = meta.get(UNIT_EVIDENCE), None, None
-    if isinstance(evidence, UnitEvidence):  # the current round's attributed receipt decides (`evidence.attribute`)
-        plan = round_plan(kind, number, branch, unit_rounds(cards), evidence.run_heads)
-        receipts = attribute(plan, evidence.receipts)
+    evidence, plan, receipts = meta.get(UNIT_EVIDENCE), unit_round_plan(key, cards, meta), None
+    if plan is not None and isinstance(evidence, UnitEvidence):  # the attributed receipt decides (`attribute`)
+        receipts = attribute(plan, evidence.receipts, claims, key)
     checks = round_checks(receipts) if receipts is not None else \
         unit_checks({"kind": kind, "number": number, "repo": scoped, "branch": branch, "cards": cards}, gates)
     countersign = next((scope.covered[i] for i in (str(c.get("id")) for c in cards) if i in scope.covered), None)

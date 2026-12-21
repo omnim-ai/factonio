@@ -90,6 +90,7 @@ class RetryInputs(NamedTuple):
     decisions: Optional[Sequence[Mapping[str, Any]]]  # ``retry_limit_decision`` rows, append order
     receipts: Optional[Sequence[Mapping[str, Any]]]  # Mechanical Verification rows, append order
     mode: Optional[str] = None  # the Workstream's resolved mode (start evidence first), as the Build guard reads it
+    rosters: Sequence[Mapping[str, Any]] = ()  # the recorded Verify rounds (`rounds.SPAWN_VERIFY`) the charges read
 
 
 def outcome_name(code: str, mode: Optional[str]) -> str:
@@ -311,7 +312,7 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
     directed = decision is not None and decision_effect(inp.mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=inp.runs, cards=inp.tasks,
-                              receipts=inp.receipts or (), mode=inp.mode,
+                              receipts=[*(inp.receipts or ()), *inp.rosters], mode=inp.mode,
                               newest_rejected=directed and newest_build_rejected(
                                   builds, newest_round_verdicts(inp.tasks, inp.runs, unit=unit),
                                   unfinished_verify_cards(inp.tasks, unit)))
@@ -321,6 +322,8 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
         return ("stopped" if verdict["awaiting"] == "none" else "amendment"), decision, None
     if verdict["allowed"]:
         return ("build_allowed" if decision is not None else None), decision, None
+    if decision is None and not verdict["limit"]:  # an unknown limit proves no exhaustion: no step, no action
+        return None, None, None
     newest = builds[-1]
     assessable = can_assess(newest, has_evidence=newest_round_has_evidence(inp.tasks, inp.runs, inp.receipts or (),
                                                                            unit=unit),
@@ -379,7 +382,7 @@ def unit_views(inp: Optional[RetryInputs], workstream: str, cards: Sequence[Card
         return {}
     ctx = _Ctx(inp, workstream, {str(c.get("id")): c for c in cards}, attempts, roots)
     entries = summarize_unit_retries(inp.tasks, inp.runs, max_retries=inp.max_retries, implicit_unit=True,
-                                     receipts=list(inp.receipts))["by_unit"]
+                                     receipts=[*inp.receipts, *inp.rosters])["by_unit"]
     units = {parse_unit_slug(t.get("body")) for t in inp.tasks if classify_phase_from_card(t) == "build"}
     views = (_unit_view(ctx, unit, entries.get(unit)) for unit in sorted(units, key=lambda u: (u is not None, u or "")))
     return {v["build_id"]: v for v in views if v is not None}

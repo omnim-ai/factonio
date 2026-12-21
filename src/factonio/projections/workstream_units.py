@@ -258,12 +258,16 @@ def fold_verify(verify: Sequence[Card], tones: AbstractSet[Optional[str]], hold:
 def unit_plan(unit: Mapping[str, Any], rounds: Optional[Sequence[Sequence[Card]]] = None) -> tuple[RoundPlan, ...]:
     """The Unit's `evidence.round_plan` (as `build_unit` decided it), else planned from ``rounds`` without evidence."""
     plan = unit.get("round_plan")
-    if plan is not None:
-        return tuple(plan)
+    return tuple(plan) if plan is not None else planned_rounds(unit, EMPTY_EVIDENCE.run_heads, rounds)
+
+
+def planned_rounds(unit: Mapping[str, Any], run_heads: Mapping[str, frozenset[str]],
+                   rounds: Optional[Sequence[Sequence[Card]]] = None) -> tuple[RoundPlan, ...]:
+    """`evidence.round_plan` of a Unit row's own cards (``rounds``: their `unit_rounds`, when already computed)."""
     key = change_key(str(unit.get("key") or ""))
     rounds = unit_rounds(sorted(unit["cards"], key=chrono_key)) if rounds is None else rounds
     branch = key[len("local:"):] if key.startswith("local:") else None
-    return round_plan(str(unit.get("kind") or ""), unit.get("number"), branch, rounds, EMPTY_EVIDENCE.run_heads)
+    return round_plan(str(unit.get("kind") or ""), unit.get("number"), branch, rounds, run_heads)
 
 
 def ai_status(active: Sequence[Card], hold: Any, countersigned: bool) -> str:

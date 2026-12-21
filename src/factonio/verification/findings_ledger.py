@@ -50,7 +50,8 @@ from ..foundation.vocabulary import (
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
-    deferred_kinds, explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
+    deferred_kinds, expected_head_stamps, explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag,
+    parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
 from .review_correction import (
@@ -89,7 +90,6 @@ NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or C
                           "not ask for.")
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 _COMPLETED_STATUSES = ("done", "archived")
-_EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
 _INERT_ESCAPES_RE = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 _MALFORMED = "malformed"
 _NEW_OR_PRIOR = "(new, or a prior finding reported open)"
@@ -157,8 +157,7 @@ def card_target_head(body: Any) -> Optional[str]:
     local = local_target_from_body(body)
     if local is not None:
         return _full_sha(local["head_sha"])
-    values = {line.strip()[len(_EXPECTED_HEAD_LABEL):].strip() for line in card_header_block(body).splitlines()
-              if line.strip().startswith(_EXPECTED_HEAD_LABEL)}
+    values = expected_head_stamps(body)
     value = values.pop() if len(values) == 1 else ""
     return _full_sha(value[1:-1]) if value[:1] == value[-1:] == "`" else None
 
@@ -653,13 +652,14 @@ def render_finding_evidence(ledger: Mapping[str, Any], snapshot: Optional[Mappin
             f"- Snapshot: {scope}\n\n" + ("\n\n".join(blocks) or "none") + "\n")
 
 
-def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
+def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: Optional[int], max_retries: Optional[int],
                            snapshot: Optional[Mapping[str, Any]] = None) -> str:
     """The generated ``## Findings Ledger`` section of a Retry Build Card (counts line, then four groups, then the
-    `render_finding_evidence` of every entry)."""
+    `render_finding_evidence` of every entry); ``retry_number`` ``None``: a follow-up Build that spends no Retry."""
     groups = ledger_groups(ledger)
+    which = f"this is Retry {retry_number}" if retry_number is not None else "this Build spends no Retry"
     counts = (f"Counts: open code {len(groups[GROUP_OPEN_CODE])}, open non-code {len(groups[GROUP_OPEN_NON_CODE])}, "
-              f"fixed {len(groups[GROUP_FIXED])}; this is Retry {retry_number} of max_retries {max_retries}. "
+              f"fixed {len(groups[GROUP_FIXED])}; {which} of max_retries {max_retries}. "
               f"Open advisories (no repair owed): {len(groups[GROUP_OPEN_ADVISORY])}.")
     parts = [
         f"\n{LEDGER_HEADING}\n",

@@ -39,7 +39,8 @@ from .core import (
     strip_tags as strip_tags,
     verdict_tone,
 )
-from .units import Scope, build_unit, countersigned_card_ids, is_hard_block, unresolved_count
+from .evidence import target_claims
+from .units import Scope, build_unit, countersigned_card_ids, is_hard_block, unit_round_plan, unresolved_count
 
 
 # --- Workstream projection ------------------------------------------------------------------------------------
@@ -401,8 +402,10 @@ def _partition(scope: Scope, meta: Mapping[str, Any], panels: Panels
         if norm_phase(card) in UNIT_PHASES:
             groups.setdefault(scope.key(card), []).append(card)
     shared = [c for c in scope.cards if norm_phase(c) not in UNIT_PHASES]
+    plans = {key: plan for key, cards in groups.items() if (plan := unit_round_plan(key, cards, meta)) is not None}
+    claims = target_claims(plans)
     # Groups are inserted in first-card chrono order, so reversing yields newest Unit first (tie: id DESC).
-    return shared, [build_unit(key, cards, scope, meta, panels) for key, cards in reversed(groups.items())]
+    return shared, [build_unit(key, cards, scope, meta, panels, claims) for key, cards in reversed(groups.items())]
 
 
 def _human_turn(scope: Scope, panels: Panels, trail_rows: Optional[Sequence[Mapping[str, Any]]],

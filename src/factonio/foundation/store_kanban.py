@@ -822,7 +822,7 @@ def query_local_build_title(
     return None
 
 
-def _open_strict(db_path: PathLike, open_ro: Optional[RoOpener]) -> tuple[str, Optional[sqlite3.Connection]]:
+def open_strict(db_path: PathLike, open_ro: Optional[RoOpener]) -> tuple[str, Optional[sqlite3.Connection]]:
     """``("ok", conn)``, ``("missing", None)`` or ``("unreadable", None)`` (strict: never a raise)."""
     try:
         conn = open_ro(db_path) if open_ro is not None else open_kanban_ro(Path(db_path), strict=True)
@@ -903,7 +903,7 @@ def query_workstreams_cards(
     wanted = sorted(set(workstreams))
     if conn is not None:  # ``known`` (`KnownCards`) is only ever read in the lent ``conn``'s transaction
         return _workstreams_read(conn, wanted, assignee, include_card_fields, known)
-    status, own = _open_strict(db_path, open_ro)
+    status, own = open_strict(db_path, open_ro)
     if own is None:
         return status, {}, {}
     with closing(own):

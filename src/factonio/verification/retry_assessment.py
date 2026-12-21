@@ -344,11 +344,12 @@ def retry_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[i
     ``decision`` its `governing_decision`, ``amendment_done`` whether a ``done`` Card carries that decision's
     amendment stamp, ``budget`` the `check_unit_retry_budget` result, ``mode`` the Workstream's resolved mode
     (``None``: unknown, never owner-directed) and ``newest_rejected`` `newest_build_rejected`.
-    ``limit`` marks a refusal the assessment flow answers; ``awaiting`` names the owner's choice that refuses.
+    ``limit`` marks a refusal the assessment flow answers (never an unknown or invalid ``max_retries``: that refusal
+    starts nothing); ``awaiting`` names the owner's choice that refuses.
     """
-    if decision is None:
+    if decision is None:  # only a proven exhaustion of a valid limit starts the assessment flow
         allowed, reason = budget
-        return _verdict(allowed, reason, limit=not allowed)
+        return _verdict(allowed, reason, limit=not allowed and type(max_retries) is int and max_retries > 0)
     return _decision_allowance(builds, (cards, runs, receipts), max_retries, decision, amendment_done, mode,
                                newest_rejected)
 

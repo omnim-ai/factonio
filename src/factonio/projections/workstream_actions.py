@@ -20,14 +20,11 @@ from ..metrics.workstream_summary import (
     unit_head,
     unit_rounds,
 )
-from ..metrics.workstream_summary.core import unit_slug
+from ..metrics.workstream_summary.core import PENDING_STATUSES, unit_slug
 from . import actions
 from .served import served_text
 from .workstream_units import (Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold,
                                unit_plan)
-
-
-_PENDING_STATUSES = frozenset({"running", "ready", "todo"})
 
 
 # --- actions --------------------------------------------------------------------------------------------------
@@ -97,7 +94,7 @@ def retry_round(cards: Sequence[Card], rounds: Optional[Sequence[Sequence[Card]]
     rounds = unit_rounds(cards) if rounds is None else rounds
     last = rounds[-1][0] if len(rounds) > 1 else None
     return len(rounds) if last is not None and norm_phase(last) == "build" and last.get("status") in \
-        _PENDING_STATUSES else None
+        PENDING_STATUSES else None
 
 
 def max_rounds(max_retries: Any) -> Optional[int]:
@@ -135,6 +132,16 @@ def pending_reason(cards: Sequence[Card], facts: WorkstreamFacts,
     """`build_reason` of the unit's queued or running follow-up Build (`retry_round`), else ``None``."""
     rounds = unit_rounds(cards) if rounds is None else rounds
     return build_reason(rounds[-1][0], facts) if retry_round(cards, rounds) is not None else None
+
+
+def charged_reason(cards: Sequence[Card], facts: WorkstreamFacts, rounds: Optional[Sequence[Sequence[Card]]] = None,
+                   state: str = "running") -> Optional[str]:
+    """`build_reason` when the unit (``state``) is queued or running its newest Build and that Build is a charged
+    Retry (also the first Build of a row on a new Change), else ``None``."""
+    build = (unit_rounds(cards) if rounds is None else rounds)[-1][0] if cards else None
+    if state not in ("queued", "running") or build is None or build.get("status") not in PENDING_STATUSES:
+        return None
+    return build_reason(build, facts) if build_charge(build, facts.budgets) is not None else None
 
 
 def retry_view(cards: Sequence[Card], max_retries: Any, rounds: Optional[Sequence[Sequence[Card]]] = None
@@ -226,7 +233,7 @@ def retirements(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> R
     for build in facts.builds:
         if (ident := _build_identity(build, facts)) is not None:
             builds.setdefault(ident, []).append((chrono_key(build), build_reason(build, facts)
-                                                 if build.get("status") in _PENDING_STATUSES else None))
+                                                 if build.get("status") in PENDING_STATUSES else None))
     order: dict[str, Chrono] = {}
     panels: dict[str, Chrono] = {}
     for card in facts.cards:

@@ -16,7 +16,7 @@ from ...foundation.vocabulary import (
     REJECT_VERDICTS,
     SPECIALIST_PHASE,
     contains_holdout_reference,
-    normalize_card_phase,
+    norm_phase as norm_phase,
     ts_seconds as ts_seconds,
 )
 
@@ -25,6 +25,7 @@ Card = Mapping[str, Any]
 
 UNIT_PHASES = frozenset({"build", "verify-code", "verify-behavior"})
 FRAMING_PHASES = frozenset({"define", "design"})
+PENDING_STATUSES = frozenset({"running", "ready", "todo"})
 ATTENTION_STATUSES = frozenset({"blocked", "triage"})
 OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
 EMPTY_COUNTS = {"all": 0, "active": 0, "attention": 0, "done": 0, "unresolved_attention": 0, "total_cards": 0}
@@ -33,15 +34,6 @@ MAX_HEADLINE_CHARS = 80
 
 
 # --- Small wire helpers --------------------------------------------------------------------------------------
-
-
-def norm_phase(card: Card) -> Any:
-    """``card["phase"]`` with canonical / legacy spellings folded onto the canonical key (raw value otherwise)."""
-    phase = card.get("phase")
-    try:
-        return normalize_card_phase(phase)
-    except ValueError:
-        return phase
 
 
 def barrier_str(value: Any) -> Optional[str]:
@@ -350,16 +342,22 @@ def change_key(unit_key: str) -> str:
 
 def unit_keys(cards: Sequence[Card], cards_by_id: Mapping[str, Card], *, merged_prs: Iterable[Any] = ()
               ) -> dict[int, str]:
-    """Each card's delivery unit key (by ``id(card)``): `card_unit_key`, except that a Workstream Unit stamp's
-    delivery cards on a Change an earlier stamp (board order) already holds key as ``<change>~<slug>``: independent
-    histories and Retry-limit steps on one Change."""
+    """Each card's delivery unit key (by ``id(card)``): `card_unit_key`, except that the delivery cards of a second
+    Unit on one Change (board order) key as ``<change>~<slug>``: independent histories and Retry-limit steps on one
+    Change. An unstamped Build beside a stamped one, with the checks linked to it, is the implicit Unit's (``~``)."""
     merged = tuple(merged_prs) if merged_prs else ()
     keys = {id(c): card_unit_key(c, cards_by_id, merged_prs=merged) for c in cards}
+    delivery = [c for c in sorted(cards, key=chrono_key)
+                if norm_phase(c) in UNIT_PHASES and keys[id(c)].startswith(("pr:", "local:"))]
+    builds = [c for c in delivery if norm_phase(c) == "build"]
+    stamped = {keys[id(c)] for c in builds if unit_slug(c)}
+    implicit = {str(c.get("id")) for c in builds if not unit_slug(c) and keys[id(c)] in stamped}
     holders: dict[str, str] = {}
-    for card in sorted(cards, key=chrono_key):
+    for card in delivery:
         slug, key = unit_slug(card), keys[id(card)]
-        if slug and norm_phase(card) in UNIT_PHASES and key.startswith(("pr:", "local:")) \
-                and holders.setdefault(key, slug) != slug:
+        if implicit.intersection(map(str, (card.get("id"), *(card.get("parents") or ())))):
+            slug = ""
+        if slug is not None and holders.setdefault(key, slug) != slug:
             keys[id(card)] = f"{key}{STAMP_SEP}{slug}"
     return keys
 
