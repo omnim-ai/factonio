@@ -11,6 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import functools
+import http.client
 import http.server
 import json
 import secrets
@@ -70,7 +71,8 @@ class _Host(http.server.BaseHTTPRequestHandler):
     """Same-origin stand-in for the Dashboard host: serves the page and the bundle, and forwards each API request the
     page made through `authedFetch` to the router as the owner's browser (the headless User-Agent would be refused as
     automation, which `test_decision_host` covers). Any other API request is a 401, as the real host answers a request
-    without the tab's sign-in. A POST that ``lose`` takes gets no answer at all: the connection closes while the
+    without the tab's sign-in. The browser's own ``GET /favicon.ico`` gets an empty 204 and is neither logged nor
+    forwarded: it is not an API request. A POST that ``lose`` takes gets no answer at all: the connection closes while the
     router may still commit it."""
 
     server: Any
@@ -81,6 +83,9 @@ class _Host(http.server.BaseHTTPRequestHandler):
                                                            token=json.dumps(self.server.token)).encode())
         elif self.path == "/review.js":
             self._reply(200, "application/javascript", REVIEW_JS.read_bytes())
+        elif self.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
         else:
             self._forward(None)
 
@@ -146,6 +151,23 @@ class Page:
 
 
 @contextlib.contextmanager
+def host(api: _Http) -> Iterator[Any]:
+    """`_Host` serving on a loopback port, forwarding signed API requests to ``api``'s router."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Host)
+    server.log, server.unsigned, server.lose, server.mangle = [], [], None, None
+    server.token = secrets.token_hex(8)  # a stand-in for the host's sign-in, never a real credential
+    server.forward = lambda method, path, body: api.client.request(method, path, json=body, headers=headers())
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(10)
+
+
+@contextlib.contextmanager
 def review(api: _Http, probe_id: str) -> Iterator[Page]:
     """The Dashboard page ``/factonio?probe=<probe_id>`` loaded in headless Chromium through `_Host` (skips without
     Chromium). On exit, every API request the page made went through `authedFetch`."""
@@ -154,13 +176,7 @@ def review(api: _Http, probe_id: str) -> Iterator[Page]:
         chrome = mod.media.find_chrome()
     except FileNotFoundError as exc:
         raise unittest.SkipTest(str(exc)) from exc
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Host)
-    server.log, server.unsigned, server.lose, server.mangle = [], [], None, None
-    server.token = secrets.token_hex(8)  # a stand-in for the host's sign-in, never a real credential
-    server.forward = lambda method, path, body: api.client.request(method, path, json=body, headers=headers())
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with host(api) as server:
         page = mod.CdpPipe(chrome, 480, 800)
         try:
             page.open_page()
@@ -168,11 +184,35 @@ def review(api: _Http, probe_id: str) -> Iterator[Page]:
             yield Page(page, server, probe_id)
         finally:
             page.close()
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(10)
     assert server.unsigned == [], f"requests outside the host SDK: {server.unsigned}"
+
+
+class TestHostFavicon(unittest.TestCase):
+    """The stand-in host itself, over plain HTTP (no browser): the favicon is not API traffic, and an unsigned probe
+    read or choice is still detected and refused without reaching the router."""
+
+    def test_favicon_is_served_locally_while_unsigned_probe_reads_and_choices_are_refused(self):
+        forwarded: list[tuple[str, str]] = []
+        probe = "/api/plugins/factonio/v2/decision-host/probes/d_000000000001"
+        with host(_Http()) as server:
+            server.forward = lambda method, path, body: forwarded.append((method, path))
+
+            def call(method: str, path: str, body: Any = None) -> tuple[int, bytes]:
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+                try:
+                    conn.request(method, path, body=None if body is None else json.dumps(body),
+                                 headers={"content-type": "application/json"})
+                    res = conn.getresponse()
+                    return res.status, res.read()
+                finally:
+                    conn.close()
+            icon = call("GET", "/favicon.ico")
+            self.assertEqual((icon, server.log, server.unsigned), ((204, b""), [], []))
+            read = call("GET", f"{probe}?surface=dashboard")
+            choice = call("POST", f"{probe}/choices?surface=dashboard", {"choice": "confirm"})
+        self.assertEqual([read, choice], [(401, b'{"detail":"Unauthorized"}')] * 2)
+        self.assertEqual(server.unsigned, [f"{probe}?surface=dashboard", f"{probe}/choices?surface=dashboard"])
+        self.assertEqual((server.log, forwarded), ([], []))
 
 
 @contextlib.contextmanager
