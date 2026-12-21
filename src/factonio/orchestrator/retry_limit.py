@@ -15,7 +15,8 @@ from ..config.config import (
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import (
     create_workstream_task, find_idempotent_task, open_board, preflight_card_creation, query_workstream_cards,
-    read_task_row, resolve_calling_session_id, resolve_kanban_db_path, state_unknown_boundary,
+    read_task_row, require_workstream_cards, resolve_calling_session_id, resolve_kanban_db_path,
+    state_unknown_boundary,
 )
 from ..foundation.validators import validate_idempotency_key, validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
@@ -312,10 +313,9 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
 
 
 def _board(workstream: Any, board: Optional[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
-    if status != "ok":
-        raise RetryStoreUnavailable(f"kanban.db is {status}; the assessment Card cannot be read.")
-    return tasks, runs
+    return require_workstream_cards(
+        workstream, lambda status: RetryStoreUnavailable(f"kanban.db is {status}; the assessment Card cannot be read."),
+        board)
 
 
 def _owner_only() -> None:

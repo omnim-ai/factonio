@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Literal, Mapping, Optional, Sequence, get_args
 
-from ..foundation.git_cli import clean_git_env, git_err, run_git, run_git_ro
+from ..foundation.git_cli import clean_git_env, git_err, git_object_format, run_git, run_git_ro
 from ..harness.schema import pruned_path_filter
 from .worktree_cards import MANAGED_WORKTREE_RE, Refusal, live_worktree_entry, match_active_card, query_active_cards
 
@@ -151,10 +151,9 @@ def staged_entries(path: Path) -> Optional[tuple[str, list[tuple[str, str, str, 
     """``(object format, [(name, mode, oid, stage)])`` for every index entry but gitlinks, or ``None`` on any git
     error, unknown object format or a gitlink that is unmerged or holds data (`_gitlink_holds_data`)."""
     env = clean_git_env()
-    fmt = run_git_ro(["rev-parse", "--show-object-format"], cwd=path, capture_errors=True, env=env)
+    algo = git_object_format(path, env)
     listing = run_git_ro(["ls-files", "--stage", "-z"], cwd=path, text=False, capture_errors=True, timeout=120, env=env)
-    algo = fmt.stdout.strip()
-    if fmt.returncode or listing.returncode or algo not in ("sha1", "sha256"):
+    if algo is None or listing.returncode:
         return None
     entries: list[tuple[str, str, str, str]] = []
     for entry in filter(None, listing.stdout.split(b"\0")):

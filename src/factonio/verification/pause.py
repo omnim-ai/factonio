@@ -15,7 +15,9 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 from urllib.parse import urlencode
 
 from ..foundation.validators import is_full_sha
-from .rebase_only import REBASE_DECISION, SENT_RESULT, is_sent_row, maintained, sent_lineage
+from .rebase_only import (
+    REBASE_DECISION, SENT_RESULT, VERIFY_ROUND_DECISION, is_sent_row, maintained, round_refusal, sequenced,
+)
 from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
@@ -285,52 +287,61 @@ def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]]) -> 
     return _target(build) is not None and any(_same_change(row, build) for row in landed)
 
 
+def _maintained(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether the Build's Change has any Factonio rebase-only row (sent, attempted or not sent, any Build of the
+    Workstream: `rebase_only.maintained`)."""
+    return build.get("pr_number") is not None and maintained(restacks, frozenset({_repo(build) or ""}),
+                                                             build.get("pr_number"))
+
+
 def resolve_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]
                  ) -> tuple[Optional[str], Optional[str]]:
-    """``(head, ambiguity)`` the Build is verified at. On a Change with any Factonio rebase-only row (sent, attempted
-    or not sent, any Build of the Workstream: `rebase_only.maintained`) the Build follows every confirmed send of its
-    Change, either kind, from its own recorded head in Decision Trail append order (`rebase_only.sent_lineage`;
-    ``restacks``: ``id``, ``workstream``, ``decision``, ``result``, ``repo``, ``evidence``), so a superseded Build's
-    sends never replace a newer Build's handoff, whatever the timestamps; history that cannot be placed on that chain,
-    an own attempt without an outcome or a missing recorded head is ``(None, why)``: reconcile, never a guessed or
-    live head. Otherwise the legacy contract holds: the ``new_head_sha`` of the newest successful legacy restack of
-    its Change recorded after it finished (``pr_number``, ``head_sha``, ``ts``), else the full ``head_sha`` of its
-    handoff."""
-    own, card = _head(build.get("recorded_head")), build.get("card_id")
+    """``(head, reconcile reason)`` the Build is verified at. On a Change with any rebase-only row (`_maintained`;
+    ``restacks``: ``id``, ``workstream``, ``decision``, ``result``, ``repo``, ``evidence``) no head is inferred from the
+    Decision Trail: it is the registered Change's live forge head (``live_head``, read when `needs_live_head`), and one
+    that cannot be read is ``(None, why)``: reconcile, never a recorded or guessed head.
+    Otherwise the legacy contract holds: the ``new_head_sha`` of the newest successful legacy restack of its Change
+    recorded after it finished (``pr_number``, ``head_sha``, ``ts``), else the full ``head_sha`` of its handoff."""
+    own = _head(build.get("recorded_head"))
     if build.get("pr_number") is None:
         return own, None
-    repos = frozenset({_repo(build) or ""})
-    identity = {"repo": _repo(build), "change_id": build.get("pr_number"), "unit": build.get("unit"),
-                "build_card_id": card}
-    if maintained(restacks, repos, build.get("pr_number")):
-        if own is None:
-            return None, (f"build {card} recorded no head on a Change with rebase-only updates (reconcile_required); "
-                          "reconcile it, then resume again")
-        heads, ambiguity = sent_lineage(own, restacks, identity, repos)
-        return (None, f"build {card}: {ambiguity}; reconcile it, then resume again") if ambiguity else (heads[-1], None)
+    if _maintained(build, restacks):
+        live = _head(build.get("live_head"))
+        return (live, None) if live is not None else (None, (
+            f"build {build.get('card_id')}: the live head of Change #{build.get('pr_number')}, which has rebase-only "
+            "updates, cannot be read (reconcile_required); reconcile it, then resume again"))
     finished = str(build.get("completed_at") or "")
-    later = [r for r in restacks if r.get("decision") != REBASE_DECISION and _head(r.get("head_sha"))
-             and _legacy_sent(r) and str(r.get("ts") or "") >= finished]
+    later = [r for r in restacks if r.get("decision") == "restack_change" and _head(r.get("head_sha"))
+             and str(r.get("ts") or "") >= finished]
     newest = max((r for r in later if _same_change(r, build)), key=lambda r: str(r.get("ts")), default=None)
     return (own if newest is None else _head(newest["head_sha"])), None
 
 
-def _legacy_sent(fact: Mapping[str, Any]) -> bool:
-    """Whether a legacy restack fact is one the legacy contract follows: a successful send (a fact naming no result is
-    one; a push whose retarget then failed is followed only on a maintenance lineage, `rebase_only.sent_lineage`)."""
-    return "result" not in fact or fact["result"] in FORGE_DECISIONS["restack_change"]
-
-
 def recorded_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    """The head `resolve_head` resolves (``None`` when none was recorded or the send history is ambiguous)."""
+    """The head `resolve_head` resolves (``None`` when none was recorded or the live head cannot be read)."""
     return resolve_head(build, restacks)[0]
 
 
 def needs_live_head(build: Mapping[str, Any], facts: Mapping[str, Any]) -> bool:
-    """Whether resume may read the Build's live branch: only a Build that recorded no head (not an ambiguous send
-    history) and has no land record."""
-    return (resolve_head(build, facts.get("restacks") or ()) == (None, None)
-            and not is_landed(build, facts.get("landed") or ()))
+    """Whether resume reads the live head of the Build's branch or Change: only without a land record, for a Build
+    that recorded no head or whose Change has rebase-only updates (its only trusted head then, `resolve_head`)."""
+    restacks = facts.get("restacks") or ()
+    return not is_landed(build, facts.get("landed") or ()) and (
+        _maintained(build, restacks) or resolve_head(build, restacks) == (None, None))
+
+
+def _verified(build: Mapping[str, Any], facts: Mapping[str, Any], key: tuple[Any, ...],
+              completed: frozenset[tuple[Any, ...]]) -> bool:
+    """Whether a completed round verified ``key`` (``completed``: `_round_keys`); on a Change with rebase-only updates
+    only a round recorded after its newest send occurrence counts (`rebase_only.round_refusal`)."""
+    restacks = facts.get("restacks") or ()
+    if not _maintained(build, restacks):
+        return key in completed
+    rows = sequenced(restacks)  # ``restacks`` also carries the Workstream's rounds, in one append order
+    seq = {row.get("id"): row["seq"] for row in rows if row.get("decision") == VERIFY_ROUND_DECISION}
+    rounds = [v for v in facts.get("completed") or () if verification_key(v, v.get("head_sha")) == key]
+    repos, change = frozenset({_repo(build) or ""}), build.get("pr_number")
+    return any(round_refusal(rows, repos, change, seq.get(v.get("id"))) is None for v in rounds)
 
 
 def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any], completed: frozenset[tuple[Any, ...]],
@@ -342,15 +353,15 @@ def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any], completed: 
                            "its target, then resume again")
     if is_landed(build, facts.get("landed") or ()):
         return "skip", None
-    head, ambiguity = resolve_head(build, facts.get("restacks") or ())
-    if ambiguity is not None:
-        return "unknown", ambiguity
+    head, reconcile = resolve_head(build, facts.get("restacks") or ())
+    if reconcile is not None:
+        return "unknown", reconcile
     head = head or _head(build.get("live_head"))
     if head is None:
         return "unknown", (f"build {build.get('card_id')} recorded no head and its branch cannot be resolved; "
                            "restore the branch, then resume again")
     key = verification_key(build, head)
-    if key in completed:
+    if key is not None and _verified(build, facts, key, completed):
         return "skip", None
     return ("failed", head) if key in failed else ("start", head)
 
@@ -415,9 +426,9 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
     (ids of held non-Verification Cards); ``blocked`` (``card_id``, ``block_reason`` of blocked non-Verification
     Cards); ``builds`` (`newest_builds` with ``card_id``, ``repo``, ``branch`` / ``pr_number``, ``base_branch``,
     ``unit``, ``recorded_head``, ``completed_at`` and, only when `needs_live_head`, ``live_head``); ``completed``
-    (``repo``, target, ``unit``, ``head_sha`` of each round whose `round_card_ids` are all ``done``); ``rounds``
+    (``id``, ``repo``, target, ``unit``, ``head_sha`` of each round whose `round_card_ids` are all ``done``); ``rounds``
     (every recorded round's identity and ``card_ids``) with ``done_verify`` (ids of the ``done`` Verify Cards);
-    ``landed``; ``restacks``; ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
+    ``landed``; ``restacks`` (with the round rows, in append order); ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
     ``pending_decisions``. A Unit is due at its recorded head unless it landed or a completed round exists there.
     ``failed`` lists the Builds whose newest Mechanical Verification result at that identity is a failure. Resume approves nothing: pending decisions are only reported.
     """

@@ -3,29 +3,31 @@
 A rebase-only update cleanly replays a Change's own linear commits onto the current tip of its existing base without
 a new Build, so it spends no Retry and touches no assessment, allowance or owner decision. Everything it may change is
 decided here from facts the shell (`repos.rebase_only`) gathered: the strict request, the Build it binds to, the
-heads proven by earlier sends (Factonio's own confirmed ``rebase_change`` rows and pushed legacy ``restack_change``
-rows, in Decision Trail append order), the push destination and whether the outgoing history is exactly the planned one. A
-conflict, or anything unprovable, refuses and grants nothing: the work can only proceed as an ordinary budgeted
-Retry. No Verdict ever carries across an update: once a Change has a rebase-only send, or an attempted one
-(`maintained`), landing needs a passing Verify at its exact live head.
+heads proven by earlier sends (Factonio's own confirmed ``rebase_change`` rows and the pushed ``restack_change`` rows
+of its restack writer), the push destination and whether the outgoing history is exactly the planned one. A conflict,
+or anything unprovable, refuses and grants nothing: the work can only proceed as an ordinary budgeted Retry. No
+Verdict ever carries across an update: once a Change has a rebase-only send, or an attempted one (`maintained`),
+resume reads its live head and landing needs a Verify round recorded after its newest send occurrence
+(`round_refusal`) that passed at exactly that head.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import re
-from itertools import pairwise
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.validators import is_full_sha, validate_full_sha, validate_positive_int, validate_workstream_slug
-from ..foundation.vocabulary import scrub_public
+from ..foundation.validators import (
+    is_full_sha, safe_card_id, validate_full_sha, validate_positive_int, validate_workstream_slug,
+)
+from ..foundation.vocabulary import HUMAN_ACTORS, scrub_public
 
 REBASE_DECISION = "rebase_change"
 LEGACY_DECISION = "restack_change"
+VERIFY_ROUND_DECISION = "spawn_verify"
 # The results a ``rebase_change`` row is recorded with: ``PENDING_RESULT`` just before the push (an attempt whose
 # outcome may never be confirmed), then one outcome of that attempt: ``SENT_RESULT`` once the Change reads back the
-# new head (fresh Verify required) or ``NOT_SENT_RESULT`` for a rejected push the Change shows did not take effect.
+# new head (fresh Verify required) or ``NOT_SENT_RESULT`` for a push Git reports rejected and the Change does not show.
 SENT_RESULT = "reverify_required"
 PENDING_RESULT = "send_attempted"
 NOT_SENT_RESULT = "not_sent"
@@ -37,7 +39,10 @@ MODE_ONLY_FIELDS = ("impl_card_id", "expected_head_sha", "expected_base_sha")
 # transition were recorded before it) they derive the provenance id of a ``rebase_change`` row (`provenance_id`).
 _TRANSITION_KEYS = ("repo", "change_id", "unit", "build_card_id", "old_head_sha", "new_head_sha")
 _LINK_KEYS = (*_TRANSITION_KEYS, "occurrence")
-_CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+# Evidence keys of every ``restack_change`` row Factonio's restack writer records (`repos.restack`); with its ``gate``
+# phase and a non-human actor they set such a row apart from a same-named note (`is_system_restack`).
+LEGACY_EVIDENCE_KEYS = ("change_id", "head_branch", "old_head_sha", "new_head_sha", "target_base", "rebase_mode",
+                        "verdict_continuous", "reverify_required", "pushed", "retargeted", "dry_run")
 CONFLICT_GUIDANCE = ("nothing was sent. Rebase-only updates replay cleanly or not at all: resolve it in an ordinary "
                      "Build Retry, which spends a Retry under the usual limit, assessment and owner rules")
 
@@ -77,9 +82,10 @@ def _text(value: Any, field: str) -> str:
 
 
 def _card_id(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not _CARD_ID_RE.fullmatch(value):
+    card = safe_card_id(value)
+    if card is None:
         raise ValueError(f"{field} must be a Kanban Card id")
-    return value
+    return card
 
 
 def parse_request(args: Mapping[str, Any]) -> RebaseRequest:
@@ -129,8 +135,9 @@ def _identity_refusal(handoff: Mapping[str, Any], repos: frozenset[str], change_
                       change_id: int) -> Optional[str]:
     """Why the handoff's Change number, repository and Change URLs do not all name Change ``change_id`` of the
     registered repository (spelled ``repos``) on its forge host (``change_urls``: that Change's canonical web URLs,
-    lowercase), ``None`` when every one present agrees. The handoff itself must bind the forge host: a repository
-    spelling alone names no host, so at least one Change URL is required (never recovered from elsewhere)."""
+    lowercase), ``None`` when every one present agrees. A Change URL must be exactly a canonical one (case aside: no
+    trailing slash, suffix or other host), and the handoff itself must bind the forge host: a repository spelling
+    alone names no host, so at least one Change URL is required (never recovered from elsewhere)."""
     number = handoff["pr_number"]
     if isinstance(number, bool) or not isinstance(number, int) or number != change_id:
         shown = f"#{number}" if isinstance(number, int) and not isinstance(number, bool) else repr(number)
@@ -140,21 +147,23 @@ def _identity_refusal(handoff: Mapping[str, Any], repos: frozenset[str], change_
     hosted = False
     for key in ("published_pr", "pr_url"):
         if key in handoff:
-            url = _lower(handoff[key])
-            if url is None or url.rstrip("/") not in change_urls:
-                return f"its handoff's {key} is not Change #{change_id} of this repository on its forge host"
+            if _lower(handoff[key]) not in change_urls:
+                return f"its handoff's {key} is not exactly Change #{change_id} of this repository on its forge host"
             hosted = True
     return None if hosted else ("its handoff identifies no forge host (no published_pr or pr_url naming this "
                                 "Change); an older run or a publication never supplies one")
 
 
 def recorded_change(handoff: Optional[Mapping[str, Any]], *, repos: frozenset[str], change_urls: frozenset[str],
-                    change_id: int, local_stamp: bool) -> tuple[Optional[str], Optional[str], Optional[str]]:
+                    change_id: int, local_stamp: bool, projected: tuple[Any, Any] = (None, None)
+                    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """``(error, recorded head, recorded branch)`` of the newest done Build's own newest handoff (``None``: recorded
     but unreadable, ``{}``: nothing recorded) for Change ``change_id``. Only a handoff that itself names this numbered
     Change in this Repository on its forge host (`_identity_refusal`), with a full head, is eligible: an older run is
     never consulted, every identity field it carries must agree, and a Build that delivered a local branch
-    (``local_stamp``, or no Change number) is never eligible, even when a later publication matches it exactly."""
+    (``local_stamp``, or no Change number) is never eligible, even when a later publication matches it exactly.
+    ``projected`` (``(repo, number)`` resume and Verify read the Build's target as, `pause.build_target`) must name the
+    same Change: sources that disagree refuse, so no consumer ever falls back to another Change."""
     if handoff is None:
         return "its newest handoff cannot be read (not a JSON object); an older run is never used", None, None
     if not handoff:
@@ -165,6 +174,9 @@ def recorded_change(handoff: Optional[Mapping[str, Any]], *, repos: frozenset[st
     error = _identity_refusal(handoff, repos, change_urls, change_id)
     if error is not None:
         return error, None, None
+    if _lower(projected[0]) not in repos or projected[1] != change_id:
+        return (f"its Card reads as Change {projected[0]}#{projected[1]} to resume and Verify, not #{change_id}; "
+                "the sources disagree"), None, None
     branch = handoff.get("branch")
     if branch is not None and (not isinstance(branch, str) or not branch.strip()):
         return "its handoff's branch is not a branch name", None, None
@@ -199,6 +211,16 @@ def is_factonio_row(row: Mapping[str, Any]) -> bool:
             and isinstance(evidence, Mapping) and row.get("id") == provenance_id(row.get("workstream"), evidence, result))
 
 
+def is_system_restack(row: Mapping[str, Any]) -> bool:
+    """Whether a ``restack_change`` row has the shape only Factonio's restack writer gives it: the ``gate`` phase, an
+    actor that is no person (`HUMAN_ACTORS`), every `LEGACY_EVIDENCE_KEYS` key and no note kind. A same-named note, or
+    any row that cannot be told apart from one, never authorizes anything."""
+    evidence, actor = row.get("evidence"), str(row.get("actor") or "").strip().lower()
+    return (row.get("decision") == LEGACY_DECISION and row.get("phase") == "gate" and actor not in HUMAN_ACTORS
+            and isinstance(evidence, Mapping) and "decision_kind" not in evidence
+            and all(k in evidence for k in LEGACY_EVIDENCE_KEYS))
+
+
 def next_occurrence(rows: Sequence[Mapping[str, Any]], workstream: str, evidence: Mapping[str, Any]) -> int:
     """The ``occurrence`` of a new attempt of ``evidence``'s transition: how many Factonio attempts of exactly that
     transition ``workstream`` recorded before (a genuine repeat after a rollback is a new row, never an old one)."""
@@ -220,8 +242,14 @@ def is_sent_row(row: Mapping[str, Any]) -> bool:
             and evidence.get("pushed") is True)
 
 
-def _row_repo(row: Mapping[str, Any], evidence: Mapping[str, Any]) -> Optional[str]:
-    return _lower(evidence.get("repo") or row.get("repo") or row.get("repo_slug"))
+def change_evidence(row: Mapping[str, Any], repos: frozenset[str], change_id: Any) -> Optional[Mapping[str, Any]]:
+    """The evidence of a row about Change ``change_id`` of the repository spelled ``repos``, else ``None``: the one
+    rule deciding which rows belong to a Change, for authorization, unresolved attempts, Verify rounds and landing."""
+    evidence = row.get("evidence")
+    if not isinstance(evidence, Mapping) or evidence.get("change_id") != change_id:
+        return None
+    repo = _lower(evidence.get("repo") or row.get("repo") or row.get("repo_slug"))
+    return evidence if repo in repos else None
 
 
 def _own(row: Mapping[str, Any], evidence: Mapping[str, Any], identity: Mapping[str, Any]) -> bool:
@@ -231,27 +259,21 @@ def _own(row: Mapping[str, Any], evidence: Mapping[str, Any], identity: Mapping[
             and evidence.get("unit") == want["unit"] and evidence.get("build_card_id") == want["build_card_id"])
 
 
-def _send_link(row: Mapping[str, Any], identity: Mapping[str, Any], repos: frozenset[str]
-               ) -> Optional[tuple[bool, Optional[str], Optional[str]]]:
-    """``(own maintenance, old head, new head)`` of a send of this Change (``identity``: ``repo`` spellings
-    ``repos``, ``change_id``, ``unit``, ``build_card_id`` and optionally ``workstream``), else ``None``: this
-    Build's own confirmed ``rebase_change`` rows, and every pushed legacy ``restack_change`` row attributed by its
-    target, whatever its result (a push whose retarget then failed was still sent). Another Build's maintenance, an
-    attempt, an unsent row and a same-named note never link."""
-    evidence = row.get("evidence")
-    if not isinstance(evidence, Mapping) or _row_repo(row, evidence) not in repos \
-            or evidence.get("change_id") != identity["change_id"]:
+def _send(row: Mapping[str, Any], identity: Mapping[str, Any], repos: frozenset[str]
+          ) -> Optional[tuple[str, str]]:
+    """``(old head, new head)`` of a proven send of this Change (``identity``: ``change_id``, ``unit``,
+    ``build_card_id`` and optionally ``workstream``), else ``None``: this Build's own confirmed ``rebase_change`` rows
+    and every pushed `is_system_restack` row (a push whose retarget then failed was still sent). Another Build's
+    maintenance, an attempt, an unsent row, a preview and a same-named note never link."""
+    evidence = change_evidence(row, repos, identity["change_id"])
+    if evidence is None:
         return None
-    old, new = _lower(evidence.get("old_head_sha")), _lower(evidence.get("new_head_sha"))
     if row.get("decision") == REBASE_DECISION:
-        return (True, old, new) if is_sent_row(row) and _own(row, evidence, identity) else None
-    sent = row.get("decision") == LEGACY_DECISION and not evidence.get("dry_run") and evidence.get("pushed") is True
-    return (False, old, new) if sent else None
-
-
-def _of_change(row: Mapping[str, Any], repos: frozenset[str], change_id: Any) -> bool:
-    evidence = row.get("evidence")
-    return isinstance(evidence, Mapping) and _row_repo(row, evidence) in repos and evidence.get("change_id") == change_id
+        sent = is_sent_row(row) and _own(row, evidence, identity)
+    else:
+        sent = is_system_restack(row) and evidence.get("dry_run") is False and evidence.get("pushed") is True
+    old, new = _lower(evidence.get("old_head_sha")), _lower(evidence.get("new_head_sha"))
+    return (str(old), str(new)) if sent and is_full_sha(old) and is_full_sha(new) else None
 
 
 def unresolved_attempt(rows: Sequence[Mapping[str, Any]], identity: Mapping[str, Any], repos: frozenset[str]
@@ -261,57 +283,40 @@ def unresolved_attempt(rows: Sequence[Mapping[str, Any]], identity: Mapping[str,
     outcomes = {(row.get("workstream"), _fields(row["evidence"])) for row in rows
                 if row.get("result") in (SENT_RESULT, NOT_SENT_RESULT) and is_factonio_row(row)}
     for row in rows:
-        if row.get("result") == PENDING_RESULT and _of_change(row, repos, identity["change_id"]) \
-                and _own(row, row["evidence"], identity) \
-                and (row.get("workstream"), _fields(row["evidence"])) not in outcomes:
-            return (f"the rebase-only send attempt {row.get('id')} from {row['evidence'].get('old_head_sha')} to "
-                    f"{row['evidence'].get('new_head_sha')} has no confirmed outcome (reconcile_required)")
+        evidence = change_evidence(row, repos, identity["change_id"])
+        if row.get("result") == PENDING_RESULT and evidence is not None and _own(row, evidence, identity) \
+                and (row.get("workstream"), _fields(evidence)) not in outcomes:
+            return (f"the rebase-only send attempt {row.get('id')} from {evidence.get('old_head_sha')} to "
+                    f"{evidence.get('new_head_sha')} has no confirmed outcome (reconcile_required)")
     return None
 
 
-def sent_lineage(start: str, rows: Sequence[Mapping[str, Any]], identity: Mapping[str, Any], repos: frozenset[str]
-                 ) -> tuple[list[str], Optional[str]]:
-    """``(heads oldest first, ambiguity)``: the Build's recorded head ``start``, then each head a send (`_send_link`,
-    either kind) moved it to, following old-to-new links in Decision Trail append order (``rows``), never
-    timestamps. A send from the current tip is always followed, even back to an earlier head (a rollback, and a
-    genuine repeat of an earlier transition after one: its own occurrence row); a send repeating a transition already
-    on the chain is a replayed receipt. ``ambiguity`` names a send that cannot be placed on that chain (another send
-    from an earlier head, this Build's own maintenance from an unknown head, or a later send of the Change from
-    outside it) or an own attempt without an outcome (`unresolved_attempt`): the caller must reconcile instead of
-    choosing a stale or guessed head."""
-    heads, seen = [start.lower()], set()
-    unresolved = unresolved_attempt(rows, identity, repos)
-    if unresolved is not None:
-        return heads, unresolved
+def proven_heads(start: str, rows: Sequence[Mapping[str, Any]], identity: Mapping[str, Any], repos: frozenset[str]
+                 ) -> frozenset[str]:
+    """The heads a rebase-only update may start from: the Build's own recorded head ``start`` and every head a proven
+    send (`_send`, either kind) moved one of them to, in Decision Trail append order (``rows``). Each is the Build's
+    own content or Factonio's mechanical replay of it, so a superseded Build's send from another head, a manual push
+    and a note never add one; which of them the Change is at is read live, never inferred from this history."""
+    heads = {start.lower()}
     for row in rows:
-        link = _send_link(row, identity, repos)
-        if link is None or (row.get("id") is not None and row.get("id") in seen):
-            continue
-        seen.add(row.get("id"))
-        own, old, new = link
-        if old == heads[-1] and is_full_sha(new):
-            heads.append(str(new))
-        elif any(link == (old, new) for link in pairwise(heads)):
-            continue
-        elif own or old in heads or len(heads) > 1:
-            kind = REBASE_DECISION if own else LEGACY_DECISION
-            return heads, (f"a sent {kind} from {old} to {new} (row {row.get('id')}) does not continue the proven "
-                           f"chain ending at {heads[-1]}")
-    return heads, None
+        link = _send(row, identity, repos)
+        if link is not None and link[0] in heads:
+            heads.add(link[1])
+    return frozenset(heads)
 
 
-def head_refusal(expected: str, live: Optional[str], heads: Sequence[str]) -> Optional[tuple[str, bool]]:
-    """``(error, already_applied)`` when the live head or the caller's expectation is not the newest proven head
-    (`sent_lineage`), else ``None``. A head outside the lineage is never trusted, whatever its label or patch-id."""
-    newest = heads[-1]
-    if live != newest:
-        return (f"the Change head is {live}, not its proven head {newest} (the Build's recorded head or a confirmed "
-                "send of it); work outside this lineage can only go through an ordinary Retry"), False
-    if expected != newest:
+def head_refusal(expected: str, live: Optional[str], heads: frozenset[str]) -> Optional[tuple[str, bool]]:
+    """``(error, already_applied)`` unless the live head is one of the Build's `proven_heads` and the caller's
+    expectation is exactly that live head, else ``None``. A head outside them is never trusted, whatever its label or
+    patch-id."""
+    if live not in heads:
+        return (f"the Change head is {live}, not its proven head (the Build's recorded head or a confirmed send of "
+                "it); work outside this lineage can only go through an ordinary Retry"), False
+    if expected != live:
         if expected in heads:
-            return (f"already applied: the Change was moved from {expected} to {newest}; nothing was sent again. "
+            return (f"already applied: the Change was moved from {expected} to {live}; nothing was sent again. "
                     "Request a new preview with expected_head_sha set to the current head"), True
-        return f"expected_head_sha {expected} is not the Change's proven head {newest}", False
+        return f"expected_head_sha {expected} is not the Change's live head {live}", False
     return None
 
 
@@ -428,10 +433,23 @@ def commit_object(raw: bytes, tree: str, parent: str) -> Optional[bytes]:
     return b"\n".join(kept) + b"\n\n" + message
 
 
+def push_outcome(returncode: int, porcelain: str, branch: str) -> Optional[bool]:
+    """What one ``git push --porcelain`` of ``refs/heads/<branch>`` proves: ``True`` it exited 0, ``False`` only when
+    Git's own report shows that ref rejected (a failed lease or a remote refusal: nothing was updated), else ``None``:
+    a failure that proves nothing (the connection may have dropped after the remote accepted the update)."""
+    if returncode == 0:
+        return True
+    for line in porcelain.splitlines():
+        flag, _, rest = line.partition("\t")
+        if flag == "!" and rest.partition("\t")[0].endswith(f":refs/heads/{branch}"):
+            return False
+    return None
+
+
 def confirmed_send(push_ok: Optional[bool], readback: Optional[str], new: str) -> Optional[bool]:
-    """Whether the update was sent, from the push outcome (``True`` exit 0, ``False`` rejected, ``None`` timed out or
-    could not run) and the registered Change's head read back from its forge (``None``: unreadable): ``True`` only
-    when the Change now has exactly ``new``; ``False`` only for a rejected push the Change shows did not take effect;
+    """Whether the update was sent, from the push outcome (`push_outcome`; ``None`` also when it timed out or could not
+    run) and the registered Change's head read back from its forge (``None``: unreadable): ``True`` only when the
+    Change now has exactly ``new``; ``False`` only for a push Git reports rejected that the Change does not show;
     else ``None`` (unknown: reconcile, never push again)."""
     if readback == new:
         return True
@@ -442,10 +460,28 @@ def confirmed_send(push_ok: Optional[bool], readback: Optional[str], new: str) -
 
 def maintained(rows: Sequence[Mapping[str, Any]], repos: frozenset[str], change_id: Any) -> bool:
     """Whether Change ``change_id`` (repository spellings ``repos``) has a rebase-only send or an attempted one
-    (`is_factonio_row`, whatever its confirmation or lineage): its landing then needs a passing Verify at the exact
-    live head, never patch continuity, an untracked state or a Check that records no head. Same-named notes never
-    count."""
-    for row in rows:
-        if is_factonio_row(row) and _of_change(row, repos, change_id):
-            return True
-    return False
+    (`is_factonio_row`, whatever its confirmation or lineage): resume then reads its live head and landing needs a
+    Verify round after its newest send occurrence at that exact head (`round_refusal`), never patch continuity, an
+    untracked state or a Check that records no head. Same-named notes never count."""
+    return any(is_factonio_row(row) and change_evidence(row, repos, change_id) is not None for row in rows)
+
+
+def sequenced(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """``rows`` (read in Decision Trail append order) each with its append position as ``seq``."""
+    return [{**row, "seq": position} for position, row in enumerate(rows)]
+
+
+def round_refusal(rows: Sequence[Mapping[str, Any]], repos: frozenset[str], change_id: Any, round_seq: Any
+                  ) -> Optional[str]:
+    """Why the Verify round recorded at append position ``round_seq`` (its ``spawn_verify`` row's ``seq``) cannot vouch
+    for Change ``change_id`` (``rows``: its `sequenced` ``rebase_change`` rows), ``None`` when it can or the Change has
+    no rebase-only row: each send occurrence needs its own round, so only a round recorded after the newest
+    occurrence's rows counts, never one from before a rollback and resend of the same head."""
+    sends = [row for row in rows if is_factonio_row(row) and change_evidence(row, repos, change_id) is not None]
+    if not sends:
+        return None
+    newest = max(sends, key=lambda row: row["seq"])
+    if isinstance(round_seq, bool) or not isinstance(round_seq, int) or round_seq < newest["seq"]:
+        return (f"no Verify round was recorded after the newest rebase-only send occurrence {newest.get('id')} of "
+                "this Change; each send needs its own fresh round at the exact live head")
+    return None

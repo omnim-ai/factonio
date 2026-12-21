@@ -137,7 +137,7 @@ def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[li
     completed, rounds = [], []
     for row in query_decisions_by_name("spawn_verify", workstream=workstream):
         ev = _evidence(row)
-        fact = {"repo": _canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"),
+        fact = {"repo": _canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"), "id": row["id"],
                 "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha")}
         ids = round_card_ids(ev)
         if ids is not None and all(i in done for i in ids):
@@ -160,11 +160,11 @@ def _landed(repo: str) -> list[dict[str, Any]]:
 
 
 def _restacks(repo: str, workstream: str) -> list[dict[str, Any]]:
-    """Sent or pushed legacy restacks (any Workstream) and ``workstream``'s ``rebase_change`` rows, in append order."""
-    rows = query_decisions_in_append_order(("restack_change", "rebase_change"), workstream="")
+    """Sent legacy restacks (any Workstream) with ``workstream``'s ``rebase_change`` and round rows, in append order."""
+    rows = query_decisions_in_append_order(("restack_change", "rebase_change", "spawn_verify"), workstream="")
     return [_change_fact(r, repo, _evidence(r).get("new_head_sha")) for r in rows if (r.get("workstream") == workstream
-            if r["decision"] == "rebase_change" else not _evidence(r).get("dry_run")
-            and (r.get("result") in FORGE_DECISIONS["restack_change"] or _evidence(r).get("pushed") is True))]
+            if r["decision"] != "restack_change" else not _evidence(r).get("dry_run")
+            and r.get("result") in FORGE_DECISIONS["restack_change"])]
 
 
 def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:

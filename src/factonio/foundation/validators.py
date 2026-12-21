@@ -315,6 +315,14 @@ def validate_full_sha(value: Any, field: str = "expected_head_sha") -> str:
     return sha
 
 
+_CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+
+def safe_card_id(value: Any) -> Optional[str]:
+    """``value`` when it is a Kanban Card id (a string of the one accepted shape), else ``None`` (never coerced)."""
+    return value if isinstance(value, str) and _CARD_ID_RE.fullmatch(value) else None
+
+
 def validate_positive_int(value: Any, field: str) -> int:
     """Accept only a JSON positive integer: a bool, float, numeric string or value below one is refused, never
     coerced."""

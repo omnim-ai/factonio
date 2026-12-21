@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence
 
-from ..foundation.git_cli import run_git
+from ..foundation.git_cli import git_object_format, run_git
 from ..foundation.validators import is_full_sha
 from ..verification import rebase_only as core
 from .git_ops import checkout_objects_dir, isolated_attr_env, stable_patch_id, temporary_git_dir
@@ -30,10 +30,8 @@ class ReplayError(RuntimeError):
 
 
 def _checkout_objects(cwd: Path) -> tuple[str, str]:
-    objects_dir = checkout_objects_dir(cwd)
-    fmt = run_git(["--no-optional-locks", "rev-parse", "--show-object-format"], cwd=cwd, capture_errors=True)
-    object_format = str(fmt.stdout).strip()
-    if objects_dir is None or fmt.returncode != 0 or object_format not in ("sha1", "sha256"):
+    objects_dir, object_format = checkout_objects_dir(cwd), git_object_format(cwd)
+    if objects_dir is None or object_format is None:
         raise ReplayError("cannot locate the registered checkout's object store")
     return objects_dir, object_format
 

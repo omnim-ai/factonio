@@ -12,7 +12,7 @@ import json
 from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.vocabulary import ARTIFACT_KEYS, CARD_PHASES, TRAIL_PHASES
+from ..foundation.vocabulary import ARTIFACT_KEYS, CARD_PHASES, HUMAN_ACTORS, TRAIL_PHASES
 
 CATEGORIES: tuple[tuple[str, str], ...] = (
     ("human", "Human"), ("gate", "Gate"), ("lifecycle", "Lifecycle"), ("verification", "Verification"),
@@ -20,7 +20,6 @@ CATEGORIES: tuple[tuple[str, str], ...] = (
 )
 IMPORTANCES: tuple[str, ...] = ("routine", "key", "attention")
 TONES: tuple[str, ...] = ("ok", "bad", "warn", "info", "muted")
-HUMAN_ACTORS = frozenset({"human", "cli"})
 OVERRIDE_PREFIX = "override_"
 # `evidence.decision_kind` of rows written by `POST /v2/trail/decisions`: notes and corrections never demand attention.
 NON_ENACTING_KINDS = frozenset({"note", "correction"})

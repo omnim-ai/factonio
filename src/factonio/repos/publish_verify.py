@@ -23,7 +23,9 @@ from ..foundation.store_kanban import (
     table_columns,
     task_workstream,
 )
-from ..trail import find_active_spawn_verify, journey_acceptances, query_decisions_by_name_safe
+from ..trail import (
+    find_active_spawn_verify, journey_acceptances, query_decisions_by_name_safe, query_decisions_in_append_order,
+)
 from ..trail.countersign import (
     COUNTERSIGN_VERDICTS,
     countersign_covers,
@@ -45,7 +47,7 @@ from ..verification.panel import (
     verdict_bucket,
 )
 from ..verification.formal import validate_mechanical_verify_receipt
-from ..verification.rebase_only import REBASE_DECISION, maintained
+from ..verification.rebase_only import REBASE_DECISION, VERIFY_ROUND_DECISION, maintained, round_refusal, sequenced
 from ..harness.journey_receipt import (
     acceptance_receipt_errors, claims_acceptance, is_journey_receipt, journey_receipt_errors, receipt_base_ref,
 )
@@ -251,14 +253,41 @@ HeadBinding = Callable[[Any], Optional[str]]
 
 
 MAINTAINED = ("a rebase-only update replaced this Change's head (it was sent or attempted, or the Decision Trail "
-              "cannot be read), and no Verdict carries across one: re-verify the exact live head")
+              "cannot be read), and no Verdict carries across one: re-verify the exact live head in a fresh round")
+
+
+def _maintenance_rows() -> Optional[list[dict[str, Any]]]:
+    """Every ``rebase_change`` and Verify round row of any Workstream, `sequenced` in Decision Trail append order
+    (``None``: the Decision Trail cannot be read)."""
+    try:
+        return sequenced(query_decisions_in_append_order((VERIFY_ROUND_DECISION, REBASE_DECISION), workstream=""))
+    except (sqlite3.Error, OSError, ValueError):
+        return None
 
 
 def rebase_maintained(full_repo: str, change_id: Any) -> bool:
     """Whether ``full_repo#change_id`` had a rebase-only send or attempt (`rebase_only.maintained`); an unreadable
     Decision Trail counts as one (fail closed)."""
-    rows = query_decisions_by_name_safe(REBASE_DECISION)
-    return rows is None or maintained(rows, frozenset({full_repo.lower()}), change_id)
+    return _maintenance_refusal(full_repo, change_id, None)[0]
+
+
+def _maintenance_refusal(full_repo: str, change_id: Any, round_row: Optional[Mapping[str, Any]]
+                         ) -> tuple[bool, Optional[str]]:
+    """``(maintained, refusal)``: whether the Change had a rebase-only send or attempt (`rebase_maintained`) and, if
+    so, why the active Verify round ``round_row`` cannot vouch for it: none, or one recorded before its newest send
+    occurrence (`rebase_only.round_refusal`)."""
+    rows = _maintenance_rows()
+    if rows is None:
+        return True, f"the Decision Trail cannot be read: {MAINTAINED}"
+    repos = frozenset({full_repo.lower()})
+    if not maintained(rows, repos, change_id):
+        return False, None
+    if round_row is None:
+        return True, f"no Verify round at the live head: {MAINTAINED}"
+    seq = next((r["seq"] for r in rows if r["decision"] == VERIFY_ROUND_DECISION and r.get("id") == round_row.get("id")),
+               None)
+    stale = round_refusal(rows, repos, change_id, seq)
+    return True, None if stale is None else f"{stale}: {MAINTAINED}"
 
 
 def _verified_head_refusal(
@@ -411,8 +440,8 @@ def verify_state_outcome(
     carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none. ``spawn`` is a
     `_latest_spawn_verify` result the caller already read (``None``: read it here). ``pinned`` also refuses a deciding
     verdict or round that records no head (positive exact-head proof, `absorption.exact_verified_head`). A Change
-    with a rebase-only send or attempt (`rebase_maintained`) needs exactly that: only verdicts recording the exact live
-    head vouch for it, and no matching cards refuses instead of being ``untracked``."""
+    with a rebase-only send or attempt (`rebase_maintained`) needs exactly that from an active round recorded after its
+    newest send occurrence (`rebase_only.round_refusal`): no round, an older one, or one at another head refuses."""
     cards = _read_verify_cards()
     readable, row = spawn if spawn is not None else _latest_spawn_verify(full_repo, pr_number)
     if cards is None or not readable:
@@ -422,7 +451,9 @@ def verify_state_outcome(
     active = sorted(str(t["id"]) for t, _ in mine if t.get("status") not in INACTIVE_CARD_STATUSES)
     if active:
         return VerifyOutcome(f"Verification is pending: card(s) {', '.join(active)} are still active")
-    rebased = rebase_maintained(full_repo, pr_number)
+    rebased, stale = _maintenance_refusal(full_repo, pr_number, row)
+    if stale is not None:
+        return VerifyOutcome(stale)
     bind = head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch,
                         pinned=pinned, maintained_change=rebased)
     if row is not None:
@@ -437,8 +468,7 @@ def verify_state_outcome(
         return VerifyOutcome(f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this "
                              "PR; consensus cannot be proven")
     if not mine:
-        return VerifyOutcome(f"no Verify at the live head: {MAINTAINED}") if rebased \
-            else VerifyOutcome(None, untracked=True)
+        return VerifyOutcome(None, untracked=True)
     return VerifyOutcome(_newest_per_phase_refusal(mine) or _legacy_head_refusal(mine, bind))
 
 

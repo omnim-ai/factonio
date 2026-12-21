@@ -21,13 +21,14 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
 from ..foundation.git_cli import clean_git_env, run_git
-from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import require_workstream_cards
 from ..foundation.validators import is_full_sha, validate_default_branch
 from ..foundation.vocabulary import StateUnknown
 from ..trail import get_decision, log_decision_once, query_decisions_in_append_order
 from ..verification import rebase_only as core
 from ..verification.findings_ledger import unit_builds
-from ..verification.panel import local_target_from_body, parse_unit_slug
+from ..verification.panel import card_targets, local_target_from_body, parse_json_dict, parse_unit_slug
+from ..verification.pause import build_handoff, build_target
 from .build_records import readable_handoffs
 from .forge import FORGE_ERRORS, change_url, entry_checkout, repo_forge, repo_forge_id, repo_identity
 from .generated import classify_restack_overlap
@@ -56,16 +57,14 @@ def _initial(req: core.RebaseRequest, full_repo: str) -> dict[str, Any]:
         "workstream": req.workstream, "impl_card_id": req.impl_card_id, "unit": None, "head_branch": None,
         "old_head_sha": req.expected_head_sha, "new_head_sha": None, "base_branch": None, "base_sha": None,
         "merge_base": None, "dry_run": req.dry_run, "pushed": False, "retargeted": False, "noop": False,
-        "conflict": False, "conflicts": [], "verdict_continuous": False, "reverify_required": True,
+        "conflict": False, "conflicts": [], "verdict_continuous": False, "reverify_required": False,
         "before_patch_id": None, "after_patch_id": None,
     }
 
 
 def _board(req: core.RebaseRequest) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=req.workstream)
-    if status != "ok":
-        raise Refused(f"the board kanban.db is {status}; the Build cannot be bound", blocked_by=UNKNOWN)
-    return tasks, runs
+    return require_workstream_cards(req.workstream, lambda status: Refused(
+        f"the board kanban.db is {status}; the Build cannot be bound", blocked_by=UNKNOWN))
 
 
 def _repos(entry: Mapping[str, Any]) -> frozenset[str]:
@@ -74,32 +73,36 @@ def _repos(entry: Mapping[str, Any]) -> frozenset[str]:
 
 def _recorded(req: core.RebaseRequest, entry: Mapping[str, Any], card: Mapping[str, Any],
               runs: list[dict[str, Any]]) -> tuple[str, Optional[str]]:
-    """The head and branch the Build's own newest completed run handed off (`core.recorded_change`)."""
+    """The head and branch the Build's own newest completed run handed off (`core.recorded_change`), when the target
+    resume and Verify project for the Card (`pause.build_target`) is that same Change."""
     done = [r for r in runs if r.get("outcome") == "completed"]
     handoff = readable_handoffs(done[-1:])[0] if done else {}
     url = change_url(entry, req.change_id)
+    target = build_target(*card_targets(dict(card), runs),
+                          build_handoff([parse_json_dict(r.get("metadata")) for r in runs]))
     error, head, branch = core.recorded_change(
         handoff, repos=_repos(entry), change_urls=frozenset({url.lower()} if url else ()),
-        change_id=req.change_id, local_stamp=local_target_from_body(card.get("body")) is not None)
+        change_id=req.change_id, local_stamp=local_target_from_body(card.get("body")) is not None,
+        projected=(target["repo"], target["pr_number"]))
     if error is not None or head is None:
         unreadable = {"blocked_by": UNKNOWN} if handoff is None else {}  # recorded, but it cannot be decoded
         raise Refused(f"Build Card {req.impl_card_id} does not bind to Change #{req.change_id}: {error}", **unreadable)
     return head, branch
 
 
-def _lineage(req: core.RebaseRequest, entry: Mapping[str, Any], identity: Mapping[str, Any], head: str
-             ) -> tuple[list[str], list[dict[str, Any]]]:
-    """``(proven heads, rows)``: the Build's proven heads (`core.sent_lineage` over every send, in Decision Trail
-    append order) and the ``rebase_change`` / ``restack_change`` rows they were read from."""
+def _lineage(entry: Mapping[str, Any], identity: Mapping[str, Any], head: str
+             ) -> tuple[frozenset[str], list[dict[str, Any]]]:
+    """``(proven heads, rows)``: the Build's `core.proven_heads` and the ``rebase_change`` / ``restack_change`` rows,
+    in Decision Trail append order, they were read from. An own attempt without an outcome refuses: reconcile."""
     try:
         rows = query_decisions_in_append_order((core.LEGACY_DECISION, core.REBASE_DECISION), workstream="")
     except (sqlite3.Error, OSError, ValueError):
         raise Refused("the Decision Trail cannot be read; nothing was sent", blocked_by=UNKNOWN) from None
-    heads, ambiguity = core.sent_lineage(head, rows, identity, _repos(entry))
-    if ambiguity is not None:
-        raise Refused(f"the Change's send history is ambiguous: {ambiguity}; reconcile it (or route the work to an "
-                      "ordinary Build Retry) before any rebase-only update")
-    return heads, rows
+    unresolved = core.unresolved_attempt(rows, identity, _repos(entry))
+    if unresolved is not None:
+        raise Refused(f"{unresolved}; reconcile the branch and the Decision Trail (or route the work to an ordinary "
+                      "Build Retry) before any rebase-only update", reconcile_required=True)
+    return core.proven_heads(head, rows, identity, _repos(entry)), rows
 
 
 def _bind(req: core.RebaseRequest, entry: Mapping[str, Any]) -> dict[str, Any]:
@@ -115,7 +118,7 @@ def _bind(req: core.RebaseRequest, entry: Mapping[str, Any]) -> dict[str, Any]:
     head, branch = _recorded(req, entry, card, list(runs.get(req.impl_card_id) or []))
     identity = {"workstream": req.workstream, "repo": str(entry["repo"]).lower(), "change_id": req.change_id,
                 "unit": unit, "build_card_id": req.impl_card_id}
-    heads, rows = _lineage(req, entry, identity, head)
+    heads, rows = _lineage(entry, identity, head)
     return {"unit": unit, "branch": branch, "identity": identity, "heads": heads, "rows": rows}
 
 
@@ -169,15 +172,22 @@ def _live_default(entry: Mapping[str, Any], gate: Mapping[str, Any]) -> str:
     return live
 
 
+def _base_tip(cwd: Path, url: str, branch: str, pinned: Optional[str], moved: str) -> str:
+    """The live tip of ``branch`` at ``url`` (unreadable: unknown state), refused with ``moved`` (formatted with the
+    ``pinned`` SHA and the live one) when a ``pinned`` SHA no longer matches: one rule for preview and pre-push."""
+    sha = remote_branch_commit(cwd, url, branch)
+    if sha is None:
+        raise Refused(f"cannot read the live tip of {branch}; nothing was sent", blocked_by=UNKNOWN)
+    if pinned is not None and pinned != sha:
+        raise Refused(moved.format(pinned=pinned, live=sha), base_sha=sha)
+    return sha
+
+
 def _pin(cwd: Path, url: str, req: core.RebaseRequest, base_branch: str, head: str) -> str:
     """The live base SHA of the registered repository at ``url`` (`_endpoint`), with it and the head available
     locally (fetched by id from that same repository: no ref of the checkout moves)."""
-    base_sha = remote_branch_commit(cwd, url, base_branch)
-    if base_sha is None:
-        raise Refused(f"cannot read the live tip of {base_branch}; nothing was sent", blocked_by=UNKNOWN)
-    if req.expected_base_sha is not None and req.expected_base_sha != base_sha:
-        raise Refused(f"the base moved from the pinned {req.expected_base_sha} to {base_sha}; preview again",
-                      base_sha=base_sha)
+    base_sha = _base_tip(cwd, url, base_branch, req.expected_base_sha,
+                         "the base moved from the pinned {pinned} to {live}; preview again")
     for sha in (base_sha, head):
         if not verify_or_fetch_commit(cwd, sha, partial(fetch_refspec, cwd, url, sha)):
             raise Refused(f"commit {sha} cannot be fetched from the registered remote; nothing was sent",
@@ -260,14 +270,15 @@ def _endpoint(cwd: Path, remote: str, entry: Mapping[str, Any], git_dir: str) ->
 
 def _push(cwd: Path, git_dir: str, url: str, branch: str, old: str, new: str) -> Optional[bool]:
     """One lease-guarded push of ``new`` to ``url``'s ``branch`` from the replay's own repository (``git_dir``: it has
-    no remote or remote-tracking ref, so no ref of the checkout names an object only the replay held): ``True`` exit
-    0, ``False`` rejected, ``None`` timed out or could not run. Git's output and argv are never surfaced."""
+    no remote or remote-tracking ref, so no ref of the checkout names an object only the replay held), as
+    `core.push_outcome` reads it (``None`` also when it timed out or could not run). Git's output and argv are never
+    surfaced."""
     try:
-        proc = run_git([f"--git-dir={git_dir}", "push", f"--force-with-lease=refs/heads/{branch}:{old}", "--", url,
-                        f"{new}:refs/heads/{branch}"], cwd=cwd, timeout=180, env=clean_git_env())
+        proc = run_git([f"--git-dir={git_dir}", "push", "--porcelain", f"--force-with-lease=refs/heads/{branch}:{old}",
+                        "--", url, f"{new}:refs/heads/{branch}"], cwd=cwd, timeout=180, env=clean_git_env())
     except (OSError, subprocess.SubprocessError):
         return None
-    return proc.returncode == 0
+    return core.push_outcome(proc.returncode, str(proc.stdout or ""), branch)
 
 
 def _readback(req: core.RebaseRequest, push_ok: Optional[bool], new: str) -> Optional[str]:
@@ -361,11 +372,11 @@ def _send(ctx: Mapping[str, Any], result: dict[str, Any], git_dir: str, *, card_
     req, entry, cwd = ctx["req"], ctx["entry"], ctx["cwd"]
     facts, gate = _preflight(req, entry, result)
     url = _endpoint(cwd, ctx["remote"], entry, git_dir)
-    live_base = remote_branch_commit(cwd, url, result["base_branch"])
-    if live_base is None:
-        raise Refused(f"cannot read the live tip of {result['base_branch']}; nothing was sent", blocked_by=UNKNOWN)
-    if gate.get("base_branch") != result["base_branch"] or live_base != result["base_sha"]:
+    if gate.get("base_branch") != result["base_branch"]:
         raise Refused("the Change's base moved while it was being replayed; preview again")
+    _base_tip(cwd, url, result["base_branch"], result["base_sha"],
+              "the Change's base moved from {pinned} to {live} while it was being replayed; preview again")
+    result["reverify_required"] = True  # from here on a send may happen: only a proven non-send clears it
     new, evidence = result["new_head_sha"], _evidence(result, facts)
     _attempt(result, evidence, entry, card_id=card_id, actor=actor)
     try:
@@ -379,6 +390,7 @@ def _send(ctx: Mapping[str, Any], result: dict[str, Any], git_dir: str, *, card_
             f"whether {new} was sent is unknown (the push did not complete cleanly or the Change does not show it); "
             "reconcile the branch and the Decision Trail; it is never pushed again automatically"))
     elif pushed is False:
+        result["reverify_required"] = False
         _reject(result, evidence, entry, card_id=card_id, actor=actor)
     else:
         _record(result, evidence, entry, card_id=card_id, actor=actor)
@@ -398,7 +410,7 @@ def _replay_and_send(ctx: Mapping[str, Any], result: dict[str, Any], *, card_id:
             raise Refused(error)
         if merge_base == base_sha:
             _nonempty(run, head, base_sha)
-            result.update(ok=True, noop=True, new_head_sha=head, reverify_required=False, error=None)
+            result.update(ok=True, noop=True, new_head_sha=head, error=None)
             return result
         out = replay(run, base_sha, commits)
         if "stopped" in out:

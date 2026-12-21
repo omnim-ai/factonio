@@ -280,6 +280,14 @@ def run_git_ro(
     )
 
 
+def git_object_format(cwd: PathLike, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """The repository's object format (``sha1`` / ``sha256``) by a read-only probe, ``None`` when it fails or is
+    another one."""
+    proc = run_git_ro(["rev-parse", "--show-object-format"], cwd=cwd, capture_errors=True, env=env)
+    fmt = str(proc.stdout or "").strip()
+    return fmt if proc.returncode == 0 and fmt in ("sha1", "sha256") else None
+
+
 def run_gh(
     args: list[str],
     *,

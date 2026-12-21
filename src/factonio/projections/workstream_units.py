@@ -4,13 +4,12 @@ views of one delivery unit. Zero I/O: unit states, holds and panels come from `m
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from functools import cached_property
 from collections.abc import Mapping, Set as AbstractSet
 from typing import Any, Optional, Sequence
 
-from ..foundation.validators import FULL_SHA_RE, is_full_sha
+from ..foundation.validators import FULL_SHA_RE, is_full_sha, safe_card_id
 from ..foundation.vocabulary import HOLDOUT_REDACTED, canonical_or_legacy, duration_or_none
 from ..metrics.workstream_summary import (
     PANEL_SEVERITY,
@@ -42,7 +41,6 @@ Policy = tuple[str, Optional[str], Optional[str]]  # (effective merge_policy, me
 UNIT_STAGES: tuple[tuple[str, str], ...] = taxonomy.STAGES[1:]  # build .. merge_gate (Define/Design is framing)
 
 
-_CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
 # Fail-closed verdict fold of one phase in one round: reject > inconclusive > any other non-pass verdict > pass.
@@ -59,10 +57,6 @@ def epoch_ms(seconds: Any) -> Optional[int]:
     """Epoch seconds (a finite positive number or an ISO-8601 string) as integer epoch milliseconds."""
     value = ts_seconds(value=seconds) if not isinstance(seconds, bool) else None
     return int(value * 1000) if value is not None and 0 < value < 1e13 else None
-
-
-def safe_card_id(value: Any) -> Optional[str]:
-    return value if isinstance(value, str) and _CARD_ID_RE.fullmatch(value) else None
 
 
 def workstream_title(workstream: str, name: Any, start_why: Any, cards: Sequence[Card],

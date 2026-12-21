@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional
 from ..config.config import get_repo, resolve_generated_rebuild_command
 from ..foundation.git_cli import git_err
 from ..foundation.validators import is_full_sha, normalize_repo, validate_default_branch, validate_full_sha, validate_pr_number
-from ..verification.rebase_only import open_change_refusal
+from ..verification.rebase_only import LEGACY_EVIDENCE_KEYS, open_change_refusal
 from .generated import (
     ConflictReport,
     amend_rebuilt_tip,
@@ -221,11 +221,9 @@ def _record_restack(result: dict[str, Any], *, repo_slug: str, workstream: Optio
         + ("patch-id unchanged" if result.get("verdict_continuous") else "patch-id changed; re-verify")
     )
     keys = (
-        "head_branch", "old_head_sha", "new_head_sha", "old_base_branch", "target_base",
-        "old_base_commit", "old_base_source", "rebase_mode", "before_patch_id", "after_patch_id",
-        "verdict_continuous", "reverify_required", "conflict", "conflict_files", "pushed", "retargeted", "dry_run",
-        "generated_conflict_files", "generated_only_conflict", "generated_overlapping_files",
-        "generated_overlap_checked", "generated_rebuilt",
+        *LEGACY_EVIDENCE_KEYS[1:], "old_base_branch", "old_base_commit", "old_base_source", "before_patch_id",
+        "after_patch_id", "conflict", "conflict_files", "generated_conflict_files", "generated_only_conflict",
+        "generated_overlapping_files", "generated_overlap_checked", "generated_rebuilt",
     )
     record_transition(
         "restack_change",
