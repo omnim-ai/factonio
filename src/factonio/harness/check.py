@@ -20,6 +20,7 @@ from .loosening import (
     merge_gate,
     pre_execution_frozen_contract,
 )
+from .runtime_parts.hook_runs import hook_run_errors
 from .runtime_parts.resource_store import ResourceStoreError, live_board
 from .runtime import (
     ProgressCallback,
@@ -88,6 +89,8 @@ def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnin
     for r in doctor["results"]:
         if not r["ok"]:
             errors.append(f"Doctor command failed: `{fmt_cmd(r['command'])}` (exit {r['exit_code']})")
+    if doctor.get("error"):
+        errors.append(f"Doctor failed: {doctor['error']}")
     return doctor
 
 
@@ -103,8 +106,7 @@ def check_run_hooks(root: Path, info: dict[str, Any], errors: list[str],
                                       parallel_hooks=parallel_hooks, approval=approval,
                                       runner_session=session, cache_root=cache_root, **snapshot_cache_env(info["manifest"]))
         warnings.extend(hooks_res["warnings"])
-        for name in hooks_res["failed_required"]:
-            errors.append(f"Required hook {name!r} failed")
+        errors.extend(hook_run_errors(hooks_res))
     except ValueError as exc:
         errors.append(str(exc))
     return hooks_res

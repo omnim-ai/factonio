@@ -301,6 +301,18 @@ def summarize_hook_results(entries: list[dict[str, Any]], warnings_first: Sequen
     }
 
 
+def hook_run_errors(report: Mapping[str, Any]) -> list[str]:
+    """Why a `run_harness_hooks` ``report`` fails a check or proof: each required hook that failed, then the run's
+    own ``error`` (a runner or slot-store failure, which may come before or between completions), and a not ``ok``
+    report naming neither still fails. ``[]`` only for an ``ok`` report."""
+    errors = [f"Required hook {name!r} failed" for name in report["failed_required"]]
+    if report.get("error"):
+        errors.append(f"Hook run failed: {report['error']}")
+    elif not report["ok"] and not errors:
+        errors.append("Hook run failed: not every selected hook completed")
+    return errors
+
+
 HOOK_CACHE_ENV = (("PYTHONPYCACHEPREFIX", "pycache"), ("MYPY_CACHE_DIR", "mypy"), ("RUFF_CACHE_DIR", "ruff"))
 
 

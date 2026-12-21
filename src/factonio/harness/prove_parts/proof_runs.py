@@ -20,7 +20,7 @@ from ..runtime_parts.setup_approval import execution_approval_kwargs
 from ..runtime_parts.fs_primitives import facade, read_confined_file
 from ..runtime_parts.git_repo import head_commit, is_git_repo_path, resolve_repo
 from ..runtime_parts.cache_env import snapshot_cache_env
-from ..runtime_parts.hook_runs import summarize_hook_results
+from ..runtime_parts.hook_runs import hook_run_errors, summarize_hook_results
 from ..schema import (
     DEFAULT_HOOK_TIMEOUT, ENV_EXIT_CODES, as_dict, fmt_cmd, validate_command, validate_repo_file_path,
     validate_timeout,
@@ -97,8 +97,9 @@ def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key
     for r in doctor["results"]:
         if not r["ok"]:
             errors.append(f"Doctor command failed: `{fmt_cmd(r['command'])}` (exit {r['exit_code']})")
-    for name in hooks["failed_required"]:
-        errors.append(f"Required hook {name!r} failed")
+    if doctor.get("error"):
+        errors.append(f"Doctor failed: {doctor['error']}")
+    errors.extend(hook_run_errors(hooks))
     errors.extend(m["error"] for m in mutation if m["error"])
     errors.extend(e for s in sensitivity for e in s["errors"])
     evidence = prove_evidence_survives()

@@ -523,5 +523,68 @@ class TestResourceCliOutput(unittest.TestCase):
                         r.close()
 
 
+class TestRunnerErrorsNeverPass(unittest.TestCase):
+    """A runner error (here an unusable slot store, before or between completions) fails `check --run-hooks` and
+    `init --force --prove` like a failed required hook, with rollback; valid unclaimed and optional-failure runs pass."""
+
+    def setUp(self) -> None:
+        fast(self)
+
+    @staticmethod
+    def broken() -> None:
+        store.resources_db_path().parent.mkdir(parents=True, exist_ok=True)
+        store.resources_db_path().write_bytes(b"broken" * 100)
+
+    def test_check_run_hooks_fails_on_a_runner_error_and_passes_its_controls(self):
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            claimed = v5_repo(home / "claimed", [jobs.hook("pw")])
+            partial = v5_repo(home / "partial", [jobs.hook("lint", 1, browser=False), jobs.hook("e2e", 2)])
+            unclaimed = v5_repo(home / "unclaimed", [jobs.hook("unit", browser=False)])
+            optional = v5_repo(home / "optional", [jobs.hook("flaky", code=1, optional=True), jobs.hook("ok", browser=False)])
+            res = check_harness(str(optional), run_hooks=True)  # valid store: an optional failure stays a warning
+            self.assertEqual((res["ok"], res["hook_results"]["ran"]), (True, 2), res["errors"])
+            self.assertTrue(any("Optional hook 'flaky'" in w for w in res["warnings"]), res["warnings"])
+            self.broken()
+            for repo, ran in ((claimed, 0), (partial, 1)):
+                with self.subTest(repo=repo.parent.name):
+                    res = check_harness(str(repo), run_hooks=True)
+                    self.assertEqual((res["ok"], res["hook_results"]["ok"], res["hook_results"]["ran"],
+                                      res["hook_results"]["failed_required"]), (False, False, ran, []))
+                    self.assertTrue(any(e.startswith("Hook run failed: shared resource slots unavailable")
+                                        for e in res["errors"]), res["errors"])
+            self.assertIsNone(jobs.start("pw"))
+            self.assertIsNone(jobs.start("e2e"))
+            self.assertIsNotNone(jobs.start("lint"))
+            res = check_harness(str(unclaimed), run_hooks=True)  # no claim: the broken store is never touched
+            self.assertTrue(res["ok"], res["errors"])
+
+    def test_init_force_prove_rolls_back_and_records_a_failed_proof_on_a_runner_error(self):
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.trail import query_decisions
+
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("pw")])
+            before = {p.name: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+            self.broken()
+            res = bootstrap_verify_harness(str(repo), force=True, prove=True)
+            self.assertEqual((res["ok"], res["written"], res["rolled_back"]), (False, False, True), res)
+            self.assertIn("Hook run failed: shared resource slots unavailable", res["error"])
+            self.assertEqual({p.name: p.read_bytes() for p in (repo / ".factonio").iterdir()}, before)
+            self.assertIsNone(jobs.start("pw"))
+            results = [r.get("result") for r in query_decisions(phase="harness")]
+            self.assertIn("proof_failed", results)
+            self.assertNotIn("overwritten", results)
+            store.resources_db_path().unlink()  # control: a usable store proves the same plan
+            res = bootstrap_verify_harness(str(repo), force=True, prove=True)
+            self.assertTrue(res["ok"] and res["proof"]["ok"], res.get("error"))
+            self.assertIsNotNone(jobs.start("pw"))
+
+
 if __name__ == "__main__":
     unittest.main()
