@@ -387,7 +387,7 @@ def created_in_this_hold() -> frozenset[str]:
 
 _BOARD_TABLES = ("tasks", "task_links", "task_events", "task_runs", "task_comments")
 _BOARD_TASK_COLUMNS = ("id", "title", "status", "assignee", "created_by", "idempotency_key", KANBAN_WORKSTREAM_COLUMN)
-_RW = os.R_OK | os.W_OK
+_RW, _ACCESS_LOOKS = os.R_OK | os.W_OK, 3
 
 
 class StoreProblem(sqlite3.OperationalError):
@@ -458,19 +458,20 @@ def _file_problem(path: Path) -> Optional[str]:
 
 
 def _entry_problem(path: Path) -> tuple[Optional[str], int]:
-    """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size."""
+    """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size. SQLite
+    may replace a sidecar mid-check: a denial gets fresh looks (``_ACCESS_LOOKS`` in all); only ENOENT is absence."""
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode):
-            return f"unreadable ({path.name} is {'a symlink, ' * stat.S_ISLNK(st.st_mode)}not a regular file)", 0
-        if not os.access(path, _RW):
-            os.lstat(path)  # SQLite may have removed it meanwhile: only that ENOENT is absence
-            return f"unreadable (read-only: {path.name} is not readable and writable)", 0
+        for _ in range(_ACCESS_LOOKS):
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return f"unreadable ({path.name} is {'a symlink, ' * stat.S_ISLNK(st.st_mode)}not a regular file)", 0
+            if os.access(path, _RW):
+                return None, st.st_size
     except FileNotFoundError:
         return "missing", 0
     except OSError as exc:
         return f"unreadable ({exc.strerror or exc})", 0
-    return None, st.st_size
+    return f"unreadable (read-only: {path.name} is not readable and writable)", 0
 
 
 def board_health(path: Path) -> None:
