@@ -82,6 +82,7 @@ from .commands_common import (
     usage_error_exit,
 )
 from .commands_harness import (
+    HARNESS_DRY_RUN_ACTIONS,
     build_harness_parser,
     hook_timeout,
     print_harness,
@@ -111,6 +112,7 @@ from .commands_repos import (
     retry_limit_kwargs,
     UPDATE_FIELDS,
 )
+from .commands_decision_host import build_decision_host_parser, handle_decision_host
 from .commands_retry import build_retry_decision_parser, handle_retry_decision
 from .commands_specialists import build_specialists_parser, handle_specialists
 from .commands_workstreams import (
@@ -621,7 +623,11 @@ def _run_harness_approve(args: Any) -> dict[str, Any]:
     if getattr(args, "allow_paths", None) and not accept:
         raise ValueError("--allow-path applies only to harness approve --accept-journey-loosening")
     if not accept:
-        return approve_harness(args.repo, ref=getattr(args, "ref", None), revoke=bool(getattr(args, "revoke", False)))
+        return approve_harness(args.repo, ref=getattr(args, "ref", None), revoke=bool(getattr(args, "revoke", False)),
+                               dry_run=bool(getattr(args, "dry_run", False)))
+    if getattr(args, "dry_run", False):
+        raise ValueError("harness approve --accept-journey-loosening has no dry run (nothing was written): review the "
+                         "loosening with `hermes factonio harness audit <repo> --base <ref>` instead")
     if getattr(args, "revoke", False):
         raise ValueError("--accept-journey-loosening cannot be combined with --revoke")
     if getattr(args, "ref", None) is None or getattr(args, "base_ref", None) is None:
@@ -660,7 +666,14 @@ def _run_harness(args: Any) -> dict[str, Any]:
     action = args.action
     if getattr(args, "evidence", None) is not None and action != "journeys":
         raise ValueError(f"--evidence applies only to harness journeys, not {action}")
+    if getattr(args, "dry_run", False) and action not in HARNESS_DRY_RUN_ACTIONS:
+        raise ValueError(f"harness {action} has no dry run (nothing was run or written); --dry-run applies only to "
+                         f"harness {', '.join(HARNESS_DRY_RUN_ACTIONS)}")
     if action == "init":
+        if args.dry_run and args.prove:
+            raise ValueError("harness init --prove has no dry run: the proof runs the approved hooks in the checkout "
+                             "(nothing was run or written); preview with `harness init --dry-run`, then prove with "
+                             "`harness init --force --prove`")
         return bootstrap_verify_harness(args.repo, force=bool(args.force), dry_run=bool(args.dry_run), prove=bool(args.prove))
     if action == "check":
         return check_harness(
@@ -746,6 +759,14 @@ def _parser_arena(sub: Any) -> Any:
     return build_arena_parser(p)
 
 
+def _parser_decision_host(sub: Any) -> Any:
+    p = sub.add_parser(
+        "decision-host",
+        help="Show which surfaces can record owner decisions, or open and decide a harmless disposable probe (owner).",
+    )
+    return build_decision_host_parser(p)
+
+
 def _parser_telemetry(sub: Any) -> Any:
     p = sub.add_parser(
         "telemetry",
@@ -808,6 +829,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("land-change", _parser_land_change, _handle_land_change),
     CommandSpec("countersign", _parser_countersign, _handle_countersign),
     CommandSpec("retry-decision", _parser_retry_decision, handle_retry_decision),
+    CommandSpec("decision-host", _parser_decision_host, handle_decision_host),
     CommandSpec("close-change", _parser_close_change, handle_close_change),
     CommandSpec("archive", _parser_archive, handle_archive),
     CommandSpec("done", _parser_done, _handle_done),
@@ -832,7 +854,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|retry-decision|close-change|archive|done|pause|resume|restack-change|worktrees|cache"
+    "|land-change|countersign|retry-decision|decision-host|close-change|archive|done|pause|resume|restack-change|worktrees|cache"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -866,7 +888,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, close-change, archive, pause, resume, restack-change, worktrees, cache, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, close-change, archive, pause, resume, restack-change, worktrees, cache, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

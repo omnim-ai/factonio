@@ -3,7 +3,7 @@
 After `retry_limit.record_dashboard_decision` commits, `wake_driving_session` reads the assessment Card's trusted routing
 facts read-only (its stamped creator ``session_id`` and its notify subscriptions, which `retry_limit._spawn_assessment`
 wrote through `foundation.kanban_subscribe`), lets `retry_wake_notice.wake_session_key` pick the one keyed session,
-and asks the plugin host (`summaries.get_plugin_host`: the ``register(ctx)`` context) to queue
+and asks the plugin host (`summaries.inject_session_notice`: the ``register(ctx)`` context) to queue
 `retry_wake_notice.wake_notice` there with the public ``PluginContext.inject_message(..., session_key=...)``. Only the
 host's acceptance (``True``) counts as notified; it never proves a Build. A missing host, target or permission
 (``plugins.entries.factonio.allow_gateway_injection``), a refusal or any exception is ``False``: the owner continues
@@ -21,10 +21,10 @@ from __future__ import annotations
 
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
-from ..summaries import get_plugin_host
+from ..summaries import inject_session_notice
 from ..metrics import design_decision
 from ..trail import query_decisions_in_append_order
 from ..verification.retry_wake_notice import wake_notice, wake_session_key
@@ -45,22 +45,10 @@ def _driver_key(card_id: str, board: Optional[str] = None) -> Optional[str]:
     return None if row is None else wake_session_key(row[0], subs, current_profile_name("default"))
 
 
-def _wake(key_of: Callable[[], Optional[str]], notice: Callable[[], str]) -> bool:
-    """Ask the host once to queue ``notice()`` in session ``key_of()``; ``True`` only on its literal acceptance."""
-    inject = getattr(get_plugin_host(), "inject_message", None)
-    if not callable(inject):
-        return False
-    try:
-        key = key_of()
-        return key is not None and inject(notice(), role="user", session_key=key) is True
-    except Exception:  # an unreadable board, an absent Hermes seam or a host failure: the owner continues by hand
-        return False
-
-
 def wake_driving_session(row: Mapping[str, Any]) -> bool:
     """Queue one continuation request for the recorded decision ``row`` in the session driving its assessment Card;
     ``True`` only when the host accepted it."""
-    return _wake(lambda: _driver_key(str(row["assessment_card_id"])), lambda: wake_notice(row))
+    return inject_session_notice(lambda: _driver_key(str(row["assessment_card_id"])), lambda: wake_notice(row))
 
 
 def _starter(workstream: str) -> Optional[tuple[str, Optional[str]]]:
@@ -83,4 +71,4 @@ def _starter_key(workstream: str) -> Optional[str]:
 def wake_design_driver(row: Mapping[str, Any]) -> bool:
     """Queue one continuation request for the recorded Design decision ``row`` (`design_decision.wake_notice`) in the
     session that started its Workstream; ``True`` only when the host accepted it."""
-    return _wake(lambda: _starter_key(str(row["workstream"])), lambda: design_decision.wake_notice(row))
+    return inject_session_notice(lambda: _starter_key(str(row["workstream"])), lambda: design_decision.wake_notice(row))

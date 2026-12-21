@@ -8,7 +8,7 @@ Use these principles to decide whether a feature belongs in Factonio. The [pipel
 
 - **Make the result reviewable.** Show what the user asked for, what changed and which checks ran. When work stops, explain what needs a decision and who can make it.
 - **Keep verification independent.** The agent that wrote the code cannot certify its own work. Preserve the Information Barrier: Build and Code Check cannot see hidden scenarios, and Behavior Check judges the running software without reading the diff or source.
-- **Give owners control over autonomy.** The owner sets delivery policy for the Repository. Publishing pushes a branch and opens a pull or merge request. Landing merges the Change into its target branch. Let the owner require approval for one and automate the other.
+- **Give owners control over autonomy.** The owner sets delivery policy for the Repository. Publishing pushes a branch and opens a pull or merge request. Landing merges the Change into its target branch. Let the owner require approval for one and automate the other. An owner decision needs an explicit choice on a supported surface, bound to the exact terms shown; an agent's request is a proposal, never consent, and each surface reports what it supports today (`decision_support`).
 - **Fit the Repository.** Use its tools and conventions. Prefer a small extension to an existing Phase over a new workflow that every project must learn.
 - **Make decisions traceable.** Tie evidence to the Change and revision it covers. Keep the original result visible after a rerun. Only the owner can [countersign](cli-and-tools.md) a rejected or inconclusive AI review for a specific revision. That decision leaves Mechanical Verification, CI and other Merge Gate requirements in force.
 
