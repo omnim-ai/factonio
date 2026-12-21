@@ -8,7 +8,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests._harness_fixtures import _git, harness_cli
+from tests._harness_fixtures import _git, approve_cli_json
 from tests.test_harness_approval import _harness_repo, _register, _store_path
 from tests.test_v2_repos_policy import API, SLUG, _home, _patch_entry, _registry, _write_registry
 
@@ -25,14 +25,11 @@ class TestDuplicateApprovalProvenance(unittest.TestCase):
 
         with _home() as (_, client, repo):
             head = _git(repo, "rev-parse", "HEAD")
-            run = harness_cli()
             store = ha.approvals_store_path()
             url = f"{API}/v2/repos/{SLUG}/harness"
 
             def cli(*args: str) -> dict:
-                code, out, err = run("harness", "approve", "acme-svc", *args, "--json")
-                self.assertEqual(code, 0, out + err)
-                return json.loads(out)
+                return approve_cli_json(self, "acme-svc", *args)
 
             [action] = [a for a in client.get(url).json()["actions"] if a["kind"] == "approve_harness"]
 

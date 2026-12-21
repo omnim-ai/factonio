@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import json
 import os
 import shlex
 import shutil
@@ -241,6 +242,13 @@ def harness_cli() -> Callable[..., tuple[int, str, str]]:
         return code, out.getvalue(), err.getvalue()
 
     return run
+
+
+def approve_cli_json(test: unittest.TestCase, *args: str) -> dict[str, Any]:
+    """``hermes factonio harness approve *args --json`` (`harness_cli`), asserting exit 0; the decoded result."""
+    code, out, err = harness_cli()("harness", "approve", *args, "--json")
+    test.assertEqual(code, 0, out + err)
+    return json.loads(out)
 
 
 class TemplateRepo:

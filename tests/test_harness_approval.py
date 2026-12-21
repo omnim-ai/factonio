@@ -20,8 +20,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
-    _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_test_repo, as_v2_manifest, fake_env_runner,
-    harness_cli,
+    _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_cli_json, approve_test_repo, as_v2_manifest,
+    fake_env_runner, harness_cli,
 )
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -1465,15 +1465,10 @@ class TestGapWaiverApproval(unittest.TestCase):
 
 
 class TestApproveDryRunWritesNothing(unittest.TestCase):
-    def _approve(self, *args: str) -> dict[str, Any]:
-        code, out, err = harness_cli()("harness", "approve", *args, "--json")
-        self.assertEqual(code, 0, out + err)
-        return json.loads(out)
-
     def assert_dry_run_unwritten(self, home: Path, repo: Path, *args: str) -> dict[str, Any]:
         rows = _trail_rows()
         before = _home_files(home, repo)
-        res = self._approve(str(repo), *args, "--dry-run")
+        res = approve_cli_json(self, str(repo), *args, "--dry-run")
         self.assertEqual(_home_files(home, repo), before, "a dry run wrote under the Hermes home")
         self.assertEqual(_trail_rows(), rows, "a dry run wrote a Trail row")
         self.assertIs(res["dry_run"], True)
@@ -1486,7 +1481,7 @@ class TestApproveDryRunWritesNothing(unittest.TestCase):
             store = _store_path(home)
             fresh = self.assert_dry_run_unwritten(home, repo)
             self.assertFalse(store.exists())
-            real = self._approve(str(repo))
+            real = approve_cli_json(self, str(repo))
             self.assertEqual({k: v for k, v in fresh.items() if k not in ("dry_run", "approved_at")},
                              {k: v for k, v in real.items() if k != "approved_at"}, "same result shape")
             self.assertEqual(real["approval_change"], "added")
@@ -1509,7 +1504,7 @@ class TestApproveDryRunWritesNothing(unittest.TestCase):
             self.assertEqual((revoked["revoked"], revoked["approval_change"], revoked["revoked_digests"]),
                              (True, "revoked", [real["digest"]]))
             self.assertEqual(store.read_bytes(), before)
-            self.assertEqual(self._approve(str(repo), "--revoke")["approval_change"], "revoked")
+            self.assertEqual(approve_cli_json(self, str(repo), "--revoke")["approval_change"], "revoked")
             self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["approvals"], {})
             after = store.read_bytes()
             self.assertEqual(self.assert_dry_run_unwritten(home, repo, "--revoke")["approval_change"], "unchanged")

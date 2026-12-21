@@ -341,7 +341,8 @@ RESTACK_CHANGE_PARAMETERS: dict[str, Any] = {
         "verified_head_sha": {"type": "string", "description": "HEAD the existing verdict was given on."},
         "push": {"type": "boolean", "default": True, "description": "Force-with-lease push the rebased head."},
         "retarget": {"type": "boolean", "default": True, "description": "Retarget the Change base on its forge."},
-        "dry_run": {"type": "boolean", "default": False, "description": "Rebase and compare only; no push/retarget and no Trail row."},
+        "dry_run": {"type": "boolean", "default": False, "description": "Refused when true, before anything runs: restack has no dry run (it fetches and may rebuild "
+                    "generated files); use push=false and retarget=false."},
         "workstream": {"type": "string", "description": "Workstream for the Decision Trail."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail."},
     },

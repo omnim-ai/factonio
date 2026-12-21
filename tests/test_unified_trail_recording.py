@@ -304,14 +304,9 @@ class TestMergeParity(_Base):
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             inspect_pr_patch_id(REPO, 21)
             self.assertEqual(_rows("change_gate"), [])
-            restacked = restack_pr(REPO, 21, dry_run=True, workstream=WORKSTREAM)
-            code, out = _cli("--json", "restack-change", REPO, "21", "--dry-run")
-            self.assertEqual(_rows("restack_change"), [], "a dry run records no row, also on the fetch-error path")
-            real = restack_pr(REPO, 21, workstream=WORKSTREAM)
+            restacked = restack_pr(REPO, 21, workstream=WORKSTREAM)
         self.assertEqual(restacked["old_head_sha"], SHA_A, "restack inspected the live PR gate")
-        for res in (restacked, json.loads(out), real):
-            self.assertEqual(res["error"], "cannot fetch origin main")  # the fetch-error path
-        self.assertEqual(code, 1)
+        self.assertEqual(restacked["error"], "cannot fetch origin main")  # the fetch-error path
         [row] = _rows("restack_change")
         self.assertEqual((row["result"], row["evidence"]["dry_run"]), ("error", False), "restack records only its own row")
         self.assertEqual(_rows("change_gate"), [])

@@ -439,7 +439,8 @@ def build_restack_parser(p: Any) -> Any:
     p.add_argument("--verified-sha", default=None, help="HEAD the existing verdict was given on.")
     p.add_argument("--no-push", action="store_true", help="Do not push the rebased head.")
     p.add_argument("--no-retarget", action="store_true", help="Do not retarget the Change base on its forge.")
-    p.add_argument("--dry-run", action="store_true", help="Rebase and compare patch-ids only; no push/retarget and no Trail row.")
+    p.add_argument("--dry-run", action="store_true", help="Refused before anything runs: restack has no dry run (it fetches and may "
+                   "rebuild generated files); use --no-push --no-retarget.")
     return p
 
 

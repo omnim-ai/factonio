@@ -677,7 +677,7 @@ class TestRestack(unittest.TestCase):
             self.assertEqual(_trail_rows("restack_change")[0]["result"], "conflict")
             self._assert_clean(fx, before, tmp_before)
 
-    def test_dry_run_and_no_push_flags(self):
+    def test_no_push_flags(self):
         from factonio.repos import restack_pr
 
         with isolated_hermes_home(stores=True) as home, _git_env():
@@ -687,19 +687,54 @@ class TestRestack(unittest.TestCase):
             before, tmp_before = _checkout_state(fx.local), _restack_dirs()
             gh = _child_gh(fx)
             with mock.patch("factonio.repos._run_gh", gh):
-                dry = restack_pr("acme/sample", 7, parent_pr=5, dry_run=True)
-                no_push = restack_pr("acme/sample", 7, parent_pr=5, push=False, retarget=False)
-            for res in (dry, no_push):
-                self.assertTrue(res["ok"], res)
-                self.assertTrue(res["verdict_continuous"])
-                self.assertEqual((res["pushed"], res["retargeted"]), (False, False))
-                self.assertNotEqual(res["new_head_sha"], fx.child_sha)
-            self.assertTrue(dry["dry_run"])
+                res = restack_pr("acme/sample", 7, parent_pr=5, push=False, retarget=False)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["verdict_continuous"])
+            self.assertEqual((res["pushed"], res["retargeted"]), (False, False))
+            self.assertNotEqual(res["new_head_sha"], fx.child_sha)
             [row] = _trail_rows("restack_change")
-            self.assertIs(row["evidence"]["dry_run"], False, "only the real restack records a row")
+            self.assertEqual((row["result"], row["evidence"]["dry_run"]), ("continuous", False))
             self.assertEqual(fx.origin_ref("feat/child"), fx.child_sha)
             self.assertEqual(gh.edits(), [])
             self._assert_clean(fx, before, tmp_before)
+
+    def test_dry_run_is_refused_before_any_fetch_prune_or_trail_row(self):
+        from factonio.entrypoints.agent_tools import _tool_restack
+        from factonio.repos import restack_pr, restack_stack
+        from factonio.trail import query_decisions
+
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            fx = StackFixture(home)
+            _register(fx.local)
+            fx.squash_merge_parent()  # origin's main is now ahead of the registered clone's origin/main
+            away = home / "away-wt"
+            _git(fx.local, "worktree", "add", "-q", "--detach", str(away))
+            shutil.rmtree(away)  # a temporarily unavailable worktree that a prune would unregister
+            fetch_head = fx.local / ".git" / "FETCH_HEAD"
+
+            def clone_state() -> tuple[Any, ...]:
+                return (_git(fx.local, "for-each-ref", "--format=%(refname) %(objectname)"),
+                        fetch_head.read_bytes() if fetch_head.exists() else None,
+                        _git(fx.local, "worktree", "list", "--porcelain"), query_decisions(limit=500))
+
+            before, checkout, tmp_before = clone_state(), _checkout_state(fx.local), _restack_dirs()
+            self.assertIn(f"refs/remotes/origin/main {fx.init_sha}", before[0])
+            gh = _child_gh(fx)
+            calls = (lambda: restack_pr("acme/sample", 7, parent_pr=5, dry_run=True),
+                     lambda: restack_stack("acme/sample", parent_pr=5, dry_run=True),
+                     lambda: _tool_restack({"repo": "acme/sample", "change_id": 7, "dry_run": True}),
+                     lambda: _tool_restack({"repo": "acme/sample", "parent_change_id": 5, "dry_run": True}))
+            with mock.patch("factonio.repos._run_gh", gh):
+                for call in calls:
+                    with self.assertRaisesRegex(ValueError, "restack-change has no dry run.*without --dry-run"):
+                        call()
+                for argv in (("7", "--parent-change", "5"), ("--parent-change", "5"), ("--from-branch", "feat/parent")):
+                    code, out = _run_cli("restack-change", "acme/sample", *argv, "--dry-run", "--json")
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("restack-change has no dry run", json.loads(out)["error"])
+            self.assertEqual(clone_state(), before, "refs, FETCH_HEAD, worktree list and Trail are unchanged")
+            self.assertEqual((_checkout_state(fx.local), _restack_dirs() - tmp_before), (checkout, set()))
+            self.assertEqual(gh.calls, [], "no forge call")
 
     def test_refuses_closed_pr_and_stale_lease(self):
         from factonio.repos import restack_pr
@@ -827,7 +862,7 @@ class TestRestackCliAndTools(unittest.TestCase):
             fx.squash_merge_parent()
             gh = _child_gh(fx)
             with mock.patch("factonio.repos._run_gh", gh):
-                code, out = _run_cli("restack-change", "acme/sample", "7", "--parent-change", "5", "--dry-run")
+                code, out = _run_cli("restack-change", "acme/sample", "7", "--parent-change", "5", "--no-push")
                 self.assertEqual(code, 0, out)
                 self.assertIn("CONTINUOUS: acme/sample#7 feat/parent -> main", out)
                 code, out = _run_cli("restack-change", "acme/sample", "7", "--parent-change", "5", "--no-push", "--no-retarget", "--json")
@@ -858,10 +893,10 @@ class TestRestackCliAndTools(unittest.TestCase):
         handler = ctx.tools["factonio_restack_change"]["handler"]
         with mock.patch("factonio.entrypoints.agent_tools.restack_pr", return_value={"ok": True, "pr_number": 7}) as one, \
                 mock.patch("factonio.entrypoints.agent_tools.restack_stack", return_value={"ok": True, "results": []}) as many:
-            self.assertTrue(json.loads(handler({"repo": "acme/sample", "change_id": 7, "dry_run": True, "workstream": "t1"}))["ok"])
+            self.assertTrue(json.loads(handler({"repo": "acme/sample", "change_id": 7, "push": False, "workstream": "t1"}))["ok"])
             self.assertTrue(json.loads(handler({"repo": "acme/sample", "parent_change_id": 5}))["ok"])
         self.assertEqual(one.call_args.args, ("acme/sample", 7))
-        self.assertEqual((one.call_args.kwargs["dry_run"], one.call_args.kwargs["workstream"]), (True, "t1"))
+        self.assertEqual((one.call_args.kwargs["push"], one.call_args.kwargs["workstream"]), (False, "t1"))
         self.assertEqual(many.call_args.kwargs["parent_pr"], 5)
 
         spawn = ctx.tools["factonio_spawn_build"]["handler"]

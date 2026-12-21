@@ -199,13 +199,20 @@ def _resolve_old_base(
     )
 
 
+def _refuse_dry_run(dry_run: Any) -> None:
+    """Restack has no dry run: even without a push or retarget it fetches into the registered clone, prunes its
+    worktree registrations and may run the operator's ``generated_rebuild_command``, so a truthy ``dry_run`` is
+    refused before any of that, or any Trail row, happens."""
+    if dry_run:
+        raise ValueError("restack-change has no dry run (nothing was fetched, pruned, rebuilt or recorded): it "
+                         "fetches into the registered clone and may run the generated-file rebuild; run it without "
+                         "--dry-run (dry_run), adding --no-push --no-retarget to leave the forge untouched")
+
+
 def _record_restack(result: dict[str, Any], *, repo_slug: str, workstream: Optional[str],
                     card_id: Optional[str], actor: Optional[str]) -> None:
-    """Record the ``restack_change`` row; a dry run reports what it would do and records nothing on any path."""
     from ..trail import record_transition
 
-    if result.get("dry_run"):
-        return
     if result.get("refused"):
         outcome = "refused"
     elif result.get("conflict"):
@@ -360,14 +367,13 @@ def _restack_publish(
     remote: str,
     push: bool,
     retarget: bool,
-    dry_run: bool,
     pr_number: int,
     full_repo: str,
     old_base_branch: Any,
     target_base: str,
     host: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    if not dry_run and push and not result["noop"]:
+    if push and not result["noop"]:
         pushed = _facade._run_git(
             ["push", f"--force-with-lease=refs/heads/{head_branch}:{old_head}", remote,
              f"{new_head}:refs/heads/{head_branch}"],
@@ -376,7 +382,7 @@ def _restack_publish(
         if pushed.returncode != 0:
             return finish(error=git_err(pushed, "push --force-with-lease"))
         result["pushed"] = True
-    if not dry_run and retarget and old_base_branch != target_base:
+    if retarget and old_base_branch != target_base:
         forge_entry = _forge_entry(full_repo)
         if forge_entry is not None:
             try:
@@ -409,7 +415,6 @@ def _restack_in_worktree(
     remote: str,
     push: bool,
     retarget: bool,
-    dry_run: bool,
     pr_number: int,
     full_repo: str,
     old_base_branch: Any,
@@ -446,7 +451,7 @@ def _restack_in_worktree(
 
     stop = _restack_publish(
         finish, result, wt, head_branch=head_branch, old_head=old_head, new_head=new_head, remote=remote,
-        push=push, retarget=retarget, dry_run=dry_run, pr_number=pr_number, full_repo=full_repo,
+        push=push, retarget=retarget, pr_number=pr_number, full_repo=full_repo,
         old_base_branch=old_base_branch, target_base=target_base, host=host,
     )
     if stop is not None:
@@ -454,7 +459,7 @@ def _restack_in_worktree(
     return finish(ok=True)
 
 
-def _initial_restack_result(gate: dict[str, Any], full_repo: str, pr_number: int, dry_run: bool) -> dict[str, Any]:
+def _initial_restack_result(gate: dict[str, Any], full_repo: str, pr_number: int) -> dict[str, Any]:
     return {
         "ok": False,
         "repo": full_repo,
@@ -475,7 +480,7 @@ def _initial_restack_result(gate: dict[str, Any], full_repo: str, pr_number: int
         "conflict_files": [],
         "pushed": False,
         "retargeted": False,
-        "dry_run": bool(dry_run),
+        "dry_run": False,  # kept in the result and Trail evidence: restack refuses dry runs (`_refuse_dry_run`)
         "noop": False,
         "generated_conflict_files": [],
         "generated_only_conflict": False,
@@ -541,7 +546,7 @@ def _pause_refused(result: dict[str, Any], paused: dict[str, Any], *, slug: str,
     return result
 
 
-def _paused_restack(repo_spec: str, pr_number: int, dry_run: bool, *, workstream: Optional[str],
+def _paused_restack(repo_spec: str, pr_number: int, *, workstream: Optional[str],
                     card_id: Optional[str], actor: Optional[str]) -> Optional[dict[str, Any]]:
     """A restack refused by the pause gate before any Git or forge call (`_pause_refused`); ``None`` when the
     restack may proceed."""
@@ -549,7 +554,7 @@ def _paused_restack(repo_spec: str, pr_number: int, dry_run: bool, *, workstream
     paused = forge_pause_refusal(workstream, full_repo, pr_number, "restacking")
     if paused is None:
         return None
-    return _pause_refused(_initial_restack_result({}, full_repo, pr_number, dry_run), paused, slug=slug,
+    return _pause_refused(_initial_restack_result({}, full_repo, pr_number), paused, slug=slug,
                           card_id=card_id, actor=actor)
 
 
@@ -563,7 +568,7 @@ def _paused_stack(repo_spec: str, out: dict[str, Any], targets: list[Any], kwarg
     for target in [None] if isinstance(workstream, str) and workstream.strip() else targets:
         paused = forge_pause_refusal(workstream, full_repo, target, "restacking")
         if paused is not None:
-            result = {**out, "pr_number": out.get("parent_pr"), "dry_run": bool(kwargs.get("dry_run"))}
+            result = {**out, "pr_number": out.get("parent_pr"), "dry_run": False}
             return _pause_refused(result, paused, slug=slug, card_id=kwargs.get("card_id"), actor=kwargs.get("actor"))
     return None
 
@@ -600,12 +605,14 @@ def restack_pr(
 
     While the Workstream (``workstream``, else each one that recorded or published the Change:
     `recording_workstreams`) is paused, or its state is unknown, it refuses before any Git or forge call
-    (``refused: True``; ``blocked_by: state_unknown`` when unknown).
+    (``refused: True``; ``blocked_by: state_unknown`` when unknown). A truthy ``dry_run`` is refused first
+    (`_refuse_dry_run`).
     """
+    _refuse_dry_run(dry_run)
     pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha = _validate_restack_args(
         pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha,
     )
-    paused = _paused_restack(repo_spec, pr_number, dry_run, workstream=workstream, card_id=card_id, actor=actor)
+    paused = _paused_restack(repo_spec, pr_number, workstream=workstream, card_id=card_id, actor=actor)
     if paused is not None:
         return paused
 
@@ -613,7 +620,7 @@ def restack_pr(
     entry, cwd = registered_checkout(repo_spec)
     full_repo = str(gate.get("repo") or (entry or {}).get("repo") or normalize_repo(repo_spec)[0])
     repo_slug = str((entry or {}).get("slug") or normalize_repo(full_repo)[1])
-    result = _initial_restack_result(gate, full_repo, pr_number, dry_run)
+    result = _initial_restack_result(gate, full_repo, pr_number)
 
     def finish(**updates: Any) -> dict[str, Any]:
         result.update(updates)
@@ -660,7 +667,7 @@ def restack_pr(
     try:
         return _restack_in_worktree(
             finish, result, cwd, wt, old_head=old_head, old_base_commit=old_base_commit, target_ref=target_ref,
-            head_branch=head_branch, remote=remote, push=push, retarget=retarget, dry_run=dry_run,
+            head_branch=head_branch, remote=remote, push=push, retarget=retarget,
             pr_number=pr_number, full_repo=full_repo, old_base_branch=old_base_branch, target_base=target_base,
             rebuild_cmd=rebuild_cmd, host=host,
         )
@@ -738,8 +745,10 @@ def restack_stack(
     parent's base branch is the default ``new_base`` (where the parent landed).
 
     While the Workstream (``workstream``, else each one whose Build Card recorded ``parent_pr`` or ``from_branch``)
-    is paused, or its state is unknown, it refuses before any forge call, as `restack_pr` does.
+    is paused, or its state is unknown, it refuses before any forge call, as `restack_pr` does; a truthy
+    ``dry_run`` is refused first (`_refuse_dry_run`).
     """
+    _refuse_dry_run(kwargs.get("dry_run"))
     parent_pr, from_branch, new_base = _validated_stack_args(parent_pr, from_branch, new_base)
     entry = get_repo(repo_spec)
     full_repo = str(entry["repo"]) if entry else normalize_repo(repo_spec)[0]
