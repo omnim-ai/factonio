@@ -1196,6 +1196,7 @@ class TestRetryEligibilityBinding(unittest.TestCase):
         self.assertEqual(eligible(*valid), admitted("t_c2#1", "t_s2#1"))
         self.assertNotEqual(correction_failures(fix, ra.ledger_open_code_ids(
             fl.render_findings_ledger(ledger(*valid), retry_number=1, max_retries=3))), [])
+        self.assertEqual([rounds.specialist_text(SEC, n) for n in (0, 1, 2)], [False, True, False])  # its ordinals
         blank = bound_round(None, specialist={**SEC, "findings": ["leak", " "]})
         self.assertEqual(eligible(*blank), admitted("t_s2#1"))
         self.assertEqual([e["id"] for e in fl.ledger_groups(ledger(*blank))[fl.GROUP_OPEN_ADVISORY]], ["t_s2#2"])

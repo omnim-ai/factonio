@@ -349,6 +349,12 @@ def _mechanical_failure(build_id: str) -> str:
     return next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50) if r["decision"] == "mechanical_verify")
 
 
+def open_group(lane: str) -> str:
+    """The group an open finding of ``lane`` lists under: a specialist's structured finding is malformed (its findings
+    are text, `rounds.specialist_text`), optional advice; any other lane's here is a repair owed."""
+    return fl.GROUP_OPEN_ADVISORY if lane == "specialist" else fl.GROUP_OPEN_CODE
+
+
 def _ledger_groups(body: str) -> dict[str, list[str]]:
     groups = {}
     for title in (fl.GROUP_OPEN_CODE, fl.GROUP_OPEN_NON_CODE, fl.GROUP_OPEN_ADVISORY, fl.GROUP_FIXED):
@@ -482,7 +488,7 @@ class TestAdvisoryFlowLedger(unittest.TestCase):
                  card("t_sp", "specialist", 3, header=SPECIALIST_REQUIRED)]
         runs = {"t_c1": [run("pass", [ADV_CODE, {**ADV_CODE, "kind": None}])],
                 "t_bh": [run("pass", [ADV_BEH, {**ADV_BEH, "kind": "scenario"}])],
-                "t_sp": [run("pass", [ADV_CODE])]}
+                "t_sp": [run("pass", ["could be tidier"], reason="advice")]}  # a specialist's findings are text
         ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
         text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3)
         self.assertEqual(_ledger_groups(text), {
@@ -1131,7 +1137,7 @@ class TestRetryEvidenceGoverningRun(unittest.TestCase):
             with self.subTest(lane=lane):
                 e, cid = ev[f"t_s{n}#1"], f"t_s{n}"
                 self.assertEqual((e["group"], e["fields"][key], e["observed"][key]),
-                                 (fl.GROUP_OPEN_CODE, f"CURRENT-{lane}", f"ACTUAL-{lane}"))
+                                 (open_group(lane), f"CURRENT-{lane}", f"ACTUAL-{lane}"))
                 self.assertTrue(e["source"].startswith(f'Card `{cid}`, run "{runs[cid][4]}", finding 1;'), e["source"])
                 self.assertEqual(e["reported_on"], f'an earlier run of Card `{cid}` (run "{runs[cid][0]}"), not this '
                                                    "finding's run; it decides nothing for this finding")
@@ -1163,7 +1169,7 @@ class TestRetryEvidenceGoverningRun(unittest.TestCase):
                 spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
             body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
             self.assert_governing(body, _run_ids())
-        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1", "t_l#1", receipt])
+        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_l#1", receipt])  # t_s3#1: open_group
 
 
 SHA_3 = "3" * 40
@@ -1215,16 +1221,17 @@ class TestRetryEvidenceHistory(unittest.TestCase):
                         self.assertEqual(r["evidence"], fl.WITHHELD_BEHAVIOR_STATUS if lane == "behavior" else proof)
                         self.assertEqual((r["observed"]["run_id"], r["observed"]["head_sha"],
                                           r["observed"]["fields"][key]), ("5", SHA_1, label))
-                    self.assertEqual([e["id"] for e in fl.ledger_groups(ledger)[fl.GROUP_OPEN_CODE]], ids)
+                    self.assertEqual([e["id"] for e in fl.ledger_groups(ledger)[open_group(lane)]], ids)
                     if lane != "specialist":  # the next Verify Card lists the rerun's findings only
                         recorded = fl.recorded_findings(tasks, runs, unit="u1")
                         self.assertEqual([e["id"] for e in fl.prior_findings(ledger, lane, recorded)], ids)
                     text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3)
-                    self.assertIn(f"Counts: open code {len(ids)}, open non-code 0, fixed 0;", text)
+                    self.assertIn(f"Counts: open code {0 if lane == 'specialist' else len(ids)}, open non-code 0, fixed 0;",
+                                  text)
                     ev = _evidence(text)
                     for n, (label, mark, _) in PROOF.items():
                         e = ev[f"t_a#{n}"]
-                        self.assertEqual(e["group"], fl.GROUP_OPEN_CODE if n <= len(ids) else fl.GROUP_HISTORY)
+                        self.assertEqual(e["group"], open_group(lane) if n <= len(ids) else fl.GROUP_HISTORY)
                         self.assertEqual((e["observed"][key], e["earlier_head"]), (label, f"`{SHA_1}`"))
                         self.assertTrue(e["reports"][0][0].endswith(f"head `{SHA_2}`: `{mark}`"), e["reports"])
                     lane_id = "specialist:sec" if lane == "specialist" else lane
@@ -1304,7 +1311,7 @@ class TestRetryEvidenceHistoryThroughCards(unittest.TestCase):
                 for k, (label, mark, proof) in PROOF.items():
                     with self.subTest(lane=lane, finding=f"{cid}#{k}"):
                         e = ev[f"{cid}#{k}"]
-                        self.assertEqual(e["group"], fl.GROUP_OPEN_CODE if k <= kept else fl.GROUP_HISTORY)
+                        self.assertEqual(e["group"], open_group(lane) if k <= kept else fl.GROUP_HISTORY)
                         self.assertEqual((e["observed"][key], e["earlier_head"]), (f"{label}-{lane}", f"`{SHA_1}`"))
                         self.assertIn(f'(run "{runs[cid][0]}")', e["reported_on"])
                         self.assertEqual(e["reports"], [(f'Card `{cid}r`, run "{runs[cid + "r"][0]}"; lane `{lane_id}`, '
@@ -1314,7 +1321,7 @@ class TestRetryEvidenceHistoryThroughCards(unittest.TestCase):
                         self.assertEqual(e["source"], f'Card `{cid}`, run "{runs[cid][1]}"' + (
                             f", finding {k}; {where}" if k <= kept else f" (selected), which records no such finding; {where}"))
         self.assertNotIn("BEHAVIOR-STATUS-SENTINEL", body)
-        self.assertIn("Counts: open code 4, open non-code 0, fixed 0;", body)  # with the board's Mechanical receipt
+        self.assertIn("Counts: open code 3, open non-code 0, fixed 0;", body)  # with the board's Mechanical receipt
 
     def test_retry_evidence_history_survives_fewer_findings_in_a_persisted_retry(self):
         with isolated_hermes_home() as home:
@@ -1334,7 +1341,7 @@ class TestRetryEvidenceHistoryThroughCards(unittest.TestCase):
                 spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
             body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
             self.assert_history(body, _run_ids())
-        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1", receipt])
+        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", receipt])  # t_s3#1: open_group
 
 
 CLASSIFIED = [(lane, kind, sev, size) for lane, pairs in VARIANTS.items() for kind, sev in pairs for size in range(4)]
@@ -1399,19 +1406,21 @@ class TestRetryEvidenceClassificationThroughCards(unittest.TestCase):
                 self.assertIn(f'an earlier run of Card `{cid}` (run "{runs_a[cid][0]}")', a["reported_on"])
                 self.assertEqual([(r[0].split("; ", 1)[1], r[1]) for r in a["reports"]],
                                  [(r[0].split("; ", 1)[1], r[1]) for r in b["reports"]])
-                self.assertEqual(a["group"], fl.GROUP_OPEN_CODE if size else fl.GROUP_HISTORY)
+                self.assertEqual(a["group"], open_group(lane) if size else fl.GROUP_HISTORY)
                 self.assertTrue(a["source"].endswith(f"head `{SHA_3}`") and a["reports"][0][0].endswith(
                     f"head `{SHA_2}`: `open`"), a)  # source, reader and current heads stay apart
                 if size:  # the replacement keeps its own classification and text; the earlier one stays observed
                     self.assertEqual((a["recorded as"], a["fields"][key]),
-                                     ("kind `code`, severity `blocking`; status `open`", f"CUR-{i}-0"))
+                                     (f"kind `code`, severity `{'non-blocking' if lane == 'specialist' else 'blocking'}`;"
+                                      " status `open`", f"CUR-{i}-0"))
         inv_b, inv_a = evb["t_inv#1"], eva["t_inv#1"]
         self.assertEqual(inv_b["recorded as"], "kind `code`, severity `blocking`; status `open`")  # routing default
         self.assertEqual((inv_a["observed"]["input"], inv_a["earlier_class"]),
                          ("INVALID", f"kind ({fl.CLASS_INVALID}), severity ({fl.CLASS_NOT_RECORDED})"))
-        owed = sum(size for *_, size in CLASSIFIED)
+        owed = sum(size for lane, *_, size in CLASSIFIED if lane != "specialist")
         self.assertIn(f"Counts: open code {owed + 1}, open non-code 0, fixed 0;", after)  # + the Mechanical receipt
-        self.assertIn("Open advisories (no repair owed): 0.", after)
+        malformed = sum(size for lane, *_, size in CLASSIFIED if lane == "specialist")  # `open_group`
+        self.assertIn(f"Open advisories (no repair owed): {malformed}.", after)
         receipts = [fid for fid in eva if fid.startswith("d_")]  # the board's one Mechanical receipt
         self.assertEqual(len(receipts), 1)
         self.assertEqual(sorted(set(eva) - set(receipts)), sorted([f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1)
@@ -1429,7 +1438,8 @@ class TestRetryEvidenceClassificationThroughCards(unittest.TestCase):
         bodies = self._bodies(assessment=True)
         self.assert_unchanged(bodies)
         *owed, receipt = ledger_open_code_ids(bodies[True][0])
-        self.assertEqual(owed, [f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1) for k in range(1, c[3] + 1)])
+        self.assertEqual(owed, [f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1) if c[0] != "specialist"
+                                for k in range(1, c[3] + 1)])  # a specialist's structure: `open_group`
         self.assertTrue(receipt.startswith("d_"), receipt)  # the board's Mechanical receipt, listed last
 
 
