@@ -387,7 +387,7 @@ def created_in_this_hold() -> frozenset[str]:
 
 _BOARD_TABLES = ("tasks", "task_links", "task_events", "task_runs", "task_comments")
 _BOARD_TASK_COLUMNS = ("id", "title", "status", "assignee", "created_by", "idempotency_key", KANBAN_WORKSTREAM_COLUMN)
-_RW = os.R_OK | os.W_OK
+_RW, _ACCESS_LOOKS = os.R_OK | os.W_OK, 3
 
 
 class StoreProblem(sqlite3.OperationalError):
@@ -457,16 +457,9 @@ def _file_problem(path: Path) -> Optional[str]:
     return None
 
 
-_ACCESS_LOOKS = 3
-
-
 def _entry_problem(path: Path) -> tuple[Optional[str], int]:
-    """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size.
-
-    SQLite removes and recreates a sidecar between our ``lstat`` and ``access``, so a failed access is re-observed
-    from a fresh ``lstat`` at most ``_ACCESS_LOOKS`` times in all: it passes only on a regular file that is then
-    readable and writable, is absent only on ``ENOENT``, and any other outcome, including denial on every look, is
-    refused."""
+    """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size. SQLite
+    may replace a sidecar mid-check: a denial gets fresh looks (``_ACCESS_LOOKS`` in all); only ENOENT is absence."""
     try:
         for _ in range(_ACCESS_LOOKS):
             st = os.lstat(path)
