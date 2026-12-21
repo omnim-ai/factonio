@@ -416,6 +416,37 @@ describe('Resources tab (GET /v2/resources)', () => {
     expect(m.rests).toEqual([])  // reading never writes
   })
 
+  test('a reading carrying its own error keeps the last good board, stale, under that error, then recovers', () => {
+    const CONFIG = 'settings.resources.browser must be a positive integer'
+    let state: QueryResult = ok({ tab: true, error: CONFIG, items: [] })
+    const table = (key: string): QueryResult | undefined => ({ status: ok({ capabilities: ['v2_repos', 'v2_policy', 'v2_resources'], attention: null }), repos: ok(REPOS), policy: ok(POLICY), resources: state } as Record<string, QueryResult>)[key]
+    env.queryData = { v2: (o: UseQueryOptions<unknown>) => table(String(o.queryKey[2])) ?? LOADING }
+    const m = mountArea('page')
+    setLocation('#/factonio?tab=resources')
+    const tree = () => { m.render(); return m.render() }
+    const board = (t: unknown) => get(t, hasCls('fc2-res-board'))
+    const reading = (t: unknown) => find(t, byAttr('data-reading-error', 'true'))
+    let t = tree()  // a first reading in error: the error alone, never "none configured" nor a stale board
+    expect([normText(must(reading(t)).node), board(t).props['data-stale'], find(t, byAttr('data-resource-detail', 'browser'))]).toEqual([CONFIG, 'false', null])
+    expect(normText(board(t))).not.toContain('No shared resources are configured')
+    state = ok(BOARD)
+    t = tree()
+    expect([reading(t), board(t).props['data-stale'], find(t, byAttr('data-resource-detail', 'browser')) !== null]).toEqual([null, 'false', true])
+    state = ok({ tab: true, error: CONFIG, items: [] })
+    t = tree()
+    expect(find(t, byAttr('data-resource-detail', 'browser'))).not.toBeNull()  // the last good holders and queue stay
+    expect(normText(get(t, byAttr('data-resource-detail', 'browser')))).toContain('t_2 acme/web · hook e2e')
+    expect([normText(must(reading(t)).node), board(t).props['data-stale']]).toEqual([`${CONFIG} Showing the last good reading; retrying.`, 'true'])
+    expect(env.queries.filter(q => q.key.join('/') === 'factonio/v2/resources').map(q => q.interval)).toContain(3000)  // still polling
+    state = { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'resources.db is unreadable.' } } } }
+    t = tree()  // a failed request over it: still the last good board, the request error shown
+    expect([find(t, byAttr('data-resource-detail', 'browser')) !== null, find(t, byAttr('data-refresh-error', 'true')) !== null]).toEqual([true, true])
+    state = ok({ ...BOARD, items: [BOARD.items[1]] })
+    t = tree()  // recovery replaces the retained board
+    expect([reading(t), find(t, byAttr('data-refresh-error', 'true')), board(t).props['data-stale'], find(t, byAttr('data-resource-detail', 'port')) !== null, find(t, byAttr('data-resource-detail', 'browser'))]).toEqual([null, null, 'false', true, null])
+    expect(m.rests).toEqual([])  // reading never writes
+  })
+
   test('no resources points to Settings', () => {
     expect(normText(get(openTab({ tab: true, error: null, items: [] }).tree(), hasCls('fc2-res-board')))).toContain('No shared resources are configured. Add one in Settings')
   })

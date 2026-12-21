@@ -58,14 +58,15 @@ function ResourceDetail({ r }: { r: ResourceBoardItemV2 }) {
   </div>
 }
 
-function Board({ data, refreshError }: { data: ResourcesBoardV2; refreshError: string | null }) {
+/** ``error``: the reading's own error; with ``stale`` the board shown is the last error-free reading instead of it. */
+function Board({ data, error, stale, refreshError }: { data: ResourcesBoardV2; error: string | null; stale: boolean; refreshError: string | null }) {
   const [picked, setPicked] = useState<string | null>(null)
   const current = data.items.find(r => r.name === picked) ?? data.items[0]
-  return <div className="fc2-res-board">
+  return <div className="fc2-res-board" data-stale={stale ? 'true' : 'false'}>
     {refreshError === null ? null : <p key="x" className="fc2-err" role="alert" data-refresh-error="true">{`Couldn't refresh: ${refreshError} Showing the last reading; retrying.`}</p>}
-    {data.error === null ? null : <p key="w" className="fc2-note" data-tone="warn"><Glyph kind="dia" />{` ${data.error}`}</p>}
+    {error === null ? null : <p key="w" className="fc2-note" data-tone="warn" role={stale ? 'alert' : undefined} data-reading-error="true"><Glyph kind="dia" />{` ${error}`}{stale ? <span key="s" className="fc2-help">{' Showing the last good reading; retrying.'}</span> : null}</p>}
     {current === undefined
-      ? <p key="none" className="fc2-help">{'No shared resources are configured. '}<NavLink key="l" href={SETTINGS_HREF}>{'Add one in Settings'}</NavLink></p>
+      ? error === null ? <p key="none" className="fc2-help">{'No shared resources are configured. '}<NavLink key="l" href={SETTINGS_HREF}>{'Add one in Settings'}</NavLink></p> : null
       : <div key="split" className="fc2-res-split">
           <ResourceList key="l" items={data.items} selected={current.name} onSelect={setPicked} />
           <ResourceDetail key="d" r={current} />
@@ -78,7 +79,8 @@ function Board({ data, refreshError }: { data: ResourcesBoardV2; refreshError: s
 export const RESOURCES_POLL_MS = 3_000
 
 /** The Resources tab (`GET /v2/resources`): who holds each slot and who waits, reloaded on open and polled while open.
- * A failed refresh keeps the last good reading (`useKept`) with the error shown, and polling goes on until it recovers. */
+ * A failed refresh keeps the last good reading (`useKept`) with the error shown, and polling goes on until it recovers.
+ * So does a reading carrying its own `error` (no items): the last error-free board stays, marked stale, under it. */
 export function ResourcesBoard({ ctx }: { ctx: PluginContext }) {
   const client = useQueryClient()
   const openedRef = useRef(false)
@@ -91,6 +93,12 @@ export function ResourcesBoard({ ctx }: { ctx: PluginContext }) {
   }, [client])
   const { query, paused } = useV2Query<ResourcesBoardV2>(ctx, { queryKey: RESOURCES_KEY, queryFn: () => getResources(ctx) }, RESOURCES_POLL_MS)
   const kept = useKept(query)
+  const [good, setGood] = useState<ResourcesBoardV2 | null>(null)
+  const latest = kept.data
+  useEffect(() => { if (latest !== undefined && latest.error === null) setGood(latest) }, [latest])
   const refreshError = kept.isError && kept.data !== undefined ? parseV2Error(kept.error).message : null
-  return <ScreenState query={kept} paused={paused}>{data => <Board data={data} refreshError={refreshError} />}</ScreenState>
+  return <ScreenState query={kept} paused={paused}>{data => {
+    const shown = data.error !== null && good !== null ? good : data
+    return <Board data={shown} error={data.error} stale={shown !== data} refreshError={refreshError} />
+  }}</ScreenState>
 }

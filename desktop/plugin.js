@@ -9278,11 +9278,12 @@ function ResourceDetail({ r }) {
     ]
   });
 }
-function Board({ data, refreshError }) {
+function Board({ data, error, stale, refreshError }) {
   const [picked, setPicked] = useState(null);
   const current = data.items.find((r) => r.name === picked) ?? data.items[0];
   return /* @__PURE__ */ jsxs23("div", {
     className: "fc2-res-board",
+    "data-stale": stale ? "true" : "false",
     children: [
       refreshError === null ? null : /* @__PURE__ */ jsx30("p", {
         className: "fc2-err",
@@ -9290,17 +9291,23 @@ function Board({ data, refreshError }) {
         "data-refresh-error": "true",
         children: `Couldn't refresh: ${refreshError} Showing the last reading; retrying.`
       }, "x"),
-      data.error === null ? null : /* @__PURE__ */ jsxs23("p", {
+      error === null ? null : /* @__PURE__ */ jsxs23("p", {
         className: "fc2-note",
         "data-tone": "warn",
+        role: stale ? "alert" : undefined,
+        "data-reading-error": "true",
         children: [
           /* @__PURE__ */ jsx30(Glyph, {
             kind: "dia"
           }),
-          ` ${data.error}`
+          ` ${error}`,
+          stale ? /* @__PURE__ */ jsx30("span", {
+            className: "fc2-help",
+            children: " Showing the last good reading; retrying."
+          }, "s") : null
         ]
       }, "w"),
-      current === undefined ? /* @__PURE__ */ jsxs23("p", {
+      current === undefined ? error === null ? /* @__PURE__ */ jsxs23("p", {
         className: "fc2-help",
         children: [
           "No shared resources are configured. ",
@@ -9309,7 +9316,7 @@ function Board({ data, refreshError }) {
             children: "Add one in Settings"
           }, "l")
         ]
-      }, "none") : /* @__PURE__ */ jsxs23("div", {
+      }, "none") : null : /* @__PURE__ */ jsxs23("div", {
         className: "fc2-res-split",
         children: [
           /* @__PURE__ */ jsx30(ResourceList, {
@@ -9349,14 +9356,25 @@ function ResourcesBoard({ ctx }) {
   }, [client]);
   const { query, paused } = useV2Query(ctx, { queryKey: RESOURCES_KEY, queryFn: () => getResources(ctx) }, RESOURCES_POLL_MS);
   const kept = useKept(query);
+  const [good, setGood] = useState(null);
+  const latest = kept.data;
+  useEffect(() => {
+    if (latest !== undefined && latest.error === null)
+      setGood(latest);
+  }, [latest]);
   const refreshError = kept.isError && kept.data !== undefined ? parseV2Error(kept.error).message : null;
   return /* @__PURE__ */ jsx30(ScreenState, {
     query: kept,
     paused,
-    children: (data) => /* @__PURE__ */ jsx30(Board, {
-      data,
-      refreshError
-    })
+    children: (data) => {
+      const shown = data.error !== null && good !== null ? good : data;
+      return /* @__PURE__ */ jsx30(Board, {
+        data: shown,
+        error: data.error,
+        stale: shown !== data,
+        refreshError
+      });
+    }
   });
 }
 
