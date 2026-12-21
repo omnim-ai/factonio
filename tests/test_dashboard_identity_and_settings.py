@@ -1075,7 +1075,7 @@ class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
 class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
     """`GET /status` api_version + capability manifest, and the `dashboard/schemas.py` wire models."""
 
-    CAPABILITIES = ("arena_evaluate", "countersign", "harness_approve", "harness_audit", "land_change",
+    CAPABILITIES = ("arena_evaluate", "countersign", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
                     "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
                     "repo_settings", "retry_decision", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
@@ -1101,7 +1101,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.text)
         body = res.json()
         self.assertEqual(set(body), {"ok", "repos_count", "counts", "models", "cross_model_warning", "api_version",
-                                     "capabilities", "attention"})
+                                     "capabilities", "attention", "decision_support"})
         self.assertEqual(body["attention"], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
                                              "outside_need_you_count": None, "maintenance_count": 0})
         self.assertEqual((body["ok"], body["repos_count"], body["cross_model_warning"], body["api_version"]),
@@ -1276,11 +1276,14 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         history_path = schemas_path.with_name("schemas_history.py")
         self.assertEqual(fresh._schemas.MechanicalRoundV2.__module__, fresh._schemas.__name__)  # run in its namespace
         self.assertEqual(fresh._schemas.DependencyPlanV2.__module__, fresh._schemas.__name__)
+        self.assertEqual(fresh._schemas.StatusResponse.__module__, fresh._schemas.__name__)
         self.assertTrue(fresh._schemas.__doc__.startswith("Pydantic wire schemas"))  # the sibling keeps its docstring
         for path, typing_only, allowed in (
-                (schemas_path, ["dashboard.schemas_history", "dashboard.schemas_dependencies"], {"importlib", "pathlib", "sys"}),
+                (schemas_path, ["dashboard.schemas_status", "dashboard.schemas_history", "dashboard.schemas_dependencies"],
+                 {"importlib", "pathlib", "sys"}),
                 (history_path, ["dashboard.schemas"], set()), (schemas_path.with_name("schemas_dependencies.py"), ["dashboard.schemas"], set()),
-                (schemas_path.with_name("schemas_insights.py"), [], set())):
+                (schemas_path.with_name("schemas_insights.py"), [], set()),
+                (schemas_path.with_name("schemas_status.py"), ["dashboard.schemas"], set())):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             guarded = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "TYPE_CHECKING"]
             self.assertEqual([(n.body[0].module, n.orelse) for n in guarded if isinstance(n.body[0], ast.ImportFrom)
