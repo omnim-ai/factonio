@@ -3,7 +3,8 @@
 // `authedFetch`, which attaches the tab's own host sign-in; this page never reads, stores or sends a credential.
 // A choice is recorded once. Only a complete view of this probe showing the receipt, or the server's own refusal,
 // settles a submission: after a lost, ambiguous or malformed answer every choice stays locked and the only control
-// re-reads without resending.
+// re-reads without resending. A choice this browser cannot prepare (no strong request ID) is never sent, so it reads
+// "Not sent" and every choice stays open.
 (() => {
   "use strict";
   const SDK = window.__HERMES_PLUGIN_SDK__;
@@ -24,6 +25,15 @@
       && text(r.surface);
   }
   const API = "/api/plugins/factonio/v2/decision-host/probes/";
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  // The submission body with a fresh random request ID, or null when this browser cannot make a strong one
+  // (`crypto.randomUUID` exists only in secure contexts: https or localhost).
+  function prepare(p, c) {
+    let key;
+    try { key = globalThis.crypto.randomUUID(); } catch (e) { return null; }
+    if (typeof key !== "string" || !UUID.test(key)) return null;
+    return JSON.stringify({ version: p.version, choice: c.id, inputs: {}, idempotency_key: key, intent: c.intent });
+  }
 
   function mount(root, probeId, send) {
     const el = (tag, text) => {
@@ -111,15 +121,20 @@
       await load();
     }
     async function choose(p, c) {
+      const submission = prepare(p, c);
+      if (submission === null) {
+        say(`Not sent: this browser could not prepare your ${c.id} choice (it could not create a secure request ` +
+            "ID). Nothing was sent or recorded. Open this page in a Dashboard tab served over https or localhost, " +
+            "then choose again.");
+        return;
+      }
       for (const b of choices.querySelectorAll("button")) b.disabled = true;
       say("Recording\u2026");
       pending = { choice: c.id, why: "the request did not complete.", committed: false };
       let res = null, body = null;
       try {
         res = await send(api + "/choices?surface=dashboard", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ version: p.version, choice: c.id, inputs: {}, idempotency_key: crypto.randomUUID(),
-                                 intent: c.intent }),
+          method: "POST", headers: { "Content-Type": "application/json" }, body: submission,
         });
         body = await res.json().catch(() => null);
       } catch (e) { res = null; }

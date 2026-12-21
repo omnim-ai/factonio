@@ -426,6 +426,41 @@ class TestAuthorityPage(unittest.TestCase):
             rows = trail_rows(home)
         self.assertEqual((rows.count(("decision_host_choice", "human")), len(host.calls)), (2, 2))
 
+    def test_authority_page_a_choice_the_browser_cannot_prepare_is_not_sent_and_can_be_chosen_again(self):
+        generators = {"missing": "undefined", "throwing": "() => { throw new Error('insecure context'); }",
+                      "weak": "() => 'not-a-uuid'"}
+        api, host = _Http(), FakeHost()
+        with owner_home(host) as home:
+            for choice, (name, generator) in ((c, g) for c in ("confirm", "decline") for g in generators.items()):
+                with self.subTest(choice=choice, generator=name):
+                    probe, notices, rows = api.open(), len(host.calls), len(trail_rows(home))
+                    with review(api, probe["id"]) as page:
+                        page.settled(1)
+                        page.page.evaluate("Object.defineProperty(crypto, 'randomUUID', "
+                                           f"{{value: {generator}, configurable: true}})")
+                        unsent = page.click(choice.capitalize(), 1)
+                        stored, unsent_rows = api.get(probe["id"]).json()["request"], len(trail_rows(home))
+                        unsent_posts, unsent_notices = page.posts(), len(host.calls)
+                        page.page.evaluate("delete crypto.randomUUID")  # the control: a capable browser
+                        sent = page.click(choice.capitalize(), 2)
+                        posts = page.posts()
+                    status = unsent["status"]
+                    self.assertTrue(status.startswith("Not sent: this browser could not prepare your "
+                                                      f"{choice} choice"), status)
+                    self.assertIn("Nothing was sent or recorded.", status)
+                    self.assertIn("https or localhost", status)
+                    for claim in ("Outcome unknown", "may still be recorded", "accepted", "Recording"):
+                        self.assertNotIn(claim, status)
+                    self.assertEqual(([b["disabled"] for b in unsent["choices"]], unsent["recheck"]),
+                                     ([False, False], []))
+                    self.assertEqual((unsent_posts, unsent_rows - rows, unsent_notices - notices), (0, 0, 0))
+                    self.assertEqual((stored["state"], stored["receipt"]), ("open", None))
+                    receipt = api.get(probe["id"]).json()["request"]["receipt"]
+                    self.assertTrue(sent["status"].startswith(f"Recorded: {choice} (receipt {receipt['id']})"),
+                                    sent["status"])
+                    self.assertEqual((sent["choices"], sent["recheck"], posts), ([], [], 1))
+                    self.assertEqual(len(host.calls), notices + 1)
+
     def test_authority_page_without_a_probe_id_reads_nothing(self):
         with owner_home(), review(_Http(), "../v2/status") as page:
             deadline = time.monotonic() + 15
