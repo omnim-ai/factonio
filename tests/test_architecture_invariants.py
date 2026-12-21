@@ -1344,7 +1344,8 @@ def _domain(name: str, *files: str) -> dict[str, str]:
 
 TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
-    **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e"),
+    **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e", "decision_host",
+              "decision_host_page", "decision_host_dashboard"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
               "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "insights_observation",
               "insights_performance_summary", "insights_performance_detail", "insights_hook_isolation",
@@ -1383,8 +1384,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "workstream_modes", "workstream_done", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
               "workstream_pause_resume", "workstream_pause_forge", "intervention_resume_environment",
               "archived_workstream_creation", "archived_workstream_admission",
-              "findings_ledger", "verify_reports", "retry_limit", "round_charge", "round_charge_evidence",
-              "round_charge_readers", "non_code_findings", "design_decision_wake",
+              "findings_ledger", "verify_reports", "retry_limit", "quick_retry_decision", "round_charge",
+              "round_charge_evidence", "round_charge_readers", "non_code_findings", "design_decision_wake",
               "design_decision_continuation", "design_decision_driver"),
     **_domain("plugin", "plugin_registration", "handoff_rediscovery", "plugin_load_deadline"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy", "suite_isolation",

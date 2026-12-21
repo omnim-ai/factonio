@@ -159,7 +159,8 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
                        allow_closed: bool, idempotency_key: Optional[str]) -> tuple[dict[str, Any], bool, str, str]:
     """``(trail evidence, replay, header stamp lines, generated sections)``: closed-workstream, non-code-only
     (`guards.guard_non_code_only`), advisory-only and Retry-limit (`retry_limit.guard_retry_limit`) and complete-round
-    guards, then a Retry's ``## Fix Inventory`` (under an owner's ``complete_fix``) and generated ``## Findings
+    guards, then a Retry's ``## Fix Inventory`` (under an owner's ``complete_fix``) or ``## Owner Direction`` (an
+    owner-directed ``different_approach`` / ``spec_conflict``) and generated ``## Findings
     Ledger`` (``""`` for a Unit's first Build), whose ``Open: fix in this Change`` ids a Retry's ``- Mandatory
     findings:`` stamp and ``## Correction Report`` list for its completion's ``corrections``.
 
@@ -182,7 +183,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
         **({"retry_decision_id": decision_id} if decision_id else {}),
         **({"closed_workstream_override": True} if closed_override else {}),
     }, False, (retry_decision_stamp_line(decision_id) if decision_id else "") + mandatory, \
-        limit["fix_inventory"] + ledger + correction_section(owed)
+        limit["decision_section"] + ledger + correction_section(owed)
 
 
 def spawn_build_card(

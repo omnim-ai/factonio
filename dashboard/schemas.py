@@ -38,6 +38,8 @@ __all__ = [
     "InterventionCommentV2", "InterventionClosedV2", "InterventionPriorDecisionV2", "InterventionPriorV2",
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
+    "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
+    "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -108,18 +110,10 @@ class AttentionSummaryV2(_Wire):
         return self
 
 
-class StatusResponse(_Wire):
-    """`GET /status`: status pill, API version, capabilities and the global inbox summary (null: store unreadable)."""
-
-    ok: bool; repos_count: int; counts: dict[str, int]; models: dict[str, dict[str, Any]]
-    cross_model_warning: Optional[str]; api_version: int; capabilities: list[str]
-    attention: Optional[AttentionSummaryV2]
-
-    @model_validator(mode="after")
-    def _global_attention(self) -> "StatusResponse":
-        if self.attention is not None and self.attention.outside_need_you_count is not None:
-            raise ValueError("attention is the global summary: outside_need_you_count must be null")
-        return self
+if TYPE_CHECKING:
+    from dashboard.schemas_status import (DecisionHostChoiceResponse, DecisionHostChoiceV1, DecisionHostProbeResponse, DecisionHostProbeV1,
+                                          DecisionHostReceiptV1, DecisionSupportReportV1, DecisionSupportV1, StatusResponse)
+with open(__file__.removesuffix("schemas.py") + "schemas_status.py", encoding="utf-8") as _status: exec(compile(_status.read(), _status.name, "exec"))  # by path, like schemas_history.py below
 
 
 class ActionDescriptor(_Wire):

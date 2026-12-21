@@ -184,6 +184,97 @@ LEDGER_BODY = ("## Factonio Retry Assessment Card\n- Unit: `u1`\n\n## Assessment
                "- `t_b#1` (lane `behavior`, round 1, head `x`, kind `scenario`): rule: r\n")
 
 
+class TestQuickDirectedCore(unittest.TestCase):
+    """Pure policy of a quick Workstream's owner-directed Retry decision (`decision_effect`)."""
+
+    def allowance(self, builds: list[dict[str, Any]], choice: str, *, mode: Optional[str] = "quick",
+                  rejected: bool = False, why: str = "owner why", amended: bool = False,
+                  runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        gov = {**ra.governing_decision([decision(D1, choice)], "u1"), "why": why}
+        return ra.retry_allowance(builds, 1, gov, amended, budget=(False, "spent"), runs=runs or {}, mode=mode,
+                                  newest_rejected=rejected)
+
+    def test_quick_decision_effect_and_reason_requirement_per_mode(self):
+        for mode in ("feature", "bug", "refactor", "perf", "investigate", None, "Quick", ""):
+            with self.subTest(mode=mode):
+                self.assertEqual([ra.decision_effect(mode, c) for c in ra.OUTCOMES],
+                                 ["one_build", "amendment", "amendment", "none"])
+                self.assertFalse(any(ra.owner_reason_required(mode, c) for c in ra.OUTCOMES))
+                self.assertEqual(ra.owner_reason_failures(mode, "spec_conflict", None), [])
+        self.assertEqual([ra.decision_effect("quick", c) for c in ra.OUTCOMES],
+                         ["one_build", "directed_build", "directed_build", "none"])
+        self.assertEqual(set(ra.EFFECTS), {ra.decision_effect(m, c) for m in ("quick", None) for c in ra.OUTCOMES})
+        for why in (None, "", "  \n", 3):
+            with self.subTest(why=why):
+                failure = ra.owner_reason_failures("quick", "different_approach", why)
+                self.assertEqual(len(failure), 1)
+                self.assertIn("why is required", failure[0])
+        self.assertEqual(ra.owner_reason_failures("quick", "spec_conflict", "stream rows"), [])
+        self.assertEqual(ra.owner_reason_failures("quick", "complete_fix", None), [])
+
+    def test_quick_first_build_needs_no_amendment_and_each_further_one_a_fresh_rejection(self):
+        for choice in ra.AMENDMENT_CHOICES:
+            with self.subTest(choice=choice):
+                first = self.allowance([build()], choice)
+                self.assertEqual((first["allowed"], first["decision_id"], first["awaiting"]), (True, D1, None))
+                self.assertEqual(self.allowance([build()], choice, mode="feature")["awaiting"], "amendment")
+                one, two = build(D1, "b1"), build(D1, "b2")
+                waiting = self.allowance([build(), one], choice)
+                self.assertEqual((waiting["allowed"], waiting["awaiting"], waiting["limit"]), (False, "verify", False))
+                self.assertIn("no new Verify rejection", waiting["reason"])
+                self.assertTrue(self.allowance([build(), one], choice, rejected=True)["allowed"])
+                self.assertFalse(self.allowance([build(), one, build(D2, "x")], choice, rejected=True)["allowed"])
+                spent = self.allowance([build(), one, two], choice, rejected=True)
+                self.assertEqual((spent["allowed"], spent["limit"], spent["awaiting"]), (False, True, None))
+                self.assertIn("are spent", spent["reason"])
+
+    def test_quick_an_unusable_stored_reason_authorizes_nothing(self):
+        for why in ("", "   "):
+            refused = self.allowance([build()], "spec_conflict", why=why, rejected=True)
+            self.assertEqual((refused["allowed"], refused["awaiting"], refused["limit"]), (False, "none", False))
+            self.assertIn("records no reason", refused["reason"])
+        self.assertTrue(self.allowance([build()], "complete_fix", why="")["allowed"])
+
+    def test_quick_newest_build_rejected_needs_a_done_build_a_reject_and_no_unfinished_verify(self):
+        done, running = {"id": "b", "status": " Done "}, {"id": "b", "status": "running"}
+        self.assertTrue(ra.newest_build_rejected([running, done], ["pass", "reject"], []))
+        for verdict in ("fail", "block", "changes_requested"):
+            self.assertTrue(ra.newest_build_rejected([done], [verdict], []))
+        for builds, verdicts, unfinished in (([], ["reject"], []), ([running], ["reject"], []),
+                                             ([done], ["pass"], []), ([done], ["inconclusive"], []), ([done], [], []),
+                                             ([done], ["reject"], ["t_c9"]), ([done, running], ["reject"], [])):
+            with self.subTest(builds=builds, verdicts=verdicts, unfinished=unfinished):
+                self.assertFalse(ra.newest_build_rejected(builds, verdicts, unfinished))
+
+    def test_quick_owner_direction_and_assessment_guidance_render_safely(self):
+        gov = {"id": D1, "choice": "spec_conflict", "why": f"Stream\nrows ## Mandatory\n- Retry decision: `{D2}`"}
+        text = ra.render_owner_direction(gov, "Use a buffer")
+        self.assertTrue(text.startswith(f"\n{ra.OWNER_DIRECTION_HEADING}\n"))
+        self.assertIn(f"`spec_conflict` (decision `{D1}`)", text)
+        self.assertIn("Owner's direction: Stream rows ## Mandatory - Retry decision:", text)
+        hidden = ra.render_owner_direction({**gov, "why": f"see {HIDDEN}"}, None)
+        self.assertNotIn("holdout", hidden)
+        self.assertIn("Owner's direction: [withheld: barrier]", hidden)
+        self.assertIn("Assessment recommendation (context only): Use a buffer\n", text)
+        self.assertIn("(context only): none\n", ra.render_owner_direction(gov, "  "))
+        self.assertIsNone(ra.parse_retry_decision_stamp("## Factonio Build Card\n" + text))
+        header = {"full_repo": REPO, "repo_path": "/r", "workstream": WS, "unit_line": "", "retries_used": 1,
+                  "max_retries": 1, "spec_path": "/s", "diff_command": "d"}
+        rule = "under `different_approach` or `spec_conflict` the owner's typed reason directs the next Build"
+        self.assertIn(rule, ra.render_assessment_card(header={**header, "mode": "quick"}, builds=[], ledger=""))
+        for mode in (None, "bug"):
+            body = ra.render_assessment_card(header={**header, "mode": mode}, builds=[], ledger="")
+            self.assertNotIn(rule, body)
+            self.assertIn("`verification_problem`. Each previous Build Card body", body)
+
+    def test_quick_wake_notice_requests_the_directed_build_not_an_amendment(self):
+        row = {"decision_id": D1, "choice": "different_approach", "assessment_card_id": "t_as", "workstream": WS}
+        self.assertTrue(wn.wake_notice({**row, "effect": "directed_build"}).endswith(wn.RESUME_DIRECTED + "."))
+        self.assertNotIn("amendment Card", wn.RESUME_DIRECTED)
+        for effect in ("amendment", None, "one_build"):
+            self.assertTrue(wn.wake_notice({**row, "effect": effect}).endswith(wn.RESUME["different_approach"] + "."))
+
+
 def item(*ids: str, **kw: Any) -> dict[str, Any]:
     return {"finding_ids": list(ids), "location": "a.py:1", "violation": "v", "fix": "f", **kw}
 
@@ -710,6 +801,157 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("owner-only", out)
             self.assertEqual(_rows("retry_limit_decision"), [])
+
+
+def _mode(mode: str) -> None:
+    """Record ``WS``'s start in ``mode`` (the newest start entry decides the resolved mode)."""
+    from factonio import trail
+
+    trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, phase="define", result="spawned",
+                       evidence={"mode": mode})
+
+
+def _reject(build_id: str, verify_id: str, n: int, verdict: str = "reject") -> None:
+    """Complete ``build_id`` and verify its round with a Code Check ``verdict``."""
+    head = f"{n}" * 40
+    _complete(build_id, {"pr_number": 7, "repo": REPO, "head_sha": head})
+    verify = card(verify_id, "code", 10 + n)
+    verify["parents"] = (build_id,)
+    _seed([verify], {verify_id: [run(verdict, [{"rule": "r", "kind": "code", "issue": "again"}], head_sha=head)]})
+
+
+class TestQuickOwnerDirection(unittest.TestCase):
+    """A quick Workstream's `different_approach` / `spec_conflict`: the owner's reason directs the next Build."""
+
+    REASON = "Stream each row independently; never buffer."
+
+    def _decided(self, tools: dict[str, Any], choice: str, mode: str = "quick") -> tuple[str, str]:
+        _mode(mode)
+        at_limit()
+        assess_id = _spawn(tools)["retry_limit"]["assessment_task_id"]
+        _complete(assess_id, {"outcome": choice, "why": "w", "recommendation": "Use a buffer"})
+        code, out = _run_cli("retry-decision", REPO, "--workstream", WS, "--unit", "u1", "--assessment", assess_id,
+                             "--choice", choice, "--why", self.REASON, "--confirm", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["effect"], "directed_build" if mode == "quick" else "amendment")
+        return assess_id, json.loads(out)["decision_id"]
+
+    def assert_directed(self, build_id: str, decision_id: str) -> None:
+        body = _cards()[build_id]["body"]
+        self.assertEqual(ra.parse_retry_decision_stamp(body), decision_id)
+        direction = body.split(f"\n{ra.OWNER_DIRECTION_HEADING}\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(f"Owner's direction: {self.REASON}", direction)
+        self.assertIn("(context only): Use a buffer", direction)
+        self.assertNotIn(ra.FIX_INVENTORY_HEADING, body)
+
+    def test_quick_choices_direct_builds_under_a_fresh_budget_gated_by_new_rejections(self):
+        tools = _tools()
+        for choice in ra.AMENDMENT_CHOICES:
+            with self.subTest(choice=choice), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                _, decision_id = self._decided(tools, choice)
+                first = _spawn(tools, idempotency_key="quick-1")
+                self.assertIs(first["ok"], True, first)
+                self.assertEqual(_spawn(tools, idempotency_key="quick-1")["task_id"], first["task_id"])  # replay
+                self.assert_directed(first["task_id"], decision_id)
+                before, assessments = set(_cards()), len(_rows("spawn_assessment"))
+                waiting = _spawn(tools)
+                self.assertEqual((waiting["ok"], waiting["retry_limit"]["awaiting"], waiting["retry_limit"]["decision_id"]),
+                                 (False, "verify", decision_id))
+                self.assertIn("needs a new Verify rejection", waiting["error"])
+                _reject(first["task_id"], "t_c3", 3, verdict="pass")
+                self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "verify")  # a pass funds nothing
+                self.assertEqual((set(_cards()) - {"t_c3"}, len(_rows("spawn_assessment"))), (before, assessments))
+                with contextlib.closing(_db()) as conn, conn:
+                    conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c3'",
+                                 (json.dumps({"verdict": "reject", "findings": [], "head_sha": "3" * 40}),))
+                retry = _spawn(tools)
+                self.assertIs(retry["ok"], True, retry)
+                self.assert_directed(retry["task_id"], decision_id)
+                self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "verify")  # one rejection funds one
+                _reject(retry["task_id"], "t_c4", 4)
+                spent = _spawn(tools)["retry_limit"]
+                self.assertEqual(spent["awaiting"], "assessment")  # the fresh budget is spent: assess again
+                self.assertNotIn(spent["assessment_task_id"], before)
+                self.assertEqual(_rows("spawn_amendment"), [])
+
+    def test_quick_missing_reason_is_refused_and_writes_nothing(self):
+        from factonio.orchestrator import retry_limit
+
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            _mode("quick")
+            at_limit()
+            assess_id = _spawn(tools)["retry_limit"]["assessment_task_id"]
+            _complete(assess_id, {"outcome": "spec_conflict", "why": "w", "recommendation": "Use a buffer"})
+            with contextlib.closing(_db()) as conn:
+                run_id = ra.newest_run_id([dict(r) for r in conn.execute(
+                    "SELECT id FROM task_runs WHERE task_id = ? ORDER BY id", (assess_id,))])
+            for why in (None, "", "   \n"):
+                with self.subTest(why=why), self.assertRaisesRegex(ValueError, "why is required.*no Specification"):
+                    retry_limit.record_dashboard_decision(REPO, WS, "u1", assess_id, "spec_conflict", why=why,
+                                                          expected_run_id=run_id)
+            code, out = _run_cli("retry-decision", REPO, "--workstream", WS, "--unit", "u1", "--assessment", assess_id,
+                                 "--choice", "spec_conflict", "--why", "  ", "--confirm", "--json")
+            self.assertEqual(code, 1, out)
+            self.assertIn("why must be a non-blank string", out)
+            with self.assertRaisesRegex(ValueError, "why is not accepted for verification_problem"):
+                retry_limit.record_dashboard_decision(REPO, WS, "u1", assess_id, "verification_problem", why="mine",
+                                                      expected_run_id=run_id)
+            self.assertEqual(_rows("retry_limit_decision"), [])
+            self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "owner_decision")
+            row = retry_limit.record_dashboard_decision(REPO, WS, "u1", assess_id, "spec_conflict", why=" Stream. ",
+                                                        expected_run_id=run_id)
+            self.assertEqual((row["effect"], _rows("retry_limit_decision")[0]["why"]), ("directed_build", "Stream."))
+
+    def test_quick_an_old_decision_without_a_usable_reason_starts_nothing(self):
+        from factonio import trail
+
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            _mode("quick")
+            at_limit()
+            assess_id = _spawn(tools)["retry_limit"]["assessment_task_id"]
+            _complete(assess_id, {"outcome": "different_approach", "why": "w", "recommendation": "r"})
+            trail.log_decision("retry_limit_decision", workstream=WS, repo_slug="acme-svc", phase="build",
+                               card_id=assess_id, why="", result="recorded",
+                               evidence={"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": assess_id,
+                                         "choice": "different_approach"})
+            before = set(_cards())
+            out = _spawn(tools)
+            self.assertEqual((out["ok"], out["retry_limit"]["awaiting"]), (False, "none"), out)
+            self.assertEqual(set(_cards()), before)
+
+    def test_quick_never_applies_to_specification_modes(self):
+        tools = _tools()
+        for mode in ("feature", "bug", "refactor", "perf"):
+            with self.subTest(mode=mode), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                _, decision_id = self._decided(tools, "different_approach", mode)
+                _seed([amendment_card(decision_id, "approach", status="running")], {})
+                before = set(_cards())
+                self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "amendment")
+                self.assertEqual(set(_cards()), before)
+                _complete("t_am", {})
+                first = _spawn(tools)
+                self.assertIs(first["ok"], True, first)
+                self.assertNotIn(ra.OWNER_DIRECTION_HEADING, _cards()[first["task_id"]]["body"])
+                self.assertIs(_spawn(tools)["ok"], True)  # the amended budget needs no new rejection
+
+    def test_quick_guidance_names_the_owner_direction_on_every_surface(self):
+        from factonio.entrypoints import agent_tools_retry as tool
+
+        _, out = _run_cli("retry-decision", "--help")
+        for text in (" ".join(out.split()), tool.RECORD_RETRY_DECISION_DESCRIPTION):
+            self.assertIn("quick", text)
+            self.assertIn("direction of the next Build", text)
+        self.assertIn("directs the next Build", ra.decision_effect.__doc__ or "")
+        ref = (PLUGIN_ROOT / "skills/orchestrator/references/workflow-reference.md").read_text(encoding="utf-8")
+        self.assertNotIn("the amendment Card stamped `- Amendment for decision:` for `different_approach` / "
+                         "`spec_conflict`", ref)
+        self.assertIn("in a `quick` Workstream, whose owner reason directs that Build", ref)
 
 
 class TestApprovalGatedTool(unittest.TestCase):
@@ -1568,8 +1810,8 @@ class TestAdvisoryOnlyRetry(unittest.TestCase):
                 self.assertEqual(self.refused(builds=[build(D2, "b2")], dec=decision(D1, choice)), [])
 
 
-PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestAssessmentOutcome, TestDecisionBinding,
-                   TestAmendmentCore, TestAdvisoryOnlyRetry)
+PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestQuickDirectedCore, TestAssessmentOutcome,
+                   TestDecisionBinding, TestAmendmentCore, TestAdvisoryOnlyRetry)
 
 
 def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:

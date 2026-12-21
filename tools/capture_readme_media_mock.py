@@ -48,9 +48,17 @@ export const V2_ATTENTION = {
   preview: [{ kind: 'land_change', title: 'PR #352 is ready to land' }, { kind: 'reply_blocked', title: 'Choose where the sidebar keeps open units' },
     { kind: 'approve_design', title: 'Quota badge design' }, { kind: 'approve_harness', title: 'Harness commands changed in omnim-ai/factonio' }],
 };
+const UNPROVEN = (what) => ({ state: 'unproven', reason: `Not yet demonstrated on a real configuration: ${what}.`,
+  owner_input: true, review: true, edit_in_place: false, driver: false });
+export const V2_DECISION_SUPPORT = {
+  desktop: UNPROVEN('owner input, driver'), dashboard: UNPROVEN('driver'),
+  mobile: { state: 'unavailable', reason: 'Deferred to omnim-ai/factonio#675 pending upstream Hermes support; no mobile owner controls.',
+    owner_input: false, review: false, edit_in_place: false, driver: false },
+  cli: { state: 'supported', reason: null, owner_input: true, review: true, edit_in_place: false, driver: false },
+};
 export const V2_STATUS = {
   ok: true, repos_count: 3, counts: { running: 3, blocked: 1, triage: 0, unresolved_attention: 4 }, models: {}, cross_model_warning: null,
-  api_version: 1, capabilities: V2_CAPABILITIES, attention: V2_ATTENTION,
+  api_version: 1, capabilities: V2_CAPABILITIES, attention: V2_ATTENTION, decision_support: V2_DECISION_SUPPORT,
 };
 
 // ===== v2 fixtures: meta, events, refresh =====
