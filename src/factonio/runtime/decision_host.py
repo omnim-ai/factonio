@@ -145,6 +145,8 @@ def _now() -> datetime:
 
 _UNAVAILABLE = "The Decision Trail is unavailable; nothing was recorded."
 _UNVERIFIED = "The Decision Trail could not be read, so this probe and any recorded choice could not be checked."
+_UNCHECKED = ("The Decision Trail is unavailable, so this choice could not be checked or recorded now; an earlier "
+              "submission of it may already be recorded. Check the probe's status before choosing again.")
 
 
 def _valid_session(driver_session: Optional[str]) -> bool:
@@ -280,8 +282,8 @@ def _record(probe: _Probe, terms: Terms, intent: str, key: Any, now: Callable[[]
         raise DecisionRefused(409, "conflict", str(exc)) from None
     except ValueError as exc:  # a malformed idempotency key, refused before any write
         raise DecisionRefused(422, "invalid_request", str(exc)) from None
-    except (sqlite3.Error, OSError):
-        raise DecisionRefused(503, "store_unavailable", _UNAVAILABLE) from None
+    except (sqlite3.Error, OSError):  # e.g. a write-lock timeout: an earlier identical submission may have committed
+        raise DecisionRefused(503, "store_unavailable", _UNCHECKED) from None
 
 
 def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempotency_key: Any,
@@ -291,9 +293,10 @@ def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempote
     The caller is refused (403) before the probe is read; then an unknown probe is 404, an unknown choice or a
     malformed version 422, a changed version or a confirmation that does not match these exact terms 409
     ``stale_snapshot``, a malformed idempotency key 422, an existing choice, expiry or reused key 409 ``conflict``.
-    Every refusal writes nothing."""
+    Every refusal writes nothing. An unavailable Trail is 503 ``_UNCHECKED``: it cannot rule out that an earlier
+    submission of this choice committed."""
     _refuse(caller_verdict(caller, support()), 403)
-    probe = _load(probe_id)
+    probe = _load(probe_id, _UNCHECKED)
     if choice not in probe.evidence["choices"] or not isinstance(version, str):
         raise DecisionRefused(422, "invalid_request", "Unknown choice or malformed version; nothing was recorded.")
     if version != str(probe.evidence["generation"]):
