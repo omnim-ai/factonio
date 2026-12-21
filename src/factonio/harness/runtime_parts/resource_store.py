@@ -148,9 +148,10 @@ def _store_exists(path: Path) -> bool:
 
 
 def _connect() -> sqlite3.Connection:
-    """Writable connection to the private (``0600``) store, its tables set up (an earlier pre-release layout
-    replaced, a newer one refused) in one ``BEGIN IMMEDIATE`` transaction, so racing first writers simply wait for
-    each other."""
+    """Writable connection to the private (``0600``) store, its tables set up in one ``BEGIN IMMEDIATE`` transaction
+    only when it is still blank, so racing first writers simply wait for each other. Any other layout this version
+    does not read (older, newer, version-less or incomplete) is refused untouched: its rows may name holds that are
+    still live, so it is never rebuilt."""
     path = resources_db_path()
     conn: Optional[sqlite3.Connection] = None
     try:
@@ -161,15 +162,13 @@ def _connect() -> sqlite3.Connection:
         conn.row_factory = sqlite3.Row
         if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             with immediate_transaction(conn):
-                version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version > SCHEMA_VERSION:  # a newer runner's store: its holds are not this version's to drop
-                    raise ResourceStoreError(f"{DB_NAME} is unusable: schema version {version} is newer")
-                if version != SCHEMA_VERSION:
-                    conn.execute("DROP TABLE IF EXISTS slots")
-                    conn.execute("DROP TABLE IF EXISTS requests")
+                problem = _schema_state(conn)
+                if problem == "blank":
                     for statement in SCHEMA_SQL:
                         conn.execute(statement)
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                elif problem is not None:
+                    raise ResourceStoreError(f"{DB_NAME} is unusable: {problem}")
     except (OSError, sqlite3.Error, ResourceStoreError) as exc:
         if conn is not None:
             conn.close()

@@ -271,6 +271,83 @@ class TestStore(unittest.TestCase):
             self.assertEqual(store.live_rows(), [])
             self.assertEqual(os.stat(home / "plugin-data" / "factonio" / "resources.db").st_mode & 0o777, 0o600)
 
+    def _dump(self) -> list[tuple[Any, ...]]:
+        import sqlite3
+
+        with contextlib.closing(sqlite3.connect(store.resources_db_path())) as conn:
+            return [tuple(r) for r in conn.execute("SELECT r.hold, r.hook, r.acquired_at, s.label FROM requests r "
+                                                   "LEFT JOIN slots s ON s.request_id = r.id ORDER BY r.id")]
+
+    def _set_version(self, version: int) -> None:
+        import sqlite3
+
+        with contextlib.closing(sqlite3.connect(store.resources_db_path())) as conn:
+            conn.execute(f"PRAGMA user_version = {version}")
+
+    def test_a_populated_store_of_another_version_is_never_rebuilt_under_a_live_holder(self):
+        def locks() -> list[str]:
+            return sorted(p.name for p in (store.plugin_dir() / "resource-holds").glob("*.lock"))
+
+        for version in (store.SCHEMA_VERSION - 1, 0, store.SCHEMA_VERSION + 1):
+            with self.subTest(version=version), isolated_hermes_home():
+                first = store.Reservation({"browser": 1}, "first", "svc")
+                try:
+                    self.assertIsNone(first.poll(self.CAPS))
+                    held, before_locks = self._dump(), locks()
+                    self._set_version(version)
+                    with self.assertRaisesRegex(store.ResourceStoreError, f"schema version {version} is not"):
+                        store.live_rows()
+                    with self.assertRaisesRegex(store.ResourceStoreError, "is unusable"):
+                        store.Reservation({"browser": 1}, "second", "svc")
+                    with self.assertRaisesRegex(store.ResourceStoreError, "is unusable"):
+                        first.poll(self.CAPS)  # the holder's own write refuses too
+                    self.assertEqual((self._dump(), locks()), (held, before_locks))  # rows and ownership untouched
+                    self.assertFalse(store._job_ended(first.hold))
+                finally:
+                    first.close()
+                self.assertEqual(self._dump(), held)  # even its release cannot erase evidence it cannot read
+        with isolated_hermes_home():  # control: the current version queues the contender behind the live holder
+            first = store.Reservation({"browser": 1}, "first", "svc")
+            second = store.Reservation({"browser": 1}, "second", "svc")
+            try:
+                self.assertIsNone(first.poll(self.CAPS))
+                self.assertEqual(second.poll(self.CAPS)[0]["message"], "Waiting for browser resource: all 1 slot in use")
+            finally:
+                second.close()
+                first.close()
+
+    def test_only_an_absent_or_blank_store_is_set_up_and_racing_first_writers_both_queue(self):
+        for blank in (False, True):
+            with self.subTest(blank=blank), isolated_hermes_home():
+                if blank:
+                    store.plugin_dir().mkdir(parents=True, exist_ok=True)
+                    store.resources_db_path().write_bytes(b"")
+                self.assertEqual(store.live_rows(), [])
+                claims: list[store.Reservation] = []
+                errors: list[BaseException] = []
+                start = threading.Barrier(4)
+
+                def claim(start: threading.Barrier = start, claims: list[store.Reservation] = claims,
+                          errors: list[BaseException] = errors) -> None:
+                    start.wait()
+                    try:
+                        claims.append(store.Reservation({"browser": 1}, "h", "svc"))
+                    except Exception as exc:  # reported by the assertion below
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=claim) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(30)
+                try:
+                    self.assertEqual((errors, len(claims), len(store.live_rows())), ([], 4, 4))
+                    granted = [c for c in claims if c.poll(self.CAPS) is None]
+                    self.assertEqual(len(granted), 1)
+                finally:
+                    for c in claims:
+                        c.close()
+
     def _later_waits(self, later: store.Reservation) -> None:
         self.assertEqual(later.poll(self.CAPS), [{"resource": "browser", "needed": 1,
                                                   "message": "Waiting for browser resource: all 1 slot in use"}])
