@@ -366,7 +366,7 @@ class TestBuildInbox(unittest.TestCase):
         self.assertEqual((empty["items"], empty["summary"]), ([], {"need_you_count": 0, "running_count": 0,
                                                                    "audit_count": 0, "preview": [],
                                                                    "outside_need_you_count": None,
-                                                                   "maintenance_count": 0}))
+                                                                   "maintenance_count": 0, "decision_count": 0, "decision_deferred_count": 0}))
         everything = inbox.build_inbox("global", [], payload, flagged, 0)
         self.assertEqual((len(everything["items"]), everything["summary"]["audit_count"]), (2, 2))
         merged = inbox.build_inbox("global", views, payload, flagged, 0)
@@ -792,7 +792,7 @@ class TestV2InboxRoutes(unittest.TestCase):
             body = self._get(client).json()
             self.assertEqual((body["scope"], body["items"], body["summary"]),
                              ("global", [], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
-                                             "outside_need_you_count": None, "maintenance_count": 0}))
+                                             "outside_need_you_count": None, "maintenance_count": 0, "decision_count": 0, "decision_deferred_count": 0}))
             self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
 
     def test_items_status_attention_and_workstream_counts_agree(self):

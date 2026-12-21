@@ -16,9 +16,10 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+from ..foundation.store_kanban import StoreChangedError, guarded_ro
 from ..foundation.vocabulary import DECISION_REQUEST_DECISIONS
 from . import IdempotencyConflictError as IdempotencyConflictError
-from . import log_decision_once, new_decision_id, query_decisions_in_append_order
+from . import log_decision_once, new_decision_id, query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 
 Existing = Callable[[sqlite3.Connection], Optional[str]]
 
@@ -45,10 +46,34 @@ def _object(text: Any) -> Any:
     return value if isinstance(value, dict) else None
 
 
+READ_ATTEMPTS = 3
+
+
 def read_rows(*, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
-    """Every ledger row in append order from one read snapshot (never windowed). Read-only: a missing store is
-    ``[]`` (nothing was ever asked); an unreadable one raises."""
-    return query_decisions_in_append_order(DECISION_REQUEST_DECISIONS, workstream="", db_path=db_path)
+    """Every ledger row in append order (`rows_in`) from one read snapshot (never windowed). Read-only and
+    sidecar-free: an idle store is read ``immutable=1`` (`store_kanban.guarded_ro`), and a read the store changed
+    under is redone, up to `READ_ATTEMPTS` times, then raises. A missing store is ``[]`` (nothing was ever asked);
+    an unreadable one raises."""
+    path = resolve_db_path(db_path)
+    for _ in range(READ_ATTEMPTS - 1):
+        try:
+            return _read_once(path)
+        except StoreChangedError:
+            continue
+    return _read_once(path)
+
+
+def _opener(path: Path, immutable: bool) -> Optional[sqlite3.Connection]:
+    return query_trail_ro(path, immutable=immutable) if trail_db_exists(path) else None
+
+
+def _read_once(path: Path) -> list[dict[str, Any]]:
+    with guarded_ro(path, _opener) as conn:
+        if conn is None:
+            return []
+        with read_trail_snapshot(conn):
+            rows = rows_in(conn)
+    return rows
 
 
 def append(decision: str, evidence: Mapping[str, Any], *, existing: Existing, actor: str, phase: str, why: str,

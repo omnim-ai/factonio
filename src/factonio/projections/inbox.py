@@ -19,6 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..metrics.workstream_summary import dissent_lead, verdict_tone
+from ..verification import decision_requests as requests_core
 from . import actions, interventions, retry_limit, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
@@ -313,6 +314,40 @@ def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]]
     return out
 
 
+# --- decision requests (pure) -----------------------------------------------------------------------------------
+
+
+def governing(items: Iterable[Item]) -> dict[str, requests_core.Governing]:
+    """Each served item's id -> what governs a decision request about it: its request key (a new block/run, round,
+    revision or digest changes it), lane and kind."""
+    return {str(i["id"]): requests_core.Governing((i.get("intervention") or {}).get("request_key"), i["lane"],
+                                                  i["kind"]) for i in items}
+
+
+def with_requests(items: Sequence[Item], states: Iterable[requests_core.RequestState]) -> list[Item]:
+    """``items`` each with its optional ``request``: the compact summary of the decision request asking about that
+    item at its current generation, as the live items govern it (`decision_requests.govern`), the open one first;
+    ``counted`` is whether it is an owner count (open, on a needs-you item). A request about a gone or changed item
+    is retired (``stale``) and attached to none, so every count comes from served items."""
+    live = governing(items)
+    found: dict[str, requests_core.RequestState] = {}
+    for state in states:
+        facts = state.evidence["facts"]
+        governed = live.get(str(facts.get("item_id")))
+        if governed is None or governed.generation != facts.get("generation"):
+            continue
+        ruled = requests_core.govern(state, live)
+        held = found.get(str(facts["item_id"]))
+        if held is None or (ruled.open and not held.open):
+            found[str(facts["item_id"])] = ruled
+    out = []
+    for item in items:
+        ruled_state = found.get(str(item["id"]))
+        out.append({**item, "request": None if ruled_state is None else {
+            **requests_core.public_summary(ruled_state), "counted": requests_core.counts(ruled_state, live)}})
+    return out
+
+
 # --- scope, order, summary (pure) --------------------------------------------------------------------------------
 
 
@@ -328,13 +363,16 @@ def summarize(items: Sequence[Item], running_count: int, audit_count: int,
     """``{need_you_count, running_count, audit_count, preview, outside_need_you_count, maintenance_count}``: the
     needs-you count, the open audit findings in scope, the first `PREVIEW_MAX` needs-you items as ``{kind, title}``
     (``items`` already in `order_items` order), given the global needs-you count the needs-you items outside this
-    scope (never negative; ``None`` without it) and the ``maintenance`` lane count."""
+    scope (never negative; ``None`` without it), the ``maintenance`` lane count, and ``decision_count`` /
+    ``decision_deferred_count``: the counted decision requests of the served items (`with_requests`), each once."""
     needs = [i for i in items if i["lane"] == "needs_you"]
     outside = None if global_need_you is None else max(0, global_need_you - len(needs))
+    asks = [i["request"] for i in items if (i.get("request") or {}).get("counted")]
     return {"need_you_count": len(needs), "running_count": running_count, "audit_count": audit_count,
             "preview": [{"kind": i["kind"], "title": i["title"]} for i in needs[:PREVIEW_MAX]],
             "outside_need_you_count": outside,
-            "maintenance_count": sum(1 for i in items if i["lane"] == "maintenance")}
+            "maintenance_count": sum(1 for i in items if i["lane"] == "maintenance"),
+            "decision_count": len(asks), "decision_deferred_count": sum(1 for r in asks if r["state"] == "deferred")}
 
 
 def _lower(value: Any) -> str:
@@ -344,15 +382,17 @@ def _lower(value: Any) -> str:
 def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapping[str, Any],
                 flagged: Iterable[Mapping[str, Any]], running_count: int, roots: Sequence[str] = (),
                 loose: Iterable[Mapping[str, Any]] = (), *, global_need_you: Optional[int] = None,
-                focus_ids: Optional[Collection[str]] = None) -> dict[str, Any]:
+                focus_ids: Optional[Collection[str]] = None,
+                requests: Sequence[requests_core.RequestState] = ()) -> dict[str, Any]:
     """The `GET /v2/inbox` body over in-scope ``views`` and the in-scope workstream-less reply facts ``loose``
     (`workstreams.loose_replies`); in ``session`` scope harness items are kept only for the session's repositories,
     and a harness item needs you only while an ``active`` in-scope workstream is on its repository.
     ``summary.audit_count`` counts the open audit findings in scope: the views' own in ``session`` scope, every
     ``flagged`` row in ``global`` scope. ``running_count`` is the scope's live running card count
     (`metrics.scope_running_count`), ``global_need_you`` sets ``summary.outside_need_you_count`` (`summarize`),
-    ``focus_ids`` (the item ids of a focused session's inbox) each item's ``in_session`` (else ``None``), and
-    ``version`` digests the whole body."""
+    ``focus_ids`` (the item ids of a focused session's inbox) each item's ``in_session`` (else ``None``),
+    ``requests`` (every folded decision request) each item's ``request`` (`with_requests`), and ``version``
+    digests the whole body."""
     repo_names = {_lower(d["repo"]) for d, _ in views} - {""}
     session = scope == "session"
     items = [i for view in views for i in workstream_items(view, roots)]
@@ -362,20 +402,21 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
     audits = sum(len(f["audit"]) for _, f in views) if session else sum(1 for _ in flagged)
     if focus_ids is not None:
         items = [{**i, "in_session": i["id"] in focus_ids} for i in items]
-    ordered = order_items(items)
+    ordered = order_items(with_requests(items, requests))
     summary = summarize(ordered, running_count, audits, global_need_you)
     digest = hashlib.sha256(json.dumps([summary, ordered], sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {"scope": scope, "summary": summary, "items": ordered, "version": f"i{digest}"}
 
 
-def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], roots: Sequence[str] = ()
-                ) -> dict[str, Any]:
-    """The `GET /v2/inbox` body of one `workstreams.load_scope` global read: its ``focus`` session's inbox with
-    ``outside_need_you_count`` (global minus session needs-you) when ``session``; else the global inbox, each item
-    ``in_session`` iff the focused session's inbox serves it (``None`` without a focus)."""
+def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], roots: Sequence[str] = (),
+                requests: Sequence[requests_core.RequestState] = ()) -> dict[str, Any]:
+    """The `GET /v2/inbox` body of one `workstreams.load_scope` global read and one decision ``requests`` read: its
+    ``focus`` session's inbox with ``outside_need_you_count`` (global minus session needs-you) when ``session``; else
+    the global inbox, each item ``in_session`` iff the focused session's inbox serves it (``None`` without a
+    focus)."""
     def body(scope: str, part: Any, **kw: Any) -> dict[str, Any]:
         return build_inbox(scope, part.views, repos_payload, read.flagged, part.running_count, roots,
-                           part.loose_replies, **kw)
+                           part.loose_replies, requests=requests, **kw)
 
     if session and read.focus is None:
         raise ValueError("a session inbox needs the read's focus scope")

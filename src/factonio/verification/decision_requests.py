@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import barrier_text
@@ -71,7 +71,6 @@ class Kind:
     refusal: str
     recovery: str
     revision: bool = False  # Request changes is served (it authorizes only the corresponding revision)
-    dismissible: bool = False  # Dismiss is served where the trusted facts say existing retirement rules permit
 
 
 _FEEDBACK = (Input("feedback", "What needs to change"),)
@@ -99,7 +98,7 @@ KINDS: Mapping[str, Kind] = {k.name: k for k in (
     Kind("countersign", ("workstream", "unit"),
          (Choice("countersign", "Countersign", "Accepts exactly the shown findings for this round.", _REASON,
                  "hold"),),
-         ("findings",), _LATER, _RECOVERY, dismissible=True),
+         ("findings",), _LATER, _RECOVERY),
     Kind("harness_grant", ("repository",),
          (Choice("approve", "Approve Harness", "Grants exactly the shown command digest.", (), "hold"),),
          ("grant",), _LATER, _RECOVERY),
@@ -204,22 +203,20 @@ def request_id(slot: Mapping[str, Any]) -> str:
 
 
 def validate_facts(kind: Kind, raw: Any) -> dict[str, Any]:
-    """Trusted facts gathered by the domain operation: ``generation`` (a new block/run, attempt, revision or round),
-    ``why``, ordered ``evidence`` items ``{label, text}``, optional ``scope_labels`` and ``dismiss_eligible``."""
-    facts = _exact(raw, "facts", ("generation", "why", "evidence"), ("scope_labels", "dismiss_eligible"))
+    """Trusted facts gathered by the domain operation: the served inbox ``item_id`` the question is about and that
+    item's ``generation`` (its `GOVERNING` key: a new block/run, attempt, revision or round changes it), ``why``,
+    ordered ``evidence`` items ``{label, text}`` and optional ``scope_labels``."""
+    facts = _exact(raw, "facts", ("item_id", "generation", "why", "evidence"), ("scope_labels",))
     evidence = facts["evidence"]
     if not isinstance(evidence, list) or len(evidence) > MAX_EVIDENCE:
         raise Invalid("invalid_request", f"evidence must be a list of at most {MAX_EVIDENCE} items.")
     items = [{"label": _text(item["label"], "evidence label", limit=MAX_LABEL), "text": _text(item["text"],
               "evidence text")} for item in (_exact(e, "evidence item", ("label", "text")) for e in evidence)]
-    labels = _exact(facts.get("scope_labels", {}), "scope_labels", (), kind.levels + ("repository",))
-    eligible = facts.get("dismiss_eligible", False)
-    if not isinstance(eligible, bool):
-        raise Invalid("invalid_request", "dismiss_eligible must be a boolean.")
-    return {"generation": _text(facts["generation"], "generation", limit=MAX_LABEL),
+    labels = _exact(facts.get("scope_labels", {}), "scope_labels", (), kind.levels)
+    return {"item_id": _text(facts["item_id"], "item_id", limit=MAX_LABEL),
+            "generation": _text(facts["generation"], "generation", limit=MAX_LABEL),
             "why": _text(facts["why"], "why"), "evidence": items,
-            "scope_labels": {k: _text(v, k, limit=MAX_LABEL) for k, v in sorted(labels.items())},
-            "dismiss_eligible": eligible and kind.dismissible}
+            "scope_labels": {k: _text(v, k, limit=MAX_LABEL) for k, v in sorted(labels.items())}}
 
 
 def validate_proposal(kind: Kind, raw: Any) -> dict[str, Any]:
@@ -272,6 +269,7 @@ class RequestState:
     receipts: list[Mapping[str, Any]] = field(default_factory=list)  # choice rows applied, every revision
     history: list[dict[str, Any]] = field(default_factory=list)
     retired: Optional[str] = None
+    dismissible: bool = False  # set only by `govern`: the live item is an eligible notice
 
     @property
     def evidence(self) -> Mapping[str, Any]:
@@ -343,6 +341,40 @@ def fold(rows: Sequence[Mapping[str, Any]], rid: str) -> Optional[RequestState]:
     return state
 
 
+@dataclass(frozen=True)
+class Governing:
+    """The live served inbox item a request asks about, from one inbox read (`projections.inbox.governing`)."""
+
+    generation: Optional[str]  # the item's request key (``None``: no stable identity, so nothing can act)
+    lane: str  # needs_you | handled | maintenance
+    kind: str  # the inbox item kind
+
+
+# A rejected round is never a dismissible notice while it is current: it stays visible until a newer round retires it.
+REJECTION_ITEMS = frozenset({"review_rejection", "specialist_rejection"})
+
+
+def govern(state: RequestState, governing: Mapping[str, Governing]) -> RequestState:
+    """``state`` as the live inbox serves it now: an open request whose item is gone, has another generation or is
+    being handled automatically (a newer round retired it) is ``stale``, keeps a safe explanation and leaves every
+    count and action; otherwise Dismiss is eligible only on a ``maintenance`` notice that is not a rejected round."""
+    if not state.open:
+        return state
+    facts = state.evidence["facts"]
+    item = governing.get(str(facts.get("item_id")))
+    if item is None or item.generation is None or item.generation != facts.get("generation") \
+            or item.lane == "handled":
+        return replace(state, status="stale", quiet=False, retired="stale")
+    return replace(state, dismissible=item.lane == "maintenance" and item.kind not in REJECTION_ITEMS)
+
+
+def counts(state: RequestState, governing: Mapping[str, Governing]) -> bool:
+    """Whether the governed ``state`` is an owner count: open and asking about a needs-you item (maintenance notices,
+    closed and handled work never count)."""
+    item = governing.get(str(state.evidence["facts"].get("item_id")))
+    return state.open and item is not None and item.lane == "needs_you"
+
+
 def same_terms(state: RequestState, generation: str, digest: str) -> bool:
     """An identical proposal (same generation and terms) reconciles to the current revision: no new ask."""
     return state.evidence.get("generation") == generation and state.evidence.get("terms_digest") == digest
@@ -368,7 +400,7 @@ def _served(state: RequestState) -> list[tuple[Choice, Optional[str]]]:
     for cid in TRANSITIONS.get(state.status, {}):
         if cid == "request_changes" and not state.kind.revision:
             continue
-        if cid == "dismiss" and not state.evidence["facts"].get("dismiss_eligible"):
+        if cid == "dismiss" and not state.dismissible:
             continue
         served.append((DISPOSITIONS[cid], None))
     return served
@@ -398,15 +430,16 @@ class ParsedChoice:
     idempotency_key: str
 
 
-def parse_choice(body: Any) -> ParsedChoice:
-    """Exactly one JSON object with ``version``, ``choice``, ``inputs`` and ``idempotency_key``: arrays, unknown
-    fields and wrong types are refused without coercion (input values are checked against the served choice)."""
-    raw = _exact(body, "body", CHOICE_BODY_KEYS)
+def parse_choice(body: Any, *, keyed: bool = True) -> ParsedChoice:
+    """Exactly one JSON object with ``version``, ``choice``, ``inputs`` and (``keyed``) ``idempotency_key``: arrays,
+    unknown fields and wrong types are refused without coercion (input values are checked against the served choice).
+    Unkeyed, it is the body of an intent preparation, which records nothing."""
+    raw = _exact(body, "body", CHOICE_BODY_KEYS if keyed else CHOICE_BODY_KEYS - {"idempotency_key"})
     if not isinstance(raw["inputs"], Mapping):
         raise Invalid("invalid_request", "inputs must be a JSON object.")
-    key = raw["idempotency_key"]
-    if not isinstance(key, str) or not 8 <= len(key) <= 128 or not key.isascii() or not key.isprintable() \
-            or any(ch.isspace() for ch in key):
+    key = raw.get("idempotency_key", "") if keyed else ""
+    if keyed and (not isinstance(key, str) or not 8 <= len(key) <= 128 or not key.isascii() or not key.isprintable()
+                  or any(ch.isspace() for ch in key)):
         raise Invalid("invalid_request", "idempotency_key must be 8-128 printable ASCII characters, no spaces.")
     return ParsedChoice(str(_text(raw["version"], "version", limit=MAX_LABEL)),
                         str(_text(raw["choice"], "choice", limit=MAX_LABEL)), dict(raw["inputs"]), key)
@@ -415,6 +448,8 @@ def parse_choice(body: Any) -> ParsedChoice:
 def admit(state: RequestState, parsed: ParsedChoice) -> Choice:
     """The served, enabled choice ``parsed`` names on exactly the current version, with exactly its inputs.
     A version of this revision that moved on is a competing choice (``conflict``); any other is ``stale_snapshot``."""
+    if state.retired is not None:
+        raise Invalid("stale_snapshot", CLOSED_EXPLANATIONS[state.retired])
     if parsed.version != state.version:
         if parsed.version in state.versions:
             raise Invalid("conflict", "Another choice was recorded first; review the current outcome.")
@@ -432,19 +467,17 @@ def admit(state: RequestState, parsed: ParsedChoice) -> Choice:
     return choice
 
 
+def prepared_intent(state: RequestState, parsed: ParsedChoice, audience: str) -> str:
+    """The binding intent of an admitted choice with exactly its final ``inputs`` (a choice with inputs is served
+    without one: its intent can only be prepared once the owner has typed them). Pure: nothing is recorded."""
+    admit(state, parsed)
+    return intent_digest(intent_terms(state, parsed.choice, parsed.inputs, audience))
+
+
 def intent_terms(state: RequestState, choice: str, inputs: Mapping[str, Any], audience: str) -> Terms:
     """The Unit 1 binding terms of a choice: request, revision, the digest of the terms and current version."""
     digest = terms_digest({"terms": state.evidence["terms_digest"], "version": state.version})
     return Terms(state.id, state.revision, digest, choice, dict(inputs), audience)
-
-
-def counted(states: Iterable[RequestState]) -> dict[str, int]:
-    """Pending and deferred count; stale, resolved and closed questions do not."""
-    pending = deferred = 0
-    for state in states:
-        pending += state.status == "pending"
-        deferred += state.status == "deferred"
-    return {"decision_count": pending + deferred, "pending": pending, "deferred": deferred}
 
 
 def redacted(value: Any) -> Any:
@@ -463,10 +496,14 @@ def _safe(text: Any) -> Optional[str]:
     return barrier_text(text) if isinstance(text, str) else None
 
 
+SCOPE_LEVELS: tuple[str, ...] = ("repository", "workstream", "stage", "unit", "card")
+
+
 def _scope(state: RequestState) -> dict[str, Any]:
     slot, labels = state.evidence["slot"], state.evidence["facts"]["scope_labels"]
-    return {"repo": _safe(slot["repo"]), **{level: {"id": _safe(value), "label": _safe(labels.get(level))}
-                                              for level, value in slot["subject"].items()}}
+    subject = slot["subject"]
+    return {"repo": _safe(slot["repo"]), **{level: None if level not in subject else {
+        "id": _safe(subject[level]), "label": _safe(labels.get(level))} for level in SCOPE_LEVELS}}
 
 
 def public_summary(state: RequestState) -> dict[str, Any]:
@@ -495,7 +532,18 @@ def public_detail(state: RequestState, audience: Optional[str] = None) -> dict[s
             "evidence": [{"label": _safe(i["label"]), "text": _safe(i["text"]), "source": "fact"}
                          for i in facts["evidence"]],
             "actions": actions(state, audience), "explanation": CLOSED_EXPLANATIONS.get(state.status),
-            "receipts": [public_receipt(r) for r in state.receipts], "history": list(state.history)}
+            "receipts": [public_receipt(r) for r in state.receipts], "history": list(state.history),
+            "execution": _execution(state), "continuation": {"state": "not_requested"}}
+
+
+def _execution(state: RequestState) -> dict[str, Any]:
+    """``{state}``: ``not_started`` until an effect step begins, ``executing`` while its latest step has no result,
+    else that step's settled outcome. No effect choice is enabled yet, so no step is begun by a choice here."""
+    steps = [e for e in state.history if e["kind"] == "effect"]
+    if not steps:
+        return {"state": "not_started"}
+    last = steps[-1]
+    return {"state": "executing" if last.get("phase") == "intent" else str(last.get("outcome"))}
 
 
 EFFECT_OUTCOMES = frozenset({"confirmed", "refused", "failed", "uncertain"})

@@ -8,6 +8,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "arena_evaluate": ("POST", "/arenas/evaluate"),
     "countersign": ("POST", "/countersign"),
     "decision_host_probe": ("POST", "/v2/decision-host/probes/{probe_id}/choices"),
+    "decision_requests_v1": ("GET", "/v2/decision-requests/{request_id}"),
     "harness_approve": ("POST", "/repos/{slug}/harness/approve"),
     "harness_audit": ("POST", "/repos/{slug}/harness/audit"),
     "land_change": ("POST", "/land-change"),

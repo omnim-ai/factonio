@@ -1075,7 +1075,7 @@ class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
 class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
     """`GET /status` api_version + capability manifest, and the `dashboard/schemas.py` wire models."""
 
-    CAPABILITIES = ("arena_evaluate", "countersign", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
+    CAPABILITIES = ("arena_evaluate", "countersign", "decision_host_probe", "decision_requests_v1", "harness_approve", "harness_audit", "land_change",
                     "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
                     "repo_settings", "retry_decision", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
@@ -1103,7 +1103,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         self.assertEqual(set(body), {"ok", "repos_count", "counts", "models", "cross_model_warning", "api_version",
                                      "capabilities", "attention", "decision_support"})
         self.assertEqual(body["attention"], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
-                                             "outside_need_you_count": None, "maintenance_count": 0})
+                                             "outside_need_you_count": None, "maintenance_count": 0, "decision_count": 0, "decision_deferred_count": 0})
         self.assertEqual((body["ok"], body["repos_count"], body["cross_model_warning"], body["api_version"]),
                          (True, 0, None, 1))
         self.assertEqual((body["counts"]["total"], body["models"]["build"]["phase"]), (0, "build"))

@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -72,6 +72,8 @@ _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
+_decision_requests = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_requests")
+_v2_http = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_http")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
 # The Hermes core modules every sidebar read resolves lazily (`resolve_kanban_db_path`, the worker-profile check),
@@ -435,7 +437,29 @@ def doctor(profile: Optional[str] = Query(None)):
 
 
 # --- /v2 read models ------------------------------------------------------------------------------------------
-_V2_IGNORED_PARAMS = ("profile",)
+_v2_error, _v2_query, _v2_public = _v2_http.error, _v2_http.query, _v2_http.public
+_as_v2_error, _v2_openapi = _v2_http.as_v2_error, _v2_http.openapi
+
+
+def _v2_store(load: Callable[[], Any]) -> Any:
+    """``load()``, or a ``503 store_unavailable`` (path-free) when a store it reads is unreadable or corrupt."""
+    try:
+        return load()
+    except _projection_watermark.StoreUnavailableError as exc:
+        raise _v2_error(503, "store_unavailable", str(exc)) from None
+
+
+async def _v2_json_body(request: Request) -> Any:
+    """The request body parsed inside the `/v2` error boundary: ``None`` when empty, the raw bytes when it is not
+    declared JSON (then rejected as not an object), else the JSON value; malformed JSON or invalid UTF-8 is a
+    ``422 invalid_request`` envelope (never FastAPI's list-shaped 422 or a 400)."""
+    raw = await request.body()
+    if not raw or not _v2_writes.is_json_media_type(request.headers.get("content-type")):
+        return raw or None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
 
 
 _EVENTS_WAIT_MAX_S = 25
@@ -445,30 +469,6 @@ _EVENTS_POLL_S = 0.5
 
 
 _WAIT_RE = re.compile(r"0|[1-9][0-9]?")
-
-
-def _v2_error(status: int, code: str, message: str, headers: Optional[dict[str, str]] = None) -> HTTPException:
-    """The `/v2` error envelope ``{"detail": {"code", "message"}}`` (validated through `schemas.V2Error`)."""
-    body = _schemas.V2Error.model_validate({"detail": {"code": code, "message": _validation.scrub_public(message)}})
-    return HTTPException(status_code=status, detail=body.model_dump(mode="json")["detail"], headers=headers)
-
-
-def _v2_query(request: Request, allowed: tuple[str, ...]) -> dict[str, str]:
-    """The single-valued ``allowed`` query parameters; any other (or repeated) parameter is a ``422``. Raw names and
-    values are never echoed back."""
-    params = request.query_params
-    known = (*allowed, *_V2_IGNORED_PARAMS)
-    if any(key not in known for key in params.keys()):
-        raise _v2_error(422, "invalid_request", f"Unknown query parameter; allowed: {', '.join(allowed) or 'none'}.")
-    if any(len(params.getlist(key)) > 1 for key in params.keys()):
-        raise _v2_error(422, "invalid_request", "Each query parameter may be sent at most once.")
-    return {key: params[key] for key in params.keys() if key in allowed}
-
-
-def _v2_public(model: Any, payload: Any) -> dict[str, Any]:
-    """``payload`` validated through ``model``, barrier-scrubbed, then re-validated (a redaction never breaks shape)."""
-    scrubbed = _validation.scrub_public(model.model_validate(payload).model_dump(mode="json"))
-    return dict(model.model_validate(scrubbed).model_dump(mode="json"))
 
 
 @router.get("/v2/meta/taxonomy")
@@ -487,23 +487,6 @@ def _events_wait(raw: Optional[str]) -> int:
     return int(raw)
 
 
-# One list member: unquoted text and whole quoted strings, so a comma inside a quoted entity tag never splits it.
-_ETAG_MEMBER_RE = re.compile(r'(?:[^,"]|"[^"]*"?)+')
-
-
-def _if_none_match(request: Request) -> tuple[set[str], bool]:
-    """``(entity tags, wildcard)`` of ``If-None-Match``: tags (weak or strong) unquoted; ``wildcard`` iff a member is
-    the bare ``*`` (RFC 9110 13.1.2), never a quoted ``"*"``."""
-    tags, wildcard = set(), False
-    for raw in request.headers.getlist("if-none-match"):
-        for part in _ETAG_MEMBER_RE.findall(raw):
-            tag = part.strip()
-            wildcard |= tag == "*"
-            tag = tag.removeprefix("W/")
-            tags.add(tag[1:-1] if len(tag) >= 2 and tag[0] == tag[-1] == '"' else tag)
-    return tags, wildcard
-
-
 @router.get("/v2/events")
 def v2_events(request: Request):
     """Change feed ``{cursor, reset, events[]}`` after ``since``; ``wait=0..25`` long-polls (watermark re-read every
@@ -516,7 +499,7 @@ def v2_events(request: Request):
         except ValueError:
             raise _v2_error(422, "invalid_request", "since must be a cursor returned by GET /v2/events.") from None
     deadline = time.monotonic() + _events_wait(query.get("wait"))
-    tags, wildcard = _if_none_match(request)
+    tags, wildcard = _validation.if_none_match(request)
     while True:
         try:
             events, cursor, reset = _projection_events.changes_since(since)
@@ -533,14 +516,6 @@ def v2_events(request: Request):
         return Response(status_code=304, headers=headers)
     body = _v2_public(_schemas.EventsResponse, {"cursor": cursor, "reset": reset, "events": events})
     return JSONResponse(body, headers=headers)
-
-
-def _v2_store(load: Callable[[], Any]) -> Any:
-    """``load()``, or a ``503 store_unavailable`` (path-free) when a store it reads is unreadable or corrupt."""
-    try:
-        return load()
-    except _projection_watermark.StoreUnavailableError as exc:
-        raise _v2_error(503, "store_unavailable", str(exc)) from None
 
 
 @router.get("/v2/repos")
@@ -612,22 +587,7 @@ def v2_trail(request: Request):
     return _v2_public(_schemas.LedgerResponse, body)
 
 
-_V2_ERROR_CODES = {403: "forbidden", 404: "not_found", 409: "conflict", 422: "invalid_request", 503: "store_unavailable"}
-
-
 _OVERRIDE_OWNER_ONLY = "Overrides are owner-only: they cannot be recorded from a Factonio worker."
-
-
-@contextlib.contextmanager
-def _as_v2_error() -> Iterator[None]:
-    """Re-raise a shared (v1) request validator's `HTTPException` in the `/v2` error envelope."""
-    try:
-        yield
-    except HTTPException as exc:
-        if isinstance(exc.detail, dict) and "code" in exc.detail:
-            raise
-        status = exc.status_code if exc.status_code in _V2_ERROR_CODES else 422
-        raise _v2_error(status, _V2_ERROR_CODES[status], str(exc.detail)) from None
 
 
 def _v2_reject_override_target(supersedes_id: str) -> None:
@@ -641,19 +601,6 @@ def _v2_reject_override_target(supersedes_id: str) -> None:
         raise _v2_error(404, "not_found", "supersedes_id does not reference an existing decision.")
     if is_override:
         raise _v2_error(409, "conflict", "A correction may not supersede an override; record a new override instead.")
-
-
-async def _v2_json_body(request: Request) -> Any:
-    """The request body parsed inside the `/v2` error boundary: ``None`` when empty, the raw bytes when it is not
-    declared JSON (then rejected as not an object), else the JSON value; malformed JSON or invalid UTF-8 is a
-    ``422 invalid_request`` envelope (never FastAPI's list-shaped 422 or a 400)."""
-    raw = await request.body()
-    if not raw or not _v2_writes.is_json_media_type(request.headers.get("content-type")):
-        return raw or None
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError):
-        raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
 
 
 @router.post("/v2/trail/decisions", status_code=201)
@@ -783,12 +730,6 @@ def v2_insights_detail(request: Request):
     return _v2_public(model, payload)
 
 
-def _v2_openapi(model: Any) -> dict[int | str, dict[str, Any]]:
-    """OpenAPI ``responses`` of a `/v2` read: ``model`` on 200 and the `V2Error` envelope (documentation only: the
-    route still validates its own body through `_v2_public`)."""
-    return {200: {"model": model}, **{code: {"model": _schemas.V2Error} for code in (404, 422, 503)}}
-
-
 def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(detail with unit needs and status lines, inbox refs)`` of one `workstreams.project_view` pair."""
     refs = _projection_inbox.workstream_refs(view, roots)
@@ -867,17 +808,19 @@ def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) 
     read = _projection_workstreams.load_scope(None, focus_session=session_id or focus_session)
     roots = _projection_workstreams.host_roots(_projection_repos.read_registry())
     repos_version, repos = _projection_repos.load_repos_versioned()
+    asks_version, asks = _decision_requests.ledger()  # every decision request, from one whole-ledger read
     try:
         rest = None if session_id is not None or read.focus is not None else \
             json.dumps([read.flagged, read.running_count, read.loose_replies], sort_keys=True)
     except (TypeError, ValueError):
         rest = None
     if rest is None:
-        return read, _projection_inbox.scope_inbox(read, session_id is not None, repos, roots)
-    # Equal view versions, open audit rows, running count, loose replies and repos version are every input of the
-    # pure `scope_inbox`: one global build serves them all (callers never mutate the shared body).
-    return read, _projection_memo.get_or_compute(("v2_inbox_global", roots), (read.versions, rest, repos_version),
-                                                 lambda: _projection_inbox.scope_inbox(read, False, repos, roots))
+        return read, _projection_inbox.scope_inbox(read, session_id is not None, repos, roots, asks)
+    # Equal view versions, open audit rows, running count, loose replies, repos and ledger versions are every input of
+    # the pure `scope_inbox`: one global build serves them all (callers never mutate the shared body).
+    key = (read.versions, rest, repos_version, asks_version)
+    return read, _projection_memo.get_or_compute(("v2_inbox_global", roots), key,
+                                                 lambda: _projection_inbox.scope_inbox(read, False, repos, roots, asks))
 
 
 @router.get("/v2/inbox/{item_id}")
@@ -901,8 +844,8 @@ def v2_inbox_item(item_id: str, request: Request):
             _projection_interventions.decode_decisions_cursor(before)
         if after is not None:
             _projection_interventions.decode_prior_cursor(after)
-        body = _v2_store(lambda: _projection_intervention_reads.load_detail(
-            item_id, lambda: _load_inbox(None)["items"], registry, roots, before, after))
+        body = _v2_store(lambda: _decision_requests.item_detail(_projection_intervention_reads.load_detail(
+            item_id, _global_items, registry, roots, before, after), _global_items, _v2_error))
     except _projection_interventions.CursorError as exc:
         raise _v2_error(422, "invalid_request", f"{exc}.") from None
     if body is None:
@@ -945,6 +888,45 @@ def v2_decision_host_probe(probe_id: str, request: Request):
 
 def _refuse_decision_caller(request: Request) -> None:
     _decision_host.refuse_caller(request, _v2_query(request, ("surface",)), _v2_error)
+
+
+def _global_items() -> list[dict[str, Any]]:
+    return list(_load_inbox(None)["items"])
+
+
+_DECISION_WRITE = {code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}
+
+
+@router.get("/v2/decision-requests/{request_id}", responses=_v2_openapi(_schemas.DecisionRequestResponse))
+def v2_decision_request(request_id: str, request: Request):
+    """``{request}``: one decision request as the live inbox governs it, closed or retired ones with their safe
+    explanation, and each enabled choice's binding ``intent`` for ``?surface=``. Read-only; ``404``, ``422``, ``503``."""
+    body = _decision_requests.read(request_id, _v2_query(request, ("surface",)), _global_items, _v2_error)
+    return _v2_public(_schemas.DecisionRequestResponse, body)
+
+
+@router.post("/v2/decision-requests/{request_id}/intents", responses={200: {"model": _schemas.DecisionIntentResponse},
+             **_DECISION_WRITE}, dependencies=[Depends(_refuse_decision_caller)])  # 403 before any read
+def v2_decision_request_intent(request_id: str, request: Request, payload: Any = Depends(_v2_json_body)):
+    """The binding ``intent`` of one served choice with exactly its final ``inputs`` (``{version, choice, inputs}``),
+    checked as a choice would be; records nothing and authorizes nothing."""
+    query = _v2_query(request, ("surface",))
+    body = _decision_requests.prepare(request_id, request, query, payload, _global_items, _v2_error)
+    return _v2_public(_schemas.DecisionIntentResponse, body)
+
+
+@router.post("/v2/decision-requests/{request_id}/choices", status_code=201, responses={
+    201: {"model": _schemas.DecisionRequestChoiceResponse}, **_DECISION_WRITE},
+    dependencies=[Depends(_refuse_decision_caller)])  # 403 before the body or the request is read
+def v2_decision_request_choice(request_id: str, request: Request, response: Response,
+                               payload: Any = Depends(_v2_json_body)):
+    """The owner's one choice: exactly ``{version, choice, inputs, idempotency_key, intent}``. ``201`` new, ``200``
+    identical replay (same receipt, ``replayed``), ``403``, ``404``, ``409`` ``stale_snapshot`` / ``conflict``, ``422``,
+    ``503``; refusals write nothing."""
+    query = _v2_query(request, ("surface",))
+    status, body = _decision_requests.choose(request_id, request, query, payload, _global_items, _v2_error)
+    response.status_code = status
+    return _v2_public(_schemas.DecisionRequestChoiceResponse, body)
 
 
 @router.post("/v2/decision-host/probes/{probe_id}/choices", status_code=201, responses={

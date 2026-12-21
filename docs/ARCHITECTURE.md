@@ -99,6 +99,16 @@ that started the server, not the gateway's own environment, which gains agent se
 committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
 
+Decision requests build on that boundary.
+[verification/decision_requests.py](../src/factonio/verification/decision_requests.py) derives one request per served
+inbox item from trusted facts and a data-only proposal: identity, versioned terms, lifecycle, served choices and
+counts. [runtime/decision_requests.py](../src/factonio/runtime/decision_requests.py) records each owner choice in the
+reserved `decision_request_*` rows ([trail/decision_requests.py](../src/factonio/trail/decision_requests.py)) inside
+one write transaction. One choice wins each version, and an identical retry returns its receipt. The live inbox
+governs every read and write: a gone, changed or handled item retires its request as stale. Dismiss is served only on
+a maintenance notice that is not a rejected round. Every consequential choice stays disabled until a later Unit
+proves it.
+
 ### Storage write ownership
 
 | Store | Location | Writer | Readers |

@@ -39,8 +39,9 @@ __all__ = [
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
-    "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse",
-]
+    "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "DecisionScopeRefV1", "DecisionScopeV1", "DecisionRequestSummaryV1",
+    "DecisionInputV1", "DecisionActionV1", "DecisionRecommendationV1", "DecisionEvidenceV1", "DecisionReceiptV1", "DecisionHistoryV1", "DecisionProgressV1",
+    "DecisionRequestDetailV1", "DecisionRequestResponse", "DecisionRequestChoiceResponse", "DecisionIntentResponse"]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
 API_VERSION: Final = 1
@@ -102,6 +103,7 @@ class AttentionSummaryV2(_Wire):
     preview: list[AttentionPreviewV2]
     outside_need_you_count: Optional[int] = Field(ge=0)  # session scope: global needs-you minus this session's
     maintenance_count: int = Field(ge=0)  # ``maintenance`` lane items (never needs-you)
+    decision_count: int = Field(ge=0); decision_deferred_count: int = Field(ge=0)  # counted item requests; of which deferred
 
     @model_validator(mode="after")
     def _bounded(self) -> "AttentionSummaryV2":
@@ -112,7 +114,8 @@ class AttentionSummaryV2(_Wire):
 
 if TYPE_CHECKING:
     from dashboard.schemas_status import (DecisionHostChoiceResponse, DecisionHostChoiceV1, DecisionHostProbeResponse, DecisionHostProbeV1,
-                                          DecisionHostReceiptV1, DecisionSupportReportV1, DecisionSupportV1, StatusResponse)
+                                          DecisionHostReceiptV1, DecisionSupportReportV1, DecisionSupportV1, StatusResponse, DecisionScopeRefV1, DecisionScopeV1,
+                                          DecisionRequestSummaryV1, DecisionInputV1, DecisionActionV1, DecisionRecommendationV1, DecisionEvidenceV1, DecisionReceiptV1, DecisionHistoryV1, DecisionProgressV1, DecisionRequestDetailV1, DecisionRequestResponse, DecisionRequestChoiceResponse, DecisionIntentResponse)
 with open(__file__.removesuffix("schemas.py") + "schemas_status.py", encoding="utf-8") as _status: exec(compile(_status.read(), _status.name, "exec"))  # by path, like schemas_history.py below
 
 
@@ -928,6 +931,7 @@ class InboxItemV2(_Wire):
     in_session: Optional[bool]  # with `focus_session` only: the item is in that chat session's inbox
     intervention: Optional[InterventionV2] = None  # absent from an older backend
     reason: Optional[str] = None  # needs-you lane only: one line (<= 80 chars) from structured facts, never worker text
+    request: Optional[DecisionRequestSummaryV1] = None  # the decision request asking about this item, if any
 
     _text = field_validator("id", "title", "sentence")(staticmethod(_non_blank_text))
     _relative_link = field_validator("deep_link")(staticmethod(_check_endpoint))
@@ -967,6 +971,9 @@ class InboxResponse(_Wire):
             raise ValueError("summary.need_you_count must equal the number of needs-you items")
         if self.summary.maintenance_count != sum(1 for i in self.items if i.lane == "maintenance"):
             raise ValueError("summary.maintenance_count must equal the number of maintenance items")
+        asks = [i.request.state for i in self.items if i.request is not None and i.request.counted]
+        if (self.summary.decision_count, self.summary.decision_deferred_count) != (len(asks), asks.count("deferred")):
+            raise ValueError("summary decision counts must equal the counted requests of the items")
         first = [(i.kind, i.title) for i in needs[:INBOX_PREVIEW_MAX]]
         if [(p.kind, p.title) for p in self.summary.preview] != first:
             raise ValueError("summary.preview must list the first needs-you items in order")
@@ -983,7 +990,7 @@ class InterventionDetailResponse(_Wire):
     item: InboxItemV2; message: Optional[InterventionMessageV2]; attempts: list[InterventionAttemptV2]
     evidence: list[InterventionEvidenceV2]; runs: list[InterventionRunV2]; meta: InterventionMetaV2; version: str
     comments: list[InterventionCommentV2] = Field(max_length=50); comments_total: int = Field(ge=0)
-    prior: list[InterventionPriorV2] = Field(max_length=20); prior_total: int = Field(ge=0); prior_next: Optional[str]; request_key: Optional[str] = None
+    prior: list[InterventionPriorV2] = Field(max_length=20); prior_total: int = Field(ge=0); prior_next: Optional[str]; request_key: Optional[str] = None; request: Optional[DecisionRequestDetailV1] = None
 
 
 class V2RefreshResponse(_Wire):

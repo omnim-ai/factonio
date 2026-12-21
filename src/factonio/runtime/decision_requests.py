@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import barrier_text
 from ..trail import decision_requests as store
@@ -22,10 +22,12 @@ from ..verification.decision_host import Caller, caller_verdict, intent_verdict
 
 _STATUS = {"forbidden": 403, "invalid_request": 422, "not_found": 404, "stale_snapshot": 409, "conflict": 409,
            "store_unavailable": 503}
-_UNAVAILABLE = "Decision requests are unavailable because their store could not be read; nothing was recorded."
+UNAVAILABLE = "Decision requests are unavailable because their store could not be read; nothing was recorded."
 _UNCHECKED = ("The decision store is unavailable, so this choice could not be checked or recorded now; an earlier "
               "submission of it may already be recorded. Read the request again before choosing.")
 _NOT_FOUND = "No such decision request."
+_TAKEN = "Another open question already asks about this inbox item; it is answered or retired first."
+Governing = Mapping[str, core.Governing]  # `projections.inbox.governing` of one global inbox read
 
 
 class RequestRefused(Exception):
@@ -65,7 +67,11 @@ def propose(slot: Any, facts: Any, proposal: Any) -> tuple[dict[str, Any], bool]
     seen: list[dict[str, Any]] = []
 
     def existing(conn: sqlite3.Connection) -> Optional[str]:
-        seen[:] = store.rows_in(conn, rid)
+        everything = store.rows_in(conn)
+        seen[:] = [r for r in everything if isinstance(r["evidence"], dict) and r["evidence"].get("request_id") == rid]
+        if any(s.id != rid and s.open and s.evidence["facts"].get("item_id") == trusted["item_id"]
+               for s in _states(everything)):
+            raise core.Invalid("conflict", _TAKEN)  # one inbox item, one question
         state = core.fold(seen, rid)
         return str(state.proposal["id"]) if state is not None and core.same_terms(
             state, trusted["generation"], digest) else None
@@ -75,8 +81,10 @@ def propose(slot: Any, facts: Any, proposal: Any) -> tuple[dict[str, Any], bool]
     try:
         row, status = store.append(core.PROPOSAL_DECISION, evidence, existing=existing, actor=core.SYSTEM_ACTOR,
                                    phase=core.PHASE, why="Decision request proposed.")
+    except core.Invalid as exc:
+        raise _refused(exc) from None
     except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", _UNAVAILABLE) from None
+        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
     rows = seen if status == "existing" else [*seen, row]
     return core.public_summary(_fold_or_404(rows, rid)), status == "written"
 
@@ -103,27 +111,62 @@ def retire(request_id: str, reason: str) -> Optional[dict[str, Any]]:
     except core.Invalid:
         return None
     except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", _UNAVAILABLE) from None
+        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
     return row
 
 
-def submit_choice(request_id: str, body: Any, caller: Caller, support: Mapping[str, Mapping[str, Any]], *,
-                  intent: Optional[str]) -> tuple[dict[str, Any], int]:
-    """``POST /v2/decision-requests/{id}/choices``: ``({request, receipt, replayed}, status)`` with 201 for a new
-    choice and 200 for an identical authorized replay. An unauthorized caller is refused before the target is read."""
+def _authorized(caller: Caller, support: Mapping[str, Mapping[str, Any]]) -> None:
     verdict = caller_verdict(caller, support)
     if not verdict.allowed:
         raise RequestRefused("forbidden", verdict.reason)
+
+
+def _governing(read: Callable[[], Governing]) -> Governing:
+    """The live inbox the request is checked against: unreadable is ``store_unavailable``, never an empty inbox."""
+    try:
+        return read()
+    except (sqlite3.Error, OSError):
+        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
+
+
+def prepare_intent(request_id: str, body: Any, caller: Caller, support: Mapping[str, Mapping[str, Any]],
+                   governing: Callable[[], Governing]) -> dict[str, Any]:
+    """``POST /v2/decision-requests/{id}/intents``: ``{request_id, version, choice, intent}``, the binding intent of
+    one served choice with exactly the final ``inputs`` the owner typed (``{version, choice, inputs}``). It checks
+    the caller first and the choice as `submit_choice` would, and records nothing: the intent binds, it never
+    authorizes."""
+    _authorized(caller, support)
+    try:
+        parsed = core.parse_choice(body, keyed=False)
+        live = _governing(governing)
+        state = core.govern(_fold_or_404(store.read_rows(), request_id), live)
+        intent = core.prepared_intent(state, parsed, caller.surface)
+    except core.Invalid as exc:
+        raise _refused(exc) from None
+    except (sqlite3.Error, OSError):
+        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
+    return {"request_id": request_id, "version": parsed.version, "choice": parsed.choice, "intent": intent}
+
+
+def submit_choice(request_id: str, body: Any, caller: Caller, support: Mapping[str, Mapping[str, Any]], *,
+                  intent: Optional[str], governing: Callable[[], Governing]) -> tuple[dict[str, Any], int]:
+    """``POST /v2/decision-requests/{id}/choices``: ``({request, receipt, replayed}, status)`` with 201 for a new
+    choice and 200 for an identical authorized replay. An unauthorized caller is refused before the target is read.
+    ``governing`` reads the live inbox just before the claim; the claim re-reads the ledger inside the write.
+    shortcut: the inbox is not part of the Trail transaction; dispositions have no effect, and a later Unit's
+    effects revalidate at their own gate."""
+    _authorized(caller, support)
     try:
         parsed = core.parse_choice(body)
     except core.Invalid as exc:
         raise _refused(exc) from None
+    live = _governing(governing)
     seen: list[dict[str, Any]] = []
     bound: dict[str, str] = {}
 
     def claim(conn: sqlite3.Connection) -> Optional[str]:
         seen[:] = store.rows_in(conn, request_id)
-        state = _fold_or_404(seen, request_id)
+        state = core.govern(_fold_or_404(seen, request_id), live)
         core.admit(state, parsed)
         check = intent_verdict(intent, core.intent_terms(state, parsed.choice, parsed.inputs, caller.surface))
         if not check.allowed:
@@ -148,46 +191,44 @@ def submit_choice(request_id: str, body: Any, caller: Caller, support: Mapping[s
         raise RequestRefused("store_unavailable", _UNCHECKED) from None
     replayed = status == "replayed"
     try:
-        state = _fold_or_404(store.read_rows() if replayed else [*seen, row], request_id)
+        state = core.govern(_fold_or_404(store.read_rows() if replayed else [*seen, row], request_id), live)
     except (sqlite3.Error, OSError, core.Invalid):
         state = None  # committed: the receipt stands even when the request cannot be read back now
-    return ({"request": None if state is None else core.public_detail(state, caller.surface), "receipt": core.public_receipt(row),
-             "replayed": replayed}, 200 if replayed else 201)
+    return ({"request": None if state is None else core.public_detail(state, caller.surface),
+             "receipt": core.public_receipt(row), "replayed": replayed}, 200 if replayed else 201)
 
 
-def read_request(request_id: str, audience: Optional[str] = None) -> dict[str, Any]:
-    """``GET /v2/decision-requests/{id}``: ``{request}`` with its full safe detail (for an ``audience`` surface,
-    the served intents), including a closed request's explanation and receipts. Read-only."""
+def read_request(request_id: str, governing: Callable[[], Governing], audience: Optional[str] = None
+                 ) -> dict[str, Any]:
+    """``GET /v2/decision-requests/{id}``: ``{request}`` with its full safe detail as the live inbox governs it (for
+    an ``audience`` surface, the served intents), including a closed or retired request's explanation and receipts.
+    Read-only."""
+    live = _governing(governing)
     try:
-        return {"request": core.public_detail(_fold_or_404(store.read_rows(), request_id), audience)}
+        return {"request": core.public_detail(core.govern(_fold_or_404(store.read_rows(), request_id), live),
+                                              audience)}
     except core.Invalid as exc:
         raise _refused(exc) from None
     except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", _UNAVAILABLE) from None
+        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
 
 
-def snapshot(*, repo: Optional[str] = None, workstream: Optional[str] = None) -> dict[str, Any]:
-    """Every current open question (never a preview) in served order with server counts, from one read. An
-    unreadable store is ``store_unavailable``, never an empty result."""
-    try:
-        rows = store.read_rows()
-    except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", _UNAVAILABLE) from None
-    groups: dict[str, list[dict[str, Any]]] = {}
+def _states(rows: Sequence[Mapping[str, Any]]) -> list[core.RequestState]:
+    groups: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
         if core.genuine(row):
             groups.setdefault(str(row["evidence"].get("request_id")), []).append(row)
-    states = [s for s in (core.fold(group, rid) for rid, group in groups.items())
-              if s is not None and _in_scope(s, repo, workstream)]
-    current = [s for s in states if s.open]
-    return {"version": core.snapshot_version(rows), "summary": core.counted(current),
-            "requests": [core.public_summary(s) for s in current]}
+    return [s for s in (core.fold(group, rid) for rid, group in groups.items()) if s is not None]
 
 
-def _in_scope(state: core.RequestState, repo: Optional[str], workstream: Optional[str]) -> bool:
-    slot = state.evidence["slot"]
-    return (repo is None or slot["repo"] == repo) and (
-        workstream is None or slot["subject"].get("workstream") == workstream)
+def ledger() -> tuple[str, list[core.RequestState]]:
+    """``(watermark, states)``: every request folded from one read of the whole ledger (never a window), for the
+    inbox to govern and count. Read-only; an unreadable store is ``store_unavailable``, never an empty ledger."""
+    try:
+        rows = store.read_rows()
+    except (sqlite3.Error, OSError):
+        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
+    return core.snapshot_version(rows), _states(rows)
 
 
 @dataclass(frozen=True)
@@ -222,7 +263,7 @@ def run_effect_once(receipt_id: str, step: str, perform: Callable[[], str],
     except core.Invalid as exc:
         raise _refused(exc) from None
     except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", _UNAVAILABLE) from None
+        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
     if status == "existing" and intent["result"] is not None:
         return EffectOutcome(intent["result"], False)
     if status == "written":
