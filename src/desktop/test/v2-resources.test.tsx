@@ -441,6 +441,183 @@ describe('Shared resources (owner capacity)', () => {
     expect(restLog(m).map(r => r.body)).toEqual([{ tab: true, confirmed: true }])
   })
 
+  // The policy read itself failing (a host that keeps cached rows, or drops them), not a reading with its own error.
+  const POLICY_503 = { status: 503, body: { detail: { code: 'store_unavailable', message: 'policy read failed' } } }
+  const wide = { ...POLICY, resources: WIDE }
+  const FAILED: Record<string, QueryResult> = {
+    'cached rows': { data: wide, isLoading: false, isError: true, error: POLICY_503 },
+    'dropped rows': { data: undefined, isLoading: false, isError: true, error: POLICY_503 },
+    'an error in the reading': ok({ ...POLICY, resources: STORE_DOWN }),
+  }
+  const serve = (m: Mounted, policy: QueryResult) => { answer({ policy }); m.render(); return m.render() }
+  const rowNames = (tree: unknown) => findAll(resSection(tree), n => n.props['data-resource'] !== undefined).map(h => h.node.props['data-resource'])
+  const alertText = (tree: unknown) => normText(must(find(resSection(tree), byAttr('data-reading-error', 'true'))).node)
+  const draftNote = (tree: unknown) => { const hit = find(resForm(tree), byAttr('data-draft-stale', 'true')); return hit === null ? null : normText(hit.node) }
+  const submitOf = (tree: unknown) => { const form = resForm(tree); return () => { (form.props['onSubmit'] as (e: unknown) => void)(makeEvent()) } }
+
+  for (const [how, failed] of Object.entries(FAILED)) {
+    test(`failed policy read (${how}): save, removal and open confirmation handlers send nothing, before or after identical recovery`, async () => {
+      const m = openResources(server(DRAINS, saved, WIDE), WIDE)
+      edit(m, 'browser')
+      const save = submitOf(press(m, 'fewer-slots'))
+      const removal = must(find(press(m, 'remove-resource'), byAttr('data-action', 'confirm-remove'))).node
+      let tree = serve(m, failed)
+      const down = submitOf(tree)
+      for (const run of [save, down, () => invoke(removal)]) { run(); await settle(m) }
+      serve(m, ok(wide))
+      for (const run of [save, down, () => invoke(removal)]) { run(); await settle(m) }
+      expect(restLog(m)).toEqual([])  // not even a preview
+      await saveResources(m)
+      const confirm = must(finishBtn(m.render())).node
+      expect(confirm.props['disabled']).toBe(false)
+      tree = serve(m, failed)
+      const off = must(finishBtn(tree)).node
+      expect(off.props['disabled']).toBe(true)
+      for (const node of [confirm, off]) { invoke(node); await settle(m) }
+      expect(finishBtn(serve(m, ok(wide)))).toBeNull()
+      for (const node of [confirm, off]) { invoke(node); await settle(m) }
+      expect(committed(m)).toEqual([])
+      await saveResources(m)
+      serve(m, ok({ ...POLICY, resources: { ...WIDE, items: WIDE.items.map(r => ({ ...r, queued: r.queued + 1 })) } }))  // live use only
+      press(m, 'busy-finish')
+      await settle(m)
+      expect(restLog(m).map(r => r.body)).toEqual([false, false, true].map(confirmed => ({ resources: { ...PORT, browser: ['0'] }, confirmed })))
+    })
+
+    for (const [kind, { start, kept }] of Object.entries(EDITS)) {
+      test(`failed policy read (${how}): a late ${kind} preview commits nothing, answered during it or after identical recovery`, async () => {
+        for (const confirm of [DRAINS, NO_BUSY]) {
+          for (const recovered of [false, true]) {
+            let release: (v: unknown) => void = () => undefined
+            const late = new Promise(resolve => { release = resolve })
+            let first = true
+            const m = openResources((path, opts) => {
+              if (!first) return server(NO_BUSY, saved, WIDE)(path, opts)
+              first = false
+              return late
+            }, WIDE)
+            start(m)
+            serve(m, failed)
+            if (recovered) serve(m, ok(wide))
+            release({ ok: false, resources: WIDE, confirm })
+            await settle(m)
+            const tree = serve(m, ok(wide))
+            await settle(m)
+            expect([committed(m), finishBtn(tree), restLog(m).length]).toEqual([[], null, 1])
+            if (kind === 'removal') { press(m, 'remove-resource'); press(m, 'confirm-remove') } else await saveResources(m)
+            await settle(m)
+            expect(committed(m)).toEqual([{ ...PORT, ...kept }])  // a new preview with no busy slot saves once
+          }
+        }
+      })
+    }
+  }
+
+  test('an unreadable list withdraws an open removal question: once it is back, removing is asked for again', () => {
+    const m = openResources(undefined, WIDE)
+    const asking = (tree: unknown) => find(resForm(tree), byAttr('data-action', 'confirm-remove')) !== null
+    edit(m, 'browser')
+    expect(asking(press(m, 'remove-resource'))).toBe(true)
+    let tree = serve(m, FAILED['cached rows']!)
+    expect([asking(tree), saveBtn(tree).props['disabled'], get(resForm(tree), byAttr('data-action', 'remove-resource')).props['disabled']]).toEqual([false, true, true])
+    tree = serve(m, ok(wide))
+    expect([asking(tree), saveBtn(tree).props['disabled'], get(resForm(tree), byAttr('data-action', 'remove-resource')).props['disabled']]).toEqual([false, false, false])
+    expect(m.rests).toEqual([])
+  })
+
+  test('a policy refresh that drops its cache keeps the draft and rows while loading, failing and recovering, and writes nothing', async () => {
+    const m = openResources(server(NO_BUSY, saved, OTHER_TAB), WIDE)
+    let tree = edit(m, 'browser')
+    type(tree, 'name', 'my_draft')
+    tree = press(m, 'more-slots')
+    const draft = (t: unknown) => [resInput(t, 'name').props['value'], resInput(t, 'count').props['value'], rowNames(t)]
+    const kept = ['my_draft', '3', ['port']]
+    expect(draft(tree)).toEqual(kept)
+    const body = (t: unknown) => get(resSection(t), hasCls('fc2-res-body')).props['data-stale']
+    tree = serve(m, LOADING)
+    expect([draft(tree), body(tree), saveBtn(tree).props['disabled'], find(resSection(tree), byAttr('data-reading-error', 'true'))]).toEqual([kept, 'true', true, null])
+    expect(normText(resSection(tree))).toContain('Reading the resource list again. Showing the last good reading.')
+    await saveResources(m)
+    tree = serve(m, FAILED['dropped rows']!)
+    expect([draft(tree), body(tree), saveBtn(tree).props['disabled']]).toEqual([kept, 'true', true])
+    expect(alertText(tree)).toBe("Couldn't refresh: policy read failed Showing the last good reading; retrying.")
+    serve(m, LOADING)
+    tree = serve(m, ok({ ...POLICY, resources: OTHER_TAB }))
+    expect([draft(tree), body(tree), draftNote(tree), saveBtn(tree).props['disabled']]).toEqual([['my_draft', '3', ['port', 'gpu']], 'false', null, false])
+    await settle(m)
+    expect(restLog(m)).toEqual([])
+    await saveResources(m)
+    expect(committed(m)).toEqual([{ ...PORT, gpu: ['0'], my_draft: ['0', '1', '2'] }])
+  })
+
+  test('a first failed policy read, a failed refresh over opened cached rows and a kept empty list are told apart', () => {
+    const none = { ...POLICY, resources: { ...RESOURCES, items: [] } }
+    const EMPTY = 'No shared resources are configured.'
+    answer({ policy: FAILED['dropped rows']! })
+    expect(normText(get(mountRepos('&section=policy').tree(), byAttr('data-state', 'error')))).toBe('policy read failed')
+    answer({ policy: FAILED['cached rows']! })  // opened over a cache whose refresh already failed
+    const late = mountRepos('&section=policy')
+    expect([rowNames(late.tree()), alertText(late.tree()).startsWith("Couldn't refresh: policy read failed")]).toEqual([['browser', 'port'], true])
+    let tree = serve(late, ok(none))
+    expect(normText(resSection(tree))).toContain(EMPTY)
+    for (const state of [LOADING, FAILED['dropped rows']!, { ...FAILED['cached rows']!, data: none }]) {
+      tree = serve(late, state)
+      expect(normText(resSection(tree))).not.toContain(EMPTY)
+    }
+  })
+
+  test('a paused change feed alone is not a failed policy read: a healthy list still saves', async () => {
+    const answers = server(NO_BUSY, saved, WIDE)
+    answer({ status: ok({ capabilities: ['v2_repos', 'v2_policy', 'v2_events'], attention: null }), policy: ok(wide) })
+    const m = mountRepos('&section=policy', (path, opts) => (path.startsWith('/v2/events') ? Promise.reject(new Error('feed down')) : answers(path, opts)))
+    m.render()
+    let tree = await settle(m)
+    expect(normText(tree)).toContain('Live updates paused')
+    expect(find(resSection(tree), byAttr('data-reading-error', 'true'))).toBeNull()
+    edit(m, 'browser')
+    tree = press(m, 'fewer-slots')
+    expect(saveBtn(tree).props['disabled']).toBe(false)
+    await saveResources(m)
+    expect(restLog(m).filter(r => r.path === '/v2/resources').map(r => (r.body as { confirmed: boolean }).confirmed)).toEqual([false, true])
+  })
+
+  test('the tab switch still saves alone while the policy read fails', async () => {
+    const m = openResources(server())
+    ;(get(resSection(serve(m, FAILED['cached rows']!)), n => n.props['role'] === 'switch').props['onChange'] as () => void)()
+    await settle(m)
+    expect(restLog(m).map(r => r.body)).toEqual([{ tab: true, confirmed: true }])
+  })
+
+  test('a resource removed elsewhere while draining shows its Removed row beside the one kept draft, which warns before adding it back', async () => {
+    const GONE = { name: 'browser', slots: [], in_use: 1, queued: 0, busy: ['1'], retiring: ['1'], configured: false }
+    const draining = { ...WIDE, items: [GONE, WIDE.items[1]!] }
+    const WARNING = 'browser is no longer configured; saving adds it back.'
+    const m = openResources(server(NO_BUSY, saved, draining), WIDE)
+    edit(m, 'browser')
+    press(m, 'more-slots')
+    let tree = show(m, draining)
+    expect([rowNames(tree), findAll(tree, byAttr('data-resources-editor', 'true')).length]).toEqual([['browser', 'port'], 1])
+    expect(normText(get(resSection(tree), byAttr('data-resource', 'browser')))).toBe('browser 1 Removed · 1 removed slot finishing')
+    expect([draftNote(tree), resInput(tree, 'count').props['value'], normText(get(resForm(tree), n => n.type === 'h4'))]).toEqual([WARNING, '3', 'Edit browser'])
+    expect(find(tree, byAttr('data-action', 'add-resource'))).not.toBeNull()
+    tree = show(m, { ...draining, items: [draining.items[1]!] })  // the last holder left: no row, same warning
+    expect([rowNames(tree), draftNote(tree), resInput(tree, 'count').props['value']]).toEqual([['port'], WARNING, '3'])
+    tree = show(m, draining)
+    expect(restLog(m)).toEqual([])
+    edit(m, 'port')  // an unrelated edit never restores it
+    press(m, 'fewer-slots')
+    await saveResources(m)
+    expect(committed(m)).toEqual([{ port: ['10001'] }])
+    show(m, WIDE)
+    edit(m, 'browser')
+    tree = show(m, draining)
+    expect(draftNote(tree)).toBe(WARNING)
+    await saveResources(m)  // deliberate, after the warning
+    expect(committed(m).slice(1)).toEqual([{ ...PORT, browser: ['0', '1'] }])
+    tree = show(m, WIDE)
+    expect(draftNote(edit(m, 'browser'))).toBeNull()
+  })
+
   test('Cancel and Escape drop the form', () => {
     const m = openResources()
     let tree = edit(m, 'browser')

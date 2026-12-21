@@ -19,6 +19,10 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 const UNREADABLE = 'Saving is off until the resource list loads: a save replaces the whole list.'
 const CHANGED = { field: 'form', message: 'The resource list changed since this edit was checked. Review it, then save again.' } as const
 
+/** The policy read behind the shown resources: `current` when they are its own answer (false once a refresh failed, or
+ * while one loads after the host dropped its cache), and its request error, if any. */
+export interface PolicyRead { readonly current: boolean; readonly failure: string | null }
+
 /** A configured resource (editable, never while a save is in flight), or a removed one still in use (shown only). */
 function ResourceRow({ r, saving, onEdit }: { r: SharedResourceV2; saving: boolean; onEdit: () => void }) {
   const retiring = r.retiring.length
@@ -46,7 +50,7 @@ function TabSwitch({ on, saving, onToggle }: { on: boolean; saving: boolean; onT
 const othersOf = (resources: ResourcesPolicyV2, d: ResourceDraft): Record<string, readonly string[]> =>
   Object.fromEntries(resources.items.filter(r => r.configured && r.name !== d.original).map(r => [r.name, r.slots]))
 
-/** What a replacement is built over: the configured resources and their slots (`null` when the list is unreadable),
+/** What a replacement is built over: the configured resources and their slots (`null` when the list is not readable),
  * never live use, which changes without making a replacement stale. */
 const configOf = (resources: ResourcesPolicyV2 | undefined): string | null =>
   resources === undefined || resources.error !== null ? null : JSON.stringify(resources.items.filter(r => r.configured).map(r => [r.name, r.slots]))
@@ -103,14 +107,14 @@ function useResourcesPut(ctx: PluginContext, current: (gen: number) => boolean) 
  * still the latest readable one (and the server previewed the same configuration), so a preview outlived by a changed
  * or unreadable list is dropped and the kept draft must be saved, and previewed, again.
  */
-function useResourcesWrite(ctx: PluginContext, resources: ResourcesPolicyV2 | undefined) {
+function useResourcesWrite(ctx: PluginContext, latest: ResourcesPolicyV2 | undefined) {
   const client = useQueryClient()
   const [busy, setBusy] = useState<Busy | null>(null)
   const [flight, setFlight] = useState(false)
   const generationRef = useRef(0)
   const current = (gen: number) => gen === generationRef.current
   const { send, error, setError, locked } = useResourcesPut(ctx, current)
-  const { reading, fresh, readable } = useReading(resources)
+  const { reading, fresh, readable } = useReading(latest)
   const bump = () => { generationRef.current += 1; setBusy(null); setError(null) }
   // A confirmation over a list that changed, or was unreadable since (shown disabled), goes with the next readable one.
   const outlived = busy !== null && !flight && reading.config !== null && busy.edit.reading !== reading
@@ -151,33 +155,44 @@ function useResourcesWrite(ctx: PluginContext, resources: ResourcesPolicyV2 | un
 const drainConfirm = (busy: Busy | null, saving: boolean, blocked: string | null, onSave: () => void, onBack: () => void): ReactNode =>
   busy === null ? null : <DrainConfirm key="busy" confirm={busy.confirm} saving={saving} blocked={blocked} onSave={onSave} onBack={onBack} />
 
-/** Why the open draft's resource is not in the latest list (removed elsewhere, or the list is unreadable), else null. */
+/** The configured resource `d` edits, if the list still has it: a removed one still draining is not configured. */
+const editedOf = (resources: ResourcesPolicyV2, d: ResourceDraft): SharedResourceV2 | undefined =>
+  resources.items.find(r => r.configured && r.name === d.original)
+
+/** Why the open draft's resource is not configured in the latest list (removed elsewhere, or the list is unreadable), else null. */
 function staleNote(resources: ResourcesPolicyV2, d: ResourceDraft): string | null {
   if (resources.error !== null) return `The resource list couldn't be read; your draft is kept.`
-  if (d.original === null || resources.items.some(r => r.name === d.original)) return null
+  if (d.original === null || editedOf(resources, d) !== undefined) return null
   return `${d.original} is no longer configured; saving adds it back.`
 }
 
-/** Where the open draft renders: in its resource's row while the shown list has it, else on its own (a new
- * resource, or one a refresh dropped); Add stays reachable unless a draft sits in a row. */
+/** Where the open draft renders: in its resource's row while the shown list has it configured, else on its own (a new
+ * resource, or one removed since, whose own row stays while it drains); Add stays reachable unless a draft sits in a row. */
 function placement(resources: ResourcesPolicyV2, draft: ResourceDraft | null): { alone: boolean; add: boolean } {
   if (draft === null) return { alone: false, add: true }
-  const inRow = draft.original !== null && resources.items.some(r => r.name === draft.original)
+  const inRow = editedOf(resources, draft) !== undefined
   return { alone: !inRow, add: !inRow && draft.original !== null }
 }
 
-/** The latest reading's error (over the last good list when `stale`), and "none configured" only for an error-free
- * empty list: an unreadable list is never shown as no capacity. */
-function SectionNotes({ error, stale, empty }: { error: string | null; stale: boolean; empty: boolean }) {
+/** The latest reading's error (over the last good list when `stale`) or that it is `loading` again, and "none
+ * configured" only for an error-free empty list: an unreadable list is never shown as no capacity. */
+function SectionNotes({ error, loading, stale, empty }: { error: string | null; loading: boolean; stale: boolean; empty: boolean }) {
   return <>
     {error === null ? null : <p key="w" className="fc2-note" data-tone="warn" role={stale ? 'alert' : undefined} data-reading-error="true"><Glyph kind="dia" />{` ${error}`}{stale ? <span key="s" className="fc2-help">{' Showing the last good reading; retrying.'}</span> : null}</p>}
-    {empty && error === null ? <p key="none" className="fc2-help">{'No shared resources are configured.'}</p> : null}
+    {loading ? <p key="l" className="fc2-help" role="status">{'Reading the resource list again. Showing the last good reading.'}</p> : null}
+    {empty && !loading && error === null ? <p key="none" className="fc2-help">{'No shared resources are configured.'}</p> : null}
   </>
 }
 
-/** The latest reading, or the last good one (`useLastGood`) while the latest carries its own error. */
-const shownReading = (latest: ResourcesPolicyV2, good: ResourcesPolicyV2 | null): ResourcesPolicyV2 =>
-  latest.error !== null && good !== null ? good : latest
+/** The latest reading (`resources`, under the policy read's request error when that failed) and what is `shown`: the
+ * last good one (`useLastGood`) while the latest carries an error. A save replaces the whole list, so it is `blocked`
+ * while the list is not readable rather than drop what it can't see. */
+function viewOf(served: ResourcesPolicyV2, good: ResourcesPolicyV2 | null, read: PolicyRead) {
+  const resources = read.failure === null ? served : { ...served, error: `Couldn't refresh: ${read.failure}` }
+  const shown = resources.error !== null && good !== null ? good : resources
+  const loading = !read.current && read.failure === null
+  return { resources, shown, loading, stale: loading || shown !== resources, blocked: read.current && resources.error === null ? null : UNREADABLE }
+}
 
 interface BodyProps {
   readonly shown: ResourcesPolicyV2; readonly stale: boolean; readonly draft: ResourceDraft | null; readonly alone: boolean
@@ -187,7 +202,7 @@ interface BodyProps {
 /** The shown list's rows (the open draft in its own row) and a draft that has no row; `stale` marks a retained list. */
 function SectionBody({ shown, stale, draft, alone, saving, form, onEdit }: BodyProps) {
   return <div className="fc2-res-body" data-stale={stale ? 'true' : 'false'}>
-    <ul key="rows" className="fc2-res-rows">{shown.items.map(r => (draft?.original === r.name
+    <ul key="rows" className="fc2-res-rows">{shown.items.map(r => (draft !== null && !alone && draft.original === r.name
       ? <li key={r.name} className="fc2-res-row fc2-res-row--edit">{form(draft)}</li>
       : <ResourceRow key={r.name} r={r} saving={saving} onEdit={() => onEdit(r)} />))}</ul>
     {draft !== null && alone ? form(draft) : null}
@@ -200,22 +215,19 @@ const AddButton = ({ saving, onAdd }: { saving: boolean; onAdd: () => void }) =>
 /**
  * "Shared resources": the owner's host-wide slots (`settings.resources`) with live use, a form that creates or edits
  * one resource (the server validates and stores the whole set), and the owner's Resources tab switch. Absent on an
- * older backend that omits ``resources``. A reading carrying its own `error` (no items) keeps the last good list on
- * show, marked stale, under that error (`useLastGood`); saves stay off until a readable list arrives, and every write
- * is built from the latest reading, never the retained one.
+ * older backend that omits ``resources``. A reading carrying its own `error` (no items, `useLastGood`) and a policy
+ * `read` that failed or is loading again both keep the last good list on show, marked stale; saves stay off until a
+ * readable list arrives, and every write is built from the latest reading, never the retained one.
  */
-export function ResourcesSection({ ctx, resources }: { ctx: PluginContext; resources: ResourcesPolicyV2 | undefined }) {
+export function ResourcesSection({ ctx, resources: served, read }: { ctx: PluginContext; resources: ResourcesPolicyV2 | undefined; read: PolicyRead }) {
   const [draft, setDraft] = useState<ResourceDraft | null>(null)
-  const { write, confirmDrain, busy, bump, error, setError, saving } = useResourcesWrite(ctx, resources)
-  const good = useLastGood(resources)
-  if (resources === undefined) return null
-  const shown = shownReading(resources, good)
-  const stale = shown !== resources
+  const { write, confirmDrain, busy, bump, error, setError, saving } = useResourcesWrite(ctx, read.current ? served : undefined)
+  const good = useLastGood(served)
+  if (served === undefined) return null
+  const { resources, shown, loading, stale, blocked } = viewOf(served, good, read)
   const open = (d: ResourceDraft | null) => { bump(); setDraft(d) }
   /** Close the draft once its write succeeded (`write` / `confirmDrain` answer false when a newer draft replaced it). */
   const finish = (pending: Promise<boolean>) => { void pending.then(ok => { if (ok) open(null) }) }
-  // A save replaces the whole list, so it waits while the list is unreadable rather than drop what it can't see.
-  const blocked = resources.error === null ? null : UNREADABLE
   const save = (e: FormEvent<HTMLFormElement>, d: ResourceDraft) => {
     e.preventDefault()
     if (saving || blocked !== null) return
@@ -226,13 +238,13 @@ export function ResourcesSection({ ctx, resources }: { ctx: PluginContext; resou
   }
   const remove = (d: ResourceDraft) => { if (blocked === null) finish(write({ resources: othersOf(resources, d) }, `Removed ${d.original ?? ''}`)) }
   const choice = drainConfirm(busy, saving, blocked, () => finish(confirmDrain()), bump)
-  const form = (d: ResourceDraft): ReactNode => <ResourceForm key="form" d={d} usage={shown.items.find(r => r.name === d.original)} hints={resources} onChange={next => { bump(); setDraft(next) }} error={error} saving={saving}
+  const form = (d: ResourceDraft): ReactNode => <ResourceForm key="form" d={d} usage={editedOf(shown, d)} hints={resources} onChange={next => { bump(); setDraft(next) }} error={error} saving={saving}
     busy={choice} note={staleNote(resources, d)} blocked={blocked} onSubmit={e => save(e, d)} onCancel={() => open(null)} onRemove={() => remove(d)} />
   const where = placement(shown, draft)
   const toggle = () => { void write({ tab: !resources.tab }, resources.tab ? 'Resources tab hidden' : 'Resources tab shown') }
   return <Section id="fc2-pr-h" title="Shared resources" aside={<TabSwitch on={resources.tab} saving={saving} onToggle={toggle} />}>
     <p key="n" className="fc2-help">{'Hooks that claim a resource take turns for its slots across every Workstream on this host. Only the host owner can change them.'}</p>
-    <SectionNotes key="notes" error={resources.error} stale={stale} empty={shown.items.length === 0 && draft === null} />
+    <SectionNotes key="notes" error={resources.error} loading={loading} stale={stale} empty={shown.items.length === 0 && draft === null} />
     <SectionBody key="body" shown={shown} stale={stale} draft={draft} alone={where.alone} saving={saving} form={form} onEdit={r => open(draftOf(r.name, r.slots))} />
     {draft === null && error !== null ? <p key="e" className="fc2-err" role="alert">{error.message}</p> : null}
     {where.add ? <AddButton key="add" saving={saving} onAdd={() => open(newDraft())} /> : null}

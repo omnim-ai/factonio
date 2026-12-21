@@ -154,6 +154,8 @@ const SaveButton = ({ d, saving, disabled }: { d: ResourceDraft; saving: boolean
 /** Remove…, why saving is off (`blocked`, else what the draft misses), Cancel and Save or Create. */
 function FormBar({ d, saving, blocked, onCancel, onRemove }: { d: ResourceDraft; saving: boolean; blocked: string | null; onCancel: () => void; onRemove: () => void }) {
   const [confirming, setConfirming] = useState(false)
+  // An unreadable list withdraws the question: once it is back, removing has to be asked for again.
+  useEffect(() => { if (blocked !== null) setConfirming(false) }, [blocked])
   const missing = blocked ?? missingPart(d)
   const locked = saving || blocked !== null
   if (confirming) return <ConfirmRemove name={d.original ?? ''} saving={locked} onKeep={() => setConfirming(false)} onRemove={onRemove} />
@@ -187,7 +189,7 @@ function NameField({ d, hint, error, onChange }: { d: ResourceDraft; hint: strin
 
 /** The create/edit form: name, how many slots and how they are named, disabled while a save is in flight. The
  * server validates the name on save and decides which slots in use it removes (`busy`, its drain confirmation).
- * `note` says the draft's resource left the latest list; `blocked` says why saving is off (an unreadable list). */
+ * `note` says the draft's resource is no longer configured; `blocked` says why saving is off (an unreadable list). */
 export function ResourceForm({ d, usage, hints, onChange, error, saving, busy, note, blocked, onSubmit, onCancel, onRemove }: {
   d: ResourceDraft; usage: SharedResourceV2 | undefined; hints: Pick<ResourcesPolicyV2, 'name_hint' | 'slot_hint'>; onChange: Edit
   error: { field: ErrorField; message: string } | null; saving: boolean; busy: ReactNode; note: string | null; blocked: string | null

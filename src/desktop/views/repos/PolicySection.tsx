@@ -1,8 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent, ReactNode } from 'react'
-import { useV2Query } from '../../api/live'
+import { useKept, useV2Query } from '../../api/live'
 import { host, useQueryClient } from '../../api/runtime'
-import { getPolicy, v2Key } from '../../api/v2'
+import { getPolicy, parseV2Error, v2Key } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { CopyCommand } from '../../components/CopyCommand'
 import { Disclosure } from '../../components/Disclosure'
@@ -12,6 +12,7 @@ import { ScreenState } from '../../components/ScreenState'
 import { DEFAULT_AUX_MODEL_ROUTE, plural } from '../../pure/formatters'
 import type { DoctorSummaryV2, ModelFieldV2, OtlpEndpointV2, PolicyResponse, TelemetryPolicyV2, VerifyPanelV2, WatchdogPolicyV2 } from '../../types/api.generated'
 import { PolicyList, PolicyValue, Section } from './policyFields'
+import type { PolicyRead } from './ResourcesSection'
 import { ResourcesSection } from './ResourcesSection'
 
 export const POLICY_KEY = v2Key('policy')
@@ -114,7 +115,7 @@ function openAgentSettings(e: MouseEvent<HTMLAnchorElement>) {
   host.navigate(DEFAULT_AUX_MODEL_ROUTE)
 }
 
-function PolicyView({ ctx, data, onRecheck }: { ctx: PluginContext; data: PolicyResponse; onRecheck: () => void }) {
+function PolicyView({ ctx, data, read, onRecheck }: { ctx: PluginContext; data: PolicyResponse; read: PolicyRead; onRecheck: () => void }) {
   const panelBadge = data.verify_panel.valid ? <Badge key="b" tone="ok" glyph="dot">{'Ready'}</Badge> : <Badge key="b" tone="warn">{'Needs attention'}</Badge>
   return [
     <div key="lead" className="fc2-policy-lead">
@@ -126,17 +127,23 @@ function PolicyView({ ctx, data, onRecheck }: { ctx: PluginContext; data: Policy
     <Section key="panel" id="fc2-pv-h" title="Verification Panel" aside={panelBadge}><VerifyPanel panel={data.verify_panel} /></Section>,
     <Section key="watchdog" id="fc2-pw-h" title="Watchdog"><KeyValue rows={watchdogRows(data.watchdog)} /></Section>,
     <TraceExport key="telemetry" ctx={ctx} telemetry={data.telemetry} />,
-    <ResourcesSection key="resources" ctx={ctx} resources={data.resources} />,
+    <ResourcesSection key="resources" ctx={ctx} resources={data.resources} read={read} />,
     <Doctor key="doctor" doctor={data.doctor} onRecheck={onRecheck} />,
   ]
 }
 
-/** "Factory policy & Doctor" (`GET /v2/policy`): read-only; edits happen in the host Agent settings. */
+/**
+ * "Factory policy & Doctor" (`GET /v2/policy`): read-only but for Shared resources; edits happen in the host Agent
+ * settings. The last good read stays on show, and the resource draft mounted, while a refresh loads or fails
+ * (`useKept`); `read` tells Shared resources that what it shows is then not the latest answer.
+ */
 export function PolicySection({ ctx }: { ctx: PluginContext }) {
   const client = useQueryClient()
   const { query, paused } = useV2Query<PolicyResponse>(ctx, { queryKey: POLICY_KEY, queryFn: () => getPolicy(ctx) })
+  const kept = useKept(query)
+  const read: PolicyRead = { current: query.data !== undefined && !query.isError, failure: query.isError ? parseV2Error(query.error).message : null }
   const recheck = () => { client.invalidateQueries({ queryKey: POLICY_KEY }).catch(() => undefined) }
   return <div className="fc2-policy">
-    <ScreenState query={query} paused={paused}>{data => <PolicyView ctx={ctx} data={data} onRecheck={recheck} />}</ScreenState>
+    <ScreenState query={kept} paused={paused}>{data => <PolicyView ctx={ctx} data={data} read={read} onRecheck={recheck} />}</ScreenState>
   </div>
 }

@@ -9728,6 +9728,10 @@ var SaveButton = ({ d, saving, disabled }) => /* @__PURE__ */ jsx33("button", {
 });
 function FormBar({ d, saving, blocked, onCancel, onRemove }) {
   const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    if (blocked !== null)
+      setConfirming(false);
+  }, [blocked]);
   const missing = blocked ?? missingPart(d);
   const locked = saving || blocked !== null;
   if (confirming)
@@ -10017,14 +10021,14 @@ function useResourcesPut(ctx, current) {
   };
   return { send, error, setError, locked: locks.has(LOCK) };
 }
-function useResourcesWrite(ctx, resources) {
+function useResourcesWrite(ctx, latest) {
   const client = useQueryClient();
   const [busy, setBusy] = useState(null);
   const [flight, setFlight] = useState(false);
   const generationRef = useRef(0);
   const current = (gen) => gen === generationRef.current;
   const { send, error, setError, locked } = useResourcesPut(ctx, current);
-  const { reading, fresh, readable } = useReading(resources);
+  const { reading, fresh, readable } = useReading(latest);
   const bump = () => {
     generationRef.current += 1;
     setBusy(null);
@@ -10094,20 +10098,21 @@ var drainConfirm = (busy, saving, blocked, onSave, onBack) => busy === null ? nu
   onSave,
   onBack
 }, "busy");
+var editedOf = (resources, d) => resources.items.find((r) => r.configured && r.name === d.original);
 function staleNote(resources, d) {
   if (resources.error !== null)
     return `The resource list couldn't be read; your draft is kept.`;
-  if (d.original === null || resources.items.some((r) => r.name === d.original))
+  if (d.original === null || editedOf(resources, d) !== undefined)
     return null;
   return `${d.original} is no longer configured; saving adds it back.`;
 }
 function placement(resources, draft) {
   if (draft === null)
     return { alone: false, add: true };
-  const inRow = draft.original !== null && resources.items.some((r) => r.name === draft.original);
+  const inRow = editedOf(resources, draft) !== undefined;
   return { alone: !inRow, add: !inRow && draft.original !== null };
 }
-function SectionNotes({ error, stale, empty }) {
+function SectionNotes({ error, loading, stale, empty }) {
   return /* @__PURE__ */ jsxs25(Fragment4, {
     children: [
       error === null ? null : /* @__PURE__ */ jsxs25("p", {
@@ -10126,14 +10131,24 @@ function SectionNotes({ error, stale, empty }) {
           }, "s") : null
         ]
       }, "w"),
-      empty && error === null ? /* @__PURE__ */ jsx34("p", {
+      loading ? /* @__PURE__ */ jsx34("p", {
+        className: "fc2-help",
+        role: "status",
+        children: "Reading the resource list again. Showing the last good reading."
+      }, "l") : null,
+      empty && !loading && error === null ? /* @__PURE__ */ jsx34("p", {
         className: "fc2-help",
         children: "No shared resources are configured."
       }, "none") : null
     ]
   });
 }
-var shownReading = (latest, good) => latest.error !== null && good !== null ? good : latest;
+function viewOf(served, good, read) {
+  const resources = read.failure === null ? served : { ...served, error: `Couldn't refresh: ${read.failure}` };
+  const shown = resources.error !== null && good !== null ? good : resources;
+  const loading = !read.current && read.failure === null;
+  return { resources, shown, loading, stale: loading || shown !== resources, blocked: read.current && resources.error === null ? null : UNREADABLE2 };
+}
 function SectionBody({ shown, stale, draft, alone, saving, form, onEdit }) {
   return /* @__PURE__ */ jsxs25("div", {
     className: "fc2-res-body",
@@ -10141,7 +10156,7 @@ function SectionBody({ shown, stale, draft, alone, saving, form, onEdit }) {
     children: [
       /* @__PURE__ */ jsx34("ul", {
         className: "fc2-res-rows",
-        children: shown.items.map((r) => draft?.original === r.name ? /* @__PURE__ */ jsx34("li", {
+        children: shown.items.map((r) => draft !== null && !alone && draft.original === r.name ? /* @__PURE__ */ jsx34("li", {
           className: "fc2-res-row fc2-res-row--edit",
           children: form(draft)
         }, r.name) : /* @__PURE__ */ jsx34(ResourceRow, {
@@ -10167,14 +10182,13 @@ var AddButton = ({ saving, onAdd }) => /* @__PURE__ */ jsxs25("button", {
     " Add resource"
   ]
 });
-function ResourcesSection({ ctx, resources }) {
+function ResourcesSection({ ctx, resources: served, read }) {
   const [draft, setDraft] = useState(null);
-  const { write, confirmDrain, busy, bump, error, setError, saving } = useResourcesWrite(ctx, resources);
-  const good = useLastGood(resources);
-  if (resources === undefined)
+  const { write, confirmDrain, busy, bump, error, setError, saving } = useResourcesWrite(ctx, read.current ? served : undefined);
+  const good = useLastGood(served);
+  if (served === undefined)
     return null;
-  const shown = shownReading(resources, good);
-  const stale = shown !== resources;
+  const { resources, shown, loading, stale, blocked } = viewOf(served, good, read);
   const open = (d) => {
     bump();
     setDraft(d);
@@ -10185,7 +10199,6 @@ function ResourcesSection({ ctx, resources }) {
         open(null);
     });
   };
-  const blocked = resources.error === null ? null : UNREADABLE2;
   const save = (e, d) => {
     e.preventDefault();
     if (saving || blocked !== null)
@@ -10204,7 +10217,7 @@ function ResourcesSection({ ctx, resources }) {
   const choice = drainConfirm(busy, saving, blocked, () => finish(confirmDrain()), bump);
   const form = (d) => /* @__PURE__ */ jsx34(ResourceForm, {
     d,
-    usage: shown.items.find((r) => r.name === d.original),
+    usage: editedOf(shown, d),
     hints: resources,
     onChange: (next) => {
       bump();
@@ -10238,6 +10251,7 @@ function ResourcesSection({ ctx, resources }) {
       }, "n"),
       /* @__PURE__ */ jsx34(SectionNotes, {
         error: resources.error,
+        loading,
         stale,
         empty: shown.items.length === 0 && draft === null
       }, "notes"),
@@ -10534,7 +10548,7 @@ function openAgentSettings(e) {
   e.preventDefault();
   host.navigate(DEFAULT_AUX_MODEL_ROUTE);
 }
-function PolicyView({ ctx, data, onRecheck }) {
+function PolicyView({ ctx, data, read, onRecheck }) {
   const panelBadge = data.verify_panel.valid ? /* @__PURE__ */ jsx35(Badge, {
     tone: "ok",
     glyph: "dot",
@@ -10596,7 +10610,8 @@ function PolicyView({ ctx, data, onRecheck }) {
     }, "telemetry"),
     /* @__PURE__ */ jsx35(ResourcesSection, {
       ctx,
-      resources: data.resources
+      resources: data.resources,
+      read
     }, "resources"),
     /* @__PURE__ */ jsx35(Doctor, {
       doctor: data.doctor,
@@ -10607,6 +10622,8 @@ function PolicyView({ ctx, data, onRecheck }) {
 function PolicySection({ ctx }) {
   const client = useQueryClient();
   const { query, paused } = useV2Query(ctx, { queryKey: POLICY_KEY, queryFn: () => getPolicy(ctx) });
+  const kept = useKept(query);
+  const read = { current: query.data !== undefined && !query.isError, failure: query.isError ? parseV2Error(query.error).message : null };
   const recheck = () => {
     client.invalidateQueries({ queryKey: POLICY_KEY }).catch(() => {
       return;
@@ -10615,11 +10632,12 @@ function PolicySection({ ctx }) {
   return /* @__PURE__ */ jsx35("div", {
     className: "fc2-policy",
     children: /* @__PURE__ */ jsx35(ScreenState, {
-      query,
+      query: kept,
       paused,
       children: (data) => /* @__PURE__ */ jsx35(PolicyView, {
         ctx,
         data,
+        read,
         onRecheck: recheck
       })
     })
