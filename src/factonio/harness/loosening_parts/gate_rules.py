@@ -366,7 +366,24 @@ def resource_claim_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any
 
 def gate_resource_claim_findings(result: dict[str, Any], baseline_hooks: list[Any],
                                  live_by_name: dict[str, Any], short: str) -> None:
+    """A committed claim binds its hook's name and its command: the same-named live hook, and every live hook under
+    another name (a rename or an alias) that runs a committed claimed hook's command, may not drop or lower it. A
+    live hook committed under its own name with that same command keeps only its own committed floor."""
     _hook_floor_findings(result, baseline_hooks, live_by_name, short, resource_claim_loosening)
+    committed = {str(h.get("name") or "").strip(): _norm_cmd(h.get("command")) for h in baseline_hooks if isinstance(h, dict)}
+    for hook in baseline_hooks:
+        name = str(hook.get("name") or "").strip() if isinstance(hook, dict) else ""
+        if not name or not _claim_floors(hook):
+            continue
+        for alias, current in live_by_name.items():
+            command = _norm_cmd(current.get("command"))
+            if alias == name or command != _norm_cmd(hook.get("command")) or committed.get(alias, _ABSENT) == command:
+                continue
+            reasons = resource_claim_loosening(hook, current)
+            if reasons and alias not in result["loosened_hook_commands"]:
+                result["loosened_hook_commands"].append(alias)
+            result["findings"].extend(f"Gate loosening: hook {alias!r} runs the committed command of hook {name!r} "
+                                      f"but {why} (vs {short})" for why in reasons)
 
 
 def gate_batch_findings(result: dict[str, Any], baseline_hooks: list[Any], live_hooks: list[Any], short: str) -> None:

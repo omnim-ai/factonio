@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _harnessed_repo, approval_stub
+from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, approval_stub
 from tests.test_harness_resource_slots import write_resources
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -433,6 +433,44 @@ class TestResourceRecovery(unittest.TestCase):
                     harness_run_hooks(repo, names=["nope"])
             self.assertIsNone(jobs.start("pw"))
             self.assertEqual(store.live_rows(), [])
+
+    def test_a_committed_claim_follows_its_command_through_renames_and_aliases(self):
+        from factonio.harness import harness_run_hooks
+        from factonio.harness.loosening import detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 2\n")
+            jobs = Jobs(home)
+            e2e = {**jobs.hook("e2e", optional=True), "resources": {"browser": 2}}
+            twin = jobs.hook("twin", browser=False)  # committed unclaimed with the same command: its own floor only
+            twin["command"] = e2e["command"]
+            repo = v5_repo(home, [jobs.hook("lint", browser=False), e2e, twin])
+            _git(repo, "update-ref", "refs/heads/main", "HEAD")
+            path = repo / ".factonio" / "harness.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            lint, _, twin = data["hooks"]
+            renamed = {k: v for k, v in e2e.items() if k != "resources"} | {"name": "ui"}
+
+            def findings(hooks: list[dict[str, Any]]) -> list[str]:
+                path.write_text(json.dumps({**data, "hooks": hooks}), encoding="utf-8")
+                return [f.split(" (vs")[0] for f in detect_harness_gate_loosening(repo, "main")["findings"]]
+
+            ui = "Gate loosening: hook 'ui' runs the committed command of hook 'e2e' but "
+            self.assertEqual(findings([lint, renamed, twin]), [ui + "removes its committed `resources.browser` (2)"])
+            self.assertEqual(findings([lint, e2e, twin, renamed]), [ui + "removes its committed `resources.browser` (2)"])
+            self.assertEqual(findings([lint, {**renamed, "resources": {"browser": 1}}, twin]),
+                             [ui + "lowers `resources.browser` from 2 to 1"])
+            for claim in (2, 3):  # an unchanged or raised claim under the new name is no loosening
+                self.assertEqual(findings([lint, {**renamed, "resources": {"browser": claim}}, twin]), [], claim)
+            self.assertEqual(findings([lint, e2e, twin]), [])
+            owned = {"root": repo, "approval_key": "k", "label": "svc"}
+            path.write_text(json.dumps({**data, "hooks": [lint, renamed, twin]}), encoding="utf-8")
+            with mock.patch("factonio.harness.check.owned_worktree", return_value=owned), \
+                    mock.patch("factonio.harness.check.owned_label", return_value="svc"):
+                res = harness_run_hooks(repo, ["ui"], base_ref="main")  # the selected subset cannot mask it
+            self.assertEqual((res["ok"], res["refused"], res["ran"]), (False, True, 0), res)
+            self.assertIn(ui + "removes its committed `resources.browser` (2)", res["error"])
+            self.assertEqual((jobs.start("e2e"), jobs.start("ui"), store.live_rows()), (None, None, []))
 
 
 def printed(action: str, res: dict[str, Any]) -> list[str]:
