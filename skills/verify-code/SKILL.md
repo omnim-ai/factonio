@@ -35,7 +35,7 @@ Under `Diff mode: \`fast_path\``, run only the **Gate-Integrity + Intent** pass:
 - **Exact HEAD check:** `git -C <repo_path> rev-parse refs/heads/<branch>` must equal `expected_head_sha`, else block `needs_input` quoting both SHAs.
 - **Diff:** `git -C <repo_path> diff <base_ref>...<head_sha>`.
 - **Skip `gh pr diff` and `factonio_change_gate`:** no forge PR; never call `factonio_publish_change`.
-- Otherwise unchanged: run tests in a scratch Worktree at `<head_sha>` (never the Build worker's), apply the whole checklist and never search for, open, or read any `holdout/` directory. Report `branch`, `base_branch`, `head_sha` and `pr_number: null`.
+- As usual: run tests in a scratch Worktree at `<head_sha>` (never the Build worker's), apply the whole checklist and never search for, open, or read any `holdout/` directory. Report `branch`, `base_branch`, `head_sha` and `pr_number: null`.
 
 ## Review Checklist
 
@@ -70,7 +70,7 @@ Under `Diff mode: \`fast_path\``, run only the **Gate-Integrity + Intent** pass:
 - **First-pass discovery, risk-scaled:** from a valid decision or reuse case, vary each independent contract binding (same number, other Repository; same head, changed base; actor) and risky combinations (rerun plus missing field); judge absent, contradictory and unreadable evidence against the contract (absent optional evidence may succeed); trace consequential transitions (same ending, other histories: which earlier fact governs, what permits recovery) and sibling consumers. A shared check's probe covers its equivalents; seek exceptions. No matrix or quota.
 - **Complete report:** a blocker settles the verdict, not the search. Report every independent proven cause with its witness and location, one `cause` per shared mechanism, each confirmed trigger kept; `coverage` states what you checked (how, result) and material limits. A narrow, well-supported pass is valid; never speculation, nits or unchecked areas as findings.
 - **New findings stand alone** (Build sees `open` status evidence, no `coverage`): `rule`, `issue`, `regression`, `repro_detail` carry the guarantee, safe setup, expected vs observed, a valid control; `fix` is advisory.
-- **Rechecks:** rediscover as on a first pass (earlier findings are not scope) and judge the whole affected class against `spec.md`, not the suggested patch; review history, earlier passes and the Build's `corrections` are claims to retest, not verdicts. Same-cause sibling: new finding or its cause's id `open` with both runs. Other cause: new finding. Origin (unresolved, missed, regression; not base `attribution`) needs a comparable earlier run (failed; passed until the repair), else unknown, still blocking.
+- **Rechecks:** rediscover as on a first pass (earlier findings are not scope) and judge the whole affected class against `spec.md`, not the suggested patch; review history, earlier passes and the Build's `corrections` are claims to retest, not verdicts. Same-cause sibling: new finding or its cause's blocking id `open` with both runs. Other cause: new finding. Origin (unresolved, missed, regression; not base `attribution`) needs a comparable earlier run (failed; passed until the repair), else unknown, still blocking.
 
 ## Verdict Rules
 

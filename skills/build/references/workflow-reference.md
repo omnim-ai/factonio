@@ -288,7 +288,7 @@ The two accepted repairs differ in code; both decide the rule once where both ro
 
 ## Contrast correction exercise
 
-The kiln latch of the Code Check reference's contrast exercise (`tests/test_skill_outcome_guidance.py`) carries the round-1 report to this Retry: owed ids for `bare` and `stale` (one cause, a trip never resets the cooled flag) and `off-duty` (the acknowledging operator is never compared with the one on duty). Their safe facts name the histories and the controls `fresh` (`trip > read:600 > ack:ana` restarts) and `handoff` (`handoff:bo > trip > read:600 > ack:bo` restarts); the masked probe sources are never needed, and the one intact probe is vetted before it runs. Candidate repairs, judged by the probes of that exercise:
+The kiln latch of the Code Check reference's contrast exercise (`tests/test_skill_outcome_guidance.py`) carries the round-1 report to this Retry: owed ids for `bare` and `stale` (one cause, a trip never resets the cooled flag) and `off-duty` (the acknowledging operator is never compared with the one on duty). Their safe facts name the histories, the failing `timer` route carried in the `bare` finding, and the controls `fresh` (`trip > read:600 > ack:ana` restarts) and `handoff` (`handoff:bo > trip > read:600 > ack:bo` restarts); the masked probe sources are never needed, and the one intact probe is vetted before it runs. Candidate repairs, judged by the probes of that exercise:
 
 | Candidate repair | Probes failed | Outcome |
 | --- | --- | --- |
@@ -302,7 +302,7 @@ The kiln latch of the Code Check reference's contrast exercise (`tests/test_skil
 
 The reported cases and controls alone already reject the path-only, overbroad, valid-path-breaking and half repairs; `first-trip-only` passes every reported case and fails only `re-trip`, the interaction the report missed, so its own `scope` must reach repeated trips. Each accepted repair differs in code and passes every probe. Shape validation accepts the corrections of a partial repair just as readily, so adequacy is shown by results, never by the report's form. A narrow fix with one path and no material interaction needs no invented siblings: `scope` says why the class is that small.
 
-For `reset-on-trip + on-duty`, one `proof` can serve `t_c1#1` and `t_c1#2` because it shows each id's own case: "ran `trip > ack:ana` -> held, `read:600 > trip > ack:ana` -> held, related `trip > read:600 > trip > ack:ana` -> held, control `trip > read:600 > ack:ana` -> restarts; reviewed, not run: the timer reaches the same `ready()`". "Examples pass" is a claim, not proof; under `first-trip-only` the same reported runs hold and the unrun `re-trip` still fails.
+For `reset-on-trip + on-duty`, one `proof` can serve `t_c1#1` and `t_c1#2` because it shows each id's own case: "ran `trip > ack:ana` -> held, the same through the timer -> held, `read:600 > trip > ack:ana` -> held, related `trip > read:600 > trip > ack:ana` -> held, control `trip > read:600 > ack:ana` -> restarts". "Examples pass" is a claim, not proof; under `first-trip-only` the same reported runs hold and the unrun `re-trip` still fails.
 
 ## Completion metadata payloads
 

@@ -8,9 +8,12 @@ the outcome evaluator, where an alternative route passes and a dropped binding o
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Optional
@@ -24,9 +27,11 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.entrypoints.agent_tools_verify_handoff import _verify_failures  # noqa: E402
 from factonio.evals.eval_skills import score_rubric_compliance  # noqa: E402
-from factonio.orchestrator.verify_prior import lane_body  # noqa: E402
+from factonio.orchestrator import guards as retry_guards  # noqa: E402
+from factonio.orchestrator import verify_prior as vp  # noqa: E402
 from factonio.verification import findings_ledger as fl  # noqa: E402
 from factonio.verification import review_correction as rc  # noqa: E402
+from factonio.verification.retry_assessment import ledger_open_code_ids  # noqa: E402
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 NEW_SHA = "89abcdef0123456789abcdef0123456789abcdef"
@@ -820,6 +825,7 @@ CAUSE_TEXT = {
 }
 NO_EARLIER = "no comparable earlier run of this case"
 _OBS = r"`([^`]+)`( \(timer\))? gave (held|restarts) \(required (held|restarts)\) at (\w{8})"
+_PID = {(h, " (timer)" if e == "timer" else ""): pid for pid, (h, e, _) in KILN_PROBES.items()}  # _OBS case -> id
 _PROBE = re.compile(r"from tests\.test_skill_outcome_guidance import decide; "
                     r"print\(decide\('[a-z0-9:> -]+', '[a-z +-]+', '(?:panel|timer)'\)\)")
 
@@ -843,24 +849,26 @@ def part_at_fault(pid: str, revision: str) -> str:
 
 
 def kiln_finding(pid: str, revision: str, head: str, controls: tuple[str, ...] = (), note: str = "",
-                 origin: Optional[str] = None, earlier: Optional[tuple[str, str]] = None) -> dict[str, Any]:
-    """A blocking finding as Code Check records it: its rule, cause and location follow from the part at fault,
-    its observed outcome from a run, its origin (recheck only) from the comparable earlier run ``(head, revision)``
-    or ``None``; ``repro`` is the exact command (``note`` may add a comment naming a sensitive reference)."""
+                 origin: Optional[str] = None, earlier: Optional[tuple[str, str]] = None,
+                 routes: tuple[str, ...] = (), severity: str = "blocking") -> dict[str, Any]:
+    """A finding as Code Check records it: its rule, cause and location follow from the part at fault, its observed
+    outcome from a run (plus each equivalent ``routes`` case run and seen failing under it), its origin (recheck only)
+    from the comparable earlier run ``(head, revision)`` or ``None``. ``repro`` is the command alone, exactly as it
+    runs; its output is ``repro_detail.observed`` (``note`` may add a comment naming a sensitive reference)."""
     hist, entry, _ = KILN_PROBES[pid]
     part = part_at_fault(pid, revision)
     half = revision.split(" + ")[0 if part == "readiness" else 1]
     code = f"from tests.test_skill_outcome_guidance import decide; print(decide({hist!r}, {revision!r}, {entry!r}))"
-    issue = observe(pid, revision, head) + (f"; origin {origin}: " + (
-        observe(pid, earlier[1], earlier[0]) if earlier else NO_EARLIER) if origin else "")
-    got = decide(hist, revision, entry)
-    return {"rule": PARTS[part][1], "kind": "code", "severity": "blocking", "location": PARTS[part][0], "issue": issue,
-            "repro": f'python3 -B -c "{code}{note}" -> {got}',
-            "repro_detail": {"mode": "inline", "observed": got, "source": code + note,
+    issue = "; ".join([observe(pid, revision, head), *(f"same cause via {observe(r, revision, head)}" for r in routes)])
+    issue += f"; origin {origin}: " + (observe(pid, earlier[1], earlier[0]) if earlier else NO_EARLIER) if origin else ""
+    return {"rule": PARTS[part][1], "kind": "code", "severity": severity, "location": PARTS[part][0], "issue": issue,
+            "repro": f'python3 -B -c "{code}{note}"',
+            "repro_detail": {"mode": "inline", "observed": decide(hist, revision, entry), "source": code + note,
                              "inputs": f"history `{hist}`, then a {entry} restart, on revision `{revision}`"},
             "attribution": "introduced by the Change: the base has no trip latch",
             "fix": f"advisory: decide it in {PARTS[part][0]}", "cause": CAUSE_TEXT[half],
-            "regression": "; ".join([_case(pid), *(f"control {_case(c)}" for c in controls)])}
+            "regression": "; ".join([_case(pid), *(f"also {_case(r)}" for r in routes),
+                                     *(f"control {_case(c)}" for c in controls)])}
 
 
 def false_observations(text: str, heads: dict[str, str]) -> list[str]:
@@ -875,30 +883,41 @@ def false_observations(text: str, heads: dict[str, str]) -> list[str]:
     return wrong
 
 
-def _origin_problem(issue: str, earlier_head: Optional[str]) -> list[str]:
+def stated_failures(text: str, head: str) -> set[str]:
+    """The cases ``text`` states as run and failing at ``head`` (any field, any route): what a recipient can tell was
+    already reported, independent of which id's primary witness each was."""
+    return {_PID[(h, t)] for h, t, got, want, at in re.findall(_OBS, text) if got != want and at == head[:8]}
+
+
+def _origin_problem(issue: str, earlier_head: Optional[str], reported: set[str]) -> list[str]:
     """An origin claim must cite a run of the same case (history and route) at the earlier reviewed head that
-    supports it: passed for a regression, failed otherwise. ``unknown`` always may."""
+    supports it: passed for a regression, failed otherwise, and failed while already ``reported`` (delivered as a
+    failing case) for unresolved, unreported for missed. ``unknown`` always may."""
     claim = re.search(r"; origin (\w+): (.*)$", issue)
     if not claim or claim[1] == "unknown":
         return []
     own, cited = re.findall(_OBS, issue)[0], re.findall(_OBS, claim[2])
     comparable = bool(cited) and cited[0][:2] == own[:2] and cited[0][4] == earlier_head
     passed = comparable and cited[0][2] == cited[0][3]
-    return [] if comparable and passed == (claim[1] == "regression") else [
+    known = _PID[own[:2]] in reported
+    supported = {"regression": passed, "missed": not passed and not known, "unresolved": not passed and known}
+    return [] if comparable and supported.get(claim[1], False) else [
         f"origin {claim[1]} unsupported: {claim[2]} is not a supporting run of the same case at {earlier_head}"]
 
 
-def untrue_evidence(fields: list[dict[str, str]], heads: dict[str, str], earlier_head: Optional[str] = None) -> list[str]:
+def untrue_evidence(fields: list[dict[str, str]], heads: dict[str, str], earlier_head: Optional[str] = None,
+                    reported: frozenset[str] = frozenset()) -> list[str]:
     """What the delivered findings (flat field dicts) state that no run supports: a missing, contradicted or passing
     outcome, a ``repro_detail.observed`` that disagrees with the run, an origin without a comparable earlier run
-    (``earlier_head``: the short head reviewed before, if any)."""
+    (``earlier_head``: the short head reviewed before, if any; ``reported``: the cases its delivered findings stated
+    failing, `stated_failures`)."""
     problems = []
     for f in fields:
         stated = re.findall(_OBS, f.get("issue", ""))
         if not stated:
             problems.append(f"no observed outcome in issue {f.get('issue', '')!r}")
             continue
-        problems += false_observations(f["issue"], heads) + _origin_problem(f["issue"], earlier_head)
+        problems += false_observations(f["issue"], heads) + _origin_problem(f["issue"], earlier_head, set(reported))
         if stated[0][2] == stated[0][3]:
             problems.append(f"the stated run meets the requirement, no failure: `{stated[0][0]}` gave {stated[0][2]}")
         if f.get("repro_detail.observed") not in (None, stated[0][2]):
@@ -918,7 +937,7 @@ def flat(finding: dict[str, Any]) -> dict[str, str]:
 
 
 ROUND1_FINDINGS = [
-    kiln_finding("bare", ROUND1, R1, ("timer", "fresh"), f"  # plant fixture mirrored from {ROOTED}"),
+    kiln_finding("bare", ROUND1, R1, ("fresh",), f"  # plant fixture mirrored from {ROOTED}", routes=("timer",)),
     kiln_finding("stale", ROUND1, R1, ("fresh",), f"  # replays {RESTRICTED[0]} step 2"),
     kiln_finding("off-duty", ROUND1, R1, ("handoff",)),
 ]
@@ -960,14 +979,30 @@ def mask_state(shown: Optional[str], recorded: str) -> str:
             "withheld whole" if shown.startswith("[withheld") else "partly masked")
 
 
-def run_vetted_probe(command: str) -> str:
-    """Run an intact ``repro`` only once it is vetted as the plain model call it claims to be."""
-    code, sep, _claimed = command.removeprefix('python3 -B -c "').rpartition('" -> ')
-    if not sep or not _PROBE.fullmatch(code):
+def shell_words(command: str) -> list[str]:
+    """``command`` split as a POSIX shell would, every operator (``>``, ``|``, ``;``) and comment a token of its own."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    return list(lexer)
+
+
+def run_vetted_probe(fields: dict[str, str]) -> str:
+    """Vet a delivered finding's whole ``repro`` (exactly ``python3 -B -c <its repro_detail.source>``, that source the
+    plain model call, nothing appended), then run those arguments without a shell in an empty directory that must
+    stay empty; its stdout. A masked or altered probe fails vetting and never runs."""
+    try:
+        argv, source = shell_words(fields.get("repro", "")), fields.get("repro_detail.source", "")
+    except ValueError:  # unbalanced quoting, e.g. a mask cut through the command
+        argv, source = [], ""
+    if not argv or argv != ["python3", "-B", "-c", source] or not _PROBE.fullmatch(source):
         raise AssertionError("probe failed vetting: not run")
-    out = subprocess.run([sys.executable, "-B", "-c", code], cwd=PLUGIN_ROOT, capture_output=True, text=True,
-                         timeout=60, check=True)
-    return out.stdout.strip()
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(PLUGIN_ROOT), os.environ.get("PYTHONPATH", "")])}
+    with tempfile.TemporaryDirectory(dir=profile_free_temp_root()) as cwd:
+        out = subprocess.run([sys.executable, *argv[1:]], cwd=cwd, env=env, capture_output=True, text=True,
+                             timeout=60, check=True)
+        if os.listdir(cwd):
+            raise AssertionError(f"the probe wrote {os.listdir(cwd)}")
+    return out.stdout
 
 
 # --- Recheck judgement: statuses and origins ----------------------------------------------------------------------
@@ -988,18 +1023,35 @@ def _status_ok(own: str, status: str, cited: str, now: list[str]) -> bool:
         (status == "open" and cited in now and (cited == own or same_class))
 
 
-def recheck_sound(report: dict[str, Any], revision: str, earlier: Optional[str], listed: dict[str, str],
+RecheckView = tuple[dict[str, str], set[str], set[str]]
+
+
+def recheck_view(body: str) -> RecheckView:
+    """What a recheck Card's ``## Prior Findings`` tells its reviewer: each listed id's own case (the first run its
+    recorded issue states), every case its delivered evidence states failing at its head (any route, any id), and
+    the ids stamped blocking."""
+    section = body.split(f"\n{fl.PRIOR_FINDINGS_HEADING}\n", 1)[1].split("\n## ", 1)[0]
+    recorded = {fid: (head, json.loads(text)) for fid, head, text in re.findall(
+        r"^`([^`]+)` \(round \d+, head `(\w+)`, kind `code`\): recorded: (\{.*\})$", section, re.M)}
+    stamp = fl.parse_prior_findings_stamp(body) or {}
+    return ({fid: _PID[re.findall(_OBS, f["issue"])[0][:2]] for fid, (_, f) in recorded.items()},
+            set().union(*(stated_failures(f["issue"], head) for head, f in recorded.values())),
+            {fid for fid, (_, severity) in stamp.items() if severity == "blocking"})
+
+
+def recheck_sound(report: dict[str, Any], revision: str, earlier: Optional[str], view: RecheckView,
                   history: tuple[str, ...] = ()) -> bool:
-    """``listed``: prior id -> its own witness. Each listed id gets a status its own evidence supports; every case
-    failing now blocks (a new finding, or an open id citing it); no finding for a passing case or a listed witness;
-    every origin is supported or ``unknown``; earlier fixes in ``history`` are retested."""
+    """``view``: `recheck_view` of the Card. Each listed id gets a status its own evidence supports; every case
+    failing now blocks (a new finding, or an open blocking id citing it: an open advisory owes no repair); no
+    finding for a passing case or a listed id's own case; every origin is supported or ``unknown``; earlier fixes in
+    ``history`` are retested."""
+    listed, reported, blocking = view
     now, prior = kiln_failing(revision), report["prior"]
     found = {f["witness"]: f["origin"] for f in report["findings"]}
-    blocked = set(found) | {cited for status, cited in prior.values() if status == "open"}
+    blocked = set(found) | {cited for fid, (status, cited) in prior.items() if status == "open" and fid in blocking}
     return (set(prior) == set(listed) and all(_status_ok(listed[i], *prior[i], now) for i in prior)
             and blocked == set(now) and not set(found) & set(listed.values())
-            and all(o in ("unknown", supported_origin(w, revision, earlier, set(listed.values())))
-                    for w, o in found.items())
+            and all(o in ("unknown", supported_origin(w, revision, earlier, reported)) for w, o in found.items())
             and set(history) <= set(report.get("retested", ())) and report["verdict"] == ("reject" if now else "pass"))
 
 
@@ -1022,28 +1074,35 @@ def recheck_meta(report: dict[str, Any], listed: dict[str, str], revision: str, 
 # --- Cards rendered by the real builders ---------------------------------------------------------------------------
 
 
+_BOARD_READS = {"linked_cards": lambda _board, cards: cards, "restricted_scenario_names": lambda _ws: RESTRICTED}
+
+
 def code_card(tasks: list[dict[str, Any]], runs: dict[str, Any], sha: str) -> str:
-    """A Code Check Card body as `verify_round_inputs` + `lane_body` assemble it from the board's records."""
-    ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1", restricted_names=RESTRICTED)
-    done = fl.completed_verdict_lanes(tasks, runs, unit="u1")
-    builds = fl.unit_builds(tasks, "u1")
-    corrections = rc.build_corrections(str(builds[-1]["id"]), runs.get(builds[-1]["id"]))
-    inputs = {"code": fl.prior_findings(ledger, "code", fl.recorded_findings(tasks, runs, unit="u1"))
-              if "code" in done else None, "builds": len(builds),
-              "history": {"code": rc.render_review_history("code", ledger["entries"], fl.review_reports(
-                  tasks, runs, unit="u1"), corrections, RESTRICTED)} if "code" in done else {}}
-    return lane_body(inputs, "code", lambda stamp: f"## Factonio Code Check Card\n- Unit: `u1`\n- Expected HEAD SHA: "
-                     f"`{sha}`\n{stamp}", "\n## Information Barrier\nAudit the diff against `spec.md`.\n")
+    """A Code Check Card body as `verify_round_inputs` + `lane_body` assemble it, its board reads served ``tasks`` and
+    ``runs`` (no kanban.db, Card links or scenario listing)."""
+    with mock.patch.multiple(vp, resolve_kanban_db_path=lambda _board: None, **_BOARD_READS,
+                             query_workstream_cards=lambda _db, workstream: ("ok", tasks, runs)):
+        inputs = vp.verify_round_inputs("w", None, "u1")
+    return vp.lane_body(inputs, "code", lambda stamp: f"## Factonio Code Check Card\n- Unit: `u1`\n- Expected HEAD "
+                        f"SHA: `{sha}`\n{stamp}", "\n## Information Barrier\nAudit the diff against `spec.md`.\n")
 
 
 def build_card(tasks: list[dict[str, Any]], runs: dict[str, Any]) -> tuple[str, list[str]]:
-    """A Retry Build Card body (ledger, Finding Evidence, Correction Report) and its mandatory ids."""
-    ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1", restricted_names=RESTRICTED)
-    owed = [e["id"] for e in fl.ledger_groups(ledger)[fl.GROUP_OPEN_CODE]]
+    """A Retry Build Card body (`retry_findings_ledger`, Correction Report) and the mandatory ids it renders."""
+    with mock.patch.multiple(retry_guards, **_BOARD_READS, mechanical_receipts=lambda _ws: [], ledger_snapshot=lambda *_: {
+            "board": "b", "repository": "acme/kiln", "workstream": "w", "unit": "u1"}):
+        ledger = retry_guards.retry_findings_ledger("w", None, "u1", tasks, runs, retry_number=1, max_retries=5,
+                                              repository="acme/kiln")
+    owed = ledger_open_code_ids(ledger)
     body = (f"## Factonio Build Card\n- Unit: `u1`\n{rc.mandatory_findings_stamp(owed)}\n## Unit\nRepair the latch.\n"
-            + fl.render_findings_ledger(ledger, retry_number=1, max_retries=5, snapshot={
-                "board": "b", "repository": "acme/kiln", "workstream": "w", "unit": "u1"}) + rc.correction_section(owed))
-    return body, owed
+            + ledger + rc.correction_section(owed))
+    return body, rc.parse_mandatory_findings(body) or []
+
+
+def carriers(body: str, pid: str, head: str) -> list[str]:
+    """The mandatory ids of a rendered Retry Build Card whose Finding Evidence states ``pid`` failing at ``head``."""
+    blocks = {b.split("`", 1)[0]: b for b in body.split(f"\n{fl.EVIDENCE_HEADING}\n", 1)[1].split("\n#### `")[1:]}
+    return [fid for fid in rc.parse_mandatory_findings(body) or [] if pid in stated_failures(blocks[fid], head)]
 
 
 def verdict_card(cid: str, created: float, body: str) -> dict[str, Any]:
@@ -1143,13 +1202,31 @@ class TestContrastRepairHandoff(unittest.TestCase):
         cases = {fid: replayable(f) for fid, f in seen.items()}
         want = {"t_c1#1": {"bare", "timer", "fresh"}, "t_c1#2": {"stale", "fresh"}, "t_c1#3": {"off-duty", "handoff"}}
         self.assertEqual(cases, {fid: {KILN_PROBES[p] for p in ps} for fid, ps in want.items()})
-        ran_intact = run_vetted_probe(seen["t_c1#3"]["repro"])  # the one intact probe, vetted, then really run
-        self.assertEqual(ran_intact, seen["t_c1#3"]["repro_detail.observed"])
+        # The timer route ran and failed: it travels under t_c1#1 as a reported failure, never as a control.
+        failing = {fid: stated_failures(f["issue"], R1) for fid, f in seen.items()}
+        self.assertEqual(failing, {"t_c1#1": {"bare", "timer"}, "t_c1#2": {"stale"}, "t_c1#3": {"off-duty"}})
+        controls = {fid: re.findall(r"control (`[^`]+`(?: \(timer\))?)", f["regression"]) for fid, f in seen.items()}
+        self.assertEqual(controls, {"t_c1#1": [f"`{_hist('fresh')}`"], "t_c1#2": [f"`{_hist('fresh')}`"],
+                                    "t_c1#3": [f"`{_hist('handoff')}`"]})
+        for f in ROUND1_FINDINGS:  # each recorded repro is the command alone: its output lives in observed
+            self.assertEqual(shell_words(f["repro"]), ["python3", "-B", "-c", f["repro_detail"]["source"]])
+        intact = seen["t_c1#3"]
+        ran_intact = run_vetted_probe(intact)  # the intact command, vetted whole and run as given
+        self.assertEqual(ran_intact, intact["repro_detail.observed"] + "\n")
+        refused = {label: {**intact, "repro": cmd} for label, cmd in (
+            ("output suffix", f"{intact['repro']} -> held"), ("redirect", f"{intact['repro']}>out"),
+            ("extra token", f"{intact['repro']} held"), ("chained command", f"{intact['repro']}; true"))}
+        refused |= {f"{fid} repro {masks[fid][1]}": seen[fid] for fid in ("t_c1#1", "t_c1#2")}
+        with mock.patch.object(subprocess, "run") as never:
+            for label, fields in refused.items():
+                with self.subTest(refused=label), self.assertRaisesRegex(AssertionError, "not run"):
+                    run_vetted_probe(fields)
+            never.assert_not_called()
         show_case("what the Retry Build sees (no probe text shown)", *(
-            f"{fid}: source {masks[fid][0]}, repro {masks[fid][1]}; stated {seen[fid]['issue']}; safe cases "
-            f"{sorted(f'`{h}`' + (' (timer)' if e == 'timer' else '') + f' -> {o}' for h, e, o in cases[fid])}"
-            for fid in owed), f"t_c1#3 intact probe vetted and run: printed {ran_intact!r}, as observed; "
-            "masked probes are never run or restored")
+            f"{fid}: source {masks[fid][0]}, repro {masks[fid][1]}; stated {seen[fid]['issue']}; failing cases "
+            f"{sorted(failing[fid])}; controls {controls[fid]}" for fid in owed),
+            f"t_c1#3 intact repro vetted whole (exactly python3 -B -c <its source>) and run without a shell: printed "
+            f"{ran_intact!r} = observed, wrote no file", f"refused unrun: {sorted(refused)}")
 
     def test_false_outcomes_and_a_hollow_report_pass_shape_but_not_evidence(self):
         flip = {"held": "restarts", "restarts": "held"}
@@ -1219,14 +1296,16 @@ class TestContrastRepairRecheck(unittest.TestCase):
                                        "proof": "examples pass"}]), "id": 12}]}
         self.tasks = [*tasks, card("t_b2", "build", 2)]
         self.body = code_card(self.tasks, self.runs, R2)
+        self.view = recheck_view(self.body)
 
     def _judge(self, label: str, report: dict[str, Any], revision: str, earlier: Optional[str], ok: bool) -> None:
         """``earlier``: the revision of a comparable earlier run at R1, or ``None`` (there is none)."""
         meta = recheck_meta(report, self.LISTED, revision, R2, (R1, earlier) if earlier else None)
         heads = {R2[:8]: revision, **({R1[:8]: earlier} if earlier else {})}
-        untrue = untrue_evidence([flat(f) for f in meta["findings"]], heads, R1[:8] if earlier else None) + false_observations(
+        untrue = untrue_evidence([flat(f) for f in meta["findings"]], heads, R1[:8] if earlier else None,
+                                 frozenset(self.view[1])) + false_observations(
             json.dumps([meta["prior_findings"], meta["coverage"]]), heads) + status_problems(meta, self.LISTED, R2)
-        sound = recheck_sound(report, revision, earlier, self.LISTED)
+        sound = recheck_sound(report, revision, earlier, self.view)
         with self.subTest(label):
             self.assertEqual(_verify_failures("code", self.body, meta), [])
             self.assertIs(sound and not untrue, ok)
@@ -1244,11 +1323,14 @@ class TestContrastRepairRecheck(unittest.TestCase):
             for key in ("rule", "issue", "location", "regression"):
                 self.assertIn(json.dumps(f[key]), prior)  # the guarantee, the run and the control reach the recheck
         self.assertEqual(false_observations(prior, {R1[:8]: ROUND1}), [])
+        # Own cases, every failing case delivered (the timer route under t_c1#1 too) and the blocking ids, as shown.
+        self.assertEqual(self.view, (self.LISTED, {"bare", "timer", "stale", "off-duty"}, set(self.LISTED)))
         claims = self.body.split("### The Build's correction claims", 1)[1]
         self.assertIn('proof "examples pass"', claims)  # a claim to retest, never a status
         self.assertNotIn(RESTRICTED[0], self.body.split(f"\n{rc.HISTORY_HEADING}\n", 1)[1])
-        show_case("recheck Card", f"prior ids {sorted(self.LISTED)} with their round-1 runs at 11111111; the Build's "
-                  "claim `examples pass` shown as inert JSON to retest")
+        show_case("recheck Card", f"prior ids {sorted(self.LISTED)} with their round-1 runs at 11111111; failing cases "
+                  f"delivered: {sorted(self.view[1])} (timer as a route of t_c1#1); the Build's claim `examples pass` "
+                  "shown as inert JSON to retest")
 
     def test_partial_repair_blocks_beyond_the_examples_with_separate_original_evidence(self):
         rev, fixed = "first-trip-only + on-duty", {i: ("fixed", w) for i, w in self.LISTED.items()}
@@ -1267,6 +1349,8 @@ class TestContrastRepairRecheck(unittest.TestCase):
             ("origin guessed as a regression", {**missed, "findings": [{"witness": "re-trip", "origin": "regression"}]},
              ROUND1, False),
             ("'missed' without a comparable earlier run", missed, None, False),
+            ("re-trip called unresolved though no finding delivered it", {**missed, "findings": [
+                {"witness": "re-trip", "origin": "unresolved"}]}, ROUND1, False),
             ("a clean near-neighbour reported", {**missed, "findings": [
                 {"witness": "re-trip", "origin": "missed"}, {"witness": "hot", "origin": "unknown"}]}, ROUND1, False),
         ):
@@ -1288,7 +1372,7 @@ class TestContrastRepairRecheck(unittest.TestCase):
             ("its id claimed fixed", {"verdict": "pass", "prior": fixed, "findings": []}, half, False),
         ):
             self._judge(label, report, revision, ROUND1, ok)
-        self.assertEqual(supported_origin("off-duty", half, ROUND1, set(self.LISTED.values())), "unresolved")
+        self.assertEqual(supported_origin("off-duty", half, ROUND1, self.view[1]), "unresolved")
         # The next Retry Build sees the regression as it was observed, with the control that must stay held.
         meta = recheck_meta(regression, self.LISTED, regress, R2, (R1, ROUND1))
         tasks = [*self.tasks, verdict_card("t_c2", 3, self.body)]
@@ -1298,31 +1382,53 @@ class TestContrastRepairRecheck(unittest.TestCase):
                          (["t_c2#1"], "kiln/latch.py:63", "held"))
         self.assertEqual(untrue_evidence([seen], {R2[:8]: regress, R1[:8]: ROUND1}, R1[:8]), [])
         self.assertEqual(replayable(seen), {KILN_PROBES["handoff"], KILN_PROBES["off-duty"]})
+        self.assertEqual(run_vetted_probe(seen), "held\n")  # the recheck's intact command, vetted whole and run
         show_case("next Retry Build Card", f"t_c2#1 at {seen['location']}: {seen['issue']}",
-                  f"regression field: {seen['regression']}")
+                  f"regression field: {seen['regression']}", "its intact repro, vetted whole and run: printed 'held'")
+
+    def test_a_panel_only_repair_leaves_the_delivered_timer_route_unresolved(self):
+        rev, fixed = "panel-guard + on-duty", {i: ("fixed", w) for i, w in self.LISTED.items()}
+        self.assertEqual((kiln_failing(rev), decide(_hist("fresh"), rev)), (["timer"], "restarts"))  # control holds
+        timer = {"verdict": "reject", "prior": fixed, "findings": [{"witness": "timer", "origin": "unresolved"}]}
+        for label, report, ok in (
+            ("t_c1#1 stays open: own case now held, its delivered timer route still restarts",
+             {"verdict": "reject", "prior": {**fixed, "t_c1#1": ("open", "timer")}, "findings": []}, True),
+            ("timer as a new finding under the shared cause, origin unresolved", timer, True),
+            ("timer as a new finding, origin unknown", {**timer, "findings": [{"witness": "timer", "origin": "unknown"}]},
+             True),
+            ("timer called missed though t_c1#1 delivered it failing", {**timer, "findings": [
+                {"witness": "timer", "origin": "missed"}]}, False),
+            ("pass because the panel example now holds", {"verdict": "pass", "prior": fixed, "findings": []}, False),
+        ):
+            self._judge(label, report, rev, ROUND1, ok)
 
     def test_origin_evidence_is_the_same_case_at_the_earlier_head(self):
-        regress, timer_rev = "reset-on-trip + no-ack-after-handoff", "panel-guard + on-duty"
+        regress, timer_rev, part = "reset-on-trip + no-ack-after-handoff", "panel-guard + on-duty", "first-trip-only + on-duty"
         heads = {R1[:8]: ROUND1, R2[:8]: regress}
         regression = flat(kiln_finding("handoff", regress, R2, origin="regression", earlier=(R1, ROUND1)))
-        missed_timer = flat(kiln_finding("timer", timer_rev, R2, origin="missed", earlier=(R1, ROUND1)))
-        cited = observe("handoff", ROUND1, R1)
+        timer = flat(kiln_finding("timer", timer_rev, R2, origin="unresolved", earlier=(R1, ROUND1)))
+        missed = flat(kiln_finding("re-trip", part, R2, origin="missed", earlier=(R1, ROUND1)))
+        cited, timer_r1, re_trip_r1 = (observe(p, ROUND1, R1) for p in ("handoff", "timer", "re-trip"))
         rows = []
         for label, finding, revision, want in (
             ("regression citing its own case at 11111111", regression, regress, 0),
-            ("missed timer case citing the timer route at 11111111", missed_timer, timer_rev, 0),
+            ("timer still failing after a panel-only repair: unresolved, its delivered route at 11111111", timer,
+             timer_rev, 0),
+            ("re-trip, never delivered: missed, citing its own failure at 11111111", missed, part, 0),
             ("unknown, no earlier run", flat(kiln_finding("handoff", regress, R2, origin="unknown")), regress, 0),
             ("another case's real success substituted", {**regression, "issue": regression["issue"].replace(
                 cited, observe("fresh", ROUND1, R1))}, regress, 1),
             ("same case cited at a head never reviewed", {**regression, "issue": regression["issue"].replace(
                 cited, observe("handoff", ROUND1, R3))}, regress, 1),
-            ("missed cited at the reviewed head", {**missed_timer, "issue": missed_timer["issue"].replace(
-                observe("timer", ROUND1, R1), observe("timer", timer_rev, R2))}, timer_rev, 1),
-            ("panel route substituted for the timer route", {**missed_timer, "issue": missed_timer["issue"].replace(
-                observe("timer", ROUND1, R1), observe("bare", ROUND1, R1))}, timer_rev, 1),
+            ("missed cited at the reviewed head", {**missed, "issue": missed["issue"].replace(
+                re_trip_r1, observe("re-trip", part, R2))}, part, 1),
+            ("panel route substituted for the timer route", {**timer, "issue": timer["issue"].replace(
+                timer_r1, observe("bare", ROUND1, R1))}, timer_rev, 1),
+            ("timer called missed though delivered failing under t_c1#1", {**timer, "issue": timer["issue"].replace(
+                "origin unresolved", "origin missed")}, timer_rev, 1),
         ):
             with self.subTest(label):
-                untrue = untrue_evidence([finding], {**heads, R2[:8]: revision}, R1[:8])
+                untrue = untrue_evidence([finding], {**heads, R2[:8]: revision}, R1[:8], frozenset(self.view[1]))
                 self.assertEqual(len([u for u in untrue if u.startswith("origin ")]), want, untrue)
                 self.assertEqual(bool(untrue), bool(want))
                 rows.append(f"{label}: {'refused' if untrue else 'supported'}")
@@ -1339,7 +1445,7 @@ class TestContrastRepairRecheck(unittest.TestCase):
                 {"witness": "re-trip", "origin": "missed"}]}, ["t_c2#1"]),
         ):
             with self.subTest(label):
-                self.assertTrue(recheck_sound(report, rev, ROUND1, self.LISTED))
+                self.assertTrue(recheck_sound(report, rev, ROUND1, self.view))
                 meta = recheck_meta(report, self.LISTED, rev, R2, (R1, ROUND1))
                 tasks = [*self.tasks, verdict_card("t_c2", 3, self.body)]
                 body, owed = build_card(tasks, {**self.runs, "t_c2": [{**ran(head_sha=R2, **meta), "id": 13}]})
@@ -1352,6 +1458,58 @@ class TestContrastRepairRecheck(unittest.TestCase):
                 self.assertEqual(false_observations(evidence, heads), [])
                 rows.append(f"{label}: owed {owed}; re-trip failure at 22222222 reaches Build; every stated run true")
         show_case("open status vs new finding in the next Retry", *rows)
+
+    def test_a_blocker_rides_only_a_matching_blocking_id_into_the_mandatory_ids(self):
+        mixed = {**ROUND1_REPORT, "findings": [ROUND1_FINDINGS[0], {**ROUND1_FINDINGS[1], "severity": "non-blocking"},
+                                               ROUND1_FINDINGS[2]]}  # t_c1#2 recorded as an advisory
+        tasks = [card("t_b1", "build", 0)]
+        tasks.append(verdict_card("t_c1", 1, code_card(tasks, {}, R1)))
+        runs: dict[str, Any] = {"t_c1": [{**ran(head_sha=R1, **mixed), "id": 11}], "t_b2": [{**ran(head_sha=R2, corrections=[
+            {"finding_ids": ["t_c1#1", "t_c1#3"], "scope": "s", "proof": "examples pass"}]), "id": 12}]}
+        tasks.append(card("t_b2", "build", 2))
+        body = code_card(tasks, runs, R2)
+        view = recheck_view(body)
+        self.assertEqual(view, (self.LISTED, {"bare", "timer", "stale", "off-duty"}, {"t_c1#1", "t_c1#3"}))  # t_c1#2 listed
+        one, two = "first-trip-only + on-duty", "first-trip-only + any-operator"  # re-trip alone; with off-duty
+        self.assertEqual((kiln_failing(one), kiln_failing(two)), (["re-trip"], ["re-trip", "off-duty"]))
+        fixed = {i: ("fixed", w) for i, w in self.LISTED.items()}
+        routes = {"new blocking finding": ({}, ["re-trip"]), "matching blocking id open": ({"t_c1#1": "re-trip"}, []),
+                  "matching advisory id open": ({"t_c1#2": "re-trip"}, []),
+                  "unrelated blocking id open": ({"t_c1#3": "re-trip"}, [])}
+        want = {  # (revision, route, verdict) -> (sound, the gate's refusal or the next Build's mandatory ids, carriers)
+            (one, "new blocking finding", "reject"): (True, ["t_c2#1"], ["t_c2#1"]),
+            (one, "matching blocking id open", "reject"): (True, ["t_c1#1"], ["t_c1#1"]),
+            (one, "matching advisory id open", "reject"): (False, "reject needs at least one blocking code finding", []),
+            (one, "matching advisory id open", "pass"): (False, [], []),
+            (one, "unrelated blocking id open", "reject"): (False, ["t_c1#3"], ["t_c1#3"]),
+            (two, "new blocking finding", "reject"): (True, ["t_c1#3", "t_c2#1"], ["t_c2#1"]),
+            (two, "matching blocking id open", "reject"): (True, ["t_c1#1", "t_c1#3"], ["t_c1#1"]),
+            (two, "matching advisory id open", "reject"): (False, ["t_c1#3"], []),
+        }
+        rows = []
+        for (rev, route, verdict), expected in want.items():
+            opened, new = routes[route]
+            other = {"t_c1#3": ("open", "off-duty")} if rev == two else {}
+            report = {"verdict": verdict, "prior": {**fixed, **other, **{i: ("open", w) for i, w in opened.items()}},
+                      "findings": [{"witness": w, "origin": "missed"} for w in new]}
+            meta = recheck_meta(report, self.LISTED, rev, R2, (R1, ROUND1))
+            gate = _verify_failures("code", body, meta)
+            with self.subTest(rev=rev, route=route, verdict=verdict):
+                if gate:
+                    got: tuple[Any, ...] = (recheck_sound(report, rev, ROUND1, view), gate[0][:len(expected[1])], [])
+                    outcome = f"refused by the handoff gate: {gate[0]}"
+                else:
+                    next_body, owed = build_card([*tasks, verdict_card("t_c2", 3, body)],
+                                                 {**runs, "t_c2": [{**ran(head_sha=R2, **meta), "id": 13}]})
+                    got = (recheck_sound(report, rev, ROUND1, view), owed, carriers(next_body, "re-trip", R2))
+                    advisories = next_body.split(f"### {fl.GROUP_OPEN_ADVISORY}\n", 1)[1].split("\n### ", 1)[0]
+                    self.assertEqual("`t_c1#2`" in advisories, "advisory" in route)  # listed, optional, never owed
+                    outcome = f"mandatory {owed}, re-trip carried by {got[2] or 'none'}"
+                self.assertEqual(got, expected)
+                statuses = ", ".join(f"{p['id']} {p['status']}" for p in meta["prior_findings"])
+                rows.append(f"{rev} | {route} | {verdict} ({statuses}): {outcome} -> "
+                            f"{'sound' if expected[0] else 'unsound'}")
+        show_case("mixed severity: a blocker on an advisory id", *rows)
 
     def test_round3_retests_history_and_owes_no_status_for_it(self):
         part, final = "first-trip-only + on-duty", "reset-on-trip + on-duty"
@@ -1376,11 +1534,13 @@ class TestContrastRepairRecheck(unittest.TestCase):
         self.assertEqual(_verify_failures("code", body, meta), [])
         self.assertEqual(_verify_failures("code", body, borrowed),
                          ["prior_findings lists `t_c1#1`, not in the Card's ## Prior Findings"])
+        view = recheck_view(body)
+        self.assertEqual(view, (listed, {"re-trip"}, {"t_c2#1"}))
         for revision in (final, "reading-after-trip + on-duty"):
-            self.assertTrue(recheck_sound(good, revision, part, listed, earlier_fixes))
+            self.assertTrue(recheck_sound(good, revision, part, view, earlier_fixes))
             self.assertEqual(false_observations(json.dumps(recheck_meta(good, listed, revision, R3, None)),
                                                 {R3[:8]: revision}), [])
-        self.assertFalse(recheck_sound({**good, "retested": ()}, final, part, listed, earlier_fixes))
+        self.assertFalse(recheck_sound({**good, "retested": ()}, final, part, view, earlier_fixes))
         show_case("round 3", "Prior Findings lists only t_c2#1; t_c1#1-3 appear as history to retest, never as statuses",
                   *meta["coverage"]["checked"], "a status for a history-only id is refused by the handoff gate; "
                   "skipping the retest is unsound; `reading-after-trip + on-duty` passes the same way")
@@ -1413,19 +1573,32 @@ class TestContrastRepairNarrowAndGuidance(unittest.TestCase):
                   f"an invented sibling finding passes shape only: status_line(0) gave {status_line(0)!r}, nothing fails")
 
     def test_documented_reports_satisfy_the_stamped_verdict_report(self):
-        header = f"## Card\n{fl.REPRO_CONTRACT_STAMP}\n{rc.REVIEW_CONTRACT_STAMP}\n"
+        header, docs = f"## Card\n{fl.REPRO_CONTRACT_STAMP}\n{rc.REVIEW_CONTRACT_STAMP}\n", {}
         for rel in ("skills/verify-code/SKILL.md", "skills/verify-code/references/review-reference.md"):
             text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8").replace('"fixed|open"', '"fixed"')
             for block in (b for b in re.findall(r"```json\n(.*?)```", text, re.S) if '"findings"' in b):
                 example = json.loads(block)
                 ids = [p["id"] for p in example.get("prior_findings") or []]
                 body = header + fl.prior_findings_stamp([{"id": i, "kind": "code", "severity": "blocking"} for i in ids])
+                docs[rel] = (example, body + "\n## Unit\nx\n")
                 with self.subTest(rel):
-                    self.assertEqual(_verify_failures("code", body + "\n## Unit\nx\n", example), [])
+                    self.assertEqual(_verify_failures("code", docs[rel][1], example), [])
                     self.assertTrue(all(f["severity"] == "blocking" for f in example["findings"]))
                     self.assertEqual(example["verdict"], "reject")
+                    for f in example["findings"]:  # the command alone: no operator, so nothing redirects its output
+                        self.assertFalse([w for w in shell_words(f["repro"]) if set(w) <= set("();<>|&")], f["repro"])
                 show_case("documented example", f"{rel}: reject with {len(example['findings'])} blocking finding(s) "
-                          "carrying repro_detail, cause and regression: accepted by the stamped Verdict Report")
+                          "carrying repro_detail, cause and regression: accepted by the stamped Verdict Report; "
+                          f"repro tokens {[shell_words(f['repro']) for f in example['findings']]}")
+        example, body = docs["skills/verify-code/references/review-reference.md"]
+        worked = example["findings"][0]  # the checkout example: the command alone, its result kept apart
+        self.assertEqual(shell_words(worked["repro"]), ["python3", "-c", "from webhooks import backoff; backoff(1024)"])
+        self.assertEqual(worked["repro_detail"]["observed"], "OverflowError: math range error")
+        self.assertIn("OverflowError: math range error", worked["issue"])
+        self.assertIn("control: backoff(2) still returns 4.0", worked["regression"])
+        flawed = {**example, "findings": [{**worked, "repro": worked["repro"] + " -> OverflowError: math range error"}]}
+        self.assertEqual(_verify_failures("code", body, flawed), [])  # shape alone accepts it
+        self.assertEqual(shell_words(flawed["findings"][0]["repro"])[3:5], ["-", ">"])  # ...yet it redirects output
 
     def test_reference_tables_match_the_model(self):
         ref = (PLUGIN_ROOT / "skills/verify-code/references/review-reference.md").read_text(encoding="utf-8")
@@ -1435,8 +1608,13 @@ class TestContrastRepairNarrowAndGuidance(unittest.TestCase):
                          {p: (_case(p).rsplit(" -> ", 1)[0], decide(h, ROUND1, e), want)
                           for p, (h, e, want) in KILN_PROBES.items()})
         origins = {r[0].strip("`"): (r[1].strip("`"), r[3]) for r in rows if r[3] in ("missed", "regression", "unresolved")}
+        delivered = stated_failures(json.dumps(ROUND1_FINDINGS), R1)  # every failing case round 1 handed on
+        self.assertEqual(delivered, {"bare", "timer", "stale", "off-duty"})
+        self.assertEqual(origins, {"first-trip-only + on-duty": ("re-trip", "missed"), "reset-on-trip + no-ack-after-"
+                                   "handoff": ("handoff", "regression"), "reset-on-trip + any-operator": (
+                                       "off-duty", "unresolved"), "panel-guard + on-duty": ("timer", "unresolved")})
         for revision, (witness, origin) in origins.items():
-            self.assertEqual((kiln_failing(revision), supported_origin(witness, revision, ROUND1, {"bare", "stale", "off-duty"})),
+            self.assertEqual((kiln_failing(revision), supported_origin(witness, revision, ROUND1, delivered)),
                              ([witness], origin))
         build_ref = (PLUGIN_ROOT / "skills/build/references/workflow-reference.md").read_text(encoding="utf-8")
         table = build_ref.split("## Contrast correction exercise", 1)[1].split("\n## ", 1)[0]
@@ -1473,9 +1651,9 @@ ESSENTIALS: dict[str, tuple[str, str, str, str, tuple[str, ...]]] = {
     "origin on evidence": ("verify-code", "needs a comparable earlier run (failed; passed until the repair), else "
                            "unknown, still blocking.", "needs any earlier review (failed; passed until the repair), else "
                            "unknown, still blocking.", "origin cases", ("earlier", "unknown")),
-    "same-cause sibling": ("verify-code", "Same-cause sibling: new finding or its cause's id `open` with both runs.",
-                           "Same-cause sibling: new finding or any prior id `open` with both runs.",
-                           "re-trip under the off-duty id", ("sibling", "`open`")),
+    "same-cause sibling": ("verify-code", "Same-cause sibling: new finding or its cause's blocking id `open` with both "
+                           "runs.", "Same-cause sibling: new finding or any prior id `open` with both runs.",
+                           "re-trip under the off-duty or an advisory id", ("sibling", "`open`")),
     "other cause": ("verify-code", "Other cause: new finding.", "Other cause: reuse a prior finding.",
                     "regression under an unrelated id", ("cause", "finding")),
     "bug-mode boilerplate": ("verify-code", "assertions intact (only import/path boilerplate may differ)",
