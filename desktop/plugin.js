@@ -16550,12 +16550,17 @@ function RetryChoices({ ctx, snap }) {
       /* @__PURE__ */ jsx59(ChoicesFooter, {
         s,
         awaiting,
-        typed: choices.some((a) => a.inputs.length > 0)
+        typed: choices.filter((a) => a.inputs.length > 0).length,
+        of: choices.length
       }, "f")
     ]
   });
 }
-function ChoicesFooter({ s, awaiting, typed }) {
+var ALL_TYPED = "Each choice asks for your reason and a confirmation before anything is recorded.";
+var NONE_TYPED = "Each choice asks for a confirmation before anything is recorded. The Retry assessment’s recommendation is recorded as the reason.";
+var MIXED_TYPED = "Each choice asks for a confirmation before anything is recorded. A choice that asks for your reason records it; any other records the Retry assessment’s recommendation as the reason.";
+var footerText = (typed, of) => typed === 0 ? NONE_TYPED : typed === of ? ALL_TYPED : MIXED_TYPED;
+function ChoicesFooter({ s, awaiting, typed, of }) {
   return [
     s.error === null ? null : /* @__PURE__ */ jsx59("p", {
       className: "fc2-err",
@@ -16576,7 +16581,7 @@ function ChoicesFooter({ s, awaiting, typed }) {
     awaiting ? null : /* @__PURE__ */ jsx59("p", {
       className: "fc2-help",
       "data-part": "effect",
-      children: typed ? "Each choice asks for your reason and a confirmation before anything is recorded." : "Each choice asks for a confirmation before anything is recorded. The Retry assessment’s recommendation is recorded as the reason."
+      children: footerText(typed, of)
     }, "h")
   ];
 }
