@@ -323,10 +323,11 @@ def hook_plan_errors(info: Mapping[str, Any]) -> list[str]:
     duplicate-aware, else the verify.md hooks) under the manifest's schema version: version-gated keys
     (`hook_report_version_errors`), then `validate_hooks` (the whole dense batch schedule). The hook runner refuses
     on it before any selection and `harness_plan_errors` includes it; the manifest's other fields are not judged
-    here (explicit hooks may run against a harness whose remaining fields are invalid), but a corrupt or unreadable
-    harness.json is: its hooks cannot be known, so verify.md's never stand in for them."""
+    here (explicit hooks may run against a harness whose remaining fields are invalid), but a corrupt harness.json
+    (invalid JSON, a repeated key) is: its hooks cannot be known, so verify.md's never stand in for them. An
+    unreadable harness is left to owner approval, which cannot digest it and refuses."""
     errors = [f"{VERIFY_MD_NAME} {e}" for e in info.get("md_v5_key_errors") or []]  # batch and resources
-    if info.get("manifest_error"):
+    if info.get("manifest_error") and not info.get("unreadable"):
         return [*errors, str(info["manifest_error"])]
     manifest = info.get("manifest")
     declared = manifest.get("hooks") if isinstance(manifest, dict) and manifest.get("hooks") is not None \

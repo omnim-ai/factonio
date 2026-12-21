@@ -1956,11 +1956,11 @@ PUBLIC = (
     "MUTATION_META_KEYS", "MUTATION_PROOF_KEYS", "PHASE_KEYS", "REQUIRED_SECTIONS", "SCAN_EXTS",
     "SCHEMA_MIGRATION_HINT", "SENSITIVITY_PROBE_KEYS", "SKIP_DIRS", "SOURCE_EXTS", "VERIFY_MD_NAME",
     "VISUAL_META_KEYS", "audit_harness", "audit_stateful_core", "gap_report", "bootstrap_verify_harness", "check_formal_specs_at_commit", "check_harness",
-    "classify_harness_drift", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
+    "classify_harness_drift", "committed_floor_findings", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
     "effective_hooks_and_phases", "glob_matches", "prove_probe_sensitivity", "prove_red_before_green",
     "render_verify_md", "resolve_holdout_scope", "resolve_parallel_hooks", "run_mechanical_checks", "walk_scenarios", "run_read_only_probes",
     "run_harness_hooks", "run_mechanical_verify_local", "show_harness", "split_sections", "summarize_harness_readonly",
-    "summarize_hook_results", "validate_hooks", "validate_sensitivity_probes",
+    "summarize_hook_results", "not_run_reason", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace", "verify_formal_model", "DEFAULT_SETUP_TIMEOUT", "MAX_SETUP_TIMEOUT", "normalize_setup_receipt",
     "validate_setup_command", "validate_setup_timeout", "SUPPORTED_HARNESS_SCHEMA_VERSIONS", "SUPPORTED_RUNTIME_RUNNERS", "V3_MANIFEST_KEYS", "V3_ONLY_MANIFEST_KEYS", "migrate_harness", "migrate_manifest", "normalize_setup_steps", "resolve_cache_env", "run_setup_steps", "setup_with_dep_cache", "storage_diagnostics", "validate_runtime", "validate_setup_steps", "validate_watched_files", "watched_file_matches", "canonical_report", "evaluate_report", "report_loosening", "harness_env", "harness_resources", "harness_run_hooks", "harness_setup", "list_journeys", "CACHE_SLOTS", "INUSE_LOCK", "cache_root_path", "effective_stack_metadata", "fchmod_nofollow", "remove_temp_dir", "DEFAULT_STARTER_NAME", "DEFAULT_STARTER_BACKEND", "EMITTER_EXT", "FORMAL_STARTER_STACKS", "FORMAL_STARTER_BACKENDS", "render_formal_starter", "scaffold_formal_starter", "O11Y_STARTER_STACKS", "scaffold_o11y_starter", "scaffold_flag_starter", "ARCH_STARTER_STACKS", "scaffold_arch_starter", "scaffold_structure_starter",
 )

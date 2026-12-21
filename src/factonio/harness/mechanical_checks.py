@@ -18,7 +18,6 @@ from .failure_log import collect_hook_runs, failed_hook_runs, with_full_streams
 from .journey_acceptance import ACCEPTED_KEY, valid_acceptance
 from .runtime_parts.fs_primitives import facade, make_tree_writable
 from .runtime_parts.git_repo import resolve_repo
-from .runtime_parts.hook_runs import not_run_reason
 from .schema import (
     BAD_SCENARIO_ENTRIES_ERROR,
     BATCH_KEY,
@@ -219,12 +218,6 @@ def not_run_hooks(chk: Mapping[str, Any]) -> list[str]:
     results, so never evidence."""
     names = (chk.get("hook_results") or {}).get("not_run")
     return [str(name) for name in names] if isinstance(names, list) else []
-
-
-def not_run_error(chk: Mapping[str, Any]) -> Optional[str]:
-    """The public error naming every `not_run_hooks` and why (`not_run_reason`), ``None`` when none."""
-    names = not_run_hooks(chk)
-    return f"Not run ({not_run_reason(chk.get('hook_results') or {})}): {', '.join(names)}" if names else None
 
 
 def not_run_fields(chk: Mapping[str, Any]) -> dict[str, Any]:

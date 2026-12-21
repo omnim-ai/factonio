@@ -399,7 +399,9 @@ class TestHookBatchExecution(unittest.TestCase):
                 res = self._run(repo)
         self.assertEqual((started, res["ok"], res["results"]), (["lint"], False, []))
         self.assertEqual(res["error"], hr.SESSION_FAILED_ERROR.format("runner died"))
-        self.assertNotIn("not_run", res)
+        # every unfinished hook is accounted for (spec acceptance 10), under the runner error, never as a batch stop
+        self.assertEqual((res["not_run"], res["failed_required"]), (["lint", "suite"], []))
+        self.assertEqual(hr.not_run_reason(res), "the hook run stopped on an error")
 
     def test_kind_filters_project_onto_the_validated_plan(self) -> None:
         with isolated_hermes_home() as home:
