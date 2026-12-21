@@ -234,13 +234,31 @@ def bound_prior_status(stamps: tuple[Any, Any], meta: Any, finding_id: str, stam
     evidence. A missing, malformed, ``none``, other-id or stale stamp supports nothing. The one per-id status rule of
     specialist status (`findings_ledger`) and the prior-open Retry reason (`retry_assessment`)."""
     prior, sources = stamps
+    if change is None or origin is None or tuple(change)[:4] != tuple(origin)[:4] or not isinstance(prior, dict) \
+            or not isinstance(sources, dict) or prior.get(finding_id) != stamp or sources.get(finding_id) != source:
+        return None
+    return valid_prior_status(meta, finding_id)
+
+
+def valid_prior_status(meta: Any, finding_id: str) -> Optional[str]:
+    """The one ``prior_findings`` status (``fixed`` / ``open``) report ``meta`` records for ``finding_id`` with
+    non-blank evidence, else ``None``: a missing, repeated, unknown or unevidenced claim is no status (no vote)."""
     mine = [i for i in _mappings(meta.get("prior_findings")) if i.get("id") == finding_id] \
         if isinstance(meta, Mapping) else []
-    if change is None or origin is None or tuple(change)[:4] != tuple(origin)[:4] or not isinstance(prior, dict) \
-            or not isinstance(sources, dict) or prior.get(finding_id) != stamp or sources.get(finding_id) != source \
-            or len(mine) != 1 or _blank(mine[0].get("evidence")) or mine[0].get("status") not in FINDING_STATUSES:
-        return None
-    return str(mine[0]["status"])
+    one = mine[0] if len(mine) == 1 else {}
+    return str(one["status"]) if one.get("status") in FINDING_STATUSES and not _blank(one.get("evidence")) else None
+
+
+def card_target_head(body: Any) -> Optional[str]:
+    """The full head SHA a Verify Card was created to verify: its header's ``- Local branch target:`` head, else its
+    one ``- Expected HEAD SHA:`` stamp; missing, malformed or conflicting stamps -> ``None``."""
+    local = local_target_from_body(body)
+    if local is not None:
+        return full_sha(local["head_sha"])
+    values = {line.strip()[len(_EXPECTED_HEAD_LABEL):].strip() for line in card_header_block(body).splitlines()
+              if line.strip().startswith(_EXPECTED_HEAD_LABEL)}
+    value = values.pop() if len(values) == 1 else ""
+    return full_sha(value[1:-1]) if value[:1] == value[-1:] == "`" else None
 
 
 # --- The numbered Change a Retry's evidence names ----------------------------------------------------------------
@@ -259,6 +277,7 @@ CONFLICT = "conflict"  # the lane of a Card whose round names that lane's Card b
 _VERDICTS = ("pass", "reject", "inconclusive")
 # Exactly one Change URL: a GitHub pull request (``/pull/``, an ``owner/repo`` path) or a GitLab merge request
 # (``/-/merge_requests/``) on its lowercase host (optionally ``:port``), the forge's default host or a self-hosted one.
+_EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
 _CHANGE_URL_RE = re.compile(r"https://(?P<host>[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?)/"
                             r"(?P<path>[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)/(?:(?P<pull>pull)|-/merge_requests)/"
                             r"(?P<number>[1-9][0-9]{0,17})")
@@ -358,14 +377,19 @@ def build_handoff_conflict(card: Mapping[str, Any], report: Any, want: Mapping[s
     ``want`` (``repo`` lowercase with its ``aliases``, ``workstream``, ``unit``, ``change``, ``head`` and the
     registered ``forge`` and effective ``host`` a Change URL must name, ``None`` or absent: not known yet; ``unit``
     ``None``: a Verify naming no Unit), else ``None`` (also for a Card that is no Build). A
-    Build of another Unit than the one named conflicts; a value it does not state, or states malformed, is no claim
-    here (Retry binding refuses those itself)."""
+    Build of another Unit than the one named conflicts, and so does a repeated or malformed Repository, Pull Request
+    or Expected HEAD SHA stamp (its numbered handoff could never be stamped or bound); a value it does not state is no
+    claim here, nor a malformed report value (Retry binding refuses those itself)."""
     body = card.get("body")
     if classify_phase_from_card(card) != "build":
         return None
     if want["unit"] is not None and parse_unit_slug(body) != want["unit"]:
         return "unit"
     found = header_declarations(body)
+    invalid = next((dim for dim, key in (("repo", "repo"), ("change", "pr"), ("head", "head")) if found[key] is INVALID),
+                   None)
+    if invalid is not None:
+        return invalid
     pairs = [*((("repo", found["pr"][0]), ("change", found["pr"][1])) if isinstance(found["pr"], tuple) else ()),
              *((dim, found[key]) for dim, key in (("repo", "repo"), ("head", "head")) if isinstance(found[key], str)),
              *(_declaration_pairs(report) if isinstance(report, Mapping) else ())]
@@ -382,7 +406,7 @@ def build_handoff_conflict(card: Mapping[str, Any], report: Any, want: Mapping[s
 # any source states agrees. A local or mixed target anywhere is never a numbered Change (`LOCAL_TARGET`).
 NUMBERED = ("repo", "workstream", "unit", "change", "head")
 SCOPE = ("repo", "workstream", "unit", "forge", "host")
-LOCAL_TARGET, NO_IDENTITY, UNBOUND = "local_target", "identity", "unbound"
+LOCAL_TARGET, NO_IDENTITY, UNBOUND, UNRECORDED = "local_target", "identity", "unbound", "unrecorded"
 Source = tuple[Any, Sequence[str]]  # (one source's claims, the dimensions it must state itself)
 
 
@@ -440,15 +464,19 @@ def _target_mode(data: Mapping[str, Any], *, required: bool) -> Optional[str]:
     return None if mode == "pr" or (mode is None and not required) else NO_IDENTITY
 
 
+# Every key a report or round may number its Change by (`foundation.ports`: ``change_id`` a positive int on numbered
+# forges); each one stated must name the same Change.
+CHANGE_NUMBER_KEYS = ("pr_number", "change_id", "mr_number")
+
+
 def _declaration_pairs(data: Mapping[str, Any]) -> list[tuple[str, Any]]:
     """The identity a report or a round's evidence declares: ``repo``, ``forge`` and ``host`` (lowercase),
-    ``workstream``, ``unit``, a Change by ``pr_number``, ``published_pr`` or ``pr_url`` (with that URL's Repository,
-    forge and host) and its full ``head_sha``; each named but malformed one `INVALID`."""
+    ``workstream``, ``unit``, a Change by `CHANGE_NUMBER_KEYS`, ``published_pr`` or ``pr_url`` (with that URL's
+    Repository, forge and host) and its full ``head_sha``; each named but malformed one `INVALID`."""
     out: list[tuple[str, Any]] = [(key, _text(data[key], lower=key in ("repo", "forge", "host")))
                                   for key in ("repo", "workstream", "unit", "forge", "host") if data.get(key) is not None]
-    pr = data.get("pr_number")
-    if pr is not None:
-        out.append(("change", pr if type(pr) is int and pr > 0 else INVALID))
+    out += [("change", n if type(n) is int and n > 0 else INVALID)
+            for n in (data.get(key) for key in CHANGE_NUMBER_KEYS) if n is not None]
     out += [p for key in ("published_pr", "pr_url") if data.get(key) is not None for p in _url_pairs(data[key])]
     if data.get("head_sha") is not None:
         out.append(("head", full_sha(data["head_sha"]) or INVALID))
@@ -534,6 +562,17 @@ def numbered_change(sources: Sequence[Source]) -> Binding:
     if merged is INVALID or not _complete(merged):
         return None, NO_IDENTITY
     return NumberedChange(*(merged[k] for k in NUMBERED)), None
+
+
+def votes_with(binding: Binding, origin: Binding) -> bool:
+    """May a report `binder` (``origin=True``) binds as ``binding`` decide a built-in finding whose own report it binds
+    as ``origin``? One bound to the same numbered Change; for a local target's finding, one the binder checked as
+    fully (its round, Build and run) on a local target too; for a legacy finding no recorded round lists
+    (`UNRECORDED`), any (the legacy rules); for a recorded finding bound to nothing (incomplete or invalid evidence, a
+    Build header missing its stamps), none: that gap never selects an unvalidated status voter."""
+    if origin[0] is not None:
+        return binding[0] is not None and tuple(binding[0])[:4] == tuple(origin[0])[:4]
+    return origin[1] == UNRECORDED or (origin[1] == LOCAL_TARGET and binding[1] == LOCAL_TARGET)
 
 
 # --- Binding a report to its recorded round (`binder`) -----------------------------------------------------------
@@ -641,7 +680,8 @@ def _newest(runs: Mapping[str, Any], card_id: Any, run: Optional[Mapping[str, An
 def binder(ev: Evidence) -> Callable[..., Binding]:
     """``bound(card_id, lane, run, ordinal=0, *, origin=False, required=True)``: ``(the numbered Change, None)`` when
     ``run`` of the Card is a report of the round that verified the Unit's newest Build (``origin``: any Build of the
-    Unit) on one numbered Change, else ``(None, why)`` (`LOCAL_TARGET`, `NO_IDENTITY` or `UNBOUND`). The one binding
+    Unit) on one numbered Change, else ``(None, why)`` (`LOCAL_TARGET`, `NO_IDENTITY`, `UNBOUND`, or `UNRECORDED`
+    when no recorded round of any Repository lists the Card: a legacy Card that predates them). The one binding
     rule of Retry reasons (`retry_assessment.retry_eligibility`) and specialist status (`findings_ledger`).
 
     The round is the one ``spawn_verify`` row of this Repository listing the Card once (`round_cards`), the newest
@@ -656,7 +696,9 @@ def binder(ev: Evidence) -> Callable[..., Binding]:
                                                    and classify_phase_from_card(t) == "build"])]
     cards = {str(t["id"]): t for t in tasks}
     builds = {cid for cid, t in cards.items() if classify_phase_from_card(t) == "build"}
-    rows = [r for r in _mappings(ev.rounds) if r.get("repo_slug") == ev.repo["slug"] and r.get("decision") == ROUND_DECISION]
+    recorded = [r for r in _mappings(ev.rounds) if r.get("decision") == ROUND_DECISION]
+    listed = {cid for r in recorded for cid, _ in round_cards(r)}
+    rows = [r for r in recorded if r.get("repo_slug") == ev.repo["slug"]]
     scope, name = _scope(ev.repo, ev.workstream, ev.unit), str(ev.repo["repo"]).lower()
     # A registered unambiguous alias (the slug) names the Repository in every declaration of every source, before
     # any two declarations of one source are compared; any other value is kept and must agree.
@@ -666,6 +708,8 @@ def binder(ev: Evidence) -> Callable[..., Binding]:
               origin: bool = False, required: bool = True) -> Binding:
         found = [(n, row, how) for n, row in enumerate(rows) for cid, how in round_cards(row) if cid == card_id]
         card, meta = cards.get(str(card_id)), report_meta(run)
+        if card_id not in listed:
+            return None, UNRECORDED
         if not unit_ids or card is None or meta is None or len(found) != 1 or not _newest(ev.runs, card_id, run):
             return None, UNBOUND
         n, row, how = found[0]

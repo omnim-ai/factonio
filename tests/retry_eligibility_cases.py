@@ -309,6 +309,9 @@ ALTERNATES: dict[str, tuple[dict[str, Any], bool]] = {
     "another forge": ({"forge": "gitlab"}, False), "another host": ({"host": "ghe.example.com"}, False),
     "its own host": ({"host": "github.com"}, True), "a malformed URL": ({"pr_url": "not a url"}, False),
     "a malformed Change": ({"pr_number": "7"}, False), "Change 0": ({"pr_number": 0}, False),
+    "its own change_id": ({"change_id": 7}, True), "another change_id": ({"change_id": 8}, False),
+    "another mr_number": ({"mr_number": 8}, False), "a branch-name change_id": ({"change_id": "feat"}, False),
+    "change_id 0": ({"change_id": 0}, False),
     "a short head": ({"head_sha": SHA2[:12]}, False), "a blank Workstream": ({"workstream": " "}, False),
     "a NUL in the Unit": ({"unit": "u1\x00"}, False)}
 REPORT_MODES: dict[str, tuple[dict[str, Any], bool]] = {"pr mode": ({"target_mode": "pr"}, True),
@@ -654,6 +657,7 @@ INVALID_DECIDERS: dict[str, Callable[[Round], None]] = {
     "a legacy Build header without its Change": lambda r: declare_header(by_id(r[0], "t_b3"), "change", None),
     "a legacy Build header without its head": lambda r: declare_header(by_id(r[0], "t_b3"), "head", None),
     "a report of another Change": lambda r: set_report(r[1], "t_s3", pr_number=8),
+    "a report of another change_id": lambda r: set_report(r[1], "t_s3", change_id=8),
     "a report of another Workstream": lambda r: set_report(r[1], "t_s3", workstream=OTHER_WS),
     "a local report": lambda r: set_report(r[1], "t_s3", target_mode="local"),
     "another reviewer": lambda r: set_report(r[1], "t_s3", reviewer_id="not-sec"),
@@ -761,6 +765,7 @@ def add_code_check(found: Round, n: int, head: str, *, mark: Optional[str] = "fi
 # change from the valid one (`add_code_check`): it neither fixes nor reopens the blocker.
 INVALID_CODE_DECIDERS: dict[str, Callable[[Round], None]] = {
     "a report naming another Change": lambda r: set_report(r[1], "t_c3", pr_number=8),
+    "a report naming another change_id": lambda r: set_report(r[1], "t_c3", change_id=8),
     "a report on another host": lambda r: set_report(r[1], "t_c3", published_pr=GHE_PULL),
     "a crashed selected run": lambda r: r[1]["t_c3"][-1].update(outcome="crashed"),
     "a superseded run followed by a newer crash": lambda r: r[1]["t_c3"].append(
@@ -1098,7 +1103,15 @@ class TestRetryEligibilityBinding(unittest.TestCase):
                 ("a report of another Repository", stamped, {**report, "repo": "acme/other"}, {}, "repo"),
                 ("a report of another Workstream", stamped, {**report, "workstream": OTHER_WS}, {}, "workstream"),
                 ("a header of Change 8", stamped, report, {"change": 8, "head": None}, "change"),
-                ("a header at another head", stamped, report, {"head": SHA3}, "head")):
+                ("a header at another head", stamped, report, {"head": SHA3}, "head"),
+                ("a report of change_id 8", stamped, {**report, "change_id": 8}, {}, "change"),
+                *((f"a header with {n}", {**stamped, "body": stamped["body"].replace("## Unit", f"{line}\n## Unit")},
+                   report, {"head": None}, why) for n, line, why in (
+                    ("a second Expected HEAD SHA", f"- Expected HEAD SHA: `{SHA3}`", "head"),
+                    ("its Expected HEAD SHA twice", f"- Expected HEAD SHA: `{SHA2}`", "head"),
+                    ("a second Pull Request", f"- Pull Request: `{REPO}#8`", "change"),
+                    ("a malformed Pull Request", f"- Pull Request: {REPO}#7", "change"),
+                    ("a second Repository", "- Repository: `acme/other` (`/y`)", "repo")))):
             with self.subTest(build=name):
                 self.assertEqual(rounds.build_handoff_conflict(body, meta, {**want, **over}), why)
         self.assertIsNone(rounds.build_handoff_conflict(card("t_c", "code", 0, unit="u2"), {"pr_number": 8}, want))
@@ -1125,3 +1138,122 @@ class TestRetryEligibilityBinding(unittest.TestCase):
         found = prior_round("t_c2")
         set_report(found[1], "t_c2", branch="feat")
         self.assertEqual(eligible(*found), refused("t_c1#1", owed=("t_c1#1",), local=("t_c1#1",)))  # its own lane
+
+    def test_retry_eligibility_a_report_numbering_another_change_by_change_id_qualifies_nothing(self):
+        """``change_id`` (and ``mr_number``) is part of a report's identity: one naming another Change beside
+        ``pr_number: 7``, or one that is no positive Change number, qualifies no Retry and fixes no specialist debt."""
+        for cid in LANES:
+            for meta, want in (({"change_id": 7}, [f"{cid}#1"]), ({"change_id": 8}, []), ({"mr_number": 8}, []),
+                               ({"change_id": "7"}, []), ({"change_id": True}, [])):
+                tasks, runs, rows = lane_round(cid)
+                set_report(runs, cid, **meta)
+                with self.subTest(lane=cid, report=meta):
+                    self.assertEqual(eligible(tasks, runs, rows)["reasons"], want)
+        for change_id, want in ((7, "fixed"), (8, "open")):
+            found = superseded("required")
+            set_report(found[1], "t_s3", change_id=change_id)
+            with self.subTest(specialist_fix_change_id=change_id):
+                self.assertEqual(ledger_of(*found)["t_s2#1"], (want, "blocking"))
+
+    def test_retry_eligibility_a_malformed_specialist_completion_authorizes_no_amendment_or_retry(self):
+        """A specialist's findings are text: one recorded as a structure (here claiming ``kind: scenario``) is code
+        kind in the ledger, never scenario or verification work, so it authorizes no scenario amendment and (either
+        role) no Retry; the valid text-only rejection of a required reviewer is the control."""
+        malformed = {**SEC, "findings": [{"kind": "scenario", "rule": "scenario gap"}]}
+        for role in ("advisory", "required"):
+            tasks, runs, rows = bound_round(None, specialist=malformed, role=role)
+            groups = fl.ledger_groups(ledger(tasks, runs, rows))
+            non_code = [e["id"] for e in groups[fl.GROUP_OPEN_NON_CODE]]
+            with self.subTest(role=role):
+                self.assertEqual(non_code, [])
+                self.assertEqual([e["kind"] for e in ledger(tasks, runs, rows)["entries"]], ["code"])
+                self.assertIsNotNone(ra.amendment_refusal("scenario_fix", None, non_code))
+                self.assertEqual(eligible(tasks, runs, rows)["reasons"], [])
+                self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+        self.assertEqual(eligible(*bound_round(None, specialist=SEC)), admitted("t_s2#1"))
+
+    def test_retry_eligibility_an_advisory_finding_is_listed_only_under_the_head_its_run_reported(self):
+        """An advisory specialist's rejection is a ledger entry at the full head its run reported, only when its Card's
+        target (if any) agrees; one reporting another head, or none, is omitted (never shown under the target)."""
+        def entries(found: Round) -> dict[str, Any]:
+            return {e["id"]: e["head_sha"] for e in ledger(*found)["entries"]}
+
+        def no_target(found: Round) -> None:
+            edit_header(by_id(found[0], "t_s2"), lambda h: h.replace(f"- Expected HEAD SHA: `{SHA2}`\n", ""))
+
+        for name, meta, edit, want in (("the target", {}, None, SHA2), ("another head", {"head_sha": SHA1}, None, None),
+                                       ("no head", {"head_sha": None}, None, None),
+                                       ("no target stamp", {"head_sha": SHA1}, no_target, SHA1)):
+            found = bound_round(BLOCKER, specialist={k: v for k, v in {**SEC, **meta}.items() if v is not None},
+                                role="advisory")
+            if edit is not None:
+                edit(found)
+            with self.subTest(reported=name):
+                self.assertEqual(entries(found).get("t_s2#1"), want)
+                self.assertEqual(entries(found)["t_c2#1"], SHA2)  # the qualifying Code Check rejection stays
+                self.assertEqual(eligible(*found)["reasons"], ["t_c2#1"])
+                rendered = fl.render_findings_ledger(ledger(*found), retry_number=1, max_retries=3)
+                self.assertEqual("t_s2#1" in rendered, want is not None)
+
+    def test_retry_eligibility_a_built_in_status_is_decided_only_by_reports_bound_as_its_own(self):
+        """A recorded finding whose own report binds to no Change (its Build header lost a stamp) is decided by no
+        report; a legacy one no recorded round lists keeps the legacy rules; a local one only by a report the binder
+        checked on a local target too; a stamped Card's missing-evidence or unknown claim never reopens a fix."""
+        found = bound_round()
+        add_code_check(found, 3, SHA3)
+        self.assertEqual(ledger_of(*found)["t_c2#1"], ("fixed", "blocking"))  # the bound control
+        tasks, runs, rows = found
+        self.assertEqual(ledger_of(tasks, runs, [])["t_c2#1"], ("fixed", "blocking"))  # wholly legacy: unrecorded
+        self.assertEqual(rounds.binder(evidence_of(tasks, runs, []))("t_c2", "code", runs["t_c2"][-1], origin=True),
+                         (None, rounds.UNRECORDED))
+        for stamp in ("change", "head"):
+            found = bound_round()
+            add_code_check(found, 3, SHA3)
+            declare_header(by_id(found[0], "t_b2"), stamp, None)
+            with self.subTest(origin_build_header_without=stamp):
+                self.assertEqual(ledger_of(*found)["t_c2#1"], ("open", "blocking"))
+        for name, edit, want in (("a local fix", None, "fixed"),
+                                 ("a crashed local fix", lambda r: r[1]["t_c3"][-1].update(outcome="crashed"), "open"),
+                                 ("an unlinked local fix", lambda r: by_id(r[0], "t_c3").update(parents=()), "open"),
+                                 ("a numbered fix", None, "open")):
+            found = lane_round("t_c2", local=True)
+            add_code_check(found, 3, SHA3)
+            if name == "a numbered fix":  # a round of Change 7 the local origin never was
+                found[2][-1]["evidence"].update(target_mode="pr", pr_number=7, branch=None, base_branch=None)
+            else:
+                localize(found, "t_b3", "t_c3", SHA3)
+            if edit is not None:
+                edit(found)
+            with self.subTest(local_origin=name):
+                self.assertEqual(ledger_of(*found)["t_c2#1"], (want, "blocking"))
+        for name, claim, want in (("no evidence", {"status": "open"}, "fixed"),
+                                  ("an unknown status", {"status": "bogus", "evidence": "ran"}, "fixed"),
+                                  ("an evidenced open", {"status": "open", "evidence": "re-ran: still broken"}, "open")):
+            found = bound_round()
+            add_code_check(found, 3, SHA3)
+            add_code_check(found, 4, SHA4, prior_findings=[{"id": "t_c2#1", **claim}])
+            with self.subTest(after_a_fix=name):
+                self.assertEqual(ledger_of(*found)["t_c2#1"], (want, "blocking"))
+
+    def test_retry_eligibility_refusal_ids_share_one_rule(self):
+        builds, decision = [{"id": "t_b1"}], {"id": "d_x"}
+        for owed, want in (((), ["t_h#1"]), (("t_c#1",), [])):
+            with self.subTest(owed=owed):  # an owner extension authorizes beside non-code work only with owed repairs
+                self.assertEqual(ra.non_code_refusal(["t_h#1"], owed, builds, unfinished=[], decision=decision), want)
+        self.assertEqual(ra.unbound_only_retry(["t_c#1"], builds, unfinished=[], decision=decision), [])
+        for refuse in (ra.unbound_only_retry, lambda ids, b, **kw: ra.non_code_refusal(ids, ["t_c#1"], b, **kw)):
+            self.assertEqual(refuse(["t_c#1"], builds, unfinished=[], decision=None), ["t_c#1"])
+            self.assertEqual(refuse(["t_c#1"], builds, unfinished=["t_v"], decision=None), [])
+            self.assertEqual(refuse(["t_c#1"], [], unfinished=[], decision=None), [])
+            self.assertEqual(refuse([], builds, unfinished=[], decision=None), [])
+
+
+def localize(found: Round, build: str, cid: str, head: str) -> None:
+    """Move `add_code_check`'s Build ``build`` and Code Check ``cid`` (its round the last row) to local branch ``feat``
+    (base ``main``) at ``head``: their headers, reports and the round."""
+    tasks, runs, rows = found
+    local = LOCAL.replace(SHA2, head)
+    for c in (build, cid):
+        by_id(tasks, c)["body"] = by_id(tasks, c)["body"].replace(header(head), local)
+        set_report(runs, c, pr_number=None, branch="feat", base_branch="main")
+    rows[-1]["evidence"].update(target_mode="local", pr_number=None, branch="feat", base_branch="main")

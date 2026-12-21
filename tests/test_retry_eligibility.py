@@ -668,8 +668,13 @@ NEGATIVE_CONTROLS: dict[str, tuple[str, Any, tuple[str, ...]]] = {
         _BINDING + "test_retry_eligibility_advice_is_optional_and_a_blocking_code_finding_stays_owed",)),
     "alias-after-merge": ("factonio.verification.rounds._claims", lambda pairs, names=None: _CLAIMS(pairs), (
         _BINDING + "test_retry_eligibility_a_registered_unambiguous_slug_names_the_repository",)),
-    "built-in-status-binding": ("factonio.verification.findings_ledger._same_change", lambda *a: True, (
-        _BINDING + "test_retry_eligibility_only_the_findings_build_or_a_newer_one_fixes_it",)),
+    "built-in-status-binding": ("factonio.verification.findings_ledger.votes_with", lambda *a: True, (
+        _BINDING + "test_retry_eligibility_only_the_findings_build_or_a_newer_one_fixes_it",
+        _BINDING + "test_retry_eligibility_a_built_in_status_is_decided_only_by_reports_bound_as_its_own")),
+    "change-id": ("factonio.verification.rounds.CHANGE_NUMBER_KEYS", ("pr_number",), (
+        _BINDING + "test_retry_eligibility_a_report_numbering_another_change_by_change_id_qualifies_nothing",)),
+    "advisory-head": ("factonio.verification.findings_ledger._entry_source", lambda s: True, (
+        _BINDING + "test_retry_eligibility_an_advisory_finding_is_listed_only_under_the_head_its_run_reported",)),
 }
 FAULT = os.environ.get("FACTONIO_RETRY_ELIGIBILITY_FAULT", "").strip()
 if FAULT:  # for this process only: the imported `TestRetryEligibilityBinding` runs under it too

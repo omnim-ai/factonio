@@ -16,9 +16,11 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   specialist's finding (either role) stays ``open`` until the same reviewer, still required, records
   a valid per-id status (`_specialist_status`): an advisory Card, a pass or an invalid report never votes, and nothing
   decides without the shell's `rounds.binder` (landing's required-review decision is `specialist_gate`'s); a built-in
-  finding whose own report that binder binds is decided only by reports it binds to the same numbered Change. A Card
+  finding is decided only by reports that binder binds as it binds the finding's own (`rounds.votes_with`: the same
+  numbered Change; a recorded finding it binds to nothing, by none). A Card
   whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence; a stamped
-  Card that does not list it decides nothing, so an earlier resolution stands. An unstamped (legacy) ``pass`` without
+  Card that does not list it decides nothing, so an earlier resolution stands, and any stamped claim without
+  evidence or a known status is no vote. An unstamped (legacy) ``pass`` without
   a status, or legacy ``fixed`` status, fixes every finding but an **advisory** (`is_advisory`), which only that
   evidenced ``fixed`` status fixes: a pass is never itself a fix. Only a Card that saw the finding's own run decides,
   by the run and head its header recorded when it read the finding (`prior_sources_stamp`; an older Card: inferred,
@@ -54,7 +56,7 @@ from ..foundation.vocabulary import (
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
-    deferred_kinds, explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
+    deferred_kinds, explicit_verify_verdict, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
 from .review_correction import (
@@ -63,9 +65,10 @@ from .review_correction import (
 from .rounds import (  # the prior-finding stamps live beside the rounds they bind (re-exported here)
     FINDING_ID_PATTERN, LANE_OF_PHASE, FINDING_KINDS as FINDING_KINDS, FINDING_STATUSES as FINDING_STATUSES,
     PRIOR_FINDINGS_LABEL as PRIOR_FINDINGS_LABEL, SEVERITIES as SEVERITIES, board_order, bound_prior_status,
-    full_sha as _full_sha, parse_prior_findings_stamp as parse_prior_findings_stamp,
+    card_target_head as card_target_head, full_sha as _full_sha, parse_prior_findings_stamp as parse_prior_findings_stamp,
     parse_prior_sources_stamp as parse_prior_sources_stamp, prior_findings_stamp as prior_findings_stamp,
     prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds, INVALID, card_prior_stamps,
+    valid_prior_status, votes_with,
 )
 
 LEDGER_HEADING = "## Findings Ledger"
@@ -95,7 +98,6 @@ GROUP_HISTORY = "History: a reported id its Card's selected run does not record 
 NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or CLI flag that the Specification does "
                           "not ask for.")
 _COMPLETED_STATUSES = ("done", "archived")
-_EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
 _INERT_ESCAPES_RE = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 _NEW_OR_PRIOR = "(new, or a prior finding reported open)"
 _ADVISORY_STAMP = ("code", "non-blocking")
@@ -155,18 +157,6 @@ def _verdict_run(runs: Any) -> tuple[Optional[str], Optional[dict[str, Any]], li
     return None, None, listed
 
 
-def card_target_head(body: Any) -> Optional[str]:
-    """The full head SHA a Verify Card was created to verify: its header's ``- Local branch target:`` head, else its
-    one ``- Expected HEAD SHA:`` stamp; missing, malformed or conflicting stamps -> ``None``."""
-    local = local_target_from_body(body)
-    if local is not None:
-        return _full_sha(local["head_sha"])
-    values = {line.strip()[len(_EXPECTED_HEAD_LABEL):].strip() for line in card_header_block(body).splitlines()
-              if line.strip().startswith(_EXPECTED_HEAD_LABEL)}
-    value = values.pop() if len(values) == 1 else ""
-    return _full_sha(value[1:-1]) if value[:1] == value[-1:] == "`" else None
-
-
 def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any], rounds: Mapping[str, int]
               ) -> list[dict[str, Any]]:
     out = []
@@ -211,26 +201,19 @@ def _decides_after(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> boo
         and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"])
 
 
-def _evidenced_fix(meta: Mapping[str, Any], finding_id: str) -> bool:
-    """Exactly one ``prior_findings`` item lists ``finding_id``, ``fixed`` with non-blank evidence."""
-    mine = [i for i in _prior_items(meta) if i.get("id") == finding_id]
-    return len(mine) == 1 and mine[0].get("status") == "fixed" and _nonblank(mine[0].get("evidence"))
-
-
 def _member_decision(finding_id: str, verdict: Mapping[str, Any], advisory: bool) -> Optional[str]:
-    """One Verdict's word on a finding: ``open``, ``fixed`` or ``None`` (it decides nothing)."""
+    """One Verdict's word on a finding: ``open``, ``fixed`` or ``None`` (it decides nothing). A stamped Card votes only
+    by its one valid status (`rounds.valid_prior_status`): a missing, unknown or unevidenced claim is no vote."""
+    prior, valid = verdict["prior"], valid_prior_status(verdict["meta"], finding_id)
+    if prior is not None:  # an evidenced open reopens whatever the stamp lists; a fix needs the id listed
+        return "open" if valid == "open" else None if prior is INVALID or finding_id not in prior else valid
     mark = _prior_mark(verdict["meta"], finding_id)
-    prior = verdict["prior"]
     if mark == "open":
         return "open"
-    if prior is None:  # an unstamped legacy Card: a pass closes all but an advisory; a fixed mark closes all
-        if mark is None:  # but an advisory, which needs the evidenced fix a stamped Card needs
-            return "open" if verdict["verdict"] != "pass" else None if advisory else "fixed"
-        if not advisory:
-            return "fixed"
-    elif prior is INVALID or finding_id not in prior:
-        return None
-    return "fixed" if _evidenced_fix(verdict["meta"], finding_id) else "open"
+    if mark is None:  # an unstamped legacy Card: a pass closes all but an advisory
+        return "open" if verdict["verdict"] != "pass" else None if advisory else "fixed"
+    # a legacy fixed mark closes all but an advisory, which needs the evidenced fix a stamped Card needs
+    return "fixed" if not advisory or valid == "fixed" else "open"
 
 
 def _outcome(finding_id: str, deciding: Sequence[Mapping[str, Any]], advisory: bool) -> Optional[str]:
@@ -258,15 +241,11 @@ def _seen(report: Mapping[str, Any], source: Mapping[str, Any], finding_id: str
                             lambda run: source["target"] or _full_sha(parse_json_dict(run.get("metadata")).get("head_sha")))
 
 
-def _change(bind: Optional[Callable[..., Any]], verdict: Mapping[str, Any], ordinal: int = 0) -> Any:
-    """The numbered Change ``bind`` (`rounds.binder`, ``origin``: a round of any Build of the Unit) binds Verdict
-    ``verdict``'s report to (a specialist's as either role), else ``None``."""
+def _binding(bind: Optional[Callable[..., Any]], verdict: Mapping[str, Any], ordinal: int = 0) -> tuple[Any, Any]:
+    """``(the numbered Change, None)`` ``bind`` (`rounds.binder`, ``origin``: a round of any Build of the Unit) binds
+    Verdict ``verdict``'s report to (a specialist's as either role), else ``(None, why)`` (no ``bind``: ``None``)."""
     lane = None if verdict["lane"].startswith("specialist:") else verdict["lane"]
-    return bind(verdict["card_id"], lane, verdict["run"], ordinal, origin=True, required=False)[0] if bind else None
-
-
-def _same_change(change: Any, origin: Any) -> bool:
-    return change is not None and origin is not None and tuple(change)[:4] == tuple(origin)[:4]
+    return bind(verdict["card_id"], lane, verdict["run"], ordinal, origin=True, required=False) if bind else (None, None)
 
 
 def _latest_status(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
@@ -288,13 +267,13 @@ def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequenc
                    bind: Optional[Callable[..., Any]] = None) -> str:
     """`_latest_status` of a built-in finding: a decider votes together with every completed lane of its panel (even
     one created before ``source``'s Card) that saw the selected run (`_seen`); a ``fixed`` outcome beside a member that
-    saw another run decides nothing. When ``bind`` binds ``source``'s own report to a numbered Change, only a report it
-    binds to that same Change votes (`_change`): an invalid one (another Change, a crashed or superseded run, an
-    unlinked Card) neither fixes nor reopens it."""
-    origin = _change(bind, source)
+    saw another run decides nothing. With ``bind``, only a report it binds as it binds ``source``'s own votes
+    (`rounds.votes_with`): an invalid one (another Change, a crashed or superseded run, an unlinked Card) neither fixes nor
+    reopens it, and a finding whose own report binds to no Change is decided by nothing (it stays as recorded)."""
+    origin = _binding(bind, source)
 
     def bound(v: Mapping[str, Any]) -> bool:
-        return _seen(v, source, finding_id)[0] == "bound" and (origin is None or _same_change(_change(bind, v), origin))
+        return _seen(v, source, finding_id)[0] == "bound" and (bind is None or votes_with(_binding(bind, v), origin))
 
     def decide(decider: Mapping[str, Any]) -> tuple[Optional[str], Sequence[Mapping[str, Any]]]:
         deciding = [v for v in verdicts if v["completed"] and v["lane"] == decider["lane"]
@@ -311,7 +290,7 @@ def _specialist_status(finding_id: str, ordinal: int, source: Mapping[str, Any],
     the same reviewer, still required: a later completed Card of its lane that ``bind`` (`rounds.binder`) binds, like
     the finding's own report, to a round of the same numbered Change (`bound_prior_status`, its stamps naming the
     finding's run). An advisory Card, a pass alone or an invalid report votes in neither direction."""
-    origin = _change(bind, source, ordinal)
+    origin = _binding(bind, source, ordinal)[0]
     if bind is None or origin is None:
         return "open"
 
@@ -329,8 +308,11 @@ def _preview(text: str, finding_id: str) -> str:
     return f"{text[:MAX_TEXT_CHARS]} [truncated: {finding_id}]" if len(text) > MAX_TEXT_CHARS else text
 
 
-def _kind(item: Any) -> str:
-    return item["kind"] if isinstance(item, Mapping) and item.get("kind") in FINDING_KINDS else "code"
+def _kind(lane: str, item: Any) -> str:
+    """A finding's kind: a built-in lane's (a receipt's) recorded one, else ``code``; a specialist's is always ``code``
+    (its findings are text: a recorded structure never routes one as scenario or verification work)."""
+    return item["kind"] if not lane.startswith("specialist:") and isinstance(item, Mapping) \
+        and item.get("kind") in FINDING_KINDS else "code"
 
 
 def _full_rule(item: Any, hidden: Optional[Collection[str]] = ()) -> str:
@@ -394,7 +376,7 @@ def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], he
     hidden = hidden_names(item, restricted_names)
     rule = _full_rule(item, hidden)
     fields = {**_fields(lane, item, hidden), **({"shared cause with": ", ".join(shared)} if shared else {})}
-    return {"id": finding_id, "lane": lane, "round": round_no, "head_sha": head_sha, "kind": _kind(item),
+    return {"id": finding_id, "lane": lane, "round": round_no, "head_sha": head_sha, "kind": _kind(lane, item),
             "severity": recorded_severity(item) if lane in VERIFY_LANES else "non-blocking" if advisory else "blocking",
             "rule": _preview(rule, finding_id), "status": status, "source": dict(source),
             "details": {k: _preview(v, finding_id) for k, v in fields.items() if not k.startswith("repro_detail")},
@@ -557,11 +539,20 @@ def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit:
     """
     runs, cards, numbers = _unit_rounds(tasks, runs_by_task, unit, advisory=True)
     verdicts = _verdicts(cards, runs, numbers)
-    entries = [e for source in verdicts if not source["advisory"] or source["verdict"] == "reject"
+    entries = [e for source in verdicts if _entry_source(source)
                for e in _card_entries(source, verdicts, numbers, restricted_names, bind)]
     entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, numbers, restricted_names)
     return {"unit": unit, "entries": entries,
             "history": [h for source in verdicts for h in _history(source, verdicts, restricted_names)]}
+
+
+def _entry_source(source: Mapping[str, Any]) -> bool:
+    """Are ``source``'s findings ledger entries? Every required lane's Verdict; an advisory specialist's ``reject``
+    only when its run reported a full head its Card's target does not contradict, the head its entries name (else
+    it is omitted: never shown under a head it did not report)."""
+    reported = _full_sha(source["meta"].get("head_sha"))
+    return not source["advisory"] or (source["verdict"] == "reject" and reported is not None
+                                      and source["target"] in (None, reported))
 
 
 def unit_builds(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
@@ -971,7 +962,7 @@ VERIFICATION_FIX = "verification_fix"
 
 def _non_code_findings(verdicts: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], str]]:
     return [(v, f"{v['card_id']}#{n}") for v in verdicts for n, item in enumerate(_findings(v["meta"]), start=1)
-            if _kind(item) != "code"]
+            if _kind(v["lane"], item) != "code"]
 
 
 def non_code_recurrences(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[str]:
