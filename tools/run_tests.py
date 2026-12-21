@@ -75,6 +75,7 @@ _EXPAND_MODULES: frozenset[str] = frozenset({
     "tests.test_watchdog_metrics_api",
     "tests.test_absorbed_stack",
     "tests.test_absorbed_stack_readback",
+    "tests.test_absorbed_publication",
 })
 # shortcut: listed and timed before PR #624 adds the module, so main's plan applies to #624's merge ref;
 # drop this set (keep the _EXPAND_MODULES entry) once tests/test_absorbed_stack.py lands on main.

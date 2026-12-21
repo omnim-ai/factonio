@@ -113,20 +113,20 @@ def _published_locator(row: Mapping[str, Any], full_repo: str, head_branch: str)
 
 def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: str) -> dict[int, tuple[str, str]]:
     """``{Change number: (Workstream, newest Build Card id or "")}`` of every tracked Change of the registered
-    ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a published row (a locator only:
-    the forge proves the merge). A Change is dropped unless every ownership record of it (every Build Card, with a
-    Workstream or none, and every active publication row naming or locating it, `absorption.names_change`, whatever
-    base it recorded) is scoped to one known Workstream, and unless all their identity evidence agrees (`absorption.identity_refusal`): read raw,
-    never deduplicated."""
+    ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a published row of a Workstream
+    with a worker Card of any phase (a locator only: the forge proves the merge; the Card proves only that the
+    Workstream exists and claims nothing). A Change is dropped unless every ownership record of it (every Build Card,
+    with a Workstream or none, and every active publication row naming or locating it, `absorption.names_change`,
+    whatever base it recorded) is scoped to one known Workstream, and unless all their identity evidence agrees
+    (`absorption.identity_refusal`): read raw, never deduplicated."""
     full_repo = str(entry["repo"])
-    builds, runs = worker_builds()
+    builds, runs, workstreams = worker_builds()
     cards = [(b, r, _build_change(b, r)) for b in builds for r in [list(runs.get(b["id"]) or [])]]
     publications = _publications(entry)
     found: dict[int, dict[str, str]] = {}
     for build, _runs, change in cards:
         if change is not None and change[0].lower() == full_repo.lower() and change[2] == head_branch:
             found.setdefault(change[1], {})[task_workstream(build)] = str(build["id"])
-    workstreams = {task_workstream(b) for b in builds}
     for row in publications:
         number, row_ws = _published_locator(row, full_repo, head_branch), str(row["workstream"] or "").strip()
         if number is not None and row_ws in workstreams:
