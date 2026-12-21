@@ -913,7 +913,7 @@ class TestStackParentRetry1(unittest.TestCase):
                     self.assertEqual(response.status_code, 200, response.text)
                     cards = response.json()["cards"]
                     self.assertTrue(cards)
-                    self.assertFalse([c for c in cards if "stack_parent" in c], params)
+                    self.assertFalse([c for c in cards if "stack_parent" in c or "handoffs" in c], params)
                     self.assertNotIn(stamp, response.text)
                 want = "stack_parent" if stamp == "acme/sample#7" else "verify_not_started"
                 self.assertEqual(_stack_reads(client)[0]["kind"], want)  # shape-checked before serving
