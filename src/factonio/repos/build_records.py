@@ -14,11 +14,11 @@ from ..foundation.store_kanban import (
     task_workstream,
 )
 from ..foundation.vocabulary import WORKER_PROFILE, StateUnknown
-from ..trail import query_decisions_in_append_order
+from ..trail import query_decisions_by_name, query_decisions_in_append_order
 from ..verification import rebase_only as sends
 from ..verification.findings_ledger import unit_builds
 from ..verification.panel import card_targets, parse_json_dict, parse_json_object_or_none
-from ..verification.pause import build_handoff, build_target, card_phase
+from ..verification.pause import FORGE_DECISIONS, build_handoff, build_target, card_phase
 
 
 def worker_builds(*, scoped: bool = False
@@ -75,6 +75,19 @@ def newest_handoff(runs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
     return readable_handoffs(done[-1:])[0] if done else {}
 
 
+def handoff_root(runs: list[dict[str, Any]], change_id: Any) -> Optional[str]:
+    """The head a Build's newest completed run itself handed off for Change ``change_id`` (`newest_handoff`,
+    `rebase_only.root_head`): the root of its send history."""
+    return sends.root_head(newest_handoff(runs), change_id)
+
+
+def sent_restacks() -> list[dict[str, Any]]:
+    """Every sent ``restack_change`` row Factonio's restack writer recorded (`rebase_only.is_system_restack`), of any
+    Workstream (the owner CLI records them unscoped); never a dry run or a same-named note."""
+    return [r for r in query_decisions_by_name("restack_change") if sends.is_system_restack(r)
+            and r.get("result") in FORGE_DECISIONS["restack_change"] and not r["evidence"].get("dry_run")]
+
+
 def send_history_rows() -> list[dict[str, Any]]:
     """Every row the send history reads (`rebase_only.HISTORY_DECISIONS`, any Workstream), `rebase_only.sequenced` in
     Decision Trail append order; `sqlite3.Error` / `OSError` / ``ValueError`` when the Trail cannot be read."""
@@ -98,8 +111,7 @@ def governing_history(full_repo: str, change_id: Any, live: Optional[str], rows:
         f"the board kanban.db is {status}; the Build of the Change cannot be bound", workstream))
     newest = (unit_builds(tasks, unit) or [{}])[-1]
     card = str(newest.get("id") or "")
-    head = sends.root_head(newest_handoff(list(runs.get(card) or [])), change_id) \
-        if newest.get("status") == "done" else None
+    head = handoff_root(list(runs.get(card) or []), change_id) if newest.get("status") == "done" else None
     identity = {"workstream": workstream, "change_id": change_id, "unit": unit, "build_card_id": card}
     return sends.resolve_sends(identity, head, rows, repos, live)
 

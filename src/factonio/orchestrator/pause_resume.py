@@ -30,14 +30,12 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, RESUME_WORKSTREAM_DECISION, StateUnknown
-from ..repos.build_records import newest_handoff, send_history_rows
+from ..repos.build_records import handoff_root, send_history_rows, sent_restacks
 from ..trail import query_decisions_by_name, query_decisions_in_append_order
 from ..trail.pause import require_writable
 from ..trail.store import iso, store_errors
 from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug
-from ..verification.rebase_only import is_system_restack, root_head
 from ..verification.pause import (
-    FORGE_DECISIONS,
     HOLD_RELEASED_RESULT,
     NO_LONGER_DUE,
     RESUMING_RESULT,
@@ -122,14 +120,13 @@ def live_head(target: Mapping[str, Any], workstream_repo: str) -> Optional[str]:
 
 
 def _build_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: str) -> dict[str, Any]:
-    """One Build's target (structured handoff facts first, `build_target`), the head it recorded and the head its
-    newest completed run itself handed off (``root_head``: the send history's root, `rebase_only.root_head`)."""
+    """One Build's target (structured handoff facts first, `build_target`), its recorded head and `handoff_root`."""
     pr, local = card_targets(dict(task), runs)
     target = build_target(pr, local, build_handoff([parse_json_dict(r.get("metadata")) for r in runs]))
     return {"card_id": str(task["id"]), "branch": target["branch"], "pr_number": target["pr_number"],
             "base_branch": target["base_branch"], "repo": _canonical_repo(target["repo"], repo),
             "unit": parse_unit_slug(task.get("body")), "completed_at": _epoch_iso(task.get("completed_at")) or "",
-            "recorded_head": target["head_sha"], "root_head": root_head(newest_handoff(runs), target["pr_number"])}
+            "recorded_head": target["head_sha"], "root_head": handoff_root(runs, target["pr_number"])}
 
 
 def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -163,19 +160,8 @@ def _landed(repo: str) -> list[dict[str, Any]]:
 
 
 def _restacks(repo: str) -> list[dict[str, Any]]:
-    """Every sent restack Factonio's restack writer recorded (`rebase_only.is_system_restack`), of any Workstream (the
-    owner CLI records them unscoped); a Build matches its own by repository and target (`recorded_head`). A
-    same-named note never moves a head."""
-    rows = [r for r in query_decisions_by_name("restack_change") if is_system_restack(r)
-            and r.get("result") in FORGE_DECISIONS["restack_change"] and not _evidence(r).get("dry_run")]
-    return [_change_fact(r, repo, _evidence(r).get("new_head_sha")) for r in rows]
-
-
-def _sends(repo: str) -> list[dict[str, Any]]:
-    """The send history rows (`build_records.send_history_rows`) with each one's canonical ``repo``, every writer
-    field kept (`pause.send_history`)."""
-    return [{**r, "repo": _canonical_repo(_evidence(r).get("repo") or r.get("repo_slug"), repo)}
-            for r in send_history_rows()]
+    """Every `sent_restacks` row as a target fact; a Build matches its own by repository and target (`recorded_head`)."""
+    return [_change_fact(r, repo, _evidence(r).get("new_head_sha")) for r in sent_restacks()]
 
 
 def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:
@@ -221,8 +207,9 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
     with store_errors(workstream):
         repo = repo_slug(workstream)
         facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
-        facts.update(landed=_landed(repo), restacks=_restacks(repo), sends=_sends(repo),
-                     mv_results=_mv_results(workstream, repo))
+        facts.update(landed=_landed(repo), restacks=_restacks(repo), mv_results=_mv_results(workstream, repo),
+                     sends=[{**r, "repo": _canonical_repo(_evidence(r).get("repo") or r.get("repo_slug"), repo)}
+                            for r in send_history_rows()])  # every writer field kept (`pause.send_history`)
     facts["pending_decisions"] = _pending_decisions(workstream, board)
     facts["builds"] = _builds(conn, tasks, repo, facts)
     return facts
