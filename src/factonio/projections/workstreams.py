@@ -51,7 +51,7 @@ from . import actions as actions, ci_freshness, dependencies, framing, intervent
 from . import unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
-from .workstream_reads import load_retry_inputs, load_runs as _runs, start_whys as _start_whys
+from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, start_whys as _start_whys
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -740,9 +740,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
     humans = ledger.human_counts_on(tconn, names)
-    metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
-    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws].get("repo"), policies)
-                                                    for ws in names}, {ws: metas[ws].get("mode") for ws in names})
+    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
+        ws) or {}, policies) for ws in names})
     out = {}
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -761,12 +760,11 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     return out
 
 
-def _retry_repo(registry: Mapping[str, Any], repo: Any, policies: dict[str, Policy]
-                ) -> tuple[Optional[dict[str, Any]], Optional[int]]:
-    """The workstream repository's registry entry (with its ``slug``) and Retry limit, as the Build guard reads them."""
-    slug = _policy(registry, repo, policies)[2]
+def _retry_repo(registry: Mapping[str, Any], meta: Mapping[str, Any], policies: dict[str, Policy]) -> RetryRepo:
+    """The workstream repository's registry entry (with its ``slug``), Retry limit and mode, as the Build guard reads."""
+    slug = _policy(registry, meta.get("repo"), policies)[2]
     entry = dict(registry[slug], slug=slug) if slug is not None else None
-    return entry, config.resolve_repo_max_retries(entry)
+    return entry, config.resolve_repo_max_retries(entry), meta.get("mode")
 
 
 def _registry() -> Mapping[str, Any]:
