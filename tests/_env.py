@@ -224,10 +224,12 @@ def worker_origin(kind: str) -> Iterator[None]:
 
 
 def served_runs(cards: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """Each card's served target (``pr``) and ``verdict`` as its completed run's metadata; a required specialist
-    (``required_reviewer``) records its full result. Cards implying nothing have no run."""
+    """Each started card's served target (``pr``) and ``verdict`` as its completed run's metadata; a required specialist
+    (``required_reviewer``) records its full result. Unstarted cards and cards implying nothing have no run."""
     out = {}
     for card in cards:
+        if card.get("status") in ("todo", "ready", "triage"):
+            continue
         pr = card.get("pr") or {}
         meta = {"repo": pr.get("repo"), "pr_number": pr.get("number"), "head_sha": pr.get("head_sha"),
                 "verdict": card.get("verdict")}

@@ -348,47 +348,19 @@ def change_key(unit_key: str) -> str:
     return unit_key.split(STAMP_SEP, 1)[0]
 
 
-def _joins_stamp(card: Card, own: str, base: str, merged: Sequence[Any], newest: Optional[tuple[Any, ...]]) -> bool:
-    """Does ``card`` (its own key ``base``) take its stamp's key ``own``: already on that Change, or a targetless,
-    unlinked card (``card:``) created after every card of that Change (``newest``: their newest `chrono_key`) whose
-    own trusted ``repo_stamp`` names that PR's Repository (`_accept_inherited_key`)."""
-    if base == own:
-        return True
-    repo = str(card.get("repo_stamp") or "").strip().lower()
-    return base.startswith("card:") and own.startswith("pr:") and bool(repo) and own[3:].rpartition("#")[0] == repo \
-        and newest is not None and chrono_key(card) > newest and _accept_inherited_key(card, own, merged)
-
-
-def _stamp_key(group: Sequence[Card], base: Mapping[int, str]) -> Optional[str]:
-    """A stamp's own key: the Change key of its newest Card naming one, else its first Build's ``card:`` key."""
-    changes = [base[id(c)] for c in group if base[id(c)].startswith(("pr:", "local:"))]
-    return changes[-1] if changes else next((base[id(c)] for c in group if base[id(c)].startswith("card:")), None)
-
-
 def unit_keys(cards: Sequence[Card], cards_by_id: Mapping[str, Card], *, merged_prs: Iterable[Any] = ()
               ) -> dict[int, str]:
-    """Each card's delivery unit key (by ``id(card)``): `card_unit_key`, except per Workstream Unit stamp (in board
-    order) a targetless, unlinked card stamped for its PR's Repository joins its stamp's Change (`_stamp_key`,
-    `_joins_stamp`), so a follow-up Build without a target or parent keeps the stamp's history; and a second stamp
-    on a Change an earlier stamp holds keys as ``<change>~<slug>`` (independent histories on one Change)."""
+    """Each card's delivery unit key (by ``id(card)``): `card_unit_key`, except that a Workstream Unit stamp's
+    delivery cards on a Change an earlier stamp (board order) already holds key as ``<change>~<slug>``: independent
+    histories and Retry-limit steps on one Change."""
     merged = tuple(merged_prs) if merged_prs else ()
-    base = {id(c): card_unit_key(c, cards_by_id, merged_prs=merged) for c in cards}
-    by_slug: dict[str, list[Card]] = {}
+    keys = {id(c): card_unit_key(c, cards_by_id, merged_prs=merged) for c in cards}
+    holders: dict[str, str] = {}
     for card in sorted(cards, key=chrono_key):
-        if (slug := unit_slug(card)) and norm_phase(card) in UNIT_PHASES:
-            by_slug.setdefault(slug, []).append(card)
-    newest: dict[str, tuple[Any, ...]] = {}
-    for card in cards:
-        newest[base[id(card)]] = max(newest.get(base[id(card)], chrono_key(card)), chrono_key(card))
-    keys, holders = dict(base), dict[str, str]()
-    for slug, group in by_slug.items():
-        own = _stamp_key(group, base)
-        if own is None:
-            continue
-        key = own if holders.setdefault(own, slug) == slug else f"{own}{STAMP_SEP}{slug}"
-        for card in group:
-            if _joins_stamp(card, own, base[id(card)], merged, newest.get(own)):
-                keys[id(card)] = key
+        slug, key = unit_slug(card), keys[id(card)]
+        if slug and norm_phase(card) in UNIT_PHASES and key.startswith(("pr:", "local:")) \
+                and holders.setdefault(key, slug) != slug:
+            keys[id(card)] = f"{key}{STAMP_SEP}{slug}"
     return keys
 
 

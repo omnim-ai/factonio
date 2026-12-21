@@ -76,16 +76,16 @@ class TestRoundChargeReadersAgree(unittest.TestCase):
             units = _card_units()
             self.assertNotIn("u1", units)  # unknown: no retries_remaining=1, no budget_exhausted=false
 
-    def test_a_targetless_follow_up_with_the_same_stamp_is_round_two_of_that_unit(self):
+    def test_a_targetless_follow_up_with_the_same_stamp_reserves_that_units_one_retry(self):
         with isolated_hermes_home() as home:
             _register(home, max_retries=3)
             stamped = f"- Repository: `{REPO}`\n"  # a targetless, unlinked repair stamped for the Change's Repository
             _seed([card("t_b1", "build", 0), linked("t_v1", "code", 1, ["t_b1"]),
                    card("t_b2", "build", 10, status="ready", header=stamped)],
                   {"t_b1": [built()], "t_v1": [run("reject", **{"repo": REPO, "pr_number": 1, "head_sha": SHA1})]})
-            [unit] = _units()
-            summary = unit["retry_summary"]
-            self.assertEqual((summary["rounds"], summary["used"], summary["limit"]), (["fail", "pending"], 1, 3))
+            repair = {u["title"]: u for u in _units()}["t_b2"]
+            self.assertEqual((repair["retry_summary"]["used"], repair["retry_summary"]["limit"]), (1, 3))
+            self.assertEqual((_card_units()["u1"]["retries"], _card_units()["u1"]["card_count"]), (1, 2))  # one reservation
 
     def test_two_unit_stamps_on_one_change_keep_independent_histories(self):
         with isolated_hermes_home() as home:

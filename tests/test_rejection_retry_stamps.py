@@ -59,6 +59,7 @@ class _Rule(_Base):
     REPO: str
     UNIT: str
     HEAD: str
+    PENDING_REASON: str  # the own pending Build's charge sentence (`workstream_actions.retry_reason`)
     store: Any  # the `kanban.db` path
 
     def start(self) -> None:
@@ -118,7 +119,8 @@ class _Rule(_Base):
                         continue
                     assert sign is not None
                     self.assertEqual((state, count, sign["pins"]), (HANDLED, 0, pins))
-                    self.assertIn("Retry", sign["disabled_reason"])
+                    self.assertEqual(sign["disabled_reason"],
+                                     self.PENDING_REASON.format("running" if status == "running" else "queued"))
 
     def _archive(self, body: str, meta: Optional[dict[str, Any]] = None) -> None:
         self.start()
@@ -144,6 +146,7 @@ class _Rule(_Base):
 class TestReviewRejectionStampRule(_Rule, fresh._PanelBoard):
     KIND, SIGN, WS, REPO, UNIT, HEAD = ("review_rejection", "countersign", fresh.WS, fresh.REPO, fresh.UNIT,
                                         fresh.HEAD)
+    PENDING_REASON = "Retry 1 of 5 is {}"  # its round's Build was rejected: the first charged repair
 
     def setUp(self) -> None:
         super().setUp()
@@ -170,6 +173,7 @@ class TestReviewRejectionStampRule(_Rule, fresh._PanelBoard):
 class TestSpecialistRejectionStampRule(_Rule, fresh._SpecialistBoard):
     KIND, SIGN, WS, REPO, UNIT, HEAD = ("specialist_rejection", "countersign_specialists", v2s.WS, v2s.lg.REPO,
                                         fresh.SPECIALIST_UNIT, v2s.SHA)
+    PENDING_REASON = "A follow-up Build is {}"  # the board holds no earlier Build of the Unit: never a charged Retry
 
     def setUp(self) -> None:
         super().setUp()

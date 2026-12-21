@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from functools import cached_property
-from ..metrics.cards import UNKNOWN_BUDGETS as UNKNOWN_BUDGETS
+from ..verification.rounds import UNKNOWN_BUDGETS as UNKNOWN_BUDGETS
 from collections.abc import Mapping, Set as AbstractSet
 from typing import Any, Optional, Sequence
 

@@ -191,7 +191,13 @@ class TestQuickDirectedCore(unittest.TestCase):
                   rejected: bool = False, why: str = "owner why", amended: bool = False,
                   runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         gov = {**ra.governing_decision([decision(D1, choice)], "u1"), "why": why}
-        return ra.retry_allowance(builds, 1, gov, amended, budget=(False, "spent"), runs=runs or {}, mode=mode,
+        builds = [{**b, "created_at": 10 * i} for i, b in enumerate(builds)]
+        cards, runs = list(builds), dict(runs or {})
+        for i, b in enumerate(builds[:-1] if rejected else ()):  # each later Build follows its round's rejection
+            cards.append({"id": f"v_{b['id']}", "phase": "verify-code", "status": "done", "parents": [b["id"]],
+                          "created_at": 10 * i + 1})
+            runs[f"v_{b['id']}"] = [{"outcome": "completed", "metadata": '{"verdict": "reject"}', "ended_at": 10 * i + 2}]
+        return ra.retry_allowance(builds, 1, gov, amended, budget=(False, "spent"), runs=runs, cards=cards, mode=mode,
                                   newest_rejected=rejected)
 
     def test_quick_decision_effect_and_reason_requirement_per_mode(self):
@@ -812,12 +818,14 @@ def _mode(mode: str) -> None:
 
 
 def _reject(build_id: str, verify_id: str, n: int, verdict: str = "reject") -> None:
-    """Complete ``build_id`` and verify its round with a Code Check ``verdict``."""
+    """Complete ``build_id`` and verify its round now with a Code Check ``verdict`` (its run inside the round)."""
+    import time
+
     head = f"{n}" * 40
     _complete(build_id, {"pr_number": 7, "repo": REPO, "head_sha": head})
-    verify = card(verify_id, "code", 10 + n)
-    verify["parents"] = (build_id,)
-    _seed([verify], {verify_id: [run(verdict, [{"rule": "r", "kind": "code", "issue": "again"}], head_sha=head)]})
+    verify = {**card(verify_id, "code", 10 + n), "created_at": int(time.time()), "parents": (build_id,)}
+    _seed([verify], {verify_id: [{**run(verdict, [{"rule": "r", "kind": "code", "issue": "again"}], head_sha=head),
+                                  "ended_at": verify["created_at"]}]})
 
 
 class TestQuickOwnerDirection(unittest.TestCase):

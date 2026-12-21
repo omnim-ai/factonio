@@ -18,7 +18,7 @@ import time
 from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from types import MappingProxyType, ModuleType
+from types import ModuleType
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 from ..config.config import infer_model_vendor
@@ -37,6 +37,7 @@ from ..trail import merge_live_gates, workstream_closure_marks_from_trail
 from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 from ..foundation.validators import is_full_sha
 from ..verification.panel_parts.stamps import card_header_block
+from ..verification.rounds import UNKNOWN_BUDGETS as UNKNOWN_BUDGETS
 from .workstream_closure import workstream_closure
 from ..verification.panel import (
     card_verdict,
@@ -336,7 +337,6 @@ def define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str], memo
 GateTargets = dict[str, list[dict[str, Any]]]
 ClosureInputs = dict[str, dict[str, Any]]
 UnitBudgets = dict[str, Mapping[str, Mapping[str, Any]]]  # workstream -> Build id -> its Unit's retry entry
-UNKNOWN_BUDGETS: Mapping[str, Mapping[str, Any]] = MappingProxyType({})  # unreadable Retry evidence: never zero
 
 
 def _resolve_workstreams(

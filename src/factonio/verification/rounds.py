@@ -15,6 +15,7 @@ import math
 import re
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.vocabulary import (
@@ -229,6 +230,7 @@ def explicit_verify_verdict(runs: Sequence[Mapping[str, Any]]) -> Optional[str]:
 
 TARGET_FIELDS = ("repo", "pr", "branch", "base", "head")
 Target = Mapping[str, Any]  # the `TARGET_FIELDS` a run or receipt recorded (an absent field: not recorded)
+UNKNOWN_BUDGETS: Mapping[str, Mapping[str, Any]] = MappingProxyType({})  # a Build id index of unreadable evidence
 
 
 class ChargeRules(NamedTuple):

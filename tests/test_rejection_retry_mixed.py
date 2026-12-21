@@ -72,7 +72,8 @@ class TestMixedAgeFailingSet(unittest.TestCase):
                             self.assertEqual((items[KEY7]["lane"], items[KEY7]["needs_you"], sign["enabled"],
                                               sign["disabled_reason"], sign["pins"]["verify_card_ids"],
                                               view[0]["needs_you_count"]),
-                                             ("handled", False, False, "Retry 3 of 4 is running",
+                                             ("handled", False, False,
+                                              f"Retry 2 of 3 is {'running' if status == 'running' else 'queued'}",
                                               self.expected_pins(phase, other), 0))
 
     def test_a_same_second_tie_with_the_fresh_rejection_follows_board_order(self):
