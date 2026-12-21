@@ -204,7 +204,8 @@ def request_id(slot: Mapping[str, Any]) -> str:
 
 def validate_facts(kind: Kind, raw: Any) -> dict[str, Any]:
     """Trusted facts gathered by the domain operation: the served inbox ``item_id`` the question is about and that
-    item's ``generation`` (its `GOVERNING` key: a new block/run, attempt, revision or round changes it), ``why``,
+    item's ``generation`` (its request key, `Governing.generation`: a new block/run, attempt, revision or round
+    changes it), ``why``,
     ordered ``evidence`` items ``{label, text}`` and optional ``scope_labels``."""
     facts = _exact(raw, "facts", ("item_id", "generation", "why", "evidence"), ("scope_labels",))
     evidence = facts["evidence"]

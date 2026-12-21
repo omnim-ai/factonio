@@ -26,7 +26,7 @@ UNAVAILABLE = "Decision requests are unavailable because their store could not b
 _UNCHECKED = ("The decision store is unavailable, so this choice could not be checked or recorded now; an earlier "
               "submission of it may already be recorded. Read the request again before choosing.")
 _NOT_FOUND = "No such decision request."
-_TAKEN = "Another open question already asks about this inbox item; it is answered or retired first."
+_TAKEN = "Another open question already asks about this inbox item; answer or retire it first."
 Governing = Mapping[str, core.Governing]  # `projections.inbox.governing` of one global inbox read
 
 
@@ -69,9 +69,9 @@ def propose(slot: Any, facts: Any, proposal: Any) -> tuple[dict[str, Any], bool]
     def existing(conn: sqlite3.Connection) -> Optional[str]:
         everything = store.rows_in(conn)
         seen[:] = [r for r in everything if isinstance(r["evidence"], dict) and r["evidence"].get("request_id") == rid]
-        if any(s.id != rid and s.open and s.evidence["facts"].get("item_id") == trusted["item_id"]
-               for s in _states(everything)):
-            raise core.Invalid("conflict", _TAKEN)  # one inbox item, one question
+        if any(s.id != rid and s.open and (s.evidence["facts"].get("item_id"), s.evidence["facts"].get("generation"))
+               == (trusted["item_id"], trusted["generation"]) for s in _states(everything)):
+            raise core.Invalid("conflict", _TAKEN)  # one served item generation, one question
         state = core.fold(seen, rid)
         return str(state.proposal["id"]) if state is not None and core.same_terms(
             state, trusted["generation"], digest) else None

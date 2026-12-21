@@ -1,8 +1,10 @@
 """Unit 2 request-ledger: versioned decision requests, dispositions, once-only claims, receipts and safe readback
 (``-k snapshot`` scope, scale, detail, redaction and store faults; ``-k lifecycle`` supersession, dispositions,
-counts, races and replay; ``-k boundary`` validation, proposal limits, refusal and replay) over the pure core and the
-domain operations against throwaway Trail stores (never a live profile). No owner effect is reachable: every
-registered effect choice is disabled, and the effect-step protocol is exercised with disposable test doubles."""
+stale retirement, counts, races and replay; ``-k boundary`` validation, proposal limits, refusal, final-input binding
+and replay) over the pure core, the domain operations, real projected inbox items (#642's rejection retirement,
+global and session scope) and the public `/v2` routes, all against throwaway homes and Trail stores (never a live
+profile). No owner effect is reachable: every registered effect choice is disabled, and the effect-step protocol is
+exercised with disposable test doubles."""
 
 from __future__ import annotations
 
@@ -184,6 +186,10 @@ class SnapshotTests(_Home):
         self.assertEqual(detail(b["id"])["state"], "pending")
         # One served item asks one question: another slot cannot also ask about it while that one is open.
         self.assertRefused("conflict", dr.propose, slot(question="third"), facts(item="item-second"), proposal())
+        serve("item-second", "run-2")  # a new generation of that item: the old question is stale, never in the way
+        third, created = dr.propose(slot(question="third"), facts("run-2", item="item-second"), proposal())
+        self.assertTrue(created)
+        self.assertEqual((detail(b["id"])["state"], detail(third["id"])["state"]), ("stale", "pending"))
 
     def test_snapshot_detail_shows_scope_why_answerer_and_separates_recommendation_from_facts(self) -> None:
         plain = detail(ask(facts={"scope_labels": {"unit": "Checkout flow"}})["id"])
