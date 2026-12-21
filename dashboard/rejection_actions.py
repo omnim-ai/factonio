@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import importlib
 import json
-import math
 import sqlite3
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
@@ -60,14 +59,13 @@ def route_options(error: Error) -> dict[str, Any]:
             "dependencies": [Depends(lambda: refuse_worker(error)), Depends(no_query)]}
 
 
-def _finite(text: str) -> float:
-    if not math.isfinite(value := float(text)):
-        raise ValueError("non-finite number")
-    return value
-
-
 def _constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
+
+
+def _strict(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_validators.no_duplicate_keys, parse_constant=_constant,
+                      parse_float=_validators.finite_json_float)
 
 
 def json_body(error: Error) -> Callable[[Request], Awaitable[Any]]:
@@ -76,14 +74,7 @@ def json_body(error: Error) -> Callable[[Request], Awaitable[Any]]:
     value; a repeated object member, ``NaN`` / ``Infinity`` (or a number overflowing to it), malformed JSON or invalid
     UTF-8 is ``422 invalid_request``, never silently resolved before the exact-pin checks."""
     async def strict_json_body(request: Request) -> Any:
-        raw = await request.body()
-        if not raw or not v2_writes.is_json_media_type(request.headers.get("content-type")):
-            return raw or None
-        try:
-            return json.loads(raw.decode("utf-8"), object_pairs_hook=_validators.no_duplicate_keys,
-                              parse_constant=_constant, parse_float=_finite)
-        except (ValueError, RecursionError):
-            raise error(422, "invalid_request", MALFORMED) from None
+        return await v2_writes.read_json_body(request, error, MALFORMED, _strict)
 
     return strict_json_body
 

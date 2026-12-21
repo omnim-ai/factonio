@@ -36,9 +36,17 @@ class DismissalConflict(ValueError):
     """A stale ``version`` (another transition landed first) or an operation the round's state does not allow."""
 
 
-def transition_of(row: Mapping[str, Any]) -> Optional[tuple[str, str, str, Optional[str]]]:
-    """``(round_key, row id, decision, prior_id)`` of a well-formed owner transition row (``actor`` ``human``; a
-    missing or non-text ``prior_id`` is ``None``: the round's first transition), else ``None``."""
+class Transition(NamedTuple):
+    round_key: str
+    id: str
+    decision: str
+    prior: Optional[str]  # the version it follows; ``None``: the round's initial state
+    ts: str
+
+
+def transition_of(row: Mapping[str, Any]) -> Optional[Transition]:
+    """The `Transition` of a well-formed owner transition row (``actor`` ``human``; a missing or non-text
+    ``prior_id`` is ``None``: it follows the initial state), else ``None``."""
     evidence, rid = row.get("evidence"), row.get("id")
     if row.get("decision") not in REJECTION_DISMISSAL_DECISIONS or row.get("actor") != "human" \
             or not isinstance(evidence, Mapping) or not isinstance(rid, str) or not rid.strip():
@@ -46,28 +54,31 @@ def transition_of(row: Mapping[str, Any]) -> Optional[tuple[str, str, str, Optio
     key, prior = evidence.get("round_key"), evidence.get("prior_id")
     if not isinstance(key, str) or not ROUND_KEY_RE.fullmatch(key):
         return None
-    return key, rid, str(row["decision"]), prior if isinstance(prior, str) else None
+    ts = row.get("ts")
+    return Transition(key, rid, str(row["decision"]), prior if isinstance(prior, str) else None,
+                      ts if isinstance(ts, str) else "")
 
 
 def fold(rows: Iterable[Mapping[str, Any]]) -> dict[str, RoundState]:
     """``{round_key: RoundState}`` of each round's current transition, by the causal chain `record_transition`
-    appends under the Trail write lock, never by row order or timestamp: from the untouched round, the transition
-    whose ``prior_id`` names the current version (none for the first) and whose decision the state allows (dismiss
-    an undismissed round, undo a dismissed one), then the next. A row off that chain changes nothing, and the chain
-    stops before a prior two rows name (a fork the locked writer never appends), whatever their order."""
-    chains: dict[str, dict[Optional[str], Optional[tuple[str, str]]]] = {}
-    for row in rows:
-        found = transition_of(row) if isinstance(row, Mapping) else None
-        if found is not None:
-            after, new = chains.setdefault(found[0], {}), (found[1], found[2])
-            after[found[3]] = new if after.get(found[3], new) == new else None
+    appends under the Trail write lock, never by row order: from the untouched round, the first transition (earliest
+    ``ts``, the causal stamp the writer gives each successor; then id) whose ``prior_id`` names the current version
+    (none for the initial state) and whose decision the state allows (dismiss an undismissed round, undo a dismissed
+    one), then the next. First successor wins: a later row following an already-followed version (a duplicate
+    dismissal or Undo, however it was stored) and any row off that chain change nothing, so a consumed version is
+    never current again. The write guard (`record_transition`) and every read share this fold."""
+    after: dict[str, dict[Optional[str], list[Transition]]] = {}
+    found = (transition_of(row) for row in rows if isinstance(row, Mapping))
+    for row in sorted((t for t in found if t is not None), key=lambda t: (t.ts, t.id)):
+        after.setdefault(row.round_key, {}).setdefault(row.prior, []).append(row)
     out: dict[str, RoundState] = {}
-    for key, after in chains.items():
+    for key, successors in after.items():
         state, seen = UNTOUCHED, set[str]()
-        while (step := after.get(None if state.version == INITIAL_VERSION else state.version)) is not None \
-                and step[0] not in seen and (step[1] == DISMISS_DECISION) != state.dismissed:
-            seen.add(step[0])
-            state = RoundState(step[0], step[1] == DISMISS_DECISION)
+        while (step := next((t for t in successors.get(None if state.version == INITIAL_VERSION else state.version, ())
+                             if (t.decision == DISMISS_DECISION) != state.dismissed), None)) is not None \
+                and step.id not in seen:
+            seen.add(step.id)
+            state = RoundState(step.id, step.decision == DISMISS_DECISION)
         if state != UNTOUCHED:
             out[key] = state
     return out
@@ -75,10 +86,10 @@ def fold(rows: Iterable[Mapping[str, Any]]) -> dict[str, RoundState]:
 
 def _current(conn: sqlite3.Connection, workstream: str, round_key: str) -> RoundState:
     col = workstream_column(conn, "decisions")
-    rows = conn.execute(f"SELECT id, actor, decision, evidence_json FROM decisions WHERE {col} = ? "
+    rows = conn.execute(f"SELECT id, ts, actor, decision, evidence_json FROM decisions WHERE {col} = ? "
                         "AND decision IN (?, ?)", (workstream, *REJECTION_DISMISSAL_DECISIONS)).fetchall()
-    return fold({"id": rid, "actor": actor, "decision": decision, "evidence": decode_evidence(raw)}
-                for rid, actor, decision, raw in rows).get(round_key, UNTOUCHED)
+    return fold({"id": rid, "ts": ts, "actor": actor, "decision": decision, "evidence": decode_evidence(raw)}
+                for rid, ts, actor, decision, raw in rows).get(round_key, UNTOUCHED)
 
 
 def record_transition(operation: str, *, workstream: str, repo_slug: Optional[str], round_key: str, version: str,

@@ -271,8 +271,8 @@ def rejection_dismissal_action(*, item_id: str, workstream: str, round_key: str,
     dismiss = operation == "dismiss"
     return action(
         REJECTION_OPERATIONS[operation], "Don't accept this round" if dismiss else "Undo dismissal",
-        ("Moves this rejection to Being handled without accepting it. It grants nothing: the round still blocks "
-         "landing, and no countersign, approval or retry is recorded.") if dismiss else
+        ("Moves this rejection to Being handled without accepting it. It grants nothing: no pass, countersign, "
+         "approval or retry is recorded, so landing still needs a passing review or a countersign.") if dismiss else
         "Returns this rejection to Needs you so you can decide on it again. It grants nothing.",
         f"/v2/inbox/{item_id}/rejection",
         pins={"workstream": workstream, "round_key": round_key, "operation": operation, "version": version},

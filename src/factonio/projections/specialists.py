@@ -218,7 +218,7 @@ def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retire
     if view is None or reason is not None or not sign:
         return view
     dismissed, decline = rejections.dismissal(facts, "specialist_rejection", unit, rejections.specialist_evidence(
-        sign[0]["pins"], decided["review"], rejections.build_attempts(facts, unit)), retired.units.get(key))
+        sign[0]["pins"], decided["review"], rejections.round_binding(facts, unit)))
     if dismissed is not None:
         view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=dismissed) or view
     return {**view, "actions": [*view["actions"], *decline]}

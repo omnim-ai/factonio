@@ -246,8 +246,7 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         if done and reason is None:
             return []
     dismissed, decline = (None, []) if reason is not None else \
-        rejections.dismissal(facts, "review_rejection", unit, rejections.review_evidence(target, facts, unit),
-                             retired.units.get(str(unit["key"])))
+        rejections.dismissal(facts, "review_rejection", unit, rejections.review_evidence(target, facts, unit))
     return [actions.countersign_action(
         repo=slug, change_id=target["change_id"], expected_head_sha=target["head_sha"],
         verify_card_ids=target["verify_card_ids"], panel_id=target["panel_id"], workstream=facts.workstream,

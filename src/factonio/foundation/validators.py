@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -23,6 +24,15 @@ def no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(fields) != len(pairs):
         raise ValueError("duplicate JSON key")
     return fields
+
+
+def finite_json_float(text: str, error: type[Exception] = ValueError) -> float:
+    """A JSON number's float (a `json` ``parse_float`` hook) unless it overflows to a non-finite one (``1e999``):
+    then ``error``, so no strict decoder lets ``inf`` through."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise error("non-finite number")
+    return value
 
 
 _HOLD_DEPTH_LIMIT = 8

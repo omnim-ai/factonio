@@ -126,7 +126,7 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
     "publish_change": _PUBLISH_FIELDS,
     "publish_pr": {"pr_number": _pub_pr_number, **_PUBLISH_FIELDS},
     # The owner's dismissal / undo of one rejected round: its opaque round key and the prior transition it follows
-    # (`trail.rejection_dismissal.fold` reads that causal chain, never timestamps).
+    # (`trail.rejection_dismissal.fold` reads that causal chain; ``ts`` only picks the first of duplicate successors).
     **{name: {"round_key": _pub_id, "prior_id": _pub_id} for name in REJECTION_DISMISSAL_DECISIONS},
 }
 

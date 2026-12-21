@@ -277,17 +277,18 @@ contract: every label, state, eligibility and change notification a `/v2` client
   roster index per `trail.db` revision). Its pure core adds served labels,
   tones and the pinned `countersign_specialists` / `revoke_countersign` actions. `GET /status` advertises
   `specialist_reviewers`.
-- `rejections.py` keys one current `review_rejection` / `specialist_rejection` round by its logical Unit (trusted
-  stamp and Repository) and exact settled result: Change, head, panel or roster round, and the Verdict and attempt of
-  every governing Card. Those are the Build heading the round, the failing Cards and panel lanes, or every required or
-  failing specialist Card, read with its review in any Workstream. An advisory reviewer's progress never governs. It
+- `rejections.py` keys one current `review_rejection` / `specialist_rejection` round by one Verify round. The key
+  holds the Change, head and panel or roster round. It holds the stamped Build and Verify Cards of the rejecting round
+  and of every newer round on that Change, from any Unit. An older round never counts. It also holds the Verdict and attempt
+  of every governing Card: the round's Build, the failing Cards and panel lanes, or every required or failing
+  specialist Card, read with its review in any Workstream. An advisory reviewer's progress never governs. It
   serves that round's `dismiss_rejection` / `undo_rejection_dismissal`, but none on a Done Workstream or for a round
   whose governing attempt it cannot read, which stays actionable. `POST /v2/inbox/{item_id}/rejection`
   (`dashboard/rejection_actions.py`) refuses a worker, then any query parameter, then a repeated JSON member or
   `NaN` / `Infinity`. `trail/rejection_dismissal.record_transition` then appends one reserved human row, filed under
-  the Unit and the rejected Change's Repository. It writes only if, under the `trail.db` write lock, the round's
-  current transition (its `prior_id` chain, never timestamps) is unchanged and a fresh re-read still serves that exact
-  action. Each row is stamped after its predecessor, so the newest-first Trail shows that order. A retry or
+  the Unit and the rejected Change's Repository. In the `prior_id` chain only the first successor of a version counts.
+  It writes only if, under the `trail.db` write lock, that current transition is unchanged and a fresh re-read still
+  serves that exact action. Each row is stamped after its predecessor, so the newest-first Trail shows that order. A retry or
   replacement conflicts with no write, and unreadable governing state is `503`. A dismissal moves the Inbox item only,
   and no gate reads it.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never

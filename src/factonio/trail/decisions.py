@@ -227,8 +227,7 @@ def _evidence_json(plain: Any) -> str:
 
 
 def _late_values(values: tuple[Any, ...], fields: Mapping[str, Any]) -> tuple[Any, ...]:
-    """``values`` with the ``repo_slug`` and ``evidence`` a `log_decision_once` ``late`` decided, its ``ts`` no earlier
-    than a given ``not_before`` (same `iso` form: a causal successor never sorts before its predecessor)."""
+    """``values`` with a `log_decision_once` ``late``'s ``repo_slug`` / ``evidence``, ``ts`` at least its ``not_before``."""
     return (values[0], max(values[1], str(fields.get("not_before") or values[1])), values[2],
             _public(resolve_repo_slug(fields.get("repo_slug"))), *values[4:9],
             _evidence_json(_decision_evidence(fields.get("evidence"))), *values[10:])
@@ -852,9 +851,8 @@ def _newest_repo_slugs(rows: Optional[Iterable[Any]], fail_closed: bool) -> dict
 
 
 # Every panel / design / publish / merge decision the workstream summary reads: the exact `spawn_verify` /
-# `verify_panel_consensus` / `countersign_rejection` / rejection dismissal names, merged `land_change` (or historical
-# `merge_pr`) rows, published `publish_change` (or historical `publish_pr`) rows, plus a case-insensitive ``design``
-# superset of the design approval / revision names (consumers re-filter).
+# `verify_panel_consensus` / `countersign_rejection` / rejection dismissal names, merged `land_change` / `merge_pr` and
+# published `publish_change` / `publish_pr` rows, plus a case-insensitive ``design`` superset (consumers re-filter).
 # ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "

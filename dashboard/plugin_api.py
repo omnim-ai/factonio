@@ -638,13 +638,7 @@ async def _v2_json_body(request: Request) -> Any:
     """The request body parsed inside the `/v2` error boundary: ``None`` when empty, the raw bytes when it is not
     declared JSON (then rejected as not an object), else the JSON value; malformed JSON or invalid UTF-8 is a
     ``422 invalid_request`` envelope (never FastAPI's list-shaped 422 or a 400)."""
-    raw = await request.body()
-    if not raw or not _v2_writes.is_json_media_type(request.headers.get("content-type")):
-        return raw or None
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError):
-        raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
+    return await _v2_writes.read_json_body(request, _v2_error, "Request body must be valid UTF-8 JSON.")
 
 
 @router.post("/v2/trail/decisions", status_code=201)

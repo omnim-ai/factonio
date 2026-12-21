@@ -304,10 +304,10 @@ describe('Work tab: gates', () => {
     const REJ = 'review_rejection-00000000000000aa'
     const pins = (operation: string, version: string) => ({ workstream: WS, round_key: `rk_${'a'.repeat(32)}`, operation, version })
     const decline = (kind: string, label: string, operation: string, version: string) => action({ kind, label, endpoint: `/v2/inbox/${REJ}/rejection`, pins: pins(operation, version), confirmation: 'confirm',
-      consequence_label: 'It grants nothing: the round still blocks landing.' })
+      consequence_label: 'It grants nothing: no pass, countersign, approval or retry is recorded.' })
     const sign = (over: Rec = {}) => action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign', confirmation: 'confirm', inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }], ...over })
     const rejected = item({ id: REJ, kind: 'review_rejection', title: 'Unit 7 rejected', unit_key: 'pr:47', actions: [sign(), decline('dismiss_rejection', "Don't accept this round", 'dismiss', 'initial')] })
-    const reason = 'You did not accept this round; it still blocks landing. Undo the dismissal to decide again'
+    const reason = 'You did not accept this round; that grants nothing, so landing still needs a passing review or a countersign. Undo the dismissal to decide again'
     const dismissed = { ...rejected, needs_you: false, lane: 'handled', lane_reason: `${reason}.`, sentence: `${reason}.`,
       actions: [sign({ enabled: false, disabled_reason: reason }), decline('undo_rejection_dismissal', 'Undo dismissal', 'undo', 'd_000000000001')] }
     let refuse = false

@@ -4,6 +4,7 @@ them to the `/v2` envelope) and the owner's Retry-limit decision write (`record_
 from __future__ import annotations
 
 import importlib
+import json
 import sqlite3
 from typing import Any, Callable, Optional
 
@@ -91,6 +92,21 @@ def is_json_media_type(content_type: Optional[str]) -> bool:
     """FastAPI's JSON body rule: no ``Content-Type``, ``application/json`` or ``application/*+json``."""
     media = (content_type or "").split(";", 1)[0].strip().lower()
     return not media or media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
+
+
+async def read_json_body(request: Request, error: Callable[[int, str, str], Exception], message: str,
+                         decode: Callable[[str], Any] = json.loads) -> Any:
+    """A `/v2` request body: ``None`` when empty, the raw bytes when it is not declared JSON (then refused as not an
+    object), else ``decode`` of its UTF-8 text; a ``ValueError`` / ``RecursionError`` (malformed JSON, invalid UTF-8,
+    or whatever stricter rule ``decode`` enforces) is ``error(422, "invalid_request", message)``, never FastAPI's
+    list-shaped 422 or a 400."""
+    raw = await request.body()
+    if not raw or not is_json_media_type(request.headers.get("content-type")):
+        return raw or None
+    try:
+        return decode(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise error(422, "invalid_request", message) from None
 
 
 RETRY_DECISION_FIELDS = ("repo", "workstream", "unit", "assessment_card_id", "expected_run_id", "choice", "confirmed")

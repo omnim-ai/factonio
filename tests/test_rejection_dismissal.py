@@ -23,10 +23,13 @@ from tests import test_land_gate_wiring as lg
 from tests._env import isolated_hermes_home
 from tests.test_merge_method_and_ask_defaults import REPO, SHA, FakeGh, _register
 from tests.test_trail import _no_worker_env
+from tests.test_v2_trail_ledger import _all_ids
 
 API = "/api/plugins/factonio"
 WS, SLUG, PR, UNIT, PANEL = "t-dis", "acme-sample", 21, "decline-round", "vp_0123abcdef"
 DISMISS, UNDO = "dismiss_rejection", "undo_rejection_dismissal"
+DISMISSED_REASON = ("You did not accept this round; that grants nothing, so landing still needs a passing review or "
+                    "a countersign. Undo the dismissal to decide again")
 
 
 def _client() -> Any:
@@ -128,6 +131,60 @@ def _assert_new_round_invalidates_both(case: unittest.TestCase, submit: Any, rea
             case.assertEqual(read_item()["lane"], "needs_you")
 
 
+def _assert_replays_then_redismiss(case: unittest.TestCase, submit: Any, undo: dict[str, Any], dismiss: dict[str, Any],
+                                   restored: dict[str, Any]) -> None:
+    """The consumed ``undo`` and the consumed initial ``dismiss``, replayed, each conflict without a write; only the
+    ``restored`` item's current dismiss is a new decision."""
+    _assert_conflict_writes_nothing(case, submit, undo)
+    _assert_conflict_writes_nothing(case, submit, dismiss)
+    case.assertEqual(submit(_act(restored, DISMISS)).status_code, 201)
+
+
+def _assert_rerun_reopens_round(case: unittest.TestCase, submit: Any, read_item: Any, warm_item: Any, reads: Any,
+                                rerun: Any, sign: str, check: Any = None) -> None:
+    """For the same Verdict, then (from a fresh home) a changed one: dismiss the round, read it ``warm_item()`` (that
+    warm read now holds the dismissed round), ``rerun(verdict)`` its governing Card at the same Change and head; each
+    of ``reads()`` (warm, then cold) is a fresh decision (``check(fresh, warm)``: surface-specific assertions), the
+    replaced round's Undo conflicts without a write and the fresh round's own dismiss is a new decision."""
+    for verdict in ("reject", "inconclusive"):
+        with case.subTest(verdict):
+            if verdict == "inconclusive":
+                _fresh(case)
+            item = read_item()
+            case.assertEqual(submit(_act(item, DISMISS)).status_code, 201)
+            handled = warm_item()
+            undo = _act(handled, UNDO)
+            case.assertEqual(handled["lane"], "handled")
+            rerun(verdict)
+            fresh = reads()
+            for warm, again in zip((True, False), fresh, strict=True):
+                _assert_fresh_decision(case, again, item, sign)
+                if check is not None:
+                    check(again, warm)
+            _assert_stale_undo_then_redismiss(case, submit, read_item, undo, fresh[-1])
+
+
+def _assert_refusals_then_success(case: unittest.TestCase, read_item: Any, send: Any, variants: tuple[Any, ...],
+                                  snapshot: Any) -> None:
+    """Dismiss, then Undo (each valid request succeeds, so the Undo follows the dismiss): ``send(action, variant)``
+    is 403 ``forbidden`` for a worker (the first variant: the refusal comes first) and 422 ``invalid_request`` for the
+    owner for every ``variants`` entry, leaving ``snapshot()`` unchanged; ``send(action, None)``, the valid request,
+    is 201."""
+    for kind in (DISMISS, UNDO):
+        with case.subTest(kind):
+            action = _act(read_item(), kind)
+            before = snapshot()
+            with _worker():
+                res = send(action, variants[0])
+                case.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"), res.text)
+            for variant in variants:
+                res = send(action, variant)
+                case.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"),
+                                 f"{variant}: {res.text}")
+            case.assertEqual(snapshot(), before)
+            case.assertEqual(send(action, None).status_code, 201)
+
+
 class _Round(unittest.TestCase):
     """A registered ``acme/sample`` (owner context): Build of Change #21 at `SHA` for Unit `UNIT`, a settled panel
     whose openai lanes reject and anthropic lanes pass, and its open Merge Gate snapshot."""
@@ -173,7 +230,7 @@ class _Round(unittest.TestCase):
 
         log_decision(name, workstream=WS, repo_slug=SLUG, card_id=cid, result="spawned", evidence=evidence)
 
-    def panel(self, panel: str, tag: str) -> None:
+    def panel(self, panel: str, tag: str, unit: str = UNIT) -> None:
         """A settled two-vendor panel on Change #21 at `SHA`: the openai lanes reject, the anthropic lanes pass."""
         target, lanes = {"repo": REPO, "pr_number": PR, "head_sha": SHA}, []
         for vendor, verdict in (("openai", "reject"), ("anthropic", "pass")):
@@ -184,8 +241,8 @@ class _Round(unittest.TestCase):
                 body = (f"- Pull Request: `{REPO}#{PR}`\n- Expected HEAD SHA: `{SHA}`\n"
                         f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`demo/model`)\n")
                 self.card(cid, f"[verify:{lane}] {REPO}#{PR} [panel:{vendor}]", f"verify-{lane}",
-                          {**target, "verdict": verdict}, body)
-        self.record("spawn_verify", {**target, "unit": UNIT, "target_mode": "pr", "rigor": "high", "panel_id": panel,
+                          {**target, "verdict": verdict}, body, unit=unit)
+        self.record("spawn_verify", {**target, "unit": unit, "target_mode": "pr", "rigor": "high", "panel_id": panel,
                                      "panel_lanes": lanes, "vendors": ["openai", "anthropic"]})
 
     def items(self, kind: str = "review_rejection") -> list[dict[str, Any]]:
@@ -254,6 +311,7 @@ class TestDismissAndUndo(_Round):
                          (DISMISS, "Don't accept this round", "confirm", [], f"/v2/inbox/{item['id']}/rejection",
                           {"workstream", "round_key", "operation", "version"}))
         self.assertIn("grants nothing", dismiss["consequence_label"])
+        self.assertNotIn("blocks landing", dismiss["consequence_label"])  # the gate decides landing, not this text
         self.assertEqual(self.counts(), (1, 1, 1))
         refused = self.land()
         before = self.gate_view()
@@ -274,7 +332,7 @@ class TestDismissAndUndo(_Round):
         sign, undo = dismissed["actions"][:2]
         self.assertEqual((dismissed["id"], dismissed["lane"], dismissed["needs_you"], sign["enabled"]),
                          (item["id"], "handled", False, False))
-        self.assertIn("still blocks landing", sign["disabled_reason"])
+        self.assertEqual(sign["disabled_reason"], DISMISSED_REASON)  # it claims no landing state the gate decides
         self.assertEqual((undo["kind"], undo["label"], undo["enabled"], undo["pins"]["version"]),
                          (UNDO, "Undo dismissal", True, body["decision_id"]))
         self.assertEqual(sign["pins"], self.act(item, "countersign")["pins"])  # the same exact round
@@ -298,10 +356,7 @@ class TestDismissAndUndo(_Round):
         self.assertEqual(self.act(restored, DISMISS)["pins"]["version"], rows[-1]["id"])
         self.assertEqual(self.counts(), (1, 1, 1))
         self.assertEqual(self.land()["error"], refused["error"])
-        stale = self.post(undo)  # an old Undo control after undo
-        self.assertEqual(stale.status_code, 409, stale.text)
-        self.assertEqual(self.post(dismiss).status_code, 409)  # the first version is long consumed
-        self.assertEqual(self.post(self.act(restored, DISMISS)).status_code, 201)  # re-dismiss the same round
+        _assert_replays_then_redismiss(self, self.post, undo, dismiss, restored)  # re-dismiss the same round
         self.assertEqual(len(_trail(DISMISS, UNDO)), 3)
         ledger = self.client.get(f"{API}/v2/trail", params={"workstream": WS}).json()["items"]
         self.assertEqual([(i["id"], i["actor_kind"]) for i in ledger if i["id"] in {r["id"] for r in _trail(DISMISS, UNDO)}],
@@ -344,21 +399,15 @@ class TestDismissAndUndo(_Round):
         self.assertEqual(self.item()["lane"], "needs_you")
 
     def test_a_rerun_of_a_panel_lane_needs_a_fresh_decision_in_warm_and_cold_reads(self):
-        for verdict in ("reject", "inconclusive"):  # the same Verdict, then a changed one
-            with self.subTest(verdict):
-                if verdict == "inconclusive":
-                    _fresh(self)
-                item = self.item()
-                self.assertEqual(self.post(self.act(item, DISMISS)).status_code, 201)
-                undo = self.act(self.item(), UNDO)  # the warm read now holds the dismissed round
-                self.rerun_lane("t_opc1", verdict)  # the openai Code lane of the same panel, Change and head
-                _assert_fresh_decision(self, self.item(), item, "countersign")
-                self.cold()
-                again = self.item()
-                _assert_fresh_decision(self, again, item, "countersign")
-                self.assertEqual(self.act(again, "countersign")["pins"], self.act(item, "countersign")["pins"])
-                self.assertEqual(self.counts(), (1, 1, 1))
-                _assert_stale_undo_then_redismiss(self, self.post, self.item, undo, again)
+        pins = self.act(self.item(), "countersign")["pins"]
+
+        def check(again: dict[str, Any], warm: bool) -> None:
+            self.assertEqual(self.act(again, "countersign")["pins"], pins)
+            self.assertEqual(self.counts(), (1, 1, 1))
+
+        _assert_rerun_reopens_round(self, self.post, self.item, self.item, self.reads,
+                                    lambda verdict: self.rerun_lane("t_opc1", verdict),  # same panel, Change, head
+                                    "countersign", check)
 
     def test_unrelated_card_activity_keeps_the_dismissal_in_warm_and_cold_reads(self):
         self.assertEqual(self.post(self.act(self.item(), DISMISS)).status_code, 201)
@@ -427,9 +476,7 @@ class TestRoundIdentityAndOrder(_Round):
                     self.assertEqual((restored["lane"], self.act(restored, "countersign")["enabled"],
                                       self.act(restored, DISMISS)["pins"]["version"]),
                                      ("needs_you", True, res.json()["decision_id"]))
-                _assert_conflict_writes_nothing(self, self.post, undo)  # the consumed Undo, replayed
-                _assert_conflict_writes_nothing(self, self.post, dismiss)  # the consumed initial version
-                self.assertEqual(self.post(self.act(restored, DISMISS)).status_code, 201)  # only the current version
+                _assert_replays_then_redismiss(self, self.post, undo, dismiss, restored)  # only the current version
                 chain = {r["evidence"]["prior_id"]: (r["decision"], r["id"]) for r in _trail(DISMISS, UNDO)}
                 self.assertEqual([d for d, _ in (chain[None], chain[chain[None][1]], chain[res.json()["decision_id"]])],
                                  [DISMISS, UNDO, DISMISS])  # one causal chain, whatever the clock said
@@ -582,20 +629,12 @@ class TestRefusalsWriteNothing(_Round):
         self.assertEqual(self.snapshot(), before)
 
     def test_any_query_parameter_even_a_lone_profile_is_refused_for_both_operations(self):
-        for operation in ("dismiss", "undo"):  # each succeeds without the query, so the undo follows the dismiss
-            with self.subTest(operation):
-                action = self.act(self.item(), DISMISS if operation == "dismiss" else UNDO)
-                url, body = f"{API}{action['endpoint']}", {**action["pins"], "confirmed": True}
-                before = self.snapshot()
-                with _worker():  # the worker refusal still comes first
-                    res = self.client.post(f"{url}?profile=x", json=body)
-                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"), res.text)
-                for query in ("profile=x", "profile=", "profile=x&profile=y"):
-                    res = self.client.post(f"{url}?{query}", json=body)
-                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"),
-                                     res.text)
-                self.assertEqual(self.snapshot(), before)
-                self.assertEqual(self.post(action).status_code, 201)  # the same request without a query
+        def send(action: dict[str, Any], query: Any) -> Any:  # ``None``: the same request without a query
+            return self.client.post(f"{API}{action['endpoint']}" + ("" if query is None else f"?{query}"),
+                                    json={**action["pins"], "confirmed": True})
+
+        _assert_refusals_then_success(self, self.item, send, ("profile=x", "profile=", "profile=x&profile=y"),
+                                      self.snapshot)
 
     def test_racing_submissions_record_at_most_one_transition(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -700,21 +739,10 @@ class TestSpecialistDismissal(_Specialist):
         self.assertEqual([r["decision"] for r in _trail(DISMISS, UNDO)], [DISMISS, UNDO, DISMISS])
 
     def test_a_rerun_of_the_same_specialist_card_needs_a_fresh_decision(self):
-        for verdict in ("reject", "inconclusive"):  # the same Verdict, then a different one
-            with self.subTest(verdict):
-                if verdict == "inconclusive":
-                    _fresh(self)
-                item = self.item()
-                self.assertEqual(self.submit(item["actions"][1]).status_code, 201)
-                handled = self.item(warm=True)  # the warm read now holds the dismissed round
-                undo = handled["actions"][1]
-                self.assertEqual((handled["lane"], undo["kind"]), ("handled", UNDO))
-                _rerun(self.home, self.cards["sdk"], verdict)  # in the Workstream that rostered it
-                for warm in (True, False):
-                    again = self.item(warm=warm)
-                    _assert_fresh_decision(self, again, item, "countersign_specialists")
-                    self.assertEqual(self.review_actions(warm=warm), again["actions"])
-                _assert_stale_undo_then_redismiss(self, self.submit, self.item, undo, again)
+        _assert_rerun_reopens_round(self, self.submit, self.item, lambda: self.item(warm=True), self.reads,
+                                    lambda verdict: _rerun(self.home, self.cards["sdk"], verdict),  # its roster's
+                                    "countersign_specialists",
+                                    lambda again, warm: self.assertEqual(self.review_actions(warm=warm), again["actions"]))
 
     def test_dismiss_and_undo_refuse_a_retry_committed_after_the_read(self):
         def retry() -> None:  # a running Build retry, with the board event its creation records
@@ -866,7 +894,7 @@ class TestIncompleteIdentity(unittest.TestCase):
                 "no Change": ({"change_id": None}, facts.cards)}.items():
             with self.subTest(name):
                 self.assertIsNone(rejections.review_evidence({**target, **broken}, facts, {"cards": cards}))
-        self.assertEqual(rejections.dismissal(facts, "review_rejection", {"key": "u1"}, None, None), (None, []))
+        self.assertEqual(rejections.dismissal(facts, "review_rejection", {"key": "u1"}, None), (None, []))
 
     def test_specialist_evidence_binds_each_governing_card_of_any_workstream(self):
         from factonio.projections import rejections
@@ -1043,20 +1071,15 @@ class TestReservedAndGoverning(unittest.TestCase):
                 self.assertEqual(fold(rows[:0] + [r for r in rows if r["id"] != "d_3"])[key], ("d_2", False))
         off_chain = {"an undo of an undismissed round": [row("d_9", UNDO, None)],
                      "a dismiss of a dismissed round": [chain[0], row("d_9", DISMISS, "d_1")],
-                     "a prior that names nothing": [chain[0], row("d_9", UNDO, "d_8")],
-                     "a forked prior": [chain[0], row("d_8", UNDO, "d_1"), row("d_9", UNDO, "d_1")]}
+                     "a prior that names nothing": [chain[0], row("d_9", UNDO, "d_8")]}
         for name, rows in off_chain.items():
             with self.subTest(name):
                 self.assertEqual(fold(rows).get(key), None if name.startswith("an undo") else ("d_1", True))
                 self.assertEqual(fold(rows[::-1]).get(key), fold(rows).get(key))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestLogicalUnitAndClosure(_Round):
-    """The trusted logical Unit is part of the round; a Done Workstream (its Change still open) serves no dismiss or
+    """The rejecting round's own trusted Unit stamp is part of the round; a Done Workstream (its Change still open) serves no dismiss or
     undo, and an old control on it, submitted before or racing the closure, conflicts without a write."""
 
     def restamp(self, unit: str) -> None:
@@ -1118,19 +1141,8 @@ class TestStrictJsonBody(_Round):
     def test_duplicate_members_and_constants_are_refused_before_any_write(self):
         bad = ('"confirmed": false, ', '"operation": "undo", ', '"operation": "dismiss", ', '"version": NaN, ',
                '"version": "initial", ', '"round_key": Infinity, ', '"workstream": -Infinity, ', '"x": 1e999, ')
-        for kind in (DISMISS, UNDO):  # each succeeds with a unique body, so the undo follows the dismiss
-            with self.subTest(kind):
-                action = self.act(self.item(), kind)
-                before = _trail()
-                with _worker():
-                    res = self.raw(action, bad[0])
-                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"), res.text)
-                for prefix in bad:
-                    res = self.raw(action, prefix)
-                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"),
-                                     f"{prefix}: {res.text}")
-                self.assertEqual(_trail(), before)
-                self.assertEqual(self.raw(action, "").status_code, 201)  # the same members, each once
+        _assert_refusals_then_success(self, self.item, lambda action, prefix: self.raw(action, prefix or ""), bad,
+                                      _trail)  # ``None``: the same members, each once
 
 
 class TestPublicTrailOrder(_Round):
@@ -1159,13 +1171,7 @@ class TestPublicTrailOrder(_Round):
                 newest = [i["id"] for i in self.ledger()["items"] if i["id"] in ids]
                 self.assertEqual(newest, ids[::-1])
                 self.assertEqual(self.item()["lane"], "handled")  # the first entry agrees with the current state
-                paged, cursor = [], None
-                while True:
-                    page = self.ledger(limit=1, **({"before": cursor} if cursor else {}))
-                    paged += [i["id"] for i in page["items"]]
-                    if not page["has_more"]:
-                        break
-                    cursor = page["next_cursor"]
+                paged = _all_ids(self.client, f"workstream={WS}&preset=human", limit=1)  # bounded, cursor advances
                 self.assertEqual([i for i in paged if i in ids], ids[::-1])
                 self.assertEqual(len(paged), len(set(paged)))
                 self.assertEqual(paged, [i["id"] for i in self.ledger(limit=200)["items"]])
@@ -1271,3 +1277,202 @@ class TestPureLogicalUnitAndClosure(unittest.TestCase):
                     served = [*unit["actions"], *(unit["specialist_review"] or {}).get("actions", ())]
                     self.assertFalse({a["kind"] for a in served} & {DISMISS, UNDO})
                     self.assertIsNone(rejection_actions._served(closed, pins))
+
+class TestOneVerifyRound(unittest.TestCase):
+    """Both kinds, pure: a dismissal binds the Verify round that produced the rejection (its Cards' own stamps) and
+    every newer round on its Change, from any Unit; an older round's stamps never take part in the key."""
+
+    @staticmethod
+    def read(old: Any, new: Any, rows: tuple[dict[str, Any], ...] = (), newer: tuple[dict[str, Any], ...] = ()
+             ) -> dict[str, dict[str, Any]]:
+        """An older round stamped ``old`` and the current one stamped ``new`` on Change #7 (plus ``newer`` Cards)."""
+        from factonio.projections import inbox, workstreams
+        from tests import test_v2_rejection_retirement as rr
+        from tests import test_v2_workstreams as wfx
+
+        cards = [*rr._rejected(unit=old, at=rr.T0 - 100, prefix="t_old"), *rr._rejected(unit=new),
+                 dict(rr._roster(), unit=new), *newer]
+        facts = wfx._facts(cards, repo_policies=rr.POLICIES, builds=[c for c in cards if c["phase"] == "build"],
+                           meta={"change_gates": [rr._gate(7)], "governing_trail": list(rows)},
+                           specialist_reviews=rr._review_facts())
+        return {i["kind"]: i for i in inbox.workstream_items(workstreams.project_view(facts))
+                if i["kind"].endswith("_rejection")}
+
+    def test_only_the_governing_rounds_stamps_bind_the_dismissal_of_either_kind(self):
+        from dashboard import rejection_actions
+
+        first = self.read("old", "u1")
+        self.assertEqual(set(first), {"review_rejection", "specialist_rejection"})
+        for kind, item in first.items():
+            with self.subTest(kind):
+                pins = _act(item, DISMISS)["pins"]
+                rows = TestPureLogicalUnitAndClosure.dismissed(item)
+                self.assertEqual(self.read("old", "u1", rows)[kind]["lane"], "handled")
+                moved, hidden = self.read("old", "u2")[kind], self.read("old", "u2", rows)[kind]
+                self.assertNotEqual(_act(moved, DISMISS)["pins"]["round_key"], pins["round_key"])
+                self.assertIsNone(rejection_actions._served(moved, pins))  # u1's old dismiss is stale for u2
+                self.assertEqual((hidden["lane"], hidden["needs_you"], _act(hidden, DISMISS)["enabled"]),
+                                 ("needs_you", True, True))  # u1's dismissal never hides u2's rejection
+                for older in ("u1", None, "u7"):  # only the older round's stamp changes
+                    kept, handled = self.read(older, "u1")[kind], self.read(older, "u1", rows)[kind]
+                    self.assertEqual(_act(kept, DISMISS)["pins"], pins)
+                    self.assertIsNotNone(rejection_actions._served(kept, pins))
+                    self.assertEqual((handled["lane"], _act(handled, UNDO)["enabled"]), ("handled", True))
+
+    def test_a_newer_round_of_any_unit_on_the_change_clears_the_dismissal(self):
+        from dashboard import rejection_actions
+        from tests import test_v2_rejection_retirement as rr
+        from tests import test_v2_workstreams as wfx
+
+        pr = {"repo": "acme/api", "number": 7, "head_sha": rr.SHA}
+        newer = {"a newer Build of another Unit": (wfx._card("t_nb", "build", "done", rr.T0 + 200, pr=pr, unit="u9",
+                                                             repo_stamp="acme/api"),),
+                 "a newer rejected round of another Unit": tuple(rr._rejected(unit="u9", at=rr.T0 + 200,
+                                                                              prefix="t_new"))}
+        for kind, item in self.read("old", "u1").items():
+            pins, rows = _act(item, DISMISS)["pins"], TestPureLogicalUnitAndClosure.dismissed(item)
+            for name, cards in newer.items():
+                with self.subTest(kind=kind, newer=name):
+                    after = self.read("old", "u1", rows, newer=cards).get(kind)
+                    if after is None:  # a newer Build withdraws the review's Countersign outright (Unit 1)
+                        self.assertEqual((kind, name), ("review_rejection", "a newer Build of another Unit"))
+                        continue
+                    self.assertEqual((after["lane"], after["needs_you"], _act(after, DISMISS)["enabled"]),
+                                     ("needs_you", True, True))
+                    self.assertNotEqual(_act(after, DISMISS)["pins"]["round_key"], pins["round_key"])
+                    self.assertIsNone(rejection_actions._served(after, pins))
+
+
+def _transition(rid: str, decision: str, prior: Any, ts: str = "", key: str = "rk_" + "d" * 32) -> dict[str, Any]:
+    return {"id": rid, "ts": ts, "decision": decision, "actor": "human",
+            "evidence": {"round_key": key, "prior_id": prior}}
+
+
+class TestFirstSuccessorWins(unittest.TestCase):
+    """`rejection_dismissal.fold` (shared by every read, the served action and the locked write guard): only the
+    first valid transition following a version counts; a later duplicate of it, however stored, changes nothing, so
+    a consumed version is never current again (t_9ea9e63c#2)."""
+
+    def test_duplicate_roots_undos_and_re_dismissals_never_revive_a_consumed_version(self):
+        from factonio.trail.rejection_dismissal import fold
+
+        key, other = "rk_" + "d" * 32, "rk_" + "e" * 32
+        d1 = _transition("d_5", DISMISS, None, "2026-12-21T11:00:01.000000Z")
+        u2 = _transition("d_6", UNDO, "d_5", "2026-12-21T11:00:02.000000Z")
+        d3 = _transition("d_7", DISMISS, "d_6", "2026-12-21T11:00:03.000000Z")
+        late = "2026-12-21T11:00:09.000000Z"
+        cases = {"a duplicate initial dismissal": ([d1, _transition("d_0", DISMISS, None, late)], ("d_5", True)),
+                 "a duplicate Undo": ([d1, u2, _transition("d_0", UNDO, "d_5", late)], ("d_6", False)),
+                 "a duplicate re-dismissal": ([d1, u2, d3, _transition("d_0", DISMISS, "d_6", late)], ("d_7", True)),
+                 "a chain continuing from the losing duplicate": (
+                     [d1, u2, _transition("d_0", UNDO, "d_5", late), _transition("d_1", DISMISS, "d_0", late)],
+                     ("d_6", False)),
+                 "a chain continuing from the winner after a duplicate": (
+                     [d1, u2, _transition("d_0", UNDO, "d_5", late), d3], ("d_7", True)),
+                 "an invalid first row before the valid root": (
+                     [_transition("d_0", UNDO, None, "2026-12-21T11:00:00.000000Z"), d1], ("d_5", True)),
+                 "an equal-clock duplicate (then by id)": ([d1, _transition("d_9", DISMISS, None, d1["ts"])],
+                                                          ("d_5", True))}
+        scope = [_transition("d_8", DISMISS, None, late, other)]  # an independent round of the same Workstream
+        for name, (rows, expected) in cases.items():
+            with self.subTest(name):
+                for ordered in (rows, rows[::-1], [*rows[1::2], *rows[::2]]):  # whatever order the rows come in
+                    self.assertEqual(fold([*ordered, *scope]), {key: expected, other: ("d_8", True)})
+
+
+class TestDuplicateSuccessorRowsInTheStore(_Round):
+    """Rows stored directly into `trail.db` beside the owner's transitions (a duplicate initial dismissal, then a
+    duplicate Undo): warm and cold reads, the served action and the locked write guard keep the first transition,
+    the consumed versions conflict without a write and the current one still records exactly one transition."""
+
+    def insert(self, rid: str, operation: str, prior: Any, item: dict[str, Any]) -> None:
+        from factonio.trail import decisions
+
+        key = _act(item, DISMISS)["pins"]["round_key"]  # ``item``: the undismissed round
+        evidence = {**self.act(item, "countersign")["pins"], "kind": item["kind"], "item_id": item["id"],
+                    "unit": item["unit_key"], "round_key": key, "operation": operation, "prior_id": prior}
+        with contextlib.closing(sqlite3.connect(decisions.resolve_db_path(None))) as db:
+            db.execute("INSERT INTO decisions(id,ts,workstream,repo_slug,phase,actor,decision,why,evidence_json,result) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?)", (rid, "2099-01-01T00:00:00.000000Z", WS, SLUG, "verify", "human",
+                                                       DISMISS if operation == "dismiss" else UNDO, "stored",
+                                                       json.dumps(evidence), "dismissed" if operation == "dismiss"
+                                                       else "restored"))
+            db.commit()
+
+    def locked_state(self, key: str) -> Any:
+        from factonio.trail import decisions
+        from factonio.trail import rejection_dismissal
+
+        with contextlib.closing(sqlite3.connect(decisions.resolve_db_path(None))) as db:
+            return rejection_dismissal._current(db, WS, key)
+
+    def assert_state(self, lane: str, kind: str, version: str) -> None:
+        for read in ("warm", "cold"):
+            with self.subTest(read=read):
+                if read == "cold":
+                    self.cold()
+                item = self.item()
+                action = self.act(item, kind)
+                self.assertEqual((item["lane"], action["enabled"], action["pins"]["version"]), (lane, True, version))
+                self.assertEqual(self.locked_state(action["pins"]["round_key"]), (version, kind == UNDO))
+
+    def test_duplicate_initial_dismissal_and_undo_rows_never_reopen_a_consumed_version(self):
+        item = self.item()
+        dismiss = self.act(item, DISMISS)
+        first = self.post(dismiss).json()["decision_id"]
+        self.insert("d_000000000001", "dismiss", None, item)  # a second root, stored later
+        self.assert_state("handled", UNDO, first)
+        _assert_conflict_writes_nothing(self, self.post, dismiss)  # the consumed initial version
+        undo = self.act(self.item(), UNDO)
+        restored = self.post(undo).json()["decision_id"]
+        self.insert("d_000000000002", "undo", first, item)  # a second Undo of the same dismissal
+        self.assert_state("needs_you", DISMISS, restored)
+        _assert_replays_then_redismiss(self, self.post, undo, dismiss, self.item())
+        self.assertEqual(self.item()["lane"], "handled")
+        self.assertEqual(len([r for r in _trail(DISMISS, UNDO) if r["why"] != "stored"]), 3)  # one per version
+
+
+class TestNewerRoundAndPassingPanel(_Round):
+    """A newer round of another Unit on the same Change clears the dismissal (warm and cold); once a panel's
+    rejecting lanes re-ran to a pass at the same head no served text claims the round still blocks landing."""
+
+    def test_a_newer_round_of_another_unit_on_the_change_clears_the_dismissal(self):
+        self.assertEqual(self.post(self.act(self.item(), DISMISS)).status_code, 201)
+        undo = self.act(self.item(), UNDO)
+        self.card("t_b9", "[build] Another unit", "build", {"repo": REPO, "pr_number": PR, "head_sha": SHA},
+                  unit="another-unit")
+        self.panel("vp_4567abcdef", "9", unit="another-unit")  # the same Change, head and vendors
+        for read in ("warm", "cold"):
+            with self.subTest(read):
+                if read == "cold":
+                    self.cold()
+                item = self.item()
+                self.assertEqual((item["lane"], self.act(item, "countersign")["enabled"], self.act(item, DISMISS)[
+                    "enabled"]), ("needs_you", True, True))
+                self.assertNotEqual(self.act(item, DISMISS)["pins"]["round_key"], undo["pins"]["round_key"])
+        _assert_conflict_writes_nothing(self, self.post, undo)
+
+    def test_no_served_text_claims_a_landing_block_after_the_rejecting_lanes_reran_to_pass(self):
+        from factonio.trail import log_decision
+
+        lanes = ["t_opc1", "t_opb1", "t_anc1", "t_anb1"]
+        log_decision("verify_panel_consensus", workstream=WS, repo_slug=SLUG, phase="verify", result="reject",
+                     why="openai rejected", evidence={"panel_id": PANEL, "lanes": lanes})  # the recorded consensus
+        item = self.item()
+        self.assertEqual(self.post(self.act(item, DISMISS)).status_code, 201)
+        undo = self.act(self.item(), UNDO)
+        for lane in lanes[:2]:  # the openai lanes of the same panel, Change and head now pass
+            self.rerun_lane(lane, "pass")
+        for read in ("warm", "cold"):
+            with self.subTest(read):
+                if read == "cold":
+                    self.cold()
+                fresh = self.item()  # the recorded consensus still shows it: a fresh round, never the old one
+                _assert_fresh_decision(self, fresh, item, "countersign")
+                served = json.dumps([fresh, self.client.get(f"{API}/v2/workstreams/{WS}").json()["units"]])
+                self.assertNotIn("blocks landing", served)  # the gate decides landing; no served text claims it
+        _assert_stale_undo_then_redismiss(self, self.post, self.item, undo, self.item())
+        self.assertNotIn("blocks landing", json.dumps(self.item()))  # nor the handled dismissal reason
+
+if __name__ == "__main__":
+    unittest.main()

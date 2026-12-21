@@ -831,7 +831,7 @@ describe('Unit Inspector: Specialist reviews', () => {
       pins: pins(operation, version), confirmation: 'confirm', consequence_label: 'It grants nothing.' })
     envSr(review({ actions: [COUNTERSIGN_SR, decline('dismiss_rejection', "Don't accept this round", 'dismiss', 'initial')] }))
     expect(findAll(get(must(section(open())), hasCls('fc2-sr-acts')), hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['countersign_specialists', 'dismiss_rejection'])
-    const reason = 'You did not accept this round; it still blocks landing. Undo the dismissal to decide again'
+    const reason = 'You did not accept this round; that grants nothing, so landing still needs a passing review or a countersign. Undo the dismissal to decide again'
     const handled = { ...SR_ITEM, needs_you: false, lane: 'handled', lane_reason: `${reason}.`, sentence: `${reason}.` }
     envSr(review({ actions: [{ ...COUNTERSIGN_SR, enabled: false, disabled_reason: reason }, decline('undo_rejection_dismissal', 'Undo dismissal', 'undo', 'd_000000000002')] }), { items: [handled] })
     const m = mountArea('page', { rest: () => ({ ok: true, decision_id: 'd_000000000003', dismissed: false }) })
@@ -844,7 +844,7 @@ describe('Unit Inspector: Specialist reviews', () => {
 
 describe('Unit Inspector: a dismissed review rejection', () => {
   test('Being handled: the dismissal reason, the disabled Countersign and the served Undo dismissal; no generic handled control is enabled', () => {
-    const reason = 'You did not accept this round; it still blocks landing. Undo the dismissal to decide again'
+    const reason = 'You did not accept this round; that grants nothing, so landing still needs a passing review or a countersign. Undo the dismissal to decide again'
     const handled = { id: 'review_rejection-1', kind: 'review_rejection', needs_you: false, lane: 'handled', lane_reason: `${reason}.`, title: 'Retry budget', sentence: `${reason}.`, context: reason,
       workstream: WS, unit_key: 'pr:42', repo: 'acme-api', card_id: null, created_ms: null, deep_link: '', actions: [] }
     const sign = action({ kind: 'countersign', label: 'Countersign', enabled: false, disabled_reason: reason, endpoint: '/countersign' })

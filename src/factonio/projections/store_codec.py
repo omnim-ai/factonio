@@ -27,7 +27,7 @@ import re
 from json.encoder import encode_basestring_ascii
 from typing import Any, Callable, Hashable, NamedTuple, Optional
 
-from ..foundation.validators import no_duplicate_keys
+from ..foundation.validators import finite_json_float, no_duplicate_keys
 
 FORMAT = 1
 MAX_ENTRY_BYTES = 8 * 1024 * 1024
@@ -166,10 +166,7 @@ def _plain(value: Any) -> bool:
 
 
 def _finite(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise EntryError("non-finite number")
-    return value
+    return finite_json_float(text, EntryError)
 
 
 def _reject_constant(name: str) -> Any:

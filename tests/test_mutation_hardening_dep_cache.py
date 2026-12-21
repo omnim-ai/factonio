@@ -1,6 +1,6 @@
 """Mutation-hardening tests for the `dep_cache` pure core: `validators.validate_dep_cache` and friends,
 `registries` Stack Pack default trees and toolkit entries and `harness.dep_policy` (plan, key, entry verdict, eviction, receipt).
-Also the `harness.schema` hook ``flake_runs`` validation.
+Also the `harness.schema` hook ``flake_runs`` validation and the strict JSON number hook `validators.finite_json_float`.
 
 Each case pins one boundary or operator a mutant would flip; behavior-level coverage lives in `test_dep_cache.py`.
 """
@@ -502,6 +502,17 @@ class TestJourneyHookRulesHardening(unittest.TestCase):
         clash = hook("second", report=report(journey(id="b"), path="build/b.json"))
         with self.assertRaisesRegex(ValueError, "^hooks 'first' and 'second' both declare journey 'b'$"):
             hs.validate_hooks([first, clash])
+
+
+class TestFiniteJsonFloat(unittest.TestCase):
+    def test_a_finite_number_passes_and_an_overflow_raises_the_given_error(self):
+        self.assertEqual((v.finite_json_float("1.5"), v.finite_json_float("-0.0"), v.finite_json_float("1e308")),
+                         (1.5, -0.0, 1e308))
+        for text in ("1e999", "-1e999"):
+            with self.subTest(text), self.assertRaises(ValueError):
+                v.finite_json_float(text)
+        with self.assertRaises(LookupError):
+            v.finite_json_float("1e999", LookupError)
 
 
 if __name__ == "__main__":
