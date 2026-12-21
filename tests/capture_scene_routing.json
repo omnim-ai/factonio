@@ -1,12 +1,12 @@
 {
  "composed cards:cards/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 6cd226fc2154",
+  "/v2/inbox": "value items=global:1 617ed32e6347",
   "/v2/inbox/land_change%3Aomnim-ai-factonio%3A521": "value 74627064a5da",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:1 6cd226fc2154",
-  "/v2/inbox?scope=session": "value items=session:1 0f197e98b87f",
+  "/v2/inbox?scope=global": "value items=global:1 617ed32e6347",
+  "/v2/inbox?scope=session": "value items=session:1 e708a74959f5",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -27,12 +27,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed dependencies:dependencies-ids/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -49,12 +49,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed dependencies:dependencies-legacy/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -71,12 +71,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed dependencies:dependencies-no-plan/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -93,12 +93,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed dependencies:dependencies-open/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -115,12 +115,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed dependencies:dependencies-stress/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -136,12 +136,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed dependencies:dependencies/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -158,15 +158,15 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed interventions:decision/dashboard": {
-  "/status": "value 3c1fffb1420f",
+  "/status": "value c179df272781",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:3 346170ad536a",
+  "/v2/inbox": "value items=global:3 932e9f3ca004",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "rejected 404 792386b3691e",
   "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "rejected 404 792386b3691e",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value e868e01a6e6f",
-  "/v2/inbox?scope=global": "value items=global:3 346170ad536a",
-  "/v2/inbox?scope=session": "value items=session:3 6455ab22f21d",
+  "/v2/inbox?scope=global": "value items=global:3 932e9f3ca004",
+  "/v2/inbox?scope=session": "value items=session:3 4e07b31315ad",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -189,11 +189,11 @@
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck #2": "rejected 404 792386b3691e"
  },
  "composed interventions:decision/dashboard before": {
-  "/status": "value 3c1fffb1420f",
+  "/status": "value c179df272781",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "rejected 404 792386b3691e",
   "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value e868e01a6e6f",
-  "/v2/inbox?scope=session": "value items=session:3 6455ab22f21d",
+  "/v2/inbox?scope=session": "value items=session:3 4e07b31315ad",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/acme-payments-api-rate-limit-i42": "value units=0 a0a675ffc86f",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
@@ -201,15 +201,15 @@
   "/v2/workstreams?scope=session": "value ws=session:3 a3a2a1722969"
  },
  "composed interventions:decision/sidebar": {
-  "/status": "value 4fdba0367d2d",
+  "/status": "value 02b674843bbf",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:3 346170ad536a",
+  "/v2/inbox": "value items=global:3 932e9f3ca004",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "rejected 404 792386b3691e",
   "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "rejected 404 792386b3691e",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value e868e01a6e6f",
-  "/v2/inbox?scope=global": "value items=global:3 346170ad536a",
-  "/v2/inbox?scope=session": "value items=session:3 6455ab22f21d",
+  "/v2/inbox?scope=global": "value items=global:3 932e9f3ca004",
+  "/v2/inbox?scope=session": "value items=session:3 4e07b31315ad",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -232,11 +232,11 @@
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck #2": "rejected 404 792386b3691e"
  },
  "composed interventions:decision/sidebar before": {
-  "/status": "value 4fdba0367d2d",
+  "/status": "value 02b674843bbf",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "rejected 404 792386b3691e",
   "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value e868e01a6e6f",
-  "/v2/inbox?scope=session": "value items=session:3 6455ab22f21d",
+  "/v2/inbox?scope=session": "value items=session:3 4e07b31315ad",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/acme-payments-api-rate-limit-i42": "value units=0 a0a675ffc86f",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
@@ -244,13 +244,13 @@
   "/v2/workstreams?scope=session": "value ws=session:3 a3a2a1722969"
  },
  "composed interventions:long/dashboard": {
-  "/status": "value 21ae98a7f74b",
+  "/status": "value 46ed587c045f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 b302664f3d5b",
+  "/v2/inbox": "value items=global:1 94bae0043947",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18": "value 9bd8979d5639",
-  "/v2/inbox?scope=global": "value items=global:1 b302664f3d5b",
-  "/v2/inbox?scope=session": "value items=session:1 e2048fccb898",
+  "/v2/inbox?scope=global": "value items=global:1 94bae0043947",
+  "/v2/inbox?scope=session": "value items=session:1 2752c61ea585",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -267,21 +267,21 @@
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18/recheck #2": "rejected 404 792386b3691e"
  },
  "composed interventions:long/dashboard before": {
-  "/status": "value 21ae98a7f74b",
+  "/status": "value 46ed587c045f",
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18": "value 9bd8979d5639",
-  "/v2/inbox?scope=session": "value items=session:1 e2048fccb898",
+  "/v2/inbox?scope=session": "value items=session:1 2752c61ea585",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/acme-payments-api-consumer-retries": "value units=0 a0d108dfa665",
   "/v2/workstreams?scope=session": "value ws=session:1 928c754b9637"
  },
  "composed interventions:long/sidebar": {
-  "/status": "value 26374db97ac7",
+  "/status": "value f4edf0032b71",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 b302664f3d5b",
+  "/v2/inbox": "value items=global:1 94bae0043947",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18": "value 9bd8979d5639",
-  "/v2/inbox?scope=global": "value items=global:1 b302664f3d5b",
-  "/v2/inbox?scope=session": "value items=session:1 e2048fccb898",
+  "/v2/inbox?scope=global": "value items=global:1 94bae0043947",
+  "/v2/inbox?scope=session": "value items=session:1 2752c61ea585",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -298,25 +298,25 @@
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18/recheck #2": "rejected 404 792386b3691e"
  },
  "composed interventions:long/sidebar before": {
-  "/status": "value 26374db97ac7",
+  "/status": "value f4edf0032b71",
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18": "value 9bd8979d5639",
-  "/v2/inbox?scope=session": "value items=session:1 e2048fccb898",
+  "/v2/inbox?scope=session": "value items=session:1 2752c61ea585",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/acme-payments-api-consumer-retries": "value units=0 a0d108dfa665",
   "/v2/workstreams?scope=session": "value ws=session:1 928c754b9637"
  },
  "composed interventions:missing/dashboard": {
-  "/status": "value d7252c0a5111",
+  "/status": "value 1d28ed90c286",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:5 db9e70323823",
+  "/v2/inbox": "value items=global:5 69cae7c0be43",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35": "value 36f0ea008454",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f36": "value 4e18595782fa",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f37": "value 818d9521dbfe",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f38": "value c9650027ed8c",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:5 db9e70323823",
-  "/v2/inbox?scope=session": "value items=session:5 21e30f09d7d8",
+  "/v2/inbox?scope=global": "value items=global:5 69cae7c0be43",
+  "/v2/inbox?scope=session": "value items=session:5 7e88d1091725",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -341,29 +341,29 @@
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39/recheck #2": "rejected 404 792386b3691e"
  },
  "composed interventions:missing/dashboard before": {
-  "/status": "value d7252c0a5111",
+  "/status": "value 1d28ed90c286",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35": "value 36f0ea008454",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f36": "value 4e18595782fa",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f37": "value 818d9521dbfe",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f38": "value c9650027ed8c",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=session": "value items=session:5 21e30f09d7d8",
+  "/v2/inbox?scope=session": "value items=session:5 7e88d1091725",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/acme-payments-api-ledger-export": "value units=0 a707d004267c",
   "/v2/workstreams?scope=session": "value ws=session:1 131e03b937fb"
  },
  "composed interventions:missing/sidebar": {
-  "/status": "value 0432aaa5eda9",
+  "/status": "value 119a76ce98d7",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:5 db9e70323823",
+  "/v2/inbox": "value items=global:5 69cae7c0be43",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35": "value 36f0ea008454",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f36": "value 4e18595782fa",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f37": "value 818d9521dbfe",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f38": "value c9650027ed8c",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:5 db9e70323823",
-  "/v2/inbox?scope=session": "value items=session:5 21e30f09d7d8",
+  "/v2/inbox?scope=global": "value items=global:5 69cae7c0be43",
+  "/v2/inbox?scope=session": "value items=session:5 7e88d1091725",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -388,25 +388,25 @@
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39/recheck #2": "rejected 404 792386b3691e"
  },
  "composed interventions:missing/sidebar before": {
-  "/status": "value 0432aaa5eda9",
+  "/status": "value 119a76ce98d7",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35": "value 36f0ea008454",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f36": "value 4e18595782fa",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f37": "value 818d9521dbfe",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f38": "value c9650027ed8c",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=session": "value items=session:5 21e30f09d7d8",
+  "/v2/inbox?scope=session": "value items=session:5 7e88d1091725",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/acme-payments-api-ledger-export": "value units=0 a707d004267c",
   "/v2/workstreams?scope=session": "value ws=session:1 131e03b937fb"
  },
  "composed interventions:recovery-cleared/dashboard": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 173287a4abc1",
+  "/v2/inbox": "value items=global:1 c3bb50c572c1",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 0669421ec9af",
-  "/v2/inbox?scope=global": "value items=global:1 173287a4abc1",
-  "/v2/inbox?scope=session": "value items=session:1 e32e920a2b54",
+  "/v2/inbox?scope=global": "value items=global:1 c3bb50c572c1",
+  "/v2/inbox?scope=session": "value items=session:1 4ec238fec988",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -423,21 +423,21 @@
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck #2": "rejected 404 792386b3691e"
  },
  "composed interventions:recovery-cleared/dashboard before": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 0669421ec9af",
-  "/v2/inbox?scope=session": "value items=session:1 e32e920a2b54",
+  "/v2/inbox?scope=session": "value items=session:1 4ec238fec988",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "composed interventions:recovery-cleared/sidebar": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 173287a4abc1",
+  "/v2/inbox": "value items=global:1 c3bb50c572c1",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 0669421ec9af",
-  "/v2/inbox?scope=global": "value items=global:1 173287a4abc1",
-  "/v2/inbox?scope=session": "value items=session:1 e32e920a2b54",
+  "/v2/inbox?scope=global": "value items=global:1 c3bb50c572c1",
+  "/v2/inbox?scope=session": "value items=session:1 4ec238fec988",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -454,21 +454,21 @@
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck #2": "rejected 404 792386b3691e"
  },
  "composed interventions:recovery-cleared/sidebar before": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 0669421ec9af",
-  "/v2/inbox?scope=session": "value items=session:1 e32e920a2b54",
+  "/v2/inbox?scope=session": "value items=session:1 4ec238fec988",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "composed interventions:recovery/dashboard/not_checked": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 b8e9ca8560b0",
+  "/v2/inbox": "value items=global:1 42f9a6d41214",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 1786be458da0",
-  "/v2/inbox?scope=global": "value items=global:1 b8e9ca8560b0",
-  "/v2/inbox?scope=session": "value items=session:1 4c15776add70",
+  "/v2/inbox?scope=global": "value items=global:1 42f9a6d41214",
+  "/v2/inbox?scope=session": "value items=session:1 3975ab6b7813",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -486,28 +486,28 @@
  },
  "composed interventions:recovery/dashboard/not_checked after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/dashboard/not_checked again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/dashboard/not_checked before": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 1786be458da0",
-  "/v2/inbox?scope=session": "value items=session:1 4c15776add70",
+  "/v2/inbox?scope=session": "value items=session:1 3975ab6b7813",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "composed interventions:recovery/dashboard/present": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 ba5820cc8fc7",
+  "/v2/inbox": "value items=global:1 31e66906c905",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 5d73316daaea",
-  "/v2/inbox?scope=global": "value items=global:1 ba5820cc8fc7",
-  "/v2/inbox?scope=session": "value items=session:1 a5fa20bda1f3",
+  "/v2/inbox?scope=global": "value items=global:1 31e66906c905",
+  "/v2/inbox?scope=session": "value items=session:1 257d0e37434f",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -525,28 +525,28 @@
  },
  "composed interventions:recovery/dashboard/present after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/dashboard/present again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/dashboard/present before": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 5d73316daaea",
-  "/v2/inbox?scope=session": "value items=session:1 a5fa20bda1f3",
+  "/v2/inbox?scope=session": "value items=session:1 257d0e37434f",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "composed interventions:recovery/dashboard/unavailable": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 6f3603d186f7",
+  "/v2/inbox": "value items=global:1 a8352cafd98b",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 2a264ff98e93",
-  "/v2/inbox?scope=global": "value items=global:1 6f3603d186f7",
-  "/v2/inbox?scope=session": "value items=session:1 16721229d690",
+  "/v2/inbox?scope=global": "value items=global:1 a8352cafd98b",
+  "/v2/inbox?scope=session": "value items=session:1 9d4f3c4a39f2",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -564,28 +564,28 @@
  },
  "composed interventions:recovery/dashboard/unavailable after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/dashboard/unavailable again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/dashboard/unavailable before": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 2a264ff98e93",
-  "/v2/inbox?scope=session": "value items=session:1 16721229d690",
+  "/v2/inbox?scope=session": "value items=session:1 9d4f3c4a39f2",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "composed interventions:recovery/sidebar/not_checked": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 b8e9ca8560b0",
+  "/v2/inbox": "value items=global:1 42f9a6d41214",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 1786be458da0",
-  "/v2/inbox?scope=global": "value items=global:1 b8e9ca8560b0",
-  "/v2/inbox?scope=session": "value items=session:1 4c15776add70",
+  "/v2/inbox?scope=global": "value items=global:1 42f9a6d41214",
+  "/v2/inbox?scope=session": "value items=session:1 3975ab6b7813",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -603,28 +603,28 @@
  },
  "composed interventions:recovery/sidebar/not_checked after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/sidebar/not_checked again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/sidebar/not_checked before": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 1786be458da0",
-  "/v2/inbox?scope=session": "value items=session:1 4c15776add70",
+  "/v2/inbox?scope=session": "value items=session:1 3975ab6b7813",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "composed interventions:recovery/sidebar/present": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 ba5820cc8fc7",
+  "/v2/inbox": "value items=global:1 31e66906c905",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 5d73316daaea",
-  "/v2/inbox?scope=global": "value items=global:1 ba5820cc8fc7",
-  "/v2/inbox?scope=session": "value items=session:1 a5fa20bda1f3",
+  "/v2/inbox?scope=global": "value items=global:1 31e66906c905",
+  "/v2/inbox?scope=session": "value items=session:1 257d0e37434f",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -642,28 +642,28 @@
  },
  "composed interventions:recovery/sidebar/present after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/sidebar/present again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/sidebar/present before": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 5d73316daaea",
-  "/v2/inbox?scope=session": "value items=session:1 a5fa20bda1f3",
+  "/v2/inbox?scope=session": "value items=session:1 257d0e37434f",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "composed interventions:recovery/sidebar/unavailable": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 6f3603d186f7",
+  "/v2/inbox": "value items=global:1 a8352cafd98b",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 2a264ff98e93",
-  "/v2/inbox?scope=global": "value items=global:1 6f3603d186f7",
-  "/v2/inbox?scope=session": "value items=session:1 16721229d690",
+  "/v2/inbox?scope=global": "value items=global:1 a8352cafd98b",
+  "/v2/inbox?scope=session": "value items=session:1 9d4f3c4a39f2",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -681,29 +681,29 @@
  },
  "composed interventions:recovery/sidebar/unavailable after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/sidebar/unavailable again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 7f09ce98e9e4"
+  "/v2/inbox?scope=session": "value items=session:1 44a8e6b3722e"
  },
  "composed interventions:recovery/sidebar/unavailable before": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 2a264ff98e93",
-  "/v2/inbox?scope=session": "value items=session:1 16721229d690",
+  "/v2/inbox?scope=session": "value items=session:1 9d4f3c4a39f2",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "composed retry-limit:retry-limit-all/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:2 67b3be3bcc81",
+  "/v2/inbox": "value items=global:2 afa8c1477dd9",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value c599e0b56e19",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "value 7928d9ee0911",
-  "/v2/inbox?scope=global": "value items=global:2 67b3be3bcc81",
-  "/v2/inbox?scope=session": "value items=session:2 c87a1c2e4495",
+  "/v2/inbox?scope=global": "value items=global:2 afa8c1477dd9",
+  "/v2/inbox?scope=session": "value items=session:2 edf255b73ca1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -721,24 +721,24 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-all/dashboard before": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value c599e0b56e19",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "value 7928d9ee0911",
-  "/v2/inbox?scope=session": "value items=session:2 c87a1c2e4495",
+  "/v2/inbox?scope=session": "value items=session:2 edf255b73ca1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=4 25d2cf82ebff",
   "/v2/workstreams/omnim-ai-factonio-retry-limit-decisions": "value units=4 80c2899fb64a",
   "/v2/workstreams?scope=session": "value ws=session:2 e202bd8ae25a"
  },
  "composed retry-limit:retry-limit-all/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:2 67b3be3bcc81",
+  "/v2/inbox": "value items=global:2 afa8c1477dd9",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value c599e0b56e19",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "value 7928d9ee0911",
-  "/v2/inbox?scope=global": "value items=global:2 67b3be3bcc81",
-  "/v2/inbox?scope=session": "value items=session:2 c87a1c2e4495",
+  "/v2/inbox?scope=global": "value items=global:2 afa8c1477dd9",
+  "/v2/inbox?scope=session": "value items=session:2 edf255b73ca1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -756,23 +756,23 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-all/sidebar before": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value c599e0b56e19",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "value 7928d9ee0911",
-  "/v2/inbox?scope=session": "value items=session:2 c87a1c2e4495",
+  "/v2/inbox?scope=session": "value items=session:2 edf255b73ca1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=4 25d2cf82ebff",
   "/v2/workstreams/omnim-ai-factonio-retry-limit-decisions": "value units=4 80c2899fb64a",
   "/v2/workstreams?scope=session": "value ws=session:2 e202bd8ae25a"
  },
  "composed retry-limit:retry-limit-decide/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 e95c5d0b9494",
+  "/v2/inbox": "value items=global:1 199c5edde433",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value ce2de754a86a",
-  "/v2/inbox?scope=global": "value items=global:1 e95c5d0b9494",
-  "/v2/inbox?scope=session": "value items=session:1 e4fa86fa4f88",
+  "/v2/inbox?scope=global": "value items=global:1 199c5edde433",
+  "/v2/inbox?scope=session": "value items=session:1 0fee6296928d",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -789,21 +789,21 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-decide/dashboard before": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value ce2de754a86a",
-  "/v2/inbox?scope=session": "value items=session:1 e4fa86fa4f88",
+  "/v2/inbox?scope=session": "value items=session:1 0fee6296928d",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 43e641413cd1",
   "/v2/workstreams?scope=session": "value ws=session:1 b91bc8bb6c07"
  },
  "composed retry-limit:retry-limit-decide/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 e95c5d0b9494",
+  "/v2/inbox": "value items=global:1 199c5edde433",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value ce2de754a86a",
-  "/v2/inbox?scope=global": "value items=global:1 e95c5d0b9494",
-  "/v2/inbox?scope=session": "value items=session:1 e4fa86fa4f88",
+  "/v2/inbox?scope=global": "value items=global:1 199c5edde433",
+  "/v2/inbox?scope=session": "value items=session:1 0fee6296928d",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -820,21 +820,21 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-decide/sidebar before": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value ce2de754a86a",
-  "/v2/inbox?scope=session": "value items=session:1 e4fa86fa4f88",
+  "/v2/inbox?scope=session": "value items=session:1 0fee6296928d",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 43e641413cd1",
   "/v2/workstreams?scope=session": "value ws=session:1 b91bc8bb6c07"
  },
  "composed retry-limit:retry-limit-disabled/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 3035480f1173",
+  "/v2/inbox": "value items=global:1 7614e8256609",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value a6d8fe29552f",
-  "/v2/inbox?scope=global": "value items=global:1 3035480f1173",
-  "/v2/inbox?scope=session": "value items=session:1 7f78d6c54976",
+  "/v2/inbox?scope=global": "value items=global:1 7614e8256609",
+  "/v2/inbox?scope=session": "value items=session:1 b605307290c0",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -851,21 +851,21 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-disabled/dashboard before": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value a6d8fe29552f",
-  "/v2/inbox?scope=session": "value items=session:1 7f78d6c54976",
+  "/v2/inbox?scope=session": "value items=session:1 b605307290c0",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 a399d06c3456",
   "/v2/workstreams?scope=session": "value ws=session:1 06724fd7a954"
  },
  "composed retry-limit:retry-limit-disabled/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 3035480f1173",
+  "/v2/inbox": "value items=global:1 7614e8256609",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value a6d8fe29552f",
-  "/v2/inbox?scope=global": "value items=global:1 3035480f1173",
-  "/v2/inbox?scope=session": "value items=session:1 7f78d6c54976",
+  "/v2/inbox?scope=global": "value items=global:1 7614e8256609",
+  "/v2/inbox?scope=session": "value items=session:1 b605307290c0",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -882,20 +882,20 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-disabled/sidebar before": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value a6d8fe29552f",
-  "/v2/inbox?scope=session": "value items=session:1 7f78d6c54976",
+  "/v2/inbox?scope=session": "value items=session:1 b605307290c0",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 a399d06c3456",
   "/v2/workstreams?scope=session": "value ws=session:1 06724fd7a954"
  },
  "composed retry-limit:retry-limit-not-started/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -912,19 +912,19 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-not-started/dashboard before": {
-  "/status": "value 3ac235a72902",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/status": "value a7cff955cf1f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 3a6b60c5f551",
   "/v2/workstreams?scope=session": "value ws=session:1 3a2e80e594ae"
  },
  "composed retry-limit:retry-limit-not-started/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -941,20 +941,20 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-not-started/sidebar before": {
-  "/status": "value 0802d0406721",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/status": "value 13508fccb046",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 3a6b60c5f551",
   "/v2/workstreams?scope=session": "value ws=session:1 3a2e80e594ae"
  },
  "composed retry-limit:retry-limit-older/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 1ede9fbcb3b0",
+  "/v2/inbox": "value items=global:1 df55fd1a87dd",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value 660d09c7bcbd",
-  "/v2/inbox?scope=global": "value items=global:1 1ede9fbcb3b0",
-  "/v2/inbox?scope=session": "value items=session:1 414807d5010e",
+  "/v2/inbox?scope=global": "value items=global:1 df55fd1a87dd",
+  "/v2/inbox?scope=session": "value items=session:1 08b3e8d72100",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -971,21 +971,21 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-older/dashboard before": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value 660d09c7bcbd",
-  "/v2/inbox?scope=session": "value items=session:1 414807d5010e",
+  "/v2/inbox?scope=session": "value items=session:1 08b3e8d72100",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 6095b4d220f6",
   "/v2/workstreams?scope=session": "value ws=session:1 342c72f97690"
  },
  "composed retry-limit:retry-limit-older/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 1ede9fbcb3b0",
+  "/v2/inbox": "value items=global:1 df55fd1a87dd",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value 660d09c7bcbd",
-  "/v2/inbox?scope=global": "value items=global:1 1ede9fbcb3b0",
-  "/v2/inbox?scope=session": "value items=session:1 414807d5010e",
+  "/v2/inbox?scope=global": "value items=global:1 df55fd1a87dd",
+  "/v2/inbox?scope=session": "value items=session:1 08b3e8d72100",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1002,21 +1002,21 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-older/sidebar before": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value 660d09c7bcbd",
-  "/v2/inbox?scope=session": "value items=session:1 414807d5010e",
+  "/v2/inbox?scope=session": "value items=session:1 08b3e8d72100",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 6095b4d220f6",
   "/v2/workstreams?scope=session": "value ws=session:1 342c72f97690"
  },
  "composed retry-limit:retry-limit-owner/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 3366bc620433",
+  "/v2/inbox": "value items=global:1 a1ec770d0c9d",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value c599e0b56e19",
-  "/v2/inbox?scope=global": "value items=global:1 3366bc620433",
-  "/v2/inbox?scope=session": "value items=session:1 ef0618a4fca2",
+  "/v2/inbox?scope=global": "value items=global:1 a1ec770d0c9d",
+  "/v2/inbox?scope=session": "value items=session:1 974369698dbf",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1034,32 +1034,32 @@
  },
  "composed retry-limit:retry-limit-owner/dashboard after": {
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 948fb89eb7bc",
   "/v2/workstreams?scope=session": "value ws=session:1 e8d7ebfb1ce2"
  },
  "composed retry-limit:retry-limit-owner/dashboard again": {
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 948fb89eb7bc",
   "/v2/workstreams?scope=session": "value ws=session:1 e8d7ebfb1ce2"
  },
  "composed retry-limit:retry-limit-owner/dashboard before": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value c599e0b56e19",
-  "/v2/inbox?scope=session": "value items=session:1 ef0618a4fca2",
+  "/v2/inbox?scope=session": "value items=session:1 974369698dbf",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 800030010b77",
   "/v2/workstreams?scope=session": "value ws=session:1 342c72f97690"
  },
  "composed retry-limit:retry-limit-owner/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 3366bc620433",
+  "/v2/inbox": "value items=global:1 a1ec770d0c9d",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value c599e0b56e19",
-  "/v2/inbox?scope=global": "value items=global:1 3366bc620433",
-  "/v2/inbox?scope=session": "value items=session:1 ef0618a4fca2",
+  "/v2/inbox?scope=global": "value items=global:1 a1ec770d0c9d",
+  "/v2/inbox?scope=session": "value items=session:1 974369698dbf",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1077,32 +1077,32 @@
  },
  "composed retry-limit:retry-limit-owner/sidebar after": {
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 948fb89eb7bc",
   "/v2/workstreams?scope=session": "value ws=session:1 e8d7ebfb1ce2"
  },
  "composed retry-limit:retry-limit-owner/sidebar again": {
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 948fb89eb7bc",
   "/v2/workstreams?scope=session": "value ws=session:1 e8d7ebfb1ce2"
  },
  "composed retry-limit:retry-limit-owner/sidebar before": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "value c599e0b56e19",
-  "/v2/inbox?scope=session": "value items=session:1 ef0618a4fca2",
+  "/v2/inbox?scope=session": "value items=session:1 974369698dbf",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 800030010b77",
   "/v2/workstreams?scope=session": "value ws=session:1 342c72f97690"
  },
  "composed retry-limit:retry-limit-running/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 d3bc2eba816a",
+  "/v2/inbox": "value items=global:1 182d348637b2",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "value 6d749461d840",
-  "/v2/inbox?scope=global": "value items=global:1 d3bc2eba816a",
-  "/v2/inbox?scope=session": "value items=session:1 37204dabcceb",
+  "/v2/inbox?scope=global": "value items=global:1 182d348637b2",
+  "/v2/inbox?scope=session": "value items=session:1 0e331d08eef1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1119,21 +1119,21 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-running/dashboard before": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "value 6d749461d840",
-  "/v2/inbox?scope=session": "value items=session:1 37204dabcceb",
+  "/v2/inbox?scope=session": "value items=session:1 0e331d08eef1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 6c15eb3bbebb",
   "/v2/workstreams?scope=session": "value ws=session:1 c1114d21a035"
  },
  "composed retry-limit:retry-limit-running/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 d3bc2eba816a",
+  "/v2/inbox": "value items=global:1 182d348637b2",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "value 6d749461d840",
-  "/v2/inbox?scope=global": "value items=global:1 d3bc2eba816a",
-  "/v2/inbox?scope=session": "value items=session:1 37204dabcceb",
+  "/v2/inbox?scope=global": "value items=global:1 182d348637b2",
+  "/v2/inbox?scope=session": "value items=session:1 0e331d08eef1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1150,20 +1150,20 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-running/sidebar before": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "value 6d749461d840",
-  "/v2/inbox?scope=session": "value items=session:1 37204dabcceb",
+  "/v2/inbox?scope=session": "value items=session:1 0e331d08eef1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 6c15eb3bbebb",
   "/v2/workstreams?scope=session": "value ws=session:1 c1114d21a035"
  },
  "composed retry-limit:retry-limit-today/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1181,20 +1181,20 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-today/dashboard before": {
-  "/status": "value 3ac235a72902",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/status": "value a7cff955cf1f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=4 b89d85f8b7fb",
   "/v2/workstreams/omnim-ai-factonio-retry-limit-decisions": "value units=4 95f2e314727c",
   "/v2/workstreams?scope=session": "value ws=session:2 11fde029fedd"
  },
  "composed retry-limit:retry-limit-today/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1212,20 +1212,20 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-today/sidebar before": {
-  "/status": "value 0802d0406721",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/status": "value 13508fccb046",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=4 b89d85f8b7fb",
   "/v2/workstreams/omnim-ai-factonio-retry-limit-decisions": "value units=4 95f2e314727c",
   "/v2/workstreams?scope=session": "value ws=session:2 11fde029fedd"
  },
  "composed retry-limit:retry-limit-unknown/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1242,19 +1242,19 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-unknown/dashboard before": {
-  "/status": "value 3ac235a72902",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/status": "value a7cff955cf1f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 d11fa3239df7",
   "/v2/workstreams?scope=session": "value ws=session:1 cfe80a4dbf6d"
  },
  "composed retry-limit:retry-limit-unknown/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1271,19 +1271,19 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "composed retry-limit:retry-limit-unknown/sidebar before": {
-  "/status": "value 0802d0406721",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/status": "value 13508fccb046",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 d11fa3239df7",
   "/v2/workstreams?scope=session": "value ws=session:1 cfe80a4dbf6d"
  },
  "composed retry:retry-1/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1296,12 +1296,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed retry:retry-2/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1314,12 +1314,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed retry:retry-3/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1332,12 +1332,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed retry:retry-4/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1350,13 +1350,13 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed retry:retry-5/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 382064d76564",
+  "/v2/inbox": "value items=global:1 a192e2972701",
   "/v2/inbox/land_change%3Aomnim-ai-factonio%3A521": "value 551acf7a931f",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:1 382064d76564",
-  "/v2/inbox?scope=session": "value items=session:1 84ce92574dd3",
+  "/v2/inbox?scope=global": "value items=global:1 a192e2972701",
+  "/v2/inbox?scope=session": "value items=session:1 05ac92ca06fd",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1369,12 +1369,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed retry:retry-6/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1387,13 +1387,13 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed retry:retry-7/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 f19618f19fea",
+  "/v2/inbox": "value items=global:1 07c2d5d88992",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/specialist_rejection%3Aomnim-ai-factonio%3A572": "value 946e0009d6d8",
-  "/v2/inbox?scope=global": "value items=global:1 f19618f19fea",
-  "/v2/inbox?scope=session": "value items=session:1 052f53cac832",
+  "/v2/inbox?scope=global": "value items=global:1 07c2d5d88992",
+  "/v2/inbox?scope=session": "value items=session:1 55ed0f786df3",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1406,14 +1406,14 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed retry:retry-all/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:2 e94a5d178b10",
+  "/v2/inbox": "value items=global:2 bb3fd31d3f3d",
   "/v2/inbox/land_change%3Aomnim-ai-factonio%3A521": "value 551acf7a931f",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/specialist_rejection%3Aomnim-ai-factonio%3A572": "value 946e0009d6d8",
-  "/v2/inbox?scope=global": "value items=global:2 e94a5d178b10",
-  "/v2/inbox?scope=session": "value items=session:2 03b7d61b31fa",
+  "/v2/inbox?scope=global": "value items=global:2 bb3fd31d3f3d",
+  "/v2/inbox?scope=session": "value items=session:2 7ac78ffe93be",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1427,12 +1427,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed retry:retry-fallback/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1445,12 +1445,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed retry:retry-reruns/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1463,12 +1463,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-blocked/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1481,12 +1481,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-disagreement/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1499,13 +1499,13 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-failure/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:1 449e3aa2ffaf",
+  "/v2/inbox": "value items=global:1 1081070b7793",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/review_rejection%3Aomnim-ai-factonio%3A41": "value 584bf1e71bc4",
-  "/v2/inbox?scope=global": "value items=global:1 449e3aa2ffaf",
-  "/v2/inbox?scope=session": "value items=session:1 3d12d704dc93",
+  "/v2/inbox?scope=global": "value items=global:1 1081070b7793",
+  "/v2/inbox?scope=session": "value items=session:1 ee6a4c534313",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1518,12 +1518,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-fastpath/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1536,12 +1536,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-legacy/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1554,12 +1554,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-local/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1572,12 +1572,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-missing/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1590,12 +1590,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-pass/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1608,12 +1608,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-pending/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1626,12 +1626,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-plain/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1644,12 +1644,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-running/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1662,12 +1662,12 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed verify:verify-stale/sidebar": {
-  "/status": "value 0802d0406721",
+  "/status": "value 13508fccb046",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
+  "/v2/inbox": "value items=global:0 714dca636573",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1680,9 +1680,9 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed work-deps:dependencies-legacy/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:5 cf82b7063b94",
+  "/v2/inbox": "value items=global:5 ea6366d89b3d",
   "/v2/inbox/approve_design%3Aomnim-ai-factonio%3Apill": "value 17a8de92fbbe",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "value b4db6755d494",
   "/v2/inbox/approve_harness-8c1d0e7a2b9f4a63": "value cc984dcd7c1c",
@@ -1693,8 +1693,8 @@
   "/v2/inbox/reply_blocked-7a2e4c91d0b35f86": "value 999c92461b6a",
   "/v2/inbox/review_rejection%3Aomnim-ai-factonio%3A68": "value 26b189f73822",
   "/v2/inbox/review_rejection-51b7e09c3a2d8f14": "value 71ce0ae645b6",
-  "/v2/inbox?scope=global": "value items=global:5 cf82b7063b94",
-  "/v2/inbox?scope=session": "value items=session:4 dd7279d10c31",
+  "/v2/inbox?scope=global": "value items=global:5 ea6366d89b3d",
+  "/v2/inbox?scope=session": "value items=session:4 33cc69aa1a3b",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1708,9 +1708,9 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed work-deps:dependencies-no-plan/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:5 cf82b7063b94",
+  "/v2/inbox": "value items=global:5 ea6366d89b3d",
   "/v2/inbox/approve_design%3Aomnim-ai-factonio%3Apill": "value 17a8de92fbbe",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "value b4db6755d494",
   "/v2/inbox/approve_harness-8c1d0e7a2b9f4a63": "value cc984dcd7c1c",
@@ -1721,8 +1721,8 @@
   "/v2/inbox/reply_blocked-7a2e4c91d0b35f86": "value 999c92461b6a",
   "/v2/inbox/review_rejection%3Aomnim-ai-factonio%3A68": "value 26b189f73822",
   "/v2/inbox/review_rejection-51b7e09c3a2d8f14": "value 71ce0ae645b6",
-  "/v2/inbox?scope=global": "value items=global:5 cf82b7063b94",
-  "/v2/inbox?scope=session": "value items=session:4 dd7279d10c31",
+  "/v2/inbox?scope=global": "value items=global:5 ea6366d89b3d",
+  "/v2/inbox?scope=session": "value items=session:4 33cc69aa1a3b",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1736,9 +1736,9 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed work-deps:dependencies-stress/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:5 cf82b7063b94",
+  "/v2/inbox": "value items=global:5 ea6366d89b3d",
   "/v2/inbox/approve_design%3Aomnim-ai-factonio%3Apill": "value 17a8de92fbbe",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "value b4db6755d494",
   "/v2/inbox/approve_harness-8c1d0e7a2b9f4a63": "value cc984dcd7c1c",
@@ -1749,8 +1749,8 @@
   "/v2/inbox/reply_blocked-7a2e4c91d0b35f86": "value 999c92461b6a",
   "/v2/inbox/review_rejection%3Aomnim-ai-factonio%3A68": "value 26b189f73822",
   "/v2/inbox/review_rejection-51b7e09c3a2d8f14": "value 71ce0ae645b6",
-  "/v2/inbox?scope=global": "value items=global:5 cf82b7063b94",
-  "/v2/inbox?scope=session": "value items=session:4 dd7279d10c31",
+  "/v2/inbox?scope=global": "value items=global:5 ea6366d89b3d",
+  "/v2/inbox?scope=session": "value items=session:4 33cc69aa1a3b",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1764,9 +1764,9 @@
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
  "composed work-deps:dependencies/dashboard": {
-  "/status": "value 3ac235a72902",
+  "/status": "value a7cff955cf1f",
   "/v2/events": "value 423463abeb36",
-  "/v2/inbox": "value items=global:5 cf82b7063b94",
+  "/v2/inbox": "value items=global:5 ea6366d89b3d",
   "/v2/inbox/approve_design%3Aomnim-ai-factonio%3Apill": "value 17a8de92fbbe",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "value b4db6755d494",
   "/v2/inbox/approve_harness-8c1d0e7a2b9f4a63": "value cc984dcd7c1c",
@@ -1777,8 +1777,8 @@
   "/v2/inbox/reply_blocked-7a2e4c91d0b35f86": "value 999c92461b6a",
   "/v2/inbox/review_rejection%3Aomnim-ai-factonio%3A68": "value 26b189f73822",
   "/v2/inbox/review_rejection-51b7e09c3a2d8f14": "value 71ce0ae645b6",
-  "/v2/inbox?scope=global": "value items=global:5 cf82b7063b94",
-  "/v2/inbox?scope=session": "value items=session:4 dd7279d10c31",
+  "/v2/inbox?scope=global": "value items=global:5 ea6366d89b3d",
+  "/v2/inbox?scope=session": "value items=session:4 33cc69aa1a3b",
   "/v2/meta/taxonomy": "value a10c1e7cf7ae",
   "/v2/refresh": "value 388e5e7963a1",
   "/v2/repos": "value ced48214138a",
@@ -1796,10 +1796,10 @@
  },
  "direct cards:cards": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:1 6cd226fc2154",
+  "/v2/inbox": "value items=global:1 617ed32e6347",
   "/v2/inbox/land_change%3Aomnim-ai-factonio%3A521": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:1 6cd226fc2154",
-  "/v2/inbox?scope=session": "value items=session:1 0f197e98b87f",
+  "/v2/inbox?scope=global": "value items=global:1 617ed32e6347",
+  "/v2/inbox?scope=session": "value items=session:1 e708a74959f5",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:3 24648bf338d6",
   "/v2/trail?workstream=omnim-ai-factonio-billing-webhooks": "value items=-:3 267beebfd66e",
@@ -1832,9 +1832,9 @@
  },
  "direct dependencies:dependencies": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:3 24648bf338d6",
   "/v2/trail?workstream=omnim-ai-factonio-insights-performance-plots": "value items=-:3 101d46c59e74",
@@ -1851,9 +1851,9 @@
  },
  "direct dependencies:dependencies-ids": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:3 24648bf338d6",
   "/v2/trail?workstream=omnim-ai-factonio-production-site-launch": "value items=-:3 8933f25ffad6",
@@ -1870,9 +1870,9 @@
  },
  "direct dependencies:dependencies-legacy": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:3 24648bf338d6",
   "/v2/trail?workstream=omnim-ai-factonio-insights-performance-plots": "value items=-:3 101d46c59e74",
@@ -1889,9 +1889,9 @@
  },
  "direct dependencies:dependencies-no-plan": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:3 24648bf338d6",
   "/v2/trail?workstream=omnim-ai-factonio-retry-failed-uploads": "value items=-:3 8f13ebfada8d",
@@ -1911,9 +1911,9 @@
  },
  "direct dependencies:dependencies-open": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:3 24648bf338d6",
   "/v2/trail?workstream=omnim-ai-factonio-insights-performance-plots": "value items=-:3 101d46c59e74",
@@ -1930,9 +1930,9 @@
  },
  "direct dependencies:dependencies-stress": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:3 24648bf338d6",
   "/v2/trail?workstream=omnim-ai-factonio-production-site-launch": "value items=-:3 8933f25ffad6",
@@ -1965,14 +1965,14 @@
   ":scene": "undefined 64a56855c1f0"
  },
  "direct interventions:decision/dashboard/not_checked": {
-  "/status": "value 3c1fffb1420f",
-  "/v2/inbox": "value items=global:3 2f6f2cf5bcfb",
+  "/status": "value c179df272781",
+  "/v2/inbox": "value items=global:3 e21beadc1852",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "rejected 404 792386b3691e",
   "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "rejected 404 792386b3691e",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value e868e01a6e6f",
-  "/v2/inbox?scope=global": "value items=global:3 2f6f2cf5bcfb",
-  "/v2/inbox?scope=session": "value items=session:3 95b5c9ed1e75",
+  "/v2/inbox?scope=global": "value items=global:3 e21beadc1852",
+  "/v2/inbox?scope=session": "value items=session:3 dc102ede6b3c",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:3 42ba27a9e423",
@@ -1994,11 +1994,11 @@
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck #2": "rejected 404 792386b3691e"
  },
  "direct interventions:decision/dashboard/not_checked before": {
-  "/status": "value 3c1fffb1420f",
+  "/status": "value c179df272781",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "rejected 404 792386b3691e",
   "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value e868e01a6e6f",
-  "/v2/inbox?scope=session": "value items=session:3 95b5c9ed1e75",
+  "/v2/inbox?scope=session": "value items=session:3 dc102ede6b3c",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/acme-payments-api-rate-limit-i42": "value units=0 a0a675ffc86f",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
@@ -2009,14 +2009,14 @@
   "/v2/workstreams?scope=session": "value ws=session:3 a3a2a1722969"
  },
  "direct interventions:decision/sidebar/not_checked": {
-  "/status": "value 4fdba0367d2d",
-  "/v2/inbox": "value items=global:3 2f6f2cf5bcfb",
+  "/status": "value 02b674843bbf",
+  "/v2/inbox": "value items=global:3 e21beadc1852",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "rejected 404 792386b3691e",
   "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "rejected 404 792386b3691e",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value e868e01a6e6f",
-  "/v2/inbox?scope=global": "value items=global:3 2f6f2cf5bcfb",
-  "/v2/inbox?scope=session": "value items=session:3 95b5c9ed1e75",
+  "/v2/inbox?scope=global": "value items=global:3 e21beadc1852",
+  "/v2/inbox?scope=session": "value items=session:3 dc102ede6b3c",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:3 42ba27a9e423",
@@ -2038,11 +2038,11 @@
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck #2": "rejected 404 792386b3691e"
  },
  "direct interventions:decision/sidebar/not_checked before": {
-  "/status": "value 4fdba0367d2d",
+  "/status": "value 02b674843bbf",
   "/v2/inbox/approve_design-2c5f8e0a91b4d736": "rejected 404 792386b3691e",
   "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value e868e01a6e6f",
-  "/v2/inbox?scope=session": "value items=session:3 95b5c9ed1e75",
+  "/v2/inbox?scope=session": "value items=session:3 dc102ede6b3c",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/acme-payments-api-rate-limit-i42": "value units=0 a0a675ffc86f",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
@@ -2053,12 +2053,12 @@
   "/v2/workstreams?scope=session": "value ws=session:3 a3a2a1722969"
  },
  "direct interventions:long/dashboard/not_checked": {
-  "/status": "value 21ae98a7f74b",
-  "/v2/inbox": "value items=global:1 8d5314a9e945",
+  "/status": "value 46ed587c045f",
+  "/v2/inbox": "value items=global:1 4cc6a3df29f7",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18": "value 9bd8979d5639",
-  "/v2/inbox?scope=global": "value items=global:1 8d5314a9e945",
-  "/v2/inbox?scope=session": "value items=session:1 7eb4f38e9dc1",
+  "/v2/inbox?scope=global": "value items=global:1 4cc6a3df29f7",
+  "/v2/inbox?scope=session": "value items=session:1 1511b4a6ff97",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 6dfe01a027d1",
@@ -2074,9 +2074,9 @@
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18/recheck #2": "rejected 404 792386b3691e"
  },
  "direct interventions:long/dashboard/not_checked before": {
-  "/status": "value 21ae98a7f74b",
+  "/status": "value 46ed587c045f",
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18": "value 9bd8979d5639",
-  "/v2/inbox?scope=session": "value items=session:1 7eb4f38e9dc1",
+  "/v2/inbox?scope=session": "value items=session:1 1511b4a6ff97",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/acme-payments-api-consumer-retries": "value units=0 a0d108dfa665",
   "/v2/workstreams?scope=session": "value ws=session:1 928c754b9637"
@@ -2085,12 +2085,12 @@
   "/v2/workstreams?scope=session": "value ws=session:1 928c754b9637"
  },
  "direct interventions:long/sidebar/not_checked": {
-  "/status": "value 26374db97ac7",
-  "/v2/inbox": "value items=global:1 8d5314a9e945",
+  "/status": "value f4edf0032b71",
+  "/v2/inbox": "value items=global:1 4cc6a3df29f7",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18": "value 9bd8979d5639",
-  "/v2/inbox?scope=global": "value items=global:1 8d5314a9e945",
-  "/v2/inbox?scope=session": "value items=session:1 7eb4f38e9dc1",
+  "/v2/inbox?scope=global": "value items=global:1 4cc6a3df29f7",
+  "/v2/inbox?scope=session": "value items=session:1 1511b4a6ff97",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 6dfe01a027d1",
@@ -2106,9 +2106,9 @@
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18/recheck #2": "rejected 404 792386b3691e"
  },
  "direct interventions:long/sidebar/not_checked before": {
-  "/status": "value 26374db97ac7",
+  "/status": "value f4edf0032b71",
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18": "value 9bd8979d5639",
-  "/v2/inbox?scope=session": "value items=session:1 7eb4f38e9dc1",
+  "/v2/inbox?scope=session": "value items=session:1 1511b4a6ff97",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/acme-payments-api-consumer-retries": "value units=0 a0d108dfa665",
   "/v2/workstreams?scope=session": "value ws=session:1 928c754b9637"
@@ -2117,16 +2117,16 @@
   "/v2/workstreams?scope=session": "value ws=session:1 928c754b9637"
  },
  "direct interventions:missing/dashboard/not_checked": {
-  "/status": "value d7252c0a5111",
-  "/v2/inbox": "value items=global:5 088d72fba0bb",
+  "/status": "value 1d28ed90c286",
+  "/v2/inbox": "value items=global:5 ecd45ef240ab",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35": "value 36f0ea008454",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f36": "value 4e18595782fa",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f37": "value 818d9521dbfe",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f38": "value c9650027ed8c",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:5 088d72fba0bb",
-  "/v2/inbox?scope=session": "value items=session:5 779ec3273b33",
+  "/v2/inbox?scope=global": "value items=global:5 ecd45ef240ab",
+  "/v2/inbox?scope=session": "value items=session:5 dadea2a3cf09",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 4a7f8dce0c43",
@@ -2150,13 +2150,13 @@
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39/recheck #2": "rejected 404 792386b3691e"
  },
  "direct interventions:missing/dashboard/not_checked before": {
-  "/status": "value d7252c0a5111",
+  "/status": "value 1d28ed90c286",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35": "value 36f0ea008454",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f36": "value 4e18595782fa",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f37": "value 818d9521dbfe",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f38": "value c9650027ed8c",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=session": "value items=session:5 779ec3273b33",
+  "/v2/inbox?scope=session": "value items=session:5 dadea2a3cf09",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/acme-payments-api-ledger-export": "value units=0 a707d004267c",
   "/v2/workstreams?scope=session": "value ws=session:1 131e03b937fb"
@@ -2165,16 +2165,16 @@
   "/v2/workstreams?scope=session": "value ws=session:1 131e03b937fb"
  },
  "direct interventions:missing/sidebar/not_checked": {
-  "/status": "value 0432aaa5eda9",
-  "/v2/inbox": "value items=global:5 088d72fba0bb",
+  "/status": "value 119a76ce98d7",
+  "/v2/inbox": "value items=global:5 ecd45ef240ab",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35": "value 36f0ea008454",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f36": "value 4e18595782fa",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f37": "value 818d9521dbfe",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f38": "value c9650027ed8c",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=global": "value items=global:5 088d72fba0bb",
-  "/v2/inbox?scope=session": "value items=session:5 779ec3273b33",
+  "/v2/inbox?scope=global": "value items=global:5 ecd45ef240ab",
+  "/v2/inbox?scope=session": "value items=session:5 dadea2a3cf09",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 4a7f8dce0c43",
@@ -2198,13 +2198,13 @@
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39/recheck #2": "rejected 404 792386b3691e"
  },
  "direct interventions:missing/sidebar/not_checked before": {
-  "/status": "value 0432aaa5eda9",
+  "/status": "value 119a76ce98d7",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35": "value 36f0ea008454",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f36": "value 4e18595782fa",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f37": "value 818d9521dbfe",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f38": "value c9650027ed8c",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f39": "rejected 404 792386b3691e",
-  "/v2/inbox?scope=session": "value items=session:5 779ec3273b33",
+  "/v2/inbox?scope=session": "value items=session:5 dadea2a3cf09",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/acme-payments-api-ledger-export": "value units=0 a707d004267c",
   "/v2/workstreams?scope=session": "value ws=session:1 131e03b937fb"
@@ -2225,12 +2225,12 @@
   ":scene": "undefined 64a56855c1f0"
  },
  "direct interventions:recovery-cleared/dashboard/not_checked": {
-  "/status": "value 6667b142a69e",
-  "/v2/inbox": "value items=global:1 403335f52bf1",
+  "/status": "value 86a4411495b8",
+  "/v2/inbox": "value items=global:1 12041dbc6c47",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 0669421ec9af",
-  "/v2/inbox?scope=global": "value items=global:1 403335f52bf1",
-  "/v2/inbox?scope=session": "value items=session:1 020ab2742651",
+  "/v2/inbox?scope=global": "value items=global:1 12041dbc6c47",
+  "/v2/inbox?scope=session": "value items=session:1 a2079f270c7a",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 a9a070444424",
@@ -2246,9 +2246,9 @@
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck #2": "rejected 404 792386b3691e"
  },
  "direct interventions:recovery-cleared/dashboard/not_checked before": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 0669421ec9af",
-  "/v2/inbox?scope=session": "value items=session:1 020ab2742651",
+  "/v2/inbox?scope=session": "value items=session:1 a2079f270c7a",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
@@ -2257,12 +2257,12 @@
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "direct interventions:recovery-cleared/sidebar/not_checked": {
-  "/status": "value 492376faebc0",
-  "/v2/inbox": "value items=global:1 403335f52bf1",
+  "/status": "value ce993fe0751d",
+  "/v2/inbox": "value items=global:1 12041dbc6c47",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 0669421ec9af",
-  "/v2/inbox?scope=global": "value items=global:1 403335f52bf1",
-  "/v2/inbox?scope=session": "value items=session:1 020ab2742651",
+  "/v2/inbox?scope=global": "value items=global:1 12041dbc6c47",
+  "/v2/inbox?scope=session": "value items=session:1 a2079f270c7a",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 a9a070444424",
@@ -2278,9 +2278,9 @@
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck #2": "rejected 404 792386b3691e"
  },
  "direct interventions:recovery-cleared/sidebar/not_checked before": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 0669421ec9af",
-  "/v2/inbox?scope=session": "value items=session:1 020ab2742651",
+  "/v2/inbox?scope=session": "value items=session:1 a2079f270c7a",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
@@ -2289,12 +2289,12 @@
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "direct interventions:recovery/dashboard/not_checked": {
-  "/status": "value 6667b142a69e",
-  "/v2/inbox": "value items=global:1 0ed14a484bb4",
+  "/status": "value 86a4411495b8",
+  "/v2/inbox": "value items=global:1 5cba6363d6f2",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 1786be458da0",
-  "/v2/inbox?scope=global": "value items=global:1 0ed14a484bb4",
-  "/v2/inbox?scope=session": "value items=session:1 d39ec1ac7906",
+  "/v2/inbox?scope=global": "value items=global:1 5cba6363d6f2",
+  "/v2/inbox?scope=session": "value items=session:1 efa8bfca4cce",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 a9a070444424",
@@ -2311,16 +2311,16 @@
  },
  "direct interventions:recovery/dashboard/not_checked after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/dashboard/not_checked again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/dashboard/not_checked before": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 1786be458da0",
-  "/v2/inbox?scope=session": "value items=session:1 d39ec1ac7906",
+  "/v2/inbox?scope=session": "value items=session:1 efa8bfca4cce",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
@@ -2329,12 +2329,12 @@
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "direct interventions:recovery/dashboard/present": {
-  "/status": "value 6667b142a69e",
-  "/v2/inbox": "value items=global:1 19269412b9d9",
+  "/status": "value 86a4411495b8",
+  "/v2/inbox": "value items=global:1 88456aa1d87c",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 5d73316daaea",
-  "/v2/inbox?scope=global": "value items=global:1 19269412b9d9",
-  "/v2/inbox?scope=session": "value items=session:1 d50d48afb5a7",
+  "/v2/inbox?scope=global": "value items=global:1 88456aa1d87c",
+  "/v2/inbox?scope=session": "value items=session:1 f7161d590415",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 a9a070444424",
@@ -2351,16 +2351,16 @@
  },
  "direct interventions:recovery/dashboard/present after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/dashboard/present again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/dashboard/present before": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 5d73316daaea",
-  "/v2/inbox?scope=session": "value items=session:1 d50d48afb5a7",
+  "/v2/inbox?scope=session": "value items=session:1 f7161d590415",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
@@ -2369,12 +2369,12 @@
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "direct interventions:recovery/dashboard/unavailable": {
-  "/status": "value 6667b142a69e",
-  "/v2/inbox": "value items=global:1 f0e895d1ddaf",
+  "/status": "value 86a4411495b8",
+  "/v2/inbox": "value items=global:1 66742fe24b01",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 2a264ff98e93",
-  "/v2/inbox?scope=global": "value items=global:1 f0e895d1ddaf",
-  "/v2/inbox?scope=session": "value items=session:1 c5ac95175b94",
+  "/v2/inbox?scope=global": "value items=global:1 66742fe24b01",
+  "/v2/inbox?scope=session": "value items=session:1 ea297e004a4b",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 a9a070444424",
@@ -2391,16 +2391,16 @@
  },
  "direct interventions:recovery/dashboard/unavailable after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/dashboard/unavailable again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/dashboard/unavailable before": {
-  "/status": "value 6667b142a69e",
+  "/status": "value 86a4411495b8",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 2a264ff98e93",
-  "/v2/inbox?scope=session": "value items=session:1 c5ac95175b94",
+  "/v2/inbox?scope=session": "value items=session:1 ea297e004a4b",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
@@ -2409,12 +2409,12 @@
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "direct interventions:recovery/sidebar/not_checked": {
-  "/status": "value 492376faebc0",
-  "/v2/inbox": "value items=global:1 0ed14a484bb4",
+  "/status": "value ce993fe0751d",
+  "/v2/inbox": "value items=global:1 5cba6363d6f2",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 1786be458da0",
-  "/v2/inbox?scope=global": "value items=global:1 0ed14a484bb4",
-  "/v2/inbox?scope=session": "value items=session:1 d39ec1ac7906",
+  "/v2/inbox?scope=global": "value items=global:1 5cba6363d6f2",
+  "/v2/inbox?scope=session": "value items=session:1 efa8bfca4cce",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 a9a070444424",
@@ -2431,16 +2431,16 @@
  },
  "direct interventions:recovery/sidebar/not_checked after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/sidebar/not_checked again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/sidebar/not_checked before": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 1786be458da0",
-  "/v2/inbox?scope=session": "value items=session:1 d39ec1ac7906",
+  "/v2/inbox?scope=session": "value items=session:1 efa8bfca4cce",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
@@ -2449,12 +2449,12 @@
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "direct interventions:recovery/sidebar/present": {
-  "/status": "value 492376faebc0",
-  "/v2/inbox": "value items=global:1 19269412b9d9",
+  "/status": "value ce993fe0751d",
+  "/v2/inbox": "value items=global:1 88456aa1d87c",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 5d73316daaea",
-  "/v2/inbox?scope=global": "value items=global:1 19269412b9d9",
-  "/v2/inbox?scope=session": "value items=session:1 d50d48afb5a7",
+  "/v2/inbox?scope=global": "value items=global:1 88456aa1d87c",
+  "/v2/inbox?scope=session": "value items=session:1 f7161d590415",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 a9a070444424",
@@ -2471,16 +2471,16 @@
  },
  "direct interventions:recovery/sidebar/present after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/sidebar/present again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/sidebar/present before": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 5d73316daaea",
-  "/v2/inbox?scope=session": "value items=session:1 d50d48afb5a7",
+  "/v2/inbox?scope=session": "value items=session:1 f7161d590415",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
@@ -2489,12 +2489,12 @@
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
  },
  "direct interventions:recovery/sidebar/unavailable": {
-  "/status": "value 492376faebc0",
-  "/v2/inbox": "value items=global:1 f0e895d1ddaf",
+  "/status": "value ce993fe0751d",
+  "/v2/inbox": "value items=global:1 66742fe24b01",
   "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 2a264ff98e93",
-  "/v2/inbox?scope=global": "value items=global:1 f0e895d1ddaf",
-  "/v2/inbox?scope=session": "value items=session:1 c5ac95175b94",
+  "/v2/inbox?scope=global": "value items=global:1 66742fe24b01",
+  "/v2/inbox?scope=session": "value items=session:1 ea297e004a4b",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/trail": "value items=-:0 2f7346917b41",
   "/v2/workstreams": "value ws=global:1 a9a070444424",
@@ -2511,16 +2511,16 @@
  },
  "direct interventions:recovery/sidebar/unavailable after": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/sidebar/unavailable again": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value b4292e26d8cb",
-  "/v2/inbox?scope=session": "value items=session:1 bcf3cae17cc9"
+  "/v2/inbox?scope=session": "value items=session:1 ff543ec44b18"
  },
  "direct interventions:recovery/sidebar/unavailable before": {
-  "/status": "value 492376faebc0",
+  "/status": "value ce993fe0751d",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 2a264ff98e93",
-  "/v2/inbox?scope=session": "value items=session:1 c5ac95175b94",
+  "/v2/inbox?scope=session": "value items=session:1 ea297e004a4b",
   "/v2/meta/taxonomy": "undefined 64a56855c1f0",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value units=0 de82cb58a5bb",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5"
@@ -2557,11 +2557,11 @@
  },
  "direct retry-limit:retry-limit-all/sidebar": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:2 67b3be3bcc81",
+  "/v2/inbox": "value items=global:2 afa8c1477dd9",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:2 67b3be3bcc81",
-  "/v2/inbox?scope=session": "value items=session:2 c87a1c2e4495",
+  "/v2/inbox?scope=global": "value items=global:2 afa8c1477dd9",
+  "/v2/inbox?scope=session": "value items=session:2 edf255b73ca1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:2 33475eae82cd",
@@ -2581,7 +2581,7 @@
   "/status": "undefined 64a56855c1f0",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=session": "value items=session:2 c87a1c2e4495",
+  "/v2/inbox?scope=session": "value items=session:2 edf255b73ca1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=4 31b83f993536",
   "/v2/workstreams/omnim-ai-factonio-retry-limit-decisions": "value units=4 aa75e2c0557f",
@@ -2595,10 +2595,10 @@
  },
  "direct retry-limit:retry-limit-decide/sidebar": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:1 e95c5d0b9494",
+  "/v2/inbox": "value items=global:1 199c5edde433",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:1 e95c5d0b9494",
-  "/v2/inbox?scope=session": "value items=session:1 e4fa86fa4f88",
+  "/v2/inbox?scope=global": "value items=global:1 199c5edde433",
+  "/v2/inbox?scope=session": "value items=session:1 0fee6296928d",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 1ff7282ff1ea",
@@ -2616,7 +2616,7 @@
  "direct retry-limit:retry-limit-decide/sidebar before": {
   "/status": "undefined 64a56855c1f0",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=session": "value items=session:1 e4fa86fa4f88",
+  "/v2/inbox?scope=session": "value items=session:1 0fee6296928d",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 ee292281e258",
   "/v2/workstreams?scope=session": "value ws=session:1 1ff7282ff1ea"
@@ -2629,10 +2629,10 @@
  },
  "direct retry-limit:retry-limit-disabled/sidebar": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:1 3035480f1173",
+  "/v2/inbox": "value items=global:1 7614e8256609",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:1 3035480f1173",
-  "/v2/inbox?scope=session": "value items=session:1 7f78d6c54976",
+  "/v2/inbox?scope=global": "value items=global:1 7614e8256609",
+  "/v2/inbox?scope=session": "value items=session:1 b605307290c0",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 f74b099466fe",
@@ -2650,7 +2650,7 @@
  "direct retry-limit:retry-limit-disabled/sidebar before": {
   "/status": "undefined 64a56855c1f0",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=session": "value items=session:1 7f78d6c54976",
+  "/v2/inbox?scope=session": "value items=session:1 b605307290c0",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 5f4063bbd6d3",
   "/v2/workstreams?scope=session": "value ws=session:1 f74b099466fe"
@@ -2663,9 +2663,9 @@
  },
  "direct retry-limit:retry-limit-not-started/sidebar": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 f5d265a3243a",
@@ -2682,7 +2682,7 @@
  },
  "direct retry-limit:retry-limit-not-started/sidebar before": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 d3c62c529559",
   "/v2/workstreams?scope=session": "value ws=session:1 f5d265a3243a"
@@ -2695,10 +2695,10 @@
  },
  "direct retry-limit:retry-limit-older/sidebar": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:1 1ede9fbcb3b0",
+  "/v2/inbox": "value items=global:1 df55fd1a87dd",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:1 1ede9fbcb3b0",
-  "/v2/inbox?scope=session": "value items=session:1 414807d5010e",
+  "/v2/inbox?scope=global": "value items=global:1 df55fd1a87dd",
+  "/v2/inbox?scope=session": "value items=session:1 08b3e8d72100",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 096d76c9a7d5",
@@ -2716,7 +2716,7 @@
  "direct retry-limit:retry-limit-older/sidebar before": {
   "/status": "undefined 64a56855c1f0",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=session": "value items=session:1 414807d5010e",
+  "/v2/inbox?scope=session": "value items=session:1 08b3e8d72100",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 ef4d120ba892",
   "/v2/workstreams?scope=session": "value ws=session:1 096d76c9a7d5"
@@ -2729,10 +2729,10 @@
  },
  "direct retry-limit:retry-limit-owner/sidebar": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:1 3366bc620433",
+  "/v2/inbox": "value items=global:1 a1ec770d0c9d",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:1 3366bc620433",
-  "/v2/inbox?scope=session": "value items=session:1 ef0618a4fca2",
+  "/v2/inbox?scope=global": "value items=global:1 a1ec770d0c9d",
+  "/v2/inbox?scope=session": "value items=session:1 974369698dbf",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 096d76c9a7d5",
@@ -2748,19 +2748,19 @@
   "/retry-decision #2": "rejected 409 440946bc3e8f"
  },
  "direct retry-limit:retry-limit-owner/sidebar after": {
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 6effe789ce09",
   "/v2/workstreams?scope=session": "value ws=session:1 f526df06c963"
  },
  "direct retry-limit:retry-limit-owner/sidebar again": {
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 6effe789ce09",
   "/v2/workstreams?scope=session": "value ws=session:1 f526df06c963"
  },
  "direct retry-limit:retry-limit-owner/sidebar before": {
   "/status": "undefined 64a56855c1f0",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=session": "value items=session:1 ef0618a4fca2",
+  "/v2/inbox?scope=session": "value items=session:1 974369698dbf",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 e4eb4a6a80f4",
   "/v2/workstreams?scope=session": "value ws=session:1 096d76c9a7d5"
@@ -2773,10 +2773,10 @@
  },
  "direct retry-limit:retry-limit-running/sidebar": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:1 d3bc2eba816a",
+  "/v2/inbox": "value items=global:1 182d348637b2",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:1 d3bc2eba816a",
-  "/v2/inbox?scope=session": "value items=session:1 37204dabcceb",
+  "/v2/inbox?scope=global": "value items=global:1 182d348637b2",
+  "/v2/inbox?scope=session": "value items=session:1 0e331d08eef1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 bcb06c0f6865",
@@ -2794,7 +2794,7 @@
  "direct retry-limit:retry-limit-running/sidebar before": {
   "/status": "undefined 64a56855c1f0",
   "/v2/inbox/retry_limit_decision%3Aomnim-ai-factonio-insights-performance-plo%3A571r": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=session": "value items=session:1 37204dabcceb",
+  "/v2/inbox?scope=session": "value items=session:1 0e331d08eef1",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 fa074fe3e675",
   "/v2/workstreams?scope=session": "value ws=session:1 bcb06c0f6865"
@@ -2807,9 +2807,9 @@
  },
  "direct retry-limit:retry-limit-today/sidebar": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:2 faff3ac82802",
@@ -2827,7 +2827,7 @@
  },
  "direct retry-limit:retry-limit-today/sidebar before": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=4 d3f9b68ad15e",
   "/v2/workstreams/omnim-ai-factonio-retry-limit-decisions": "value units=4 8bf5c3b8afb1",
@@ -2841,9 +2841,9 @@
  },
  "direct retry-limit:retry-limit-unknown/sidebar": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 7ad3431e2980",
@@ -2860,7 +2860,7 @@
  },
  "direct retry-limit:retry-limit-unknown/sidebar before": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value ecb23b2f6313",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value units=1 66358670c1d4",
   "/v2/workstreams?scope=session": "value ws=session:1 7ad3431e2980"
@@ -2879,9 +2879,9 @@
  },
  "direct retry:retry-1": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 6eef486effa5",
@@ -2897,9 +2897,9 @@
  },
  "direct retry:retry-2": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 41b4110eb757",
@@ -2912,9 +2912,9 @@
  },
  "direct retry:retry-3": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 5a5694e4fdf9",
@@ -2927,9 +2927,9 @@
  },
  "direct retry:retry-4": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 6ada349af598",
@@ -2942,10 +2942,10 @@
  },
  "direct retry:retry-5": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:1 382064d76564",
+  "/v2/inbox": "value items=global:1 a192e2972701",
   "/v2/inbox/land_change%3Aomnim-ai-factonio%3A521": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:1 382064d76564",
-  "/v2/inbox?scope=session": "value items=session:1 84ce92574dd3",
+  "/v2/inbox?scope=global": "value items=global:1 a192e2972701",
+  "/v2/inbox?scope=session": "value items=session:1 05ac92ca06fd",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 ea651ae93ee0",
@@ -2958,9 +2958,9 @@
  },
  "direct retry:retry-6": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 90ea3869a4b1",
@@ -2973,10 +2973,10 @@
  },
  "direct retry:retry-7": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:1 f19618f19fea",
+  "/v2/inbox": "value items=global:1 07c2d5d88992",
   "/v2/inbox/specialist_rejection%3Aomnim-ai-factonio%3A572": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:1 f19618f19fea",
-  "/v2/inbox?scope=session": "value items=session:1 052f53cac832",
+  "/v2/inbox?scope=global": "value items=global:1 07c2d5d88992",
+  "/v2/inbox?scope=session": "value items=session:1 55ed0f786df3",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 bf39cdcc8085",
@@ -2989,11 +2989,11 @@
  },
  "direct retry:retry-all": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:2 e94a5d178b10",
+  "/v2/inbox": "value items=global:2 bb3fd31d3f3d",
   "/v2/inbox/land_change%3Aomnim-ai-factonio%3A521": "undefined 64a56855c1f0",
   "/v2/inbox/specialist_rejection%3Aomnim-ai-factonio%3A572": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:2 e94a5d178b10",
-  "/v2/inbox?scope=session": "value items=session:2 03b7d61b31fa",
+  "/v2/inbox?scope=global": "value items=global:2 bb3fd31d3f3d",
+  "/v2/inbox?scope=session": "value items=session:2 7ac78ffe93be",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:2 0e8c1b482ca7",
@@ -3007,9 +3007,9 @@
  },
  "direct retry:retry-fallback": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 69ff224c61ca",
@@ -3022,9 +3022,9 @@
  },
  "direct retry:retry-reruns": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 f7286c3ba96a",
@@ -3046,9 +3046,9 @@
  },
  "direct verify:verify-blocked": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 8bdb14a2e447",
@@ -3061,9 +3061,9 @@
  },
  "direct verify:verify-disagreement": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 9d9abb21da11",
@@ -3076,10 +3076,10 @@
  },
  "direct verify:verify-failure": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:1 3e2db5691796",
+  "/v2/inbox": "value items=global:1 6920ff2ee0ca",
   "/v2/inbox/review_rejection%3Aomnim-ai-factonio%3A41": "undefined 64a56855c1f0",
-  "/v2/inbox?scope=global": "value items=global:1 3e2db5691796",
-  "/v2/inbox?scope=session": "value items=session:1 6a3c62f10992",
+  "/v2/inbox?scope=global": "value items=global:1 6920ff2ee0ca",
+  "/v2/inbox?scope=session": "value items=session:1 98af19c11e2c",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 e1494fd01e00",
@@ -3092,9 +3092,9 @@
  },
  "direct verify:verify-fastpath": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 93d193b58df8",
@@ -3107,9 +3107,9 @@
  },
  "direct verify:verify-legacy": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 62e35a119516",
@@ -3122,9 +3122,9 @@
  },
  "direct verify:verify-local": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 f61e8d56ed02",
@@ -3137,9 +3137,9 @@
  },
  "direct verify:verify-missing": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 55de479216b4",
@@ -3152,9 +3152,9 @@
  },
  "direct verify:verify-pass": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 b9d21c753fe5",
@@ -3167,9 +3167,9 @@
  },
  "direct verify:verify-pending": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 7e29cb59aa02",
@@ -3185,9 +3185,9 @@
  },
  "direct verify:verify-plain": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 b6058ecc6ffe",
@@ -3200,9 +3200,9 @@
  },
  "direct verify:verify-running": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 785428c755a4",
@@ -3215,9 +3215,9 @@
  },
  "direct verify:verify-stale": {
   "/status": "undefined 64a56855c1f0",
-  "/v2/inbox": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=global": "value items=global:0 6df57c55573c",
-  "/v2/inbox?scope=session": "value items=session:0 bce53e0abd3f",
+  "/v2/inbox": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=global": "value items=global:0 714dca636573",
+  "/v2/inbox?scope=session": "value items=session:0 53b84bbc2e94",
   "/v2/meta/taxonomy": "value 6cec0fa11fea",
   "/v2/trail": "undefined 64a56855c1f0",
   "/v2/workstreams": "value ws=session:1 fc8464903453",
@@ -3305,7 +3305,7 @@
   ":scene": "undefined 64a56855c1f0"
  },
  "fixtures cards": {
-  "/v2/inbox?scope=session": "value 374ef26ee481",
+  "/v2/inbox?scope=session": "value 3dd60e87790c",
   "/v2/workstreams/omnim-ai-factonio-assisted-evidence-drafting": "value 3b3fa654e010",
   "/v2/workstreams/omnim-ai-factonio-billing-webhooks": "value 7ab9e2301ec5",
   "/v2/workstreams/omnim-ai-factonio-keyboard-shortcuts": "value 4690f8d219e5",
@@ -3344,239 +3344,239 @@
   "/v2/workstreams?scope=session": "value f1dc47968904"
  },
  "fixtures iv-decision/not_checked": {
-  "/status": "value 9efe04adff36",
+  "/status": "value d880165ddaab",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 96ca77813aa2",
-  "/v2/inbox?scope=global": "value 43079ac9415b",
-  "/v2/inbox?scope=session&session_id=sess_demo": "value 627ceed26d5b",
+  "/v2/inbox?scope=global": "value a9224df48869",
+  "/v2/inbox?scope=session&session_id=sess_demo": "value 5b5ac02f334f",
   "/v2/workstreams/acme-payments-api-rate-limit-i42": "value c5f4b14e82b8",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value 4de9f0684988",
   "/v2/workstreams/omnim-ai-factonio-ui-v2-w2-thin-desktop-ui": "value acd5d12164e4",
   "/v2/workstreams?scope=session": "value 1ed7f8f4759e"
  },
  "fixtures iv-long/not_checked": {
-  "/status": "value 5461ca059c35",
+  "/status": "value 35cb542f59e1",
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18": "value 1bae4d7b10e7",
-  "/v2/inbox?scope=global": "value 8b2aaec030a4",
-  "/v2/inbox?scope=session&session_id=sess_demo": "value 176194180acd",
+  "/v2/inbox?scope=global": "value 3c95ca848425",
+  "/v2/inbox?scope=session&session_id=sess_demo": "value 8274f4d96e3b",
   "/v2/workstreams/acme-payments-api-consumer-retries": "value f98cf17febd6",
   "/v2/workstreams?scope=session": "value 2c9736f71033"
  },
  "fixtures iv-missing/not_checked": {
-  "/status": "value 49436405b0cc",
+  "/status": "value 6024d9bba608",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35": "value 13b8bd021192",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f36": "value f99eb60e0a38",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f37": "value e3178812e62a",
   "/v2/inbox/reply_blocked-c2e81a07b6d94f38": "value 67199f65a737",
-  "/v2/inbox?scope=global": "value a7afc2ff82ad",
-  "/v2/inbox?scope=session&session_id=sess_demo": "value 492be8ba3bbb",
+  "/v2/inbox?scope=global": "value f5e2360171ba",
+  "/v2/inbox?scope=session&session_id=sess_demo": "value 584782f9ba74",
   "/v2/workstreams/acme-payments-api-ledger-export": "value 277f706b965f",
   "/v2/workstreams?scope=session": "value 8886b192d4cf"
  },
  "fixtures iv-recovery-cleared/not_checked": {
-  "/status": "value 8eac6f45c4eb",
+  "/status": "value cb6b1df6e27b",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 3d29d2398440",
-  "/v2/inbox?scope=global": "value b9f906f742ed",
-  "/v2/inbox?scope=session&session_id=sess_demo": "value 05ff3365e70a",
+  "/v2/inbox?scope=global": "value 9c2e900c7330",
+  "/v2/inbox?scope=session&session_id=sess_demo": "value 9ff897be5375",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value 4de9f0684988",
   "/v2/workstreams?scope=session": "value 030470a52edb"
  },
  "fixtures iv-recovery/not_checked": {
-  "/status": "value 8eac6f45c4eb",
+  "/status": "value cb6b1df6e27b",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value aa7c8c1ad627",
-  "/v2/inbox?scope=global": "value 74ee11dda183",
-  "/v2/inbox?scope=session&session_id=sess_demo": "value e61853d6c0b8",
+  "/v2/inbox?scope=global": "value 1ecfacc4096d",
+  "/v2/inbox?scope=session&session_id=sess_demo": "value ab152b75cfaf",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value 4de9f0684988",
   "/v2/workstreams?scope=session": "value 030470a52edb"
  },
  "fixtures iv-recovery/present": {
-  "/status": "value 8eac6f45c4eb",
+  "/status": "value cb6b1df6e27b",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value bda42097f5ca",
-  "/v2/inbox?scope=global": "value a02daf71bf78",
-  "/v2/inbox?scope=session&session_id=sess_demo": "value e2419bcb8681",
+  "/v2/inbox?scope=global": "value 4add13c8930d",
+  "/v2/inbox?scope=session&session_id=sess_demo": "value a748c64a2342",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value 4de9f0684988",
   "/v2/workstreams?scope=session": "value 030470a52edb"
  },
  "fixtures iv-recovery/unavailable": {
-  "/status": "value 8eac6f45c4eb",
+  "/status": "value cb6b1df6e27b",
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81": "value 03122f1dc889",
-  "/v2/inbox?scope=global": "value d291b5f93c22",
-  "/v2/inbox?scope=session&session_id=sess_demo": "value c6f173016fb2",
+  "/v2/inbox?scope=global": "value 0992b4e84f1a",
+  "/v2/inbox?scope=session&session_id=sess_demo": "value 0f17638c92dd",
   "/v2/workstreams/omnim-ai-factonio-cold-start-budget": "value 4de9f0684988",
   "/v2/workstreams?scope=session": "value 030470a52edb"
  },
  "fixtures retry-1": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-landing-copy": "value cfbad43dba63",
   "/v2/workstreams?scope=session": "value 61bd38cb1871"
  },
  "fixtures retry-2": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-retry-limits": "value 7ce19a2d35ed",
   "/v2/workstreams?scope=session": "value bdabe9695270"
  },
  "fixtures retry-3": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-retry-limits": "value 88d3660028fe",
   "/v2/workstreams?scope=session": "value 270dcc3f5c35"
  },
  "fixtures retry-4": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-retry-limits": "value 0b4b9c270b35",
   "/v2/workstreams?scope=session": "value f88cdefe1295"
  },
  "fixtures retry-5": {
-  "/v2/inbox?scope=session": "value 53718d5313f4",
+  "/v2/inbox?scope=session": "value 27638d8e9aeb",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-retry-limits": "value b31611776acc",
   "/v2/workstreams?scope=session": "value f269d3254a32"
  },
  "fixtures retry-6": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-landing-copy": "value db801a8a0870",
   "/v2/workstreams?scope=session": "value e4b638962511"
  },
  "fixtures retry-7": {
-  "/v2/inbox?scope=session": "value 080d2bbfdd46",
+  "/v2/inbox?scope=session": "value 11067826cd20",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-retry-limits": "value 3742b17fb25e",
   "/v2/workstreams?scope=session": "value a584dbf65ce3"
  },
  "fixtures retry-all": {
-  "/v2/inbox?scope=session": "value 962ca058af66",
+  "/v2/inbox?scope=session": "value 4273ac84a835",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-landing-copy": "value 7f531dea45b0",
   "/v2/workstreams/omnim-ai-factonio-retry-limits": "value 24a050d4cbeb",
   "/v2/workstreams?scope=session": "value 95bf0f25ff20"
  },
  "fixtures retry-fallback": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-landing-copy": "value 81630cdde2ab",
   "/v2/workstreams?scope=session": "value b403511ffa36"
  },
  "fixtures retry-limit-all": {
-  "/v2/inbox?scope=session": "value 2f2d4d7f7477",
+  "/v2/inbox?scope=session": "value 256b62ffb3a7",
   "/v2/meta/taxonomy": "value ea9c18655520",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value 0a5ef30858a8",
   "/v2/workstreams/omnim-ai-factonio-retry-limit-decisions": "value abda09859a85",
   "/v2/workstreams?scope=session": "value e21c34b23517"
  },
  "fixtures retry-limit-decide": {
-  "/v2/inbox?scope=session": "value 58ede75cb1f5",
+  "/v2/inbox?scope=session": "value 1198afde06dd",
   "/v2/meta/taxonomy": "value ea9c18655520",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value 4850f8a4e998",
   "/v2/workstreams?scope=session": "value 07fed2c2417b"
  },
  "fixtures retry-limit-disabled": {
-  "/v2/inbox?scope=session": "value 85b008cc0e82",
+  "/v2/inbox?scope=session": "value 5380b7e5f8a6",
   "/v2/meta/taxonomy": "value ea9c18655520",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value 07bd27b1f457",
   "/v2/workstreams?scope=session": "value 5872915b4b3a"
  },
  "fixtures retry-limit-not-started": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value ea9c18655520",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value 5f244d3dbc25",
   "/v2/workstreams?scope=session": "value 73e7aa836410"
  },
  "fixtures retry-limit-older": {
-  "/v2/inbox?scope=session": "value b2b3df3ad955",
+  "/v2/inbox?scope=session": "value 87b301f70480",
   "/v2/meta/taxonomy": "value ea9c18655520",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value d1912634c3d9",
   "/v2/workstreams?scope=session": "value 1ee36821ae02"
  },
  "fixtures retry-limit-owner": {
-  "/v2/inbox?scope=session": "value 1441945e6968",
+  "/v2/inbox?scope=session": "value 45b7be927c6f",
   "/v2/meta/taxonomy": "value ea9c18655520",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value 200b542dd5c7",
   "/v2/workstreams?scope=session": "value 1ee36821ae02"
  },
  "fixtures retry-limit-running": {
-  "/v2/inbox?scope=session": "value 450a52a1c61a",
+  "/v2/inbox?scope=session": "value cadeba3c5ab2",
   "/v2/meta/taxonomy": "value ea9c18655520",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value fb524ce0622c",
   "/v2/workstreams?scope=session": "value 01d47503a0cd"
  },
  "fixtures retry-limit-today": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value ea9c18655520",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plo": "value 70a3f2991e26",
   "/v2/workstreams/omnim-ai-factonio-retry-limit-decisions": "value 12a5c81913a8",
   "/v2/workstreams?scope=session": "value c81d7ca19f5a"
  },
  "fixtures retry-reruns": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-landing-copy": "value 1b76a5231544",
   "/v2/workstreams?scope=session": "value ae31eb43fc9d"
  },
  "fixtures verify-blocked": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value 5988b02e8d31",
   "/v2/workstreams?scope=session": "value 35c30c2b72d7"
  },
  "fixtures verify-disagreement": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value 3d4eb83c743d",
   "/v2/workstreams?scope=session": "value fa54e6d114fc"
  },
  "fixtures verify-failure": {
-  "/v2/inbox?scope=session": "value a5d2a65ab8d0",
+  "/v2/inbox?scope=session": "value f81a8c8361ff",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value 423ee8d9ccd6",
   "/v2/workstreams?scope=session": "value 8caa5527f6bf"
  },
  "fixtures verify-fastpath": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value 1ad1494f7c17",
   "/v2/workstreams?scope=session": "value 52f76bc23dfa"
  },
  "fixtures verify-local": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value e04e2b69f17a",
   "/v2/workstreams?scope=session": "value 0cb7551e2165"
  },
  "fixtures verify-missing": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value 0850afd0785e",
   "/v2/workstreams?scope=session": "value 74b61cef72ad"
  },
  "fixtures verify-pass": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value 48bcd67a5e71",
   "/v2/workstreams?scope=session": "value 6b4d46df11f7"
  },
  "fixtures verify-pending": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value f0885ff9539f",
   "/v2/workstreams?scope=session": "value 1bba65671b7a"
  },
  "fixtures verify-plain": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value d1be2f361ceb",
   "/v2/workstreams?scope=session": "value 65f565b14a78"
  },
  "fixtures verify-running": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value a5c8dde1ede9",
   "/v2/workstreams?scope=session": "value 3f4601c73005"
  },
  "fixtures verify-stale": {
-  "/v2/inbox?scope=session": "value dc1b691f0f0c",
+  "/v2/inbox?scope=session": "value 614310dc612c",
   "/v2/meta/taxonomy": "value 7fe10267dcd1",
   "/v2/workstreams/omnim-ai-factonio-search-filters": "value eb1eb802bf16",
   "/v2/workstreams?scope=session": "value 6dcd2beca01d"
