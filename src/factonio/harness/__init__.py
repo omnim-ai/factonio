@@ -90,6 +90,7 @@ from .runtime import (
     show_harness as show_harness,
     summarize_harness_readonly as summarize_harness_readonly,
     summarize_hook_results as summarize_hook_results,
+    not_run_reason as not_run_reason,
 )
 from .detect import (
     detect_repo_profile as detect_repo_profile,
@@ -103,6 +104,7 @@ from .read_only_probes import (
 from .loosening import (
     check_formal_specs_at_commit as check_formal_specs_at_commit,
     detect_harness_gate_loosening as detect_harness_gate_loosening,
+    committed_floor_findings as committed_floor_findings,
 )
 from .check import (
     check_harness as check_harness,
@@ -286,6 +288,7 @@ __all__ = [
     "check_harness",
     "classify_harness_drift",
     "detect_harness_gate_loosening",
+    "committed_floor_findings",
     "detect_repo_profile",
     "discover_harness",
     "effective_hooks_and_phases",
@@ -327,6 +330,7 @@ __all__ = [
     "storage_diagnostics",
     "summarize_harness_readonly",
     "summarize_hook_results",
+    "not_run_reason",
     "validate_hooks",
     "validate_runtime",
     "validate_sensitivity_probes",

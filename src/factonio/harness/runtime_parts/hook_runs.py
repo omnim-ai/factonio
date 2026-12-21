@@ -276,8 +276,9 @@ def summarize_hook_results(entries: list[dict[str, Any]], warnings_first: Sequen
                            not_run: Sequence[str] = ()) -> dict[str, Any]:
     """The `run_harness_hooks` report of per-hook ``entries``, every list in ``entries`` order. A failed hook report
     is named in ``warnings`` (required hooks too, which also land in ``failed_required``) after ``warnings_first``.
-    ``not_run`` (the hooks a required failure in an earlier batch blocked, in manifest order) is reported only when
-    non-empty and never counts toward ``ran`` / ``passed`` / ``failed_required``; it always fails the report."""
+    ``not_run`` (the selected hooks that never completed: blocked by a required failure in an earlier batch or left
+    by a run ``error``, in manifest order) is reported only when non-empty and never counts toward ``ran`` /
+    ``passed`` / ``failed_required``; it always fails the report (`not_run_reason` says why)."""
     warnings: list[str] = list(warnings_first)
     failed_required: list[str] = []
     for entry in entries:
@@ -299,6 +300,12 @@ def summarize_hook_results(entries: list[dict[str, Any]], warnings_first: Sequen
         "results": entries,
         **({"not_run": list(not_run)} if not_run else {}),
     }
+
+
+def not_run_reason(report: Mapping[str, Any]) -> str:
+    """Why a `run_harness_hooks` ``report``'s ``not_run`` hooks never started: its run ``error``, else a required
+    failure in an earlier batch."""
+    return "the hook run stopped on an error" if report.get("error") else "a required hook failed in an earlier batch"
 
 
 def hook_run_errors(report: Mapping[str, Any]) -> list[str]:

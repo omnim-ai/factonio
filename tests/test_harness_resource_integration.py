@@ -624,5 +624,217 @@ class TestRunnerErrorsNeverPass(unittest.TestCase):
             self.assertIsNotNone(jobs.start("pw"))
 
 
+class TestEveryHookAccountedOnRunErrors(unittest.TestCase):
+    """A runner or slot-store error names every selected hook that never completed, once, in manifest order, as
+    ``not_run`` (Mechanical ``not_run_hooks`` and the saved receipt too), never as a result, with the error kept."""
+
+    def setUp(self) -> None:
+        fast(self)
+
+    def plan(self, home: Path, jobs: Jobs) -> Path:
+        return v5_repo(home, [jobs.hook("lint", 1, browser=False), jobs.hook("browser", 2), jobs.hook("later", 3)])
+
+    def assert_accounted(self, res: dict[str, Any], done: list[str], unfinished: list[str], error: str) -> None:
+        self.assertEqual((res["ok"], res["ran"], [r["name"] for r in res["results"]], res.get("not_run")),
+                         (False, len(done), done, unfinished), res)
+        self.assertTrue(res["error"].startswith(error), res["error"])
+
+    def test_a_store_error_after_lint_names_browser_and_later_as_not_run_everywhere(self):
+        from factonio.harness import run_mechanical_checks, run_mechanical_verify_local
+        from factonio.orchestrator.mechanical_verify import mv_receipt
+        from tests._harness_fixtures import approve_test_repo
+
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel), isolated_hermes_home() as home:
+                write_resources(home, "        resources:\n          browser: 1\n")
+                jobs = Jobs(home)
+                repo = self.plan(home, jobs)
+                TestRunnerErrorsNeverPass.broken()
+                res = hr.run_harness_hooks(repo, parallel_hooks=parallel)
+                self.assert_accounted(res, ["lint"], ["browser", "later"], "shared resource slots unavailable")
+                self.assertEqual((jobs.start("browser"), jobs.start("later")), (None, None))  # never started
+                self.assertIsNotNone(jobs.end("lint"))
+                mechanical = run_mechanical_checks(str(repo))
+                self.assertEqual((mechanical["ok"], mechanical["not_run_hooks"]), (False, ["browser", "later"]))
+                self.assertEqual([h["name"] for h in mechanical["hook_results"]], ["lint"])
+        with isolated_hermes_home() as home:  # the pinned verification and its saved receipt
+            write_resources(home, "        resources:\n          browser: 1\n")
+            repo = self.plan(home, Jobs(home))
+            head = str(hr.head_commit(repo))
+            approve_test_repo(repo)
+            TestRunnerErrorsNeverPass.broken()
+            mv = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
+            self.assertEqual((mv["mechanical_checks"]["status"], mv["not_run_hooks"]), ("fail", ["browser", "later"]))
+            self.assertEqual([h["name"] for h in mv["hook_results"]], ["lint"])
+            self.assertIn("Not run (the hook run stopped on an error): browser, later", mv["public_errors"])
+            self.assertFalse(any("earlier batch" in e for e in mv["public_errors"]), mv["public_errors"])
+            saved = mv_receipt({"target_mode": "local", "full_repo": "acme/svc", "head_sha": head, "pr": None,
+                                "branch": "b", "base_branch": "main", "unit": None},
+                               {"status": "pass", "ok": True, "ran": True}, mv)
+            self.assertEqual((saved["status"], saved["not_run_hooks"]), ("fail", ["browser", "later"]))
+
+    def test_zero_completions_and_a_runner_error_name_every_unfinished_hook(self):
+        from factonio.foundation.ports import EnvRunnerError
+
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("browser", 1), jobs.hook("lint", 2, browser=False), jobs.hook("later", 3)])
+            TestRunnerErrorsNeverPass.broken()
+            self.assert_accounted(hr.run_harness_hooks(repo), [], ["browser", "lint", "later"],
+                                  "shared resource slots unavailable")
+            self.assertEqual([jobs.start(n) for n in ("browser", "lint", "later")], [None, None, None])
+        with isolated_hermes_home() as home:  # a session failure on the second hook, after lint completed
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = self.plan(home, jobs)
+            real = hr._execute_hook
+
+            def failing(hook: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+                if hook["name"] == "browser":
+                    raise EnvRunnerError("runtime died")
+                return real(hook, *args, **kwargs)
+
+            with mock.patch.object(hr, "_execute_hook", failing):
+                res = hr.run_harness_hooks(repo)
+            self.assert_accounted(res, ["lint"], ["browser", "later"], "Harness runtime session failed (runtime died)")
+            self.assertIsNone(jobs.start("later"))
+
+    def test_controls_a_healthy_run_and_a_batch_stop_keep_their_accounting(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            res = hr.run_harness_hooks(self.plan(home, jobs), parallel_hooks=True)
+            self.assertEqual((res["ok"], res["ran"], [r["name"] for r in res["results"]], "not_run" in res),
+                             (True, 3, ["lint", "browser", "later"], False), res)
+        with isolated_hermes_home() as home:  # a required failure: only later batches, with no run error
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("lint", 1, browser=False, code=1), jobs.hook("browser", 2),
+                                  jobs.hook("later", 3)])
+            res = hr.run_harness_hooks(repo)
+            self.assertEqual((res["ok"], res["failed_required"], res["not_run"], "error" in res),
+                             (False, ["lint"], ["browser", "later"], False), res)
+            self.assertEqual(hr.not_run_reason(res), "a required hook failed in an earlier batch")
+
+
+class TestExportedRunnerParity(unittest.TestCase):
+    """The exported `run_harness_hooks` itself, not only `harness run-hooks`, refuses before any work a corrupt
+    complete plan, a substituted command under a declared name and a weakened unselected committed claim."""
+
+    def setUp(self) -> None:
+        fast(self)
+
+    def test_duplicate_batch_or_resources_keys_never_fall_back_to_a_markdown_pass(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            lint = jobs.hook("lint", 1)
+            repo = v5_repo(home, [lint])
+            path = repo / ".factonio" / "harness.json"
+            text = path.read_text(encoding="utf-8")
+            for key, value in (("batch", "1"), ("resources", json.dumps({"browser": 1}))):
+                with self.subTest(key=key):
+                    path.write_text(text.replace(f'"{key}": ', f'"{key}": {value}, "{key}": ', 1), encoding="utf-8")
+                    twice = f"a hook declares `{key}` more than once"
+                    self.assertEqual(hr.discover_harness(repo)["manifest"], None)
+                    for hooks in (None, [lint]):  # the discovered plan, or explicit hooks run against it
+                        with self.assertRaisesRegex(ValueError, twice):
+                            hr.run_harness_hooks(repo, hooks=hooks)
+                    self.assertIsNone(jobs.start("lint"))
+            path.write_text(text, encoding="utf-8")  # control: the same plan without the duplicate runs lint once
+            res = hr.run_harness_hooks(repo)
+            self.assertEqual((res["ok"], res["ran"], [r["name"] for r in res["results"]]), (True, 1, ["lint"]), res)
+
+    def test_an_explicit_copy_of_a_claimed_command_under_an_unclaimed_name_never_runs(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 2\n")
+            jobs = Jobs(home)
+            lint, e2e = jobs.hook("lint", browser=False, code=1), {**jobs.hook("e2e"), "resources": {"browser": 2}}
+            repo = v5_repo(home, [lint, e2e])
+            copy = {k: v for k, v in e2e.items() if k != "resources"} | {"name": "lint"}
+            with self.assertRaisesRegex(ValueError, "'lint' must run exactly the command"):
+                hr.run_harness_hooks(repo, hooks=[copy])
+            self.assertEqual((jobs.start("e2e"), jobs.start("lint"), store.resources_db_path().exists()),
+                             (None, None, False))
+            res = hr.run_harness_hooks(repo, hooks=[lint])  # control: the declared lint itself runs, and fails
+            self.assertEqual((res["ok"], res["failed_required"]), (False, ["lint"]), res)
+            res = hr.run_harness_hooks(repo, hooks=[e2e])  # and the declared e2e under its claim
+            self.assertEqual((res["ok"], res["results"][0]["resources"]), (True, {"browser": ["0", "1"]}), res)
+
+    def test_an_unclaimed_harness_keeps_its_approved_ad_hoc_hooks(self):
+        with isolated_hermes_home() as home:
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("lint", browser=False, code=1)])
+            ad_hoc = {**jobs.hook("other", browser=False), "name": "lint"}
+            res = hr.run_harness_hooks(repo, hooks=[ad_hoc])  # no claim to weaken: the v3/v4 contract holds
+            self.assertEqual((res["ok"], res["ran"]), (True, 1), res)
+
+    def test_a_named_subset_refuses_a_lowered_unselected_committed_claim_before_any_work(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 2\n")
+            jobs = Jobs(home)
+            lint, e2e = jobs.hook("lint", browser=False), {**jobs.hook("e2e"), "resources": {"browser": 2}}
+            repo = v5_repo(home, [lint, e2e])
+            _git(repo, "update-ref", "refs/heads/main", "HEAD")
+            path = repo / ".factonio" / "harness.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            lowered = "Gate loosening: hook 'e2e' lowers `resources.browser` from 2 to 1"
+            path.write_text(json.dumps({**data, "hooks": [lint, {**e2e, "resources": {"browser": 1}}]}),
+                            encoding="utf-8")
+            for base in ("main", None):
+                with self.subTest(base=base), self.assertRaisesRegex(ValueError, f"nothing was run: {lowered}"):
+                    hr.run_harness_hooks(repo, names=["lint"], base_ref=base)
+            self.assertEqual((jobs.start("lint"), store.resources_db_path().exists()), (None, False))
+            for claim in (2, 3):  # controls: an unchanged or raised claim leaves the valid subset runnable
+                with self.subTest(claim=claim):
+                    path.write_text(json.dumps({**data, "hooks": [lint, {**e2e, "resources": {"browser": claim}}]}),
+                                    encoding="utf-8")
+                    res = hr.run_harness_hooks(repo, names=["lint"], base_ref="main")
+                    self.assertEqual((res["ok"], [r["name"] for r in res["results"]]), (True, ["lint"]), res)
+            self.assertEqual(store.resources_db_path().exists(), False)  # the subset never touched the store
+
+class TestHolderRepositoryLabels(unittest.TestCase):
+    """Slot holders and waiters are shown under their registered repository, never the checkout directory:
+    Mechanical Verification runs every repository from a private copy named ``wt``."""
+
+    def setUp(self) -> None:
+        fast(self)
+
+    def test_a_build_and_a_mechanical_verification_of_two_repositories_show_their_own_names(self):
+        from factonio.harness import run_mechanical_verify_local
+        from factonio.harness.approval import approval_label
+        from factonio.projections.repos import resources_board
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": ""}):
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            web = v5_repo(home / "web", [jobs.hook("hold", gated=True)])
+            api = v5_repo(home / "api", [jobs.hook("e2e")])
+            add_repo("acme/web", local_path=str(web), clone=False, inspect_remote=False)
+            add_repo("acme/api", local_path=str(api), clone=False, inspect_remote=False)
+            self.assertEqual((approval_label("repo:acme-web"), approval_label(f"path:{web}"), approval_label("x")),
+                             ("acme/web", web.name, None))  # a path key shows its directory name, never the path
+            build, built = in_thread(lambda: hr.run_harness_hooks(web, approval_key="repo:acme-web"))
+            jobs.wait_started("hold")
+            head = str(hr.head_commit(api))
+            verify, verified = in_thread(lambda: run_mechanical_verify_local("acme/api", head_sha=head, base_ref=head))
+            rows = until(lambda: (r := store.live_rows()) and len(r) == 2 and r)
+            self.assertEqual(sorted((r["hook"], r["repo"], r["card_id"], r["acquired_at"] is None) for r in rows),
+                             [("e2e", "acme/api", None, True), ("hold", "acme/web", None, False)])
+            board = resources_board({"resources": {"browser": 1}})
+            item = board["items"][0]
+            self.assertEqual((item["slots"][0]["holder"]["repo"], [q["repo"] for q in item["queue"]]),
+                             ("acme/web", ["acme/api"]))
+            self.assertNotIn(str(home), json.dumps(board))
+            self.assertNotIn('"wt"', json.dumps(board))
+            jobs.go("hold")
+            build.join(60)
+            verify.join(120)
+            self.assertTrue(built[0]["ok"], built)
+            self.assertEqual([h["name"] for h in verified[0]["hook_results"]], ["e2e"], verified[0])
+            self.assertIsNotNone(jobs.start("e2e"))
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ from .approval import HarnessApprovalError, require_harness_approved, resolve_ap
 from .failure_log import collect_hook_runs, failed_hook_runs, failure_log_fields, with_full_streams
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (
-    classify_scenarios, first_output_line, harness_flags, hook_evidence, host_suffix, NOT_RUN_ERROR, not_run_fields, not_run_hooks,
+    classify_scenarios, first_output_line, harness_flags, hook_evidence, host_suffix, not_run_error, not_run_fields,
     optional_hook_evidence, public_error, public_gate as _gate, remove_temp_dir, resolve_holdout_scope,
     supported_kwargs,
 )
@@ -553,10 +553,10 @@ def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, Path
     flags = harness_flags(chk)
     required, results = hook_evidence(with_full_streams(chk, failed), timings=True, worktree_paths=public[0], hidden=hidden)
     removed = _removed_harness_files(work, base_ref)
-    blocked = not_run_hooks(chk)  # also named in public_errors, so older receipt readers still see why it failed
+    blocked = not_run_error(chk)  # also named in public_errors, so older receipt readers still see why it failed
     errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or []),
               *(public_error(line, hidden) for line in map(failing_hook_error, results) if line),
-              *([public_error(f"{NOT_RUN_ERROR}: {', '.join(blocked)}", hidden)] if blocked else [])]
+              *([public_error(blocked, hidden)] if blocked else [])]
     return {
         "flags": flags,
         "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),

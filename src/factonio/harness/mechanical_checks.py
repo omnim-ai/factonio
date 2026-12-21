@@ -18,6 +18,7 @@ from .failure_log import collect_hook_runs, failed_hook_runs, with_full_streams
 from .journey_acceptance import ACCEPTED_KEY, valid_acceptance
 from .runtime_parts.fs_primitives import facade, make_tree_writable
 from .runtime_parts.git_repo import resolve_repo
+from .runtime_parts.hook_runs import not_run_reason
 from .schema import (
     BAD_SCENARIO_ENTRIES_ERROR,
     BATCH_KEY,
@@ -212,14 +213,18 @@ def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths:
     return required, results
 
 
-NOT_RUN_ERROR = "Not run (a required hook failed in an earlier batch)"
-
-
 def not_run_hooks(chk: Mapping[str, Any]) -> list[str]:
-    """The hook names a required failure in an earlier schema-v5 batch kept from starting (`run_harness_hooks`
-    ``not_run``, manifest order), ``[]`` when nothing was blocked: never results, so never evidence."""
+    """The selected hook names that never completed (`run_harness_hooks` ``not_run``, manifest order: kept from
+    starting by a required failure in an earlier schema-v5 batch or left by a run error), ``[]`` when none: never
+    results, so never evidence."""
     names = (chk.get("hook_results") or {}).get("not_run")
     return [str(name) for name in names] if isinstance(names, list) else []
+
+
+def not_run_error(chk: Mapping[str, Any]) -> Optional[str]:
+    """The public error naming every `not_run_hooks` and why (`not_run_reason`), ``None`` when none."""
+    names = not_run_hooks(chk)
+    return f"Not run ({not_run_reason(chk.get('hook_results') or {})}): {', '.join(names)}" if names else None
 
 
 def not_run_fields(chk: Mapping[str, Any]) -> dict[str, Any]:

@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..approval import (
-    HarnessApprovalError, dep_cache_identity, enforce_harness_approval, find_worktree_owner, require_harness_approved,
+    HarnessApprovalError, dep_cache_identity, enforce_harness_approval, find_worktree_owner, repo_label,
+    require_harness_approved,
 )
 from ..schema import is_v3_plus_manifest, normalize_setup_steps, validate_manifest
 from .harness_files import discover_harness_dir
@@ -82,4 +83,4 @@ def owned_worktree(path: str | Path) -> dict[str, Any]:
 
 
 def owned_label(owned: Mapping[str, Any]) -> str:
-    return str(owned["entry"].get("repo") or owned["entry"]["slug"])
+    return repo_label(owned["entry"])

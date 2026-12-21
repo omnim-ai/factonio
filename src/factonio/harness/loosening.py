@@ -416,6 +416,31 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     return result
 
 
+def committed_floor_findings(repo_path: str | Path, base_ref: Optional[str] = None) -> list[str]:
+    """Strictly read-only: the Gate Loosening findings no owner approval overrides, of the live complete plan vs the
+    harness committed at ``base_ref`` (default ``HEAD``): a committed ``resources`` claim dropped or lowered, also
+    through a rename or alias (`gate_resource_claim_findings`), and a lost committed batch prerequisite
+    (`gate_batch_findings`). ``[]`` with nothing committed to keep (no git repository, no commit or no committed
+    harness); ``ValueError`` when ``base_ref`` does not resolve. The hook runner refuses on them before selecting,
+    so a subset never masks a weakened unselected hook."""
+    root = Path(repo_path).expanduser()
+    ref = validate_ref(base_ref) if base_ref is not None else None
+    if not is_git_repo_path(root):
+        return []
+    sha = resolve_commit(root, ref) if ref is not None else head_commit(root)
+    if ref is not None and not sha:
+        raise ValueError(f"base_ref {ref!r} does not resolve to a commit")
+    baseline = baseline_gates(root, sha) if sha else None
+    if sha is None or baseline is None:
+        return []
+    live = discover_harness(root)["hooks"]
+    result: dict[str, Any] = {"findings": [], "loosened_hook_commands": []}
+    gate_resource_claim_findings(result, baseline["hooks"], {str(h.get("name") or "").strip(): h for h in live},
+                                 sha[:12])
+    gate_batch_findings(result, baseline["hooks"], live, sha[:12])
+    return list(result["findings"])
+
+
 def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], live: dict[str, Any],
                              short: str, *, renames: Optional[Mapping[str, str]] = None,
                              old_present: Optional[Callable[[str], bool]] = None) -> None:

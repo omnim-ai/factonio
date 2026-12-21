@@ -37,7 +37,7 @@ from ..foundation.git_cli import (
 )
 from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import ENV_RUNNER_REGISTRY
-from .approval import HarnessApprovalError, enforce_harness_approval, resolve_approval_key
+from .approval import HarnessApprovalError, enforce_harness_approval, approval_label, resolve_approval_key
 from .failure_log import hook_attempt, hook_capture, record_hook_run
 from .reports import (
     JourneyRun, active_quarantined_tests, check_preexisting_report, gate_report, report_config,
@@ -80,6 +80,7 @@ from .runtime_parts.hook_runs import (
     hook_public, journey_env, hook_schedule, resolve_parallel_hooks, run_flake_attempts, serialized_progress,
     summarize_hook_results, CHANGED_FILES_FILE_ENV as CHANGED_FILES_FILE_ENV, HOOK_CACHE_ENV as HOOK_CACHE_ENV,
     HOOK_ENV_VARS as HOOK_ENV_VARS, attempt_outcome as attempt_outcome, hook_run_errors as hook_run_errors,
+    not_run_reason as not_run_reason,
 )
 from .runtime_parts.host_lock import (
     HOST_LOCK_ENV, LOCK_UNAVAILABLE_PREFIX, HostLockGate, HostLockUnavailable, held_lock_env, host_hook_lock,
@@ -765,7 +766,9 @@ def run_harness_hooks(
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path`` (only the declared ``names`` when given; an unknown name raises); ``ok`` is False only when a required hook fails or the session this
     call opened failed (its `SESSION_FAILED_ERROR` in ``error``; nothing ran after a failed startup, and after a failed
-    hook no queued hook starts while those that already finished stay in the report). Fails closed
+    hook no queued hook starts while those that already finished stay in the report). ``ValueError`` (nothing run)
+    on an invalid complete plan or when it weakens a floor committed at ``base_ref`` (default ``HEAD``) that no
+    approval overrides (`committed_floor_findings`), whatever ``names`` or ``hooks`` select. Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved the live harness digest of ``approval_key``
     (default: the checkout's key), every selected hook command, explicit ``hooks`` included, and the discovered
     manifest's active ``runtime``; ``approval`` is a verdict the caller already holds (`enforce_harness_approval`).
@@ -776,7 +779,8 @@ def run_harness_hooks(
     (or `FACTONIO_PARALLEL_HOOKS=1`) runs each ``exclusive`` hook alone, then the others in a bounded thread pool
     (`hook_schedule`); the report keeps manifest order. Schema-v5 ``batch`` groups (`batch_groups`) run in ascending
     order, each joined before the next starts; once a group's completed required hook fails (`stops_after`) no later
-    hook starts and their names land in ``not_run`` (`blocked_names`). Each hook
+    hook starts and their names land in ``not_run`` (`blocked_names`), as do those a runner or slot-store ``error``
+    left unfinished. Each hook
     gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards; the
     schema-v3 ``cache_env`` templates (default: `effective_stack_metadata` of the discovered manifest when ``hooks``
     is None, else none) resolve below the caller's ``cache_root``, else ONE `cache_root_scope` root shared by every
@@ -802,11 +806,17 @@ def run_harness_hooks(
         effective = effective_stack_metadata(manifest)
         cache_env = effective["cache_env"]
         slotted_cache_env = effective["slotted_cache_env"] if slotted_cache_env is None else slotted_cache_env
+    floors = facade().committed_floor_findings(root, base_ref)  # the complete plan's, whatever is selected
+    if floors:
+        raise ValueError(f"gate loosening vs {base_ref or 'HEAD'}, nothing was run: {'; '.join(floors)}")
     hook_list = selected_hooks(root, hooks, kinds, manifest, names)
     opt_outs = effective_cache_env_opt_outs(manifest) if cache_env_opt_outs is None else cache_env_opt_outs
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
                                        **execution_approval_kwargs(manifest, []))
     scheduled = requires_host_lock(verdict.get("approval_key"), manifest, hook_list)
+    # the repository each slot holder and waiter is shown under: never the checkout's directory, which for
+    # Mechanical Verification is a private copy named `wt`
+    repo = approval_label(verdict.get("approval_key")) or root.name
     if not scheduled:
         opt_outs = (*opt_outs, HOST_LOCK_ENV)
     planned = [(hook, int(hook.get("timeout") or timeout)) for hook in hook_list]
@@ -845,16 +855,17 @@ def run_harness_hooks(
 
             def run_wave(wave: tuple[int, ...]) -> None:
                 workers = max(1, min(len(wave), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
-                _run_claimed_wave(wave, planned, workers, run, (root.name, scheduled),
+                _run_claimed_wave(wave, planned, workers, run, (repo, scheduled),
                                  lambda event: emit_progress(progress_cb, event), completed)
 
             not_run = _run_batches(run_wave, hook_list, parallel, completed)
-    except EnvRunnerError as exc:
-        done = summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
-        return {**done, "ok": False, "error": owned_session_failure(exc, runner_session)}
-    except ResourceStoreError as exc:
-        done = summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
-        return {**done, "ok": False, "error": f"shared resource slots unavailable: {exc}"}
+    except (EnvRunnerError, ResourceStoreError) as exc:
+        error = owned_session_failure(exc, runner_session) if isinstance(exc, EnvRunnerError) \
+            else f"shared resource slots unavailable: {exc}"
+        # every selected hook that never completed is named once, in manifest order, and never counted as run
+        unfinished = [str(hook["name"]) for i, hook in enumerate(hook_list) if i not in completed]
+        done = summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings, unfinished)
+        return {**done, "ok": False, "error": error}
     return summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings, not_run)
 
 

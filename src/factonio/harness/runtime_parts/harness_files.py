@@ -323,8 +323,11 @@ def hook_plan_errors(info: Mapping[str, Any]) -> list[str]:
     duplicate-aware, else the verify.md hooks) under the manifest's schema version: version-gated keys
     (`hook_report_version_errors`), then `validate_hooks` (the whole dense batch schedule). The hook runner refuses
     on it before any selection and `harness_plan_errors` includes it; the manifest's other fields are not judged
-    here (explicit hooks may run against a harness whose remaining fields are invalid)."""
+    here (explicit hooks may run against a harness whose remaining fields are invalid), but a corrupt or unreadable
+    harness.json is: its hooks cannot be known, so verify.md's never stand in for them."""
     errors = [f"{VERIFY_MD_NAME} {e}" for e in info.get("md_v5_key_errors") or []]  # batch and resources
+    if info.get("manifest_error"):
+        return [*errors, str(info["manifest_error"])]
     manifest = info.get("manifest")
     declared = manifest.get("hooks") if isinstance(manifest, dict) and manifest.get("hooks") is not None \
         else info.get("hooks")
@@ -388,15 +391,23 @@ def _in_manifest_order(hook_list: list[dict[str, Any]], info: Mapping[str, Any])
     """Explicit hooks checked against the declaration, in its (manifest) order when every one is declared, as name and
     kind selection keeps them, so a reordered subset never changes batch or slot admission order. ``ValueError`` when
     an explicit hook's ``resources`` differ from its declaration's (same name) or, once any declared hook claims
-    resources, when an explicit hook is not declared at all (a renamed copy could drop a claim). A harness without
-    claims keeps accepting approved ad hoc hooks, in the caller's order: there is no claim to weaken."""
-    declared = {h["name"]: h.get("resources") for h in validate_hooks(info.get("hooks") or [])}
+    resources, when an explicit hook is not declared at all or runs another command than its declaration (a renamed
+    copy could drop a claim, and another hook's approved command under an unclaimed name would run outside its claim
+    and credit the wrong check). A harness without claims keeps accepting approved ad hoc hooks, in the caller's
+    order: there is no claim to weaken."""
+    declared = {h["name"]: h for h in validate_hooks(info.get("hooks") or [])}
+    claims = any(h.get("resources") for h in declared.values())
     undeclared = sorted(h["name"] for h in hook_list if h["name"] not in declared)
-    if undeclared and any(declared.values()):
+    if undeclared and claims:
         raise ValueError(f"Hook(s) {', '.join(map(repr, undeclared))} are not declared in the repository's harness")
-    changed = sorted(h["name"] for h in hook_list if h["name"] in declared and h.get("resources") != declared[h["name"]])
+    changed = sorted(h["name"] for h in hook_list if h["name"] in declared
+                     and h.get("resources") != declared[h["name"]].get("resources"))
     if changed:
         raise ValueError(f"Hook(s) {', '.join(map(repr, changed))} must claim exactly the resources "
+                         f"{HARNESS_JSON_NAME} declares for them")
+    other = sorted(h["name"] for h in hook_list if claims and h["command"] != declared[h["name"]]["command"])
+    if other:
+        raise ValueError(f"Hook(s) {', '.join(map(repr, other))} must run exactly the command "
                          f"{HARNESS_JSON_NAME} declares for them")
     if undeclared:
         return hook_list

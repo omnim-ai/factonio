@@ -16,6 +16,7 @@ from ..harness import (
     O11Y_STARTER_STACKS,
     STORAGE_ADVISORY_TEXT,
     prove_probe_sensitivity,
+    not_run_reason,
     run_mechanical_checks,
     scaffold_arch_starter,
     scaffold_structure_starter,
@@ -163,8 +164,9 @@ def _print_harness_check(res: dict[str, Any]) -> None:
             name = r.get("name") or r["command"]
             print(f"  {label}: [{'OK  ' if r['ok'] else 'FAIL'}] {name} (exit {r['exit_code']})")
             _print_journey_results((r.get("report") or {}).get("journeys") or {}, "    ")
-    for name in (res.get("hook_results") or {}).get("not_run") or []:
-        print(f"  Hooks: [NOT RUN] {name} (a required hook failed in an earlier batch)")
+    hook_results = res.get("hook_results") or {}
+    for name in hook_results.get("not_run") or []:
+        print(f"  Hooks: [NOT RUN] {name} ({not_run_reason(hook_results)})")
     for inv in (res.get("formal_invariants") or {}).get("invariants") or []:
         since = f" since {str(inv.get('sync_commit'))[:12]}" if inv.get("sync_commit") else ""
         print(f"  formal_spec: [{inv.get('status')}] {inv.get('name')} covers {', '.join(inv.get('covers') or [])}{since}")
@@ -232,7 +234,7 @@ def _print_harness_run_mechanical_checks(res: dict[str, Any]) -> None:
     for opt in res.get("optional_hook_results") or []:
         print(f"  Optional: [{'OK  ' if opt.get('ok') else 'FAIL'}] {opt.get('name')} (display-only, never blocks)")
     for name in res.get("not_run_hooks") or []:
-        print(f"  Not run: {name} (a required hook failed in an earlier batch)")
+        print(f"  Not run: {name} (never started; the errors above say why)")
 
 
 def _fmt_cmd(cmd: Any) -> str:

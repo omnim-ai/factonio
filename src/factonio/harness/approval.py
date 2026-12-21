@@ -30,7 +30,7 @@ import threading
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Collection, Iterable, Iterator, Optional
+from typing import Any, Collection, Iterable, Iterator, Mapping, Optional
 
 try:  # POSIX cross-process advisory locking; absent on Windows.
     import fcntl
@@ -592,6 +592,22 @@ def _registered(spec: str) -> Optional[dict[str, Any]]:
     except Exception:  # an unreadable registry means "not registered", never a crash
         return None
     return entry if isinstance(entry, dict) and entry.get("slug") else None
+
+
+def repo_label(entry: Mapping[str, Any]) -> str:
+    """The public name of a registered Repository ``entry``: its ``owner/repo``, else its slug (never a path)."""
+    return str(entry.get("repo") or entry["slug"])
+
+
+def approval_label(approval_key: Optional[str]) -> Optional[str]:
+    """The public name of the repository an approval key covers, whichever checkout of it runs (a linked Worktree,
+    Mechanical Verification's private copy): `repo_label` of a registered ``repo:<slug>`` Repository, the directory
+    name of a ``path:`` checkout (never its path); ``None`` for any other key."""
+    kind, _, rest = (approval_key or "").partition(":")
+    if kind == "path" and Path(rest).name:
+        return Path(rest).name
+    entry = _registered(rest) if kind == "repo" and rest else None
+    return repo_label(entry) if entry is not None else None
 
 
 def _resolved(path: Path) -> Path:
