@@ -1517,9 +1517,6 @@ class TestApproveDryRunWritesNothing(unittest.TestCase):
 
             unchanged = self.assert_dry_run_unwritten(home, repo)
             self.assertEqual(unchanged["approval_change"], "unchanged")
-            head = _git(repo, "rev-parse", "HEAD")
-            pinned = self.assert_dry_run_unwritten(home, repo, "--ref", head)  # a real run appends grant[1]
-            self.assertEqual((pinned["approval_change"], pinned["commit"]), ("extended", head))
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
             manifest["phases"]["doctor"].append("true")
             _write(repo, ".factonio/harness.json", json.dumps(manifest))
@@ -1595,9 +1592,9 @@ class TestActionsWithoutDryRunRefuseIt(unittest.TestCase):
                               if p.is_file()}, files, "the checkout is byte-identical")
 
 
-class TestApproveRefInPartialClone(unittest.TestCase):
-    """`approve --ref` in a blob-filtered clone: a preview refuses before reading the ref (any Git version may
-    lazy-fetch there); a real approve reads the ref exactly as before."""
+class TestApproveRefDryRunRefused(unittest.TestCase):
+    """`approve --ref --dry-run` (also with `--revoke`) is refused in every clone before any Git call: reading a
+    committed ref can lazily fetch objects; a real `approve --ref` reads the ref exactly as before."""
 
     def _origin_and_clone(self, home: Path, rel: str = ".factonio/harness.json") -> tuple[Path, Path]:
         origin = _harness_repo(home, home / "m")
@@ -1610,41 +1607,60 @@ class TestApproveRefInPartialClone(unittest.TestCase):
         _git(origin, "commit", "-qam", f"edit {rel}")
         return origin, _blob_filtered_clone(home, origin)
 
-    def test_ref_dry_run_refuses_before_any_fetch_or_write(self):
-        with isolated_hermes_home() as home:
-            origin, clone = self._origin_and_clone(home)
-            complete = approve_cli_json(self, str(origin), "--ref", "HEAD~1", "--dry-run")
-            objects = _git_objects(clone)
-            with _writes_nothing(self, home, clone):
-                error = _refused_cli(self, "harness", "approve", str(clone), "--ref", "HEAD~1", "--dry-run")
-            self.assertIn("partial clone", error)
-            self.assertIn("cannot be guaranteed not to fetch", error)
-            self.assertIn("full clone, or run --dry-run without --ref", error)
-            self.assertEqual(_git_objects(clone), objects, "a dry run fetched into .git/objects")
-            self.assertFalse(_store_path(home).exists())
-            self.assertIs(approve_cli_json(self, str(clone), "--dry-run")["dry_run"], True)  # no --ref: as before
-            real = approve_cli_json(self, str(clone), "--ref", "HEAD~1")  # a real approve may lazy-fetch, as on main
-            self.assertEqual((real["approval_change"], real["digest"]), ("added", complete["digest"]))
+    @staticmethod
+    def _digest_at(repo: Path, ref: str) -> str:
+        from factonio.harness import compute_harness_command_digest, read_harness_at_ref
 
-    def test_partial_clone_is_detected_from_repository_config(self):
+        manifest, md, _ = read_harness_at_ref(repo, ref)
+        return compute_harness_command_digest(manifest, md)[0]
+
+    def test_ref_dry_run_refuses_in_every_clone_before_any_fetch_or_write(self):
         with isolated_hermes_home() as home:
-            repo = _harness_repo(home, home / "m")
-            _git(repo, "config", "remote.origin.promisor", "false")
-            self.assertIs(approve_cli_json(self, str(repo), "--ref", "HEAD", "--dry-run")["dry_run"], True)
-            for key, value in (("remote.origin.promisor", "true"), ("extensions.partialClone", "origin")):
-                with self.subTest(key=key), _writes_nothing(self, home, repo):
-                    _git(repo, "config", "--unset", "remote.origin.promisor")
-                    _git(repo, "config", key, value)
-                    self.assertIn("partial clone", _refused_cli(self, "harness", "approve", str(repo), "--ref", "HEAD",
-                                                                "--dry-run"))
+            origin, partial = self._origin_and_clone(home)
+            full = home / "full"
+            _git(home, "clone", "-q", origin.as_uri(), str(full))
+            unset = home / "unset"
+            _git(home, "clone", "-q", "--filter=blob:none", origin.as_uri(), str(unset))
+            _git(unset, "config", "--unset", "remote.origin.promisor")
+            empty = home / "empty.gitconfig"
+            empty.write_text("", encoding="utf-8")
+            for name, clone, env in (("full", full, {}), ("blob-filtered", partial, {}), ("promisor-unset", unset, {}),
+                                     ("inherited-GIT_CONFIG", partial, {"GIT_CONFIG": str(empty)})):
+                for extra in ((), ("--revoke",)):
+                    with self.subTest(clone=name, extra=extra), mock.patch.dict(os.environ, env):
+                        objects = _git_objects(clone)
+                        with _writes_nothing(self, home, clone):
+                            error = _refused_cli(self, "harness", "approve", str(clone), *extra, "--ref", "HEAD~1",
+                                                 "--dry-run")
+                        self.assertEqual(_git_objects(clone), objects, "a dry run wrote into .git/objects")
+                        if not extra:
+                            self.assertIn("preview of a committed ref", error)
+                            self.assertIn("can fetch objects", error)
+                            self.assertIn("`approve --dry-run` (no --ref)", error)
+                            self.assertIn("real `approve --ref`", error)
+            self.assertFalse(_store_path(home).exists())
+            self.assertIs(approve_cli_json(self, str(partial), "--dry-run")["dry_run"], True)  # no --ref: as before
+            self.assertIs(approve_cli_json(self, str(partial), "--revoke", "--dry-run")["dry_run"], True)
+            self.assertFalse(_store_path(home).exists())
+            real = approve_cli_json(self, str(partial), "--ref", "HEAD~1")  # a real approve may lazy-fetch, as on main
+            self.assertEqual((real["approval_change"], real["digest"]), ("added", self._digest_at(origin, "HEAD~1")))
+
+    def test_python_api_refuses_before_resolving_the_repository(self):
+        from factonio.harness import HarnessApprovalError, approve_harness
+
+        with isolated_hermes_home() as home, \
+                mock.patch("factonio.harness.approval._resolve_target", side_effect=AssertionError("resolved")), \
+                mock.patch("factonio.harness.approval.run_git_ro", side_effect=AssertionError("ran git")):
+            with self.assertRaisesRegex(HarnessApprovalError, "preview of a committed ref"):
+                approve_harness(str(home / "nowhere"), ref="HEAD", dry_run=True)
+            self.assertFalse(_store_path(home).exists())
 
     def test_real_ref_approve_offline_grants_without_an_immaterial_missing_verify_md(self):
         with isolated_hermes_home() as home:
             origin, clone = self._origin_and_clone(home, ".factonio/verify.md")
-            complete = approve_cli_json(self, str(origin), "--ref", "HEAD~1", "--dry-run")
             _git(clone, "remote", "set-url", "origin", (home / "gone").as_uri())  # fetch unavailable
             real = approve_cli_json(self, str(clone), "--ref", "HEAD~1")
-            self.assertEqual((real["approval_change"], real["digest"]), ("added", complete["digest"]))
+            self.assertEqual((real["approval_change"], real["digest"]), ("added", self._digest_at(origin, "HEAD~1")))
 
 
 class TestRealRefApproveFromNestedPath(unittest.TestCase):

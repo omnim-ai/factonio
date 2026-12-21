@@ -772,43 +772,25 @@ def _refuse_linked_worktree(repo_spec: Any, path: Path, key: str) -> None:
                          f"hermes factonio harness approve {slug}")
 
 
-_GIT_FALSE = frozenset({"false", "no", "off", "0", ""})
-
-
-def _refuse_partial_clone_ref_preview(root: Path, ref: str) -> None:
-    """`HarnessApprovalError` when ``root`` is (or may be) a partial clone: any `extensions.partialClone`, or a
-    `remote.<name>.promisor` that is not false. Reading ``ref`` there may lazily fetch promised objects on any Git
-    version, so a dry run refuses before touching the ref; an unreadable config refuses too (fail closed)."""
-    ref = _valid_ref(ref)
-    proc = run_git_ro(["config", "-z", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
-                      cwd=root, capture_errors=True)
-    partial = proc.returncode not in (0, 1)
-    for entry in filter(None, proc.stdout.split("\0") if proc.returncode == 0 else ()):
-        key, sep, value = entry.partition("\n")
-        partial |= key == "extensions.partialclone" or not sep or value.strip().lower() not in _GIT_FALSE
-    if partial:
-        raise HarnessApprovalError(f"{root} is a partial clone (or its git config is unreadable): a dry run of "
-                                   f"--ref {ref} cannot be guaranteed not to fetch missing objects; preview it from "
-                                   "a full clone, or run --dry-run without --ref (the ref was not read; nothing was "
-                                   "fetched or written)")
-
-
 def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool = False,
                     expected_digest: Optional[str] = None, actor: str = "cli", dry_run: bool = False) -> dict[str, Any]:
     """Owner-only: grant the exact auto-executed `.factonio/` command set (the live checkout, or ``ref`` read via
     `git show` and pinned to its commit) alongside the Repository's other grants, or ``revoke`` all of them. Every actor (``cli`` and the Dashboard's
     ``human``) is refused inside the factonio worker profile or a Kanban worker run; ``expected_digest`` (Dashboard) must equal the digest being
     approved, else nothing is written (``refused``). ``dry_run`` returns the same result plus ``dry_run: True`` and
-    writes nothing (the owner-only refusal still applies); with ``ref`` it refuses in a partial clone."""
+    writes nothing (the owner-only refusal still applies); with ``ref`` it is refused before anything is resolved or
+    read, since reading a committed ref can fetch objects (a partial clone's promisor) on any Git version."""
     if not isinstance(dry_run, bool):
         raise ValueError("dry_run must be a boolean")
     _validate_approve_args(actor, revoke, ref, expected_digest)
+    if dry_run and ref is not None:
+        raise HarnessApprovalError("a preview of a committed ref (approve --ref --dry-run) is not supported because "
+                                   "reading it can fetch objects into the clone; preview the checkout with `approve --dry-run` (no --ref), "
+                                   "or run a real `approve --ref` (nothing was read, fetched or written)")
     path, key, label = _resolve_target(repo_spec)
     _refuse_linked_worktree(repo_spec, path, key)
     base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor,
             **({"dry_run": True} if dry_run else {})}
-    if dry_run and ref is not None:
-        _refuse_partial_clone_ref_preview(path, ref)
     if revoke:
         return {**base, "ok": True, "approved": False, "revoked": True, "approved_digest": None,
                 **_store_approval(key, None, dry_run=dry_run)}
