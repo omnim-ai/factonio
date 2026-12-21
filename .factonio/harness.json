@@ -485,7 +485,8 @@
       "manifest_path": ".factonio/mutation_manifest.json",
       "min_kill_rate": 80,
       "max_mutants": 60,
-      "changed_only": true
+      "changed_only": true,
+      "timeout": 300
     },
     {
       "name": "panel-consensus-formal",
