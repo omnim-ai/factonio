@@ -18,9 +18,9 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional
 
-from ..foundation.kanban_links import load_card_parents
+from ..foundation.kanban_links import board_card_parents
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, query_workstreams_cards,
+    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, query_workstreams_cards, read_snapshot,
     resolve_kanban_db_path, table_columns,
 )
 from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
@@ -489,28 +489,36 @@ def _rework_block(impl_run_counts: list[int], unit_executions: Optional[list[int
 RoundHistory = tuple[list[dict[str, Any]], Mapping[str, list[dict[str, Any]]], list[Mapping[str, Any]]]
 
 
-def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
-                    history: Optional[RoundHistory] = None) -> list[int]:
-    """Budgeted executions per Build Unit of the cohort ``impl_tasks`` (`summarize_unit_retries` budgeting only the
-    cohort's Builds): a stamped ``(workstream, unit)`` group that ran or holds repeat cards, its initial execution
-    plus each charged repair round, else one execution per unstamped Build card that ran (unstarted singletons never
-    count). ``history`` (`round_history`: every Card, run and receipt of the cohort's Workstreams, before a window
-    too) is the round evidence the charges read; without it only ``impl_tasks`` are read."""
+def cohort_units(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
+                 history: Optional[RoundHistory] = None) -> list[tuple[list[str], int]]:
+    """``(cohort Build ids, budgeted executions)`` per executed Build Unit of the cohort ``impl_tasks``, charged once
+    for the whole scope (`summarize_unit_retries` budgeting only the cohort's Builds): a stamped ``(workstream,
+    unit)`` group that ran or holds repeat cards, its initial execution plus each charged repair round, else one
+    execution per unstamped Build card that ran (unstarted singletons never count). ``history`` (`round_history`:
+    every Card, run and receipt of the cohort's Workstreams, before a window too) is the round evidence the charges
+    read; without it only ``impl_tasks`` are read."""
     stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
     cards, runs, receipts = history if history is not None else (stamped, runs_by_task, [])
     groups = summarize_unit_retries(cards, runs, receipts=receipts,
                                     budget_builds={str(t["id"]) for t in stamped})["by_unit"].values()
-    executions = [e["executions"] for e in groups if e["run_count"] > 0 or e["card_count"] > 1]
+    out = [(list(e["card_ids"]), int(e["executions"])) for e in groups if e["run_count"] > 0 or e["card_count"] > 1]
     stamped_ids = {t["id"] for t in stamped}
-    executions += [1 for t in impl_tasks if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
-    return executions
+    out += [([str(t["id"])], 1) for t in impl_tasks if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
+    return out
+
+
+def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
+                    history: Optional[RoundHistory] = None) -> list[int]:
+    """Budgeted executions per executed Build Unit of the cohort (`cohort_units`)."""
+    return [executions for _, executions in cohort_units(impl_tasks, runs_by_task, history)]
 
 
 def round_history(conn: sqlite3.Connection, tasks: list[dict[str, Any]], assignee: str,
                   receipts: Optional[Mapping[str, list[dict[str, Any]]]]) -> RoundHistory:
-    """`RoundHistory` of the Workstreams of ``tasks``' stamped Build Cards on the request's ``conn``: every Card
-    (archived and specialist ones too) with its Kanban parents, its runs and the Workstreams' ``receipts``
-    (`trail.receipt_rows_from_trail`; ``None``: unreadable, none). ``sqlite3.Error`` when the board cannot be read."""
+    """`RoundHistory` of the Workstreams of ``tasks``' stamped Build Cards on the request's ``conn`` (inside the
+    caller's read snapshot): every Card (archived and specialist ones too) with its Kanban parents, its runs and the
+    Workstreams' ``receipts`` history (`trail.receipt_rows_from_trail`; ``None``: unreadable, none).
+    ``sqlite3.Error`` when the board or its links cannot be read."""
     names = sorted({str(t["workstream"]) for t in tasks if t.get("workstream") and classify_phase(t) == "build"
                     and parse_unit_slug(t.get("body")) is not None})
     if not names:
@@ -519,7 +527,7 @@ def round_history(conn: sqlite3.Connection, tasks: list[dict[str, Any]], assigne
     if status != "ok":
         raise sqlite3.OperationalError(f"kanban.db is {status}")
     cards = [t for name in names for t in by_ws.get(name, [])]
-    parents = load_card_parents(conn, [t["id"] for t in cards]) if cards else {}
+    parents = board_card_parents(conn, [t["id"] for t in cards]) if cards else {}
     return ([{**t, "parents": parents.get(str(t["id"]), [])} for t in cards], runs,
             [r for name in names for r in (receipts or {}).get(name, [])])
 
@@ -581,6 +589,24 @@ def _tally_metric_tasks(
     }
 
 
+def _metric_snapshot(conn: sqlite3.Connection, assignee: str, workstream: Optional[str], cutoff: Optional[float],
+                     trail_db: Optional[Path]) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]],
+                                                        RoundHistory, Optional[Mapping[str, Any]]]:
+    """``(cohort, its runs, round history, receipts)``: the cohort, its raw runs and the round history (`round_history`)
+    in ONE `kanban.db` read transaction, so a concurrent commit lands entirely before or after the read; then the
+    one `trail.db` receipt history read of the history's Workstreams (``None``: unreadable)."""
+    with read_snapshot(conn):
+        tasks = metric_tasks(conn, assignee=assignee, workstream=workstream, cutoff=cutoff)
+        if not tasks:
+            return [], {}, ([], {}, []), {}
+        runs_by_task = metric_runs(conn, [t["id"] for t in tasks])
+        cards, runs, _ = round_history(conn, tasks, assignee, None)
+    names = sorted({str(t["workstream"]) for t in tasks if t.get("workstream")})
+    receipts = _facade().receipt_rows_from_trail(names, db_path=trail_db)
+    history = sorted({str(c["workstream"]) for c in cards})
+    return tasks, runs_by_task, (cards, runs, [r for n in history for r in (receipts or {}).get(n, [])]), receipts
+
+
 def _compute_kanban_metrics(
     db_path: Path,
     *,
@@ -605,15 +631,10 @@ def _compute_kanban_metrics(
 
     try:
         with closing(conn):
-            tasks = metric_tasks(conn, assignee=assignee, workstream=workstream, cutoff=cutoff)
+            tasks, runs_by_task, history, receipts = _metric_snapshot(conn, assignee, workstream, cutoff, trail_db)
             if not tasks:
                 return empty
 
-            runs_by_task = metric_runs(conn, [t["id"] for t in tasks])
-
-            receipts = _facade().receipt_rows_from_trail(
-                sorted({str(t["workstream"]) for t in tasks if t.get("workstream")}), db_path=trail_db)
-            history = round_history(conn, tasks, assignee, receipts)
             acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"], history)
             phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]
             impl_run_counts, escape_count = acc["impl_run_counts"], acc["escape_count"]

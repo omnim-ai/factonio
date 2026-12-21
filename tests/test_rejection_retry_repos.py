@@ -77,7 +77,8 @@ class _Steps(unittest.TestCase):
                 assert now is not None
                 self.assertEqual((now["lane"], now["needs_you"], now["sign"]["enabled"], now["sign"]["pins"]),
                                  ("handled", False, False, pins))
-                self.assertIn("Retry", now["sign"]["disabled_reason"])
+                # the foreign same-slug Build was this Workstream Unit's first repair (its one charge): this one is no Retry
+                self.assertEqual(now["sign"]["disabled_reason"], "A follow-up Build is running")
                 self.assertEqual(now_count, count - 1)
 
 

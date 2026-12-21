@@ -377,9 +377,9 @@ def recall_decisions(
 
 def receipt_rows_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None,
                             conn: Optional[sqlite3.Connection] = None) -> Optional[dict[str, list[dict[str, Any]]]]:
-    """Each workstream's active Mechanical Verification rows (`row_to_dict`), oldest first: the Retry round charges'
-    receipt evidence (`verification.panel.unit_round_charges`). ``None`` when `trail.db` exists but is unreadable
-    (unknown, never empty); an absent store has none. Strictly read-only."""
+    """Each workstream's Mechanical Verification rows (`row_to_dict`), superseded ones with their ``supersedes_id``
+    included, oldest first: the Retry round charges' receipt history (`verification.rounds.unit_charges`). ``None``
+    when `trail.db` exists but is unreadable (unknown, never empty); an absent store has none. Strictly read-only."""
     path, workstreams = resolve_db_path(db_path), list(workstreams)
     if conn is None:
         if not path.is_file():
@@ -391,11 +391,11 @@ def receipt_rows_from_trail(workstreams: Iterable[str], *, db_path: Optional[Pat
             return None
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone():
         return {str(t): [] for t in workstreams}
-    wanted, rows = active_receipt_rows(workstreams, path, conn)
+    wanted, rows = active_receipt_rows(workstreams, path, conn, history=True)
     if rows is None:
         return None
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
-    for row in reversed(rows):
+    for row in rows:
         item = row_to_dict(row)
         out.setdefault(str(item.get("workstream")), []).append(item)
     return out

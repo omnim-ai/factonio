@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import json
 import os
 import shutil
 import sys
@@ -220,3 +221,18 @@ def worker_origin(kind: str) -> Iterator[None]:
     with mock.patch.dict(os.environ, env), mock.patch("factonio.config.config._ancestor_environs",
                                                       return_value=ancestors):
         yield
+
+
+def served_runs(cards: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Each card's served target (``pr``) and ``verdict`` as its completed run's metadata; a required specialist
+    (``required_reviewer``) records its full result. Cards implying nothing have no run."""
+    out = {}
+    for card in cards:
+        pr = card.get("pr") or {}
+        meta = {"repo": pr.get("repo"), "pr_number": pr.get("number"), "head_sha": pr.get("head_sha"),
+                "verdict": card.get("verdict")}
+        if card.get("required_reviewer") and card.get("verdict"):
+            meta.update(reviewer_id=card["required_reviewer"], reason="checked", findings=[])
+        if found := {k: v for k, v in meta.items() if v is not None}:
+            out[card["id"]] = [{"outcome": "completed", "metadata": json.dumps(found)}]
+    return out

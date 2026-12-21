@@ -15,7 +15,7 @@ from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.vocabulary import SPECIALIST_PHASE, duration_or_none
+from ..foundation.vocabulary import duration_or_none
 from ..metrics.workstream_summary import ts_seconds, verdict_tone
 from ..metrics.workstream_summary.core import Panels
 from ..metrics.workstream_summary.evidence import RoundPlan, RoundReceipts, attribute
@@ -28,8 +28,9 @@ from ..metrics.workstream_summary.units import (
 )
 from ..repos.specialist_gate import SIGNED_ROUNDS, UNSHOWN_HISTORY
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
-from ..verification.panel import summarize_unit_retries
-from .workstream_units import CARD_STAGE, CHECK_STAGE, QUEUED, WorkstreamFacts, ai_status, run_seconds, unit_plan
+from .workstream_units import (
+    CARD_STAGE, CHECK_STAGE, QUEUED, UNKNOWN_BUDGETS, WorkstreamFacts, ai_status, run_seconds, unit_plan,
+)
 
 Run = Mapping[str, Any]  # one kanban run of a Card: ``started_at``, ``ended_at``, ``outcome`` (+ budget evidence)
 
@@ -239,32 +240,15 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
     return out
 
 
-def retry_used(plan: Sequence[RoundPlan], runs: Mapping[str, Sequence[Run]],
-               budgets: Mapping[str, Mapping[str, Any]], receipts: Sequence[Mapping[str, Any]] = (),
-               reviewers: Sequence[Mapping[str, Any]] = ()) -> int:
-    """Build retries the Unit consumed: the stamped `summarize_unit_retries` entry (archived executions included) of
-    its newest Build counted in one, else the implicit Unit of its own rounds' Cards, its specialist ``reviewers``
-    and ``receipts``; ``0`` without a Build."""
+def retry_used(plan: Sequence[RoundPlan], budgets: Mapping[str, Mapping[str, Any]]) -> Optional[int]:
+    """Build retries the Unit consumed: the one `summarize_unit_retries` entry (`WorkstreamFacts.budgets`: archived
+    executions and the implicit Unit included) of its newest counted Build; ``0`` without one; ``None`` (unknown, never
+    zero) when that evidence was unreadable (`UNKNOWN_BUDGETS`). Never recounted here."""
+    if budgets is UNKNOWN_BUDGETS:
+        return None
     builds = [rnd.build for rnd in plan if rnd.build is not None]
     entry = next((budgets[i] for i in (str(b.get("id")) for b in reversed(builds)) if i in budgets), None)
-    if entry is None and builds:
-        ids = {str(b.get("id")) for b in builds}
-        cards = [{**c, "unit": None} for c in [*(c for rnd in plan for c in rnd.cards), *reviewers]]
-        entry = next((e for e in summarize_unit_retries(cards, runs, implicit_unit=True, receipts=list(receipts))[
-            "by_unit"].values() if ids & {str(i) for i in e["card_ids"]}), None)
     return int(entry["retries"]) if entry is not None else 0
-
-
-def _reviewers(unit: Mapping[str, Any], cards: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """The Workstream's specialist reviewer Cards of the Unit's Change (PR number or local branch), which the Unit's
-    own rounds do not hold."""
-    kind, number, key = unit.get("kind"), unit.get("number"), str(unit.get("key") or "")
-    def same(card: Mapping[str, Any]) -> bool:
-        pr, local = card.get("pr"), card.get("local_target")
-        if kind == "pr":
-            return isinstance(pr, Mapping) and number is not None and pr.get("number") == number
-        return kind == "local" and isinstance(local, Mapping) and f"local:{local.get('branch')}" == key
-    return [c for c in cards if c.get("phase") == SPECIALIST_PHASE and same(c)]
 
 
 class UnitHistory(NamedTuple):
@@ -308,8 +292,8 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     mechanical = [round_mechanical(f) for f in found]
     reruns = (sum(len(row[0]) for rnd, row in zip(plan, prior, strict=True) if rnd.build is not None)
               + sum(len(f.earlier) for f in found if f.governing is not None) + sum(len(r.superseded) for r in plan))
-    used = retry_used(plan, facts.runs, facts.budgets, facts.receipts, _reviewers(unit, facts.cards))
-    if used == 0 and reruns == 0:
+    used = retry_used(plan, facts.budgets)
+    if used is None or (used == 0 and reruns == 0):
         return UnitHistory(cards, mechanical, None)
     max_retries = facts.meta.get("max_retries")
     return UnitHistory(cards, mechanical, {

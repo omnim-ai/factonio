@@ -2966,7 +2966,7 @@ def _unit_body(unit: str | None, extra: str = "") -> str:
 
 
 def _seed_unit_cards(db: Path, cards: list[dict[str, Any]], now: float) -> None:
-    """Implement cards: ``{id, workstream, status, unit|body, runs: [metadata...], created, failures}``."""
+    """Implement cards: ``{id, workstream, status, unit|body, runs: [metadata...], created, failures, ended}``."""
     with _kanban_conn(db) as conn:
         for i, c in enumerate(cards):
             conn.execute(
@@ -2980,7 +2980,7 @@ def _seed_unit_cards(db: Path, cards: list[dict[str, Any]], now: float) -> None:
                 conn.execute(
                     "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
                     " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
-                    (c["id"], now - 4000, now - 3900, json.dumps(meta)),
+                    (c["id"], c.get("ended", now - 3900) - 100, c.get("ended", now - 3900), json.dumps(meta)),
                 )
 
 

@@ -34,6 +34,10 @@ def _rejected(unit: str = "u1", number: int = 7, at: float = T0, prefix: str = "
                      verdict="pass", unit=unit)]
 
 
+def _state(status: str) -> str:
+    return "running" if status == "running" else "queued"
+
+
 def _retry(status: str = "running", at: float = T0 + 100, unit: Any = "u1", cid: str = "t_r", **kw: Any
            ) -> dict[str, Any]:
     return fx._card(cid, "build", status, at, unit=unit, **{"repo_stamp": "acme/api", **kw})
@@ -77,7 +81,7 @@ class TestReviewRejectionRetirement(unittest.TestCase):
             with self.subTest(status):
                 view = _view([*_rejected(), _retry(status)])
                 item = _rejections(view)[KEY7]
-                self.assert_handled(item, "Retry 2 of 4 is running")
+                self.assert_handled(item, f"Retry 1 of 3 is {_state(status)}")  # its charge, queued until it runs
                 self.assertEqual(_sign(item)["pins"], pins)  # the exact round it would have signed
                 self.assertEqual((view[0]["needs_you_count"], view[0]["status"]), (0, "attention"))
 
@@ -108,7 +112,7 @@ class TestReviewRejectionRetirement(unittest.TestCase):
         running = _view([*_rejected(), *new, _retry(at=T0 + 200)], gates)
         self.assertEqual({k: i["lane"] for k, i in _rejections(running).items()},
                          {KEY7: "handled", "pr:acme/api#8": "handled"})
-        self.assertEqual(_sign(_rejections(running)[KEY7])["disabled_reason"], "Retry 3 of 4 is running")
+        self.assertEqual(_sign(_rejections(running)[KEY7])["disabled_reason"], "Retry 2 of 3 is running")
 
     def test_other_units_and_unrelated_or_older_builds_stay_independent(self):
         other = _rejected(unit="u2", number=9, at=T0 + 50, prefix="t_o")
@@ -121,9 +125,9 @@ class TestReviewRejectionRetirement(unittest.TestCase):
             with self.subTest(name):
                 [item] = _rejections(_view([*_rejected(), *extra])).values()
                 self.assertEqual((item["lane"], _sign(item)["enabled"]), ("needs_you", True))
-        conflicting = [*_rejected(), {**_rejected()[2], "id": "t_vx", "created_at": T0 + 12, "unit": "u9"}]
-        [item] = _rejections(_view([*conflicting, _retry()])).values()
-        self.assertEqual(item["lane"], "needs_you")  # conflicting stamps never bridge
+        other_stamp = [*_rejected(), {**_rejected()[2], "id": "t_vx", "created_at": T0 + 12, "unit": "u9"}]
+        items = _rejections(_view([*other_stamp, _retry()]))
+        self.assertEqual({k: i["lane"] for k, i in items.items()}, {KEY7: "handled"})  # u9 keeps its own history
         foreign = _rejected(repo="acme/other")
         [item] = _rejections(_view([*foreign, _retry()], [_gate(7, repo="acme/other")])).values()
         self.assertEqual(item["lane"], "needs_you")  # the untargeted retry is stamped for another Repository
@@ -173,7 +177,7 @@ class TestReviewRejectionRetirement(unittest.TestCase):
                 self.assertEqual((item["lane"], _sign(item)["enabled"], _sign(item)["pins"]["verify_card_ids"]),
                                  (lane, True, ["t_f_vc"]))
         item = _rejections(_view([*_rejected(), _retry("done"), *fresh, _retry(at=T0 + 300, cid="t_r3")]))[KEY7]
-        self.assert_handled(item, "Retry 3 of 4 is running")
+        self.assert_handled(item, "Retry 2 of 3 is running")
         self.assertEqual(_sign(item)["pins"]["verify_card_ids"], ["t_f_vc"])
         late = {**_rejected()[2], "id": "t_vb_late", "created_at": T0 + 12, "verdict": "reject"}
         self.assertEqual(_rejections(_view([*_rejected(), late, _retry("done")])), {})  # late result: still retired
@@ -200,8 +204,9 @@ def _review_facts(at: float = T0 + 10, round_id: str = "d_r1", card_id: Any = "t
 
 
 def _roster(at: float = T0 + 10, cid: str = "t_sp1", **kw: Any) -> dict[str, Any]:
-    """The specialist Card a roster round started on the board."""
-    return fx._card(cid, "verify-specialist", "done", at, pr={"repo": "acme/api", "number": 7, "head_sha": SHA}, **kw)
+    """The specialist Card a roster round started on the board, with its required reviewer's rejecting result."""
+    return fx._card(cid, "verify-specialist", "done", at, pr={"repo": "acme/api", "number": 7, "head_sha": SHA},
+                    **{"verdict": "reject", "required_reviewer": "sec", "unit": "u1", **kw})
 
 
 class TestSpecialistRejectionRetirement(unittest.TestCase):
@@ -213,7 +218,7 @@ class TestSpecialistRejectionRetirement(unittest.TestCase):
         item = _rejections(_view([*passed, _retry("ready")], specialist_reviews=reviews), "specialist_rejection")[KEY7]
         sign = _sign(item, "countersign_specialists")
         self.assertEqual((item["lane"], item["needs_you"], sign["enabled"], sign["disabled_reason"]),
-                         ("handled", False, False, "Retry 2 of 4 is running"))
+                         ("handled", False, False, "Retry 1 of 3 is queued"))
         view = _view([*passed, _retry("done")], specialist_reviews=reviews)
         self.assertEqual((_rejections(view, "specialist_rejection"), view[0]["needs_you_count"]), ({}, 0))
         [unit] = [u for u in view[0]["units"] if u["key"] == KEY7]
@@ -234,8 +239,9 @@ class TestSpecialistRejectionRetirement(unittest.TestCase):
         view = _view([*passed, _roster(T0 + 200, "t_sp2"), _retry("done"), _retry(at=T0 + 300, cid="t_r3")],
                      specialist_reviews=_review_facts(T0 + 200, "d_r2", "t_sp2"))
         item = _rejections(view, "specialist_rejection")[KEY7]
+        # t_r recorded no head: its round's specialist result cannot be bound to it, so t_r3 is no charged Retry
         self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["disabled_reason"]),
-                         ("handled", "Retry 3 of 4 is running"))
+                         ("handled", "A follow-up Build is running"))
 
 
 class TestSameSecondBoardOrder(unittest.TestCase):
@@ -262,7 +268,8 @@ class TestSameSecondBoardOrder(unittest.TestCase):
                         continue
                     sign = _sign(items[KEY7], sign_kind)
                     self.assertEqual((items[KEY7]["lane"], items[KEY7]["needs_you"], sign["enabled"],
-                                      sign["disabled_reason"]), ("handled", False, False, "Retry 2 of 4 is running"))
+                                      sign["disabled_reason"]), ("handled", False, False,
+                                                                 f"Retry 1 of 3 is {_state(status)}"))
 
     def test_a_build_inserted_before_the_round_in_the_same_second_never_retires_it(self):
         for kind, (cards, kw, sign_kind, first) in self._cases().items():

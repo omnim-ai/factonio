@@ -616,9 +616,10 @@ class TestBudget(unittest.TestCase):
     def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
                  _card("t_b2", "build", "cancelled", T0 + 1000, pr=_pr(head=OTHER_SHA))]
-        stamped = {"u-1": {"card_ids": ["t_b0", "t_b1"], "retries": 2}}
-        unit = _unit(cards, meta={"units": stamped})
+        entry = {"card_ids": ["t_b0", "t_b1"], "retries": 2, "charged_ids": ["t_b1"]}
+        unit = _unit(cards, unit_budgets={"t_b0": entry, "t_b1": entry})
         self.assertEqual(unit["retry_summary"]["used"], 2)
+        self.assertIsNone(_unit(cards, unit_budgets=uh.UNKNOWN_BUDGETS)["retry_summary"])  # unknown, never zero
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
 from .panel import (
     check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
 )
+from .panel_parts.refs import counted_cards
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .rounds import board_order
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
@@ -237,12 +238,14 @@ def _stamped(builds: Sequence[Mapping[str, Any]], decision_id: str) -> int:
 def _fresh_budget(builds: Sequence[Mapping[str, Any]], evidence: tuple[Sequence[Any], Mapping[str, Any], Any],
                   max_retries: Optional[int], decision_id: str) -> tuple[bool, str]:
     """The existing Retry accounting (`summarize_unit_retries`) over the Unit's full round ``evidence`` (Cards, runs,
-    receipts), budgeting only the Builds stamped with ``decision_id`` after the first: that first one is the fresh
-    initial slot, each later one charged only after a rejected round."""
+    receipts), budgeting only the countable Builds stamped with ``decision_id`` after the first: that first one is
+    the fresh initial slot (a cancelled stamped Build that never ran is skipped, `counted_cards`), each later one
+    charged only after a rejected round."""
     if type(max_retries) is not int or max_retries <= 0:
         return False, f"max_retries {max_retries!r} is not a positive integer"
-    stamped = [str(b["id"]) for b in builds if parse_retry_decision_stamp(b.get("body")) == decision_id]
     cards, runs, receipts = evidence
+    stamped = [str(b["id"]) for b in counted_cards(list(builds), runs)
+               if parse_retry_decision_stamp(b.get("body")) == decision_id]
     entries = summarize_unit_retries(list(cards), runs, max_retries=max_retries, implicit_unit=True,
                                      receipts=receipts, budget_builds=set(stamped[1:]))["by_unit"]
     return check_unit_retry_budget(next(iter(entries.values()), None), max_retries)

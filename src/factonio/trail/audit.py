@@ -881,15 +881,16 @@ ACTIVE_DV_SQL = (
     "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) ORDER BY d.ts DESC, d.rowid DESC"
 )
 RECEIPT_DECISIONS = ",".join("?" for _ in MECHANICAL_VERIFY_DECISIONS)
+_HISTORY_SQL = "SELECT d.* FROM decisions d WHERE d.decision IN ({decisions}) {where} ORDER BY d.ts, d.rowid"  # superseded too
 _ACTIVE_RECEIPT_IDS_SQL = ACTIVE_DV_SQL.replace("SELECT d.*", "SELECT d.rowid, d.evidence_json", 1)
 GateKey = tuple[str, str, tuple[str, Any]]  # (workstream, canonical repo slug, (target_mode, pr_number | branch))
 
 
-def active_receipt_rows(workstreams: Iterable[Any], path: Path, conn: Optional[sqlite3.Connection] = None
-                        ) -> tuple[list[str], Optional[list[sqlite3.Row]]]:
-    """The barrier-clean wanted ``workstreams`` and their active receipt rows, newest first (`read_rows_ro`)."""
+def active_receipt_rows(workstreams: Iterable[Any], path: Path, conn: Optional[sqlite3.Connection] = None, *,
+                        history: bool = False) -> tuple[list[str], Optional[list[sqlite3.Row]]]:
+    """Barrier-clean wanted ``workstreams`` and their active receipt rows newest first; ``history``: all, oldest first."""
     wanted = [t for t in wanted_workstreams(workstreams) if not contains_holdout_reference(t)]
-    sql = ACTIVE_DV_SQL.format(decisions=RECEIPT_DECISIONS, where=f"AND d.{{ws}} IN ({','.join('?' for _ in wanted)})")
+    sql = (_HISTORY_SQL if history else ACTIVE_DV_SQL).format(decisions=RECEIPT_DECISIONS, where=f"AND d.{{ws}} IN ({','.join('?' for _ in wanted)})")
     return wanted, read_rows_ro(path, sql, [*MECHANICAL_VERIFY_DECISIONS, *wanted], conn) if wanted else []
 
 

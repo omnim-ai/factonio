@@ -36,7 +36,7 @@ from ..repos.specialist_gate import (
 )
 from . import actions
 from .served import served_text
-from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
+from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, pending_reason, unit_policy
 from .workstream_units import lifecycle_unit, safe_card_id
 
 TEXT_MAX = 2000
@@ -204,11 +204,10 @@ def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retire
     decided = facts.specialist_reviews.get(str(unit["key"]))
     if decided is None:
         return None
-    retry, key = retry_round(unit["cards"]), str(unit["key"])
+    pending, key = pending_reason(unit["cards"], facts), str(unit["key"])
     slug = unit_policy({"repo": decided["repo"]}, facts)[2] if str(decided["repo"]).strip() else None
-    done, reason = (True, retry_reason(retry, facts.meta.get("max_retries"))) if retry is not None else \
-        retired.retirement(key, retired.round_start(_roster_cards(decided.get("review"))),
-                           facts.meta.get("max_retries"))
+    done, reason = (True, pending) if pending is not None else \
+        retired.retirement(key, retired.round_start(_roster_cards(decided.get("review"))))
     view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=reason)
     if view is not None and reason is None and done:
         view["actions"] = [a for a in view["actions"] if a["kind"] != "countersign_specialists"]

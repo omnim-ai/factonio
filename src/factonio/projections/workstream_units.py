@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from functools import cached_property
+from ..metrics.cards import UNKNOWN_BUDGETS as UNKNOWN_BUDGETS
 from collections.abc import Mapping, Set as AbstractSet
 from typing import Any, Optional, Sequence
 
@@ -25,7 +26,7 @@ from ..metrics.workstream_summary import (
     unit_rounds,
     verdict_tone,
 )
-from ..metrics.workstream_summary.core import low_text
+from ..metrics.workstream_summary.core import change_key, low_text
 from ..metrics.workstream_summary.evidence import (
     EMPTY_EVIDENCE, RoundPlan, UnitEvidence, active_checks, receipt_index, round_plan,
 )
@@ -195,6 +196,7 @@ class WorkstreamFacts:
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
     retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
     builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)
+    unit_budgets: Optional[Mapping[str, Mapping[str, Any]]] = None  # `metrics.thread_cards` ``unit_budgets`` index
 
     @cached_property
     def evidence(self) -> UnitEvidence:
@@ -205,15 +207,16 @@ class WorkstreamFacts:
         return UnitEvidence(receipt_index(receipts), heads)
 
     @cached_property
-    def budgets(self) -> dict[str, Mapping[str, Any]]:
-        """Each counted Build Card's stamped Unit retry entry (``meta["units"]``: `summarize_unit_retries` over every
-        card, archived ones included; else over ``cards``), indexed once by card id."""
-        units = self.meta.get("units")
-        if not isinstance(units, Mapping):
-            units = summarize_unit_retries(sorted(self.cards, key=chrono_key), self.runs,
-                                           receipts=list(self.receipts))["by_unit"]
-        return {str(cid): entry for entry in units.values() if isinstance(entry, Mapping)
-                for cid in entry.get("card_ids") or ()}
+    def budgets(self) -> Mapping[str, Mapping[str, Any]]:
+        """Each counted Build Card id -> its Unit's one `summarize_unit_retries` entry (implicit Unit included, with
+        its internal ``charged_ids``): ``unit_budgets`` as the Thread Card read charged it (every Card of the
+        snapshot, archived ones included, with its Kanban parents and the receipt history; `UNKNOWN_BUDGETS` when
+        that evidence was unreadable), else charged over ``cards`` (a projection built without that read)."""
+        if self.unit_budgets is not None:
+            return self.unit_budgets
+        units = summarize_unit_retries(sorted(self.cards, key=chrono_key), self.runs, implicit_unit=True,
+                                       receipts=list(self.receipts))["by_unit"]
+        return {str(cid): entry for entry in units.values() for cid in entry["card_ids"]}
 
     @cached_property
     def landings(self) -> LandingIndex:
@@ -257,7 +260,7 @@ def unit_plan(unit: Mapping[str, Any], rounds: Optional[Sequence[Sequence[Card]]
     plan = unit.get("round_plan")
     if plan is not None:
         return tuple(plan)
-    key = str(unit.get("key") or "")
+    key = change_key(str(unit.get("key") or ""))
     rounds = unit_rounds(sorted(unit["cards"], key=chrono_key)) if rounds is None else rounds
     branch = key[len("local:"):] if key.startswith("local:") else None
     return round_plan(str(unit.get("kind") or ""), unit.get("number"), branch, rounds, EMPTY_EVIDENCE.run_heads)
@@ -549,7 +552,7 @@ def has_change(unit: Mapping[str, Any]) -> bool:
     """Whether `change_view` serves a Change for ``unit``: a numbered PR unit or a local unit with a branch."""
     if unit["kind"] == "pr":
         return unit["number"] is not None
-    return unit["kind"] == "local" and bool(str(unit["key"])[len("local:"):].strip())
+    return unit["kind"] == "local" and bool(change_key(str(unit["key"]))[len("local:"):].strip())
 
 
 def change_view(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dict[str, Any]]:
@@ -565,7 +568,7 @@ def change_view(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dic
         return {"forge": hit.get("forge"), "change_id": unit["number"], "url": hit.get("url"),
                 "head_sha": unit_head(unit["cards"]), "state": state,
                 "merged_ms": merged_ms(unit, facts.landings) if state == "merged" else None}
-    raw = str(unit["key"])[len("local:"):]
+    raw = change_key(str(unit["key"]))[len("local:"):]
     current, _ = local_round_current(unit["cards"])
     return {"forge": "local", "change_id": served_text(raw, 200, facts.host_roots) or HOLDOUT_REDACTED, "url": None,
             "head_sha": _round_head(current), "state": state,

@@ -43,7 +43,7 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
 def header_stamps(header: str) -> dict[str, Optional[str]]:
     """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``), its one ``- Repository:`` stamp
     (``repo_stamp``; none or several: ``None``) and the reviewer id of a required specialist stamp
-    (``required_reviewer``: the round charges' `verification.panel.unit_round_charges` evidence; else ``None``)."""
+    (``required_reviewer``: the round charges' `verification.rounds.unit_charges` evidence; else ``None``)."""
     return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE),
             "required_reviewer": required_reviewer(header)}
 

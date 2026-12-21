@@ -158,12 +158,12 @@ class TestWorkstreamItems(unittest.TestCase):
         retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
         [item] = self.assert_parity(_view(retry, meta=fx.OPEN))
         self.assertEqual((item["kind"], item["needs_you"], item["context"], item["sentence"]),
-                         ("review_rejection", False, "Retry 2 of 4 is running", "Retry 2 of 4 is running."))
-        self.assertEqual((item["lane"], item["lane_reason"], item["reason"]), ("handled", "Retry 2 of 4 is running.", None))
+                         ("review_rejection", False, "Retry 1 of 3 is running", "Retry 1 of 3 is running."))
+        self.assertEqual((item["lane"], item["lane_reason"], item["reason"]), ("handled", "Retry 1 of 3 is running.", None))
         [sign] = item["actions"]
-        self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
+        self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 1 of 3 is running"))
         [unknown] = inbox.workstream_items(_view(retry, meta={"max_retries": None}))
-        self.assertEqual((unknown["context"], unknown["sentence"]), ("Retry 2 is running", "Retry 2 is running."))
+        self.assertEqual((unknown["context"], unknown["sentence"]), ("Retry 1 is running", "Retry 1 is running."))
 
     def test_review_rejection_of_a_settled_or_unconfirmed_change_is_maintenance_with_its_action(self):
         cases = {"merged": ([fx._gate() | {"state": "merged"}], "Change #7 was merged on the forge without a countersign."),

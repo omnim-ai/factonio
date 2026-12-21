@@ -11,7 +11,7 @@
     {"path": "src/factonio/foundation/registries.py", "tests": ["tests.test_mutation_hardening_reports", "tests.test_mutation_hardening", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/foundation/validators.py", "tests": ["tests.test_mutation_hardening", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/foundation/vocabulary.py", "tests": ["tests.test_mutation_hardening"]},
-    {"path": "src/factonio/verification/panel.py", "tests": ["tests.test_round_charge", "tests.test_mutation_hardening", "tests.test_findings_ledger"]},
+    {"path": "src/factonio/verification/panel.py", "tests": ["tests.test_round_charge", "tests.test_round_charge_evidence", "tests.test_mutation_hardening", "tests.test_findings_ledger"]},
     {"path": "src/factonio/verification/formal.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "src/factonio/verification/formal_parts/contracts.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "src/factonio/verification/panel_parts/stamps.py", "tests": ["tests.test_mutation_hardening"]},
@@ -49,7 +49,7 @@
     {"path": "src/factonio/verification/deferred_criteria.py", "tests": ["tests.test_deferred_criteria"]},
     {"path": "src/factonio/metrics/build_progress.py", "tests": ["tests.test_build_progress.TestBuildProgressCore"]},
     {"path": "src/factonio/verification/findings_ledger.py", "tests": ["tests.test_findings_ledger"]},
-    {"path": "src/factonio/verification/rounds.py", "tests": ["tests.test_round_charge", "tests.test_findings_ledger"]},
+    {"path": "src/factonio/verification/rounds.py", "tests": ["tests.test_round_charge", "tests.test_round_charge_evidence", "tests.test_findings_ledger"]},
     {"path": "src/factonio/verification/retry_assessment.py", "tests": ["tests.test_retry_limit"]},
     {"path": "src/factonio/verification/review_correction.py", "tests": ["tests.review_correction_cases", "tests.test_findings_ledger"]},
     {"path": "src/factonio/verification/retry_wake_notice.py", "tests": ["tests.test_retry_limit"]}

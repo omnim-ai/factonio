@@ -183,8 +183,6 @@ class TestDependencyPlan(unittest.TestCase):
         base = _four()
         cases = {
             "two Units share a slug": base + [_card("t_x", "build", "running", T0 + 4, unit="core", pr=_pr(9))],
-            "one Unit's Builds disagree": [*base[:2], _card("t_d2", "build", "done", T0 + 4, unit="later",
-                                                            pr=_pr(3), parents=["t_docs"]), *base[2:]],
             "an unstamped Build while a node is unmatched": base + [_card("t_x", "build", "running", T0 + 4)],
         }
         for name, cards in cases.items():
@@ -192,6 +190,10 @@ class TestDependencyPlan(unittest.TestCase):
                 detail = _detail(cards)
                 self.assertIsNone(detail["dependency_plan"])
                 self.assertEqual(_reasons(detail)["Cli"]["kind"], "upstream_unit")  # reasons never need a plan
+        other_stamp = [*base[:2], _card("t_d2", "build", "done", T0 + 4, unit="later", pr=_pr(3), parents=["t_docs"]),
+                       *base[2:]]  # a second Unit stamp on one Change is its own identifiable Unit, never ambiguous
+        nodes = {n["title"]: n["unit_key"] for n in _detail(other_stamp)["dependency_plan"]["nodes"]}
+        self.assertEqual((nodes["Docs"], nodes["t_d2"]), ("pr:acme/api#3", "pr:acme/api#3~later"))
 
     def test_only_build_stamps_match_and_an_unstamped_build_stays_outside_a_full_match(self):
         spec = _dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: 1)")

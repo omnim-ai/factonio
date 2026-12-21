@@ -770,9 +770,9 @@ class TestSilentStart(unittest.TestCase):
 
 
 def _rejecting(card_id: str, created: float) -> dict[str, Any]:
-    """A Code Check of Unit `auth` whose run (over at ``now - 3900``) rejected: the next Build spends a Retry."""
+    """A Code Check of Unit `auth` whose run (over 200s after its creation) rejected: the next Build spends a Retry."""
     return {"id": card_id, "unit": "auth", "title": f"[verify:code] {card_id}", "skills": '["factonio:verify-code"]',
-            "runs": [{"verdict": "reject"}], "created": created}
+            "runs": [{"verdict": "reject"}], "created": created, "ended": created + 200}
 
 
 class TestWatchdogUnitRetries(_SeededHome):
@@ -845,8 +845,8 @@ class TestWatchdogUnitRetries(_SeededHome):
                 self.assertEqual(found["t_l"]["kind"], "retry_cap_reached")
                 self.assertNotEqual(found.get("t_v", {}).get("kind"), "retry_cap_reached")
 
-    def test_unreadable_workstream_query_falls_back_to_failures(self):
-        with mock.patch("factonio.runtime.watchdog.query_workstream_cards", return_value=("unreadable", [], {})):
+    def test_an_unreadable_workstream_query_leaves_the_unit_budget_unknown_never_a_failure_cap(self):
+        with mock.patch("factonio.runtime.watchdog.query_workstreams_cards", return_value=("unreadable", {}, {})):
             found = self._scan(max_retries=2)
         self.assertNotEqual(found.get("t_u2", {}).get("kind"), "retry_cap_reached")
 

@@ -697,8 +697,8 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
            reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]], human: Optional[int],
            policies: Optional[dict[str, Policy]] = None, mine: Optional[Sequence[Card]] = None,
            receipts: Sequence[Mapping[str, Any]] = (), seq: Optional[Mapping[str, int]] = None,
-           retry: Optional[retry_limit.RetryInputs] = None, builds: Sequence[Card] = ()) -> Optional[WorkstreamFacts]:
-    """One workstream's `WorkstreamFacts`: cards carry their board order (``seq``: same-second ties); ``builds``."""
+           retry: Optional[retry_limit.RetryInputs] = None, builds: Sequence[Card] = (), budgets: Any = None) -> Optional[WorkstreamFacts]:
+    """One workstream's `WorkstreamFacts`: cards carry their board order (``seq``: same-second ties); ``builds``; ``budgets``."""
     seq = seq or {}
     cards = [{**c, "seq": seq[str(c.get("id"))]} if str(c.get("id")) in seq else c
              for c in (result.get("cards") if mine is None else mine) or ()
@@ -714,7 +714,7 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
                            _changes(cards, registry), version,
                            {repo.lower(): _policy(registry, repo, policies) for repo in _card_repos([*cards, *builds])},
                            roots, reasons, audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)),
-                           human, runs=own, receipts=receipts, retry=retry, builds=builds)
+                           human, runs=own, receipts=receipts, retry=retry, builds=builds, unit_budgets=budgets)
 
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
@@ -729,9 +729,9 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     (`metrics.thread_cards` ``status_shares``), ``specs`` its `spec_inputs`, ``reviewed`` what each name's
     `specialists.with_reviews` decided over ``index`` (`specialists.rosters`)."""
     gates: dict[str, list[dict[str, Any]]] = {}
-    keys, snapshots = dict[str, Any](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
+    keys, snapshots, budgets = dict[str, Any](), dict[str, dict[str, Any]](), metrics.UnitBudgets()  # snapshots: closure ``cards``
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
-                                  gate_targets=gates, summary_keys=keys, status_shares=shares, closure_inputs=snapshots)
+                                  gate_targets=gates, summary_keys=keys, status_shares=shares, closure_inputs=snapshots, unit_budgets=budgets)
     whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
     by_ws: dict[Any, list[dict[str, Any]]] = {}
@@ -749,7 +749,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
             reads[ws] = (tuple(gates.get(ws, ())), metrics.summary_read_set(mine, ws, keys.get(ws)))
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
-                       seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
+                       seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq), budgets.get(ws, metrics.UNKNOWN_BUDGETS))
         if facts is not None:
             facts, done = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
                                                    repos=sorted(_card_repos(facts.cards)),

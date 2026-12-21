@@ -88,7 +88,7 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
 
 def _reject(card_id: str, *, body: str = UNIT_STAMP, workstream: str = WS) -> None:
     """A done Code Check of the Unit's newest round recording a rejecting Verdict now: the next Build of the Unit
-    follows a rejected round, so it spends a Retry (`verification.panel.unit_round_charges`)."""
+    follows a rejected round, so it spends a Retry (`verification.rounds.unit_charges`)."""
     import time
 
     from hermes_cli.kanban_db_connect import connect_closing

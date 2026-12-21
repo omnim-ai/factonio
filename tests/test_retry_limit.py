@@ -384,7 +384,7 @@ def _complete(card_id: str, meta: dict[str, Any], status: str = "done") -> None:
 
 def _reject_now(build_id: str, check_id: str) -> None:
     """A Code Check of ``build_id`` created and rejecting now: its round is rejected, so the Unit's next Build spends
-    a Retry (`verification.panel.unit_round_charges`)."""
+    a Retry (`verification.rounds.unit_charges`)."""
     import time
 
     check = {**card(check_id, "code", 0), "created_at": int(time.time()), "parents": (build_id,)}
@@ -1480,14 +1480,15 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
                 receipt = _mechanical_failure()
                 out = _spawn(tools)  # the failed receipt rejects round 2: this Build is Retry 1, below or at the limit
                 self.assertIn(f"this is Retry 1 of max_retries {limit}", _cards()[out["task_id"]]["body"])
+                expected = [f"{receipt}#1"]
                 if limit == 1:  # its own rejected round would be a second Retry: the one assessment instead
                     _complete(out["task_id"], {"head_sha": SHA2})
-                    _mechanical_failure(out["task_id"])
+                    expected.append(f"{_mechanical_failure(out['task_id'])}#1")
                     again = _spawn(tools)
                     self.assertIn("retry_limit", again, again)
                     out = {"task_id": again["retry_limit"]["assessment_task_id"]}
                 body = _cards()[out["task_id"]]["body"]
-                self.assertIn(f"{receipt}#1", ra.ledger_open_code_ids(body))
+                self.assertEqual(ra.ledger_open_code_ids(body), expected)  # exactly the mechanical findings, no extra
                 self.assertIn("`t_c1#1`", body.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
                 self.assertEqual(_persisted()[1:], (1, 0) if limit == 3 else (1, 1))
         cases = {"clean ledger": (None, None),

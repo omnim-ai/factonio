@@ -79,7 +79,7 @@ def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Op
 
 def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> dict[str, int]:
     """Each workstream's upper bound on the Build executions `guard_retry_limit` budgets: its worker Build Cards
-    (archived too), since each Unit charges at most one execution per Build Card (`unit_round_charges`)."""
+    (archived too), since each Unit charges at most one execution per Build Card (`rounds.unit_charges`)."""
     col, out = KANBAN_WORKSTREAM_COLUMN, dict[str, int]()
     for row in chunked_in_query(
             conn, f"SELECT t.{col}, t.title, t.skills FROM tasks t WHERE t.{col} IN ({{placeholders}}) AND "

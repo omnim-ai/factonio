@@ -18,7 +18,8 @@ from .core import (
     UNIT_PHASES,
     barrier_str,
     can_publish,
-    card_unit_key,
+    change_key,
+    unit_keys,
     chrono_key,
     compute_panels,
     is_str_in,
@@ -118,7 +119,8 @@ def card_needs_attention(card: Card, unit_key: str, unit_cards: Sequence[Card], 
 
 def unresolved_count(cards: Sequence[Card], merged_prs: Sequence[Any], covered: Container[str]) -> int:
     by_id = {str(c.get("id")): c for c in cards}
-    keyed = [(c, card_unit_key(c, by_id, merged_prs=merged_prs)) for c in cards]
+    keys = unit_keys(cards, by_id, merged_prs=merged_prs)
+    keyed = [(c, keys[id(c)]) for c in cards]
     units: dict[str, list[Card]] = {}
     for card, key in keyed:
         units.setdefault(key, []).append(card)
@@ -158,7 +160,7 @@ class Scope:
     def _index(self, merged: bool) -> dict[int, str]:
         if merged not in self._keys:
             prs = self.merged_prs if merged else ()
-            keys = {id(c): card_unit_key(c, self.by_id, merged_prs=prs) for c in self.cards}
+            keys = unit_keys(self.cards, self.by_id, merged_prs=prs)
             units: dict[str, list[Card]] = {}
             for card in self.cards:
                 units.setdefault(keys[id(card)], []).append(card)
@@ -244,6 +246,7 @@ def verify_panel_hold(verify_cards: Sequence[Card], panels: Panels) -> Optional[
 def unit_change(key: str, cards: Sequence[Card]) -> Optional[tuple[str, int | str]]:
     """``(repo, change_id)`` of a PR unit (its number) or a local unit (its branch, repo from a local target): the
     Change an owner countersign of the unit pins and revokes (`POST /countersign`)."""
+    key = change_key(key)
     kind = key.partition(":")[0]
     if kind == "pr":
         number, repo = _unit_pr(key, cards)
@@ -411,9 +414,10 @@ def countersigned_card_ids(cards: Sequence[Card], governing_rows: Optional[Seque
     cards = [c for c in cards if isinstance(c, Mapping)]
     by_id = {str(c.get("id")): c for c in cards}
     units: dict[str, list[Card]] = {}
+    keys = unit_keys(cards, by_id, merged_prs=merged_prs)
     for card in sorted(cards, key=chrono_key):
         if norm_phase(card) in UNIT_PHASES:
-            units.setdefault(card_unit_key(card, by_id, merged_prs=merged_prs), []).append(card)
+            units.setdefault(keys[id(card)], []).append(card)
     panels = compute_panels(cards, governing_rows) if panels is None else panels
     out: dict[str, Mapping[str, Any]] = {}
     for key, unit in units.items():
@@ -469,7 +473,7 @@ def _is_complete(status: Mapping[str, Any], f: Mapping[str, Any]) -> bool:
 
 
 def _unit_pr(key: str, cards: Sequence[Card]) -> tuple[Optional[int], str]:
-    pr = next((c["pr"] for c in cards if pr_unit_key(c) == key), None)
+    pr = next((c["pr"] for c in cards if pr_unit_key(c) == change_key(key)), None)
     return (positive_int(pr.get("number")), barrier_str(pr.get("repo")) or "") if pr else (None, "")
 
 
@@ -490,7 +494,7 @@ def build_unit(key: str, cards: list[Card], scope: Scope, meta: Mapping[str, Any
     verify = _last_round_verify(cards)
     panel_ids = _active_panel_ids(verify)
     gates = canonical_or_legacy(meta, "mechanical_verifications", "deterministic_gates")
-    branch = key[len("local:"):] if kind == "local" else None
+    branch = change_key(key)[len("local:"):] if kind == "local" else None
     # A local unit's receipt is scoped to its local target's repository, like a PR unit's to its PR's.
     scoped = str((unit_change(key, cards) or ("",))[0]) if kind == "local" else repo
     evidence, plan, receipts = meta.get(UNIT_EVIDENCE), None, None

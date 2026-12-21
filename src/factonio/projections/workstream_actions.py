@@ -105,9 +105,36 @@ def max_rounds(max_retries: Any) -> Optional[int]:
     return 1 + max_retries if type(max_retries) is int and max_retries >= 0 else None
 
 
-def retry_reason(round_index: int, max_retries: Any) -> str:
-    total = max_rounds(max_retries)
-    return f"Retry {round_index}{'' if total is None else f' of {total}'} is running"
+def retry_reason(charge: Optional[int], max_retries: Any, running: bool = True) -> str:
+    """The status sentence of a queued or running follow-up Build: ``Retry N of L`` by its charge ordinal ``charge``
+    and the configured Retry limit (``L`` omitted when unknown), never its round; an uncharged Build (``None``) is no
+    Retry. ``queued`` until its worker starts, ``running`` only while it runs."""
+    state = "running" if running else "queued"
+    if charge is None:
+        return f"A follow-up Build is {state}"
+    limit = max_retries if type(max_retries) is int and max_retries >= 1 else None
+    return f"Retry {charge}{'' if limit is None else f' of {limit}'} is {state}"
+
+
+def build_charge(build: Card, budgets: Mapping[str, Mapping[str, Any]]) -> Optional[int]:
+    """The 1-based ordinal of ``build`` among its Unit's charged Builds (`WorkstreamFacts.budgets` ``charged_ids``),
+    else ``None`` (no Retry: uncharged, uncounted or unknown)."""
+    bid = str(build.get("id"))
+    charged = list((budgets.get(bid) or {}).get("charged_ids") or ())
+    return charged.index(bid) + 1 if bid in charged else None
+
+
+def build_reason(build: Card, facts: WorkstreamFacts) -> str:
+    """`retry_reason` of one queued or running follow-up Build from the Unit's one charge decision."""
+    return retry_reason(build_charge(build, facts.budgets), facts.meta.get("max_retries"),
+                        build.get("status") == "running")
+
+
+def pending_reason(cards: Sequence[Card], facts: WorkstreamFacts,
+                   rounds: Optional[Sequence[Sequence[Card]]] = None) -> Optional[str]:
+    """`build_reason` of the unit's queued or running follow-up Build (`retry_round`), else ``None``."""
+    rounds = unit_rounds(cards) if rounds is None else rounds
+    return build_reason(rounds[-1][0], facts) if retry_round(cards, rounds) is not None else None
 
 
 def retry_view(cards: Sequence[Card], max_retries: Any, rounds: Optional[Sequence[Sequence[Card]]] = None
@@ -118,7 +145,7 @@ def retry_view(cards: Sequence[Card], max_retries: Any, rounds: Optional[Sequenc
 
 
 Chrono = tuple[float, float, str]  # `chrono_key`
-_Builds = tuple[tuple[Chrono, Optional[int]], ...]
+_Builds = tuple[tuple[Chrono, Optional[str]], ...]
 _UNRESOLVED: Policy = ("ask", None, None)
 
 
@@ -126,8 +153,8 @@ _UNRESOLVED: Policy = ("ask", None, None)
 class Retirements:
     """One Workstream's retirement index (`retirements`), shared by both rejection kinds. ``units``: delivery group key
     -> its rejections' ``(Unit stamp, registered slug)`` (`_rejection_identity`); ``builds``: that identity -> every
-    Build stamped with it (`_build_identity`), archived ones included, oldest first, as ``(chrono_key, its 1-based
-    round among them while queued or running, else None)``; ``order``: card id -> `chrono_key`; ``panels``: panel id
+    Build stamped with it (`_build_identity`), archived ones included, oldest first, as ``(chrono_key, its
+    `build_reason` while queued or running, else None)``; ``order``: card id -> `chrono_key`; ``panels``: panel id
     -> its earliest lane's `chrono_key`."""
 
     units: Mapping[str, tuple[str, str]]
@@ -151,18 +178,18 @@ class Retirements:
         known = [at for at in starts if at is not None]
         return max(known) if known and len(known) == len(starts) else None
 
-    def retirement(self, key: str, start: Optional[Chrono], max_retries: Any) -> tuple[bool, Optional[str]]:
+    def retirement(self, key: str, start: Optional[Chrono]) -> tuple[bool, Optional[str]]:
         """``(retired, reason)`` of the rejection round governing delivery group ``key``: retired exactly when a Build
         stamped with the same Unit and Repository was created after the round's start (``start``: `round_start`,
-        `failing_start`), whatever its status; with the `retry_reason` of the newest such Build while one is queued or
+        `failing_start`), whatever its status; with the `build_reason` of the newest such Build while one is queued or
         running, else ``None`` (superseded: nothing to decide). An unidentified rejection or an unattributed round
         (``None``) is never retired."""
         ident = self.units.get(key)
         if ident is None or start is None:
             return False, None
-        later = [i for at, i in self.builds.get(ident, ()) if at > start]
-        pending = [i for i in later if i is not None]
-        return bool(later), retry_reason(max(pending), max_retries) if pending else None
+        later = [reason for at, reason in self.builds.get(ident, ()) if at > start]
+        pending = [reason for reason in later if reason is not None]
+        return bool(later), pending[-1] if pending else None
 
 
 NO_RETIREMENTS = Retirements(MappingProxyType({}), MappingProxyType({}), MappingProxyType({}), MappingProxyType({}))
@@ -195,18 +222,18 @@ def retirements(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> R
     from its own delivery group and each Build (``facts.builds``, archived ones included) by its own stamps alone, so
     no status, target, branch, group, parent, completion metadata or sibling Card changes what a Build retires."""
     units_of = {str(u["key"]): ident for u in units if (ident := _rejection_identity(u, facts)) is not None}
-    builds: dict[tuple[str, str], list[tuple[Chrono, bool]]] = {}
+    builds: dict[tuple[str, str], list[tuple[Chrono, Optional[str]]]] = {}
     for build in facts.builds:
         if (ident := _build_identity(build, facts)) is not None:
-            builds.setdefault(ident, []).append((chrono_key(build), build.get("status") in _PENDING_STATUSES))
+            builds.setdefault(ident, []).append((chrono_key(build), build_reason(build, facts)
+                                                 if build.get("status") in _PENDING_STATUSES else None))
     order: dict[str, Chrono] = {}
     panels: dict[str, Chrono] = {}
     for card in facts.cards:
         at = order[str(card.get("id"))] = chrono_key(card)
         if isinstance(panel := card.get("panel_id"), str) and (panel not in panels or at < panels[panel]):
             panels[panel] = at
-    indexed = {ident: tuple((at, i if live else None) for i, (at, live) in enumerate(sorted(rows), 1))
-               for ident, rows in builds.items()}
+    indexed = {ident: tuple(sorted(rows, key=lambda row: row[0])) for ident, rows in builds.items()}
     return Retirements(units_of, indexed, order, panels)
 
 
@@ -232,16 +259,15 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
     if unit["countersigned"]:
         return []
     rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
-    retry = retry_round(unit["cards"], rounds)
-    rounds = rounds[:-1] if retry is not None else [unit["cards"]]
+    reason = pending_reason(unit["cards"], facts, rounds)
+    rounds = rounds[:-1] if reason is not None else [unit["cards"]]
     target = countersign_target(unit["key"], [c for rnd in rounds for c in rnd], panels)
     slug = _change_slug(target["repo"], facts) if target is not None else None
     if target is None or slug is None:
         return []
-    reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
-    if retry is None:
+    if reason is None:
         start = retired.failing_start(target["verify_card_ids"], target["panel_id"])
-        done, reason = retired.retirement(str(unit["key"]), start, facts.meta.get("max_retries"))
+        done, reason = retired.retirement(str(unit["key"]), start)
         if done and reason is None:
             return []
     return [actions.countersign_action(

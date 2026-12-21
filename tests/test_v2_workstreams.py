@@ -22,7 +22,7 @@ import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads, served_runs
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -90,7 +90,7 @@ def _target(**over: Any) -> dict[str, Any]:
 def _facts(cards: list[dict[str, Any]], **kw: Any) -> ws.WorkstreamFacts:
     meta = {"merged_prs": [], "change_gates": [], "governing_trail": [], "max_retries": 3, "repo": "acme/api",
             **kw.pop("meta", {})}
-    return ws.WorkstreamFacts("ws-a", cards, meta, **{"merge_method": "squash", "registered_repo": "acme-api", **kw})
+    return ws.WorkstreamFacts("ws-a", cards, meta, **{"merge_method": "squash", "registered_repo": "acme-api", "runs": served_runs(cards), **kw})
 
 
 def _kinds(unit: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -202,7 +202,7 @@ class TestStatusAndActions(unittest.TestCase):
         retry = [*cards, _card("t_b2", "build", "running", T0 + 30, pr=_pr(), completed_at=None)]
         detail = ws.project_workstream(_facts(retry))
         sign = _kinds(detail["units"][0])["countersign"]
-        self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
+        self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 1 of 3 is running"))  # its charge
         self.assertEqual((detail["status"], detail["needs_you_count"]), ("in_progress", 0))
         self.assertEqual(ws.retry_reason(3, None), "Retry 3 is running")
 

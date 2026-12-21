@@ -36,11 +36,11 @@ from ..metrics.card_repos import observation_run_keys, observation_workstream_re
 from ..metrics.observation import RunSummary, finite_number, summary_matches
 from ..metrics.observation_store import read_run_calls, read_run_summaries
 from ..metrics.kpi import (
-    RoundHistory, metric_runs, metric_tasks, percentile, phase_active_seconds, round_history, unit_executions, verdict_key,
+    RoundHistory, cohort_units, metric_runs, metric_tasks, percentile, phase_active_seconds, round_history, verdict_key,
 )
 from .. import trail
 from ..trail.decisions import workstream_repos_on_conn
-from ..verification.panel import card_targets, card_verdict, classify_phase, parse_unit_slug
+from ..verification.panel import card_targets, card_verdict, classify_phase
 from . import memo, performance
 from .repos import read_registry
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_kanban, open_trail, read_watermark
@@ -92,20 +92,15 @@ def _workstream(task: Mapping[str, Any]) -> Optional[str]:
 
 def _unit_facts(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
                 history: Optional[RoundHistory] = None) -> list[Fact]:
-    """One ``unit`` fact per executed Build Unit (`kpi.unit_executions` over the round ``history``), dated by its
-    earliest counted Build card (a cancelled card that never ran is not counted, as in
-    `verification.panel.summarize_unit_retries`)."""
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for task in builds:
-        slug = parse_unit_slug(task.get("body"))
-        key = (str(task.get("workstream") or ""), slug) if slug is not None else ("#card", str(task["id"]))
-        groups.setdefault(key, []).append(task)
+    """One ``unit`` fact per executed Build Unit (`kpi.cohort_units`: the scope's charges computed once over the
+    round ``history``), dated by its earliest counted Build card (a cancelled card that never ran is not counted, as
+    in `verification.panel.summarize_unit_retries`)."""
+    by_id = {str(t["id"]): t for t in builds}
     out = []
-    for group in groups.values():
-        dated = [ms for ms in (_ms(t.get("created_at")) for t in group
-                               if str(t.get("status") or "").lower() != "cancelled" or runs_by_task.get(t["id"]))
-                 if ms is not None]
-        for executions in unit_executions(group, runs_by_task, history) if dated else []:
+    for ids, executions in cohort_units(list(builds), runs_by_task, history):
+        group = [by_id[i] for i in ids if i in by_id]
+        dated = [ms for ms in (_ms(t.get("created_at")) for t in group) if ms is not None]
+        if dated:
             out.append(Fact("unit", min(dated), _workstream(group[0]), float(executions)))
     return out
 
