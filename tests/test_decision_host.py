@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -452,6 +453,25 @@ class TestAuthorityHttp(unittest.TestCase):
             self.assertEqual(len(trail_rows(home)), 1)
         self.assertEqual((res.status_code, view["state"], view["choices"]), (409, "expired", []))
 
+    def test_authority_sheet_never_offers_a_retry_on_a_probe_that_expired_under_it(self):
+        from dashboard.decision_host_sheet import SHEET_SCRIPT
+
+        api, host = _Http(), FakeHost()
+        def late() -> datetime:
+            return datetime.now(timezone.utc) + timedelta(hours=1)
+        with owner_home(host) as home:
+            probe = api.open()  # read while open, so the click carries a served intent
+            with mock.patch.object(dh, "decide", functools.partial(dh.decide, now=late)), \
+                    mock.patch.object(dh, "probe_view", functools.partial(dh.probe_view, now=late)):
+                refused = api.post(probe["id"], choice_body(probe))
+                refreshed = api.get(probe["id"]).json()["request"]
+            self.assertEqual((len(trail_rows(home)), host.calls), (1, []))
+        self.assertEqual((refused.status_code, refused.json()["detail"]["code"]), (409, "stale_snapshot"))
+        self.assertEqual((refreshed["state"], refreshed["receipt"], refreshed["choices"]), ("expired", None, []))
+        retry = SHEET_SCRIPT.index('"Review the probe and choose again."')
+        self.assertIn("now.choices.length ?", SHEET_SCRIPT[retry - 60:retry], "retry only while choices are served")
+        self.assertIn("This probe is ${now.state}; nothing can be recorded.", SHEET_SCRIPT[retry:])
+
     def test_authority_undelivered_continuation_is_recorded_not_retried(self):
         api, host = _Http(), FakeHost(accept=False)
         with owner_home(host) as home:
@@ -636,6 +656,45 @@ class TestAuthorityCli(unittest.TestCase):
         self.assertEqual(ok[0], 0)
         self.assertIn("Recorded.", ok[1])
         self.assertEqual(rows[-1], ("decision_host_choice", "cli"))
+
+    def test_authority_cli_decide_on_a_decided_probe_reports_the_standing_receipt_without_prompting(self):
+        host, driver = FakeHost(), "agent:main:local:dm:local-1"
+        with owner_home(host) as home:
+            probe = dh.open_probe(owner_cli(), driver_session=driver)
+            prefix = intent_of(dh.probe_view(probe["id"], "cli"))[:core.INTENT_PREFIX_CHARS]
+            self.assertEqual(self._run("decide", probe_id=probe["id"], choice="confirm", typed=prefix)[0], 0)
+            receipt, rows = dh.probe_view(probe["id"], "cli")["receipt"], trail_rows(home)
+            runs = {}
+            with mock.patch.object(dh, "decide", wraps=dh.decide) as submitted:
+                for choice in ("confirm", "decline"):
+                    runs[choice, "text"] = self._run("decide", probe_id=probe["id"], choice=choice, typed=prefix)
+                    runs[choice, "json"] = self._run("decide", probe_id=probe["id"], choice=choice, typed=prefix,
+                                                     as_json=True)
+            self.assertEqual((trail_rows(home), len(host.calls), submitted.call_count), (rows, 1, 0))
+        for (choice, mode), (code, both, stdout) in runs.items():
+            with self.subTest(choice=choice, mode=mode):
+                self.assertEqual(code, 1)
+                self.assertNotIn("Type ", both, "no confirmation is asked for")
+                self.assertIn(f"already has an owner choice: confirm (receipt {receipt['id']})", both)
+                self.assertIn("Nothing new was recorded.", both)
+                for wrong in ("does not match", "stale_snapshot", "Recorded.", "Already recorded"):
+                    self.assertNotIn(wrong, both)
+                if mode == "json":
+                    result = json.loads(stdout)
+                    self.assertEqual((result["ok"], result["receipt"], result["request"]["state"]),
+                                     (False, receipt, "decided"))
+
+    def test_authority_cli_decide_on_an_expired_probe_still_refuses_as_expired(self):
+        with owner_home() as home:
+            probe = dh.open_probe(owner_cli(), driver_session=None,
+                                  now=lambda: datetime.now(timezone.utc) - timedelta(hours=1))
+            code, both, stdout = self._run("decide", probe_id=probe["id"], choice="confirm", as_json=True)
+            self.assertEqual(len(trail_rows(home)), 1)
+        self.assertEqual((code, json.loads(stdout)["ok"]), (1, False))
+        self.assertIn("(expired)", both)
+        self.assertIn("expired", json.loads(stdout)["error"])
+        self.assertNotIn("Type ", both)
+        self.assertNotIn("already has an owner choice", both)
 
     def test_authority_cli_interrupt_after_submitting_never_claims_nothing_was_recorded(self):
         with owner_home():

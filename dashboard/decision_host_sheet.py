@@ -62,7 +62,10 @@ SHEET_SCRIPT = r"""(() => {
     // The choice may have been recorded before the answer was lost: show the probe as it is now.
     const now = await load().catch(() => null);
     if (!now) say(`Outcome unknown: ${why} Reload to check whether your choice was recorded.`);
-    else if (!now.receipt) say(`Not recorded: ${why} Review the probe and choose again.`);
+    else if (!now.receipt) {
+      say(`Not recorded: ${why} ` + (now.choices.length ? "Review the probe and choose again."
+                                                         : `This probe is ${now.state}; nothing can be recorded.`));
+    }
   }
   load().catch(() => say("Could not load this probe."));
 })();"""

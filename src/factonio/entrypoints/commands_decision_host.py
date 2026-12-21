@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional, TextIO
+from typing import Any, Callable, NoReturn, Optional, TextIO
 
 from ..runtime import decision_host as dh
 from ..verification.decision_host import caller_verdict, typed_prefix_verdict
@@ -51,6 +51,17 @@ def _print_probe(view: dict[str, Any], out: Optional[TextIO] = None) -> None:
               file=out)
 
 
+def _already_decided(view: dict[str, Any], as_json: bool) -> NoReturn:
+    """A decided probe accepts no further choice: report the standing receipt, never prompt or submit."""
+    receipt = view["receipt"]
+    message = (f"This probe already has an owner choice: {receipt['choice']} (receipt {receipt['id']}) via "
+               f"{receipt['surface']} at {receipt['recorded_at']}. Nothing new was recorded.")
+    if not as_json:
+        emit_error_and_exit(message, as_json)
+    emit_json({"ok": False, "error": message, "request": view, "receipt": receipt})
+    sys.exit(1)
+
+
 def _decide(args: Any, as_json: bool) -> dict[str, Any]:
     caller = _owner_caller(as_json)
     if args.probe_id is None or args.choice is None:
@@ -58,6 +69,8 @@ def _decide(args: Any, as_json: bool) -> dict[str, Any]:
     out = sys.stderr if as_json else sys.stdout  # under --json, stdout carries only the result object
     view = dh.probe_view(args.probe_id, "cli")
     _print_probe(view, out)
+    if view["receipt"] is not None:
+        _already_decided(view, as_json)
     intent = next((c["intent"] for c in view["choices"] if c["id"] == args.choice), "")
     prefix = intent[: view["intent_prefix_chars"]]
     typed = ""
