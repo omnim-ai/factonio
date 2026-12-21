@@ -13,6 +13,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, NamedTuple, Optional
+from urllib.parse import urlsplit
 
 from ..foundation.validators import UNIT_SLUG_RE
 from ..foundation.vocabulary import contains_holdout_reference, format_change_ref
@@ -303,6 +304,25 @@ def _observation(target: Mapping[str, Any], gates: Sequence[Mapping[str, Any]]) 
     return snap if snap is not None and snap.get("ok") is True and snap.get("state") in ("open", "closed") else None
 
 
+def forge_host(url: Any) -> Optional[tuple[str, str]]:
+    """An HTTPS Change URL's ``(forge, lowercase host[:port])`` by its path shape (GitHub ``/pull/N``, GitLab
+    ``/-/merge_requests/N``); anything else: ``None``."""
+    try:
+        parts = urlsplit(url) if isinstance(url, str) else None
+    except ValueError:
+        return None
+    if parts is None or parts.scheme != "https" or not parts.netloc:
+        return None
+    forge = "gitlab" if "/-/merge_requests/" in parts.path else "github" if "/pull/" in parts.path else None
+    return (forge, parts.netloc.lower()) if forge else None
+
+
+def same_change_host(url: Any, target: Mapping[str, Any]) -> bool:
+    """Whether ``url`` is on ``target``'s registered forge and host (`forge_host` of its registry ``url``)."""
+    want = forge_host(target.get("url"))
+    return want is not None and want[0] == target.get("forge") and forge_host(url) == want
+
+
 def stack_candidates(served: Sequence[Mapping[str, Any]], unit_rows: Sequence[Mapping[str, Any]],
                      rounds: Sequence[Sequence[Sequence[Card]]], targets: Mapping[str, Mapping[str, Any]],
                      gates: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -329,33 +349,45 @@ def _candidate(i: int, served: Sequence[Mapping[str, Any]], unit_rows: Sequence[
     if target is None or snap is None:
         return None
     parents = _parent_unit(i, target, unit_rows)
-    ref, url = format_change_ref(target["forge"], target["change_id"]), target.get("url")
-    if parents is None or len(parents) > 1 or ref is None or not isinstance(url, str):
-        return None
+    ref, url, pr = format_change_ref(target["forge"], target["change_id"]), target.get("url"), build.get("pr")
+    own = pr.get("url") if isinstance(pr, Mapping) else None  # the Build's own handoff URL, when it recorded one
+    if parents is None or len(parents) > 1 or ref is None or not isinstance(url, str) \
+            or not same_change_host(snap.get("url"), target) or (own is not None and not same_change_host(own, target)):
+        return None  # forge or host disagree (e.g. a re-registered Repository): no stack fact
     parent = {"ref": ref, "url": url, "unit_key": served[parents[0]]["key"] if parents else None}
     raw_ci = snap.get("ci")
     ci = {k: raw_ci.get(k) for k in ("checks_passed", "checks_failed", "checks_pending")} \
         if isinstance(raw_ci, Mapping) else {}  # what its deadline reads
-    deadline = {**{k: snap.get(k) for k in ("ok", "checked_at", "has_required_checks")}, "ci": ci}
+    deadline = {**{k: snap.get(k) for k in ("ok", "checked_at", "head_sha", "has_required_checks")}, "ci": ci}
     return {"reason": {"kind": "stack_parent", "sentence": STACK_PARENT.format(ref=ref), "on": [], "parent": parent},
-            "observation": deadline, "change": [str(target["repo"]).lower(), target["change_id"]]}
+            "observation": deadline, "change": [str(target["repo"]).lower(), target["change_id"]],
+            "target": [target["forge"], str(target["repo"]).lower(), target["change_id"]]}
 
 
-# Never a stored head: the parent's head pins no stack deadline. Any Workstream may know another (or none), so
-# every read clocks one observation alike, at the deadline of a moved head (`gate_snapshot_ttl_s`): doubt is due.
-_UNPROVEN_HEAD = "unproven"
+CONFLICTING_HEAD = "\0conflict"  # a `stack_at` ``heads`` value: Workstreams know different target heads (due)
+HeadKey = tuple[str, str, int]  # a Change's ``(forge, lowercase owner/repo, number)``
 
 
-def stack_at(candidates: Any, now_ms: int, landed: Optional[frozenset[tuple[str, int]]]) -> dict[str, dict[str, Any]]:
+def stack_at(candidates: Any, now_ms: int, landed: Optional[frozenset[tuple[str, int]]],
+             heads: Optional[Mapping[HeadKey, Optional[str]]]) -> dict[str, dict[str, Any]]:
     """The ``stack_parent`` reason of each `stack_candidates` entry still proven at ``now_ms`` (UTC epoch ms): its
-    observation is neither future-dated nor due (`trail.is_gate_snapshot_due` at `_UNPROVEN_HEAD`) and ``landed``
-    (the governing landings read for this request; ``None``: unreadable) does not settle its Change. A view that
-    predates the candidates serves none."""
-    if landed is None or not isinstance(candidates, Mapping):
+    observation is neither future-dated nor due under the existing gate deadline (`trail.is_gate_snapshot_due` with
+    the parent's target head from ``heads``, the board-wide knowledge read for this request: absent or ``None``
+    when no Workstream knows it, `CONFLICTING_HEAD` always due) and ``landed`` (the governing landings read for this
+    request) does not settle its Change. Either unreadable (``None``), or a view predating the candidates, serves
+    none. No input depends on the read's scope, so every scope clocks one observation alike."""
+    if landed is None or heads is None or not isinstance(candidates, Mapping):
         return {}
     now = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
-    return {key: c["reason"] for key, c in candidates.items() if tuple(c["change"]) not in landed
-            and not is_gate_snapshot_due(c["observation"], now, head_sha=_UNPROVEN_HEAD)}
+
+    def current(c: Mapping[str, Any]) -> bool:
+        target = c.get("target")
+        if not isinstance(target, (list, tuple)) or len(target) != 3:
+            return False
+        head = heads.get((str(target[0]), str(target[1]), target[2]))
+        return head != CONFLICTING_HEAD and not is_gate_snapshot_due(c["observation"], now, head_sha=head)
+
+    return {key: c["reason"] for key, c in candidates.items() if tuple(c["change"]) not in landed and current(c)}
 
 
 def apply_stack(payload: Mapping[str, Any], reasons: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:

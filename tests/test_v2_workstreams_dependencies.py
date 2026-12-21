@@ -589,6 +589,12 @@ def _stack_sentence(ref: str) -> str:
     return f"Its Build passed. It's stacked on {ref}, which hasn't landed yet."
 
 
+def _change_url(forge: str, change: int, host: Optional[str] = None) -> str:
+    if forge == "gitlab":
+        return f"https://{host or 'gitlab.com'}/acme/sample/-/merge_requests/{change}"
+    return f"https://{host or 'github.com'}/acme/sample/pull/{change}"
+
+
 def _stack_body(unit: str, stamp: Optional[str]) -> str:
     lines = f"- Target base branch: `child-base`\n- Stack parent Change: `{stamp}`\n" if stamp else ""
     return f"## Factonio Build Card\n- Repository: `acme/sample` (`/x`)\n- Unit: `{unit}`\n{lines}\n## Unit\nstacked on #7\n"
@@ -611,7 +617,7 @@ def _task(conn: Any, title: str, body: str, at: float, done: bool, number: int, 
 
 @contextlib.contextmanager
 def _stacked(stamp: Optional[str] = "acme/sample#7", *, parent_card: bool = True, forge: str = "github",
-             waiting: bool = False, retry_stamp: Any = False) -> Iterator[tuple[Path, Any]]:
+             waiting: bool = False, retry_stamp: Any = False, host: Optional[str] = None) -> Iterator[tuple[Path, Any]]:
     """Registered ``acme/sample`` (``forge``) and Workstream ``ws-st``: Build ``parent`` of Change #7 (unless
     ``parent_card`` is false) and the child Build of Change #8 stamped ``stamp`` (finished, no Verify; ``waiting``: a
     todo Build whose Kanban parent is the running parent Build). With a ``retry_stamp`` (``None``: unstamped) the
@@ -626,7 +632,7 @@ def _stacked(stamp: Optional[str] = "acme/sample#7", *, parent_card: bool = True
         repo = home / "dev" / "sample"
         (repo / ".git").mkdir(parents=True)
         add_repo("acme/sample", local_path=str(repo), clone=False, inspect_remote=False,
-                 **({"forge": "gitlab"} if forge == "gitlab" else {}))
+                 **({"forge": forge} if forge != "github" or host else {}), **({"host": host} if host else {}))
         with connect_closing(db_path=home / "kanban.db") as conn:
             up = _task(conn, "[build] Parent", _stack_body("parent", None), STACK_T0, not waiting, 7) if parent_card else None
             first = _task(conn, "[build] Child", _stack_body("child", stamp), STACK_T0 + 1, not waiting, 8,
@@ -643,12 +649,12 @@ def _stacked(stamp: Optional[str] = "acme/sample#7", *, parent_card: bool = True
 
 
 def _observe(change: int = 7, *, state: str = "OPEN", ok: bool = True, at: float = STACK_T0 + 60,
-             forge: str = "github", head: str = STACK_HEAD, checks: tuple[str, ...] = ()) -> None:
+             forge: str = "github", head: str = STACK_HEAD, checks: tuple[str, ...] = (), url: Optional[str] = None) -> None:
     from datetime import datetime, timezone
 
     from factonio.trail.gate_snapshots import capture_gate_snapshot
 
-    url = f"https://github.com/acme/sample/pull/{change}"
+    url = url or _change_url(forge, change)
     gate = {"ok": True, "repo": "acme/sample", "url": url, "state": state, "head_sha": head,
             "head_rollup_state": "SUCCESS", "check_details": [{"name": "ci", "status": c} for c in checks]} if ok else \
         {"ok": False, "repo": "acme/sample", "error": "HTTP 502 bad gateway"}
@@ -795,8 +801,8 @@ def _scope_reasons(client: Any, now: float = STACK_T0 + 61, cold: bool = True) -
 
 
 class TestStackParentRetry1(unittest.TestCase):
-    def _two_workstreams(self) -> Any:
-        stack = _stacked()
+    def _two_workstreams(self, parent_card: bool = True) -> Any:
+        stack = _stacked(parent_card=parent_card)
         home, client = stack.__enter__()
         self.addCleanup(stack.__exit__, None, None, None)
         from hermes_cli.kanban_db_connect import connect_closing
@@ -818,14 +824,20 @@ class TestStackParentRetry1(unittest.TestCase):
                 self.assertEqual(other, {**child, "parent": {**child["parent"], "unit_key": None}})  # never another Workstream's card
 
     def test_stack_parent_deadline_is_the_same_on_every_workstream(self):
-        for head in (STACK_HEAD, "b" * 40):
-            with self.subTest(head=head):
-                _, client = self._two_workstreams()
-                _observe(head=head, checks=("pass",))
-                for now, want in ((STACK_T0 + 84, "stack_parent"), (STACK_T0 + 90, "verify_not_started")):
-                    found = _scope_reasons(client, now)
+        # The existing gate deadline at the parent's known target head (`gate_snapshot_ttl_s`), in every scope:
+        # settled at the known head or with no known head 180 s; pending checks or a moved head 25 s.
+        cases = {"settled, known head": (True, STACK_HEAD, ("pass",), 180),
+                 "settled, no known head": (False, STACK_HEAD, ("pass",), 180),
+                 "moved head": (True, "b" * 40, ("pass",), 25), "pending checks": (True, STACK_HEAD, ("running",), 25)}
+        for name, (parent_card, head, checks, ttl) in cases.items():
+            with self.subTest(name):
+                _, client = self._two_workstreams(parent_card)
+                _observe(head=head, checks=checks)
+                for age in sorted({1, 24, 25, 30, 179, ttl - 1, ttl}):
+                    want = "stack_parent" if age < ttl else "verify_not_started"
+                    found = _scope_reasons(client, STACK_T0 + 60 + age)
                     self.assertEqual([found[w][t][1]["kind"] for w, t in (("ws-st", "Child"), ("ws-other", "Other"))],
-                                     [want] * 2, now)
+                                     [want] * 2, (name, age))
 
     def test_stack_parent_a_sibling_on_the_same_parent_never_owns_it(self):
         for parent_card in (False, True):
@@ -885,6 +897,95 @@ class TestStackParentRetry1(unittest.TestCase):
                 self.assertEqual(_stack_reads(client)[0]["kind"], want)  # shape-checked before serving
 
 
+def _set_run_meta(home: Path, number: int, task_id: Optional[str] = None, **extra: Any) -> None:
+    """Merge ``extra`` into the recorded run metadata of Change ``number`` (only ``task_id``'s runs when given)."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(db_path=home / "kanban.db") as conn:
+        for run_id, tid, raw in conn.execute("SELECT id, task_id, metadata FROM task_runs").fetchall():
+            meta = json.loads(raw or "{}")
+            if meta.get("pr_number") == number and task_id in (None, tid):
+                conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?", (json.dumps({**meta, **extra}), run_id))
+        conn.commit()
+    ws.memo.clear()
+
+
+def _poll(client: Any, ages: range, refreshes: tuple[int, ...] = ()) -> list[str]:
+    """The child's reason kind on each read at ``STACK_T0 + 60 + age``; each settled refresh lands at its age first."""
+    landing, kinds = sorted(refreshes), []
+    for age in ages:
+        while landing and landing[0] <= age:
+            _observe(at=STACK_T0 + 60 + landing.pop(0), checks=("pass",))
+        kinds.append(_stack_reads(client, STACK_T0 + 60 + age)[0]["kind"])
+    return kinds
+
+
+class TestStackParentRetry2(unittest.TestCase):
+    def test_stack_parent_never_flickers_at_the_desktop_refresh_cadence(self):
+        # A gate refresh every 60 s lands 2 s later; reads every 5 s for 300 s: the open, settled parent stays shown.
+        with _stacked() as (_, client):
+            _observe(checks=("pass",))
+            kinds = _poll(client, range(1, 302, 5), tuple(60 * k + 2 for k in range(1, 6)))
+            self.assertEqual((len(kinds), set(kinds)), (61, {"stack_parent"}))
+
+    def test_stack_parent_external_parent_shows_until_due_then_never_flickers_back(self):
+        from factonio.trail.gate_snapshots import TERMINAL_TTL_S
+
+        with _stacked(parent_card=False) as (_, client):  # no projected read refreshes an external parent
+            _observe(checks=("pass",))
+            ages = range(0, 301, 5)
+            self.assertEqual(_poll(client, ages), ["stack_parent" if a < TERMINAL_TTL_S else "verify_not_started" for a in ages])
+            _observe(at=STACK_T0 + 60 + 301, checks=("pass",))  # only a new observation brings it back
+            self.assertEqual(_stack_reads(client, STACK_T0 + 60 + 302)[0]["kind"], "stack_parent")
+
+    def test_stack_parent_conflicting_known_heads_are_due_in_every_scope(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        for other_head, want in ((STACK_HEAD, "stack_parent"), ("c" * 40, "verify_not_started")):
+            with self.subTest(other_head=other_head), _stacked() as (home, client):
+                with connect_closing(db_path=home / "kanban.db") as conn:
+                    _sibling_stack(conn, "Other", STACK_T0 + 4, "ws-other", 9)
+                    seen = _task(conn, "[verify:code] #7", "## Verify\n", STACK_T0 + 5, True, 7, "verify-code", tenant="ws-other")
+                _set_run_meta(home, 7, seen, head_sha=other_head)
+                _observe(checks=("pass",))
+                found = _scope_reasons(client, STACK_T0 + 160)
+                self.assertEqual([found["ws-st"]["Child"][1]["kind"], found["ws-other"]["Other"][1]["kind"]], [want] * 2)
+
+    def test_stack_parent_needs_one_forge_and_host_across_registry_observation_and_build(self):
+        ghe, lab = "ghe.example.com", "https://gitlab.com/acme/sample/-/merge_requests/7"
+        cases = {  # (registry, observation, the Build's own handoff URL, the served parent URL or None: ordinary)
+            "github.com read vs Enterprise registration": ({"host": ghe}, {}, None, None),
+            "Enterprise read and registration": ({"host": ghe}, {"url": _change_url("github", 7, ghe)}, None,
+                                                 _change_url("github", 7, ghe)),
+            "GitHub Build vs GitLab re-registration": ({"forge": "gitlab"}, {"forge": "gitlab"}, _change_url("github", 8), None),
+            "GitLab Build and registration": ({"forge": "gitlab"}, {"forge": "gitlab"}, _change_url("gitlab", 8), lab),
+            "GitHub read vs GitLab registration": ({"forge": "gitlab"}, {"forge": "gitlab", "url": _change_url("github", 7)}, None, None),
+        }
+        for name, (registry, observe, handoff, url) in cases.items():
+            with self.subTest(name), _stacked(parent_card=False, **registry) as (home, client):
+                if handoff:
+                    _set_run_meta(home, 8, published_pr=handoff)
+                _observe(**observe)
+                reason, detail = _stack_reads(client)
+                if url is None:
+                    self.assertEqual(reason, ORDINARY)
+                    self.assertNotIn("acme/sample/pull/7", json.dumps(detail))
+                    self.assertNotIn("merge_requests/7", json.dumps(detail))
+                else:
+                    self.assertEqual((reason["kind"], reason["parent"]["url"], reason["parent"]["unit_key"]), ("stack_parent", url, None))
+
+    def test_stack_parent_an_old_parent_card_on_another_forge_is_not_the_parent_unit(self):
+        for parent_url, owned in ((_change_url("github", 7), False), (_change_url("gitlab", 7), True)):
+            with self.subTest(owned=owned), _stacked(forge="gitlab") as (home, client):
+                _set_run_meta(home, 7, published_pr=parent_url)
+                _set_run_meta(home, 8, published_pr=_change_url("gitlab", 8))
+                _observe(forge="gitlab")
+                reason, detail = _stack_reads(client)
+                parent = next(u["key"] for u in detail["units"] if u["title"] == "Parent")
+                self.assertEqual((reason["kind"], reason["parent"]["ref"], reason["parent"]["unit_key"]),
+                                 ("stack_parent", "!7", parent if owned else None))
+
+
 class TestStackParentContract(unittest.TestCase):
     def test_stack_parent_reason_invariants(self):
         schemas = _schemas()
@@ -920,17 +1021,28 @@ class TestStackParentContract(unittest.TestCase):
                 schemas._check_dependencies(None, units)
 
     def test_stack_parent_clock_and_landing_veto(self):
-        from factonio.trail.gate_snapshots import PENDING_TTL_S
+        from factonio.trail.gate_snapshots import PENDING_TTL_S, TERMINAL_TTL_S
 
         seen = {"ok": True, "checked_at": "2026-12-20T00:00:10Z", "head_sha": None, "has_required_checks": None, "ci": {}}
         at = 1_797_724_810_000  # seen["checked_at"] in UTC epoch ms
-        cand = {"u": {"reason": {"kind": "stack_parent"}, "observation": seen, "head_sha": None, "change": ["acme/a", 7]}}
-        self.assertEqual(deps.stack_at(cand, at, frozenset()), {"u": {"kind": "stack_parent"}})
-        self.assertEqual(deps.stack_at(cand, at + PENDING_TTL_S * 1000 - 1, frozenset()), {"u": {"kind": "stack_parent"}})
-        for now, landed in ((at - 1, frozenset()), (at + PENDING_TTL_S * 1000, frozenset()), (at, frozenset({("acme/a", 7)})), (at, None)):
-            self.assertEqual(deps.stack_at(cand, now, landed), {}, (now, landed))
-        self.assertEqual(deps.stack_at({"u": {**cand["u"], "observation": {**seen, "checked_at": None}}}, at, frozenset()), {})
-        self.assertEqual(deps.stack_at(None, at, frozenset()), {})
+        cand = {"u": {"reason": {"kind": "stack_parent"}, "observation": seen, "change": ["acme/a", 7],
+                      "target": ["github", "acme/a", 7]}}
+        self.assertEqual(deps.stack_at(cand, at, frozenset(), {}), {"u": {"kind": "stack_parent"}})
+        self.assertEqual(deps.stack_at(cand, at + PENDING_TTL_S * 1000 - 1, frozenset(), {}), {"u": {"kind": "stack_parent"}})
+        for now, landed, heads in ((at - 1, frozenset(), {}), (at + PENDING_TTL_S * 1000, frozenset(), {}),
+                                   (at, frozenset({("acme/a", 7)}), {}), (at, None, {}), (at, frozenset(), None)):
+            self.assertEqual(deps.stack_at(cand, now, landed, heads), {}, (now, landed, heads))
+        self.assertEqual(deps.stack_at({"u": {**cand["u"], "observation": {**seen, "checked_at": None}}}, at, frozenset(), {}), {})
+        self.assertEqual(deps.stack_at({"u": {k: v for k, v in cand["u"].items() if k != "target"}}, at, frozenset(), {}), {})
+        self.assertEqual(deps.stack_at(None, at, frozenset(), {}), {})
+        # A settled observation: the terminal deadline at its known head or with none known; a moved or conflicting head is due sooner.
+        settled = {"u": {**cand["u"], "observation": {**seen, "head_sha": STACK_HEAD, "ci": {"checks_passed": 1, "checks_failed": 0, "checks_pending": 0}}}}
+        key = ("github", "acme/a", 7)
+        for heads, ttl in (({}, TERMINAL_TTL_S), ({key: None}, TERMINAL_TTL_S), ({key: STACK_HEAD}, TERMINAL_TTL_S),
+                           ({key: "b" * 40}, PENDING_TTL_S)):
+            self.assertEqual(deps.stack_at(settled, at + ttl * 1000 - 1, frozenset(), heads), {"u": {"kind": "stack_parent"}}, heads)
+            self.assertEqual(deps.stack_at(settled, at + ttl * 1000, frozenset(), heads), {}, heads)
+        self.assertEqual(deps.stack_at(settled, at, frozenset(), {key: deps.CONFLICTING_HEAD}), {})
         payload = {"units": [{"key": "u", "queue_reason": dict(ORDINARY)}, {"key": "v", "queue_reason": None}]}
         served = deps.apply_stack(payload, {"u": {"kind": "stack_parent"}, "v": {"kind": "stack_parent"}})
         self.assertEqual([u["queue_reason"] for u in served["units"]], [{"kind": "stack_parent"}, None])
