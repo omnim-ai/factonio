@@ -21,7 +21,7 @@ from ..foundation.validators import (
     validate_git_ref_name,
     validate_pr_number,
 )
-from .common import facade, shell_block
+from .common import change_scope_fields, facade, shell_block
 from .run_documents import read_run_document
 from .contracts import contract_hooks_line, contract_journey_lines, contract_runtime_lines, safe_inline_token
 
@@ -82,6 +82,7 @@ def diff_card_body(
     panel_line: str = "",
     local: Optional[dict[str, str]] = None,
     unit_line: str = "",
+    unit: Optional[str] = None,
     local_only: bool = False,
     diff_command: Optional[str] = None,
     prior_line: str = "",
@@ -139,7 +140,8 @@ def diff_card_body(
         f"Audit the Change diff (`{diff_command or f'git -C {shlex.quote(repo_path)} diff'}`) against `{spec_path}`"
         f"{design_note}. "
         f"Do not inspect any `holdout/` directory. Return structured metadata with `verdict: pass|reject` (its "
-        f"reason in `summary`), `pr_number: {pr_number}`, `repo: {full_repo}`, the exact reviewed `head_sha`, and "
+        f"reason in `summary`), `pr_number: {pr_number}`, `repo: {full_repo}`, {change_scope_fields(workstream, unit)}"
+        f"the exact reviewed `head_sha`, and "
         f"`findings: [...]`.\n"
     )
 
@@ -212,6 +214,7 @@ def blackbox_card_body(
     local: Optional[dict[str, str]] = None,
     acceptance_path: Optional[Path] = None,
     unit_line: str = "",
+    unit: Optional[str] = None,
     prior_line: str = "",
     head_sha: Optional[str] = None,
     zero_scope: bool = False,
@@ -272,7 +275,8 @@ def blackbox_card_body(
         f"and executing the acceptance criteria{scenarios}{design_note}. "
         f"NEVER run `git diff`, NEVER inspect PR diffs, and NEVER read implementation source code. "
         f"Return structured metadata with `verdict: pass|reject|inconclusive` (its reason in `summary`), "
-        f"`pr_number: {pr_number}`, `repo: {full_repo}`, the exact verified `head_sha`, `scenarios_run`, and "
+        f"`pr_number: {pr_number}`, `repo: {full_repo}`, {change_scope_fields(workstream, unit)}the exact verified "
+        f"`head_sha`, `scenarios_run`, and "
         f"`findings: [...]`.\n"
     )
 

@@ -22,7 +22,7 @@ from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..harness import resolve_holdout_scope
 from ..trail import log_decision_once, query_decisions_in_append_order, record_transition, retry_decided_id
 from ..verification.findings_ledger import (
-    GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
+    GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence,
     render_findings_ledger,
     unfinished_verify_cards, unit_builds,
 )
@@ -31,12 +31,12 @@ from ..verification.panel import (
 )
 from ..verification.retry_assessment import (
     AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PROMISE_APPROVAL_DECISION, PROMISE_APPROVAL_SURFACE,
-    RETRY_LIMIT_DECISION, advisory_only_retry, amendment_binding_failures, amendment_done, amendment_idempotency_key,
+    RETRY_LIMIT_DECISION, amendment_binding_failures, amendment_done, amendment_idempotency_key,
     amendment_refusal, amendment_stamp_lines, amendment_stamps, assessment_awaiting,
     assessment_idempotency_key, assessment_metadata, bound_decision, can_assess, change_diff_command,
     decision_binding_failures, ledger_open_code_ids, newest_assessment, newest_run_id, promise_approval_failures,
     promise_digest, render_amendment_card, render_assessment_card, render_fix_inventory, retry_allowance,
-    retry_choice_failures,
+    retry_choice_failures, unbound_only_retry,
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
@@ -85,8 +85,8 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> dict[str, Any]:
     """Allow another Build of ``unit`` or raise `RetryLimitReached` (spawning the one assessment Card at the limit).
 
-    A request whose only reason would be open advisories that `retry_eligibility` does not bind to the reviewed
-    Change (`advisory_only_retry`) raises ``ValueError`` first: no Card, assessment or Retry. Returns ``{entry,
+    A request with open findings none of which `retry_eligibility` binds to the reviewed Change, and no independent
+    reason (`unbound_only_retry`), raises ``ValueError`` first: no Card, assessment or Retry. Returns ``{entry,
     decision_id, fix_inventory}``: the Unit's retry entry, the governing decision the Build is stamped with (``None``
     under the plain budget) and the ``## Fix Inventory`` a ``complete_fix`` Build carries. Must run under
     `kanban_spawn_lock`.
@@ -113,14 +113,19 @@ def _refuse_advisory_only(workstream: str, board: Optional[str], repo: Mapping[s
                           tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
                           decision: Optional[Mapping[str, Any]]) -> None:
     eligible = unit_eligibility(workstream, board, repo, unit, tasks, runs)[1]
-    ids = advisory_only_retry(eligible["advice_only"], builds,
-                              round_passed=newest_round_passed(linked_cards(board, tasks), runs, unit=unit),
-                              unfinished=unfinished_verify_cards(tasks, unit), decision=decision)
-    if ids:
-        raise ValueError(f"{unit_label(unit)}: only open advisories {', '.join(ids)} remain and no repair is owed; an "
-                         "advisory not bound to the Unit's reviewed Change is optional and never spends a Retry or "
-                         f"starts an assessment.{local_target_note([i for i in ids if i in eligible['local_target']])}"
-                         " No Build Card was created.")
+    ids = unbound_only_retry([*eligible["unbound"], *eligible["advice_only"]], builds,
+                             unfinished=unfinished_verify_cards(tasks, unit), decision=decision)
+    if not ids:
+        return
+    note = local_target_note([i for i in ids if i in eligible["local_target"]])
+    if eligible["unbound"]:
+        raise ValueError(f"{unit_label(unit)}: open findings {', '.join(ids)} are not bound to the Unit's reviewed "
+                         "Change (one numbered Change at one full head, named by every record of the Unit's newest "
+                         f"Verify round), so they give no reason to spend a Retry or start an assessment.{note} They "
+                         "stay owed for a Retry with an independent reason. No Build Card was created.")
+    raise ValueError(f"{unit_label(unit)}: only open advisories {', '.join(ids)} remain and no repair is owed; an "
+                     "advisory not bound to the Unit's reviewed Change is optional and never spends a Retry or "
+                     f"starts an assessment.{note} No Build Card was created.")
 
 
 def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any]) -> str:

@@ -13,8 +13,9 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   verified (its **round**, `unit_rounds`) may set the finding ``open`` but never ``fixed``.
 - **Head**: the target stamp the Verify Card was created with, else its run's metadata (history: the earlier run's).
 - **Status** is exactly ``fixed`` or ``open`` (`_verify_status`; a receipt's: ``fixed`` once a later receipt passes); a
-  required specialist's finding follows the same Card-order rule per required reviewer, ``fixed`` only by that
-  reviewer's ``pass``; an advisory specialist's stays ``open`` and an advisory pass decides nothing (`_decides_after`).
+  specialist's finding (either role) follows the same Card-order rule per reviewer, decided only by a valid result of
+  that reviewer on the same numbered target (`_valid_decider`) and, like an advisory, ``fixed`` only by an evidenced
+  ``fixed`` status: a specialist pass is never a fix (landing's required-review decision is `specialist_gate`'s).
   A Card whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence; a stamped
   Card that does not list it decides nothing, so an earlier resolution stands. An unstamped (legacy) ``pass`` without
   a status, or legacy ``fixed`` status, fixes every finding but an **advisory** (`is_advisory`), which only that
@@ -60,7 +61,7 @@ from .review_correction import (
 )
 from .rounds import (
     board_order, full_sha as _full_sha, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, run_seen,
-    stamped_run_seen, unit_rounds,
+    specialist_identity, stamped_run_seen, unit_rounds,
 )
 
 LEDGER_HEADING = "## Findings Ledger"
@@ -184,7 +185,7 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
                     "target": (target := card_target_head(card.get("body"))),
                     "head_sha": target or _full_sha(meta.get("head_sha")),
                     "completed": str(card.get("status") or "").strip().lower() in _COMPLETED_STATUSES,
-                    "advisory": card_lane(card) is None})
+                    "advisory": card_lane(card) is None, "decider": specialist_identity(card, meta, lane or "", target)})
     return out
 
 
@@ -205,11 +206,16 @@ def _prior_mark(meta: Mapping[str, Any], finding_id: str) -> Optional[str]:
 
 
 def _decides_after(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
-    """``verdict`` may decide ``source``'s findings: same lane, a later Card, outside ``source``'s panel; never an
-    advisory specialist's Verdict or finding (a pass is no recorded fix; required ones keep `_specialist_outcome`)."""
+    """``verdict`` may report on ``source``'s findings: same lane, a later Card, outside ``source``'s panel."""
     return verdict["lane"] == source["lane"] and verdict["index"] > source["index"] \
-        and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"]) \
-        and not (verdict["advisory"] or source["advisory"])
+        and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"])
+
+
+def _valid_decider(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
+    """Only for a specialist finding (either role): ``verdict`` decides its status only as a valid result of the same
+    reviewer on the same numbered target (`rounds.specialist_identity`)."""
+    return not source["lane"].startswith("specialist:") \
+        or source["decider"] is not None and verdict["decider"] == source["decider"]
 
 
 def _card_stamp(parse: Callable[[Any], Any], card: Mapping[str, Any]) -> Any:
@@ -253,11 +259,6 @@ def _outcome(finding_id: str, deciding: Sequence[Mapping[str, Any]], advisory: b
     return "fixed" if all(mark == "fixed" for mark in marks) else "open"
 
 
-def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]], _advisory: bool) -> str:
-    """A required specialist's finding is ``fixed`` only by a ``pass`` of the same required reviewer."""
-    return "fixed" if all(v["verdict"] == "pass" for v in deciding) else "open"
-
-
 def _seen(report: Mapping[str, Any], source: Mapping[str, Any], finding_id: str
           ) -> tuple[str, Optional[Mapping[str, Any]]]:
     """Which run of ``source``'s Card ``report``'s Card saw for ``finding_id``: the run and head its header stamped at
@@ -272,21 +273,20 @@ def _seen(report: Mapping[str, Any], source: Mapping[str, Any], finding_id: str
                             lambda run: source["target"] or _full_sha(parse_json_dict(run.get("metadata")).get("head_sha")))
 
 
-def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
-                   outcome_of: Callable[[str, Sequence[Mapping[str, Any]], bool], Optional[str]],
-                   advisory: bool) -> str:
+def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], advisory: bool) -> str:
     """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel
     (even one created before ``source``'s Card) that saw the selected run (`_seen`); one that decides nothing, or a
     ``fixed`` outcome from a Card on an older Build or beside a member that saw another run, is skipped for the next
     older decider. With none: ``open``."""
     def bound(v: Mapping[str, Any]) -> bool:
         return _seen(v, source, finding_id)[0] == "bound"
-    later = [v for v in verdicts if v["completed"] and _decides_after(v, source) and bound(v)]
+    later = [v for v in verdicts
+             if v["completed"] and _decides_after(v, source) and _valid_decider(v, source) and bound(v)]
     for decider in sorted(later, key=lambda v: v["index"], reverse=True):
         deciding = [v for v in verdicts if v["completed"] and v["lane"] == decider["lane"]
                     and v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
         voting = [v for v in deciding if bound(v)]  # a member that saw another run votes nothing, nor fixes alone
-        outcome = outcome_of(finding_id, voting, advisory)
+        outcome = _outcome(finding_id, voting, advisory)
         if outcome == "open" or (outcome == "fixed" and len(voting) == len(deciding)
                                  and all(v["round"] >= source["round"] for v in deciding)):
             return outcome
@@ -439,8 +439,8 @@ def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any
     siblings = cause_siblings(_findings(source["meta"])) if lane == "code" else {}  # one report's shared causes
     for n, item in enumerate(_findings(source["meta"]), start=1):
         fid = f"{source['card_id']}#{n}"
-        outcome_of = _specialist_outcome if lane.startswith("specialist:") else _outcome
-        status = _verify_status(fid, source, verdicts, outcome_of, is_advisory(lane, item))
+        # A specialist's finding (either role) is no built-in advisory, yet like one only an evidenced fix closes it.
+        status = _verify_status(fid, source, verdicts, is_advisory(lane, item) or lane.startswith("specialist:"))
         where = {"card_id": source["card_id"], "run_id": source["run_id"], "ordinal": n}
         out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=source["head_sha"],
                           status=status, source=where, reports=_status_reports(fid, source, verdicts, restricted_names),

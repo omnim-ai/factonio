@@ -33,10 +33,11 @@ from factonio.verification.review_correction import parse_mandatory_findings  # 
 from tests.test_findings_ledger import NC_SCENARIO, REPO, SHA2, SHA3, WS, _register, _seed  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
 from tests.retry_eligibility_cases import (  # noqa: E402,F401  (the pure cases run here too, faulted or not)
-    ADVICE, BEHAVIOR_ADVICE, SEC, UNRELATED_LOCAL, TestRetryEligibilityBinding, assert_complete_evidence,
-    assert_local_target, assert_round_target, assert_specialist_status, bound_round, lane_round, panel, prior_round,
-    set_report, superseded,
+    ADVICE, BEHAVIOR_ADVICE, HEADER, SEC, UNRELATED_LOCAL, TestRetryEligibilityBinding, assert_admission,
+    assert_board_links, assert_complete_evidence, assert_local_target, assert_round_target, assert_specialist_status,
+    bound_round, by_id, lane_round, panel, prior_round, set_report, superseded,
 )
+from tests._ledger_fixtures import card, run  # noqa: E402
 from tests.test_retry_limit import _amend, _cards, _define_card, _rows  # noqa: E402
 
 GAP = {**NC_SCENARIO, "kind": "verification", "severity": "non-blocking"}
@@ -70,6 +71,12 @@ def seed_round(advisory: Optional[dict[str, Any]] = None, *, specialist: Optiona
     for row in trail_rows:
         trail.log_decision(row["decision"], workstream=WS, repo_slug=slug, phase="publish", card_id=row["card_id"],
                            why="published", evidence=row["evidence"], result=row["result"])
+
+
+def mechanical_failure() -> dict[str, Any]:
+    """A failing Mechanical Verification receipt of Build ``t_b2`` (an independent Retry reason)."""
+    return {"decision": "mechanical_verify", "card_id": "t_b2", "result": "fail",
+            "evidence": {"status": "fail", "public_errors": ["ruff failed"], "unit": "u1"}}
 
 
 def published() -> dict[str, Any]:
@@ -223,11 +230,19 @@ class TestNumberedRetry(SpawnAssertions):
             with self.subTest(lane=cid, link="a matching publication receipt"):
                 tools, _ = self.spawned(fixture=_fixture(lane_round, cid, local=True), trail_rows=(published(),))
                 self.assert_refused(tools, f"only open advisories {cid}#1 remain", NUMBERED, "never an unpublished branch")
-        with self.subTest("an independent reason: a blocking finding on the local target"):
-            def blocking(t: list[Any], r: dict[str, Any], rows: list[Any]) -> None:
-                set_report(r, "t_c2", verdict="reject", findings=[{**ADVICE, "severity": "blocking"}])
-            tools, _ = self.spawned(fixture=_fixture(lane_round, "t_c2", blocking, local=True))
-            self.assert_retry(spawn(tools), [], owed=("t_c2#1",))
+
+        def blocking(t: list[Any], r: dict[str, Any], rows: list[Any]) -> None:
+            set_report(r, "t_c2", verdict="reject", findings=[{**ADVICE, "severity": "blocking"}])
+        for limit in (3, 1):
+            with self.subTest("a blocking finding on the local target is owed, never a reason", max_retries=limit):
+                tools, _ = self.spawned(max_retries=limit, fixture=_fixture(lane_round, "t_c2", blocking, local=True),
+                                        trail_rows=(published(),))
+                self.assert_refused(tools, "t_c2#1 are not bound to the Unit's reviewed Change", NUMBERED)
+        with self.subTest("an independent reason: a Mechanical Verification failure"):
+            tools, _ = self.spawned(fixture=_fixture(lane_round, "t_c2", blocking, local=True),
+                                    trail_rows=(mechanical_failure(),))
+            receipt = next(r["id"] for r in _rows("mechanical_verify"))
+            self.assert_retry(spawn(tools), [], owed=("t_c2#1", f"{receipt}#1"))
 
 
 class TestRetryEligibilitySpawns(SpawnAssertions):
@@ -248,9 +263,46 @@ class TestRetryEligibilitySpawns(SpawnAssertions):
                            ("crashed", lambda t, r, rows: r["t_c2"][0].update(outcome="crashed"))):
             with self.subTest(name):
                 tools, _ = self.spawned(advisory=ADVICE, change=edit)
-                before = persisted()
-                self.assertIs(spawn(tools)["ok"], False)
-                self.assertEqual(persisted(), before)
+                self.assert_refused(tools)
+
+    def test_retry_eligibility_an_unlinked_source_card_refuses(self):
+        for cid in ("t_c2", "t_h2", "t_s2"):
+            for parents in ((), ("t_b1",)):
+                with self.subTest(lane=cid, parents=parents):
+                    tools, _ = self.spawned(fixture=_fixture(
+                        lane_round, cid, lambda t, r, rows, c=cid, p=parents: by_id(t, c).update(parents=p)))
+                    self.assert_refused(tools, f"only open advisories {cid}#1 remain")
+
+    def test_retry_eligibility_an_unbound_finding_never_falls_through_to_a_build_or_assessment(self):
+        """A round of another Change binds nothing, whatever its verdict and the budget; a blocking finding with a
+        conflicting head stays owed, yet starts neither a Build nor an assessment."""
+        def other_change(verdict: str, blocking: bool) -> Edit:
+            def edit(t: list[Any], r: dict[str, Any], rows: list[Any]) -> None:
+                rows[0]["evidence"]["pr_number"] = 8
+                set_report(r, "t_c2", verdict=verdict, findings=[{**ADVICE, "severity": "blocking"}] if blocking else [])
+            return edit
+        for limit in (3, 1):
+            for verdict in ("pass", "inconclusive", "reject"):
+                with self.subTest(max_retries=limit, verdict=verdict, finding="advice"):
+                    tools, _ = self.spawned(max_retries=limit, specialist=SEC, change=other_change(verdict, False))
+                    self.assert_refused(tools, "only open advisories t_s2#1 remain")
+            with self.subTest(max_retries=limit, finding="blocking"):
+                tools, _ = self.spawned(max_retries=limit, change=other_change("reject", True))
+                self.assert_refused(tools, "t_c2#1 are not bound to the Unit's reviewed Change")
+
+    def test_retry_eligibility_an_admitted_advice_retry_keeps_a_required_specialist_correction(self):
+        """A required reviewer rejects, then passes without a recorded per-id fix: its finding stays a mandatory
+        correction of the Retry an advisory Code Check finding on the newest round admits."""
+        def fixture() -> Any:
+            tasks, runs, rows = superseded("required", "required")
+            tasks.append({**card("t_c4", "code", 10, header=HEADER.replace(SHA2, SHA3)), "parents": ("t_b3",)})
+            runs["t_c4"] = [{**run("pass", [ADVICE], head_sha=SHA3, repo=REPO, pr_number=7, workstream=WS,
+                                   unit="u1"), "id": 40}]
+            rows[-1]["evidence"]["verify_code_task_id"] = "t_c4"
+            return tasks, runs, rows
+        tools, _ = self.spawned(fixture=fixture)
+        self.assert_retry(spawn(tools), ["t_c4#1"], owed=("t_s2#1",),
+                          board=frozenset({"t_s2", "t_b3", "t_s3", "t_c4"}))
 
 
 # --- Negative controls -------------------------------------------------------------------------------------------
@@ -270,7 +322,7 @@ def _first_declarations(body: Any) -> dict[str, Any]:
     return out
 
 
-_REPORT_PAIRS, _NUMBERED, _ROUND_CLAIMS = rounds._report_pairs, rounds.numbered_change, rounds.round_claims
+_REPORT_PAIRS, _NUMBERED, _ROUND_CLAIMS = rounds._declaration_pairs, rounds.numbered_change, rounds.round_claims
 
 
 def _first_change_pairs(meta: Any) -> list[Any]:
@@ -281,9 +333,10 @@ def _first_change_pairs(meta: Any) -> list[Any]:
 
 
 def _numbered_ignoring_change(sources: Any) -> Any:
-    """`rounds.numbered_change` with every complete source's Change taken from the first: that comparison off."""
-    first = next((s.get("change") for s in sources if isinstance(s, dict)), None)
-    return _NUMBERED([{**s, "change": first} if isinstance(s, dict) else s for s in sources])
+    """`rounds.numbered_change` with every source's stated Change taken from the first: that comparison off."""
+    first = next((c["change"] for c, _ in sources if isinstance(c, dict) and c.get("change") is not None), None)
+    return _NUMBERED([({**c, "change": first} if isinstance(c, dict) and c.get("change") is not None else c, needed)
+                      for c, needed in sources])
 
 
 def _round_claims_ignoring_local(row: Any, repo: str) -> Any:
@@ -302,14 +355,21 @@ NEGATIVE_CONTROLS: dict[str, tuple[str, Any, tuple[str, ...]]] = {
         _BINDING + "test_retry_eligibility_every_panel_member_binds_once_through_its_round",
         "TestRetryEligibilitySpawns.test_retry_eligibility_a_first_panel_member_code_finding_starts_one_build")),
     "run-validation": ("factonio.verification.retry_assessment.report_meta", _any_run_meta, (
-        _BINDING + "test_retry_eligibility_only_a_completed_consistent_selected_run_binds",
+        _BINDING + "test_retry_eligibility_only_a_completed_consistent_newest_selected_run_binds",
         "TestRetryEligibilitySpawns.test_retry_eligibility_refuses_a_conflicting_or_crashed_report_alone")),
-    "advisory-decider": ("factonio.verification.findings_ledger._decides_after",
-                         lambda v, s: v["lane"] == s["lane"] and v["index"] > s["index"], (
+    "newest-run": ("factonio.verification.retry_assessment._newest", lambda *a: True, (
+        _BINDING + "test_retry_eligibility_only_a_completed_consistent_newest_selected_run_binds",)),
+    "specialist-decider": ("factonio.verification.findings_ledger._valid_decider", lambda *a: True, (
         _BINDING + "test_retry_eligibility_specialist_status_needs_a_recorded_status_not_a_pass",)),
+    "board-link": ("factonio.verification.retry_assessment._linked", lambda *a: True, (
+        _BINDING + "test_retry_eligibility_a_source_binds_only_through_its_board_link_to_the_rounds_build",
+        "TestRetryEligibilitySpawns.test_retry_eligibility_an_unlinked_source_card_refuses")),
+    "fallthrough": ("factonio.orchestrator.retry_limit.unbound_only_retry", lambda *a, **k: [], (
+        "TestRetryEligibilitySpawns.test_retry_eligibility_an_unbound_finding_never_falls_through_to_a_build_or_"
+        "assessment",)),
     "identity-declarations": ("factonio.verification.rounds.header_declarations", _first_declarations, (
         _BINDING + "test_retry_eligibility_a_card_declaring_a_repeated_or_malformed_identity_binds_in_no_lane",)),
-    "report-identity": ("factonio.verification.rounds._report_pairs", _first_change_pairs, (
+    "report-identity": ("factonio.verification.rounds._declaration_pairs", _first_change_pairs, (
         _BINDING + "test_retry_eligibility_a_build_reporting_a_conflicting_identity_binds_nothing",)),
     "dimension-change": ("factonio.verification.retry_assessment.numbered_change", _numbered_ignoring_change, (
         _BINDING + "test_retry_eligibility_complete_numbered_evidence_binds_and_any_gap_or_difference_refuses",)),

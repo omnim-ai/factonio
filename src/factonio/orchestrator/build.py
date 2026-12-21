@@ -37,6 +37,7 @@ from ..foundation.validators import (
     validate_workstream_slug,
 )
 from .common import (
+    change_scope_fields,
     completion_contract_for_repo,
     enqueue_unit_name,
     facade,
@@ -315,6 +316,9 @@ def spawn_build_locked(
         local_section = "\n" + local_only_delivery_section(target_base)
     else:
         local_section = "\n" + forge_publication_section(repo, target_base)
+        if local_section.strip():
+            local_section += (f"Record {change_scope_fields(workstream, clean_unit).rstrip(', ')} too: a finding "
+                              "drives a Retry only when every record of the reviewed Change names it.\n")
     contract_section = facade()._format_impl_verification_contract(repo_path)
     contract_block = f"{contract_section}\n" if contract_section else ""
 

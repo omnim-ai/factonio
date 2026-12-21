@@ -29,7 +29,7 @@ from ..foundation.vocabulary import StateUnknown
 from ..trail import scrub_public
 from ..verification.panel import parse_unit_slug
 from ..verification.panel_parts.stamps import parse_specialist_stamp, specialist_stamp_line
-from .common import facade, phase_model_kwargs, require_unit_stamp, shell_block
+from .common import change_scope_fields, facade, phase_model_kwargs, require_unit_stamp, shell_block
 from .verify_cards import local_target_lines, local_verify_commands
 
 SPECIALIST_SKILL = "factonio:verify-specialist"
@@ -93,7 +93,8 @@ def specialist_card_body(ctx: Mapping[str, Any], reviewer: SpecialistReviewer, *
         f"- Pull Request: `{common['pr_ref']}`\n"
     design = f"- Approved Design directory: `{common['design_dir']}`\n" if common["design_dir"] else ""
     sha = common["local"]["head_sha"] if common["local"] is not None else ctx["target_info"]["head_sha"]
-    change = "" if common["local"] is not None else f"`repo: {common['full_repo']}`, `pr_number: {common['pr_number']}`, "
+    change = "" if common["local"] is not None else (f"`repo: {common['full_repo']}`, `pr_number: {common['pr_number']}`, "
+                                                     f"{change_scope_fields(common['workstream'], common.get('unit'))}")
     trusted = (
         "## Factonio Specialist Review Card\n"
         f"- Repository: `{common['full_repo']}` (`{common['repo_path']}`)\n"

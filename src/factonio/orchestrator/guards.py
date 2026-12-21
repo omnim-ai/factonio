@@ -10,6 +10,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
+from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
@@ -152,22 +153,23 @@ def unit_label(unit: Optional[str]) -> str:
     return f"Unit {unit!r}" if unit is not None else "The implicit Unit (no `- Unit:` stamp)"
 
 
-def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's Mechanical Verification receipts in Decision Trail append order (oldest first, whatever their
-    ``ts``); ``ValueError`` when `trail.db` is unreadable."""
+def _retry_trail_rows(workstream: str, decisions: Sequence[str], unreadable: str) -> list[dict[str, Any]]:
+    """The Workstream's ``decisions`` rows in Decision Trail append order (oldest first, whatever their ``ts``);
+    ``ValueError(unreadable)`` when `trail.db` is unreadable."""
     try:
-        return query_decisions_in_append_order(MECHANICAL_VERIFY_DECISIONS, workstream=workstream)
+        return query_decisions_in_append_order(tuple(decisions), workstream=workstream)
     except (sqlite3.Error, OSError, ValueError):
-        raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
+        raise ValueError(f"trail.db is unreadable; {unreadable}") from None
+
+
+def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
+    """The Workstream's Mechanical Verification receipts (`_retry_trail_rows`)."""
+    return _retry_trail_rows(workstream, MECHANICAL_VERIFY_DECISIONS, "the Retry's findings ledger cannot be assembled.")
 
 
 def verify_rounds(workstream: str, repo: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The Workstream's ``spawn_verify`` rows of ``repo`` (Decision Trail append order): its Verify rounds;
-    ``ValueError`` when `trail.db` is unreadable."""
-    try:
-        rows = query_decisions_in_append_order((ROUND_DECISION,), workstream=workstream)
-    except (sqlite3.Error, OSError, ValueError):
-        raise ValueError("trail.db is unreadable; the Retry's Verify rounds cannot be read.") from None
+    """The Workstream's ``spawn_verify`` rows of ``repo`` (`_retry_trail_rows`): its Verify rounds."""
+    rows = _retry_trail_rows(workstream, (ROUND_DECISION,), "the Retry's Verify rounds cannot be read.")
     return [r for r in rows if r.get("repo_slug") == repo["slug"]]
 
 
@@ -211,7 +213,12 @@ def unit_eligibility(workstream: str, board: Optional[str], repo: Mapping[str, A
     linked, rounds = linked_cards(board, tasks), verify_rounds(workstream, repo)
     ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_names)
-    return ledger, retry_eligibility(ledger, tasks=linked, runs=runs, rounds=rounds, repo=repo, unit=unit)
+    try:
+        registered = {**repo, "forge": resolve_repo_forge_id(repo)}
+    except ValueError:  # an unknown forge names no Change: every finding stays unbound
+        registered = {**repo, "forge": ""}
+    return ledger, retry_eligibility(ledger, tasks=linked, runs=runs, rounds=rounds, repo=registered,
+                                     workstream=workstream, unit=unit)
 
 
 def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],

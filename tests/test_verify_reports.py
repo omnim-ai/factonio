@@ -23,6 +23,9 @@ from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path
 from factonio.verification import review_correction as rc  # noqa: E402
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 from tests import test_merge_method_and_ask_defaults as ask_suite  # noqa: E402
+from tests._ledger_fixtures import (  # noqa: E402
+    change_fields, mechanical_failure, seed_numbered, seed_with_mechanical_failure,
+)
 from tests.test_findings_ledger import (  # noqa: E402
     BEHAVIOR_FINDING, CODE, COVERAGE, HIDDEN, REPO, SYMPTOMS, UNSEEN_OBSERVED, WS, _bodies, _register, _seed,
     _spawn_rows, VARIANTS, by_id, card, meta, orig, round_one, run, status,
@@ -53,7 +56,7 @@ def _round_two_board(builds: int) -> None:
     if builds > 1:
         tasks.append(card("t_b2", "build", 3))
         runs["t_b2"] = [run(head_sha="2" * 40)]
-    _seed(tasks, runs)
+    seed_numbered(tasks, runs)
 
 
 class TestVerifyCardBodies(unittest.TestCase):
@@ -100,7 +103,8 @@ class TestVerifyCardBodies(unittest.TestCase):
         tasks = [card("t_b1", "build", 0), card("t_code", "code", 1), card("t_beh", "behavior", 2)]
         with isolated_hermes_home() as home:
             _register(home, max_retries=3)
-            _seed(tasks, {"t_code": [run("pass", [])], "t_beh": [run("reject", items)]})
+            _seed(tasks, {"t_code": [run("pass", [])], "t_beh": [run("reject", items)]})  # legacy: no head, no Change
+            mechanical_failure("t_b1")  # so an independent reason carries its unbound findings
             build_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
             build = _bodies()[build_id]
             res = _spawn()
@@ -134,7 +138,7 @@ class TestVerifyCardBodies(unittest.TestCase):
                 "t_code2": [run("pass", [], prior_findings=[status("t_code#1", "fixed")])]}
         with isolated_hermes_home() as home:
             _register(home)
-            _seed(tasks, runs)
+            seed_numbered(tasks, runs)
             res = _spawn()
             code, behavior = (_bodies()[res[k]] for k in ("verify_code_task_id", "verify_behavior_task_id"))
         self.assertEqual(fl.parse_prior_findings_stamp(code), {})
@@ -243,7 +247,7 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
             home = stack.enter_context(isolated_hermes_home())
             hook = self._hook(stack)
             _register(home)
-            _seed(tasks, runs)
+            seed_numbered(tasks, runs)
             res = _spawn()
             code_id, beh_id = res["verify_code_task_id"], res["verify_behavior_task_id"]
             self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[code_id]),
@@ -507,7 +511,7 @@ class TestAdvisoryFlowThroughCards(unittest.TestCase):
             hook = TestVerifyHandoffThroughTheHook()._hook(stack)
             complete = TestVerifyHandoffThroughTheHook._complete
             _register(home, max_retries=3)
-            _seed(tasks, runs)
+            seed_numbered(tasks, runs)
             retry = _build_body()
             self.assertEqual(_ledger_groups(retry)[fl.GROUP_OPEN_CODE], ["t_code#2"])
             self.assertEqual(_ledger_groups(retry)[fl.GROUP_OPEN_ADVISORY], ["t_code#1"])
@@ -551,8 +555,10 @@ class TestAdvisoryFlowThroughCards(unittest.TestCase):
         for code_findings, refused in (([ADV_CODE], True), ([ADV_CODE, CODE], False)):
             with self.subTest(blocker=not refused), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
-                _seed(tasks, {"t_code": [run("pass" if refused else "reject", code_findings)],
-                              "t_beh": [run("inconclusive", [scenario])]})
+                # An advisory no record binds to the reviewed Change never makes non-code work a Build Retry.
+                (_seed if refused else seed_numbered)(tasks, {"t_code": [run("pass" if refused else "reject",
+                                                                             code_findings)],
+                                                              "t_beh": [run("inconclusive", [scenario])]})
                 before = set(_bodies())
                 if refused:
                     with self.assertRaisesRegex(ValueError, "never a Build Retry"):
@@ -778,7 +784,7 @@ class TestRetryEvidenceThroughCards(unittest.TestCase):
     def test_retry_evidence_a_fresh_retry_recovers_complete_safe_findings_from_the_persisted_card(self):
         with isolated_hermes_home() as home:
             _register(home, max_retries=5)
-            _seed(*_evidence_round_two())
+            seed_numbered(*_evidence_round_two())
             retry = _build_body()
             runs = _run_ids()
         self.assertIn(f'- Snapshot: board "default", repository "{REPO}", Workstream "{WS}", Unit "u1"', retry)
@@ -797,7 +803,7 @@ class TestRetryEvidenceThroughCards(unittest.TestCase):
         tasks[4]["parents"] = ("t_b2",)
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
-            _seed(tasks, runs_in)
+            seed_numbered(tasks, runs_in)
             with self.assertRaises(RetryLimitReached) as caught:
                 spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
             body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
@@ -953,7 +959,7 @@ class TestRetryEvidenceAcrossReruns(unittest.TestCase):
     def test_retry_evidence_reruns_keep_status_on_the_observed_run_in_a_persisted_retry(self):
         with isolated_hermes_home() as home:
             _register(home, max_retries=5)
-            _seed(*_rerun_board())
+            seed_with_mechanical_failure(*_rerun_board())
             retry = _build_body()
             runs = _run_ids()
         self.assert_bound_and_safe(retry, runs)
@@ -965,13 +971,13 @@ class TestRetryEvidenceAcrossReruns(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
-            _seed(*_rerun_board())
+            receipt = seed_with_mechanical_failure(*_rerun_board())
             with self.assertRaises(RetryLimitReached) as caught:
                 spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
             body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
             runs = _run_ids()
         self.assert_bound_and_safe(body, runs)
-        self.assertEqual(ledger_open_code_ids(body), ["t_a#1", "t_h#1"])
+        self.assertEqual(ledger_open_code_ids(body), ["t_a#1", "t_h#1", receipt])
 
 
 # Late unsafe text no fixed root list or token mask catches: a rooted path anywhere, with spaces (quoted: withheld to
@@ -1052,7 +1058,7 @@ class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
     def _board(self, max_retries: int) -> None:
         from factonio import trail
 
-        _seed(*_late_board())
+        seed_numbered(*_late_board())
         trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
                            evidence={"status": "fail", "public_errors": [_late("MECH-ERR ", "mechanical")],
                                      "unit": "u1"})
@@ -1139,7 +1145,7 @@ class TestRetryEvidenceGoverningRun(unittest.TestCase):
     def test_retry_evidence_a_report_keeps_its_governing_run_in_a_persisted_retry(self):
         with isolated_hermes_home() as home:
             _register(home, max_retries=5)
-            _seed(*_governing_board())
+            seed_with_mechanical_failure(*_governing_board())
             self.assert_governing(_build_body(), _run_ids())
 
     def test_retry_evidence_a_report_keeps_its_governing_run_in_a_persisted_assessment(self):
@@ -1149,12 +1155,12 @@ class TestRetryEvidenceGoverningRun(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
-            _seed(*_governing_board())
+            receipt = seed_with_mechanical_failure(*_governing_board())
             with self.assertRaises(RetryLimitReached) as caught:
                 spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
             body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
             self.assert_governing(body, _run_ids())
-        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1", "t_l#1"])
+        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1", "t_l#1", receipt])
 
 
 SHA_3 = "3" * 40
@@ -1305,12 +1311,12 @@ class TestRetryEvidenceHistoryThroughCards(unittest.TestCase):
                         self.assertEqual(e["source"], f'Card `{cid}`, run "{runs[cid][1]}"' + (
                             f", finding {k}; {where}" if k <= kept else f" (selected), which records no such finding; {where}"))
         self.assertNotIn("BEHAVIOR-STATUS-SENTINEL", body)
-        self.assertIn("Counts: open code 3, open non-code 0, fixed 0;", body)
+        self.assertIn("Counts: open code 4, open non-code 0, fixed 0;", body)  # with the board's Mechanical receipt
 
     def test_retry_evidence_history_survives_fewer_findings_in_a_persisted_retry(self):
         with isolated_hermes_home() as home:
             _register(home, max_retries=5)
-            _seed(*_history_board())
+            seed_with_mechanical_failure(*_history_board())
             self.assert_history(_build_body(), _run_ids())
 
     def test_retry_evidence_history_survives_fewer_findings_in_a_persisted_assessment(self):
@@ -1320,12 +1326,12 @@ class TestRetryEvidenceHistoryThroughCards(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
-            _seed(*_history_board())
+            receipt = seed_with_mechanical_failure(*_history_board())
             with self.assertRaises(RetryLimitReached) as caught:
                 spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
             body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
             self.assert_history(body, _run_ids())
-        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1"])
+        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1", receipt])
 
 
 CLASSIFIED = [(lane, kind, sev, size) for lane, pairs in VARIANTS.items() for kind, sev in pairs for size in range(4)]
@@ -1363,7 +1369,7 @@ class TestRetryEvidenceClassificationThroughCards(unittest.TestCase):
         for rerun in (False, True):
             with isolated_hermes_home() as home:
                 _register(home, max_retries=1 if assessment else 5)
-                _seed(*_classified_board(rerun))
+                seed_with_mechanical_failure(*_classified_board(rerun))
                 if assessment:
                     with self.assertRaises(RetryLimitReached) as caught:
                         spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
@@ -1401,9 +1407,11 @@ class TestRetryEvidenceClassificationThroughCards(unittest.TestCase):
         self.assertEqual((inv_a["observed"]["input"], inv_a["earlier_class"]),
                          ("INVALID", f"kind ({fl.CLASS_INVALID}), severity ({fl.CLASS_NOT_RECORDED})"))
         owed = sum(size for *_, size in CLASSIFIED)
-        self.assertIn(f"Counts: open code {owed}, open non-code 0, fixed 0;", after)
+        self.assertIn(f"Counts: open code {owed + 1}, open non-code 0, fixed 0;", after)  # + the Mechanical receipt
         self.assertIn("Open advisories (no repair owed): 0.", after)
-        self.assertEqual(sorted(eva), sorted([f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1)
+        receipts = [fid for fid in eva if fid.startswith("d_")]  # the board's one Mechanical receipt
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(sorted(set(eva) - set(receipts)), sorted([f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1)
                                               for k in range(1, max(c[3], 1) + 1)] + ["t_inv#1"]))
         for body in (before, after):
             for private in ("PRIVATE-ATTACHMENT", "PRIVATE-SCRIPT", "STATUS-SENTINEL", "SECRET-KIND"):
@@ -1417,8 +1425,9 @@ class TestRetryEvidenceClassificationThroughCards(unittest.TestCase):
 
         bodies = self._bodies(assessment=True)
         self.assert_unchanged(bodies)
-        self.assertEqual(ledger_open_code_ids(bodies[True][0]), [f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1)
-                                                                 for k in range(1, c[3] + 1)])
+        *owed, receipt = ledger_open_code_ids(bodies[True][0])
+        self.assertEqual(owed, [f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1) for k in range(1, c[3] + 1)])
+        self.assertTrue(receipt.startswith("d_"), receipt)  # the board's Mechanical receipt, listed last
 
 
 
@@ -1460,7 +1469,7 @@ class TestRetryEvidenceReadInsertGap(unittest.TestCase):
                 "t_a": [run("reject", [GAP_FIRST], head_sha=SHA_1)], "t_h": [run("reject", [GAP_BEH], head_sha=SHA_1)]}
         with isolated_hermes_home() as home:
             _register(home, max_retries=1 if assessment else 5)
-            _seed(tasks, runs)
+            seed_with_mechanical_failure(tasks, runs)
             for task_id, data in GAP_RERUNS.items() if not stale else ():
                 _add_run(task_id, data, 104)  # the rerun ended before the read: a genuinely fresh read
             res = _spawn()
@@ -1546,7 +1555,7 @@ class TestRetryEvidenceRestrictedNamesThroughCards(unittest.TestCase):
             (listing / name).write_text("x\n", encoding="utf-8")
             if unreadable:
                 (listing / "link.md").symlink_to(home / "elsewhere.md")
-            _seed(*_restricted_board(leak, safe))
+            seed_numbered(*_restricted_board(leak, safe))
             trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
                                evidence={"status": "fail", "unit": "u1",
                                          "public_errors": [leak, {"message": leak,
@@ -1625,7 +1634,7 @@ def _routes_board() -> None:
     tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_beh", "behavior", 2)]
     found = [_route(1, "body parsed after the length check"), _route(2, "Body parsed  after the length check"),
              _route(3, "auth middleware skipped on POST")]
-    _seed(tasks, {"t_b1": [run(head_sha=SHA_1)], "t_c1": [run("reject", found, head_sha=SHA_1)],
+    seed_numbered(tasks, {"t_b1": [run(head_sha=SHA_1)], "t_c1": [run("reject", found, head_sha=SHA_1)],
                   "t_beh": [run("pass", [], head_sha=SHA_1)]})
 
 
@@ -1727,14 +1736,15 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
         build_id, _ = _retry_build()
         claims = _claims(["t_c1#1", "t_c1#2"], ["t_c1#3"])
         self.assertIsNone(self._complete(hook, build_id, claims))  # structure only: adequacy is for the review
-        _finish(build_id, {**claims, "head_sha": SHA_2})
-        res = _spawn()
+        _finish(build_id, {**claims, "head_sha": SHA_2, **change_fields()})  # the Change the Build Card asks for
+        res = _spawn(impl_card_id=build_id, head_sha=SHA_2)  # as the orchestrator skill calls it
         code = _bodies()[res["verify_code_task_id"]]
         self.assertEqual(fl.parse_prior_findings_stamp(code), dict.fromkeys(ROUTE_IDS, BLOCKER))  # claims fix nothing
         history = _section(code, rc.HISTORY_HEADING)
         assert history is not None
         self.assertIn(f"- Build Card `{build_id}`: `t_c1#1`, `t_c1#2`: scope", history)
-        report = meta(verdict, [], [{"id": i, "status": s, "evidence": f"probe {i}: {s}"} for i, s in statuses.items()])
+        report = {**meta(verdict, [], [{"id": i, "status": s, "evidence": f"probe {i}: {s}"} for i, s in statuses.items()]),
+                  "head_sha": SHA_2, **change_fields()}  # what the Code Check Card asks it to state
         self.assertIsNone(self._complete(hook, res["verify_code_task_id"], report))
         _finish(res["verify_code_task_id"], report)
         _finish(res["verify_behavior_task_id"], meta("pass"))

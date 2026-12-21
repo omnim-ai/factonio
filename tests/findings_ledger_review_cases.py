@@ -20,6 +20,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
 from factonio.verification import rounds  # noqa: E402
+from tests._ledger_fixtures import (  # noqa: E402
+    FIXED, SPECIALIST as SPECIALIST_STAMP, card as board_card, reviewed, reviewer,
+)
 
 SHA1, SHA2, SHA3 = "1" * 40, "2" * 40, "3" * 40
 SKILLS = {"build": "factonio:build", "code": "factonio:verify-code", "behavior": "factonio:verify-behavior",
@@ -345,3 +348,43 @@ class TestRetryEvidenceRestrictedNames(unittest.TestCase):
         observed = led["entries"][0]["status_reports"][0]["observed"]["fields"]
         self.assertEqual({k: v for k, v in observed.items() if k != "severity"}, {k: B for k in observed
                                                                                   if k != "severity"})
+
+
+class TestSpecialistStatusDeciders(unittest.TestCase):
+    """A specialist finding's status: only an evidenced status of a valid result of the same reviewer on the same
+    numbered Change decides it (`findings_ledger._valid_decider`); a pass, another target or reviewer never does."""
+
+    @staticmethod
+    def _status(tasks: list[dict[str, Any]], runs: dict[str, Any], fid: str) -> str:
+        return {e["id"]: e["status"] for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}[fid]
+
+    def test_only_a_valid_result_of_the_same_reviewer_on_the_same_numbered_change_decides_a_specialist_finding(self):
+        req = reviewer("required")
+        fixed = [FIXED("t_s1#1")]
+        deciders = {"the same reviewer": (req, {}, "fixed"),
+                    "no numbered target": (SPECIALIST_STAMP.format(role="required"), {}, "open"),
+                    "another Change": (reviewer("required", pr=8), {"pr": 8}, "open"),
+                    "another reviewer's result": (req, {"reviewer_id": "other"}, "open"),
+                    "another head than its stamp": (req, {"head_sha": SHA2}, "open")}
+        for name, (header, meta, want) in deciders.items():
+            with self.subTest(decider=name):
+                tasks = [board_card("t_b1", "build", 0), board_card("t_s1", "specialist", 1, header=req),
+                         board_card("t_s2", "specialist", 2, header=header)]
+                extra = {k: v for k, v in meta.items() if k != "pr"}
+                runs = {"t_s1": [reviewed("reject", ["leak"])],
+                        "t_s2": [reviewed("pass", [], prior_findings=fixed, **extra)]}
+                self.assertEqual(self._status(tasks, runs, "t_s1#1"), want)
+        tasks = [board_card("t_b1", "build", 0), board_card("t_s1", "specialist", 1, header=SPECIALIST_STAMP.format(role="required")),
+                 board_card("t_s2", "specialist", 2, header=req)]
+        runs = {"t_s1": [reviewed("reject", ["leak"])], "t_s2": [reviewed("pass", [], prior_findings=fixed)]}
+        self.assertEqual(self._status(tasks, runs, "t_s1#1"), "open")  # a source without one is decided by nothing
+
+    def test_a_cancelled_specialist_pass_never_fixes_a_finding(self):
+        req = reviewer("required")
+        tasks = [board_card("t_b1", "build", 0), board_card("t_s1", "specialist", 1, header=req),
+                 board_card("t_s2", "specialist", 2, status="cancelled", header=req)]
+        runs = {"t_s1": [reviewed("reject", ["leak"])], "t_s2": [reviewed("pass", [], prior_findings=[FIXED("t_s1#1")])]}
+        self.assertEqual(self._status(tasks, runs, "t_s1#1"), "open")
+        tasks.append(board_card("t_s3", "specialist", 3, status="archived", header=req))
+        runs["t_s3"] = [reviewed("pass", [], prior_findings=[FIXED("t_s1#1")])]
+        self.assertEqual(self._status(tasks, runs, "t_s1#1"), "fixed")

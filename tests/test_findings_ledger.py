@@ -24,9 +24,16 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
 from factonio.verification.panel import summarize_unit_retries  # noqa: E402
 
-from tests._ledger_fixtures import REPO, SHA1, SHA2, SHA3, SHA4, SPECIALIST, WS, card, run  # noqa: E402,F401
+from tests._ledger_fixtures import (  # noqa: E402,F401
+    FIXED, REPO, SHA1, SHA2, SHA3, SHA4, SPECIALIST, WS, card, mechanical_failure, reviewed, reviewer, run,
+    seed_numbered,
+)
+
 
 HIDDEN = "/home/x/plugin-data/factonio/runs/ws/holdout/u1/login.md"
+# What one evidenced ``fixed`` report decides per lane when no Card states a numbered target: a specialist's status
+# counts only between results of the same reviewer on one numbered Change (`_valid_decider`).
+UNNUMBERED = {"code": "fixed", "behavior": "fixed", "specialist": "open"}
 
 
 def receipt(rid: str, status: str, errors: list[Any], *, unit: Optional[str] = "u1", card_id: str = "",
@@ -178,11 +185,11 @@ class TestLedgerRules(unittest.TestCase):
             self.assertEqual(status_of(tasks, runs, "t_a#1"), "fixed", first)
 
     def test_re_verifying_the_same_build_decides_by_verify_card_order(self):
-        for lane, header in (("code", ""), ("behavior", ""), ("specialist", SPECIALIST.format(role="required"))):
+        for lane, header in (("code", ""), ("behavior", ""), ("specialist", reviewer("required"))):
             tasks = [card("t_b1", "build", 0), card("t_old", lane, 1, header=header),
                      card("t_new", lane, 2, header=header)]
-            runs = {"t_old": [run("reject", [{"rule": "r", "input": "i", "observed": "o", "expected": "e"}])],
-                    "t_new": [run("pass", [], prior_findings=[{"id": "t_old#1", "status": "fixed"}])]}
+            runs = {"t_old": [reviewed("reject", [{"rule": "r", "input": "i", "observed": "o", "expected": "e"}])],
+                    "t_new": [reviewed("pass", [], prior_findings=[FIXED("t_old#1")])]}
             self.assertEqual(status_of(tasks, runs, "t_old#1"), "fixed", lane)
         tasks = [card("t_b1", "build", 0), card("t_old", "code", 1), panel_lane("t_n1", 2, "openai", "vp_new"),
                  panel_lane("t_n2", 3, "anthropic", "vp_new")]
@@ -268,18 +275,26 @@ class TestLedgerRules(unittest.TestCase):
         ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
         self.assertEqual([(e["id"], e["details"]) for e in ledger["entries"]], [("t_c1#1", {"finding": "new"})])
 
-    def test_required_specialist_findings_are_fixed_by_a_later_pass_of_the_same_reviewer_advisory_ones_never(self):
-        adv = SPECIALIST.format(role="advisory")
-        tasks = [card("t_b1", "build", 0), card("t_s1", "specialist", 1, header=SPECIALIST.format(role="required")),
+    def test_specialist_findings_of_either_role_are_fixed_only_by_an_evidenced_status_never_a_pass(self):
+        adv, req = reviewer("advisory"), reviewer("required")
+        tasks = [card("t_b1", "build", 0), card("t_s1", "specialist", 1, header=req),
                  card("t_a1", "specialist", 2, header=adv), card("t_a0", "specialist", 3, header=adv),
-                 card("t_b2", "build", 4), card("t_s2", "specialist", 5, header=SPECIALIST.format(role="required"))]
-        runs = {"t_s1": [run("reject", ["leak"])], "t_a1": [run("reject", ["style"])], "t_s2": [run("pass", [])],
-                "t_a0": [run("inconclusive", ["notes only"])]}
+                 card("t_b2", "build", 4), card("t_s2", "specialist", 5, header=req)]
+        runs = {"t_s1": [reviewed("reject", ["leak"])], "t_a1": [reviewed("reject", ["style"])],
+                "t_s2": [reviewed("pass", [])], "t_a0": [reviewed("inconclusive", ["notes only"])]}
         ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
         self.assertEqual([(e["id"], e["lane"], e["status"], e["severity"]) for e in ledger["entries"]],
-                         [("t_s1#1", "specialist:sec", "fixed", "blocking"),
+                         [("t_s1#1", "specialist:sec", "open", "blocking"),
                           ("t_a1#1", "specialist:sec", "open", "non-blocking")])  # a pass is no recorded fix
-        runs["t_s2"] = [run("reject", ["still"])]
+        for mark, want in (("open", "open"), ("fixed", "fixed")):
+            with self.subTest(status=mark):  # the same reviewer's evidenced per-id status decides, for either role
+                runs["t_s2"] = [reviewed("pass", [], prior_findings=[{**FIXED("t_s1#1"), "status": mark},
+                                                                    {**FIXED("t_a1#1"), "status": mark}])]
+                self.assertEqual({e["id"]: e["status"] for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")[
+                    "entries"]}, {"t_s1#1": want, "t_a1#1": want})
+        runs["t_s2"] = [reviewed("pass", [], prior_findings=[{"id": "t_s1#1", "status": "fixed"}])]
+        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")  # a fix without evidence decides nothing
+        runs["t_s2"] = [reviewed("reject", ["still"])]
         groups = fl.ledger_groups(ledger := fl.build_findings_ledger(tasks, runs, [], unit="u1"))
         self.assertEqual([[e["id"] for e in groups[g]] for g in (fl.GROUP_OPEN_CODE, fl.GROUP_OPEN_ADVISORY)],
                          [["t_s1#1", "t_s2#1"], ["t_a1#1"]])
@@ -293,27 +308,18 @@ class TestLedgerRules(unittest.TestCase):
         self.assertEqual(fl.completed_verdict_lanes(tasks[2:4], runs, unit="u1"), frozenset())
 
     def test_the_newest_card_of_the_same_reviewer_decides_a_specialist_finding(self):
-        req = SPECIALIST.format(role="required")
+        req = reviewer("required")
         tasks = [card("t_b1", "build", 0), card("t_b2", "build", 1), card("t_s1", "specialist", 2, header=req),
                  card("t_s2", "specialist", 3, header=req), card("t_s3", "specialist", 4, header=req)]
-        runs = {"t_s1": [run("reject", ["leak"])], "t_s2": [run("pass", [])],
-                "t_s3": [run("reject", [], prior_findings=[{"id": "t_s1#1", "status": "fixed"}])]}
+        runs = {"t_s1": [reviewed("reject", ["leak"])], "t_s2": [reviewed("pass", [], prior_findings=[FIXED("t_s1#1")])],
+                "t_s3": [reviewed("reject", [], prior_findings=[{**FIXED("t_s1#1"), "status": "open"}])]}
         self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
-        tasks[4] = {**tasks[4], "parents": ["t_b1"]}
+        tasks[4] = {**tasks[4], "parents": ["t_b1"]}  # a late Card of an older Build may reopen, never fix
         self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
-        runs["t_s3"] = [run("pass", [])]
+        runs["t_s3"] = [reviewed("pass", [])]  # it decides nothing: the earlier evidenced fix stands
         self.assertEqual(status_of(tasks, runs, "t_s1#1"), "fixed")
-        runs["t_s2"] = [run("reject", [])]
+        runs["t_s2"] = [reviewed("reject", [])]
         self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
-
-    def test_a_cancelled_specialist_pass_never_fixes_a_finding(self):
-        tasks = [card("t_b1", "build", 0), card("t_s1", "specialist", 1, header=SPECIALIST.format(role="required")),
-                 card("t_s2", "specialist", 2, status="cancelled", header=SPECIALIST.format(role="required"))]
-        runs = {"t_s1": [run("reject", ["leak"])], "t_s2": [run("pass", [])]}
-        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
-        tasks.append(card("t_s3", "specialist", 3, status="archived", header=SPECIALIST.format(role="required")))
-        runs["t_s3"] = [run("pass", [])]
-        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "fixed")
 
     def test_recorded_keys_outside_the_lane_fields_are_counted_never_forwarded(self):
         tasks = [card("t_c1", "code", 0)]
@@ -616,9 +622,9 @@ class TestRetryBuildCards(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home, max_retries=3)
-            _seed([card("t_b1", "build", 0), card("t_b2", "build", 1), card("t_new", "code", 2),
-                   {**card("t_late", "code", 3), "parents": ["t_b1"]}],
-                  {"t_new": [run("reject", ["broken"])], "t_late": [run("reject", ["stale"])]})
+            seed_numbered([card("t_b1", "build", 0), card("t_b2", "build", 1), card("t_new", "code", 2),
+                           {**card("t_late", "code", 3), "parents": ["t_b1"]}],
+                          {"t_new": [run("reject", [{"issue": "broken"}])], "t_late": [run("reject", [{"issue": "stale"}])]})
             task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
             body = _bodies()[task_id]
             self.assertIn("`t_late#1` (lane `code`, round 1", body)
@@ -630,7 +636,10 @@ class TestRetryBuildCards(unittest.TestCase):
         for lane in ("code", "behavior", "specialist"):
             with self.subTest(lane=lane), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
-                _seed(*tied_older_build_pass(lane))  # inserted oldest first: rowid is the true creation order
+                tasks, runs = tied_older_build_pass(lane)
+                if lane == "specialist":  # a specialist's finding is a reject's text (the `land_gate` result shape)
+                    runs["t_m_find"] = [run("reject", ["leak"])]
+                seed_numbered(tasks, runs)  # inserted oldest first: rowid is the true creation order
                 task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
                 body = _bodies()[task_id]
                 ledger = body[body.index(fl.LEDGER_HEADING):]
@@ -649,7 +658,7 @@ class TestRetryBuildCards(unittest.TestCase):
             (holdout_dir_path(WS) / "u1" / "checkout-flow.md").write_text("hidden\n", encoding="utf-8")
             finding = {"rule": "checkout-flow.md", "kind": "code", "input": "step 2 of checkout-flow.md",
                        "observed": "checkout-flow.md", "expected": "checkout-flow.md passes"}
-            _seed([card("t_b1", "build", 0), card("t_beh", "behavior", 1)], {"t_beh": [run("reject", [finding])]})
+            seed_numbered([card("t_b1", "build", 0), card("t_beh", "behavior", 1)], {"t_beh": [run("reject", [finding])]})
             task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
             body = _bodies()[task_id]
             self.assertNotIn("checkout-flow", body)
@@ -726,6 +735,9 @@ class TestRetryBuildCards(unittest.TestCase):
             _register(home, max_retries=2)
             _seed([card("t_n1", "build", 0, unit=None), card("t_c", "code", 1, unit=None)],
                   {"t_c": [run("reject", ["broken"])]})
+            with self.assertRaisesRegex(ValueError, r"t_c#1 are not bound to the Unit's reviewed Change"):
+                spawn_build_card(REPO, WS, "Again", "Do it")  # an omitted Unit names no Change
+            mechanical_failure("t_n1", unit=None)  # an independent reason: the ledger still carries t_c#1
             task_id = spawn_build_card(REPO, WS, "Again", "Do it")["task_id"]
             body = _bodies()[task_id]
             self.assertIn("this is Retry 1 of max_retries 2", body)
@@ -783,10 +795,13 @@ class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
             with self.subTest(outcome=outcome), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
                 _seed(*self._earlier_build(outcome, "done"))
+                with self.assertRaisesRegex(ValueError, r"t_c#1 are not bound"):  # no completed Build report
+                    spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
+                mechanical_failure("t_b1")  # an independent reason
                 task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
                 body = _bodies()[task_id]
                 ledger = body[body.index(fl.LEDGER_HEADING):]
-                self.assertIn("open code 1, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
+                self.assertIn("open code 2, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
                 self.assertIn("`t_c#1` (lane `code`, round 1", ledger)
 
     def test_with_every_earlier_build_archived_a_running_verify_still_refuses_another_build(self):
@@ -809,11 +824,14 @@ class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
             with self.subTest(outcome=outcome), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
                 _seed(*self._earlier_build(outcome, "done", build_status="archived"))
+                with self.assertRaisesRegex(ValueError, r"t_c#1 are not bound"):  # no completed Build report
+                    spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
+                mechanical_failure("t_b1")  # an independent reason
                 task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
                 body = _bodies()[task_id]
                 self.assertIn(fl.LEDGER_HEADING, body)
                 ledger = body[body.index(fl.LEDGER_HEADING):]
-                self.assertIn("open code 1, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
+                self.assertIn("open code 2, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
                 self.assertIn("`t_c#1` (lane `code`, round 1", ledger)
                 self.assertIn(fl.NO_UNREQUESTED_SURFACE, body)
 
@@ -1770,7 +1788,7 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                 with self.subTest(lane=lane, ordering=name):
                     if seen == "ACTUAL":  # with only the runs its reader saw, the report decides ACTUAL's finding
                         before = self._legacy(lane, [r for r in runs_a if r[1] < 120], reporter=(20, 21))
-                        self.assertEqual((before["evidence"][key], before["status"]), ("ACTUAL", "fixed"))
+                        self.assertEqual((before["evidence"][key], before["status"]), ("ACTUAL", UNNUMBERED[lane]))
                     e = self._legacy(lane, runs_a, reporter=(20, 21))  # t_b created at 120, run 21
                     report = e["status_reports"][0]
                     self.assertEqual((e["evidence"][key], e["status"], report["relation"]), ("CURRENT", "open", "earlier"))
@@ -1801,7 +1819,7 @@ class TestRetryEvidenceSafety(unittest.TestCase):
             with self.subTest(lane=lane):
                 before = self._revisions(lane, rerun=False)  # what a recipient got before the rerun: ACTUAL at 1…
                 self.assertEqual((before["evidence"][key[lane]], before["status"], before["head_sha"]),
-                                 ("ACTUAL", "fixed", SHA1))
+                                 ("ACTUAL", UNNUMBERED[lane], SHA1))
                 e = self._revisions(lane)
                 report = e["status_reports"][0]
                 self.assertEqual((e["evidence"][key[lane]], e["status"], e["source"]["run_id"], e["head_sha"]),
@@ -1949,6 +1967,7 @@ class TestRetryEvidenceClassification(unittest.TestCase):
 
 # retry_evidence cases kept apart for this file's size cap; imported so this suite (the mutation-core one) runs them.
 from tests.findings_ledger_review_cases import (  # noqa: E402,F401
+    TestSpecialistStatusDeciders,
     TestRetryEvidenceEarlierSlot, TestRetryEvidencePanelVotes, TestRetryEvidenceReadBinding,
     TestRetryEvidenceRestrictedNames, TestRetryEvidenceSeverityProjection, TestRetryEvidenceUnorderableRuns,
 )

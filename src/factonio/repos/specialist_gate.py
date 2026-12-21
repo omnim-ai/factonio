@@ -29,7 +29,7 @@ from ..config.config.specialists import brief_sha256, parse_roster, required_pol
 from ..foundation.store_kanban import chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, VERIFY_PHASES
 from ..foundation.validators import (
-    FULL_SHA_LOWER_PATTERN, is_full_sha, validate_branch_field, validate_full_sha, validate_pr_number,
+    is_full_sha, validate_branch_field, validate_full_sha, validate_pr_number,
 )
 from ..trail.audit import ACTIVE_DV_SQL, evidence_rowids
 from ..trail.countersign import (
@@ -59,13 +59,11 @@ from ..verification.findings_ledger import card_target_head
 from ..verification.panel_parts.stamps import (
     BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block, classify_phase, parse_specialist_stamp,
 )
+from ..verification.rounds import HEAD_LINE_RE, PR_LINE_RE, WORKSTREAM_LINE_RE
 
 Target = Mapping[str, Any]  # {"pr_number": int} or {"branch": str}
 _UNBOUND: Any = object()  # `specialists status`: no built-in round to bind to
 _OWN: Any = object()  # no lent connection: the reader opens (and closes) its own
-_WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`$", re.MULTILINE)
-_PR_LINE_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$", re.MULTILINE)
-_HEAD_LINE_RE = re.compile(r"^- Expected HEAD SHA: `(" + FULL_SHA_LOWER_PATTERN + r")`$", re.MULTILINE)
 _CARD_COLUMNS = ("id", "title", "status", "skills", "body")
 _ROUND_SQL = ACTIVE_DV_SQL.format(decisions="?, ?, ?", where="AND d.repo_slug IN (?, ?, ?)")
 
@@ -314,7 +312,7 @@ def card_identity(body: Any, round_id: Optional[str]) -> Optional[dict[str, Any]
         found = rx.findall(text)
         return found[0] if len(found) == 1 else None
 
-    repo, workstream, pr, head = one(REPO_LINE_RE), one(_WORKSTREAM_RE), one(_PR_LINE_RE), one(_HEAD_LINE_RE)
+    repo, workstream, pr, head = one(REPO_LINE_RE), one(WORKSTREAM_LINE_RE), one(PR_LINE_RE), one(HEAD_LINE_RE)
     local = local_target_from_body(body)
     if repo is None or workstream is None or (pr is None) == (local is None):
         return None

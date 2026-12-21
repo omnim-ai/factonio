@@ -6,10 +6,11 @@ later Card's header recorded when its prior findings were read (`prior_sources_s
 that stamp) `run_seen` from the board's run ids and timestamps.
 
 The Cards a recorded Verify round names (`round_card_entries`, read by Retry eligibility and pause) and the one
-numbered Change a Retry's evidence must name (`numbered_change`): the round (`round_claims`), the Unit's Build and the
-source Card (`card_claims`: each Card's trusted header, read with its cardinality by `header_declarations`, together
-with its selected report) each state the same Repository, Workstream, Unit, Pull Request number and full head. A
-missing, repeated, malformed or conflicting declaration binds nothing, and a local branch target never binds.
+numbered Change a Retry's evidence must name (`numbered_change`): every source on its own (the round, `round_claims`;
+each Card's trusted header, `header_claims`, read with its cardinality by `header_declarations`; each selected report,
+`report_claims`) states the values it must (`card_sources`), and all of them agree on one Repository, Workstream,
+Unit, Pull Request number and full head. A missing, repeated, malformed or conflicting declaration binds nothing (no
+source fills another's gap), and a local or mixed target never binds.
 """
 
 from __future__ import annotations
@@ -22,9 +23,7 @@ from typing import Any, NamedTuple, Optional
 from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE
 from ..foundation.vocabulary import normalize_card_phase
 from .panel import extract_pr_ref, local_target_from_body, parse_json_dict, parse_unit_slug
-from .panel_parts.stamps import (
-    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block,
-)
+from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block
 
 Card = Mapping[str, Any]
 PRIOR_SOURCES_LABEL = "- Prior finding sources:"
@@ -164,10 +163,14 @@ def stamped_run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, 
 # --- The numbered Change a Retry's evidence names ----------------------------------------------------------------
 
 ROUND_DECISION = "spawn_verify"
+# The target stamps of a Verify / specialist Card's trusted header (landing's `specialist_gate` reads them too; each
+# caller keeps its own cardinality rules).
+WORKSTREAM_LINE_RE = re.compile(r"^- Workstream: `([^`\n]+)`$", re.MULTILINE)
 PR_LINE_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$", re.MULTILINE)
 HEAD_LINE_RE = re.compile(r"^- Expected HEAD SHA: `(" + FULL_SHA_LOWER_PATTERN + r")`$", re.MULTILINE)
-WORKSTREAM_LINE_RE = re.compile(r"^- Workstream: `([^`\n]+)`$", re.MULTILINE)
-_ROUND_LANES = (("code", CODE_TASK_KEYS), ("behavior", BEHAVIOR_TASK_KEYS))
+# Every key a round may record a lane's Card under (canonical first, then legacy ones): all must name the same Card.
+_ROUND_LANES = (("code", CODE_TASK_KEYS), ("behavior", (*BEHAVIOR_TASK_KEYS, "behavior_card_id", "blackbox_card_id")))
+CONFLICT = "conflict"  # the lane of a Card whose round names that lane's Card by keys that disagree
 _VERDICTS = ("pass", "reject", "inconclusive")
 
 
@@ -184,13 +187,17 @@ def evidence_of(row: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def round_card_entries(evidence: Mapping[str, Any]) -> list[tuple[str, Any, Optional[int]]]:
-    """Every Card occurrence a ``spawn_verify`` row's ``evidence`` records, each id a non-empty string (canonical key
-    first, then legacy): ``(card id, "code" | "behavior", member index)`` for each panel member's pair, then
-    ``(card id, lane, None)`` for the top-level pair, then ``(card id, roster entry, None)`` per rostered specialist.
-    Occurrences are kept: a high-rigor round records its first member both in ``panel_lanes`` and at the top level."""
+    """Every Card occurrence a ``spawn_verify`` row's ``evidence`` records, each id a non-empty string: ``(card id,
+    "code" | "behavior", member index)`` for each panel member's pair, then ``(card id, lane, None)`` for the
+    top-level pair, then ``(card id, roster entry, None)`` per rostered specialist. A lane whose keys (canonical and
+    legacy) name different Cards lists each of them as `CONFLICT`. Occurrences are kept: a high-rigor round records its
+    first member both in ``panel_lanes`` and at the top level."""
     def pair(lane: Mapping[str, Any], member: Optional[int]) -> list[tuple[str, Any, Optional[int]]]:
-        ids = [(next((lane[k] for k in keys if lane.get(k) is not None), None), name) for name, keys in _ROUND_LANES]
-        return [(i, name, member) for i, name in ids if isinstance(i, str) and i]
+        out: list[tuple[str, Any, Optional[int]]] = []
+        for name, keys in _ROUND_LANES:
+            ids = list(dict.fromkeys(lane[k] for k in keys if isinstance(lane.get(k), str) and lane[k]))
+            out += [(i, name if len(ids) == 1 else CONFLICT, member) for i in ids]
+        return out
     lanes, roster = evidence.get("panel_lanes"), evidence.get("specialists")
     reviewers = _mappings(roster.get("reviewers")) if isinstance(roster, Mapping) else []
     members = list(enumerate(lanes)) if isinstance(lanes, list) else []
@@ -202,10 +209,13 @@ def round_card_entries(evidence: Mapping[str, Any]) -> list[tuple[str, Any, Opti
 INVALID: Any = object()  # a declaration that is repeated, malformed or contradicts another of the same source
 _DECLARATIONS = (("repo", "- Repository:", REPO_LINE_RE), ("workstream", "- Workstream:", WORKSTREAM_LINE_RE),
                  ("pr", "- Pull Request:", PR_LINE_RE), ("head", "- Expected HEAD SHA:", HEAD_LINE_RE),
-                 ("local", "- Local branch target:", None), ("unit", "- Unit:", None))
+                 ("local", "- Local branch target:", None), ("unpublished", "- Change:", None),
+                 ("unit", "- Unit:", None))
 
 
 def _declared(body: Any, key: str, line: str, rx: Optional[re.Pattern[str]]) -> Any:
+    if key == "unpublished":
+        return True
     if key == "local":
         local = local_target_from_body(body)
         return INVALID if local is None else ("branch", local["branch"], local["base_branch"], local["head_sha"])
@@ -220,7 +230,8 @@ def _declared(body: Any, key: str, line: str, rx: Optional[re.Pattern[str]]) -> 
 def header_declarations(body: Any) -> dict[str, Any]:
     """Every identity declaration of a Card's trusted header, each label's lines read together: ``None`` when absent,
     `INVALID` when repeated or malformed (an indented line too), else its value (``repo`` lowercase, ``workstream``,
-    ``pr`` ``(repo, number)``, ``head``, ``local`` a branch target, ``unit``). Never the first of several."""
+    ``pr`` ``(repo, number)``, ``head``, ``local`` a branch target, ``unpublished`` a ``- Change:`` line, ``unit``).
+    Never the first of several."""
     lines = card_header_block(body).split("\n")
     out: dict[str, Any] = {}
     for key, label, rx in _DECLARATIONS:
@@ -229,11 +240,13 @@ def header_declarations(body: Any) -> dict[str, Any]:
     return out
 
 
-# One rule binds every piece of Retry evidence to one numbered Change (`numbered_change`): each source (a recorded
-# round, a Card's trusted header together with its selected report) states every `NUMBERED` value itself, and all
-# sources state the same ones. A local branch target anywhere is never a numbered Change (`LOCAL_TARGET`).
+# One rule binds every piece of Retry evidence to one numbered Change (`numbered_change`): each source states every
+# value it must itself (`card_sources`, `round_claims`: all of `NUMBERED`, a Build header its `SCOPE`), and every
+# value any source states agrees. A local or mixed target anywhere is never a numbered Change (`LOCAL_TARGET`).
 NUMBERED = ("repo", "workstream", "unit", "change", "head")
+SCOPE = ("repo", "workstream", "unit")
 LOCAL_TARGET, NO_IDENTITY = "local_target", "identity"
+Source = tuple[Any, Sequence[str]]  # (one source's claims, the dimensions it must state itself)
 
 
 class NumberedChange(NamedTuple):
@@ -256,71 +269,90 @@ def _claims(pairs: Sequence[tuple[str, Any]]) -> Any:
     return out
 
 
-def _report_pairs(meta: Mapping[str, Any]) -> list[tuple[str, Any]]:
-    """A report's declarations: ``repo`` (lowercase), ``workstream``, ``unit``, a Change by ``pr_number``,
-    ``published_pr`` or ``pr_url`` (with that URL's Repository) and its full ``head_sha``; each named but malformed one
-    `INVALID`."""
-    out: list[tuple[str, Any]] = []
-    for key in ("repo", "workstream", "unit"):
-        value = meta.get(key)
-        if value is not None:
-            out.append((key, INVALID if not isinstance(value, str) else value.lower() if key == "repo" else value))
-    pr = meta.get("pr_number")
+def _text(value: Any, *, lower: bool = False) -> Any:
+    """A declared name: a non-blank string without NUL (``lower``: lowercased), else `INVALID`."""
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        return INVALID
+    return value.lower() if lower else value
+
+
+def _url_pairs(value: Any) -> list[tuple[str, Any]]:
+    """A Change URL's Repository (lowercase), number and forge; `INVALID` unless it is exactly one PR / MR URL."""
+    found = extract_pr_ref({}, [{"metadata": {"pr_url": value}}]) if isinstance(value, str) else None
+    if found is None or found.get("url") != value:
+        return [("change", INVALID)]
+    forge = "github" if value.startswith("https://github.com/") else "gitlab"
+    return [("repo", str(found["repo"]).lower()), ("change", found["number"]), ("forge", forge)]
+
+
+def _target_mode(data: Mapping[str, Any], *, required: bool) -> Optional[str]:
+    """`LOCAL_TARGET` when ``data`` names a local target anywhere (``target_mode: local``, a ``branch`` or a lone
+    ``base_branch``; null placeholders declare nothing), `NO_IDENTITY` for another or (``required``) no mode."""
+    mode = data.get("target_mode")
+    if mode == "local" or data.get("branch") is not None or data.get("base_branch") is not None:
+        return LOCAL_TARGET
+    return None if mode == "pr" or (mode is None and not required) else NO_IDENTITY
+
+
+def _declaration_pairs(data: Mapping[str, Any]) -> list[tuple[str, Any]]:
+    """The identity a report or a round's evidence declares: ``repo`` (lowercase), ``workstream``, ``unit``,
+    ``forge``, a Change by ``pr_number``, ``published_pr`` or ``pr_url`` (with that URL's Repository and forge) and
+    its full ``head_sha``; each named but malformed one `INVALID`."""
+    out: list[tuple[str, Any]] = [(key, _text(data[key], lower=key in ("repo", "forge")))
+                                  for key in ("repo", "workstream", "unit", "forge") if data.get(key) is not None]
+    pr = data.get("pr_number")
     if pr is not None:
         out.append(("change", pr if type(pr) is int and pr > 0 else INVALID))
-    for key in ("published_pr", "pr_url"):
-        if meta.get(key) is not None:
-            found = extract_pr_ref({}, [{"metadata": {key: meta[key]}}]) if isinstance(meta[key], str) else None
-            out += [("change", INVALID)] if found is None else [("repo", str(found["repo"]).lower()),
-                                                                 ("change", found["number"])]
-    if meta.get("head_sha") is not None:
-        out.append(("head", full_sha(meta["head_sha"]) or INVALID))
+    out += [p for key in ("published_pr", "pr_url") if data.get(key) is not None for p in _url_pairs(data[key])]
+    if data.get("head_sha") is not None:
+        out.append(("head", full_sha(data["head_sha"]) or INVALID))
     return out
 
 
-def card_claims(card: Optional[Mapping[str, Any]], meta: Optional[Mapping[str, Any]], *, verify: bool = True) -> Any:
-    """One source of a binding, a Card with its selected report ``meta``, each part checked on its own: the trusted
-    header (`header_declarations`) states the scope (its Repository, Workstream (its board's) and Unit) and, for a
-    Verify Card (``verify``; a Build Card is created before its Change exists), its Pull Request and Expected HEAD SHA;
-    the report states its ``repo``, Change (``pr_number``, ``published_pr`` or ``pr_url``) and full ``head_sha``. The
-    header's own ``- Repository:`` line is required (its Pull Request's Repository never stands in for it).
-    Anything else either declares (a Build header's Pull Request, a report ``workstream`` or ``unit``) must agree.
-    `LOCAL_TARGET` when either names a local branch target (a header ``- Local branch target:``, a report ``branch``
-    or ``base_branch``); `INVALID` without a Card or report, or when a part misses one of its values or holds a
-    repeated, malformed or contradicting declaration (a Pull Request of another Repository too); else the merged
-    `_claims`."""
-    if card is None or meta is None:
+def report_claims(meta: Any) -> Any:
+    """One source: a selected report's own declarations (`_declaration_pairs`); `LOCAL_TARGET` when it names a local
+    or mixed target, `INVALID` without a report or with another mode."""
+    if not isinstance(meta, Mapping):
+        return INVALID
+    mode = _target_mode(meta, required=False)
+    return mode if mode == LOCAL_TARGET else INVALID if mode is not None else _claims(_declaration_pairs(meta))
+
+
+def header_claims(card: Optional[Mapping[str, Any]]) -> Any:
+    """One source: a Card's trusted header (`header_declarations`): its Repository, Workstream (its board's), Unit,
+    Pull Request (of that Repository) and Expected HEAD SHA; `LOCAL_TARGET` with a local branch target or an
+    unpublished ``- Change:`` line, `INVALID` without a Card or with a repeated, malformed or contradicting one."""
+    if card is None:
         return INVALID
     found = header_declarations(card.get("body"))
-    if found["local"] is not None or meta.get("branch") is not None or meta.get("base_branch") is not None:
+    if found["local"] is not None or found["unpublished"] is not None:
         return LOCAL_TARGET
     pr = found["pr"]
-    header = _claims([*((key, found[key]) for key in ("repo", "workstream", "unit", "head") if found[key] is not None),
+    claims = _claims([*((key, found[key]) for key in ("repo", "workstream", "unit", "head") if found[key] is not None),
                       *(() if pr is None else [("change", INVALID)] if pr is INVALID
                         else [("repo", pr[0]), ("change", pr[1])])])
-    report = _claims(_report_pairs(meta))
-    needed = ("repo", "unit", "change", "head") if verify else ("repo", "unit")
-    if header is INVALID or report is INVALID or found["repo"] is None \
-            or header.get("workstream") != card.get("workstream") or any(header.get(k) is None for k in needed) \
-            or any(report.get(k) is None for k in ("repo", "change", "head")):
-        return INVALID
-    return _claims([*header.items(), *report.items()])
+    # Its own `- Repository:` line is required: its Pull Request's Repository never stands in for it.
+    return INVALID if claims is INVALID or found["repo"] is None or claims.get("workstream") != card.get("workstream") \
+        else claims
+
+
+def card_sources(card: Optional[Mapping[str, Any]], meta: Any, *, build: bool = False) -> list[Source]:
+    """A Card's two sources, each checked on its own: its trusted header (a Build's states its `SCOPE`: it is written
+    before its Change and head exist; a Verify Card's every `NUMBERED` value) and its selected report ``meta`` (every
+    `NUMBERED` value)."""
+    return [(header_claims(card), SCOPE if build else NUMBERED), (report_claims(meta), NUMBERED)]
 
 
 def round_claims(row: Mapping[str, Any], repo: str) -> Any:
-    """One source of a binding: a ``spawn_verify`` row of Repository ``repo`` (the caller resolved its slug). Only a
-    Pull Request round (``target_mode: pr`` with null ``branch`` / ``base_branch`` placeholders) names a Change:
-    local mode, a branch or a lone base beside it is `LOCAL_TARGET`, another or no mode `INVALID`."""
+    """One source: a ``spawn_verify`` row of Repository ``repo`` (the caller resolved its slug) with every identity
+    its evidence declares (`_declaration_pairs`: a ``repo`` or Change URL too). Only a Pull Request round
+    (``target_mode: pr`` with null ``branch`` / ``base_branch`` placeholders) names a Change: local mode, a branch or
+    a lone base beside it is `LOCAL_TARGET`, another or no mode `INVALID`."""
     ev = evidence_of(row)
-    if ev.get("target_mode") == "local" or ev.get("branch") is not None or ev.get("base_branch") is not None:
-        return LOCAL_TARGET
-    if ev.get("target_mode") != "pr":
-        return INVALID
-    pr, unit = ev.get("pr_number"), ev.get("unit", None)
-    return _claims([("repo", repo), ("workstream", row.get("workstream")),
-                    ("unit", unit if unit is None or isinstance(unit, str) else INVALID),
-                    ("change", pr if type(pr) is int and pr > 0 else INVALID),
-                    ("head", full_sha(ev.get("head_sha")) or INVALID)])
+    mode = _target_mode(ev, required=True)
+    if mode is not None:
+        return LOCAL_TARGET if mode == LOCAL_TARGET else INVALID
+    return _claims([("repo", repo), ("workstream", _text(row.get("workstream"))), *_declaration_pairs(ev)])
 
 
 def report_meta(run: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -336,22 +368,37 @@ def build_report(runs: Any) -> Optional[dict[str, Any]]:
     return parse_json_dict(found[-1].get("metadata")) if found and found[-1].get("outcome") == "completed" else None
 
 
-def _complete(source: Any) -> bool:
-    if not isinstance(source, dict):
-        return False
-    repo, workstream, unit, number, head = (source.get(k) for k in NUMBERED)
+def _complete(claims: Mapping[str, Any]) -> bool:
+    repo, workstream, unit, number, head = (claims.get(k) for k in NUMBERED)
     return all(isinstance(v, str) and v.strip() for v in (repo, workstream, unit)) \
         and type(number) is int and number > 0 and full_sha(head) == head
 
 
-def numbered_change(sources: Sequence[Any]) -> tuple[Optional[NumberedChange], Optional[str]]:
-    """``(the Change, None)`` when every source (`round_claims`, `card_claims`) states every `NUMBERED` value and all
-    state the same ones; else ``(None, why)``: `LOCAL_TARGET` when any names a local branch target (a numbered Change
-    is required: no publication link or other source makes it one), else `NO_IDENTITY` (missing, malformed or
-    conflicting). Nothing fills one source's gap from another."""
-    if any(isinstance(s, str) and s == LOCAL_TARGET for s in sources):
+def specialist_identity(card: Mapping[str, Any], meta: Mapping[str, Any], lane: str, target: Optional[str]
+                         ) -> Optional[tuple[Any, ...]]:
+    """A specialist Card's own numbered target (its trusted header's Repository, Workstream, Unit and Change:
+    `header_claims`) when its result is its stamped reviewer's at its stamped head, else ``None`` (it decides
+    and is decided by nothing). Built-in lanes: ``None`` (their deciders are bound by `_seen`)."""
+    claims = header_claims(card) if lane.startswith("specialist:") else None
+    if not isinstance(claims, dict) or meta.get("reviewer_id") != lane.split(":", 1)[1] or target is None \
+            or full_sha(meta.get("head_sha")) != target or claims.get("head") != target:
+        return None
+    key = tuple(claims.get(k) for k in ("repo", "workstream", "unit", "change"))
+    return None if any(v is None for v in key) else key
+
+
+def numbered_change(sources: Sequence[Source]) -> tuple[Optional[NumberedChange], Optional[str]]:
+    """``(the Change, None)`` when every source (`card_sources`, `round_claims`) states each dimension it must and
+    every value any source states agrees; else ``(None, why)``: `LOCAL_TARGET` when any names a local or mixed target
+    (a numbered Change is required: no publication link or other source makes it one), else `NO_IDENTITY` (missing,
+    malformed or conflicting). Nothing fills one source's gap from another."""
+    claims = [c for c, _ in sources]
+    if any(isinstance(c, str) and c == LOCAL_TARGET for c in claims):
         return None, LOCAL_TARGET
-    if not sources or not all(_complete(s) for s in sources) \
-            or any(s[k] != sources[0][k] for s in sources for k in NUMBERED):
+    if not sources or not all(isinstance(c, dict) for c in claims) \
+            or any(c.get(k) is None for c, needed in sources for k in needed):
         return None, NO_IDENTITY
-    return NumberedChange(*(sources[0][k] for k in NUMBERED)), None
+    merged = _claims([pair for c in claims for pair in c.items()])
+    if merged is INVALID or not _complete(merged):
+        return None, NO_IDENTITY
+    return NumberedChange(*(merged[k] for k in NUMBERED)), None

@@ -362,8 +362,9 @@ class TestStoreUnavailable(unittest.TestCase):
 
 
 class TestDecidedStates(unittest.TestCase):
-    def _decided(self, api: _Api, tools: dict[str, Any], choice: int, meta: dict[str, Any]) -> tuple[str, str]:
-        card_id = _assessed(tools)
+    def _decided(self, api: _Api, tools: dict[str, Any], choice: int, meta: dict[str, Any], **kw: Any
+                 ) -> tuple[str, str]:
+        card_id = _assessed(tools, **kw)
         _complete(card_id, meta)
         acts = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
         res = api.post(_pins(acts[choice]))
@@ -385,7 +386,7 @@ class TestDecidedStates(unittest.TestCase):
         api, tools = _Api(), _tools()
         with _home():
             _, decision_id = self._decided(api, tools, 2, {"outcome": "spec_conflict", "why": "w",
-                                                           "recommendation": "r"})
+                                                           "recommendation": "r"}, mechanical=True)
             limit = api.unit()["retry_limit"]
             self.assertEqual((limit["state"], limit["label"], limit["amendment"]),
                              ("amendment", "You chose: a Specification change", None))

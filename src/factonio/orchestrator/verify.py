@@ -199,6 +199,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
             "design_dir": has_design_artifacts(workstream),
             "local": local,
             "unit_line": unit_line(unit),
+            "unit": unit,
         },
         "target_info": {
             "target_mode": "local" if local else "pr",

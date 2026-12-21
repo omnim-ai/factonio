@@ -15,6 +15,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
+from tests._ledger_fixtures import seed_numbered  # noqa: E402
 from tests._mechanical_verify import skipped_mechanical_verify  # noqa: E402
 from tests.test_findings_ledger import (  # noqa: E402
     NC_SCENARIO, REPO, WS, _bodies, _register, _seed, card, nc_first_round, nc_reverified, run, status,
@@ -59,9 +60,9 @@ class TestBuildRefusal(unittest.TestCase):
                 tasks = [card("t_i1", "build", 0), card("t_c1", "code", 1), card("t_i2", "build", 2),
                          card("t_c2", "code", 3), card("t_b2", "behavior", 4)]
                 tasks[1]["parents"], tasks[3]["parents"], tasks[4]["parents"] = ("t_i1",), ("t_i2",), ("t_i2",)
-                _seed(tasks, {"t_c1": [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])],
-                              "t_c2": [run("pass", [], prior_findings=[status("t_c1#1", "fixed")])],
-                              "t_b2": [run("reject", [{**NC_SCENARIO, "kind": kind}])]})
+                seed_numbered(tasks, {"t_c1": [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])],
+                                      "t_c2": [run("pass", [], prior_findings=[status("t_c1#1", "fixed")])],
+                                      "t_b2": [run("reject", [{**NC_SCENARIO, "kind": kind}])]})
                 with self.assertRaises(refused) as caught:
                     spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
                 self.assertIs(type(caught.exception), refused)
@@ -74,7 +75,7 @@ class TestBuildRefusal(unittest.TestCase):
         runs["t_c1"] = [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])]
         with isolated_hermes_home() as home:
             _register(home, max_retries=3)
-            _seed(tasks, runs)
+            seed_numbered(tasks, runs)
             task_id = spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")["task_id"]
             body = _bodies()[task_id]
         open_code = body.split(f"### {fl.GROUP_OPEN_CODE}\n", 1)[1].split("\n### ", 1)[0]
@@ -159,6 +160,7 @@ class TestOrchestratorRouting(unittest.TestCase):
         self.assertNotIn("advisory results never do", reference)
         for phrase in ("Choosing what to fix is separate from what landing requires", "advisory specialist `reject`", "numbered Change (one Pull Request at one full head",
                        "never a mandatory correction or landing prerequisite", "never wait on advisory reviewers",
+                       "Any finding, blocking or not, is a Retry reason only when the guard binds it",
                        "Blocking code findings and required specialist rejections stay mandatory corrections and landing "
                        "obligations; only advice"):
             self.assertIn(phrase, reference)

@@ -227,6 +227,12 @@ def forge_publication_section(repo: Mapping[str, Any], base_branch: str) -> str:
     )
 
 
+def change_scope_fields(workstream: str, unit: Optional[str]) -> str:
+    """The report fields naming a reviewed or built Change's Workstream and Unit (each record of a numbered Change
+    states them itself, so a finding can drive a Retry: `verification.rounds.card_sources`), as inline code."""
+    return f"`workstream: {workstream}`, " + (f"`unit: {unit}`, " if unit is not None else "")
+
+
 def unit_line(unit: Optional[str]) -> str:
     """The ``- Unit:`` card header stamp parsed by `verification.parse_unit_slug` (\"\" when unset)."""
     return f"- Unit: `{unit}`\n" if unit is not None else ""
