@@ -494,11 +494,12 @@ class TestNoTypedReasonAndWake(unittest.TestCase):
                                     (mock.Mock(inject_message=mock.Mock(return_value=False)), "sess", False),
                                     (mock.Mock(inject_message=mock.Mock(return_value=1)), "sess", False),
                                     (mock.Mock(inject_message=mock.Mock(side_effect=RuntimeError)), "sess", False)):
-            with self.subTest(host=host, key=key), mock.patch.object(retry_wake, "get_plugin_host", return_value=host), \
+            with self.subTest(host=host, key=key), \
+                    mock.patch("factonio.summaries.worker.get_plugin_host", return_value=host), \
                     mock.patch.object(retry_wake, "_driver_key", return_value=key):
                 self.assertIs(retry_wake.wake_driving_session(row), expected)
         inject = mock.Mock(return_value=True)
-        with mock.patch.object(retry_wake, "get_plugin_host", return_value=mock.Mock(inject_message=inject)), \
+        with mock.patch("factonio.summaries.worker.get_plugin_host", return_value=mock.Mock(inject_message=inject)), \
                 mock.patch.object(retry_wake, "_driver_key", return_value="sess"):
             retry_wake.wake_driving_session(row)
         inject.assert_called_once_with(wn.wake_notice(row), role="user", session_key="sess")

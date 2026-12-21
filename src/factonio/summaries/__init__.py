@@ -58,6 +58,7 @@ from .worker import (
     enqueue_best_effort as enqueue_best_effort,
     enqueue_if_enabled as enqueue_if_enabled,
     get_plugin_host as get_plugin_host,
+    inject_session_notice as inject_session_notice,
     get_plugin_llm as get_plugin_llm,
     kick_drainer as kick_drainer,
     kick_drainer_if_pending as kick_drainer_if_pending,
