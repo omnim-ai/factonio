@@ -69,6 +69,36 @@ flowchart TB
 | Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change`, `countersign`, `retry-decision` (the owner's Retry-limit decision) and `done` (manual Workstream Done, both refused inside a worker) |
 | Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check, Formal Check and the Retry assessment, and source and diffs from Behavior Check; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db` |
 
+### Owner decision trust boundary
+
+Who may propose, authorize and execute an owner decision is one server-side rule set, not a button per channel.
+[verification/decision_host.py](../src/factonio/verification/decision_host.py) (Pure Core) derives the public
+`decision_support` report that `GET /status` serves for `desktop`, `dashboard`, `cli` and `mobile`. Each surface
+reports `state` `supported` / `unavailable` / `unproven`, a safe `reason` and the booleans `owner_input`, `review`,
+`edit_in_place` and `driver`. The report describes the installation and is never authority for one caller. Checks
+Factonio enforces itself count once their host prerequisites hold: review everywhere, and owner input on the CLI and
+the Dashboard's Factonio page (`/factonio?probe=<id>` in the signed-in Dashboard tab). That page reaches the API only
+through the host plugin SDK's `authedFetch`, because a browser navigation to an API route carries no host sign-in. Desktop owner input and exact-session continuation depend on how the host
+forwards or delivers them. They count only after the owner demonstrates them on a real configuration and the evidence
+is recorded in `DEMONSTRATED`. A simulated channel never does. Mobile is deferred to
+[#675](https://github.com/omnim-ai/factonio/issues/675) pending upstream Hermes support: it reports `unavailable`
+with every capability false, and Factonio registers no chat command and posts no chat message.
+
+The same core decides whether one caller may record a choice. It refuses a worker, any agent, agent-terminal or
+known automation marker (process-chain environment, HTTP client User-Agent, a request another page made) and a
+non-interactive caller before any target is read. It then requires an explicit choice bound to the exact request,
+generation, terms digest, choice, inputs and surface. A self-declared actor, flag, prompt, link, typed value or agent
+approval mode grants nothing. [runtime/decision_host.py](../src/factonio/runtime/decision_host.py) gathers these facts
+and runs the disposable probe end to end. `hermes factonio decision-host` and `/v2/decision-host/probes/*` are thin
+adapters. The reserved `decision_host_probe`, `decision_host_choice` and `decision_host_continuation` rows
+([trail/decision_host.py](../src/factonio/trail/decision_host.py)) hold at most one choice per probe. A new choice
+makes one attempt to queue a fixed notice for the session key the owner named when opening the probe, through the
+host's keyed `inject_message`, never to another session. A classic CLI host routes to its own REPL, so it gets no
+attempt. A replay sends nothing. HTTP owner input checks the process chain
+that started the server, not the gateway's own environment, which gains agent session keys as it runs turns. A
+committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
+recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
+
 ### Storage write ownership
 
 | Store | Location | Writer | Readers |

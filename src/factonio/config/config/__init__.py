@@ -761,6 +761,11 @@ def _ancestor_environs(proc_root: Path = Path("/proc"), max_depth: int = 32) -> 
     return environs
 
 
+def ancestor_environs() -> list[dict[str, str]]:
+    """The initial environments of this process's ancestors, nearest first (`_ancestor_environs`; ``[]`` off Linux)."""
+    return _ancestor_environs()
+
+
 def in_worker_context(ctx: Any = None) -> bool:
     """Owner-only gates: `is_worker_profile`, a worker-marked current env, or a worker-marked ancestor process.
 

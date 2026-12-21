@@ -70,6 +70,9 @@ _control_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.control_acti
 _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_actions")
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
+_capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
+_decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
+_runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
 # The Hermes core modules every sidebar read resolves lazily (`resolve_kanban_db_path`, the worker-profile check),
 # imported once with the router so a cold first request never imports (or compiles) them under the import lock that
@@ -100,46 +103,7 @@ router = APIRouter()
 Range = Literal["1d", "3d", "7d", "30d", "90d", "all"]
 
 
-# Capability manifest advertised by `GET /status`: capability -> (METHOD, route path). Clients gate features on these
-# identifiers (an open enum) instead of probing routes; append new ones, never rename one a client may use.
-_CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
-    "arena_evaluate": ("POST", "/arenas/evaluate"),
-    "countersign": ("POST", "/countersign"),
-    "harness_approve": ("POST", "/repos/{slug}/harness/approve"),
-    "harness_audit": ("POST", "/repos/{slug}/harness/audit"),
-    "land_change": ("POST", "/land-change"),
-    "metrics_history": ("GET", "/metrics/history"),
-    "panel_evaluate": ("POST", "/panels/evaluate"),
-    "publish_change": ("POST", "/publish-change"),
-    "record_decision": ("POST", "/trail/decisions"),
-    "refresh_gate": ("POST", "/changes/{slug}/{change_id}/refresh-gate"),
-    "repo_settings": ("PATCH", "/repos/{slug}"),
-    "retry_decision": ("POST", "/retry-decision"),
-    "trail_audit": ("GET", "/trail/audit"),
-    "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
-    "workstream_done": ("POST", "/workstreams/{workstream}/done"),
-    "workstream_pause": ("POST", "/workstreams/{workstream}/pause"),
-    "workstream_resume": ("POST", "/workstreams/{workstream}/resume"),
-    "workstream_report": ("GET", "/workstreams/{workstream}/report"),
-    "v2_events": ("GET", "/v2/events"),
-    "v2_evidence_draft": ("POST", "/v2/trail/evidence-draft"),
-    "v2_inbox": ("GET", "/v2/inbox"),
-    "v2_insights": ("GET", "/v2/insights"),
-    "v2_insights_performance": ("GET", "/v2/insights"),
-    "v2_insights_detail": ("GET", "/v2/insights/detail"),
-    "v2_interventions": ("GET", "/v2/inbox/{item_id}"),
-    "v2_recheck_blocker": ("POST", "/v2/inbox/{item_id}/recheck"),
-    "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
-    "v2_policy": ("GET", "/v2/policy"),
-    "v2_refresh": ("POST", "/v2/refresh"),
-    "v2_resources": ("GET", "/v2/resources"),
-    "v2_resources_write": ("PUT", "/v2/resources"),
-    "v2_repos": ("GET", "/v2/repos"),
-    "v2_trail": ("GET", "/v2/trail"),
-    "v2_trail_decisions": ("POST", "/v2/trail/decisions"),
-    "v2_workstreams": ("GET", "/v2/workstreams"),
-    "specialist_reviewers": ("PATCH", "/repos/{slug}"),
-}
+_CAPABILITY_ROUTES = _capabilities.CAPABILITY_ROUTES  # capability -> (METHOD, route path)
 
 
 @router.get("/status")
@@ -158,6 +122,7 @@ def status(profile: Optional[str] = Query(None)):
         "api_version": _schemas.API_VERSION,
         "capabilities": sorted(_CAPABILITY_ROUTES),
         "attention": attention,
+        "decision_support": _runtime_decision_host.support(),
     }
     return _schemas.StatusResponse.model_validate(payload).model_dump(mode="json")
 
@@ -963,6 +928,34 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     except _control_actions.RecheckRefused as exc:
         raise _v2_error(exc.status, exc.code, exc.message) from None
     return _v2_public(_schemas.InterventionRecheckResponse, body)
+
+
+@router.get("/v2/decision-host/probes/{probe_id}", responses={
+    200: {"model": _schemas.DecisionHostProbeResponse}, **{code: {"model": _schemas.V2Error} for code in (404, 503)}})
+def v2_decision_host_probe(probe_id: str, request: Request):
+    """One disposable decision-host probe ``{request}`` for ``?surface=`` (default ``dashboard``): each open choice
+    carries its binding ``intent``. Read-only; ``404``, ``422``, ``503``."""
+    body = _decision_host.view(probe_id, _v2_query(request, ("surface",)), _v2_error)
+    return _v2_public(_schemas.DecisionHostProbeResponse, body)
+
+
+def _refuse_decision_caller(request: Request) -> None:
+    _decision_host.refuse_caller(request, _v2_query(request, ("surface",)), _v2_error)
+
+
+@router.post("/v2/decision-host/probes/{probe_id}/choices", status_code=201, responses={
+    201: {"model": _schemas.DecisionHostChoiceResponse},
+    **{code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}},
+    dependencies=[Depends(_refuse_decision_caller)])  # 403 before the body or the probe is read
+def v2_decision_host_choice(probe_id: str, request: Request, response: Response,
+                            payload: Any = Depends(_v2_json_body)):
+    """The owner's one choice on a probe: exactly ``{version, choice, inputs: {}, idempotency_key, intent}`` (the
+    served ``intent`` of that choice). ``201`` new, ``200`` replay of the same key (same receipt, no new effect);
+    ``403`` worker, agent or automation caller (before any read), ``404``, ``409`` ``stale_snapshot`` / ``conflict``,
+    ``422``, ``503``; refusals write nothing."""
+    status, body = _decision_host.choose(probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error)
+    response.status_code = status
+    return _v2_public(_schemas.DecisionHostChoiceResponse, body)
 
 
 @router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{

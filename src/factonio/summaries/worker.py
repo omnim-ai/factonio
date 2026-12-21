@@ -118,6 +118,20 @@ def get_plugin_host() -> Any:
         return _PLUGIN_LLM.get("host")
 
 
+def inject_session_notice(key_of: Callable[[], Optional[str]], notice: Callable[[], str]) -> bool:
+    """Ask the bound host once to queue ``notice()`` as a user message in session ``key_of()`` (its public keyed
+    ``inject_message``); ``True`` only on its literal acceptance. A missing host, seam or target, a refusal or any
+    exception is ``False``, never retried."""
+    inject = getattr(get_plugin_host(), "inject_message", None)
+    if not callable(inject):
+        return False
+    try:
+        key = key_of()
+        return key is not None and inject(notice(), role="user", session_key=key) is True
+    except Exception:  # an unreadable target, an absent Hermes seam or a host failure: the caller reports it undelivered
+        return False
+
+
 def plugin_llm_complete(llm: Any, model_info: Mapping[str, Any], messages: list[dict[str, str]], *, task: str,
                         max_tokens: int, timeout_s: float, purpose: str) -> str:
     """One ``llm.complete`` call on ``task``'s auxiliary slot; returns the response text.
