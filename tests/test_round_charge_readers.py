@@ -143,6 +143,26 @@ class TestRoundChargeStatusAndNumbering(unittest.TestCase):
                 self.assertEqual((used, next_retry_number(order, runs, [], workstream=WS, unit="u1", at=100)), (1, 2))
 
 
+class TestRoundChargeFreshSlot(unittest.TestCase):
+    """t_9ef186e5#8: a cancelled, never-run stamped Build never takes an owner decision's fresh initial slot."""
+
+    def test_the_first_real_stamped_build_keeps_one_fresh_retry_with_or_without_a_cancelled_stamp(self):
+        from factonio.verification import retry_assessment as ra
+        from tests.test_retry_limit import D1, build, decision
+
+        gov = ra.governing_decision([decision(D1, "different_approach")], "u1")
+        old = {**build(None, "b0"), "created_at": 0, "status": "done"}
+        reject = {"id": "v0", "phase": "verify-code", "status": "done", "parents": ["b0"], "created_at": 1}
+        real = {**build(D1, "b2"), "created_at": 20, "status": "done"}
+        runs = {"v0": [{"outcome": "completed", "metadata": json.dumps({"verdict": "reject"}), "ended_at": 2}]}
+        for cancelled in ([], [{**build(D1, "c1"), "created_at": 10, "status": "cancelled"}]):
+            with self.subTest(cancelled=bool(cancelled)):
+                builds = [old, *cancelled, real]
+                out = ra.retry_allowance(builds, 1, gov, True, budget=(False, "spent"), runs=runs,
+                                         cards=[*builds, reject], receipts=[])
+                self.assertEqual((out["allowed"], out["limit"]), (True, False))  # b2 is the fresh slot: 0 of 1 used
+
+
 class TestRoundChargeFailClosed(unittest.TestCase):
     """t_9ef186e5#10, #16: the watchdog reads one batch and never turns unknown evidence into exhaustion."""
 
