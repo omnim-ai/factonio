@@ -419,9 +419,10 @@ def _receipt_bucket(builds: Sequence[Card], rows: Sequence[Mapping[str, Any]]) -
     out: list[list[Mapping[str, Any]]] = [[] for _ in builds]
     for row in rows:
         at, named = ts_seconds(row.get("ts")), owner.get(str(row.get("card_id") or ""))
-        slot = bisect_right(starts, at) - 1 if at is not None and named is None else -1
-        if named is not None or slot >= 0:
-            out[named if named is not None else known[slot][1]].append(row)
+        if named is not None:
+            out[named].append(row)
+        elif at is not None and (slot := bisect_right(starts, at) - 1) >= 0:
+            out[known[slot][1]].append(row)
     return out
 
 

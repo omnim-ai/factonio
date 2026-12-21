@@ -89,6 +89,20 @@ class TestRoundChargeEvidenceBinding(unittest.TestCase):
     def test_legacy_checks_without_a_recorded_target_still_govern(self):
         cards = [card("b", "build", 100), card("v", "code", 105), card("c", "build", 130)]
         self.assertEqual(used(cards, {"b": [run(**TARGET)], "v": [run("reject")]}), 1)
+        malformed = {"b": [run(**TARGET)], "v": [run("reject", head_sha="not-a-sha")]}  # a malformed head is unrecorded
+        self.assertEqual(used(cards, malformed), 1)
+
+    def test_a_check_linked_to_its_build_stays_in_its_round_even_when_stamped_earlier(self):
+        cards = [card("b", "build", 100), card("v", "code", 99, parents=["b"]), card("c", "build", 130)]
+        self.assertEqual(used(cards, {"b": [run(**TARGET)], "v": [run("reject", end=105)]}), 1)
+
+    def test_a_rejection_settled_at_either_edge_of_its_round_counts(self):
+        """Inclusive edges: a run ending at its round's start, or within the successor's whole creation second."""
+        for v_end, successor_at in ((100, 130), (110.5, 110), (110.5, 110.5)):
+            with self.subTest(v_end=v_end, successor_at=successor_at):
+                cards = [card("b", "build", 100), card("v", "code", 100, parents=["b"]),
+                         card("c", "build", successor_at)]
+                self.assertEqual(used(cards, {"b": [run(**TARGET, end=100)], "v": [run("reject", end=v_end)]}), 1)
 
     def test_a_receipt_naming_another_target_or_a_stale_build_head_never_charges(self):
         builds, runs = three_builds()
@@ -98,6 +112,18 @@ class TestRoundChargeEvidenceBinding(unittest.TestCase):
         runs["a"] = [run(**{**TARGET, "head_sha": SHA2}), run(**TARGET)]  # SHA2 is a stale run head of a
         self.assertEqual(used(builds[:2], runs, [receipt("d", 105, "fail", head_sha=SHA2)]), 0)
         self.assertEqual(used(builds[:2], runs, [receipt("d", 105, "fail")]), 1)
+        bare = {**receipt("d", 105, "fail", card_id="a"), "repo_slug": "other/svc"}
+        bare["evidence"] = {k: v for k, v in bare["evidence"].items() if k != "repo"}  # the row alone names its repo
+        self.assertEqual(used(builds[:2], runs, [bare]), 0)
+
+    def test_a_failure_recorded_after_the_repair_was_created_never_charges_it(self):
+        builds, runs = three_builds()
+        self.assertEqual(used(builds[:2], runs, [receipt("d", 115, "fail", card_id="a")]), 0)
+
+    def test_receipts_given_out_of_time_order_are_read_newest_last(self):
+        builds, runs = three_builds()
+        self.assertEqual(used(builds[:2], runs, [receipt("d2", 108, "pass"), receipt("d1", 105, "fail")]), 0)
+        self.assertEqual(used(builds[:2], runs, [receipt("d2", 105, "pass"), receipt("d1", 108, "fail")]), 1)
 
 
 class TestRoundChargeEvidenceOwnership(unittest.TestCase):
