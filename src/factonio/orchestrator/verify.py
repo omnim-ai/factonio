@@ -277,7 +277,8 @@ def specialist_result(ctx: dict[str, Any], conn: Any, out: Optional[dict[str, An
 @contextmanager
 def staged_round(ctx: dict[str, Any], conn: Any) -> Iterator[None]:
     """An ordinary round's Cards and its ``spawn_verify`` receipt commit together in one board transaction, so a
-    refused or failed Card, reviewer or receipt leaves none of them. The owner's resume (``resume_of``) creates its
+    refused or failed Card, reviewer or receipt leaves none of them; ``ctx["round_guard"]`` (a superseding round's
+    `verify_replay.held` check) runs first inside it. The owner's resume (``resume_of``) creates its
     round under the hold Card instead: a partial round stays held there and the next resume replaces it."""
     if ctx.get("resume_of") is not None:
         yield
@@ -285,6 +286,8 @@ def staged_round(ctx: dict[str, Any], conn: Any) -> Iterator[None]:
     from hermes_cli.kanban_db_connect import write_txn
 
     with write_txn(conn):
+        if ctx.get("round_guard") is not None:
+            ctx["round_guard"](conn)
         yield
 
 

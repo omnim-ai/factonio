@@ -83,6 +83,29 @@ def _claim(task_id: str) -> None:
         assert kb.claim_task(conn, task_id, claimer="test-worker") is not None, task_id
 
 
+def _try_claim(task_id: str) -> bool:
+    """A dispatcher's claim: ``False`` when Hermes refuses it."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        return kb.claim_task(conn, task_id, claimer="dispatcher") is not None
+
+
+def _ready_count() -> int:
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'ready'").fetchone()[0])
+
+
+def _log_round(evidence: dict[str, Any], decision: str = "spawn_verify") -> dict[str, Any]:
+    from factonio import trail
+
+    return trail.log_decision(decision, workstream=WS, repo_slug="acme-svc", phase="verify", why="probe",
+                              evidence=evidence, result="spawned")
+
+
 def _gate(**over: Any) -> Any:
     return lambda *a, **kw: {**skipped_mechanical_verify(*a, **kw), **over}
 
@@ -326,14 +349,206 @@ class TestVerifyRoundAdmission(unittest.TestCase):
         self.assertEqual((only["spawned_cards"], _task_count()), ([], 2))
 
 
+    def test_race_claim_after_the_eligibility_read_refuses_the_upgrade(self) -> None:
+        from factonio.orchestrator import verify_replay
+
+        self._home()
+        std = self._verify(rigor="standard")
+        pair = [std["verify_code_task_id"], std["verify_behavior_task_id"]]
+        real = verify_replay.select_round
+
+        def racing(*a: Any, **kw: Any) -> Any:
+            out = real(*a, **kw)
+            _claim(pair[1])  # a dispatcher claim lands after the final eligibility read, before any write
+            return out
+
+        with mock.patch.object(verify_replay, "select_round", side_effect=racing):
+            with self.assertRaisesRegex(ValueError, "already claimed or running.*Verify again"):
+                self._verify(rigor="high", panel_models=TWO_VENDORS)
+        self.assertEqual(_statuses(pair), ["ready", "running"], "the claimed lane is never archived")
+        self.assertEqual((_task_count(), len(_trail_rows("spawn_verify", WS))), (2, 1))
+
+    def test_race_claims_during_the_upgrade_cannot_start_replaced_cards(self) -> None:
+        from factonio.orchestrator import verify as module
+
+        self._home()
+        std = self._verify(rigor="standard")
+        pair = [std["verify_code_task_id"], std["verify_behavior_task_id"]]
+        real, claims = module.spawn_panel_verify, []
+
+        def racing(*a: Any, **kw: Any) -> Any:
+            claims.append(_try_claim(pair[0]))  # before the panel exists
+            out = real(*a, **kw)
+            claims.append(_try_claim(pair[1]))  # after the panel committed, before the standard Cards retire
+            return out
+
+        with mock.patch.object(module, "spawn_panel_verify", side_effect=racing):
+            high = self._verify(rigor="high", panel_models=TWO_VENDORS)
+        self.assertEqual(claims, [False, False])
+        self.assertEqual(sorted(high["superseded_cards"]), sorted(pair))
+        self.assertEqual(_statuses(pair), ["archived", "archived"])
+        self.assertEqual((_live_count(), _ready_count(), _task_count()), (4, 4, 6))
+
+    def test_race_archive_failure_leaves_one_dispatchable_round(self) -> None:
+        from hermes_cli import kanban_db as kb
+
+        self._home()
+        std = self._verify(rigor="standard")
+        pair = [std["verify_code_task_id"], std["verify_behavior_task_id"]]
+        real, calls = kb.archive_task, []
+
+        def flaky(conn: Any, task_id: str, **kw: Any) -> Any:
+            calls.append(task_id)
+            if len(calls) == 2:
+                raise OSError("archive write refused")
+            return real(conn, task_id, **kw)
+
+        with mock.patch.object(kb, "archive_task", side_effect=flaky):
+            high = self._verify(rigor="high", panel_models=TWO_VENDORS)
+        self.assertIs(high["ok"], True)
+        self.assertEqual((high["superseded_cards"], high["supersede_incomplete"]["held_cards"]), ([pair[0]], [pair[1]]))
+        self.assertEqual(_statuses(pair), ["archived", "todo"])
+        self.assertFalse(_try_claim(pair[1]), "a replaced Card left behind stays held, never dispatchable")
+        self.assertEqual(_ready_count(), 4, "only the four panel lanes can run")
+        for kw in ({"rigor": "high", "panel_models": TWO_VENDORS}, {}):
+            again = self._verify(**kw)
+            self.assertIs(again["round_reused"], True)
+            self.assertEqual(again["panel"]["panel_id"], high["panel"]["panel_id"])
+        self.assertEqual((len(_trail_rows("spawn_verify", WS)), _ready_count()), (2, 4))
+
+    def test_panel_upgrade_lane_failure_keeps_the_queued_pair(self) -> None:
+        from factonio.orchestrator import verify as module
+
+        self._home()
+        std = self._verify(rigor="standard")
+        pair = [std["verify_code_task_id"], std["verify_behavior_task_id"]]
+        real, made = module._create_verify_card, []
+
+        def flaky(*a: Any, **kw: Any) -> Any:
+            made.append(kw["lane"])
+            if len(made) == 3:
+                raise OSError("lane write refused")
+            return real(*a, **kw)
+
+        with mock.patch.object(module, "_create_verify_card", side_effect=flaky):
+            with self.assertRaises(OSError):
+                self._verify(rigor="high", panel_models=TWO_VENDORS)
+        self.assertEqual((_statuses(pair), _task_count(), _ready_count()), (["ready", "ready"], 2, 2))
+        self.assertEqual(len(_trail_rows("spawn_verify", WS)), 1)
+
+    def test_scope_malformed_or_contradictory_rosters_refuse(self) -> None:
+        from factonio.verification.panel_parts.stamps import BEHAVIOR_TASK_KEYS
+
+        for variant in ("missing", "duplicate", "swapped"):
+            with self.subTest(variant=variant), isolated_hermes_home(stores=True) as home:
+                _register(home, specs=(WS,))
+                first = self._verify()
+                code, behavior = first["verify_code_task_id"], first["verify_behavior_task_id"]
+                ev = dict(_trail_rows("spawn_verify", WS)[0]["evidence"])
+                for key in (*BEHAVIOR_TASK_KEYS, "blackbox_card_id"):
+                    ev.pop(key, None)
+                if variant != "missing":
+                    ev["verify_behavior_task_id"] = ev["blackbox_card_id"] = code
+                if variant == "swapped":
+                    ev["verify_code_task_id"] = behavior
+                _log_round(ev)
+                with self.assertRaisesRegex(ValueError, "roster|contradicts"):
+                    self._verify()
+                self.assertEqual((_task_count(), len(_trail_rows("spawn_verify", WS))), (2, 2))
+
+    def test_scope_legacy_review_base_comes_from_its_receipt(self) -> None:
+        self._home()
+        self._verify()
+        ev = dict(_trail_rows("spawn_verify", WS)[0]["evidence"])
+        ev.pop("review_base", None)
+        receipt = _log_round({"status": "pass", "head_sha": SHA, "base_branch": "main", "repo": "acme/svc",
+                              "pr_number": 5}, decision="mechanical_verify")
+        legacy = _log_round({**ev, "mechanical_verify_decision_id": receipt["id"]})
+        with mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=_gate(base_branch="main")):
+            same = self._verify()
+        self.assertEqual((same["round_reused"], same["spawn_verify_decision_id"]), (True, legacy["id"]))
+        with mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=_gate(base_branch="release")):
+            retargeted = self._verify()
+        self.assertNotIn("round_reused", retargeted)
+        self.assertNotEqual(retargeted["verify_code_task_id"], same["verify_code_task_id"])
+        _log_round(ev)  # a legacy row whose base no receipt establishes
+        with mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=_gate(base_branch="main")):
+            with self.assertRaisesRegex(ValueError, "review base"):
+                self._verify()
+        self.assertEqual(_task_count(), 4)
+
+    def test_scope_retry_build_after_an_unbound_round(self) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.orchestrator import spawn_build_card
+
+        self._home()
+        early = spawn_build_card("acme/svc", WS, "Build", "Do it")["task_id"]
+        _complete(early, None, pr_number=5, repo="acme/svc", head_sha=SHA)
+        first = self._verify()
+        self.assertIs(self._verify(impl_card_id=early)["round_reused"], True, "that Build finished before the round")
+        _complete(first["verify_code_task_id"], "reject")
+        _complete(first["verify_behavior_task_id"], "pass")
+        retry = spawn_build_card("acme/svc", WS, "Retry Build", "Fix same-head review")["task_id"]
+        _complete(retry, None, pr_number=5, repo="acme/svc", head_sha=SHA)
+        fresh = self._verify(impl_card_id=retry)
+        self.assertNotIn("round_reused", fresh)
+        self.assertNotEqual(fresh["verify_code_task_id"], first["verify_code_task_id"])
+        self.assertEqual(_trail_rows("spawn_verify", WS)[0]["card_id"], retry)
+        with connect_closing() as conn:
+            self.assertIn(retry, kb.parent_ids(conn, fresh["verify_code_task_id"]))
+        again = self._verify(impl_card_id=retry)
+        self.assertEqual((again["round_reused"], again["verify_code_task_id"]), (True, fresh["verify_code_task_id"]))
+
+    def test_scope_unreadable_contract_refuses_and_an_amended_one_is_fresh(self) -> None:
+        from factonio.config.config import spec_file_path
+
+        self._home()
+        first = self._verify()
+        spec, real = spec_file_path(WS), Path.read_bytes
+
+        def failing(path: Path) -> bytes:
+            if path == spec:
+                raise OSError("document read failed")
+            return real(path)
+
+        with mock.patch.object(Path, "read_bytes", failing):
+            with self.assertRaisesRegex(ValueError, "could not be read"):
+                self._verify()
+        self.assertEqual((_task_count(), len(_trail_rows("spawn_verify", WS))), (2, 1))
+        self.assertIs(self._verify()["round_reused"], True)
+        spec.write_text(spec.read_text() + "\n- [ ] An amended criterion.\n")
+        amended = self._verify()
+        self.assertNotIn("round_reused", amended)
+        self.assertEqual(_statuses([first["verify_code_task_id"], first["verify_behavior_task_id"]]),
+                         ["archived", "archived"])
+
+    def test_scope_scenario_repair_starts_a_fresh_round(self) -> None:
+        self._home()
+        first = self._verify()
+        _complete(first["verify_code_task_id"], "pass")
+        _complete(first["verify_behavior_task_id"], "fail")
+        _log_round({"unit": None, "resolves": ["t_x#1@t_y"], "fix": "Rewrote the scenario."}, "verification_fix")
+        again = self._verify()
+        self.assertNotIn("round_reused", again)
+        self.assertNotEqual(again["verify_code_task_id"], first["verify_code_task_id"])
+        self.assertEqual(_statuses([first["verify_code_task_id"]]), ["done"])
+
 class TestRoundSelection(unittest.TestCase):
     """The pure rule (`verification.round_replay`) over recorded rounds and board facts."""
 
-    REQUEST = {"key": ("acme-svc", "pr", 5, None, SHA), "review_base": "main", "impl_card_id": None,
-               "rigor": "standard", "panel": None, "behavior": "full", "specialists": None}
+    REQUEST = {"key": ("acme-svc", "pr", 5, None, SHA), "head": SHA, "unit": None, "target": ("pr", "acme/svc#5"),
+               "review_base": "main", "impl_card_id": None, "rigor": "standard", "panel": None, "behavior": "full",
+               "specialists": None, "contract_sha256": "c1"}
 
-    def _round(self, state: str, **ev: Any) -> dict[str, Any]:
-        return {"decision_id": "d_1", "state": state, "card_ids": ["t_1"], "evidence": {"rigor": "standard", **ev}}
+    def _round(self, state: str, decision: str = "d_1", **ev: Any) -> dict[str, Any]:
+        return {"decision_id": decision, "state": state, "card_ids": ["t_1"], "ts": "2026-01-02T00:00:00.000000Z",
+                "evidence": {"rigor": "standard", "contract_sha256": "c1", **ev}}
+
+    def _card(self, phase: str, status: str = "ready", **kw: Any) -> dict[str, Any]:
+        return {"status": status, "phase": phase, "target": ("pr", "acme/svc#5"), "head": SHA, "unit": None,
+                "panel_id": None, **kw}
 
     def test_card_and_round_states(self) -> None:
         from factonio.verification.round_replay import card_state, round_state
@@ -342,10 +557,34 @@ class TestRoundSelection(unittest.TestCase):
                                                   {"status": "ready"}, {"status": "ready", "claim_lock": "w"},
                                                   {"status": "todo", "started_at": 1}, {"status": "blocked"})],
                          ["absent", "archived", "done", "queued", "active", "active", "active"])
-        cards = {"a": {"status": "done"}, "b": {"status": "ready"}, "z": {"status": "archived"}}
-        self.assertEqual([round_state(ids, cards) for ids in ([], ["x"], ["z", "x"], ["a", "z"], ["a"], ["b"],
-                                                              ["a", "b"])],
-                         ["unreadable", "absent", "retired", "partial", "settled", "queued", "active"])
+        code, behavior = self._card("verify-code"), self._card("verify-behavior")
+        ev = {"verify_code_task_id": "a", "verify_behavior_task_id": "b"}
+        good = {"a": code, "b": behavior}
+        never_started = {"reviewers": [{"id": "sec", "role": "required", "card_id": None}]}
+        cases = [
+            ({}, good, "unreadable"),
+            (ev, {}, "absent"),
+            (ev, {"a": self._card("verify-code", "archived")}, "retired"),
+            ({"verify_code_task_id": "a"}, good, "malformed"),
+            ({"verify_code_task_id": "a", "verify_behavior_task_id": "a"}, good, "malformed"),
+            ({**ev, "specialists": never_started}, good, "malformed"),
+            ({**ev, "rigor": "high", "panel_lanes": [ev]}, good, "malformed"),
+            (ev, {**good, "b": self._card("verify-behavior", "archived")}, "partial"),
+            ({"verify_code_task_id": "b", "verify_behavior_task_id": "a"}, good, "contradictory"),
+            (ev, {**good, "b": self._card("verify-behavior", head=NEW_SHA)}, "contradictory"),
+            (ev, {**good, "b": self._card("verify-behavior", unit="other")}, "contradictory"),
+            (ev, {**good, "b": self._card("verify-behavior", target=("pr", "acme/svc#6"))}, "contradictory"),
+            (ev, {**good, "b": self._card("verify-behavior", panel_id="vp_x")}, "contradictory"),
+            (ev, good, "queued"),
+            (ev, {**good, "a": self._card("verify-code", "done")}, "active"),
+            (ev, {"a": self._card("verify-code", "done"), "b": self._card("verify-behavior", "done")}, "settled"),
+            ({"verify_code_task_id": "a", "blackbox_mode": "mechanical_only"}, {"a": code}, "queued"),
+            ({"verify_code_task_id": "a", "verify_behavior_task_id": "b", "blackbox_mode": "mechanical_only"}, good,
+             "malformed"),
+        ]
+        for evidence, cards, state in cases:
+            with self.subTest(evidence=evidence, cards=cards):
+                self.assertEqual(round_state(evidence, cards, self.REQUEST), state)
 
     def test_selection_table(self) -> None:
         from factonio.verification.round_replay import select_round
@@ -359,6 +598,9 @@ class TestRoundSelection(unittest.TestCase):
             (self.REQUEST, [self._round("retired"), self._round("absent")], "create"),
             (self.REQUEST, [self._round("queued", **high)], "reuse"),
             (self.REQUEST, [self._round("partial")], "refuse"),
+            (self.REQUEST, [self._round("malformed")], "refuse"),
+            (self.REQUEST, [self._round("contradictory")], "refuse"),
+            (self.REQUEST, [self._round("base_unknown")], "refuse"),
             (self.REQUEST, [self._round("queued", **mech)], "create"),
             (self.REQUEST, [self._round("active", **mech)], "refuse"),
             ({**self.REQUEST, "behavior": "mechanical_only"}, [self._round("active")], "reuse"),
@@ -371,8 +613,15 @@ class TestRoundSelection(unittest.TestCase):
             ({**self.REQUEST, "contract_sha256": "new"}, [self._round("settled", contract_sha256="old")], "create"),
             ({**self.REQUEST, "contract_sha256": "new"}, [self._round("active", contract_sha256="old")], "refuse"),
             ({**self.REQUEST, "contract_sha256": "same"}, [self._round("active", contract_sha256="same")], "reuse"),
+            (self.REQUEST, [self._round("settled", contract_sha256=None)], "create"),
+            (self.REQUEST, [self._round("active", contract_sha256=None)], "refuse"),
             (self.REQUEST, [self._round("queued", zero_scope=True)], "create"),
             ({**self.REQUEST, "zero_scope": True}, [self._round("active")], "reuse"),
+            ({**self.REQUEST, "repaired_at": "2026-01-03T00:00:00.000000Z"}, [self._round("settled")], "create"),
+            ({**self.REQUEST, "repaired_at": "2026-01-01T00:00:00.000000Z"}, [self._round("settled")], "reuse"),
+            (self.REQUEST, [self._round("queued", "d_2", **high, supersedes=["d_1"]), self._round("partial")], "reuse"),
+            (self.REQUEST, [self._round("retired", "d_2", **high, supersedes=["d_1"]), self._round("partial")],
+             "refuse"),
         ]
         for request, rounds, action in cases:
             with self.subTest(request=request, rounds=rounds):
@@ -380,13 +629,32 @@ class TestRoundSelection(unittest.TestCase):
         out = select_round(req_high, [self._round("queued"), self._round("settled")])
         self.assertEqual([r["state"] for r in out["supersede"]], ["queued"])
 
-    def test_identity_matching(self) -> None:
-        from factonio.verification.round_replay import matches
+    def test_identity_build_and_review_base(self) -> None:
+        from factonio.verification.round_replay import classify, matches
 
-        row = {"repo_slug": "ACME-svc", "card_id": "t_b", "evidence": {"pr_number": 5, "head_sha": SHA.upper(),
-                                                                         "review_base": "main"}}
+        row = {"id": "d_1", "repo_slug": "ACME-svc", "card_id": "t_b", "ts": "2026-01-02T00:00:00.000000Z",
+               "evidence": {"pr_number": 5, "head_sha": SHA.upper(), "review_base": "main", "verify_code_task_id": "a",
+                            "blackbox_mode": "mechanical_only"}}
         self.assertTrue(matches(self.REQUEST, row))
-        for change in ({"impl_card_id": "t_other"}, {"review_base": "release"},
-                       {"key": ("acme-svc", "pr", 5, "u", SHA)}, {"key": ("acme-svc", "pr", 5, None, NEW_SHA)}):
+        for change in ({"key": ("acme-svc", "pr", 5, "u", SHA)}, {"key": ("acme-svc", "pr", 5, None, NEW_SHA)}):
             self.assertFalse(matches({**self.REQUEST, **change}, row), change)
         self.assertFalse(matches(self.REQUEST, {**row, "evidence": {"pr_number": 5, "head_sha": SHA[:12]}}))
+        facts = {"cards": {"a": {**self._card("verify-code"), "created_seq": 10}}, "receipts": {}, "build_done_seq": None}
+
+        def state(request: dict[str, Any], r: dict[str, Any], **over: Any) -> Any:
+            out = classify(r, {**facts, **over}, {**self.REQUEST, **request})
+            return None if out is None else out["state"]
+
+        self.assertEqual([state({}, row), state({"impl_card_id": "t_b"}, row), state({"impl_card_id": "t_x"}, row),
+                          state({"review_base": "release"}, row)], ["queued", "queued", None, None])
+        unbound = {**row, "card_id": ""}
+        self.assertEqual([state({"impl_card_id": "t_x"}, unbound, build_done_seq=s) for s in (5, 15, None)],
+                         ["queued", None, None])
+        legacy = {**row, "evidence": {k: v for k, v in row["evidence"].items() if k != "review_base"}}
+        legacy["evidence"]["mechanical_verify_decision_id"] = "d_r"
+        receipt = {"decision": "mechanical_verify", "evidence": {"pr_number": 5, "head_sha": SHA, "base_branch": "main"}}
+        self.assertEqual([state({}, legacy, receipts={"d_r": receipt}), state({"review_base": "release"}, legacy,
+                                                                              receipts={"d_r": receipt}),
+                          state({}, legacy), state({}, legacy, receipts={"d_r": {**receipt, "decision": "note"}}),
+                          state({}, legacy, cards={}, receipts={})],
+                         ["queued", None, "base_unknown", "base_unknown", "absent"])
