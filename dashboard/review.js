@@ -1,14 +1,28 @@
 // The Factonio page of the Hermes Dashboard (hidden tab `/factonio`): `/factonio?probe=<id>` reviews one disposable
 // decision-host probe in the owner's signed-in Dashboard tab. Every request goes through the host SDK's
 // `authedFetch`, which attaches the tab's own host sign-in; this page never reads, stores or sends a credential.
-// A choice is recorded once. Only a read showing the receipt, or the server's own refusal, settles a submission:
-// after a lost or ambiguous answer every choice stays locked and the only control re-reads without resending.
+// A choice is recorded once. Only a complete view of this probe showing the receipt, or the server's own refusal,
+// settles a submission: after a lost, ambiguous or malformed answer every choice stays locked and the only control
+// re-reads without resending.
 (() => {
   "use strict";
   const SDK = window.__HERMES_PLUGIN_SDK__;
   const plugins = window.__HERMES_PLUGINS__;
   if (!SDK || !plugins || typeof SDK.authedFetch !== "function") return;
   const PROBE = /^d_[0-9a-f]{12}$/;
+  const text = (v) => typeof v === "string" && v.trim() !== "";
+  // A probe view this page can show for `probeId`: every rendered field present, a receipt exactly when decided.
+  function usable(p, probeId) {
+    if (!p || typeof p !== "object" || p.id !== probeId || !Array.isArray(p.choices)) return false;
+    if (![p.state, p.question, p.effect, p.expires_at, p.terms_digest, p.version, p.continuation].every(text)) {
+      return false;
+    }
+    if (!p.choices.every((c) => c && text(c.id) && text(c.label) && text(c.intent))) return false;
+    const r = p.receipt;
+    if (r === null) return p.state !== "decided";
+    return Boolean(r) && p.state === "decided" && p.choices.length === 0 && PROBE.test(r.id) && text(r.choice)
+      && text(r.surface);
+  }
   const API = "/api/plugins/factonio/v2/decision-host/probes/";
 
   function mount(root, probeId, send) {
@@ -52,8 +66,13 @@
         : `Outcome unknown: ${pending.why} Your ${pending.choice} choice may still be recorded, so no choice is ` +
           `offered until a check shows the receipt. ${last} Check again only reads the probe; nothing is resent.`);
     }
+    // Shows a usable view of this probe; false (pending kept) when the view is not usable or could not be shown.
+    function show(p) {
+      if (!usable(p, probeId)) return false;
+      try { render(p); } catch (e) { return false; }
+      return true;
+    }
     function render(p) {
-      if (p.receipt) pending = null;
       question.textContent = p.question;
       effect.textContent = p.effect;
       meta.textContent = [`Probe ${p.id}`, p.state, `expires ${p.expires_at}`, `terms ${p.terms_digest.slice(0, 12)}`]
@@ -68,6 +87,7 @@
       if (p.receipt) {
         say(`Recorded: ${p.receipt.choice} (receipt ${p.receipt.id}) via ${p.receipt.surface}. ` +
             `Session notice: ${p.continuation}.`);
+        pending = null;
       } else if (pending) {
         unsure(`Last check: ${p.state}, no receipt yet.`);
       } else {
@@ -79,8 +99,8 @@
       try {
         const res = await send(api + "?surface=dashboard");
         const body = await res.json().catch(() => null);
-        if (res.ok && body) { render(body.request); return body.request; }
-        why = problem(res, body);
+        if (res.ok && show(body && body.request)) return body.request;
+        if (!res.ok) why = problem(res, body);
       } catch (e) { /* the read itself failed */ }
       if (pending) unsure(`The check failed: ${why}`); else say(`Could not load this probe: ${why}`);
       return null;
@@ -103,7 +123,9 @@
         });
         body = await res.json().catch(() => null);
       } catch (e) { res = null; }
-      if (res && res.ok && body) { pending = null; render(body.request); return; }
+      // An accepted answer settles only as this choice's receipt; otherwise the read below reconciles it.
+      const mine = res && res.ok && body && body.request && body.request.receipt;
+      if (mine && body.request.receipt.choice === c.id && show(body.request)) return;
       const refused = res !== null && res.status >= 400 && res.status < 500
                       && Boolean(body && body.detail && body.detail.code);
       if (!refused) {

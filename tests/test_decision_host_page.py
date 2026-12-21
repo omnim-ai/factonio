@@ -43,7 +43,9 @@ REVIEW_JS = PLUGIN_ROOT / "dashboard" / "review.js"
 SDK_HEADER = "X-Hermes-Session-Token"
 # The host page: the public SDK globals, the shipped bundle, then the registered page rendered as the host would.
 HOST_PAGE = """<!doctype html><html><head><meta charset="utf-8"></head><body><script>
-window.__registered = {{}}; window.__effects = [];
+window.__registered = {{}}; window.__effects = []; window.__errors = [];
+addEventListener("error", (e) => window.__errors.push(String(e.message)));
+addEventListener("unhandledrejection", (e) => window.__errors.push(String(e.reason)));
 window.__HERMES_PLUGIN_SDK__ = {{
   React: {{ createElement: (type, props) => ({{ type, props }}) }},
   hooks: {{ useRef: (value) => ({{ current: value }}), useEffect: (fn) => {{ window.__effects.push(fn); }} }},
@@ -182,9 +184,11 @@ def review(api: _Http, probe_id: str) -> Iterator[Page]:
             page.open_page()
             page.send("Page.navigate", {"url": f"http://127.0.0.1:{server.server_port}/factonio?probe={probe_id}"})
             yield Page(page, server, probe_id)
+            errors = page.evaluate("window.__errors")
         finally:
             page.close()
     assert server.unsigned == [], f"requests outside the host SDK: {server.unsigned}"
+    assert errors == [], f"uncaught page errors: {errors}"
 
 
 class TestHostFavicon(unittest.TestCase):
@@ -363,6 +367,64 @@ class TestAuthorityPage(unittest.TestCase):
         self.assertEqual(accepted["recheck"], [{"label": "Check again", "disabled": False}])
         self.assertTrue(settled["status"].startswith("Recorded: confirm (receipt d_"), settled["status"])
         self.assertEqual(page.posts(), 1)
+
+    def test_authority_page_a_malformed_successful_answer_settles_only_on_a_valid_read_of_the_original_receipt(self):
+        def other_probe(content: bytes) -> bytes:
+            body = json.loads(content)
+            return json.dumps({**body, "request": {**body["request"], "id": "d_ffffffffffff"}}).encode()
+        answers = {"201 {}": lambda content: b"{}", "request null": lambda content: b'{"request":null,"replayed":true}',
+                   "another probe": other_probe}
+        api, host = _Http(), FakeHost()
+        with owner_home(host) as home:
+            for choice, (name, answer) in ((c, a) for c in ("confirm", "decline") for a in answers.items()):
+                with self.subTest(choice=choice, answer=name):
+                    probe, notices = api.open(), len(host.calls)
+                    with review(api, probe["id"]) as page:
+                        page.settled(1)
+                        page.server.mangle = lambda method, content, answer=answer: (
+                            answer(content) if method == "POST" else content)
+                        shown = page.click(choice.capitalize(), 3)  # the read after it shows the commit
+                    receipt = api.get(probe["id"]).json()["request"]["receipt"]
+                    self.assertTrue(shown["status"].startswith(f"Recorded: {choice} (receipt {receipt['id']}) via "
+                                                               "dashboard."), shown["status"])
+                    self.assertEqual((shown["choices"], shown["recheck"], page.posts()), ([], [], 1))
+                    self.assertEqual(len(host.calls), notices + 1)
+            rows = trail_rows(home)
+        self.assertEqual(rows.count(("decision_host_choice", "human")), 2 * len(answers))
+
+    def test_authority_page_an_incomplete_or_inconsistent_read_after_an_accepted_answer_keeps_check_again(self):
+        def answer(content: bytes) -> bytes:
+            return b""  # 2xx statuses arrive, their bodies do not
+
+        def partial(content: bytes) -> bytes:
+            return json.dumps({"request": {"receipt": json.loads(content)["request"]["receipt"]}}).encode()
+
+        def other_probe(content: bytes) -> bytes:
+            body = json.loads(content)
+            return json.dumps({"request": {**body["request"], "id": "d_ffffffffffff"}}).encode()
+        api, host = _Http(), FakeHost()
+        with owner_home(host) as home:
+            for choice in ("confirm", "decline"):
+                probe = api.open()
+                with review(api, probe["id"]) as page:
+                    page.settled(1)
+                    page.server.mangle = lambda method, content: (partial if method == "GET" else answer)(content)
+                    accepted = page.click(choice.capitalize(), 3)
+                    page.server.mangle = lambda method, content: other_probe(content)
+                    inconsistent = page.click("Check again", 4)
+                    page.server.mangle = None
+                    settled = page.click("Check again", 5)
+                    posts = page.posts()
+                receipt = api.get(probe["id"]).json()["request"]["receipt"]
+                for state in (accepted, inconsistent):
+                    self.assertTrue(state["status"].startswith(f"Recorded: the server accepted your {choice} choice, "
+                                                               "but its receipt could not be read yet."), state)
+                    self.assertTrue(all(b["disabled"] for b in state["choices"]), state["choices"])
+                    self.assertEqual(state["recheck"], [{"label": "Check again", "disabled": False}])
+                self.assertTrue(settled["status"].startswith(f"Recorded: {choice} (receipt {receipt['id']})"), settled)
+                self.assertEqual((settled["choices"], settled["recheck"], posts), ([], [], 1))
+            rows = trail_rows(home)
+        self.assertEqual((rows.count(("decision_host_choice", "human")), len(host.calls)), (2, 2))
 
     def test_authority_page_without_a_probe_id_reads_nothing(self):
         with owner_home(), review(_Http(), "../v2/status") as page:
