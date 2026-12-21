@@ -2122,6 +2122,14 @@ function useKept(query) {
   }, [data, at]);
   return data !== undefined || last === null ? query : { ...query, data: last.data, dataUpdatedAt: last.at };
 }
+function useLastGood(reading) {
+  const [good, setGood] = useState(null);
+  useEffect(() => {
+    if (reading !== undefined && reading.error === null)
+      setGood(reading);
+  }, [reading]);
+  return reading !== undefined && reading.error === null ? reading : good;
+}
 
 // src/desktop/components/Glyph.tsx
 import { jsx, jsxs } from "react/jsx-runtime";
@@ -3419,7 +3427,7 @@ function useInterventionDetail(ctx, item) {
     enabled
   });
   const failed = enabled && query.isError ? parseV2Error(query.error) : null;
-  const kept = useLastGood(cardMemory(ctx, item.id), keyOf(item), cursor, query, failed);
+  const kept = useLastGood2(cardMemory(ctx, item.id), keyOf(item), cursor, query, failed);
   const restart = failed?.status === 422 && cursor !== FIRST;
   useEffect(() => {
     if (restart)
@@ -3429,7 +3437,7 @@ function useInterventionDetail(ctx, item) {
     return { detail: { state: "off" }, busy: false };
   return { detail: detailState(query, failed, { kept, cursor, page: setCursor, paused }), busy: query.isFetching === true || query.isLoading === true };
 }
-function useLastGood(memory, listed, cursor, query, failed) {
+function useLastGood2(memory, listed, cursor, query, failed) {
   const page = JSON.stringify([cursor.prior, cursor.decisions]);
   const gone = failed?.status === 404;
   const data = query.data;
@@ -9356,12 +9364,7 @@ function ResourcesBoard({ ctx }) {
   }, [client]);
   const { query, paused } = useV2Query(ctx, { queryKey: RESOURCES_KEY, queryFn: () => getResources(ctx) }, RESOURCES_POLL_MS);
   const kept = useKept(query);
-  const [good, setGood] = useState(null);
-  const latest = kept.data;
-  useEffect(() => {
-    if (latest !== undefined && latest.error === null)
-      setGood(latest);
-  }, [latest]);
+  const good = useLastGood(kept.data);
   const refreshError = kept.isError && kept.data !== undefined ? parseV2Error(kept.error).message : null;
   return /* @__PURE__ */ jsx30(ScreenState, {
     query: kept,
@@ -10109,23 +10112,50 @@ function placement(resources, draft) {
   const inRow = draft.original !== null && resources.items.some((r) => r.name === draft.original);
   return { alone: !inRow, add: !inRow && draft.original !== null };
 }
-function SectionNotes({ resources, empty }) {
+function SectionNotes({ error, stale, empty }) {
   return /* @__PURE__ */ jsxs26(Fragment4, {
     children: [
-      resources.error === null ? null : /* @__PURE__ */ jsxs26("p", {
+      error === null ? null : /* @__PURE__ */ jsxs26("p", {
         className: "fc2-note",
         "data-tone": "warn",
+        role: stale ? "alert" : undefined,
+        "data-reading-error": "true",
         children: [
           /* @__PURE__ */ jsx34(Glyph, {
             kind: "dia"
           }),
-          ` ${resources.error}`
+          ` ${error}`,
+          stale ? /* @__PURE__ */ jsx34("span", {
+            className: "fc2-help",
+            children: " Showing the last good reading; retrying."
+          }, "s") : null
         ]
       }, "w"),
-      empty ? /* @__PURE__ */ jsx34("p", {
+      empty && error === null ? /* @__PURE__ */ jsx34("p", {
         className: "fc2-help",
         children: "No shared resources are configured."
       }, "none") : null
+    ]
+  });
+}
+var shownReading = (latest, good) => latest.error !== null && good !== null ? good : latest;
+function SectionBody({ shown, stale, draft, alone, saving, form, onEdit }) {
+  return /* @__PURE__ */ jsxs26("div", {
+    className: "fc2-res-body",
+    "data-stale": stale ? "true" : "false",
+    children: [
+      /* @__PURE__ */ jsx34("ul", {
+        className: "fc2-res-rows",
+        children: shown.items.map((r) => draft?.original === r.name ? /* @__PURE__ */ jsx34("li", {
+          className: "fc2-res-row fc2-res-row--edit",
+          children: form(draft)
+        }, r.name) : /* @__PURE__ */ jsx34(ResourceRow, {
+          r,
+          saving,
+          onEdit: () => onEdit(r)
+        }, r.name))
+      }, "rows"),
+      draft !== null && alone ? form(draft) : null
     ]
   });
 }
@@ -10145,8 +10175,11 @@ var AddButton = ({ saving, onAdd }) => /* @__PURE__ */ jsxs26("button", {
 function ResourcesSection({ ctx, resources }) {
   const [draft, setDraft] = useState(null);
   const { write, confirmDrain, busy, bump, error, setError, saving } = useResourcesWrite(ctx);
+  const good = useLastGood(resources);
   if (resources === undefined)
     return null;
+  const shown = shownReading(resources, good);
+  const stale = shown !== resources;
   const open = (d) => {
     bump();
     setDraft(d);
@@ -10176,7 +10209,7 @@ function ResourcesSection({ ctx, resources }) {
   const choice = drainConfirm(busy, saving, () => finish(confirmDrain()), bump);
   const form = (d) => /* @__PURE__ */ jsx34(ResourceForm, {
     d,
-    usage: resources.items.find((r) => r.name === d.original),
+    usage: shown.items.find((r) => r.name === d.original),
     hints: resources,
     onChange: (next) => {
       bump();
@@ -10191,7 +10224,7 @@ function ResourcesSection({ ctx, resources }) {
     onCancel: () => open(null),
     onRemove: () => remove(d)
   }, "form");
-  const where = placement(resources, draft);
+  const where = placement(shown, draft);
   const toggle = () => {
     write({ tab: !resources.tab }, resources.tab ? "Resources tab hidden" : "Resources tab shown");
   };
@@ -10209,25 +10242,18 @@ function ResourcesSection({ ctx, resources }) {
         children: "Hooks that claim a resource take turns for its slots across every Workstream on this host. Only the host owner can change them."
       }, "n"),
       /* @__PURE__ */ jsx34(SectionNotes, {
-        resources,
-        empty: resources.items.length === 0 && draft === null
+        error: resources.error,
+        stale,
+        empty: shown.items.length === 0 && draft === null
       }, "notes"),
-      /* @__PURE__ */ jsxs26("div", {
-        className: "fc2-res-body",
-        children: [
-          /* @__PURE__ */ jsx34("ul", {
-            className: "fc2-res-rows",
-            children: resources.items.map((r) => draft?.original === r.name ? /* @__PURE__ */ jsx34("li", {
-              className: "fc2-res-row fc2-res-row--edit",
-              children: form(draft)
-            }, r.name) : /* @__PURE__ */ jsx34(ResourceRow, {
-              r,
-              saving,
-              onEdit: () => open(draftOf(r.name, r.slots))
-            }, r.name))
-          }, "rows"),
-          draft !== null && where.alone ? form(draft) : null
-        ]
+      /* @__PURE__ */ jsx34(SectionBody, {
+        shown,
+        stale,
+        draft,
+        alone: where.alone,
+        saving,
+        form,
+        onEdit: (r) => open(draftOf(r.name, r.slots))
       }, "body"),
       draft === null && error !== null ? /* @__PURE__ */ jsx34("p", {
         className: "fc2-err",

@@ -103,6 +103,7 @@ describe('Shared resources (owner capacity)', () => {
     expect(normText(resSection(openResources(undefined, { ...RESOURCES, items: [] }).tree()))).toContain('No shared resources are configured.')
     const broken = resSection(openResources(undefined, { ...RESOURCES, items: [], error: 'settings.resources.browser must be a positive integer' }).tree())
     expect(normText(get(broken, hasCls('fc2-note')))).toBe('settings.resources.browser must be a positive integer')
+    expect(normText(broken)).not.toContain('No shared resources are configured')  // an error is never empty capacity
     const { resources: _r, ...older } = POLICY
     answer({ policy: ok(older) })
     expect(find(mountRepos('&section=policy').tree(), byAttr('data-section', 'fc2-pr-h'))).toBeNull()
@@ -258,6 +259,31 @@ describe('Shared resources (owner capacity)', () => {
     expect(m.rests).toEqual([])  // never a stale replacement of the whole list
     tree = refresh(RESOURCES)
     expect([resInput(tree, 'name').props['value'], saveBtn(tree).props['disabled'], find(resForm(tree), byAttr('data-draft-stale', 'true'))]).toEqual(['ports2', false, null])
+  })
+
+  test('a reading carrying its own error keeps the last good list, stale, under that error; saves stay off until it recovers', async () => {
+    const STORE = 'Live slot use is unavailable: resources.db is unreadable: DatabaseError'
+    const m = openResources(server(), { ...RESOURCES, items: [], error: STORE })
+    const refresh = (resources: PolicyResponse['resources']) => { answer({ policy: ok({ ...POLICY, resources }) }); m.render(); return m.render() }
+    const rows = (t: unknown) => findAll(resSection(t), hasCls('fc2-res-row')).map(h => normText(h.node))
+    const note = (t: unknown) => normText(must(find(resSection(t), byAttr('data-reading-error', 'true'))).node)
+    const body = (t: unknown) => get(resSection(t), hasCls('fc2-res-body')).props['data-stale']
+    let tree = m.tree()  // a first reading in error: the error alone, never "none configured" nor a stale list
+    expect([rows(tree), note(tree), body(tree)]).toEqual([[], STORE, 'false'])
+    expect(normText(resSection(tree))).not.toContain('No shared resources are configured')
+    tree = refresh(RESOURCES)
+    expect([rows(tree)[0], find(resSection(tree), byAttr('data-reading-error', 'true')), body(tree)]).toEqual(['browser 0 1 of 1 in use · 2 waiting Edit', null, 'false'])
+    tree = refresh({ ...RESOURCES, items: [], error: STORE })  // the last good usage and queue stay, marked stale
+    expect([rows(tree)[0], note(tree), body(tree)]).toEqual(['browser 0 1 of 1 in use · 2 waiting Edit', `${STORE} Showing the last good reading; retrying.`, 'true'])
+    expect(normText(resSection(tree))).not.toContain('No shared resources are configured')
+    tree = edit(m, 'port')  // a draft opens from the retained row, but never saves over a list it cannot read
+    type(tree, 'name', 'ports')
+    expect([saveBtn(tree).props['disabled'], barHint(tree)]).toEqual([true, 'Saving is off until the resource list loads: a save replaces the whole list.'])
+    await saveResources(m)
+    expect(m.rests).toEqual([])  // no automatic or stale write
+    tree = refresh({ ...RESOURCES, items: RESOURCES.items.filter(r => r.name === 'port') })  // recovery replaces the retained list; the draft stays
+    expect([rows(tree).length, body(tree), find(resSection(tree), byAttr('data-reading-error', 'true')), resInput(tree, 'name').props['value'], saveBtn(tree).props['disabled']]).toEqual([1, 'false', null, 'ports', false])  // port's draft row alone
+    expect(find(resSection(tree), byAttr('data-resource', 'browser'))).toBeNull()
   })
 
   test('a long numbered run collapses to its first slots and the last, in the rows and the form; named slots never do', () => {

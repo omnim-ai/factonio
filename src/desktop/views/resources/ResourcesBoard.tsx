@@ -1,6 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { inspectorHref, pageHref } from '../../api/routes'
-import { useKept, useV2Query } from '../../api/live'
+import { useKept, useLastGood, useV2Query } from '../../api/live'
 import { useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
 import { getResources, parseV2Error, v2Key } from '../../api/v2'
 import { Glyph } from '../../components/Glyph'
@@ -93,9 +93,7 @@ export function ResourcesBoard({ ctx }: { ctx: PluginContext }) {
   }, [client])
   const { query, paused } = useV2Query<ResourcesBoardV2>(ctx, { queryKey: RESOURCES_KEY, queryFn: () => getResources(ctx) }, RESOURCES_POLL_MS)
   const kept = useKept(query)
-  const [good, setGood] = useState<ResourcesBoardV2 | null>(null)
-  const latest = kept.data
-  useEffect(() => { if (latest !== undefined && latest.error === null) setGood(latest) }, [latest])
+  const good = useLastGood(kept.data)
   const refreshError = kept.isError && kept.data !== undefined ? parseV2Error(kept.error).message : null
   return <ScreenState query={kept} paused={paused}>{data => {
     const shown = data.error !== null && good !== null ? good : data

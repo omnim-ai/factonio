@@ -1,5 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { FormEvent, ReactNode } from 'react'
+import { useLastGood } from '../../api/live'
 import { usePendingLocks } from '../../api/locks'
 import { pageHref } from '../../api/routes'
 import { host, useQueryClient, useRef, useState } from '../../api/runtime'
@@ -111,33 +112,59 @@ function staleNote(resources: ResourcesPolicyV2, d: ResourceDraft): string | nul
   return `${d.original} is no longer configured; saving adds it back.`
 }
 
-/**
- * "Shared resources": the owner's host-wide slots (`settings.resources`) with live use, a form that creates or edits
- * one resource (the server validates and stores the whole set), and the owner's Resources tab switch. Absent on an
- * older backend that omits ``resources``.
- */
-/** Where the open draft renders: in its resource's row while the latest list has it, else on its own (a new
- * resource, or one a refresh dropped or an unreadable list hides); Add stays reachable unless a draft sits in a row. */
+/** Where the open draft renders: in its resource's row while the shown list has it, else on its own (a new
+ * resource, or one a refresh dropped); Add stays reachable unless a draft sits in a row. */
 function placement(resources: ResourcesPolicyV2, draft: ResourceDraft | null): { alone: boolean; add: boolean } {
   if (draft === null) return { alone: false, add: true }
   const inRow = draft.original !== null && resources.items.some(r => r.name === draft.original)
   return { alone: !inRow, add: !inRow && draft.original !== null }
 }
 
-function SectionNotes({ resources, empty }: { resources: ResourcesPolicyV2; empty: boolean }) {
+/** The latest reading's error (over the last good list when `stale`), and "none configured" only for an error-free
+ * empty list: an unreadable list is never shown as no capacity. */
+function SectionNotes({ error, stale, empty }: { error: string | null; stale: boolean; empty: boolean }) {
   return <>
-    {resources.error === null ? null : <p key="w" className="fc2-note" data-tone="warn"><Glyph kind="dia" />{` ${resources.error}`}</p>}
-    {empty ? <p key="none" className="fc2-help">{'No shared resources are configured.'}</p> : null}
+    {error === null ? null : <p key="w" className="fc2-note" data-tone="warn" role={stale ? 'alert' : undefined} data-reading-error="true"><Glyph kind="dia" />{` ${error}`}{stale ? <span key="s" className="fc2-help">{' Showing the last good reading; retrying.'}</span> : null}</p>}
+    {empty && error === null ? <p key="none" className="fc2-help">{'No shared resources are configured.'}</p> : null}
   </>
+}
+
+/** The latest reading, or the last good one (`useLastGood`) while the latest carries its own error. */
+const shownReading = (latest: ResourcesPolicyV2, good: ResourcesPolicyV2 | null): ResourcesPolicyV2 =>
+  latest.error !== null && good !== null ? good : latest
+
+interface BodyProps {
+  readonly shown: ResourcesPolicyV2; readonly stale: boolean; readonly draft: ResourceDraft | null; readonly alone: boolean
+  readonly saving: boolean; readonly form: (d: ResourceDraft) => ReactNode; readonly onEdit: (r: SharedResourceV2) => void
+}
+
+/** The shown list's rows (the open draft in its own row) and a draft that has no row; `stale` marks a retained list. */
+function SectionBody({ shown, stale, draft, alone, saving, form, onEdit }: BodyProps) {
+  return <div className="fc2-res-body" data-stale={stale ? 'true' : 'false'}>
+    <ul key="rows" className="fc2-res-rows">{shown.items.map(r => (draft?.original === r.name
+      ? <li key={r.name} className="fc2-res-row fc2-res-row--edit">{form(draft)}</li>
+      : <ResourceRow key={r.name} r={r} saving={saving} onEdit={() => onEdit(r)} />))}</ul>
+    {draft !== null && alone ? form(draft) : null}
+  </div>
 }
 
 const AddButton = ({ saving, onAdd }: { saving: boolean; onAdd: () => void }) =>
   <button type="button" className="fc2-btn fc2-btn--sm fc2-res-add" data-action="add-resource" disabled={saving} onClick={onAdd}><Glyph kind="plus" />{' Add resource'}</button>
 
+/**
+ * "Shared resources": the owner's host-wide slots (`settings.resources`) with live use, a form that creates or edits
+ * one resource (the server validates and stores the whole set), and the owner's Resources tab switch. Absent on an
+ * older backend that omits ``resources``. A reading carrying its own `error` (no items) keeps the last good list on
+ * show, marked stale, under that error (`useLastGood`); saves stay off until a readable list arrives, and every write
+ * is built from the latest reading, never the retained one.
+ */
 export function ResourcesSection({ ctx, resources }: { ctx: PluginContext; resources: ResourcesPolicyV2 | undefined }) {
   const [draft, setDraft] = useState<ResourceDraft | null>(null)
   const { write, confirmDrain, busy, bump, error, setError, saving } = useResourcesWrite(ctx)
+  const good = useLastGood(resources)
   if (resources === undefined) return null
+  const shown = shownReading(resources, good)
+  const stale = shown !== resources
   const open = (d: ResourceDraft | null) => { bump(); setDraft(d) }
   /** Close the draft once its write succeeded (`write` / `confirmDrain` answer false when a newer draft replaced it). */
   const finish = (pending: Promise<boolean>) => { void pending.then(ok => { if (ok) open(null) }) }
@@ -153,19 +180,14 @@ export function ResourcesSection({ ctx, resources }: { ctx: PluginContext; resou
   }
   const remove = (d: ResourceDraft) => { if (blocked === null) finish(write({ resources: othersOf(resources, d) }, `Removed ${d.original ?? ''}`)) }
   const choice = drainConfirm(busy, saving, () => finish(confirmDrain()), bump)
-  const form = (d: ResourceDraft): ReactNode => <ResourceForm key="form" d={d} usage={resources.items.find(r => r.name === d.original)} hints={resources} onChange={next => { bump(); setDraft(next) }} error={error} saving={saving}
+  const form = (d: ResourceDraft): ReactNode => <ResourceForm key="form" d={d} usage={shown.items.find(r => r.name === d.original)} hints={resources} onChange={next => { bump(); setDraft(next) }} error={error} saving={saving}
     busy={choice} note={staleNote(resources, d)} blocked={blocked} onSubmit={e => save(e, d)} onCancel={() => open(null)} onRemove={() => remove(d)} />
-  const where = placement(resources, draft)
+  const where = placement(shown, draft)
   const toggle = () => { void write({ tab: !resources.tab }, resources.tab ? 'Resources tab hidden' : 'Resources tab shown') }
   return <Section id="fc2-pr-h" title="Shared resources" aside={<TabSwitch on={resources.tab} saving={saving} onToggle={toggle} />}>
     <p key="n" className="fc2-help">{'Hooks that claim a resource take turns for its slots across every Workstream on this host. Only the host owner can change them.'}</p>
-    <SectionNotes key="notes" resources={resources} empty={resources.items.length === 0 && draft === null} />
-    <div key="body" className="fc2-res-body">
-    <ul key="rows" className="fc2-res-rows">{resources.items.map(r => (draft?.original === r.name
-      ? <li key={r.name} className="fc2-res-row fc2-res-row--edit">{form(draft)}</li>
-      : <ResourceRow key={r.name} r={r} saving={saving} onEdit={() => open(draftOf(r.name, r.slots))} />))}</ul>
-    {draft !== null && where.alone ? form(draft) : null}
-    </div>
+    <SectionNotes key="notes" error={resources.error} stale={stale} empty={shown.items.length === 0 && draft === null} />
+    <SectionBody key="body" shown={shown} stale={stale} draft={draft} alone={where.alone} saving={saving} form={form} onEdit={r => open(draftOf(r.name, r.slots))} />
     {draft === null && error !== null ? <p key="e" className="fc2-err" role="alert">{error.message}</p> : null}
     {where.add ? <AddButton key="add" saving={saving} onAdd={() => open(newDraft())} /> : null}
   </Section>

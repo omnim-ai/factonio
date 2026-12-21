@@ -269,3 +269,13 @@ export function useKept<T>(query: UseQueryResult<T>): UseQueryResult<T> {
   useEffect(() => { if (data !== undefined) setLast({ data, at }) }, [data, at])
   return data !== undefined || last === null ? query : { ...query, data: last.data, dataUpdatedAt: last.at }
 }
+
+/**
+ * `reading` while it carries no `error`, else the last error-free reading (`null` before any): a successful response
+ * whose own `error` stands in for its content (empty items) never replaces what the surface last showed.
+ */
+export function useLastGood<T extends { readonly error: string | null }>(reading: T | undefined): T | null {
+  const [good, setGood] = useState<T | null>(null)
+  useEffect(() => { if (reading !== undefined && reading.error === null) setGood(reading) }, [reading])
+  return reading !== undefined && reading.error === null ? reading : good
+}
