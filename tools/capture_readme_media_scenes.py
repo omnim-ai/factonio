@@ -610,7 +610,8 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       if (route === '/status') return {{ ok: true, repos_count: 1, counts: {{}}, models: {{}}, cross_model_warning: null, api_version: 1,
         capabilities: ['v2_events', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_workstreams'],
         attention: {{ need_you_count: needs.length, running_count: runningOf(current), audit_count: 0,
-          preview: needs.map(i => ({{ kind: i.kind, title: i.title }})), outside_need_you_count: null, maintenance_count: 0 }},
+          preview: needs.map(i => ({{ kind: i.kind, title: i.title }})), outside_need_you_count: null, maintenance_count: 0,
+          decision_count: 0, decision_deferred_count: 0 }},
         decision_support: Object.fromEntries(['desktop', 'dashboard', 'cli', 'mobile'].map(s => [s, {{ state: 'unavailable',
           reason: 'Missing a Hermes host with a known version.', owner_input: false, review: false, edit_in_place: false,
           driver: false }}])) }};

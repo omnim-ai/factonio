@@ -45,6 +45,7 @@ export const V2_CAPABILITIES = [
 ];
 export const V2_ATTENTION = {
   need_you_count: 4, running_count: 3, audit_count: 1, outside_need_you_count: null, maintenance_count: 0,
+  decision_count: 0, decision_deferred_count: 0,
   preview: [{ kind: 'land_change', title: 'PR #352 is ready to land' }, { kind: 'reply_blocked', title: 'Choose where the sidebar keeps open units' },
     { kind: 'approve_design', title: 'Quota badge design' }, { kind: 'approve_harness', title: 'Harness commands changed in omnim-ai/factonio' }],
 };
@@ -505,7 +506,8 @@ const railSettledGate = (head) => ({ state: 'pass', method: 'squash', head_sha: 
 export const railInbox = (scope, items, outside = 0) => {
   const need = items.filter(i => i.needs_you);
   return { scope, version: `ri-${items.length}`, items, summary: { need_you_count: need.length, running_count: 0, audit_count: 0, preview: need.slice(0, 5).map(i => ({ kind: i.kind, title: i.title })),
-    outside_need_you_count: scope === 'session' ? outside : null, maintenance_count: items.filter(i => i.lane === 'maintenance').length } };
+    outside_need_you_count: scope === 'session' ? outside : null, maintenance_count: items.filter(i => i.lane === 'maintenance').length,
+    decision_count: 0, decision_deferred_count: 0 } };
 };
 /** A session payload read at `scope`: itself for `session`, else the same payload marked with that scope. */
 const rescoped = (payload) => (scope) => (scope === 'session' ? payload : { ...payload, scope });
