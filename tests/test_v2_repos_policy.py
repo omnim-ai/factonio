@@ -858,13 +858,17 @@ HINTS = ("Up to 64 letters, digits and _, starting with a letter. Names may not 
 
 
 def break_resource_store(kind: str) -> None:
-    """Make `resources.db` exist yet be unusable: ``corrupt`` bytes, a ``directory``, an ``unreadable`` file or a
-    ``symlink`` (to a readable store)."""
-    from factonio.harness.runtime_parts.resource_store import resources_db_path
+    """Make `resources.db` exist yet be unusable: ``corrupt`` bytes, a ``directory``, an ``unreadable`` file, a
+    ``symlink`` (to a readable store), a set-up store that lost its slots table (``no_slots_table``) or one a
+    ``newer_version`` wrote."""
+    from factonio.harness.runtime_parts.resource_store import SCHEMA_VERSION, _connect, resources_db_path
 
     path = resources_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    if kind == "directory":
+    if kind in ("no_slots_table", "newer_version"):
+        with closing(_connect()) as conn:
+            conn.execute("DROP TABLE slots" if kind == "no_slots_table" else f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    elif kind == "directory":
         path.mkdir()
     elif kind == "symlink":
         sqlite3.connect(path.parent / "real.db").close()
@@ -875,7 +879,7 @@ def break_resource_store(kind: str) -> None:
             path.chmod(0)
 
 
-STORE_BREAKS = ("corrupt", "directory", "unreadable", "symlink")
+STORE_BREAKS = ("corrupt", "directory", "unreadable", "symlink", "no_slots_table", "newer_version")
 
 
 def resource_store_rows() -> list[dict[str, Any]]:
@@ -1155,9 +1159,44 @@ class TestSharedResources(unittest.TestCase):
                 with self.assertRaises(ResourceStoreError):
                     Reservation({"browser": 1}, "e2e", "web")
                 self.assertEqual(list((plugin_dir() / "resource-holds").glob("*.lock")), [])  # a failed claim leaves none
-        with _home() as (home, client, _):  # only an absent store is idle
+        for blank in (False, True):  # only an absent store, or one created but not set up yet, is idle
+            with self.subTest(blank=blank), _home() as (home, client, _):
+                _write_settings(home, {"resources": {"browser": 1}})
+                if blank:
+                    plugin_dir().mkdir(parents=True, exist_ok=True)
+                    (plugin_dir() / "resources.db").write_bytes(b"")
+                self.assertEqual(client.get(f"{API}/v2/resources").json()["items"][0]["slots"],
+                                 [{"label": "0", "holder": None}])
+                self.assertIsNone(client.get(f"{API}/v2/policy").json()["resources"]["error"])
+
+    def test_a_store_that_loses_its_slots_table_under_a_live_holder_is_unavailable_not_idle(self):
+        from factonio.harness.runtime_parts.resource_store import (ResourceStoreError, Reservation, live_rows,
+                                                                   resources_db_path)
+
+        with _home() as (home, client, _):
             _write_settings(home, {"resources": {"browser": 1}})
-            self.assertEqual(client.get(f"{API}/v2/resources").json()["items"][0]["slots"], [{"label": "0", "holder": None}])
+            held = self._hold({"browser": 1}, {"browser": ("0",)})
+            try:
+                slot = client.get(f"{API}/v2/resources").json()["items"][0]["slots"][0]
+                self.assertEqual((slot["label"], slot["holder"]["hook"]), ("0", "e2e"))  # healthy control
+                with closing(sqlite3.connect(resources_db_path())) as conn, conn:
+                    conn.execute("DROP TABLE slots")
+                    self.assertEqual(conn.execute("SELECT count(*) FROM requests WHERE acquired_at IS NOT NULL")
+                                     .fetchone()[0], 1)  # the acquired request and its lock remain
+                res = client.get(f"{API}/v2/resources")
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                policy = client.get(f"{API}/v2/policy").json()["resources"]
+                self.assertEqual((policy["items"], "unavailable" in policy["error"]), ([], True))
+                with self.assertRaises(ResourceStoreError):
+                    live_rows()
+                with self.assertRaises(ResourceStoreError):  # no second grant of the held label
+                    Reservation({"browser": 1}, "other", "web")
+                before = (home / "config.yaml").read_bytes()
+                res = self._put(client, {"resources": {"browser": 2}, "confirmed": True})
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                self.assertEqual((home / "config.yaml").read_bytes(), before)
+            finally:
+                held.close()
 
     def test_labels_and_names_are_exact_identities_through_every_read_and_write(self):
         longest, name = "a" * 64, "Port_" + "p" * 59

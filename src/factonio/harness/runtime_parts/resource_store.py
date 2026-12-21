@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 
 from ...config.config import PLUGIN_ID, get_root_hermes_home_path, resolve_host_resources
 from ...foundation.git_cli import inherit_descriptors
-from ...foundation.sqlite_tx import immediate_transaction
+from ...foundation.sqlite_tx import immediate_transaction, read_snapshot
 from . import resource_slots as core
 from .host_lock import HostLockGate
 
@@ -60,6 +60,10 @@ SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS slots (resource TEXT NOT NULL, label TEXT NOT NULL, request_id INTEGER NOT NULL, "
     "PRIMARY KEY (resource, label))",
 )
+# The columns this version reads and writes: a store at SCHEMA_VERSION lacking any of them is broken, never empty.
+_COLUMNS = {"requests": {"id", "hold", "resource", "needed", "card_id", "hook", "repo", "queued_at", "acquired_at",
+                         "within", "lock_wait"},
+            "slots": {"resource", "label", "request_id"}}
 _ROWS_SQL = "SELECT r.*, s.label FROM requests r LEFT JOIN slots s ON s.request_id = r.id ORDER BY r.id, s.label"
 
 
@@ -145,7 +149,8 @@ def _store_exists(path: Path) -> bool:
 
 def _connect() -> sqlite3.Connection:
     """Writable connection to the private (``0600``) store, its tables set up (an earlier pre-release layout
-    replaced) in one ``BEGIN IMMEDIATE`` transaction, so racing first writers simply wait for each other."""
+    replaced, a newer one refused) in one ``BEGIN IMMEDIATE`` transaction, so racing first writers simply wait for
+    each other."""
     path = resources_db_path()
     conn: Optional[sqlite3.Connection] = None
     try:
@@ -156,15 +161,20 @@ def _connect() -> sqlite3.Connection:
         conn.row_factory = sqlite3.Row
         if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             with immediate_transaction(conn):
-                if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version > SCHEMA_VERSION:  # a newer runner's store: its holds are not this version's to drop
+                    raise ResourceStoreError(f"{DB_NAME} is unusable: schema version {version} is newer")
+                if version != SCHEMA_VERSION:
                     conn.execute("DROP TABLE IF EXISTS slots")
                     conn.execute("DROP TABLE IF EXISTS requests")
                     for statement in SCHEMA_SQL:
                         conn.execute(statement)
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, ResourceStoreError) as exc:
         if conn is not None:
             conn.close()
+        if isinstance(exc, ResourceStoreError):
+            raise
         raise ResourceStoreError(f"{DB_NAME} is unavailable: {type(exc).__name__}") from exc
     return conn
 
@@ -175,6 +185,9 @@ def _write() -> Iterator[sqlite3.Connection]:
     with closing(_connect()) as conn:
         try:
             with immediate_transaction(conn):
+                problem = _schema_state(conn)
+                if problem is not None:
+                    raise ResourceStoreError(f"{DB_NAME} is unusable: {problem}")
                 _reap(conn)
                 yield conn
         except sqlite3.Error as exc:
@@ -214,19 +227,41 @@ def _rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(r) for r in conn.execute(_ROWS_SQL).fetchall()]
 
 
+def _schema_state(conn: sqlite3.Connection) -> Optional[str]:
+    """Inside a read transaction: ``None`` for this version's complete layout, ``"blank"`` for a store `_connect`
+    created but has not set up yet (no version, no table: it can hold no rows), else what is wrong with it."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    columns: dict[str, set[str]] = {}
+    for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+        columns[str(table)] = {str(c[0]) for c in conn.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+    if version == 0 and not columns:
+        return "blank"
+    if version != SCHEMA_VERSION:
+        return f"schema version {version} is not {SCHEMA_VERSION}"
+    for table, needed in _COLUMNS.items():
+        if not needed <= columns.get(table, set()):
+            return f"the {table} table is missing or incomplete"
+    return None
+
+
 def live_rows() -> list[dict[str, Any]]:
-    """Read-only snapshot of every live hold's rows (`mode=ro`, nothing written); ``[]`` only for an absent store and
-    `ResourceStoreError` for an unusable or unreadable one (never an idle reading of a broken store)."""
+    """Read-only snapshot of every live hold's rows (`mode=ro`, nothing written, schema and rows read in one
+    transaction); ``[]`` only for an absent or never set up store and `ResourceStoreError` for an unusable,
+    unreadable, incomplete or incompatible one (never an idle reading of a broken store)."""
     path = resources_db_path()
     if not _store_exists(path):
         return []
     try:
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True,
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None,
                                      timeout=BUSY_TIMEOUT_MS / 1000)) as conn:
             conn.row_factory = sqlite3.Row
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'slots'").fetchone() is None:
-                return []  # a store still being set up (or rebuilt) has no holds yet: none is created before its tables
-            rows = _rows(conn)
+            with read_snapshot(conn):
+                problem = _schema_state(conn)
+                if problem == "blank":
+                    return []
+                if problem is not None:
+                    raise ResourceStoreError(f"{DB_NAME} is unusable: {problem}")
+                rows = _rows(conn)
     except sqlite3.Error as exc:
         raise ResourceStoreError(f"{DB_NAME} is unreadable: {type(exc).__name__}") from exc
     ended = {h for h in {r["hold"] for r in rows} if _job_ended(h)}
