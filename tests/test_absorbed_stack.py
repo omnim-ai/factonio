@@ -935,7 +935,7 @@ class TestMixedStack(_Case):
             detail = stack.detail()
             self.assertEqual((detail["status"], detail["done_units"]), ("waiting", 2))
             with stack.patched():
-                restacked = restack_stack(REPO, parent_pr=5, dry_run=True, workstream=WS)
+                restacked = restack_stack(REPO, parent_pr=5, push=False, retarget=False, workstream=WS)
             self.assertEqual([r["pr_number"] for r in restacked["results"]], [8])  # only the open child
             self.assertEqual((len(_merged_rows(7)), stack.detail()["done_units"]), (1, 2))  # counted once
 
