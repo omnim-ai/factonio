@@ -13,9 +13,10 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
 
-from ..foundation.vocabulary import normalize_card_phase
+from ..foundation.vocabulary import normalize_card_phase, ts_seconds as ts_seconds
 
 Card = Mapping[str, Any]
+BUILTIN_CHECKS: tuple[str, ...] = ("verify-code", "verify-behavior")
 PRIOR_SOURCES_LABEL = "- Prior finding sources:"
 _SOURCE_RE = re.compile(r"`([td]_[A-Za-z0-9_]+#[1-9][0-9]*)`=(?:`([0-9]+)`|none)@(?:`([0-9a-f]+)`|none)")
 
@@ -49,6 +50,41 @@ def _is_build(card: Card) -> bool:
         return normalize_card_phase(card.get("phase")) == "build"
     except ValueError:
         return False
+
+
+def _phase(card: Card) -> Any:
+    """``card["phase"]`` folded onto its canonical key (the raw value when it is no phase)."""
+    try:
+        return normalize_card_phase(card.get("phase"))
+    except ValueError:
+        return card.get("phase")
+
+
+def superseded_ids(rnd: Sequence[Card]) -> frozenset[str]:
+    """Ids of the round's non-Panel built-in check Cards replaced by a later non-Panel Card of the same check in the
+    same round (``rnd`` in `unit_rounds` order); Panel lanes never replace or are replaced."""
+    later: set[str] = set()
+    out: set[str] = set()
+    for card in reversed(rnd):
+        phase = _phase(card)
+        if phase in BUILTIN_CHECKS and not card.get("panel_id"):
+            if phase in later:
+                out.add(str(card.get("id")))
+            later.add(str(phase))
+    return frozenset(out)
+
+
+def active_checks(rnd: Sequence[Card]) -> tuple[Card, ...]:
+    """The round's governing check Cards: of each built-in check its newest Card, with every lane of its Panel when
+    it is a Panel lane, and every other non-Build Card. A replaced Card or an earlier Panel's lane never governs."""
+    newest = {_phase(c): c for c in rnd if _phase(c) in BUILTIN_CHECKS}
+    out = []
+    for card in rnd:
+        top = newest.get(_phase(card))
+        if _phase(card) != "build" and (top is None or card is top or (
+                bool(top.get("panel_id")) and card.get("panel_id") == top.get("panel_id"))):
+            out.append(card)
+    return tuple(out)
 
 
 def _round_index(card: Card, round_of: Mapping[str, int], builds: Sequence[Card]) -> int:

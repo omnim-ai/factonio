@@ -20,10 +20,12 @@ from ..config.config import (
     list_repos,
     load_settings,
     resolve_default_max_retries,
+    resolve_repo_max_retries,
     resolve_initial_progress_minutes,
     resolve_phase_model,
     resolve_stale_heartbeat_minutes,
 )
+from ..foundation.kanban_links import load_card_parents
 from ..foundation.store_kanban import (
     open_kanban_ro,
     query_workstream_cards,
@@ -33,6 +35,8 @@ from ..foundation.store_kanban import (
 )
 from ..summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
 from ..verification.panel import classify_phase, parse_unit_slug, summarize_unit_retries
+from ..trail import receipt_rows_from_trail, workstream_repos_from_trail
+from ..metrics.card_repos import resolve_card_repo
 from ..foundation.vocabulary import scrub_public
 from ..metrics.card_activity import (
     batched_card_activity,
@@ -219,17 +223,23 @@ def _triage_ambiguous_stall(
     return verdict
 
 
-def _retry_cap_reason(failures: int, unit_retries: Optional[int], limit: Optional[int]) -> Optional[str]:
-    """Why a blocked card hit its Retry limit (consecutive failures or its Unit's unified retries), else None.
+UnitBudget = tuple[int, Optional[int]]  # (the Unit's charged Retries, its Repository's effective max_retries)
+
+
+def _retry_cap_reason(failures: int, unit: Optional[UnitBudget], limit: Optional[int]) -> Optional[str]:
+    """Why a blocked card hit its Retry limit, else None: a Unit-stamped Build whose Unit budget was read only by its
+    Unit's charged Retries against its Repository's limit (its failure counter never reports Unit exhaustion), any
+    other card by its consecutive failures against ``limit``.
 
     An unknown limit (invalid or unreadable config) fails closed: any failure or retry escalates.
     """
     used = f"{failures} consecutive failures"
-    if unit_retries is not None:
-        used += f", {unit_retries} Unit retries"
+    if unit is not None:
+        used += f", {unit[0]} Unit retries"
+        limit = unit[1]
     if limit is None:
-        return f"Blocked after {used} (Retry limit unknown)" if failures or unit_retries else None
-    if failures >= limit or (unit_retries or 0) >= limit:
+        return f"Blocked after {used} (Retry limit unknown)" if failures or (unit and unit[0]) else None
+    if (unit[0] if unit is not None else failures) >= limit:
         return f"Blocked after {used} (cap {limit})"
     return None
 
@@ -242,7 +252,7 @@ def _blocked_finding(
     now_ts: float,
     blocked_s: int,
     max_retries: Optional[int],
-    unit_retries: Optional[int] = None,
+    unit_retries: Optional[UnitBudget] = None,
 ) -> Optional[dict[str, Any]]:
     cap = _retry_cap_reason(int(task.get("consecutive_failures") or 0), unit_retries, max_retries)
     if cap is not None:
@@ -284,7 +294,8 @@ def scan_stuck_cards(
     post-start side effect within ``initial_progress_minutes``; ``<= 0`` disables it). Ambiguous
     stalls are optionally triaged by the ``factonio_watchdog`` model through ``llm`` (``ctx.llm``, else the
     bound plugin LLM; a ``PluginLlmTrustError`` or missing LLM falls back deterministically). Blocked cards hit ``max_retries`` (``None``
-    = unknown, fail closed) on ``consecutive_failures`` or, for Unit-stamped Build cards, their Unit's unified retries.
+    = unknown, fail closed) on ``consecutive_failures`` or, for Unit-stamped Build cards, their Unit's charged retries
+    against their Repository's limit (`_blocked_unit_retries`).
     ``triage_cooldowns`` is mutated in place so callers can persist it between ticks. ``triage=False`` skips model
     triage entirely (no model call, no cooldown update) and returns the deterministic findings.
     """
@@ -309,7 +320,7 @@ def scan_stuck_cards(
     try:
         with closing(conn):
             rows, activity = _load_watched_cards(conn, assignee)
-            opts["unit_retries"] = _blocked_unit_retries(db_path, rows, assignee)
+            opts["unit_retries"] = _blocked_unit_retries(db_path, conn, rows, assignee, opts["max_retries"])
             for row in rows:
                 _evaluate_card(dict(row), activity, opts, findings, ambiguous)
     except sqlite3.Error as exc:
@@ -342,18 +353,35 @@ def _blocked_unit_targets(rows: list[Any]) -> dict[str, list[tuple[Any, str]]]:
     return out
 
 
-def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict[Any, int]:
-    """Unified Unit retries (``task_runs`` + repeat Build cards) per blocked Unit-stamped Build card, read-only.
-
-    A workstream whose cards cannot be read contributes nothing (``consecutive_failures`` still applies).
-    """
-    out: dict[Any, int] = {}
-    for workstream, targets in _blocked_unit_targets(rows).items():
+def _blocked_unit_retries(db_path: Path, conn: sqlite3.Connection, rows: list[Any], assignee: str,
+                          max_retries: Optional[int]) -> dict[Any, UnitBudget]:
+    """Each blocked Unit-stamped Build card's `UnitBudget`, read-only: its Unit's charged Retries
+    (`summarize_unit_retries` over the Workstream's Cards, Kanban parents and Mechanical Verification receipts, as
+    the Build guard reads them) and the effective ``max_retries`` of the Workstream's registered Repository
+    (`resolve_card_repo`; an invalid one or an unreadable registry: ``None``, unknown), else the scan's
+    ``max_retries``. A Workstream whose Cards or receipts cannot be read contributes nothing (``consecutive_failures``
+    still applies)."""
+    targets = _blocked_unit_targets(rows)
+    receipts = receipt_rows_from_trail(list(targets)) if targets else {}
+    trail_repos = workstream_repos_from_trail(list(targets)) if targets else {}
+    try:
+        repos: Optional[Any] = list_repos()
+        default_max = resolve_default_max_retries()
+    except (OSError, ValueError, TypeError):
+        repos = default_max = None
+    out: dict[Any, UnitBudget] = {}
+    for workstream, wanted in targets.items():
         status, tasks, runs = query_workstream_cards(db_path, workstream=workstream, assignee=assignee)
-        by_unit = summarize_unit_retries(tasks, runs)["by_unit"] if status == "ok" else {}
-        for task_id, unit in targets:
+        if status != "ok" or receipts is None or workstream not in receipts:
+            continue
+        parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True) if tasks else {}
+        linked = [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
+        by_unit = summarize_unit_retries(linked, runs, receipts=receipts[workstream])["by_unit"]
+        repo = resolve_card_repo(workstream, tasks, trail_repos.get(workstream), repos) if isinstance(repos, dict) else {}
+        limit = max_retries if repo is None else resolve_repo_max_retries(repo, default_max=default_max) if repo else None
+        for task_id, unit in wanted:
             if unit in by_unit:
-                out[task_id] = by_unit[unit]["retries"]
+                out[task_id] = (by_unit[unit]["retries"], limit)
     return out
 
 

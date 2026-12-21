@@ -459,9 +459,9 @@ class TestCaptureAndMetrics(unittest.TestCase):
             for key in ("range", "workstream", "totals", "phases", "verification", "rework", "escapes",
                         "verification_panels", "trail", "history"):
                 self.assertIn(key, m)
-            self.assertEqual(m["rework"]["cards_with_rework"], 1)
+            self.assertEqual(m["rework"]["cards_with_rework"], 0)  # a rerun of one Build Card is no Retry
             self.assertEqual(m["rework"]["avg_runs_per_build_card"], 1.5)
-            self.assertEqual(m["rework"]["first_pass_rate"], 0.5)
+            self.assertEqual(m["rework"]["first_pass_rate"], 1.0)
 
     def test_capture_snapshot_survives_kanban_db_reset(self):
         from factonio import trail
@@ -475,7 +475,7 @@ class TestCaptureAndMetrics(unittest.TestCase):
             self.assertEqual(
                 (snap["workstreams_total"], snap["cards_total"], snap["code_pass"], snap["behavior_pass"]), (3, 6, 1, 1)
             )
-            self.assertEqual((snap["rework_cards"], snap["first_pass_rate"], snap["escape_count"]), (1, 0.5, 1))
+            self.assertEqual((snap["rework_cards"], snap["first_pass_rate"], snap["escape_count"]), (0, 1.0, 1))
             self.assertEqual(snap["median_define_s"], 120.0)
             self.assertEqual((snap["workstream"], snap["range_key"]), ("acme-api-i1", "all"))
             self.assertEqual(snap["payload"]["metrics"]["totals"]["cards"], 6)
@@ -757,8 +757,8 @@ class TestHistoryApiAndCli(unittest.TestCase):
                         "verification_panels", "trail"):
                 self.assertIn(key, m)
             self.assertEqual(m["totals"]["workstreams"], 3)
-            self.assertEqual(m["rework"]["cards_with_rework"], 1)
-            self.assertEqual(m["rework"]["first_pass_rate"], 0.5)
+            self.assertEqual(m["rework"]["cards_with_rework"], 0)  # a rerun of one Build Card is no Retry
+            self.assertEqual(m["rework"]["first_pass_rate"], 1.0)
             self.assertEqual(m["history"], {"snapshot_count": 4, "latest_ts": seeded[3]["ts"]})
             self.assertEqual(client.get("/api/plugins/factonio/metrics?workstream=t2").json()["history"]["snapshot_count"], 1)
             self.assertEqual(client.get("/api/plugins/factonio/trail").status_code, 200)
@@ -781,7 +781,7 @@ class TestHistoryApiAndCli(unittest.TestCase):
             code, out, _ = run("metrics")
             self.assertEqual(code, 0)
             self.assertIn("Factonio metrics (range=30d)", out)
-            self.assertIn("first_pass_rate=50.0%", out)
+            self.assertIn("first_pass_rate=100.0%", out)
             self.assertIn("History: 0 snapshot(s)", out)
 
             code, out, _ = run("metrics", "--snapshot", "--repo", "acme/api", "--workstream", "acme-api-i1", "--json")
@@ -1210,7 +1210,7 @@ SEAMS = {
     "get_root_hermes_home_path", "list_arena_summaries", "workstream_modes_from_trail",
     "workstream_repos_from_trail", "merged_prs_from_trail", "mechanical_verify_from_trail", "governing_decisions_from_trail",
     "published_changes_from_trail", "read_live_check_progress", "_open_ro", "_table_columns", "logger", "read_summary_details",
-    "read_gate_snapshots_for_targets",
+    "read_gate_snapshots_for_targets", "receipt_rows_from_trail",
 }
 OWNED = {
     "kpi": ("RANGE_SECONDS", "capture_metrics_snapshot", "card_expected_head", "compute_metrics",
@@ -1227,7 +1227,7 @@ LEGACY_REEXPORTS = {
               "merged_prs_from_trail", "governing_decisions_from_trail", "published_changes_from_trail",
               "query_decisions", "query_decisions_by_name", "read_gate_snapshots_for_targets", "read_live_check_progress",
               "record_metric_snapshot", "summarize_metric_snapshots",
-              "summarize_trail", "workstream_modes_from_trail", "workstream_repos_from_trail"),
+              "summarize_trail", "workstream_modes_from_trail", "workstream_repos_from_trail", "receipt_rows_from_trail"),
     "foundation.validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_workstream_dirname"),
     "verification.panel": ("BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts", "card_targets",
                      "card_verdict", "classify_phase", "expected_panel_lane_ids", "extract_local_target",

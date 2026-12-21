@@ -113,6 +113,21 @@ def _repo_needles(cards_newest_first: Sequence[Mapping[str, Any]], trail_repo: O
     yield trail_repo
 
 
+def resolve_card_repo(workstream: str, cards_for_workstream: Sequence[Mapping[str, Any]], trail_repo: Optional[str],
+                      repos: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """The workstream's registered repo entry: the newest card whose PR / local target or ``- Repository:`` stamp
+    names a registered repo, else the trail slug, else the workstream prefix; ``None`` when none resolves."""
+    card_infos = (
+        _registered_repo(needle, repos) for card in cards_for_workstream for needle in (_card_repo(card), _body_repo(card))
+    )
+    # Not `_repo_needles`: an empty (falsy) card-matched entry must still fall through to the trail slug.
+    return (
+        next((i for i in card_infos if i is not None), None)
+        or _registered_repo(trail_repo, repos)
+        or _workstream_prefix_repo(workstream.lower(), repos)
+    )
+
+
 def resolve_card_max_retries(
     workstream: str,
     cards_for_workstream: Sequence[Mapping[str, Any]],
@@ -120,21 +135,12 @@ def resolve_card_max_retries(
     repos: Mapping[str, Any],
     default_max: Any,
 ) -> Optional[int]:
-    """Retry budget of the workstream's registered repo: the newest card whose PR / local target or
-    ``- Repository:`` stamp names a registered repo, else the trail slug, else the workstream prefix.
+    """Retry budget of the workstream's registered repo (`resolve_card_repo`).
 
     ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
     (``default_max`` is already ``None`` when config.yaml is corrupt or unreadable).
     """
-    card_infos = (
-        _registered_repo(needle, repos) for card in cards_for_workstream for needle in (_card_repo(card), _body_repo(card))
-    )
-    # Not `_repo_needles`: an empty (falsy) card-matched entry must still fall through to the trail slug.
-    info = (
-        next((i for i in card_infos if i is not None), None)
-        or _registered_repo(trail_repo, repos)
-        or _workstream_prefix_repo(workstream.lower(), repos)
-    )
+    info = resolve_card_repo(workstream, cards_for_workstream, trail_repo, repos)
     if info is None:
         return None
     # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.

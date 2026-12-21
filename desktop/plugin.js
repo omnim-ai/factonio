@@ -18622,29 +18622,9 @@ function RetryLine({ unit, detail }) {
     });
   if (s === null)
     return null;
-  const n = s.rounds.length > 0 ? s.rounds.length : 1;
-  if (s.used > 0)
-    return /* @__PURE__ */ jsx68(Retries, {
-      s,
-      n
-    });
-  if (s.reruns === 0)
-    return null;
-  return /* @__PURE__ */ jsx68("p", {
-    className: "fc2-rt",
-    "data-count": "reruns",
-    children: /* @__PURE__ */ jsxs60("span", {
-      children: [
-        "Round ",
-        /* @__PURE__ */ jsx68("b", {
-          children: String(n)
-        }, "n"),
-        " · Reruns ",
-        /* @__PURE__ */ jsx68("b", {
-          children: String(s.reruns)
-        }, "k")
-      ]
-    })
+  return /* @__PURE__ */ jsx68(Retries, {
+    s,
+    n: s.rounds.length > 0 ? s.rounds.length : 1
   });
 }
 

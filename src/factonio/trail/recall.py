@@ -14,8 +14,10 @@ from typing import Any, Iterable, Mapping, Optional, Union
 
 from ..foundation.validators import normalize_repo
 from ..foundation.vocabulary import RECALL_CATEGORIES, has_holdout_reference, redact_holdout_text
-from .audit import phase_family
-from .store import facade, resolve_db_path, resolve_repo_slug, row_to_dict, row_workstream, workstream_column
+from .audit import active_receipt_rows, phase_family
+from .store import (
+    facade, query_trail_ro, resolve_db_path, resolve_repo_slug, row_to_dict, row_workstream, workstream_column,
+)
 
 RECALL_DEFAULT_LIMIT = 12
 RECALL_MAX_LIMIT = 100
@@ -371,3 +373,29 @@ def recall_decisions(
         "query_terms": terms,
         "filters": filters,
     }
+
+
+def receipt_rows_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None,
+                            conn: Optional[sqlite3.Connection] = None) -> Optional[dict[str, list[dict[str, Any]]]]:
+    """Each workstream's active Mechanical Verification rows (`row_to_dict`), oldest first: the Retry round charges'
+    receipt evidence (`verification.panel.unit_round_charges`). ``None`` when `trail.db` exists but is unreadable
+    (unknown, never empty); an absent store has none. Strictly read-only."""
+    path, workstreams = resolve_db_path(db_path), list(workstreams)
+    if conn is None:
+        if not path.is_file():
+            return {str(t): [] for t in workstreams}
+        try:  # budget-aware like every query path: a held lock under `best_effort` gives up fast
+            with closing(query_trail_ro(path)) as own:
+                return receipt_rows_from_trail(workstreams, db_path=path, conn=own)
+        except (sqlite3.Error, OSError):
+            return None
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone():
+        return {str(t): [] for t in workstreams}
+    wanted, rows = active_receipt_rows(workstreams, path, conn)
+    if rows is None:
+        return None
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
+    for row in reversed(rows):
+        item = row_to_dict(row)
+        out.setdefault(str(item.get("workstream")), []).append(item)
+    return out

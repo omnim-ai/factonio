@@ -210,7 +210,8 @@ class WorkstreamFacts:
         card, archived ones included; else over ``cards``), indexed once by card id."""
         units = self.meta.get("units")
         if not isinstance(units, Mapping):
-            units = summarize_unit_retries(sorted(self.cards, key=chrono_key), self.runs)["by_unit"]
+            units = summarize_unit_retries(sorted(self.cards, key=chrono_key), self.runs,
+                                           receipts=list(self.receipts))["by_unit"]
         return {str(cid): entry for entry in units.values() if isinstance(entry, Mapping)
                 for cid in entry.get("card_ids") or ()}
 

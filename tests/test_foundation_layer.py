@@ -1038,7 +1038,7 @@ class TestVerificationExtract(unittest.TestCase):
             conn.close()
             result = compute_metrics(db, range_key="all", trail_db=home / "trail.db", now=now)
         self.assertEqual(result["phases"]["build"]["count"], n)
-        self.assertEqual(result["rework"]["cards_with_rework"], 1)
+        self.assertEqual(result["rework"]["cards_with_rework"], 0)  # t0's rerun is raw history, not a Retry
         self.assertEqual(result["rework"]["avg_runs_per_build_card"], round((n + 1) / n, 2))
 
 

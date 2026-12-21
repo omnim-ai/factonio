@@ -111,7 +111,9 @@ describe('the Unit head: one retry line from the served retry_summary', () => {
       [{ used: 2, limit: null, rounds: ['fail', 'fail', 'running'], reruns: 1 }, ['Round 3 · Retries 2', 3, expect.any(String)]],
       // Retries counted against the round count the server serves (a restart can spend budget without a new round).
       [{ used: 2, limit: 3, rounds: ['fail', 'running'], reruns: 0 }, ['Round 2 · Retries 2 of 3', 2, expect.any(String)]],
-      [{ used: 0, limit: 3, rounds: ['running'], reruns: 3 }, ['Round 1 · Reruns 3', 0, null]],
+      // Zero used Retries read as zero, never as the raw rerun total (use case: twelve runs of one Build, no rejection).
+      [{ used: 0, limit: 5, rounds: ['running'], reruns: 11 }, ['Round 1 · Retries 0 of 5', 1, 'Rounds, oldest to newest: 1 running']],
+      [{ used: 0, limit: null, rounds: ['fail', 'running'], reruns: 1 }, ['Round 2 · Retries 0', 2, expect.any(String)]],
       [null, null],
     ]
     for (const [s, want] of cases) {
@@ -120,6 +122,7 @@ describe('the Unit head: one retry line from the served retry_summary', () => {
         expect([s, open, said(m)]).toEqual([s, open, want])
         // No Build chip or second total anywhere else.
         expect(normText(li(m)).split(/Retries|Reruns/u).length - 1).toBe(want === null ? 0 : 1)
+        expect(normText(li(m))).not.toMatch(/Reruns/u)
       }
     }
     const marks = (m: Mounted) => findAll(get(rt(m) as HostNode, hasCls('fc2-rt-marks')), hasCls('fc2-spine-step')).map(h => h.node.props['data-state'])

@@ -26,12 +26,15 @@ _RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_s
 
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
     """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded and only the
-    budget evidence `run_spends_retry` reads: the error of a crashed or reclaimed run, a crashed run's metadata) and
-    its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
+    budget evidence the Retry rules read: the error of a crashed or reclaimed run, a crashed run's metadata, else only
+    its recorded ``verdict``) and its board insertion order (``tasks`` rowid: the same-second tie-break of
+    `rounds.card_age_key`); never served."""
     error = "CASE WHEN r.outcome IN ('crashed', 'reclaimed') THEN r.error END" \
         if "error" in table_columns(conn, "task_runs") else "NULL"
     rows = chunked_in_query(conn, f"SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, {error}, CASE WHEN "
-                            "r.outcome = 'crashed' THEN r.metadata END, CASE WHEN json_valid(r.metadata) THEN "
+                            "r.outcome = 'crashed' THEN r.metadata WHEN json_valid(r.metadata) AND json_type(r.metadata, "
+                            "'$.verdict') = 'text' THEN json_object('verdict', json_extract(r.metadata, '$.verdict')) "
+                            "END, CASE WHEN json_valid(r.metadata) THEN "
                             "json_extract(r.metadata, '$.head_sha') END FROM tasks t LEFT JOIN task_runs r ON "
                             f"r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
                             "ORDER BY t.rowid, r.id", list(names))
@@ -75,15 +78,14 @@ def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Op
 
 
 def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> dict[str, int]:
-    """Each workstream's upper bound on the Build executions `guard_retry_limit` budgets: every worker Build Card
-    (archived too) counts its raw run count, at least one (a Card without a run reserves one, `task_budgeted_runs`)."""
+    """Each workstream's upper bound on the Build executions `guard_retry_limit` budgets: its worker Build Cards
+    (archived too), since each Unit charges at most one execution per Build Card (`unit_round_charges`)."""
     col, out = KANBAN_WORKSTREAM_COLUMN, dict[str, int]()
     for row in chunked_in_query(
-            conn, f"SELECT t.{col}, t.title, t.skills, COUNT(r.id) FROM tasks t LEFT JOIN task_runs r ON "
-                  f"r.task_id = t.id WHERE t.{col} IN ({{placeholders}}) AND t.assignee = ? GROUP BY t.id",
-            list(names), suffix_params=(WORKER_PROFILE,)):
+            conn, f"SELECT t.{col}, t.title, t.skills FROM tasks t WHERE t.{col} IN ({{placeholders}}) AND "
+                  "t.assignee = ?", list(names), suffix_params=(WORKER_PROFILE,)):
         if classify_phase_from_card({"title": row[1], "skills": row[2]}) == "build":
-            out[str(row[0])] = out.get(str(row[0]), 0) + max(1, int(row[3]))
+            out[str(row[0])] = out.get(str(row[0]), 0) + 1
     return out
 
 

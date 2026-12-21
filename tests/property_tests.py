@@ -1438,10 +1438,11 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         out = verification.summarize_unit_retries(tasks, runs, max_retries=limit)
         valid = limit if type(limit) is int and limit >= 1 else None
         self.assertEqual(out["max_retries"], valid)
-        for entry in out["by_unit"].values():
+        rerun = verification.summarize_unit_retries(tasks, {k: [*v, *v] for k, v in runs.items()}, max_retries=limit)
+        for key, entry in out["by_unit"].items():
             self.assertEqual(entry["retries"], max(0, entry["executions"] - 1))
-            self.assertGreaterEqual(entry["executions"], entry["card_count"])
-            self.assertGreaterEqual(entry["executions"], entry["run_count"])
+            self.assertTrue(1 <= entry["executions"] <= entry["card_count"])  # each Build charges at most one round
+            self.assertEqual(rerun["by_unit"][key]["executions"], entry["executions"])  # re-runs never spend
             allowed, _ = verification.check_unit_retry_budget(entry, limit)
             self.assertEqual(allowed, valid is not None and entry["executions"] <= valid)
             if valid is not None:

@@ -1641,24 +1641,24 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
     def test_summarize_unit_retries_exact_counts(self):
         from factonio.verification.panel import summarize_unit_retries
 
-        tasks = [self._card("a", unit="u"), self._card("b", unit="u"), self._card("c", unit="u", status="cancelled"),
-                 self._card("d", unit="u", status="Cancelled"), self._card("e", skill="factonio:verify-diff", unit="u")]
-        runs = {"a": [{}, {}, {}], "c": [{}], "e": [{}, {}]}
+        spec = (("a", {}), ("e", {"skill": "factonio:verify-diff"}), ("b", {}), ("c", {"status": "cancelled"}), ("d", {"status": "Cancelled"}))
+        tasks = [self._card(c, unit="u", **kw) | {"created_at": n} for n, (c, kw) in enumerate(spec)]
+        runs = {"a": [{}, {}, {}], "c": [{}], "e": [{}, {"metadata": '{"verdict": "reject"}'}]}
         out = summarize_unit_retries(tasks, runs, max_retries=2)
         u = out["by_unit"]["u"]
         self.assertEqual(u["card_ids"], ["a", "b", "c"])
-        self.assertEqual((u["card_count"], u["run_count"], u["executions"], u["retries"]), (3, 4, 5, 4))
-        self.assertEqual((u["max_retries"], u["retries_remaining"], u["budget_exhausted"]), (2, 0, True))
+        self.assertEqual((u["card_count"], u["run_count"], u["executions"], u["retries"]), (3, 4, 2, 1))  # b only
+        self.assertEqual((u["max_retries"], u["retries_remaining"], u["budget_exhausted"]), (2, 1, False))
         self.assertEqual((u["workstream"], u["unit"]), ("t", "u"))
         self.assertEqual(out["by_card"], {"a": 2, "b": 0, "c": 0, "e": 1})
         self.assertEqual((out["units_total"], out["units_with_retries"], out["total_retries"], out["total_executions"]),
-                         (1, 1, 4, 5))
+                         (1, 1, 1, 2))
         one = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}]}, max_retries=1)["by_unit"]["u"]
         self.assertEqual((one["executions"], one["retries"], one["retries_remaining"], one["budget_exhausted"]),
                          (1, 0, 1, False))
         self.assertEqual(summarize_unit_retries([self._card("a", unit="u")], {}, max_retries=1)["units_with_retries"], 0)
-        edge = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}, {}, {}]}, max_retries=2)["by_unit"]["u"]
-        self.assertEqual((edge["retries"], edge["retries_remaining"], edge["budget_exhausted"]), (2, 0, True))
+        edge = summarize_unit_retries(tasks, runs, max_retries=1)["by_unit"]["u"]  # b spends the last Retry
+        self.assertEqual((edge["retries"], edge["retries_remaining"], edge["budget_exhausted"]), (1, 0, True))
         multi = summarize_unit_retries([self._card("a", unit="u"), self._card("b", unit="u", workstream="t2")], {})
         self.assertEqual(sorted(multi["by_unit"]), [("t", "u"), ("t2", "u")])
         self.assertIsNone(summarize_unit_retries([], {}, max_retries=0)["max_retries"])

@@ -18,8 +18,10 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional
 
+from ..foundation.kanban_links import load_card_parents
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, resolve_kanban_db_path, table_columns,
+    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, query_workstreams_cards,
+    resolve_kanban_db_path, table_columns,
 )
 from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
 from ..foundation.validators import is_full_sha
@@ -32,7 +34,6 @@ from ..verification.panel import (
     parse_panel_tag,
     parse_unit_slug,
     summarize_unit_retries,
-    task_budgeted_runs,
     valid_mechanical_checks_receipt,
 )
 from ..foundation.vocabulary import (
@@ -244,7 +245,8 @@ def compute_metrics(
     trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Compute phase durations, verification pass rates, rework, escape rate, trail and history counts."""
-    result = _compute_kanban_metrics(db_path, range_key=range_key, workstream=workstream, assignee=assignee, now=now)
+    result = _compute_kanban_metrics(db_path, range_key=range_key, workstream=workstream, assignee=assignee, now=now,
+                                     trail_db=trail_db)
     window = RANGE_SECONDS[range_key]
     now_ts = float(now if now is not None else time.time())
     cutoff = (now_ts - window) if window is not None else None
@@ -458,12 +460,17 @@ def _ratio(numerator: int, denominator: int, digits: int) -> Optional[float]:
     return round(numerator / denominator, digits) if denominator else None
 
 
-def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dict[str, Any]:
+def _rework_block(impl_run_counts: list[int], unit_executions: Optional[list[int]]) -> dict[str, Any]:
     """Legacy per-card rework keys plus unified `Retry` keys over executed Build Units.
 
     ``cards_with_rework`` / ``first_pass_rate`` count Units (a stamped ``(workstream, unit)`` group, else one card), so
-    they equal the legacy per-card counts when no Unit stamps exist.
+    they equal the legacy per-card counts when no Unit stamps exist. ``unit_executions`` ``None`` (the round evidence
+    was unreadable) serves every Retry key as ``None``: unknown, never a free or fabricated Retry.
     """
+    if unit_executions is None:
+        return {"avg_runs_per_build_card": _ratio(sum(impl_run_counts), len(impl_run_counts), 2),
+                **dict.fromkeys(("cards_with_rework", "first_pass_rate", "units_total", "units_with_retries",
+                                 "total_retries", "avg_retries_per_unit", "avg_executions_per_unit"))}
     retries = [max(0, n - 1) for n in unit_executions]
     units_total = len(retries)
     with_retries = sum(1 for n in retries if n > 0)
@@ -479,17 +486,42 @@ def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dic
     }
 
 
-def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[int]:
-    """Budgeted executions per Build Unit (`summarize_unit_retries`): a stamped ``(workstream, unit)`` group that ran
-    or holds repeat cards (every counted card in it), else one Unit per unstamped Build card that ran (unstarted
-    singletons never count)."""
+RoundHistory = tuple[list[dict[str, Any]], Mapping[str, list[dict[str, Any]]], list[Mapping[str, Any]]]
+
+
+def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
+                    history: Optional[RoundHistory] = None) -> list[int]:
+    """Budgeted executions per Build Unit of the cohort ``impl_tasks`` (`summarize_unit_retries` budgeting only the
+    cohort's Builds): a stamped ``(workstream, unit)`` group that ran or holds repeat cards, its initial execution
+    plus each charged repair round, else one execution per unstamped Build card that ran (unstarted singletons never
+    count). ``history`` (`round_history`: every Card, run and receipt of the cohort's Workstreams, before a window
+    too) is the round evidence the charges read; without it only ``impl_tasks`` are read."""
     stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
-    groups = summarize_unit_retries(stamped, runs_by_task)["by_unit"].values()
+    cards, runs, receipts = history if history is not None else (stamped, runs_by_task, [])
+    groups = summarize_unit_retries(cards, runs, receipts=receipts,
+                                    budget_builds={str(t["id"]) for t in stamped})["by_unit"].values()
     executions = [e["executions"] for e in groups if e["run_count"] > 0 or e["card_count"] > 1]
     stamped_ids = {t["id"] for t in stamped}
-    executions += [task_budgeted_runs(runs_by_task, t["id"]) for t in impl_tasks
-                   if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
+    executions += [1 for t in impl_tasks if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
     return executions
+
+
+def round_history(conn: sqlite3.Connection, tasks: list[dict[str, Any]], assignee: str,
+                  receipts: Optional[Mapping[str, list[dict[str, Any]]]]) -> RoundHistory:
+    """`RoundHistory` of the Workstreams of ``tasks``' stamped Build Cards on the request's ``conn``: every Card
+    (archived and specialist ones too) with its Kanban parents, its runs and the Workstreams' ``receipts``
+    (`trail.receipt_rows_from_trail`; ``None``: unreadable, none). ``sqlite3.Error`` when the board cannot be read."""
+    names = sorted({str(t["workstream"]) for t in tasks if t.get("workstream") and classify_phase(t) == "build"
+                    and parse_unit_slug(t.get("body")) is not None})
+    if not names:
+        return [], {}, []
+    status, by_ws, runs = query_workstreams_cards(Path(), workstreams=names, assignee=assignee, conn=conn)
+    if status != "ok":
+        raise sqlite3.OperationalError(f"kanban.db is {status}")
+    cards = [t for name in names for t in by_ws.get(name, [])]
+    parents = load_card_parents(conn, [t["id"] for t in cards]) if cards else {}
+    return ([{**t, "parents": parents.get(str(t["id"]), [])} for t in cards], runs,
+            [r for name in names for r in (receipts or {}).get(name, [])])
 
 
 def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
@@ -504,7 +536,8 @@ def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]
 
 
 def _tally_metric_tasks(
-    tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any]
+    tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any],
+    history: Optional[RoundHistory] = None,
 ) -> dict[str, Any]:
     """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes."""
     phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
@@ -542,7 +575,7 @@ def _tally_metric_tasks(
         "phase_counts": phase_counts,
         "verdicts": verdicts,
         "impl_run_counts": impl_run_counts,
-        "unit_executions": unit_executions(impl_tasks, runs_by_task),
+        "unit_executions": unit_executions(impl_tasks, runs_by_task, history),
         "escape_count": escape_count,
         "panel_lanes": panel_lanes,
     }
@@ -555,6 +588,7 @@ def _compute_kanban_metrics(
     workstream: Optional[str],
     assignee: str,
     now: Optional[float],
+    trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     if range_key not in RANGE_SECONDS:
         raise ValueError(f"Unsupported range {range_key!r} (expected one of {', '.join(RANGE_SECONDS)})")
@@ -577,7 +611,10 @@ def _compute_kanban_metrics(
 
             runs_by_task = metric_runs(conn, [t["id"] for t in tasks])
 
-            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"])
+            receipts = _facade().receipt_rows_from_trail(
+                sorted({str(t["workstream"]) for t in tasks if t.get("workstream")}), db_path=trail_db)
+            history = round_history(conn, tasks, assignee, receipts)
+            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"], history)
             phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]
             impl_run_counts, escape_count = acc["impl_run_counts"], acc["escape_count"]
 
@@ -585,7 +622,7 @@ def _compute_kanban_metrics(
             _fill_phases(empty["phases"], phase_durations, phase_counts)
             empty["verification"] = _verification_block(verdicts)
 
-            empty["rework"] = _rework_block(impl_run_counts, acc["unit_executions"])
+            empty["rework"] = _rework_block(impl_run_counts, acc["unit_executions"] if receipts is not None else None)
 
             verified_total = max(verdicts["code"]["pass"], verdicts["behavior"]["pass"])
             empty["escapes"] = {

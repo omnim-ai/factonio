@@ -532,18 +532,20 @@ class TestUnitRetries(unittest.TestCase):
             _card("f", unit="u1", status="cancelled", created=6),
             _card("g", unit="u1", status="cancelled", created=7),
         ]
-        runs = {"a": [{}, {}], "b": [], "c": [{}], "d": [{}, {}, {}], "e": [{}, {}], "g": [{}]}
+        reject = {"outcome": "completed", "metadata": json.dumps({"verdict": "reject"})}
+        runs = {"a": [{}, {}], "b": [], "c": [{}], "d": [{}, {}, {}], "e": [{}, reject], "g": [{}]}
         out = verification.summarize_unit_retries(tasks, runs, max_retries=3)
         u1 = out["by_unit"]["u1"]
         self.assertEqual(u1["card_ids"], ["a", "b", "g"])
-        self.assertEqual((u1["card_count"], u1["run_count"], u1["executions"], u1["retries"]), (3, 3, 4, 3))
-        self.assertEqual((u1["max_retries"], u1["retries_remaining"], u1["budget_exhausted"]), (3, 0, True))
+        # Runs are history; only g, the Build after e's rejection of b's round, spends a Retry.
+        self.assertEqual((u1["card_count"], u1["run_count"], u1["executions"], u1["retries"]), (3, 3, 2, 1))
+        self.assertEqual((u1["max_retries"], u1["retries_remaining"], u1["budget_exhausted"]), (3, 2, False))
         u2 = out["by_unit"]["u2"]
         self.assertEqual((u2["executions"], u2["retries"], u2["retries_remaining"], u2["budget_exhausted"]),
                          (1, 0, 3, False))
         self.assertEqual(out["by_card"], {"a": 1, "b": 0, "c": 0, "d": 2, "e": 1, "g": 0})
         self.assertEqual((out["units_total"], out["units_with_retries"], out["total_retries"],
-                          out["total_executions"], out["max_retries"]), (2, 1, 3, 5, 3))
+                          out["total_executions"], out["max_retries"]), (2, 1, 1, 3, 3))
 
     def test_invalid_budget_and_multi_workstream_keys(self):
         tasks = [_card("a", unit="u1", workstream="t1"), _card("b", unit="u1", workstream="t2")]
@@ -578,12 +580,13 @@ class TestUnitRetries(unittest.TestCase):
             self.assertFalse(ok, bad_entry)
             self.assertIn("malformed", why)
 
-    def test_run_cause_evidence(self):
-        for run in EXEMPT_RUNS:
-            self.assertFalse(verification.run_spends_retry(run), run)
-        for run in COUNTED_RUNS:
-            self.assertTrue(verification.run_spends_retry(run), run)
-        self.assertTrue(verification.run_spends_retry({"outcome": "crashed", "metadata": {**_TP_META, "exit_code": True}}))
+    def test_no_recorded_run_of_any_cause_spends_a_retry(self):
+        tasks = [_card("a", unit="u", status="running")]
+        for run in (*EXEMPT_RUNS, *COUNTED_RUNS):
+            with self.subTest(run=run):
+                entry = verification.summarize_unit_retries(tasks, {"a": [run, run, run]}, max_retries=1)["by_unit"]["u"]
+                self.assertEqual((entry["executions"], entry["retries"], entry["run_count"]), (1, 0, 3))
+                self.assertEqual(verification.check_unit_retry_budget(entry, 1), (True, ""))
 
     def test_known_interruptions_never_change_the_budget(self):
         base_tasks = [_card("a", unit="u"), _card("b", unit="u", status="blocked"), _card("c", unit="u", status="ready")]
@@ -607,13 +610,14 @@ class TestUnitRetries(unittest.TestCase):
         summarize, check = verification.summarize_unit_retries, verification.check_unit_retry_budget
         stops = [EXEMPT_RUNS[0], EXEMPT_RUNS[1], EXEMPT_RUNS[0], EXEMPT_RUNS[1], EXEMPT_RUNS[2]]
         first = summarize([_card("a", unit="u", status="ready")], {"a": stops}, max_retries=5)["by_unit"]["u"]
-        self.assertEqual((first["executions"], first["retries_remaining"], first["run_count"]), (0, 5, 5))
+        self.assertEqual((first["executions"], first["retries_remaining"], first["run_count"]), (1, 5, 5))
         self.assertEqual(check(first, 5), (True, ""))
-        tasks = [_card("a", unit="u"), _card("b", unit="u", status="blocked")]
+        tasks = [_card("a", unit="u", created=1), _card("b", unit="u", status="blocked", created=2)]
         runs: dict[str, list[Any]] = {"a": [{"outcome": "completed"}], "b": [EXEMPT_RUNS[4]]}
         entry = summarize(tasks, runs, max_retries=1)["by_unit"]["u"]
         self.assertEqual((entry["executions"], entry["retries"], check(entry, 1)), (1, 0, (True, "")))
-        tasks.append(_card("c", unit="u", status="running"))
+        tasks += [_card("v", phase="verify-diff", unit="u", created=3), _card("c", unit="u", status="running", created=4)]
+        runs["v"] = [{"outcome": "completed", "metadata": json.dumps({"verdict": "reject"})}]
         runs["c"] = [{"outcome": "crashed", "error": "pid 9 exited with code 1"}, EXEMPT_RUNS[2]]
         entry = summarize(tasks, runs, max_retries=1)["by_unit"]["u"]
         self.assertEqual((entry["retries"], entry["retries_remaining"], entry["budget_exhausted"]), (1, 0, True))
@@ -628,10 +632,11 @@ class TestUnitRetries(unittest.TestCase):
         out = verification.summarize_unit_retries([_card("a", unit="u", status="blocked")], {"a": loop * 3},
                                                   max_retries=5)
         entry = out["by_unit"]["u"]
+        # One Build restarting in place is one round: its runs stay raw history and spend nothing.
         self.assertEqual((entry["run_count"], entry["executions"], entry["retries"], entry["budget_exhausted"]),
-                         (9, 6, 5, True))
+                         (9, 1, 0, False))
         self.assertEqual(out["by_card"], {"a": 8})
-        self.assertFalse(verification.check_unit_retry_budget(entry, 5)[0])
+        self.assertTrue(verification.check_unit_retry_budget(entry, 5)[0])
 
     def test_rework_executions_match_the_budget(self):
         from factonio.metrics.kpi import unit_executions
@@ -639,7 +644,7 @@ class TestUnitRetries(unittest.TestCase):
         tasks = [_card("a", unit="u"), _card("b", unit="u"), _card("l"), _card("m")]
         runs = {"a": [EXEMPT_RUNS[0], {}], "b": [EXEMPT_RUNS[2]], "l": [EXEMPT_RUNS[4], {}, {}], "m": [EXEMPT_RUNS[1]]}
         budget = verification.summarize_unit_retries(tasks[:2], runs)["by_unit"]["u"]
-        self.assertEqual(sorted(unit_executions(tasks, runs)), sorted([budget["executions"], 2, 0]))
+        self.assertEqual(sorted(unit_executions(tasks, runs)), sorted([budget["executions"], 1, 1]))
         self.assertEqual(budget["executions"], 1)
 
 

@@ -271,7 +271,8 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
     decision = bound_decision(inp.decisions or (), repo=inp.repo, workstream=ctx.workstream, unit=unit,
                               tasks=inp.tasks, runs=inp.runs) if inp.repo is not None else None
     verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
-                              budget=check_unit_retry_budget(entry, limit), runs=inp.runs)
+                              budget=check_unit_retry_budget(entry, limit), runs=inp.runs, cards=inp.tasks,
+                              receipts=inp.receipts or ())
     if verdict["awaiting"] in ("none", "amendment"):
         return ("stopped" if verdict["awaiting"] == "none" else "amendment"), decision, None
     if verdict["allowed"]:
@@ -331,7 +332,8 @@ def unit_views(inp: Optional[RetryInputs], workstream: str, cards: Sequence[Card
     if inp is None or inp.decisions is None or inp.receipts is None:
         return {}
     ctx = _Ctx(inp, workstream, {str(c.get("id")): c for c in cards}, attempts, roots)
-    entries = summarize_unit_retries(inp.tasks, inp.runs, max_retries=inp.max_retries, implicit_unit=True)["by_unit"]
+    entries = summarize_unit_retries(inp.tasks, inp.runs, max_retries=inp.max_retries, implicit_unit=True,
+                                     receipts=list(inp.receipts))["by_unit"]
     units = {parse_unit_slug(t.get("body")) for t in inp.tasks if classify_phase_from_card(t) == "build"}
     views = (_unit_view(ctx, unit, entries.get(unit)) for unit in sorted(units, key=lambda u: (u is not None, u or "")))
     return {v["build_id"]: v for v in views if v is not None}

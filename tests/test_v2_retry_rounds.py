@@ -16,7 +16,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.metrics.workstream_summary import evidence as ev  # noqa: E402
 from factonio.projections import unit_history as uh  # noqa: E402
-from tests.test_v2_retry_history import _decided, _plan, _receipt, _reviewer, _run, _unit  # noqa: E402
+from tests.test_v2_retry_history import (  # noqa: E402
+    _decided, _done_runs, _plan, _receipt, _restarted, _reviewer, _run, _served_verdicts, _unit,
+)
 from tests.test_v2_workstreams import OTHER_SHA, PANEL, SHA, T0, _card, _gate, _pr, _verified_pr_unit  # noqa: E402
 
 THIRD_SHA = "c" * 40
@@ -271,7 +273,7 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                     return _orig(change, failing, bucket)
 
                 with mock.patch.object(mu, "_matching_countersign", side_effect=spy):
-                    unit = _unit(cards, meta={"governing_trail": rows})
+                    unit = _unit(cards, _restarted(cards, "t_b0"), meta={"governing_trail": rows})
                 marks = unit["retry_summary"]["rounds"]
                 if not with_cs:
                     self.assertEqual(buckets, [])
@@ -306,7 +308,7 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
         review = _decided("countersigned", [_reviewer("sec", "required", "reject")])
         review["review"].update(round=history[-1], history=history, **{SIGNED_ROUNDS: [_Counted(h["id"]) for h in history]})
         _Counted.eqs = 0
-        unit = _unit(cards, receipts=receipts, specialist_reviews={"pr:acme/api#7": review})
+        unit = _unit(cards, _restarted(cards, "t_b0"), receipts=receipts, specialist_reviews={"pr:acme/api#7": review})
         self.assertEqual(unit["retry_summary"]["rounds"], ["warn"] * n)
         self.assertLessEqual(_Counted.eqs, 2 * n)
 
@@ -338,7 +340,8 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
             return orig(items)
 
         with mock.patch.object(mu, "_index_countersigns", side_effect=spy):
-            detail = ws.project_workstream(_facts(cards, meta={"governing_trail": rows}))
+            detail = ws.project_workstream(_facts(cards, meta={"governing_trail": rows},
+                                                  runs=_served_verdicts(cards, _done_runs(cards))))
         self.assertEqual(len(detail["units"]), n)
         self.assertTrue(all(u["retry_summary"]["rounds"] == ["warn", "running"] for u in detail["units"]))
         self.assertEqual(visits, [n])
@@ -369,8 +372,10 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 after_rev["live_head"] = third
                 after_rev["review"].update(round=c_round,
                                            history=[{**a_round, "reviewers": [_reviewer("sec", "required", "pass")]}])
-                before = _unit(cards[:4], receipts=receipts[:2], specialist_reviews={"pr:acme/api#7": before_rev})
-                after = _unit(cards, receipts=receipts, specialist_reviews={"pr:acme/api#7": after_rev})
+                before = _unit(cards[:4], _restarted(cards[:4], "t_b0"), receipts=receipts[:2],
+                               specialist_reviews={"pr:acme/api#7": before_rev})
+                after = _unit(cards, _restarted(cards, "t_b0"), receipts=receipts,
+                              specialist_reviews={"pr:acme/api#7": after_rev})
                 # A's pass recorded inside B's Build window belongs to no round: it never clears A.
                 first = "pass" if a_offset == 150 else "warn"
                 self.assertEqual(before["retry_summary"]["rounds"], [first, "warn"])
@@ -598,7 +603,8 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 after_rev["review"].update(history=[old], round={**old, "id": "d_r2", "index": 2, "head_sha": head1,
                                                                  "base_branch": "release", "ts": iso(T0 + 1150)})
                 before = _unit(cards[:2], receipts=recs[:1], specialist_reviews={"pr:acme/api#7": before_rev})
-                after = _unit(cards, receipts=recs, specialist_reviews={"pr:acme/api#7": after_rev})
+                after = _unit(cards, _restarted(cards, "t_b0"), receipts=recs,
+                              specialist_reviews={"pr:acme/api#7": after_rev})
                 self.assertEqual(before["retry_summary"], None)  # one clean round: no retry history to show
                 self.assertEqual(after["retry_summary"]["rounds"], ["pass", "pass"])
                 plan = _plan([cards[:2], cards[2:]])

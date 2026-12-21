@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Pattern
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
 from ..verification.panel import (card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode,
+                                  required_reviewer,
                                   unit_slug_anywhere)
 from ..verification.panel_parts.stamps import REPO_LINE_RE, UNIT_BARE_RE, UNIT_STAMP_RE, card_header_block, classify_phase
 from .workstream_summary.core import barrier_str
@@ -40,9 +41,11 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
 
 
 def header_stamps(header: str) -> dict[str, Optional[str]]:
-    """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``) and its one ``- Repository:`` stamp
-    (``repo_stamp``; none or several: ``None``)."""
-    return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE)}
+    """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``), its one ``- Repository:`` stamp
+    (``repo_stamp``; none or several: ``None``) and the reviewer id of a required specialist stamp
+    (``required_reviewer``: the round charges' `verification.panel.unit_round_charges` evidence; else ``None``)."""
+    return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE),
+            "required_reviewer": required_reviewer(header)}
 
 
 def _stamped_once(header: str, *patterns: Pattern[str]) -> Optional[str]:

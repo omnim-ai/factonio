@@ -22,6 +22,7 @@ from types import ModuleType
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 from ..config.config import infer_model_vendor
+from ..foundation.kanban_links import load_card_parents as load_card_parents
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
@@ -280,9 +281,11 @@ def _unit_projection(
     planned_units: Optional[int] = None,
     marks: Optional[Mapping[str, Any]] = None,
     inputs_sink: Optional[dict[str, Any]] = None,
+    receipts: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """``{closed, closed_reason, waiting_reason, units}`` over a full workstream snapshot (`workstream_closure` of the
-    trail ``marks``; its exact keyword inputs fill ``inputs_sink``); ``None`` fails closed (never ``closed``)."""
+    trail ``marks``; its exact keyword inputs fill ``inputs_sink``; ``units`` charge Retries from its Mechanical
+    Verification ``receipts``); ``None`` fails closed (never ``closed``)."""
     if snapshot is None:
         return {"closed": False, "closed_reason": None, "waiting_reason": None, "units": {}}
     rows, runs = with_units(snapshot[0], memo), snapshot[1]
@@ -291,7 +294,7 @@ def _unit_projection(
     closure = workstream_closure(**inputs)
     if inputs_sink is not None:
         inputs_sink.update(inputs)
-    by_unit = summarize_unit_retries(rows, runs, max_retries=max_retries)["by_unit"]
+    by_unit = summarize_unit_retries(rows, runs, max_retries=max_retries, receipts=list(receipts))["by_unit"]
     return {
         "closed": closure["closed"] is True,
         "closed_reason": closure["reason"],
@@ -379,6 +382,7 @@ def _resolve_workstreams(
         repo_aliases=registered_repo_aliases(repos), db_path=trail_db, **lent,
     )
     gates = _facade().mechanical_verify_from_trail(workstream_ids, db_path=trail_db, **lent)
+    receipt_rows = _facade().receipt_rows_from_trail(workstream_ids, db_path=trail_db, **lent) or {}
     governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db, **lent)
     marks = workstream_closure_marks_from_trail(workstream_ids, db_path=trail_db, **lent)
     live = _facade().read_live_check_progress(workstream_ids) if live_checks is None else live_checks
@@ -411,6 +415,7 @@ def _resolve_workstreams(
             snapshot, mode=mode, report_exists=entry["report_exists"], max_retries=entry["max_retries"],
             merged_prs=entry["merged_prs"], memo=memo, planned_units=entry["planned_units"], marks=marks.get(workstream),
             inputs_sink=None if closure_inputs is None else closure_inputs.setdefault(workstream, {}),
+            receipts=receipt_rows.get(workstream, ()),
         ))
         rows = governing.get(workstream, [])
         entry["governing_trail"] = None if rows is None else [public_governing_row(r) for r in rows]
@@ -754,22 +759,6 @@ def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], 
     runs = decode_run_metadata(load_runs_by_task(conn, ids)) if ids else {}
     cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, load_card_parents(conn, ids) if ids else {})["cards"]
     return cards
-
-
-def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any], *, strict: bool = False) -> dict[str, list[str]]:
-    """Parent ids of ``task_ids`` from ``task_links`` (else legacy ``task_deps``); ``{}`` when neither is readable.
-    ``strict`` skips only a missing ``task_links`` and raises any other read error: ``{}`` means the read succeeded."""
-    for link_table in ("task_links", "task_deps"):
-        try:
-            parents_by_child: dict[str, list[str]] = {}
-            query = f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})"
-            for edge in chunked_in_query(conn, query, task_ids):
-                parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
-            return parents_by_child
-        except sqlite3.Error as exc:
-            if strict and (link_table == "task_deps" or str(exc) != "no such table: task_links"):
-                raise
-    return {}
 
 
 def _stamp_card_modes(

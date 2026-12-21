@@ -862,3 +862,15 @@ class StateUnknown(Exception):
     def __init__(self, message: str, workstream: Optional[str] = None) -> None:
         super().__init__(message if message.startswith("state_unknown") else f"state_unknown: {message}")
         self.workstream = workstream
+
+
+def ts_seconds(value: Any) -> Optional[float]:
+    """Trail ``ts`` (ISO-8601 string or epoch number) as epoch seconds; ``None`` when absent or unparseable."""
+    if type(value) in (int, float):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None

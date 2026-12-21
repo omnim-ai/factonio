@@ -7,7 +7,6 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from datetime import datetime
 from collections.abc import Mapping
 from typing import Any, Iterable, Optional, Sequence
 
@@ -18,6 +17,7 @@ from ...foundation.vocabulary import (
     SPECIALIST_PHASE,
     contains_holdout_reference,
     normalize_card_phase,
+    ts_seconds as ts_seconds,
 )
 
 
@@ -95,18 +95,6 @@ def repo_key(repo: Any) -> str:
 
 def latest_card(cards: Iterable[Card]) -> Optional[Card]:
     return max(cards, key=chrono_key, default=None)
-
-
-def ts_seconds(value: Any) -> Optional[float]:
-    """Trail ``ts`` (ISO-8601 string or epoch number) as epoch seconds; ``None`` when absent or unparseable."""
-    if type(value) in (int, float):
-        return float(value)
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
 
 
 def newest_row(rows: Iterable[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:

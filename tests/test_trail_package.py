@@ -36,7 +36,7 @@ LEGACY_PUBLIC = (
     "PLUGIN_ID", "WORKSTREAM_MODES", "get_root_hermes_home_path", "normalize_repo",
 )
 # Public names added after the package split.
-ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechanical_verify_from_trail",
+ADDED_PUBLIC = ("receipt_rows_from_trail", "merged_prs_from_trail", "workstream_repos_from_trail", "mechanical_verify_from_trail",
                 "find_mechanical_verify_receipt", "LiveCheckTracker", "merge_live_gates", "read_live_check_progress",
                 "RESERVED_SYSTEM_DECISIONS", "validate_user_decision", "find_active_spawn_verify", "workstream_column",
                 "governing_decisions_from_trail", "query_decisions_by_name", "DecisionNotFoundError",

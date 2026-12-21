@@ -357,7 +357,7 @@ class TestStoreUnavailable(unittest.TestCase):
             self.assertEqual((unit["retry_limit"], unit["need"], api.summary_unit()["retry_limit"]), (None, None, None))
             self.assertNotIn("record_retry_decision", {a["kind"] for a in unit["actions"]})
             res = api.post(_pins(acts[0]))
-            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"), res.text)
             self.assertNotIn(str(trail.trail_db_path().parent), res.text)
 
 

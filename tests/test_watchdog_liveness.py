@@ -769,15 +769,25 @@ class TestSilentStart(unittest.TestCase):
             self.assertEqual(result["alerts"], [])
 
 
+def _rejecting(card_id: str, created: float) -> dict[str, Any]:
+    """A Code Check of Unit `auth` whose run (over at ``now - 3900``) rejected: the next Build spends a Retry."""
+    return {"id": card_id, "unit": "auth", "title": f"[verify:code] {card_id}", "skills": '["factonio:verify-code"]',
+            "runs": [{"verdict": "reject"}], "created": created}
+
+
 class TestWatchdogUnitRetries(_SeededHome):
-    """A blocked Unit-stamped Build card reaches `retry_cap_reached` on its Unit's unified Retries."""
+    """A blocked Unit-stamped Build card reaches `retry_cap_reached` on its Unit's charged Retries (one per Build after
+    a rejected round), never on its runs."""
 
     @classmethod
     def seed_home(cls, home: Path, now_ts: float) -> None:
         _seed_unit_cards(home / "kanban.db", [
-            {"id": "t_u1", "unit": "auth", "runs": [{}, {}], "created": now_ts - 9000},
+            {"id": "t_u0", "unit": "auth", "runs": [{}, {}], "created": now_ts - 9500},
+            _rejecting("t_r0", now_ts - 9400),
+            {"id": "t_u1", "unit": "auth", "runs": [{}, {}], "created": now_ts - 3000},
+            _rejecting("t_r1", now_ts - 2900),
             {"id": "t_u2", "unit": "auth", "status": "blocked", "runs": [{}], "failures": 1, "result": "stuck",
-             "created": now_ts - 8000},
+             "created": now_ts - 2000},
             {"id": "t_l", "body": "legacy\n", "status": "blocked", "runs": [{}], "failures": 1,
              "created": now_ts - 8000},
             {"id": "t_v", "unit": "solo", "status": "blocked", "runs": [{}], "failures": 0, "created": now_ts - 8000},
@@ -808,13 +818,14 @@ class TestWatchdogUnitRetries(_SeededHome):
 
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
-            _seed_unit_cards(db, [{"id": "t_u1", "unit": "auth", "runs": [{}]},
+            _seed_unit_cards(db, [{"id": "t_u1", "unit": "auth", "runs": [{}], "created": self.now_ts - 9000},
+                                  _rejecting("t_r1", self.now_ts - 8900),
                                   {"id": "t_u2", "unit": "auth", "status": "blocked", "runs": [{}], "failures": 1,
-                                   "result": "stuck"}], self.now_ts)
+                                   "result": "stuck", "created": self.now_ts - 2000}], self.now_ts)
             for task_id in ("t_u1", "t_u2"):
-                insert_task_runs(db, task_id, EXEMPT_RUNS)
+                insert_task_runs(db, task_id, EXEMPT_RUNS + EXEMPT_RUNS)
             self.home, home_was = home, self.home
-            try:
+            try:  # however many runs either Build has, t_u2 follows one rejected round: one Retry
                 self.assertNotEqual(self._scan(max_retries=2).get("t_u2", {}).get("kind"), "retry_cap_reached")
                 self.assertEqual(self._scan(max_retries=1)["t_u2"]["reason"],
                                  "Blocked after 1 consecutive failures, 1 Unit retries (cap 1): stuck")

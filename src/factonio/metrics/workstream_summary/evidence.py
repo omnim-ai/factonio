@@ -17,9 +17,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from ...foundation.validators import FULL_SHA_RE
+from ...verification.rounds import BUILTIN_CHECKS as BUILTIN_CHECKS, active_checks, superseded_ids
 from .core import Card, low_text, norm_phase, positive_int, repo_key, ts_seconds
 
-BUILTIN_CHECKS: tuple[str, ...] = ("verify-code", "verify-behavior")
 Target = tuple[str, str, Any]  # (canonical repo key, target_mode, pr_number | branch)
 UNIT_EVIDENCE = "unit_evidence"  # the private `meta` key `build_unit` reads a `UnitEvidence` under
 
@@ -88,33 +88,6 @@ def attributable(by_ws: Mapping[Any, Sequence[Card]], runs: Mapping[str, Sequenc
 
 
 # --- one round plan -------------------------------------------------------------------------------------------
-
-
-def superseded_ids(rnd: Sequence[Card]) -> frozenset[str]:
-    """Ids of the round's non-Panel built-in check Cards replaced by a later non-Panel Card of the same check in the
-    same round (``rnd`` in `unit_rounds` order); Panel lanes never replace or are replaced."""
-    later: set[str] = set()
-    out: set[str] = set()
-    for card in reversed(rnd):
-        phase = norm_phase(card)
-        if phase in BUILTIN_CHECKS and not card.get("panel_id"):
-            if phase in later:
-                out.add(str(card.get("id")))
-            later.add(str(phase))
-    return frozenset(out)
-
-
-def active_checks(rnd: Sequence[Card]) -> tuple[Card, ...]:
-    """The round's governing check Cards: of each built-in check its newest Card, with every lane of its Panel when
-    it is a Panel lane, and every other non-Build Card. A replaced Card or an earlier Panel's lane never governs."""
-    newest = {norm_phase(c): c for c in rnd if norm_phase(c) in BUILTIN_CHECKS}
-    out = []
-    for card in rnd:
-        top = newest.get(norm_phase(card))
-        if norm_phase(card) != "build" and (top is None or card is top or (
-                bool(top.get("panel_id")) and card.get("panel_id") == top.get("panel_id"))):
-            out.append(card)
-    return tuple(out)
 
 
 def card_target_heads(card: Card) -> set[str]:

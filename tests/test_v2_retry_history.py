@@ -41,9 +41,29 @@ def _done_runs(cards: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
                            None if c["status"] == "running" else "completed")] for c in cards}
 
 
+def _restarted(cards: list[dict[str, Any]], cid: str = "t_b1") -> dict[str, list[dict[str, Any]]]:
+    """`_done_runs` with one crashed run before ``cid``'s: a served rerun, so a Unit whose rounds spent no Retry
+    still serves its round marks."""
+    runs = _done_runs(cards)
+    at = next(c["created_at"] for c in cards if c["id"] == cid)
+    runs[cid] = [_run(at + 0.25, at + 0.5, "crashed", error="worker died"), *runs[cid]]
+    return runs
+
+
+def _served_verdicts(cards: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    """``runs`` as `workstream_reads.load_runs` serves them: a Card's recorded ``verdict`` rides on its newest run
+    (the round charges read the Verdict there, never the Card's projected field)."""
+    out = {k: list(v) for k, v in runs.items()}
+    for c in cards:
+        mine = out.get(c["id"])
+        if c.get("verdict") and mine and mine[-1].get("metadata") is None:
+            mine[-1] = {**mine[-1], "metadata": json.dumps({"verdict": c["verdict"]})}
+    return out
+
+
 def _detail(cards: list[dict[str, Any]], runs: Optional[dict[str, list[dict[str, Any]]]] = None,
             **kw: Any) -> dict[str, Any]:
-    runs = _done_runs(cards) if runs is None else runs
+    runs = _served_verdicts(cards, _done_runs(cards) if runs is None else runs)
     spans = {k: [(r["started_at"], r["ended_at"]) for r in v] for k, v in runs.items()}
     detail = ws.project_workstream(_facts(cards, attempts=ws.card_attempts(cards, spans), runs=runs, **kw))
     _schemas().WorkstreamDetailResponse.model_validate(detail)
@@ -108,11 +128,11 @@ class TestRetrySummary(unittest.TestCase):
         self.assertEqual((card["active_seconds"], card["anchor_epoch_ms"]), (0, int((T0 + 600) * 1000)))
         self.assertEqual(unit["live_anchors_ms"], [int((T0 + 600) * 1000)])
 
-    def test_a_budgeted_restart_spends_a_retry_and_leaves_a_rerun_in_one_round(self):
+    def test_a_crashed_restart_spends_no_retry_and_leaves_a_rerun_in_one_round(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
         runs = {"t_b1": [_run(T0 + 5, T0 + 50, "crashed", error="worker died"), _run(T0 + 60, T0 + 90)]}
         summary = _unit(cards, runs)["retry_summary"]
-        self.assertEqual((summary["used"], summary["reruns"], len(summary["rounds"])), (1, 1, 1))
+        self.assertEqual((summary["used"], summary["reruns"], len(summary["rounds"])), (0, 1, 1))
 
     def test_retries_count_rounds_oldest_first_against_the_configured_limit_never_max_rounds(self):
         unit = _unit(_two_rounds())
@@ -129,11 +149,14 @@ class TestRetrySummary(unittest.TestCase):
             build = f"t_b{i}"
             cards.append(_card(build, "build", "done", T0 + 1000 * i, pr=_pr()))
             cards.append(_card(f"t_v{i}", "verify-code", "done", T0 + 1000 * i + 100, pr=_pr(), parents=[build],
-                               verdict="pass" if i == 5 else "reject" if i % 2 else "inconclusive"))
+                               verdict="pass" if i == 5 else "reject"))
         summary = _unit(cards)["retry_summary"]
         self.assertEqual((summary["used"], summary["limit"]), (5, 3))
         # The newest round's Mechanical Verification has no receipt: missing evidence never reads as success.
-        self.assertEqual(summary["rounds"], ["warn", "fail", "warn", "fail", "warn", "pending"])
+        self.assertEqual(summary["rounds"], ["fail", "fail", "fail", "fail", "fail", "pending"])
+        # An inconclusive round is no rejection: the Build after it spends nothing.
+        cards[3] = {**cards[3], "verdict": "inconclusive"}
+        self.assertEqual(_unit(cards)["retry_summary"]["used"], 4)
 
     def test_superseded_standard_checks_count_once_and_parallel_panel_lanes_never_do(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
@@ -274,7 +297,7 @@ class TestRoundMechanical(unittest.TestCase):
         late = _receipt(T0 + 1200, decision="d_late")  # recorded after round 2 started, for round 1's head
         for current in (late, _receipt(T0 + 1300, decision="", live=True)):  # nor a live run of that revision
             with self.subTest(live=current["live"]):
-                unit = _unit(cards, receipts=[late, current] if current["live"] else [late],
+                unit = _unit(cards, _restarted(cards), receipts=[late, current] if current["live"] else [late],
                              meta={"mechanical_verifications": [current]})
                 self.assertEqual([r["mechanical"] for r in unit["rounds"]], [None, None])
                 self.assertEqual((unit["spine"][1], unit["stage_flow"][1]["status"]), ("pending", "pending"))
@@ -283,7 +306,7 @@ class TestRoundMechanical(unittest.TestCase):
                 self.assertEqual(unit["retry_summary"]["rounds"], ["pending", "pending"])
         # The current round's own newest receipt governs instead, and every current view agrees with it.
         own = _receipt(T0 + 1150, "fail", decision="d_own", head=OTHER_SHA, passed=1)
-        unit = _unit(cards, receipts=[own, late], meta={"mechanical_verifications": [late]})
+        unit = _unit(cards, _restarted(cards), receipts=[own, late], meta={"mechanical_verifications": [late]})
         self.assertEqual((unit["rounds"][1]["mechanical"]["state"], unit["rounds"][1]["mechanical"]["earlier_runs"]),
                          ("fail", []))
         self.assertEqual((unit["spine"][1], unit["retry_summary"]["rounds"][-1]), ("fail", "fail"))
@@ -364,8 +387,8 @@ class TestSpecialistHold(unittest.TestCase):
         for state, mark in expected.items():
             with self.subTest(state=state):
                 review = _decided("pass" if state == "pass" else "blocked", [_reviewer("sec", "required", state)])
-                unit = _unit(cards, receipts=[receipt], meta={"mechanical_verifications": [receipt],
-                                                              "change_gates": [_gate()]},
+                unit = _unit(cards, _restarted(cards), receipts=[receipt],
+                             meta={"mechanical_verifications": [receipt], "change_gates": [_gate()]},
                              specialist_reviews={"pr:acme/api#7": review})
                 self.assertEqual(unit["spine"][:3], ["pass", "pass", "pass"])  # green built-in checks
                 self.assertEqual(unit["retry_summary"]["rounds"][-1], mark)
@@ -373,7 +396,8 @@ class TestSpecialistHold(unittest.TestCase):
         # A blocked decision without a round or reviewer rows (no tracked Verify round) still holds its round.
         bare = _decided("blocked", [])
         bare["review"]["round"] = None
-        unit = _unit(cards, receipts=[receipt], meta={"mechanical_verifications": [receipt], "change_gates": [_gate()]},
+        unit = _unit(cards, _restarted(cards), receipts=[receipt],
+                     meta={"mechanical_verifications": [receipt], "change_gates": [_gate()]},
                      specialist_reviews={"pr:acme/api#7": bare})
         self.assertEqual(unit["retry_summary"]["rounds"][-1], "warn")
         unpinned = {"state": "blocked", "round": None, "reviewers": [_reviewer("sec", "required", "missing")],
@@ -521,7 +545,8 @@ class TestStoreBackedRoutes(unittest.TestCase):
                 [row] = [w for w in listing["workstreams"] if w["workstream"] == "ws-r"]
                 [unit] = detail["units"]
                 self.assertEqual(row["units"][0]["retry_summary"], unit["retry_summary"])
-                self.assertEqual((unit["retry_summary"]["used"], unit["retry_summary"]["reruns"]), (1, 2))
+                # A crash restart and a failed receipt its pass replaced in the same round spend no Retry.
+                self.assertEqual((unit["retry_summary"]["used"], unit["retry_summary"]["reruns"]), (0, 2))
                 mech = unit["rounds"][0]["mechanical"]
                 self.assertEqual((mech["state"], [r["state"] for r in mech["earlier_runs"]]), ("pass", ["fail"]))
                 self.assertEqual(unit["rounds"][0]["cards"][0]["earlier_runs"][0]["label"], "Crashed")

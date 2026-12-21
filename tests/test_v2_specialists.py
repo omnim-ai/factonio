@@ -908,6 +908,17 @@ class TestReposAndStatus(_Home):
         self.assertNotIn(str(self.home), json.dumps(client.get(f"{API}/v2/workstreams/{WS}").json()))
 
 
+def _next_whole_second() -> int:
+    """Sleep to the next whole second and return it: a Card created then sorts after every earlier record and before
+    any Card the board creates later (its whole-second ``created_at`` ties break on insertion order)."""
+    import math
+    import time
+
+    now = time.time()
+    time.sleep(math.ceil(now) - now)
+    return math.ceil(now)
+
+
 class TestRetryHistorySpecialist(_Home):
     """A Build retry's ``retry_summary`` marks each specialist round from its own recorded result: the gate covers a
     recorded round only with that round's own active countersign (`specialist_gate.signed_rounds`), never the next."""
@@ -923,13 +934,22 @@ class TestRetryHistorySpecialist(_Home):
                 policy_revision=act["pins"]["policy_revision"], why="accepted", actor="cli")["countersign"]["id"])
 
     def _retry(self) -> list[str]:
-        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
-                                                                       "offset": 2}])
+        self._insert_retry()
         _snapshot(head=OTHER)
         lg._finish(lg._round(POLICY, head=OTHER)["sdk"], "pass", "sdk", head=OTHER)
         unit = self._unit()
         self.assertEqual(unit["specialist_review"]["state"], "pass")
         return unit["retry_summary"]["rounds"]
+
+    def _insert_retry(self) -> None:
+        """The repair Build of the rejected round, created after the rejection it answers (a Retry is charged only for
+        a Build created after its round's rejection)."""
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
+                                                                       "offset": 2}])
+        with connect_closing(db_path=self.home / "kanban.db") as conn:
+            conn.execute("UPDATE tasks SET created_at=? WHERE id='t_b21r'", (_next_whole_second(),))
 
     def test_a_countersigned_rejection_stays_warn_after_the_retry_and_reads_fail_once_revoked(self):
         from factonio.repos import countersign as cs
@@ -952,8 +972,7 @@ class TestRetryHistorySpecialist(_Home):
 
         lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
         self._sign()
-        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
-                                                                       "offset": 2}])
+        self._insert_retry()
         _snapshot(head=OTHER)
         bad = trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="bad",
                                  result="spawned", evidence={"pr_number": 21, "head_sha": OTHER,
@@ -989,7 +1008,6 @@ class TestRetryHistorySpecialist(_Home):
                          ("blocked", "fail"))
 
     def test_a_countersigned_earlier_round_stays_warn_after_a_later_round_lands(self):
-        import time
         from factonio.repos import merge_pr
         from hermes_cli.kanban_db_connect import connect_closing
 
@@ -997,7 +1015,7 @@ class TestRetryHistorySpecialist(_Home):
         self._sign()
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(), "id": "t_b_retry", "offset": 2}])
         with connect_closing(db_path=self.home / "kanban.db") as conn:
-            conn.execute("UPDATE tasks SET created_at=? WHERE id='t_b_retry'", (time.time(),))
+            conn.execute("UPDATE tasks SET created_at=? WHERE id='t_b_retry'", (_next_whole_second(),))
         lg._finish(TestLandedReview._verified_round(self)["sdk"], "pass", "sdk")
         self.assertEqual(self._unit()["retry_summary"]["rounds"][0], "warn")
         with mock.patch("factonio.repos._run_gh", lg.FakeGh()):
@@ -1007,7 +1025,6 @@ class TestRetryHistorySpecialist(_Home):
         self.assertEqual((unit["specialist_review"]["state"], unit["retry_summary"]["rounds"][0]), ("pass", "warn"))
 
     def test_a_malformed_landed_roster_keeps_the_earlier_signed_rounds_warn_and_the_landed_review_blocked(self):
-        import time
         from factonio.repos import countersign as cs
         from factonio.repos import merge_pr
         from factonio.trail.store import query_trail_ro, resolve_db_path
@@ -1018,7 +1035,7 @@ class TestRetryHistorySpecialist(_Home):
         signed = self._sign()
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(), "id": "t_b_retry", "offset": 2}])
         with connect_closing(db_path=self.home / "kanban.db") as conn:
-            conn.execute("UPDATE tasks SET created_at=? WHERE id='t_b_retry'", (time.time(),))
+            conn.execute("UPDATE tasks SET created_at=? WHERE id='t_b_retry'", (_next_whole_second(),))
         lg._finish(TestLandedReview._verified_round(self)["sdk"], "pass", "sdk")
         with mock.patch("factonio.repos._run_gh", lg.FakeGh()):
             landed = merge_pr(lg.REPO, 21, expected_head_sha=SHA)["specialist_review"]["round"]["id"]

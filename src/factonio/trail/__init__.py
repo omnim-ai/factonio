@@ -126,6 +126,7 @@ from .recall import (
     RECALL_DEFAULT_LIMIT as RECALL_DEFAULT_LIMIT,
     RECALL_MAX_LIMIT as RECALL_MAX_LIMIT,
     recall_decisions as recall_decisions,
+    receipt_rows_from_trail as receipt_rows_from_trail,
 )
 from .render import (
     render_metric_snapshots_text as render_metric_snapshots_text,
@@ -250,6 +251,7 @@ __all__ = [
     "read_trail_snapshot",
     "recall_decisions",
     "receipt_history_from_trail",
+    "receipt_rows_from_trail",
     "record_metric_snapshot",
     "record_transition",
     "redact_holdout_text",

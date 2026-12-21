@@ -105,12 +105,24 @@ class TestStampsAndDecisions(unittest.TestCase):
         self.assertFalse(ra.valid_retry_decision({**decision(D1, "complete_fix"), "decision": "note"}, "u1"))
 
 
+def rejected_rounds(builds: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """``builds`` oldest first, each round ended by a rejecting Code Check: the Cards and runs a fresh budget reads."""
+    cards: list[dict[str, Any]] = []
+    runs: dict[str, Any] = {}
+    for n, b in enumerate(builds):
+        cards += [{**b, "created_at": 10 * n}, {"id": f"v{n}", "phase": "verify-code", "body": "", "created_at": 10 * n + 5}]
+        runs[f"v{n}"] = [{"outcome": "completed", "metadata": json.dumps({"verdict": "reject"})}]
+    return cards, runs
+
+
 class TestRetryAllowance(unittest.TestCase):
     def allowance(self, builds: list[dict[str, Any]], dec: Optional[dict[str, Any]], amended: bool = False,
                   budget: tuple[bool, str] = (False, "Retry budget exhausted"),
-                  runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                  runs: Optional[dict[str, Any]] = None, rejected: bool = True) -> dict[str, Any]:
         gov = ra.governing_decision([dec], "u1") if dec else None
-        return ra.retry_allowance(builds, 2, gov, amended, budget=budget, runs=runs or {})
+        cards, verdicts = rejected_rounds(builds) if rejected else (builds, {})
+        return ra.retry_allowance(builds, 2, gov, amended, budget=budget, runs={**verdicts, **(runs or {})},
+                                  cards=cards, receipts=[])
 
     def test_without_a_decision_the_existing_budget_decides_and_its_refusal_is_the_limit(self):
         self.assertEqual(self.allowance([], None, budget=(True, "")),
@@ -138,19 +150,21 @@ class TestRetryAllowance(unittest.TestCase):
 
     def test_an_amended_approach_without_a_positive_limit_allows_nothing(self):
         gov = ra.governing_decision([decision(D1, "different_approach")], "u1")
-        self.assertFalse(ra.retry_allowance([], None, gov, True, budget=(True, ""), runs={})["allowed"])
-        self.assertFalse(ra.retry_allowance([], 0, gov, True, budget=(True, ""), runs={})["allowed"])
+        self.assertFalse(ra.retry_allowance([], None, gov, True, budget=(True, ""), runs={}, cards=[], receipts=[])["allowed"])
+        self.assertFalse(ra.retry_allowance([], 0, gov, True, budget=(True, ""), runs={}, cards=[], receipts=[])["allowed"])
 
-    def test_an_amended_budget_counts_dispatcher_reruns_of_stamped_builds_except_interruptions(self):
+    def test_an_amended_budget_charges_rejected_stamped_rounds_never_dispatcher_reruns(self):
         crashed, limited = {"outcome": "crashed"}, {"outcome": "rate_limited"}
+        stamped = [build(D1, f"b{n}") for n in range(3)]
         for choice in ra.AMENDMENT_CHOICES:
             with self.subTest(choice=choice):
-                rerun = self.allowance([build(D1)], decision(D1, choice), True, runs={"b": [crashed] * 3})
-                self.assertEqual((rerun["allowed"], rerun["limit"], rerun["decision_id"]), (False, True, D1))
-                self.assertIn("Retry budget exhausted: 2 of 2 retries used", rerun["reason"])
-                spared = self.allowance([build(D1)], decision(D1, choice), True, runs={"b": [crashed, limited, limited]})
-                self.assertTrue(spared["allowed"])
-                self.assertTrue(self.allowance([build(D2)], decision(D1, choice), True, runs={"b": [crashed] * 3})["allowed"])
+                reruns = {f"b{n}": [crashed, limited, crashed] for n in range(3)}
+                rerun = self.allowance(stamped, decision(D1, choice), True, runs=reruns, rejected=False)
+                self.assertTrue(rerun["allowed"])  # three Builds, no rejected round between them: nothing spent
+                spent = self.allowance(stamped, decision(D1, choice), True, runs=reruns)
+                self.assertEqual((spent["allowed"], spent["limit"], spent["decision_id"]), (False, True, D1))
+                self.assertIn("Retry budget exhausted: 2 of 2 retries used", spent["reason"])
+                self.assertTrue(self.allowance([build(D2), *stamped[:1]], decision(D1, choice), True)["allowed"])
 
     def test_assessment_needs_a_done_newest_build_with_evidence_and_no_unfinished_verify(self):
         done = {"id": "b", "status": " Done "}
@@ -366,6 +380,16 @@ def _complete(card_id: str, meta: dict[str, Any], status: str = "done") -> None:
         conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card_id))
         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
                      "VALUES (?, 'factonio', 'done', 1, 2, 'completed', ?)", (card_id, json.dumps(meta)))
+
+
+def _reject_now(build_id: str, check_id: str) -> None:
+    """A Code Check of ``build_id`` created and rejecting now: its round is rejected, so the Unit's next Build spends
+    a Retry (`verification.panel.unit_round_charges`)."""
+    import time
+
+    check = {**card(check_id, "code", 0), "created_at": int(time.time()), "parents": (build_id,)}
+    _seed([check], {check_id: [{**run("reject", [{"rule": "r", "kind": "code", "issue": "x"}]),
+                                "ended_at": check["created_at"]}]})
 
 
 def _rows(name: str) -> list[dict[str, Any]]:
@@ -627,11 +651,14 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertIs(first["ok"], True, first)
             self.assertEqual(ra.parse_retry_decision_stamp(_cards()[first["task_id"]]["body"]), decision_id)
             self.assertNotIn(ra.FIX_INVENTORY_HEADING, _cards()[first["task_id"]]["body"])
-            self.assertIs(_spawn(tools)["ok"], True)  # max_retries + 1 Builds under the decision
+            unrejected = _spawn(tools)  # no rejected round since the fresh slot: this Build spends nothing
+            self.assertIs(unrejected["ok"], True, unrejected)
+            _reject_now(unrejected["task_id"], "t_rj1")
+            self.assertIs(_spawn(tools)["ok"], True)  # Retry 1 of max_retries 1 under the decision
             spent = _spawn(tools)["retry_limit"]
             self.assertEqual((spent["decision_id"], spent["awaiting"]), (decision_id, "verify"))
 
-    def test_a_re_run_stamped_build_spends_the_fresh_budget(self):
+    def test_re_runs_of_a_stamped_build_never_spend_the_fresh_budget_and_a_rejected_round_does(self):
         tools = _tools()
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
@@ -641,6 +668,10 @@ class TestOwnerDecision(unittest.TestCase):
                 for outcome in ("crashed", "crashed"):
                     conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome) "
                                  "VALUES (?, 'factonio', 'failed', 1, 2, ?)", (first, outcome))
+            _reject_now(first, "t_rj1")
+            repair = _spawn(tools)
+            self.assertIs(repair["ok"], True, repair)  # the crash reruns spent nothing; the rejection spends Retry 1
+            _reject_now(repair["task_id"], "t_rj2")
             before = set(_cards())
             spent = _spawn(tools)
             self.assertIs(spent["ok"], False, spent)
@@ -1218,10 +1249,11 @@ class TestAmendmentSpawning(unittest.TestCase):
         self.assertEqual(waiting["retry_limit"]["awaiting"], "amendment")
         self.assertIn("`factonio_spawn_amendment`", waiting["error"])
         _complete(card_id, {"phase": "define", "planned_units": 1})
-        for _ in range(2):  # max_retries + 1 Builds under the decision
+        for n in range(2):  # max_retries + 1 Builds under the decision, each round rejected
             built = _spawn(self.tools)
             self.assertIs(built["ok"], True, built)
             self.assertEqual(ra.parse_retry_decision_stamp(_cards()[built["task_id"]]["body"]), decision_id)
+            _reject_now(built["task_id"], f"t_rj{n}")
         spent = _spawn(self.tools)
         self.assertEqual((spent["ok"], spent["retry_limit"]["decision_id"]), (False, decision_id))
 
@@ -1446,12 +1478,18 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
                 _register(home, max_retries=limit)
                 advisory_board("code")
                 receipt = _mechanical_failure()
-                out = _spawn(tools)
-                card_id = out["task_id"] if limit == 3 else out["retry_limit"]["assessment_task_id"]
-                body = _cards()[card_id]["body"]
-                self.assertEqual(ra.ledger_open_code_ids(body), [f"{receipt}#1"])
+                out = _spawn(tools)  # the failed receipt rejects round 2: this Build is Retry 1, below or at the limit
+                self.assertIn(f"this is Retry 1 of max_retries {limit}", _cards()[out["task_id"]]["body"])
+                if limit == 1:  # its own rejected round would be a second Retry: the one assessment instead
+                    _complete(out["task_id"], {"head_sha": SHA2})
+                    _mechanical_failure(out["task_id"])
+                    again = _spawn(tools)
+                    self.assertIn("retry_limit", again, again)
+                    out = {"task_id": again["retry_limit"]["assessment_task_id"]}
+                body = _cards()[out["task_id"]]["body"]
+                self.assertIn(f"{receipt}#1", ra.ledger_open_code_ids(body))
                 self.assertIn("`t_c1#1`", body.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
-                self.assertEqual(_persisted()[1:], (1, 0) if limit == 3 else (0, 1))
+                self.assertEqual(_persisted()[1:], (1, 0) if limit == 3 else (1, 1))
         cases = {"clean ledger": (None, None),
                  "blocking code": ("code", {"t_c2": [run("reject", [{"rule": "r", "kind": "code", "issue": "x"}])]}),
                  "legacy reject without a finding": ("code", {"t_c2": [run("reject", [])]}),
