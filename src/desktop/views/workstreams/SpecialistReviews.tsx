@@ -19,10 +19,10 @@ const NOTE = 'separate from Code Check, Behavior Check and the Verification Pane
 
 const mono = (v: string | null) => (v === null ? 'None' : <code className="fc2-mono" title={v}>{shortSha(v)}</code>)
 
-/** The served status word with its tone; a running reviewer shows the stock spinner (the word already names it). */
+/** The served word names the state, so the reviewer's running mark is decorative. */
 function Status({ r }: { r: SpecialistReviewerV2 }) {
   return <span className="fc2-card-status fc2-tone" data-tone={r.tone}>
-    {r.state === 'pending' ? <Glyph key="g" kind="spin" label={null} /> : <ToneGlyph key="g" tone={r.tone} />}
+    {r.state === 'pending' ? <Glyph key="g" kind="running" label={null} /> : <ToneGlyph key="g" tone={r.tone} />}
     <span key="t">{r.label}</span>
   </span>
 }

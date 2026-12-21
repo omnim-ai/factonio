@@ -37,12 +37,12 @@ function UnitTime({ unit }: { unit: TimedUnit }) {
   return <span className="fc2-urow-time" title="Active time">{text}</span>
 }
 
-/** Running: the spinner and the served live active time; a served need: a flat `◆ Needs you` (the amber head is the
+/** Running: double chevrons and the served live active time; a served need: a flat `◆ Needs you` (the amber head is the
  * chip); else nothing. */
 function RightSlot({ unit }: { unit: UnitSummaryV2 }) {
   if (unit.state === 'running') {
     return <span className="fc2-urow-run">
-      <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="spin" label="Running" /></span>
+      <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="running" label="Running" /></span>
       {hasTimer(unit) ? <UnitTime key="t" unit={unit} /> : null}
     </span>
   }

@@ -3,7 +3,7 @@
 // and AI Verification share one grammar: current rows (live without a click while running or in trouble), then on
 // open one hairline and the earlier rounds. Each stage row carries a 24×24 open-in-dashboard icon beside its chevron.
 // A served `retry_limit` adds the `Retry assessment` row before the Merge Gate (closed by default; no decision control).
-// Running stages, checks, lanes and reviewers carry the spinner.
+// Running stages, checks, lanes and reviewers carry the same mark.
 // Renders served fields and served actions only (no client tally); full logs, models and the panel re-check stay in
 // the Inspector.
 import type { PluginContext } from '@hermes/plugin-sdk'
@@ -132,8 +132,7 @@ function stateView(unit: UnitDetailV2, s: StageV2, taxonomy: Tax, ci: CiView | n
   return { glyph: <StateGlyph state={s.status} label={name(word)} />, word, tone: s.status }
 }
 
-/** CI, Reviews, Branch: the served Merge Gate cells and their served words; an `info` cell (CI `Running`) spins. Of
- * historical evidence: `Last: <word>`, no glyph. */
+/** CI, Reviews, Branch: an `info` cell gets the running mark. Historical evidence: `Last: <word>`, no glyph. */
 function GateCells({ unit, ci }: { unit: UnitDetailV2; ci: CiView | null }) {
   if (ci?.historical === true) return (unit.merge_gate?.cells ?? []).map(c => <Cell key={c.key} glyph={null} label={c.label} value={c.value ? lastOf(ci, c.value) : null} tone="muted" />)
   return (unit.merge_gate?.cells ?? []).map(c => <Cell key={c.key} glyph={c.state === 'info' ? <RunningGlyph /> : <ToneGlyph tone={c.state} />} label={c.label} value={c.value} tone={c.state} />)

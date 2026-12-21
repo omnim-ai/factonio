@@ -52,7 +52,7 @@ const BY_STATE: Readonly<Record<string, RetryView>> = {
   stopped: { glyph: 'dash', glyphTone: 'muted', tone: 'said' },
 }
 const ASSESSMENT: Readonly<Record<string, RetryView>> = {
-  running: { glyph: 'spin', glyphTone: 'info', tone: 'live' },
+  running: { glyph: 'running', glyphTone: 'info', tone: 'live' },
   warn: { glyph: 'dia', glyphTone: 'warn', tone: 'warn' },
 }
 
@@ -80,7 +80,7 @@ export function RetryHeadLine({ unit }: { unit: UnitSummaryV2 }) {
   </p>
 }
 
-/** The amendment Card in the four-column lane grammar (a running one spins). */
+/** The amendment Card in the four-column lane grammar. */
 const Amendment = ({ card, taxonomy }: { card: CardV2; taxonomy: Tax }) =>
   <Rows label="Amendment"><LaneRow lane={cardLane(card)} taxonomy={taxonomy} check={false} name="Amendment" /></Rows>
 

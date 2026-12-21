@@ -1628,15 +1628,15 @@ class TestRailHeaderLayoutInChromium(unittest.TestCase):
         wrapped = {(r["font"], r["pane"]) for r in self.rows if r["ws"] == "run-long" and r["name"]["bottom"] - r["name"]["top"] > 20}
         self.assertLessEqual({(f, p) for f in ("host", "Arial") for p in (260, 280, 320, 344)}, wrapped)  # wide panes may fit it
 
-    def test_each_status_reads_its_words_after_one_leading_glyph_and_only_collapsed_running_work_spins_open_children_do(self):
-        spin, x, dot = ([[g, "true", True]] for g in ("spinner", "x", "dot"))
-        want = {"run-short": spin, "run-badge": spin, "run-nounits": spin, "run-long": spin, "wait-badge": [], "attn-long": x, "done-badge": dot}
+    def test_each_status_reads_its_words_after_one_leading_glyph_and_only_collapsed_running_work_has_a_running_mark(self):
+        running, x, dot = ([[g, "true", True]] for g in ("running", "x", "dot"))
+        want = {"run-short": running, "run-badge": running, "run-nounits": running, "run-long": running, "wait-badge": [], "attn-long": x, "done-badge": dot}
         words = {"in_progress": "In progress", "waiting": "Waiting · Between units", "attention": "Attention", "done": "Done"}
-        self.assertEqual({(r["ws"], r["expanded"], json.dumps(r["spinners"]), r["badgeText"], r["nameText"] == r["toggleText"]) for r in self.rows},
-                         {(r["ws"], r["expanded"], json.dumps([] if want[r["ws"]] == spin and r["expanded"] == "true" else want[r["ws"]]), words[r["status"]], True) for r in self.rows})
+        self.assertEqual({(r["ws"], r["expanded"], json.dumps(r["glyphs"]), r["badgeText"], r["nameText"] == r["toggleText"]) for r in self.rows},
+                         {(r["ws"], r["expanded"], json.dumps([] if want[r["ws"]] == running and r["expanded"] == "true" else want[r["ws"]]), words[r["status"]], True) for r in self.rows})
 
     def test_a_served_status_never_squeezes_the_title(self):
-        # Same title, any status: the title row is identical, so a reason or a spinner never takes width from it.
+        # Same title, any status: the title row is identical, so a reason or a glyph never takes width from it.
         names: dict[tuple[str, int, str], set[str]] = {}
         for r in self.rows:
             if r["ws"] in ("run-badge", "wait-badge", "done-badge"):
@@ -1928,7 +1928,7 @@ class TestRailClocksAndGateEvidenceInChromium(unittest.TestCase):
     lanes served stale execution anchors keep their recorded time (a genuine 0s too), folded and open; and failing
     Merge Gate evidence (CI Rejected, Reviews Changes requested, Branch Conflicts) reflows whole, never clipped or
     scrolling sideways, dark and light, from 260px past 560px in the one layout; every scene's rail, all stages open,
-    never says Failed / Consensus Reject / Review rejection and spins only in running units."""
+    never says Failed / Consensus Reject / Review rejection and marks only running units as running."""
 
     PANES = (260, 280, 320, 480, 559, 560, 561)
     SWEEP = ("",) + tuple(f"verify-{n}" for n in ("pending", "running", "pass", "disagreement", "failure", "missing", "plain", "fastpath", "blocked", "stale", "legacy", "local"))
@@ -1980,11 +1980,12 @@ class TestRailClocksAndGateEvidenceInChromium(unittest.TestCase):
                 host = r["rail"]
                 self.assertTrue(all(host["x"] - 0.5 <= c["box"]["x"] and c["box"]["r"] <= host["r"] + 0.5 for c in r["gate_cells"]), r["gate_cells"])
 
-    def test_no_retired_word_and_spinners_only_in_running_units_in_every_scene(self):
+    def test_no_retired_word_and_static_running_marks_only_in_running_units_in_every_scene(self):
         self.assertEqual(len(self.sweep), 2 * 3 * len(self.SWEEP))
         for r in self.sweep:
             with self.subTest(react=r["react"], scene=r["scene"], pane=r["pane"]):
                 self.assertEqual(r["banned"], [])
+                self.assertEqual(r["animated"], 0)
                 self.assertEqual([u for u in r["units"] if (u[2] > 0) != (u[1] == "running")], [])
                 self.assertEqual(r["more"], "View all in dashboard\u2197" if r["scene"] == "verify-local" else None)
         self.assertTrue(any(u[1] == "running" for r in self.sweep for u in r["units"]))

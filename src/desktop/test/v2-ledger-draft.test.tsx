@@ -273,7 +273,7 @@ describe('anchored composer', () => {
 })
 
 describe('Draft from session', () => {
-  test('in flight: the label stays with the stock spinner, disabled and aria-busy; the form stays editable; only the draft request is sent', async () => {
+  test('in flight: the label stays with the Drafting mark, disabled and aria-busy; the form stays editable; only the draft request is sent', async () => {
     const gate = deferred<unknown>()
     const l = openEvidence(() => gate.promise)
     click(act(l.at(), 'draft-evidence'))
@@ -281,7 +281,8 @@ describe('Draft from session', () => {
     await settle()
     let tree = l.at()
     const btn = act(tree, 'draft-evidence')
-    expect([normText(btn), btn.props['disabled'], btn.props['aria-busy'], find(btn, byAttr('data-glyph', 'spinner')) !== null]).toEqual(['Draft from session', true, 'true', true])
+    expect([normText(btn), btn.props['disabled'], btn.props['aria-busy']]).toEqual(['Draft from session', true, 'true'])
+    expect(get(btn, byAttr('data-glyph', 'running')).props['aria-label']).toBe('Drafting')
     expect([normText(get(form(tree), byAttr('role', 'status'))), named(tree, 'why').props['disabled'], act(tree, 'save').props['disabled']]).toEqual(['Reading the Trail, card and session…', false, false])
     change(named(tree, 'why'), 'Typed while drafting.')
     expect([postsTo(l.m, '/v2/trail/evidence-draft'), postsTo(l.m, '/v2/trail/decisions')]).toEqual([[{ decision_id: 'd_fix' }], []])
@@ -289,6 +290,7 @@ describe('Draft from session', () => {
     await settle()
     tree = l.at()
     expect([named(tree, 'why').props['value'], act(tree, 'draft-evidence').props['aria-busy'], postsTo(l.m, '/v2/trail/decisions')]).toEqual(['Typed while drafting.', 'false', []])
+    expect(find(act(tree, 'draft-evidence'), byAttr('data-glyph', 'running'))).toBeNull()
   })
 
   test('drafted with a model: status, sources, filled rows with provenance, Text, Couldn\'t verify; saving records drafted_with', async () => {
@@ -410,7 +412,8 @@ describe('Draft from session', () => {
     click(act(l.at(), 'save'))
     await settle()
     const pending = l.at()
-    // Save took over: the draft spinner is gone and drafting cannot start beside the pending post.
+    // Save took over: the draft mark is gone and drafting cannot start beside the pending post.
+    expect(find(act(pending, 'draft-evidence'), byAttr('data-glyph', 'running'))).toBeNull()
     expect([act(pending, 'save').props['disabled'], act(pending, 'draft-evidence').props['disabled'], act(pending, 'draft-evidence').props['aria-busy']]).toEqual([true, true, 'false'])
     settleDraft(gate)
     await settle()
@@ -548,9 +551,8 @@ describe('Unit 6 styles', () => {
     expect(unit6.filter(l => /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(|transition|animation|@keyframes/i.test(l))).toEqual([])
   })
 
-  test('reduced motion and a paused renderer zero every transition and stop the draft spinner', () => {
-    expect(STYLES).toMatch(/@media \(prefers-reduced-motion: reduce\) \{[^]*?\.fc2-spin \{ animation: none; \}/)
-    expect(STYLES).toContain(':root[data-renderer-animations-paused] .fc2-spin { animation: none !important; }')
+  test('reduced motion and a paused renderer still disable transitions', () => {
+    expect(STYLES).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*:is\(\.fc2-page, [^}]*transition-duration: 0ms !important;/)
     expect(STYLES).toContain(':root[data-renderer-animations-paused] :is(.fc2-page, .fc2-beacon-wrap, .fc2-root) :is(*, *::before) { transition-duration: 0ms !important; }')
   })
 })

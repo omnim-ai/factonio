@@ -62,7 +62,7 @@ export const phaseOrder = (phases: Iterable<string>): string[] => {
   return [...CHECKS.filter(p => seen.includes(p)), ...seen.filter(p => !CHECKS.includes(p))]
 }
 
-/** Decorative (the visible word names the state): the spinner on a served running card, the verdict's tone, a
+/** Decorative (the visible word names the state): the running mark on a served running card, the verdict's tone, a
  * finished non-check card's done dot, else a muted ring. */
 function LaneGlyph({ lane, taxonomy, check }: { lane: LaneView; taxonomy: Tax; check: boolean }) {
   if (lane.status === 'running') return <RunningGlyph />

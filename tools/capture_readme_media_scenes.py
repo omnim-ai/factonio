@@ -358,7 +358,7 @@ RAIL_LAYOUT_HTML = f"""<!doctype html>
         expanded: sec.querySelector('[data-action="toggle-ws"]').getAttribute('aria-expanded'),
         rail: box(sec.closest('.fc2-rail')), head: box(sec.querySelector('.fc2-rws-head')), name: box(name), badge: box(badge),
         count: box(sec.querySelector('.fc2-rws-count')), menu: box(sec.querySelector('[data-action="ws-menu"]')),
-        spinners: [...badge.querySelectorAll('svg')].map(g => [g.dataset.glyph, g.getAttribute('aria-hidden'), g === badge.firstElementChild]),
+        glyphs: [...badge.querySelectorAll('svg')].map(g => [g.dataset.glyph, g.getAttribute('aria-hidden'), g === badge.firstElementChild]),
         badgeText: badge.textContent, nameText: name.textContent, toggleText: sec.querySelector('[data-action="toggle-ws"]').textContent,
         title: name.getAttribute('title'), scrollWidth: name.scrollWidth, clientWidth: name.clientWidth,
         whiteSpace: cs.whiteSpace, textOverflow: cs.textOverflow, overflowX: cs.overflowX }};

@@ -310,8 +310,8 @@ describe('unit Signal Spine', () => {
     const ai = get(get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_2')), n => n.props['data-stage'] === 'ai_verification' && n.type === 'li')
     const lanes = get(ai, hasCls('fc2-lanes'))
     expect(normText(lanes)).toMatch(/^Code Check Running 1m \d+s Behavior Check Pass 30s$/)
-    // The running lane spins (decorative: its visible word names the state); the decided lane does not.
-    expect([findAll(lanes, byAttr('data-glyph', 'spinner')).map(h => h.node.props['aria-hidden']), findAll(lanes, byAttr('data-glyph', 'run')).length]).toEqual([['true'], 0])
+    // Only the running lane has a running mark (decorative: its visible word names the state).
+    expect([findAll(lanes, byAttr('data-glyph', 'running')).map(h => h.node.props['aria-hidden']), findAll(lanes, byAttr('data-glyph', 'run')).length]).toEqual([['true'], 0])
   })
 
   test('a served record_retry_decision never renders on the rail: not on the stack row, its opened item or the unit strip, also when the inbox does not hold it', () => {
@@ -380,7 +380,7 @@ describe('unit Signal Spine', () => {
     const dot = (key: string) => findAll(get(row(key), hasCls('fc2-urow-title')), byAttr('aria-label', 'Completed')).map(h => [h.node.props['data-glyph'], h.node.props['role']])
     expect(['m7', 'd7', 'q7', 'pr:1', 'pr:2'].map(dot)).toEqual([[['dot', 'img']], [['dot', 'img']], [], [], []])
     expect(get(get(row('m7'), hasCls('fc2-urow-title')), hasCls('fc2-spine-step')).props['data-tone']).toBe('ok')
-    // The toggle is the title (and a running spinner or Needs you); the served word sits on line 2 of every row.
+    // The toggle is the title (and a running mark or Needs you); the served word sits on line 2 of every row.
     const line2 = (key: string) => get(get(alpha, n => n.type === 'li' && n.props['data-unit'] === key), hasCls('fc2-urow-sub'))
     expect(['m7', 'd7', 'q7'].map(k => [normText(row(k)), normText(get(line2(k), hasCls('fc2-urow-badge')))])).toEqual([['Unit m7', 'Merged'], ['Done one', 'Done'], ['Unit q7', 'Queued']])
     expect(find(alpha, byAttr('data-glyph', 'merge'))).toBe(null)
@@ -618,7 +618,7 @@ describe('unit Signal Spine', () => {
     let tree = m.render()
     const live = get(section(tree, 'alpha'), byAttr('aria-label', 'Framing in progress'))
     expect(findAll(live, n => n.type === 'li').map(h => normText(h.node))).toEqual(['Define acme · opus 1m 15s'])
-    expect(get(live, byAttr('data-glyph', 'spinner')).props['aria-label']).toBe('Running')
+    expect(get(live, byAttr('data-glyph', 'running')).props['aria-label']).toBe('Running')
     expect(normText(section(tree, 'alpha'))).not.toContain('No delivery units yet.')
     expect(normText(get(section(tree, 'beta'), byAttr('data-unit', 'pr:7')))).toBe('Live one 1m 10s Running')
     // Served unavailable execution time (null seconds, no anchor): both running rows show no clock, never a `0s`.
@@ -664,7 +664,7 @@ describe('Define and Design rows', () => {
 
   test('every served status has its glyph, tone and word (the shared framingStepView); queued and skipped rows are quiet', () => {
     const want: [string, string, string, string][] = [
-      ['pending', 'ring', 'muted', 'queued'], ['running', 'spinner', 'info', 'running'], ['pass', 'dot', 'ok', 'done'],
+      ['pending', 'ring', 'muted', 'queued'], ['running', 'running', 'info', 'running'], ['pass', 'dot', 'ok', 'done'],
       ['awaiting', 'half', 'warn', 'awaiting your approval'], ['warn', 'dia', 'warn', 'needs attention'], ['fail', 'x', 'bad', 'blocked'], ['skipped', 'dash', 'muted', 'skipped'],
     ]
     for (const [status, glyph, tone, word] of want) {
