@@ -75,6 +75,18 @@ def trail_rows(home: Path) -> list[tuple[str, str]]:
                             PROBE_DECISIONS).fetchall()
 
 
+# The generic writers of a previous Factonio sharing the Trail, which did not reserve the probe names: the human
+# routes store a canonical phase as ``human``; an agent tool stores any phase as ``worker`` / ``orchestrator``.
+PREVIOUS_WRITERS = (("verify", "human"), ("decision_host", "orchestrator"), ("decision_host", "worker"))
+
+
+def previous_writer_note(decision: str, phase: str, actor: str, **evidence: Any) -> str:
+    from factonio.trail import log_decision
+
+    return str(log_decision(decision, phase=phase, actor=actor, why="A previous writer's note.", evidence=evidence,
+                            result="accepted")["id"])
+
+
 def owner_cli() -> core.Caller:
     return core.Caller(surface="cli", worker=False, automation=(), interactive=True)
 
@@ -320,7 +332,7 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertEqual(first.json()["receipt"], again.json()["receipt"])
         self.assertEqual((first.json()["replayed"], again.json()["replayed"]), (False, True))
         self.assertEqual(rows, [("decision_host_probe", "cli"), ("decision_host_choice", "human"),
-                                ("decision_host_continuation", "orchestrator")])
+                                ("decision_host_continuation", "human")])
         self.assertEqual([c[2] for c in host.calls], ["agent:main:local:dm:local-cli-driver"])
         self.assertIn(first.json()["receipt"]["id"], host.calls[0][0])
         self.assertEqual((view["state"], view["choices"], view["continuation"]), ("decided", [], "accepted"))
@@ -477,7 +489,7 @@ class TestAuthorityHttp(unittest.TestCase):
         with owner_home(host) as home:
             probe = api.open()
             res = api.post(probe["id"], choice_body(probe))
-            self.assertEqual(trail_rows(home)[-1], ("decision_host_continuation", "orchestrator"))
+            self.assertEqual(trail_rows(home)[-1], ("decision_host_continuation", "human"))
         self.assertEqual((res.status_code, res.json()["request"]["continuation"], len(host.calls)),
                          (201, "not_delivered", 1))
 
@@ -496,6 +508,75 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertEqual((again.status_code, again.json()["request"]["continuation"]), (200, "unknown"))
         self.assertEqual(rows, ["decision_host_probe", "decision_host_choice"], "nothing guesses the lost outcome")
         self.assertEqual(len(host.calls), 1, "the notice is never sent twice")
+
+    def test_authority_previous_writer_notes_neither_decide_a_probe_nor_block_the_owner_choice(self):
+        api, host = _Http(), FakeHost()
+        with owner_home(host):
+            probe = api.open()
+            notes = [previous_writer_note(dh.store.CHOICE_DECISION, phase, actor, probe_id=probe["id"],
+                                          choice="decline", surface="dashboard")
+                     for phase, actor in PREVIOUS_WRITERS]
+            before = api.get(probe["id"]).json()["request"]
+            won = api.post(probe["id"], choice_body(probe))
+            replay = api.post(probe["id"], choice_body(probe))
+            after = api.get(probe["id"]).json()["request"]
+        self.assertEqual((before["state"], before["receipt"], before["continuation"]), ("open", None, "not_started"))
+        self.assertEqual([c["id"] for c in before["choices"]], ["confirm", "decline"])
+        self.assertEqual((won.status_code, replay.status_code, replay.json()["replayed"]), (201, 200, True), won.text)
+        receipt = won.json()["receipt"]
+        self.assertNotIn(receipt["id"], notes)
+        self.assertEqual((receipt["choice"], replay.json()["receipt"]), ("confirm", receipt))
+        self.assertEqual((after["state"], after["receipt"], after["continuation"]), ("decided", receipt, "accepted"))
+        self.assertEqual(len(host.calls), 1, "one notice, for the genuine receipt")
+        self.assertIn(receipt["id"], host.calls[0][0])
+
+    def test_authority_only_the_winning_receipts_own_outcome_sets_the_continuation(self):
+        api = _Http()
+        for accept, lost, expected in ((False, False, "not_delivered"), (True, True, "unknown")):
+            host = FakeHost(accept=accept)
+            with owner_home(host):
+                probe = api.open()
+                with mock.patch.object(dh.store, "record_continuation",
+                                       side_effect=sqlite3.OperationalError("locked") if lost else dh.store.record_continuation):
+                    receipt = api.post(probe["id"], choice_body(probe)).json()["receipt"]
+                for phase, actor in PREVIOUS_WRITERS:
+                    for receipt_id in (receipt["id"], "d_ffffffffffff"):
+                        previous_writer_note(dh.store.CONTINUATION_DECISION, phase, actor, probe_id=probe["id"],
+                                             receipt_id=receipt_id, accepted=True)
+                views = [api.get(probe["id"]).json()["request"], dh.probe_view(probe["id"], "cli")]
+                replay = api.post(probe["id"], choice_body(probe))
+            self.assertEqual([v["continuation"] for v in views], [expected] * 2, expected)
+            self.assertEqual([v["receipt"] for v in views], [receipt] * 2)
+            self.assertEqual((replay.status_code, replay.json()["request"]["continuation"]), (200, expected))
+            self.assertEqual(len(host.calls), 1, "the notice is attempted once and never resent")
+
+    def test_authority_concurrent_choices_amid_previous_writer_notes_record_exactly_one(self):
+        import threading
+
+        with owner_home(FakeHost()) as home:
+            probe = dh.open_probe(owner_cli(), driver_session=None)
+            for phase, actor in PREVIOUS_WRITERS:
+                previous_writer_note(dh.store.CHOICE_DECISION, phase, actor, probe_id=probe["id"], choice="decline")
+            start, outcomes = threading.Barrier(4), []
+
+            def claim(n: int) -> None:
+                start.wait()
+                try:
+                    dh.store.record_choice(probe["id"], {"choice": "confirm", "surface": "cli"},
+                                           expires_at=probe["expires_at"], actor="cli", idempotency_key=f"key-{n:04}",
+                                           now=lambda: datetime.now(timezone.utc))
+                    outcomes.append("won")
+                except dh.store.ProbeChoiceConflict:
+                    outcomes.append("conflict")
+            workers = [threading.Thread(target=claim, args=(n,)) for n in range(4)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            view = dh.probe_view(probe["id"], "cli")
+            owner_rows = [r for r in trail_rows(home) if r == ("decision_host_choice", "cli")]
+        self.assertEqual(sorted(outcomes), ["conflict"] * 3 + ["won"])
+        self.assertEqual((len(owner_rows), view["state"]), (1, "decided"))
 
     def test_authority_store_failures_never_deny_a_committed_write(self):
         api, locked = _Http(), sqlite3.OperationalError("locked")

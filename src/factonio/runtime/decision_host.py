@@ -220,10 +220,10 @@ def _continuation(probe: _Probe) -> str:
         return "not_requested"
     if probe.record["choice"] is None:
         return "not_started"
-    outcomes = probe.record["continuations"]
-    if not outcomes:
+    outcome = probe.record["continuation"]
+    if outcome is None:
         return "unknown"
-    return "accepted" if outcomes[-1]["evidence"].get("accepted") is True else "not_delivered"
+    return "accepted" if outcome["evidence"].get("accepted") is True else "not_delivered"
 
 
 def _view(probe: _Probe, surface: str, now: datetime) -> dict[str, Any]:
@@ -267,7 +267,7 @@ def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> None:
         return
     accepted = inject_session_notice(lambda: _keyed_route(key), lambda: result_text(probe.id, receipt))
     with contextlib.suppress(sqlite3.Error, OSError):  # the choice stands; its outcome then reads unknown
-        store.record_continuation(probe.id, str(receipt["id"]), accepted=accepted)
+        store.record_continuation(probe.id, receipt, accepted=accepted)
 
 
 def _record(probe: _Probe, terms: Terms, intent: str, key: Any, now: Callable[[], datetime]) -> tuple[Any, bool]:
