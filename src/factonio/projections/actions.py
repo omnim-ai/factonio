@@ -233,12 +233,14 @@ def recheck_blocker_action(*, item_id: str) -> dict[str, Any]:
 
 def record_retry_decision_action(*, repo: str, workstream: str, unit: Optional[str], assessment_card_id: str,
                                  expected_run_id: int, choice: str, label: str, consequence: str,
-                                 disabled_reason: Optional[str] = None) -> dict[str, Any]:
+                                 disabled_reason: Optional[str] = None, owner_why: bool = False) -> dict[str, Any]:
     """The owner's Retry-limit ``choice`` on run ``expected_run_id`` of assessment Card ``assessment_card_id`` (`POST
-    /retry-decision`); no typed reason: the server records that run's recommendation as the why. The ``unit`` pin is
-    served even when ``None`` (the implicit Unit), so the client posts it as ``null``."""
+    /retry-decision`). ``owner_why`` (the choice directs the next Build: `retry_assessment.owner_reason_required`)
+    serves the required ``why`` input; otherwise there is no typed reason and the server records that run's
+    recommendation as the why. The ``unit`` pin is served even when ``None`` (the implicit Unit), so the client posts
+    it as ``null``."""
     pins = {"repo": repo, "workstream": workstream, "unit": unit, "assessment_card_id": assessment_card_id,
             "expected_run_id": expected_run_id, "choice": choice}
     out = action("record_retry_decision", label, consequence, "/retry-decision", pins=pins,
-                 disabled_reason=disabled_reason)
+                 inputs=[_why()] if owner_why else None, disabled_reason=disabled_reason)
     return {**out, "pins": pins}

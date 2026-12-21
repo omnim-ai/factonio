@@ -16,6 +16,9 @@ RESUME: dict[str, str] = {
                      "that Card is done",
     "verification_problem": "fix verification; no Build follows this decision",
 }
+# A `different_approach` / `spec_conflict` whose `retry_assessment.decision_effect` is ``directed_build``.
+RESUME_DIRECTED = ("request the next Build this decision directs (`factonio_spawn_build`) once, unless it already "
+                   "exists; it carries the owner's reason and needs no amendment")
 
 
 def wake_session_key(session_id: Any, subs: Sequence[Any], profile: Optional[str]) -> Optional[str]:
@@ -33,9 +36,10 @@ def wake_session_key(session_id: Any, subs: Sequence[Any], profile: Optional[str
 
 def wake_notice(row: Mapping[str, Any]) -> str:
     """The continuation request of a recorded decision ``row`` (`record_retry_decision`'s result): safe identity, the
-    decision id and choice only, never worker prose or client routing."""
+    decision id, choice and effect only, never worker prose or client routing."""
+    resume = RESUME_DIRECTED if row.get("effect") == "directed_build" else RESUME[row["choice"]]
     unit = f", Unit `{row['unit']}`" if row.get("unit") else ""
     return (f"[Factonio] The owner recorded Retry-limit decision `{row['decision_id']}` ({row['choice']}) on assessment "
             f"Card `{row['assessment_card_id']}` of Workstream `{row['workstream']}`{unit}. Check that decision and the "
             f"work already started, respect pause and every other gate, then resume only the recorded action: "
-            f"{RESUME[row['choice']]}.")
+            f"{resume}.")

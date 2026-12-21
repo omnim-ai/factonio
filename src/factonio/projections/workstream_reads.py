@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from .. import trail
 from ..foundation.store_kanban import (
@@ -88,12 +88,14 @@ def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> d
 
 
 def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
-                      repos: dict[str, tuple[Optional[dict[str, Any]], Optional[int]]]) -> dict[str, RetryInputs]:
+                      repos: dict[str, tuple[Optional[dict[str, Any]], Optional[int]]],
+                      modes: Optional[Mapping[str, Optional[str]]] = None) -> dict[str, RetryInputs]:
     """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, or more Build
     executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more): the very rows
     `guard_retry_limit` reads (every Card, archived too,
     with its body, Kanban parents and idempotency key; full runs; the Trail rows), in one batch over the lent
-    connections. ``repos``: each workstream's registered Repository entry and resolved ``max_retries``.
+    connections. ``repos``: each workstream's registered Repository entry and resolved ``max_retries``; ``modes``
+    its resolved mode (the snapshot's, start evidence first; absent: unknown).
     ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503). A `trail.db` these reads take as absent
     (`watermark.open_trail`) serves no step and no choice: unknown evidence authorizes nothing.
 
@@ -124,5 +126,6 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
-            receipts=[r for r in rows[name] if r["decision"] != RETRY_LIMIT_DECISION])
+            receipts=[r for r in rows[name] if r["decision"] != RETRY_LIMIT_DECISION],
+            mode=(modes or {}).get(name))
     return out

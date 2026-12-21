@@ -740,8 +740,9 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
     humans = ledger.human_counts_on(tconn, names)
-    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
-        ws, {}).get("repo"), policies) for ws in names})
+    metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
+    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws].get("repo"), policies)
+                                                    for ws in names}, {ws: metas[ws].get("mode") for ws in names})
     out = {}
     for ws in names:
         mine = by_ws.get(ws, [])

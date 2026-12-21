@@ -11,6 +11,14 @@ from ..orchestrator.retry_limit import record_promise_approval, record_retry_dec
 from ..verification.retry_assessment import OUTCOMES
 from .commands_common import emit_error_and_exit, emit_json
 
+# What the recorded decision allows next, by its `retry_assessment.decision_effect`.
+NEXT_STEP = {
+    "one_build": "the one Build it allows, carrying the Fix Inventory",
+    "directed_build": "the next Build, directed by this reason; no Specification amendment",
+    "amendment": "the Define amendment Card stamped with it; no Build before it is done",
+    "none": "a verification fix; no Build follows it",
+}
+
 
 def build_retry_decision_parser(p: Any) -> Any:
     p.add_argument("repo", help="Registered Repository (slug or owner/name).")
@@ -22,7 +30,9 @@ def build_retry_decision_parser(p: Any) -> Any:
     target.add_argument("--approve-promise", metavar="CARD_ID",
                         help="Instead: approve the promise change of this one digest-stamped Define amendment Card.")
     p.add_argument("--choice", default=None, choices=OUTCOMES, help="The owner's one decision (with --assessment).")
-    p.add_argument("--why", required=True, help="The owner's reason (recorded on the Decision Trail).")
+    p.add_argument("--why", required=True, help=(
+        "The owner's reason (recorded on the Decision Trail). In a quick Workstream, different_approach and "
+        "spec_conflict need no Specification amendment: this reason is the binding direction of the next Build."))
     p.add_argument("--confirm", action="store_true", help="Record the decision (without it nothing is recorded).")
     return p
 
@@ -56,4 +66,4 @@ def handle_retry_decision(args: Any, as_json: bool, plugin_dir: Path) -> None:
         print(f"Recorded promise approval {res['decision_id']} for amendment Card {res['amendment_card_id']}.")
     else:
         print(f"Recorded Retry-limit decision {res['decision_id']}: {res['choice']} on assessment "
-              f"{res['assessment_card_id']}.")
+              f"{res['assessment_card_id']}. Next: {NEXT_STEP[res['effect']]}.")
