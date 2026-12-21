@@ -1984,8 +1984,7 @@ class TestRailClocksAndGateEvidenceInChromium(unittest.TestCase):
         self.assertEqual(len(self.sweep), 2 * 3 * len(self.SWEEP))
         for r in self.sweep:
             with self.subTest(react=r["react"], scene=r["scene"], pane=r["pane"]):
-                self.assertEqual(r["banned"], [])
-                self.assertEqual(r["animated"], 0)
+                self.assertEqual((r["banned"], r["animated"]), ([], 0))
                 self.assertEqual([u for u in r["units"] if (u[2] > 0) != (u[1] == "running")], [])
                 self.assertEqual(r["more"], "View all in dashboard\u2197" if r["scene"] == "verify-local" else None)
         self.assertTrue(any(u[1] == "running" for r in self.sweep for u in r["units"]))

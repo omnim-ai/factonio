@@ -254,7 +254,7 @@ describe('session watch rail', () => {
   test('styles: running marks use the host info colour without motion; idle states carry the watermark', () => {
     const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
     expect(rule('.fc2-g')).toContain('width: 11px; height: 11px;')
-    expect(STYLES).toContain('--fc2-running: var(--ui-info, LinkText);')
+    expect(rule('.fc2-g[data-glyph="running"]')).toContain('--fc2-running: color-mix(in oklch, var(--ui-info, LinkText) 60%, var(--fc2-ok));')
     expect(STYLES).not.toMatch(/fc2-spin\b/)
     expect(STYLES).not.toMatch(/fc2-rs\b/)
     // One layout at every width: no rail-level side pane and no two-column unit.

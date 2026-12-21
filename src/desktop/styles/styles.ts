@@ -39,8 +39,8 @@ export const STYLES = `
 .fc2-mono, .fc2-cmd code { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); font-variant-ligatures: none; }
 .fc2-g { width: 11px; height: 11px; flex: none; fill: currentColor; overflow: visible; }
 .fc2-g .fc2-g-s { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
-/* Use the system blue when the host has no info tone, never the potentially green accent. */
-.fc2-g[data-glyph="running"] { --fc2-running: var(--ui-info, LinkText); color: color-mix(in srgb, var(--fc2-running) 80%, var(--fc2-fg-0)); }
+/* Shift the theme's info hue toward cyan, keeping the mark distinct from green success and neutral disclosures. */
+.fc2-g[data-glyph="running"] { --fc2-running: color-mix(in oklch, var(--ui-info, LinkText) 60%, var(--fc2-ok)); color: color-mix(in srgb, var(--fc2-running) 80%, var(--fc2-fg-0)); }
 .fc2-chev { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: transform var(--fc2-dur) var(--fc2-ease); }
 [aria-expanded="true"] > .fc2-chev { transform: rotate(90deg); }
 .fc2-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; flex: none; border: 1px solid color-mix(in srgb, var(--fc2-tone) 40%, transparent); border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-tone) 12%, transparent); color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-weight: 500; line-height: 16px; white-space: nowrap; }
