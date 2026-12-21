@@ -326,7 +326,8 @@ def governing(items: Iterable[Item]) -> dict[str, requests_core.Governing]:
 
 def with_requests(items: Sequence[Item], states: Iterable[requests_core.RequestState]) -> list[Item]:
     """``items`` each with its optional ``request``: the compact summary of the decision request asking about that
-    item at its current generation, as the live items govern it (`decision_requests.govern`), the open one first;
+    item at its current generation, as the live items govern it (`decision_requests.govern`): the open one, else the
+    latest completed one (``states`` come in the order of their last lifecycle move, `decision_requests.ledger`);
     ``counted`` is whether it is an owner count (open, on a needs-you item). A request about a gone or changed item
     is retired (``stale``) and attached to none, so every count comes from served items."""
     live = governing(items)
@@ -338,7 +339,7 @@ def with_requests(items: Sequence[Item], states: Iterable[requests_core.RequestS
             continue
         ruled = requests_core.govern(state, live)
         held = found.get(str(facts["item_id"]))
-        if held is None or (ruled.open and not held.open):
+        if held is None or ruled.open or not held.open:
             found[str(facts["item_id"])] = ruled
     out = []
     for item in items:

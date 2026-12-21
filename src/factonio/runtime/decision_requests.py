@@ -26,7 +26,6 @@ UNAVAILABLE = "Decision requests are unavailable because their store could not b
 _UNCHECKED = ("The decision store is unavailable, so this choice could not be checked or recorded now; an earlier "
               "submission of it may already be recorded. Read the request again before choosing.")
 _NOT_FOUND = "No such decision request."
-_TAKEN = "Another open question already asks about this inbox item; answer or retire it first."
 Governing = Mapping[str, core.Governing]  # `projections.inbox.governing` of one global inbox read
 
 
@@ -45,11 +44,16 @@ def _refused(exc: core.Invalid) -> RequestRefused:
     return RequestRefused(exc.code, exc.message)
 
 
-def _fold_or_404(rows: list[dict[str, Any]], request_id: str) -> core.RequestState:
+def _fold_or_404(rows: Sequence[Mapping[str, Any]], request_id: str) -> core.RequestState:
     state = core.fold(rows, request_id)
     if state is None:
         raise core.Invalid("not_found", _NOT_FOUND)
     return state
+
+
+def _ruled(rows: Sequence[Mapping[str, Any]], request_id: str, live: Governing) -> core.RequestState:
+    """The request folded from the whole ledger ``rows`` as the live inbox and its other questions govern it."""
+    return core.govern(_fold_or_404(rows, request_id), live, _states(rows))
 
 
 def propose(slot: Any, facts: Any, proposal: Any) -> tuple[dict[str, Any], bool]:
@@ -69,9 +73,8 @@ def propose(slot: Any, facts: Any, proposal: Any) -> tuple[dict[str, Any], bool]
     def existing(conn: sqlite3.Connection) -> Optional[str]:
         everything = store.rows_in(conn)
         seen[:] = [r for r in everything if isinstance(r["evidence"], dict) and r["evidence"].get("request_id") == rid]
-        if any(s.id != rid and s.open and (s.evidence["facts"].get("item_id"), s.evidence["facts"].get("generation"))
-               == (trusted["item_id"], trusted["generation"]) for s in _states(everything)):
-            raise core.Invalid("conflict", _TAKEN)  # one served item generation, one question
+        if core.occupied(_states(everything), rid, (trusted["item_id"], trusted["generation"])):
+            raise core.Invalid("conflict", core.TAKEN)  # one served item generation, one open question
         state = core.fold(seen, rid)
         return str(state.proposal["id"]) if state is not None and core.same_terms(
             state, trusted["generation"], digest) else None
@@ -139,7 +142,7 @@ def prepare_intent(request_id: str, body: Any, caller: Caller, support: Mapping[
     try:
         parsed = core.parse_choice(body, keyed=False)
         live = _governing(governing)
-        state = core.govern(_fold_or_404(store.read_rows(), request_id), live)
+        state = _ruled(store.read_rows(), request_id, live)
         intent = core.prepared_intent(state, parsed, caller.surface)
     except core.Invalid as exc:
         raise _refused(exc) from None
@@ -165,8 +168,8 @@ def submit_choice(request_id: str, body: Any, caller: Caller, support: Mapping[s
     bound: dict[str, str] = {}
 
     def claim(conn: sqlite3.Connection) -> Optional[str]:
-        seen[:] = store.rows_in(conn, request_id)
-        state = core.govern(_fold_or_404(seen, request_id), live)
+        seen[:] = store.rows_in(conn)  # the whole ledger: a Revisit must not reopen beside another open question
+        state = _ruled(seen, request_id, live)
         core.admit(state, parsed)
         check = intent_verdict(intent, core.intent_terms(state, parsed.choice, parsed.inputs, caller.surface))
         if not check.allowed:
@@ -191,7 +194,7 @@ def submit_choice(request_id: str, body: Any, caller: Caller, support: Mapping[s
         raise RequestRefused("store_unavailable", _UNCHECKED) from None
     replayed = status == "replayed"
     try:
-        state = core.govern(_fold_or_404(store.read_rows() if replayed else [*seen, row], request_id), live)
+        state = _ruled(store.read_rows() if replayed else [*seen, row], request_id, live)
     except (sqlite3.Error, OSError, core.Invalid):
         state = None  # committed: the receipt stands even when the request cannot be read back now
     return ({"request": None if state is None else core.public_detail(state, caller.surface),
@@ -205,8 +208,7 @@ def read_request(request_id: str, governing: Callable[[], Governing], audience: 
     Read-only."""
     live = _governing(governing)
     try:
-        return {"request": core.public_detail(core.govern(_fold_or_404(store.read_rows(), request_id), live),
-                                              audience)}
+        return {"request": core.public_detail(_ruled(store.read_rows(), request_id, live), audience)}
     except core.Invalid as exc:
         raise _refused(exc) from None
     except (sqlite3.Error, OSError):
@@ -214,11 +216,14 @@ def read_request(request_id: str, governing: Callable[[], Governing], audience: 
 
 
 def _states(rows: Sequence[Mapping[str, Any]]) -> list[core.RequestState]:
+    """Every request folded from the whole ledger ``rows``, in the order of their last lifecycle moves."""
     groups: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
         if core.genuine(row):
             groups.setdefault(str(row["evidence"].get("request_id")), []).append(row)
-    return [s for s in (core.fold(group, rid) for rid, group in groups.items()) if s is not None]
+    order = {str(row["id"]): n for n, row in enumerate(rows)}
+    folded = (core.fold(group, rid) for rid, group in groups.items())
+    return sorted((s for s in folded if s is not None), key=lambda s: order[s.moved_id])
 
 
 def ledger() -> tuple[str, list[core.RequestState]]:
@@ -242,7 +247,19 @@ def run_effect_once(receipt_id: str, step: str, perform: Callable[[], str],
     """Run one durable effect step of a receipt at most once. A settled step returns its recorded outcome; a step
     whose intent committed without a result (an interruption) is reconciled from ``readback`` only, never
     performed again, and stays ``uncertain`` when readback cannot tell."""
-    intent: dict[str, Any] = {}
+    begun, request_id, settled = _claim_step(receipt_id, step)
+    if settled is not None:
+        return EffectOutcome(settled, False)
+    outcome = _attempt(perform) if begun else readback()
+    if outcome not in core.EFFECT_OUTCOMES or outcome == "uncertain":
+        return EffectOutcome("uncertain", begun)
+    _settle(receipt_id, step, request_id, outcome)
+    return EffectOutcome(outcome, begun)
+
+
+def _claim_step(receipt_id: str, step: str) -> tuple[bool, str, Optional[str]]:
+    """``(begun, request_id, settled outcome)``: ``begun`` only for the one caller whose intent row was written."""
+    seen: dict[str, Any] = {}
 
     def claim(conn: sqlite3.Connection) -> Optional[str]:
         rows = store.rows_in(conn)
@@ -250,35 +267,27 @@ def run_effect_once(receipt_id: str, step: str, perform: Callable[[], str],
                         and core.genuine(r)), None)
         if receipt is None:
             raise core.Invalid("not_found", "No such receipt.")
-        intent["request_id"] = receipt["evidence"].get("request_id")
-        intent["result"] = core.effect_result(rows, receipt_id, step)
+        seen["request_id"] = receipt["evidence"].get("request_id")
+        seen["settled"] = core.effect_result(rows, receipt_id, step)
         return core.effect_intent_id(rows, receipt_id, step)
 
+    intent = {"receipt_id": receipt_id, "step": step, "phase": "intent"}
     try:
-        row, status = store.append(core.EFFECT_DECISION, {"receipt_id": receipt_id, "step": step, "phase": "intent"},
-                                   existing=claim, actor=core.SYSTEM_ACTOR, phase=core.PHASE,
-                                   why="Decision request effect step started.",
-                                   late=lambda: {"evidence": {"receipt_id": receipt_id, "step": step,
-                                                              "phase": "intent", "request_id": intent["request_id"]}})
+        _, status = store.append(core.EFFECT_DECISION, intent, existing=claim, actor=core.SYSTEM_ACTOR,
+                                 phase=core.PHASE, why="Decision request effect step started.",
+                                 late=lambda: {"evidence": {**intent, "request_id": seen["request_id"]}})
     except core.Invalid as exc:
         raise _refused(exc) from None
     except (sqlite3.Error, OSError):
         raise RequestRefused("store_unavailable", UNAVAILABLE) from None
-    if status == "existing" and intent["result"] is not None:
-        return EffectOutcome(intent["result"], False)
-    if status == "written":
-        try:
-            outcome = perform()
-        except Exception:
-            outcome = "uncertain"  # it may have happened: no result row, so later calls reconcile by readback only
-        performed = True
-    else:
-        outcome, performed = readback() or "uncertain", False
-    if outcome not in core.EFFECT_OUTCOMES:
-        outcome = "uncertain"
-    if outcome != "uncertain":
-        _settle(receipt_id, step, str(intent["request_id"]), outcome)
-    return EffectOutcome(outcome, performed)
+    return status == "written", str(seen["request_id"]), seen["settled"]
+
+
+def _attempt(perform: Callable[[], str]) -> str:
+    try:
+        return perform()
+    except Exception:
+        return "uncertain"  # it may have happened: no result row, so later calls reconcile by readback only
 
 
 def _settle(receipt_id: str, step: str, request_id: str, outcome: str) -> None:

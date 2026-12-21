@@ -17,7 +17,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -121,6 +121,50 @@ def counts() -> dict[str, Any]:
             "requests": [i["request"] for i in served if i["request"] is not None]}
 
 
+def race(*jobs: Callable[[], Any]) -> list[Any]:
+    """Run ``jobs`` together on their own threads and return their results: each one must finish, and an exception in
+    any of them is raised here (a bare thread would only print it)."""
+    barrier = threading.Barrier(len(jobs), timeout=60)
+    results: dict[int, Any] = {}
+    errors: list[BaseException] = []
+
+    def run(n: int, job: Callable[[], Any]) -> None:
+        try:
+            barrier.wait()
+            results[n] = job()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(n, job), daemon=True) for n, job in enumerate(jobs)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    if errors:
+        raise errors[0]
+    if len(results) != len(jobs):
+        raise AssertionError(f"only {len(results)} of {len(jobs)} concurrent workers finished")
+    return [results[n] for n in range(len(jobs))]
+
+
+def outcome(call: Callable[[], Any]) -> str:
+    """``ok``, or the code of the refusal ``call`` met."""
+    try:
+        call()
+    except dr.RequestRefused as exc:
+        return exc.code
+    return "ok"
+
+
+def second(**extra: Any) -> dict[str, Any]:
+    """Propose another question about the same served item and generation as ``ask()``."""
+    return dr.propose(slot(question="second"), facts(), proposal(**extra))[0]
+
+
+def offered(rid: str) -> list[str]:
+    return [a["choice"] for a in detail(rid)["actions"]]
+
+
 def ledger_rows(home: Path) -> list[tuple[str, str]]:
     with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db")) as conn:
         marks = ",".join("?" * len(LEDGER))
@@ -144,6 +188,12 @@ class _Home(unittest.TestCase):
                                                    "stale_snapshot": 409, "conflict": 409,
                                                    "store_unavailable": 503}[code])
         return caught.exception
+
+    def uncalled(self, why: str) -> mock.Mock:
+        """A callback that must never run; checked at cleanup too, since an effect's own exception is contained."""
+        never = mock.Mock(side_effect=AssertionError(why))
+        self.addCleanup(never.assert_not_called)
+        return never
 
 
 class SnapshotTests(_Home):
@@ -384,24 +434,13 @@ class LifecycleTests(_Home):
     def test_lifecycle_concurrent_answers_have_one_winner(self) -> None:
         rid = ask()["id"]
         shown, intents = detail(rid), {c: intent_for(rid, c) for c in ("defer", "decline")}
-        outcomes: list[Any] = []
-        barrier = threading.Barrier(8)
 
-        def race(n: int) -> None:
+        def answer(n: int) -> str:
             choice = ("defer", "decline")[n % 2]
-            barrier.wait()
-            try:
-                outcomes.append(submit(rid, body(shown, choice, f"race-key-{n:04d}"),
-                                                 intents[choice])[1])
-            except dr.RequestRefused as exc:
-                outcomes.append(exc.code)
+            return outcome(lambda: submit(rid, body(shown, choice, f"race-key-{n:04d}"), intents[choice]))
 
-        threads = [threading.Thread(target=race, args=(n,)) for n in range(8)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertEqual(sorted(map(str, outcomes)), ["201"] + ["conflict"] * 7)
+        outcomes = race(*(lambda n=n: answer(n) for n in range(8)))
+        self.assertEqual(sorted(outcomes), ["conflict"] * 7 + ["ok"])
         self.assertEqual([d for d, _ in ledger_rows(self.home)].count("decision_request_choice"), 1)
 
     def test_lifecycle_concurrent_processes_have_one_winner(self) -> None:
@@ -441,7 +480,7 @@ class LifecycleTests(_Home):
 
         with self.assertRaises(KeyboardInterrupt):
             dr.run_effect_once(receipt, "continue", perform, lambda: None)
-        never = lambda: self.fail("an interrupted step is never performed again")  # noqa: E731
+        never = self.uncalled("an interrupted step is never performed again")
         self.assertEqual(dr.run_effect_once(receipt, "continue", never, lambda: None),
                          dr.EffectOutcome("uncertain", False))
         self.assertEqual(dr.run_effect_once(receipt, "continue", never, lambda: "confirmed"),
@@ -456,21 +495,164 @@ class LifecycleTests(_Home):
         rid = ask()["id"]
         receipt = choose(rid, "defer", "defer-key-0001")[0]["receipt"]["id"]
         effects: list[int] = []
-        barrier = threading.Barrier(6)
-
-        def step() -> None:
-            barrier.wait()
-            dr.run_effect_once(receipt, "notify", lambda: effects.append(1) or "confirmed", lambda: None)
-
-        threads = [threading.Thread(target=step) for _ in range(6)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        done = race(*[lambda: dr.run_effect_once(receipt, "notify", lambda: effects.append(1) or "confirmed",
+                                                 lambda: None)] * 6)
+        self.assertEqual([d.performed for d in done].count(True), 1)
+        self.assertLessEqual({d.outcome for d in done}, {"confirmed", "uncertain"})  # uncertain: not settled yet
         self.assertEqual(effects, [1])
         self.assertRefused("not_found", dr.run_effect_once, "d_000000000000", "notify", lambda: "confirmed",
                            lambda: None)
 
+    def test_lifecycle_the_race_helper_reports_a_failed_worker(self) -> None:
+        with self.assertRaisesRegex(ValueError, "one worker failed"):
+            race(lambda: None, mock.Mock(side_effect=ValueError("one worker failed")))
+
+    def test_lifecycle_effect_outcomes_settle_once_or_stay_uncertain(self) -> None:
+        receipt = choose(ask()["id"], "defer", "defer-key-0001")[0]["receipt"]["id"]
+        never = self.uncalled("a begun step is never performed again")
+        for settled in ("confirmed", "refused", "failed"):
+            with self.subTest(settled):
+                self.assertEqual(dr.run_effect_once(receipt, settled, lambda s=settled: s, never),
+                                 dr.EffectOutcome(settled, True))
+                self.assertEqual(dr.run_effect_once(receipt, settled, never, never), dr.EffectOutcome(settled, False))
+        unclear = {"raised": mock.Mock(side_effect=OSError("connection reset")), "unknown": lambda: "probably",
+                   "uncertain": lambda: "uncertain"}
+        for step, perform in unclear.items():
+            with self.subTest(step):
+                self.assertEqual(dr.run_effect_once(receipt, step, perform, never), dr.EffectOutcome("uncertain", True))
+                self.assertEqual(dr.run_effect_once(receipt, step, never, lambda: "maybe"),
+                                 dr.EffectOutcome("uncertain", False))
+                self.assertEqual(dr.run_effect_once(receipt, step, never, lambda: "failed"),
+                                 dr.EffectOutcome("failed", False))
+                self.assertEqual(dr.run_effect_once(receipt, step, never, never), dr.EffectOutcome("failed", False))
+
+    def test_lifecycle_an_effect_never_runs_without_its_durable_claim(self) -> None:
+        receipt = choose(ask()["id"], "defer", "defer-key-0001")[0]["receipt"]["id"]
+        never = self.uncalled("no claim was recorded")
+        with mock.patch.object(dr.store, "append", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertRefused("store_unavailable", dr.run_effect_once, receipt, "notify", never, never)
+        self.assertEqual(dr.run_effect_once(receipt, "notify", lambda: "confirmed", never),
+                         dr.EffectOutcome("confirmed", True))
+
+    def test_lifecycle_an_effect_interrupted_or_raced_before_its_result_is_only_read_back(self) -> None:
+        receipt = choose(ask()["id"], "defer", "defer-key-0001")[0]["receipt"]["id"]
+        never = self.uncalled("a begun step is never performed again")
+        with mock.patch.object(dr, "_settle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            dr.run_effect_once(receipt, "publish", lambda: "confirmed", never)  # performed, result never recorded
+        self.assertEqual(dr.run_effect_once(receipt, "publish", never, lambda: "confirmed"),
+                         dr.EffectOutcome("confirmed", False))
+        during: list[Any] = []
+
+        def perform() -> str:  # another caller arrives while the step is still running
+            during.append(dr.run_effect_once(receipt, "notify", never, lambda: None))
+            return "confirmed"
+
+        self.assertEqual(dr.run_effect_once(receipt, "notify", perform, never), dr.EffectOutcome("confirmed", True))
+        self.assertEqual(during, [dr.EffectOutcome("uncertain", False)])
+        self.assertEqual(dr.run_effect_once(receipt, "notify", never, never), dr.EffectOutcome("confirmed", False))
+
+    def test_snapshot_the_latest_completed_question_of_an_item_is_shown_unless_one_is_open(self) -> None:
+        a = ask()["id"]
+        choose(a, "decline", "decline-key-01")
+        b = second()["id"]
+        self.assertEqual([r["id"] for r in counts()["requests"]], [b])  # the open one governs
+        choose(b, "decline", "decline-key-02")
+        snap = counts()
+        self.assertEqual([(r["id"], r["state"], r["counted"]) for r in snap["requests"]], [(b, "declined", False)])
+        self.assertEqual(snap["decision_count"], 0)
+        choose(a, "revisit", "revisit-key-01")
+        self.assertEqual(([r["id"] for r in counts()["requests"]], counts()["decision_count"]), ([a], 1))
+        choose(a, "decline", "decline-key-03")  # completed last, although it was asked first
+        self.assertEqual([r["id"] for r in counts()["requests"]], [a])
+        receipt = detail(b)["receipts"][0]["id"]
+        dr.run_effect_once(receipt, "notify", lambda: "confirmed", lambda: None)  # history, not a completion
+        self.assertEqual([r["id"] for r in counts()["requests"]], [a])
+
+    def test_lifecycle_revisit_never_opens_a_second_question_on_one_item_generation(self) -> None:
+        a = ask()["id"]
+        choose(a, "decline", "decline-key-01")
+        before_b, revisit = detail(a), intent_for(a, "revisit")
+        b = second()["id"]
+        blocked = detail(a)
+        self.assertEqual((blocked["state"], blocked["actions"]), ("declined", []))
+        self.assertNotIn("Revisit to review", blocked["explanation"])
+        self.assertIn("Another open question", blocked["explanation"])
+        self.assertEqual([r["choice"] for r in blocked["receipts"]], ["decline"])
+        rows = ledger_rows(self.home)
+        self.assertRefused("conflict", submit, a, body(before_b, "revisit", "revisit-key-01"), revisit)
+        self.assertRefused("conflict", dr.prepare_intent, a, {"version": before_b["version"], "choice": "revisit",
+                                                              "inputs": {}}, OWNER, SUPPORT, live)
+        self.assertEqual(ledger_rows(self.home), rows)
+        self.assertEqual(([r["id"] for r in counts()["requests"]], counts()["decision_count"]), ([b], 1))
+        choose(b, "defer", "defer-key-0001")
+        self.assertEqual(offered(a), [])  # a deferred question is still open
+        self.assertIn("revisit", offered(b))  # and its own Revisit is not blocked by itself
+        choose(b, "decline", "decline-key-02")
+        self.assertEqual((offered(a), offered(b)), (["revisit"], ["revisit"]))
+        payload = body(before_b, "revisit", "revisit-key-01")
+        first, status = submit(a, payload, revisit)
+        self.assertEqual((status, first["request"]["state"], offered(b)), (201, "pending", []))
+        choose(a, "decline", "decline-key-03")
+        second(recommendation="complete_fix", rationale="Changed terms.")  # B holds the item again
+        again, status = submit(a, payload, revisit)  # a replay returns its receipt and reopens nothing
+        self.assertEqual((status, again["receipt"], again["request"]["state"]), (200, first["receipt"], "declined"))
+        self.assertEqual(([r["id"] for r in counts()["requests"]], counts()["decision_count"]), ([b], 1))
+
+    def test_lifecycle_concurrent_revisits_and_proposals_leave_one_open_question(self) -> None:
+        a = ask()["id"]
+        choose(a, "decline", "decline-key-01")
+        b = second()["id"]
+        choose(b, "decline", "decline-key-02")
+
+        def revisit(rid: str, n: int) -> Callable[[], str]:
+            payload, intent = body(detail(rid), "revisit", f"race-key-{n:04d}"), intent_for(rid, "revisit")
+            return lambda: outcome(lambda: submit(rid, payload, intent))
+
+        def propose() -> str:  # a new generation of the third question's terms each round
+            n = len(ledger_rows(self.home))
+            return outcome(lambda: dr.propose(slot(question="third"), facts(evidence=[
+                {"label": "assessment", "text": f"Finding {n}."}]), proposal()))
+
+        rounds = ([(a, 1), (b, 2), (a, 3), (b, 4)], [(a, 5), None], [None, (b, 6)])
+        for jobs in rounds:
+            with self.subTest(jobs=jobs):
+                for rid in [s.id for s in dr.ledger()[1] if s.open]:
+                    choose(rid, "decline", f"reset-{len(ledger_rows(self.home)):04d}")
+                calls = [propose if job is None else revisit(*job) for job in jobs]
+                self.assertEqual(sorted(race(*calls)), ["conflict"] * (len(jobs) - 1) + ["ok"])
+                self.assertEqual(sum(s.open for s in dr.ledger()[1]), 1)
+                self.assertEqual(counts()["decision_count"], 1)
+
+    def test_lifecycle_a_declined_question_offers_no_revisit_once_its_item_moved_on(self) -> None:
+        cases = {"gone": lambda item: LIVE.pop(item), "new run": lambda item: serve(item, "run-2"),
+                 "no identity": lambda item: LIVE.update({item: core.Governing(None, "needs_you", "x")}),
+                 "handled": lambda item: serve(item, lane="handled")}
+        for n, (name, change) in enumerate(cases.items()):
+            with self.subTest(name):
+                item, rid = f"item-retry_limit-d{n}", ask(unit=f"d{n}")["id"]
+                choose(rid, "decline", f"decline-key-{n}")
+                current, intent = detail(rid), intent_for(rid, "revisit")
+                self.assertEqual(offered(rid), ["revisit"])
+                change(item)
+                moved, rows = detail(rid), ledger_rows(self.home)
+                self.assertEqual((moved["state"], moved["actions"]), ("declined", []))  # the recorded no stays
+                self.assertEqual(moved["receipts"], current["receipts"])
+                self.assertEqual(moved["history"], current["history"])
+                self.assertIn(core.RETIREMENTS["stale"], moved["explanation"])
+                payload = body(current, "revisit", f"revisit-key-{n}")
+                self.assertRefused("stale_snapshot", submit, rid, payload, intent)
+                self.assertRefused("stale_snapshot", dr.prepare_intent, rid, {
+                    k: payload[k] for k in ("version", "choice", "inputs")}, OWNER, SUPPORT, live)
+                self.assertEqual(ledger_rows(self.home), rows)
+                self.assertEqual(counts()["decision_count"], 0)
+                serve(item)  # the same request is live again: its Revisit is legitimate
+                reopened, status = submit(rid, payload, intent)
+                self.assertEqual((status, reopened["request"]["state"]), (201, "pending"))
+                change(item)
+                replay, status = submit(rid, payload, intent)
+                self.assertEqual((status, replay["receipt"], replay["request"]["state"]),
+                                 (200, reopened["receipt"], "stale"))
+                LIVE.pop(item, None)
 
     def test_lifecycle_a_gone_changed_or_handled_item_retires_the_question_everywhere(self) -> None:
         cases = {"gone": lambda item: LIVE.pop(item), "new run": lambda item: serve(item, "run-2"),
@@ -679,11 +861,11 @@ def global_and_session(views: Sequence[Any], session: Sequence[Any]) -> tuple[di
     return out
 
 
-def ask_about(item: dict[str, Any]) -> str:
+def ask_about(item: dict[str, Any], **subject: str) -> str:
     """Propose the countersign question of one served rejection item, as its domain operation would."""
     unit = str(item["unit_key"])
     summary, _ = dr.propose({"board": "default", "profile": "factonio", "repo": str(item["repo"]), "kind": "countersign",
-                             "subject": {"workstream": str(item["workstream"]), "unit": unit}},
+                             "subject": {"workstream": str(item["workstream"]), "unit": unit, **subject}},
                             {"item_id": item["id"], "generation": item["intervention"]["request_key"],
                              "why": "Verification rejected this round.",
                              "evidence": [{"label": "findings", "text": "Two lanes rejected."}]},
@@ -861,6 +1043,41 @@ class HttpTests(unittest.TestCase):
                 res = self.post(f"/v2/decision-requests/{rid}/{route}", body_)
                 self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
         self.assertEqual(ledger_rows(self.home), before)
+
+    def test_lifecycle_http_a_declined_round_is_revisited_only_while_it_is_current_and_unopposed(self) -> None:
+        rid = self.by_unit[("ws-a", "pr:acme/api#10")]
+        path = f"/v2/decision-requests/{rid}"
+        self.assertEqual(self.post(f"{path}/choices", self.choice(rid, "decline", "http-key-0010")).status_code, 201)
+        revisit = self.choice(rid, "revisit", "http-key-0011")
+        typed = {k: revisit[k] for k in ("version", "choice", "inputs")}
+        item = next(i for i in self.get("/v2/inbox").json()["items"] if (i["request"] or {}).get("id") == rid)
+        other = ask_about(item, question="second")
+
+        def served() -> tuple[str, str, int]:
+            body_ = self.get("/v2/inbox").json()
+            listed = next(i["request"]["id"] for i in body_["items"] if i["id"] == item["id"])
+            shown = self.get(f"/v2/inbox/{item['id']}").json()["request"]["id"]
+            return listed, shown, body_["summary"]["decision_count"]
+
+        def refused(code: str) -> None:
+            self.assertEqual(self.get(path).json()["request"]["actions"], [])
+            rows = ledger_rows(self.home)
+            for route, payload in (("choices", revisit), ("intents", typed)):
+                res = self.post(f"{path}/{route}", payload)
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, code), res.text)
+            self.assertEqual(ledger_rows(self.home), rows)
+
+        self.assertEqual(served(), (other, other, 3))
+        refused("conflict")
+        self.assertEqual(self.post(f"/v2/decision-requests/{other}/choices",
+                                   self.choice(other, "decline", "http-key-0012")).status_code, 201)
+        self.assertEqual(served(), (other, other, 2))  # the latest completed one, in the list and the detail
+        views = self.views
+        self.views = [rejected_view("ws-a", "acme/api", ["u1", "u2"], retry="u1", retry_status="done"), views[1]]
+        refused("stale_snapshot")
+        self.views = views
+        self.assertEqual(self.post(f"{path}/choices", revisit).status_code, 201)
+        self.assertEqual(served(), (rid, rid, 3))
 
     def test_lifecycle_http_a_newer_round_retires_the_question_and_its_controls(self) -> None:
         rid = self.by_unit[("ws-a", "pr:acme/api#10")]  # Unit u1's rejected round

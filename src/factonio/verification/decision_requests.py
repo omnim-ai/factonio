@@ -142,6 +142,7 @@ RETIREMENTS: Mapping[str, str] = {
     "resolved": "Resolved elsewhere; this question no longer needs an answer.",
     "stale": "Its terms are no longer current; a fresh review is needed.",
 }
+TAKEN = "Another open question already asks about this inbox item; answer or retire it first."
 CLOSED_EXPLANATIONS: Mapping[str, str] = {
     "declined": "Declined for these terms. The gate stays closed; Revisit to review it again.",
     "changes_requested": "Changes were requested; a revision will be a new question.",
@@ -270,7 +271,9 @@ class RequestState:
     receipts: list[Mapping[str, Any]] = field(default_factory=list)  # choice rows applied, every revision
     history: list[dict[str, Any]] = field(default_factory=list)
     retired: Optional[str] = None
+    moved_id: str = ""  # the row of its last lifecycle move (a proposal, applied choice or retirement)
     dismissible: bool = False  # set only by `govern`: the live item is an eligible notice
+    occupied: bool = False  # set only by `govern`: another open question holds its item generation
 
     @property
     def evidence(self) -> Mapping[str, Any]:
@@ -283,6 +286,18 @@ class RequestState:
     @property
     def open(self) -> bool:
         return self.status in OPEN_STATES
+
+    @property
+    def asks_about(self) -> tuple[Any, Any]:
+        """The served item and its generation this question is about: at most one open question holds each."""
+        facts = self.evidence["facts"]
+        return facts.get("item_id"), facts.get("generation")
+
+    def move(self, row: Mapping[str, Any], lifecycle_id: Optional[str]) -> None:
+        """Take the new opaque version of the lifecycle move ``row`` records."""
+        self.moved_id = str(row["id"])
+        self.version = _version(str(self.proposal["id"]), lifecycle_id)
+        self.versions.append(self.version)
 
 
 def _entry(row: Mapping[str, Any], kind: str, **extra: Any) -> dict[str, Any]:
@@ -300,8 +315,7 @@ def _apply_choice(state: RequestState, row: Mapping[str, Any]) -> None:
     if nxt is None:
         return
     state.status, state.quiet = nxt, nxt == "deferred"
-    state.version = _version(str(state.proposal["id"]), str(row["id"]))
-    state.versions.append(state.version)
+    state.move(row, str(row["id"]))
     state.receipts.append(row)
     state.history.append(_entry(row, "choice", choice=choice))
 
@@ -321,8 +335,7 @@ def fold(rows: Sequence[Mapping[str, Any]], rid: str) -> Optional[RequestState]:
                                       "actor": "factonio"})
             history, receipts = (state.history, state.receipts) if state else ([], [])
             state = RequestState(rid, row, revision, receipts=receipts, history=history)
-            state.version = _version(str(row["id"]), None)
-            state.versions.append(state.version)
+            state.move(row, None)
             state.history.append(_entry(row, "proposal", revision=revision))
         elif state is None:
             continue
@@ -332,8 +345,7 @@ def fold(rows: Sequence[Mapping[str, Any]], rid: str) -> Optional[RequestState]:
             reason = row["evidence"].get("reason")
             if reason in RETIREMENTS:
                 state.status, state.quiet, state.retired = reason, False, reason
-                state.version = _version(str(state.proposal["id"]), str(row["id"]))
-                state.versions.append(state.version)
+                state.move(row, str(row["id"]))
                 state.history.append(_entry(row, "retired", reason=reason))
         elif name == EFFECT_DECISION:
             e = row["evidence"]
@@ -355,18 +367,26 @@ class Governing:
 REJECTION_ITEMS = frozenset({"review_rejection", "specialist_rejection"})
 
 
-def govern(state: RequestState, governing: Mapping[str, Governing]) -> RequestState:
-    """``state`` as the live inbox serves it now: an open request whose item is gone, has another generation or is
-    being handled automatically (a newer round retired it) is ``stale``, keeps a safe explanation and leaves every
-    count and action; otherwise Dismiss is eligible only on a ``maintenance`` notice that is not a rejected round."""
-    if not state.open:
+def occupied(states: Iterable[RequestState], rid: str, asks_about: tuple[Any, Any]) -> bool:
+    """Whether an open question other than ``rid`` already holds the item generation ``asks_about``."""
+    return any(s.id != rid and s.open and s.asks_about == asks_about for s in states)
+
+
+def govern(state: RequestState, governing: Mapping[str, Governing],
+           states: Iterable[RequestState] = ()) -> RequestState:
+    """``state`` as the live inbox serves it now: a request that is open or can reopen (one with transitions) whose
+    item is gone, has another generation or is being handled automatically (a newer round retired it) is retired as
+    stale: an open one reads ``stale``, a declined one keeps its recorded no, and both keep a safe explanation and
+    leave every count and action. Otherwise Dismiss is eligible only on a ``maintenance`` notice that is not a
+    rejected round, and a closed request cannot reopen while another of the ledger's ``states`` holds its item."""
+    if state.status not in TRANSITIONS:
         return state
-    facts = state.evidence["facts"]
-    item = governing.get(str(facts.get("item_id")))
-    if item is None or item.generation is None or item.generation != facts.get("generation") \
-            or item.lane == "handled":
-        return replace(state, status="stale", quiet=False, retired="stale")
-    return replace(state, dismissible=item.lane == "maintenance" and item.kind not in REJECTION_ITEMS)
+    item_id, generation = state.asks_about
+    item = governing.get(str(item_id))
+    if item is None or item.generation is None or item.generation != generation or item.lane == "handled":
+        return replace(state, status="stale" if state.open else state.status, quiet=False, retired="stale")
+    return replace(state, dismissible=item.lane == "maintenance" and item.kind not in REJECTION_ITEMS,
+                   occupied=not state.open and occupied(states, state.id, state.asks_about))
 
 
 def counts(state: RequestState, governing: Mapping[str, Governing]) -> bool:
@@ -395,6 +415,8 @@ def _effect_reason(state: RequestState, choice: Choice) -> Optional[str]:
 def _served(state: RequestState) -> list[tuple[Choice, Optional[str]]]:
     """``(choice, disabled_reason)`` of every choice this state serves, effects first (registry order)."""
     served: list[tuple[Choice, Optional[str]]] = []
+    if state.retired is not None or state.occupied:
+        return served
     if state.open:
         served += [(c, _effect_reason(state, c)) for c in state.kind.effects
                    if c.id in state.evidence["proposal"]["options"]]
@@ -455,6 +477,8 @@ def admit(state: RequestState, parsed: ParsedChoice) -> Choice:
         if parsed.version in state.versions:
             raise Invalid("conflict", "Another choice was recorded first; review the current outcome.")
         raise Invalid("stale_snapshot", "These terms changed; review the current question again.")
+    if state.occupied:
+        raise Invalid("conflict", TAKEN)
     served = {c.id: (c, reason) for c, reason in _served(state)}
     if parsed.choice not in served:
         raise Invalid("invalid_request", "This choice is not offered for this question now.")
@@ -521,6 +545,13 @@ def public_receipt(row: Mapping[str, Any]) -> dict[str, Any]:
             "recorded_at": row.get("ts"), "actor": "owner"}
 
 
+def _explanation(state: RequestState) -> Optional[str]:
+    """Why a closed request is closed; a declined one offers Revisit only while it can reopen."""
+    if state.status == "declined" and (state.retired is not None or state.occupied):
+        return f"{OUTCOMES['decline']} {TAKEN if state.occupied else RETIREMENTS['stale']}"
+    return CLOSED_EXPLANATIONS.get(state.status)
+
+
 def public_detail(state: RequestState, audience: Optional[str] = None) -> dict[str, Any]:
     """The full safe detail, including a closed request's safe explanation; recommendations are labelled as the
     proposer's suggestion, distinct from the trusted facts."""
@@ -532,7 +563,7 @@ def public_detail(state: RequestState, audience: Optional[str] = None) -> dict[s
             "alternatives": [o for o in proposal["options"] if o != proposal["recommendation"]],
             "evidence": [{"label": _safe(i["label"]), "text": _safe(i["text"]), "source": "fact"}
                          for i in facts["evidence"]],
-            "actions": actions(state, audience), "explanation": CLOSED_EXPLANATIONS.get(state.status),
+            "actions": actions(state, audience), "explanation": _explanation(state),
             "receipts": [public_receipt(r) for r in state.receipts], "history": list(state.history),
             "execution": _execution(state), "continuation": {"state": "not_requested"}}
 

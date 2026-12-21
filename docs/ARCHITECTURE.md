@@ -105,7 +105,9 @@ inbox item from trusted facts and a data-only proposal: identity, versioned term
 counts. [runtime/decision_requests.py](../src/factonio/runtime/decision_requests.py) records each owner choice in the
 reserved `decision_request_*` rows ([trail/decision_requests.py](../src/factonio/trail/decision_requests.py)) inside
 one write transaction. One choice wins each version, and an identical retry returns its receipt. The live inbox
-governs every read and write: a gone, changed or handled item retires its request as stale. Dismiss is served only on
+governs every read and write: a gone, changed or handled item retires its request as stale, and a declined one can no
+longer be revisited. One item generation has at most one open question. With none open, the inbox shows the latest
+completed one. Dismiss is served only on
 a maintenance notice that is not a rejected round. Every consequential choice stays disabled until a later Unit
 proves it.
 
