@@ -69,14 +69,20 @@ def _out(proc: subprocess.CompletedProcess, what: str) -> str:
     return bytes(proc.stdout or b"").decode("utf-8", "strict").strip()
 
 
+def history(run: Runner, base: str, tip: str) -> list[tuple[str, tuple[str, ...], str]]:
+    """``(commit, parents, tree)`` of every commit of ``<base>..<tip>``, oldest first (the one commit-range reader)."""
+    listed = _out(run(["log", "--reverse", "--topo-order", "--no-show-signature", "--format=%H %T %P",
+                       f"{base}..{tip}"]), "log")
+    rows = [line.split() for line in listed.splitlines() if line.strip()]
+    return [(row[0], tuple(row[2:]), row[1]) for row in rows]
+
+
 def change_commits(run: Runner, base_sha: str, head_sha: str) -> tuple[str, list[tuple[str, tuple[str, ...]]]]:
     """``(unique merge base, [(commit, parents)] oldest first)`` of the Change on ``base_sha``."""
     bases = _out(run(["merge-base", "--all", base_sha, head_sha]), "merge-base").split()
     if len(bases) != 1:
         raise ReplayError(f"the Change and its base have {len(bases)} merge bases; only a unique one can be replayed")
-    listed = _out(run(["rev-list", "--reverse", "--topo-order", "--parents", f"{bases[0]}..{head_sha}"]), "rev-list")
-    rows = [line.split() for line in listed.splitlines() if line.strip()]
-    return bases[0], [(row[0], tuple(row[1:])) for row in rows]
+    return bases[0], [(commit, parents) for commit, parents, _tree in history(run, bases[0], head_sha)]
 
 
 def _merge(run: Runner, merge_base: str, ours: str, theirs: str) -> tuple[str, Optional[list[str]]]:
@@ -126,13 +132,6 @@ def replay(run: Runner, base_sha: str, commits: Sequence[tuple[str, tuple[str, .
         planned.append((new, parent, tree))
         parent, parent_tree = new, tree
     return {"planned": planned, "tip": parent}
-
-
-def outgoing(run: Runner, base_sha: str, tip: str) -> list[tuple[str, tuple[str, ...], str]]:
-    """The history Git would send, read back: ``(commit, parents, tree)`` of ``<base_sha>..<tip>``, oldest first."""
-    listed = _out(run(["log", "--reverse", "--no-show-signature", "--format=%H %T %P", f"{base_sha}..{tip}"]), "log")
-    rows = [line.split() for line in listed.splitlines() if line.strip()]
-    return [(row[0], tuple(row[2:]), row[1]) for row in rows]
 
 
 def patch_id(run: Runner, base: str, tip: str) -> Optional[str]:

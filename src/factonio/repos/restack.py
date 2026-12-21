@@ -36,6 +36,7 @@ from .git_ops import (
     validate_git_ref,
     validate_remote,
     verify_commit,
+    verify_or_fetch_commit,
 )
 from .forge import FORGE_ERRORS, fetch_change_head, inspect_forge_change, is_github, repo_forge, repo_identity
 from .pause_gate import forge_pause_refusal
@@ -140,16 +141,9 @@ def _gh_pr_view(full_repo: str, pr_number: int, fields: str, host: Optional[str]
     return data if isinstance(data, dict) else None
 
 
-def _verify_or_fetch_commit(cwd: Path, ref: str, fetch_fn: Callable[[], Any]) -> Optional[str]:
-    sha = verify_commit(cwd, ref)
-    if not sha and fetch_fn():
-        sha = verify_commit(cwd, ref)
-    return sha
-
-
 def _resolve_explicit_old_base(cwd: Path, remote: str, old_base_sha: str) -> tuple[Optional[str], str]:
     ref = validate_full_sha(old_base_sha, "old_base_sha")
-    sha = _verify_or_fetch_commit(cwd, ref, lambda: fetch_refspec(cwd, remote, ref))
+    sha = verify_or_fetch_commit(cwd, ref, lambda: fetch_refspec(cwd, remote, ref))
     if not sha:
         raise RuntimeError(f"old_base_sha {ref!r} is not available locally")
     return sha, "old_base_sha"
@@ -160,7 +154,7 @@ def _resolve_parent_pr_base(
 ) -> Optional[tuple[Optional[str], str]]:
     parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state", host) or {}
     oid = str(parent.get("headRefOid") or "").lower()
-    sha = is_full_sha(oid) and _verify_or_fetch_commit(
+    sha = is_full_sha(oid) and verify_or_fetch_commit(
         cwd, oid, lambda: fetch_change_head(cwd, remote, get_repo(full_repo), parent_pr)
     )
     return (sha, f"parent_pr #{int(parent_pr)}") if sha else None

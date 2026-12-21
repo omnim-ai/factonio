@@ -583,6 +583,15 @@ def verify_commit(cwd: Path, rev: str) -> Optional[str]:
     return sha or None
 
 
+def verify_or_fetch_commit(cwd: Path, rev: str, fetch: Callable[[], Any]) -> Optional[str]:
+    """`verify_commit` of ``rev``, running ``fetch()`` (a fetch of exactly that commit) only when it is missing and
+    trusting the fetched commit only if it then verifies."""
+    sha = verify_commit(cwd, rev)
+    if not sha and fetch():
+        sha = verify_commit(cwd, rev)
+    return sha
+
+
 def remote_branch_commit(cwd: Path, remote: str, branch: str) -> Optional[str]:
     """The commit ``branch`` points to on ``remote`` right now (`git ls-remote`, read-only: no ref is updated), else
     ``None`` (unreachable remote, missing branch, ambiguous or malformed answer)."""

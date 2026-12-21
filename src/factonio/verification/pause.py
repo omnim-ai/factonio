@@ -15,7 +15,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 from urllib.parse import urlencode
 
 from ..foundation.validators import is_full_sha
-from .rebase_only import REBASE_DECISION, SENT_RESULT, has_own_sends, is_sent_row, sent_lineage
+from .rebase_only import REBASE_DECISION, SENT_RESULT, is_sent_row, maintained, sent_lineage
 from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
@@ -287,19 +287,25 @@ def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]]) -> 
 
 def resolve_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]
                  ) -> tuple[Optional[str], Optional[str]]:
-    """``(head, ambiguity)`` the Build is verified at. A Change Build with its own confirmed rebase-only sends follows
-    every confirmed send of its Change, either kind, from its recorded head in Decision Trail append order
-    (`rebase_only.sent_lineage`; ``restacks``: ``id``, ``workstream``, ``decision``, ``result``, ``repo``,
-    ``evidence``); history that cannot be placed on that chain is ``(None, why)``: reconcile, never a guessed head.
-    Otherwise the legacy contract holds: the ``new_head_sha`` of the newest successful legacy restack of its Change
-    recorded after it finished (``pr_number``, ``head_sha``, ``ts``), else the full ``head_sha`` of its handoff."""
+    """``(head, ambiguity)`` the Build is verified at. On a Change with any Factonio rebase-only row (sent, attempted
+    or not sent, any Build of the Workstream: `rebase_only.maintained`) the Build follows every confirmed send of its
+    Change, either kind, from its own recorded head in Decision Trail append order (`rebase_only.sent_lineage`;
+    ``restacks``: ``id``, ``workstream``, ``decision``, ``result``, ``repo``, ``evidence``), so a superseded Build's
+    sends never replace a newer Build's handoff, whatever the timestamps; history that cannot be placed on that chain,
+    an own attempt without an outcome or a missing recorded head is ``(None, why)``: reconcile, never a guessed or
+    live head. Otherwise the legacy contract holds: the ``new_head_sha`` of the newest successful legacy restack of
+    its Change recorded after it finished (``pr_number``, ``head_sha``, ``ts``), else the full ``head_sha`` of its
+    handoff."""
     own, card = _head(build.get("recorded_head")), build.get("card_id")
     if build.get("pr_number") is None:
         return own, None
     repos = frozenset({_repo(build) or ""})
     identity = {"repo": _repo(build), "change_id": build.get("pr_number"), "unit": build.get("unit"),
                 "build_card_id": card}
-    if own is not None and has_own_sends(restacks, identity, repos):
+    if maintained(restacks, repos, build.get("pr_number")):
+        if own is None:
+            return None, (f"build {card} recorded no head on a Change with rebase-only updates (reconcile_required); "
+                          "reconcile it, then resume again")
         heads, ambiguity = sent_lineage(own, restacks, identity, repos)
         return (None, f"build {card}: {ambiguity}; reconcile it, then resume again") if ambiguity else (heads[-1], None)
     finished = str(build.get("completed_at") or "")

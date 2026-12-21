@@ -19,18 +19,24 @@ from itertools import pairwise
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.validators import is_full_sha, validate_full_sha, validate_positive_int, validate_workstream_slug
+from ..foundation.vocabulary import scrub_public
 
 REBASE_DECISION = "rebase_change"
 LEGACY_DECISION = "restack_change"
 # The results a ``rebase_change`` row is recorded with: ``PENDING_RESULT`` just before the push (an attempt whose
-# outcome may never be confirmed), ``SENT_RESULT`` once the Change reads back the new head (fresh Verify required).
+# outcome may never be confirmed), then one outcome of that attempt: ``SENT_RESULT`` once the Change reads back the
+# new head (fresh Verify required) or ``NOT_SENT_RESULT`` for a rejected push the Change shows did not take effect.
 SENT_RESULT = "reverify_required"
 PENDING_RESULT = "send_attempted"
+NOT_SENT_RESULT = "not_sent"
+_RESULTS = (PENDING_RESULT, SENT_RESULT, NOT_SENT_RESULT)
 REQUIRED_FIELDS = ("repo", "change_id", "workstream", "impl_card_id", "expected_head_sha")
 OPTIONAL_FIELDS = ("rebase_only", "expected_base_sha", "dry_run", "card_id")
 MODE_ONLY_FIELDS = ("impl_card_id", "expected_head_sha", "expected_base_sha")
-# Evidence fields the provenance id of a ``rebase_change`` row is derived from (`provenance_id`).
-_LINK_KEYS = ("repo", "change_id", "unit", "build_card_id", "head_branch", "old_head_sha", "new_head_sha", "base_sha")
+# Evidence fields naming one transition of a Change; with its ``occurrence`` (how many attempts of that very
+# transition were recorded before it) they derive the provenance id of a ``rebase_change`` row (`provenance_id`).
+_TRANSITION_KEYS = ("repo", "change_id", "unit", "build_card_id", "old_head_sha", "new_head_sha")
+_LINK_KEYS = (*_TRANSITION_KEYS, "occurrence")
 _CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 CONFLICT_GUIDANCE = ("nothing was sent. Rebase-only updates replay cleanly or not at all: resolve it in an ordinary "
                      "Build Retry, which spends a Retry under the usual limit, assessment and owner rules")
@@ -167,20 +173,38 @@ def recorded_change(handoff: Optional[Mapping[str, Any]], *, repos: frozenset[st
     return None, str(handoff["head_sha"]).lower(), branch
 
 
+def _stored(value: Any) -> Any:
+    """``value`` as the Decision Trail stores it (`scrub_public`: a valid branch or Unit name can read ``[redacted]``)."""
+    return scrub_public(json.loads(json.dumps(value, default=str)))
+
+
+def _fields(evidence: Mapping[str, Any], keys: Sequence[str] = _LINK_KEYS) -> str:
+    return json.dumps(_stored({k: evidence.get(k) for k in keys}), sort_keys=True)
+
+
 def provenance_id(workstream: Any, evidence: Mapping[str, Any], result: str = SENT_RESULT) -> str:
     """The Decision Trail row id Factonio gives the ``rebase_change`` row it records with ``result`` for ``evidence``
-    in ``workstream``: derived from the link it proves, so an older same-named note (a random id) never matches."""
-    link = {"decision": REBASE_DECISION, "workstream": workstream, "result": result,
-            **{k: evidence.get(k) for k in _LINK_KEYS}}
+    in ``workstream``: derived from the occurrence of the transition it proves (`_LINK_KEYS`) in its stored form, so
+    it reads back unchanged however the Trail scrubs text, and an older same-named note (a random id) never matches."""
+    link = {"decision": REBASE_DECISION, "workstream": _stored(workstream), "result": result,
+            "link": _fields(evidence)}
     digest = hashlib.sha256(json.dumps(link, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     return f"d_{digest[:12]}"
 
 
 def is_factonio_row(row: Mapping[str, Any]) -> bool:
-    """Whether a ``rebase_change`` row is one Factonio recorded (`provenance_id`): an attempt or a confirmed send."""
+    """Whether a ``rebase_change`` row is one Factonio recorded (`provenance_id`): an attempt or one's outcome."""
     evidence, result = row.get("evidence"), row.get("result")
-    return (row.get("decision") == REBASE_DECISION and result in (PENDING_RESULT, SENT_RESULT)
+    return (row.get("decision") == REBASE_DECISION and result in _RESULTS
             and isinstance(evidence, Mapping) and row.get("id") == provenance_id(row.get("workstream"), evidence, result))
+
+
+def next_occurrence(rows: Sequence[Mapping[str, Any]], workstream: str, evidence: Mapping[str, Any]) -> int:
+    """The ``occurrence`` of a new attempt of ``evidence``'s transition: how many Factonio attempts of exactly that
+    transition ``workstream`` recorded before (a genuine repeat after a rollback is a new row, never an old one)."""
+    transition = _fields(evidence, _TRANSITION_KEYS)
+    return sum(1 for row in rows if row.get("result") == PENDING_RESULT and is_factonio_row(row)
+               and row.get("workstream") == _stored(workstream) and _fields(row["evidence"], _TRANSITION_KEYS) == transition)
 
 
 def proven_row(row: Mapping[str, Any]) -> bool:
@@ -201,13 +225,14 @@ def _row_repo(row: Mapping[str, Any], evidence: Mapping[str, Any]) -> Optional[s
 
 
 def _own(row: Mapping[str, Any], evidence: Mapping[str, Any], identity: Mapping[str, Any]) -> bool:
-    workstream = identity.get("workstream")
-    return (is_sent_row(row) and (workstream is None or row.get("workstream") == workstream)
-            and evidence.get("unit") == identity["unit"] and evidence.get("build_card_id") == identity["build_card_id"])
+    """Whether a Factonio ``rebase_change`` row of any result belongs to exactly this Build (in its stored form)."""
+    want = _stored({k: identity.get(k) for k in ("workstream", "unit", "build_card_id")})
+    return (is_factonio_row(row) and (want["workstream"] is None or row.get("workstream") == want["workstream"])
+            and evidence.get("unit") == want["unit"] and evidence.get("build_card_id") == want["build_card_id"])
 
 
-def _link(row: Mapping[str, Any], identity: Mapping[str, Any], repos: frozenset[str]
-          ) -> Optional[tuple[bool, Optional[str], Optional[str]]]:
+def _send_link(row: Mapping[str, Any], identity: Mapping[str, Any], repos: frozenset[str]
+               ) -> Optional[tuple[bool, Optional[str], Optional[str]]]:
     """``(own maintenance, old head, new head)`` of a send of this Change (``identity``: ``repo`` spellings
     ``repos``, ``change_id``, ``unit``, ``build_card_id`` and optionally ``workstream``), else ``None``: this
     Build's own confirmed ``rebase_change`` rows, and every pushed legacy ``restack_change`` row attributed by its
@@ -219,28 +244,47 @@ def _link(row: Mapping[str, Any], identity: Mapping[str, Any], repos: frozenset[
         return None
     old, new = _lower(evidence.get("old_head_sha")), _lower(evidence.get("new_head_sha"))
     if row.get("decision") == REBASE_DECISION:
-        return (True, old, new) if _own(row, evidence, identity) else None
+        return (True, old, new) if is_sent_row(row) and _own(row, evidence, identity) else None
     sent = row.get("decision") == LEGACY_DECISION and not evidence.get("dry_run") and evidence.get("pushed") is True
     return (False, old, new) if sent else None
 
 
-def has_own_sends(rows: Sequence[Mapping[str, Any]], identity: Mapping[str, Any], repos: frozenset[str]) -> bool:
-    """Whether any row is a confirmed rebase-only send of exactly this Build (`_link`)."""
-    return any((link := _link(row, identity, repos)) is not None and link[0] for row in rows)
+def _of_change(row: Mapping[str, Any], repos: frozenset[str], change_id: Any) -> bool:
+    evidence = row.get("evidence")
+    return isinstance(evidence, Mapping) and _row_repo(row, evidence) in repos and evidence.get("change_id") == change_id
+
+
+def unresolved_attempt(rows: Sequence[Mapping[str, Any]], identity: Mapping[str, Any], repos: frozenset[str]
+                       ) -> Optional[str]:
+    """Why this Build's sends of this Change cannot be established (``None`` when they can): one of its own attempts
+    has no recorded outcome (the push may have landed while its readback or final record failed)."""
+    outcomes = {(row.get("workstream"), _fields(row["evidence"])) for row in rows
+                if row.get("result") in (SENT_RESULT, NOT_SENT_RESULT) and is_factonio_row(row)}
+    for row in rows:
+        if row.get("result") == PENDING_RESULT and _of_change(row, repos, identity["change_id"]) \
+                and _own(row, row["evidence"], identity) \
+                and (row.get("workstream"), _fields(row["evidence"])) not in outcomes:
+            return (f"the rebase-only send attempt {row.get('id')} from {row['evidence'].get('old_head_sha')} to "
+                    f"{row['evidence'].get('new_head_sha')} has no confirmed outcome (reconcile_required)")
+    return None
 
 
 def sent_lineage(start: str, rows: Sequence[Mapping[str, Any]], identity: Mapping[str, Any], repos: frozenset[str]
                  ) -> tuple[list[str], Optional[str]]:
-    """``(heads oldest first, ambiguity)``: the Build's recorded head ``start``, then each head a send (`_link`,
+    """``(heads oldest first, ambiguity)``: the Build's recorded head ``start``, then each head a send (`_send_link`,
     either kind) moved it to, following old-to-new links in Decision Trail append order (``rows``), never
-    timestamps. A send from the current tip is always followed, even back to an earlier head (a rollback); a send
-    repeating a transition already on the chain is a replayed receipt. ``ambiguity`` names a send that cannot be
-    placed on that chain (another send from an earlier head, this Build's own maintenance from an unknown head, or a
-    later send of the Change from outside it): the caller must reconcile instead of choosing a stale or guessed
-    head."""
+    timestamps. A send from the current tip is always followed, even back to an earlier head (a rollback, and a
+    genuine repeat of an earlier transition after one: its own occurrence row); a send repeating a transition already
+    on the chain is a replayed receipt. ``ambiguity`` names a send that cannot be placed on that chain (another send
+    from an earlier head, this Build's own maintenance from an unknown head, or a later send of the Change from
+    outside it) or an own attempt without an outcome (`unresolved_attempt`): the caller must reconcile instead of
+    choosing a stale or guessed head."""
     heads, seen = [start.lower()], set()
+    unresolved = unresolved_attempt(rows, identity, repos)
+    if unresolved is not None:
+        return heads, unresolved
     for row in rows:
-        link = _link(row, identity, repos)
+        link = _send_link(row, identity, repos)
         if link is None or (row.get("id") is not None and row.get("id") in seen):
             continue
         seen.add(row.get("id"))
@@ -281,14 +325,20 @@ def open_change_refusal(gate: Mapping[str, Any], *, unreadable: str, closed: str
     return None
 
 
-def gate_refusal(gate: Mapping[str, Any], recorded_branch: Optional[str]) -> Optional[str]:
-    """Why the live Change (a `inspect_pr_gate` result) is not an open, same-repository, unstacked Change on the
-    branch the Build recorded (``None`` when it is): it must target the attested default branch from another branch."""
+def gate_refusal(gate: Mapping[str, Any], recorded_branch: Optional[str], *, live_default: str,
+                 registered_default: str) -> Optional[str]:
+    """Why the live Change (a readable `inspect_pr_gate` result) is not an open, same-repository, unstacked Change on
+    the branch the Build recorded (``None`` when it is): it must target the forge's live default branch
+    (``live_default``), still the registered one, from another branch. The gate's own stacking verdict is not
+    trusted: a gate may derive it from the registered default rather than the live one."""
     refusal = open_change_refusal(gate, unreadable="the Change cannot be read from its forge",
                                   closed="the Change is {state}; only an OPEN Change can be rebased")
     if refusal is not None:
         return refusal
-    base, default, head = gate.get("base_branch"), gate.get("default_branch"), gate.get("head_branch")
+    if live_default != registered_default:
+        return (f"the forge's default branch is {live_default!r}, not the registered {registered_default!r}; "
+                "re-register the repository before a rebase-only update")
+    base, default, head = gate.get("base_branch"), live_default, gate.get("head_branch")
     if gate.get("is_stacked") or not base or base != default:
         return (f"the Change targets {base!r}, not the default branch {default!r}; stacked Changes keep the "
                 "parent_change_id restack")
@@ -300,6 +350,17 @@ def gate_refusal(gate: Mapping[str, Any], recorded_branch: Optional[str]) -> Opt
         return f"the Change's head branch {head!r} is not the branch {recorded_branch!r} the Build recorded"
     if not is_full_sha(gate.get("head_sha")):
         return "the forge reported no full head SHA"
+    return None
+
+
+def source_refusal(fetch_urls: Sequence[str], registered: Sequence[bool]) -> Optional[str]:
+    """Why the remote's fetch source (``fetch_urls``; ``registered``: whether each names the registered repository on
+    its host) is not the registered repository the push targets (``None`` when it is): a base read from another
+    repository (a fork or mirror) could carry commits the registered base never had."""
+    if len(fetch_urls) != 1:
+        return f"the remote has {len(fetch_urls)} fetch sources, not exactly one"
+    if not all(registered):
+        return "the remote fetches from another repository than the registered one its push targets"
     return None
 
 
@@ -385,8 +446,6 @@ def maintained(rows: Sequence[Mapping[str, Any]], repos: frozenset[str], change_
     live head, never patch continuity, an untracked state or a Check that records no head. Same-named notes never
     count."""
     for row in rows:
-        evidence = row.get("evidence")
-        if is_factonio_row(row) and isinstance(evidence, Mapping) and _row_repo(row, evidence) in repos \
-                and evidence.get("change_id") == change_id:
+        if is_factonio_row(row) and _of_change(row, repos, change_id):
             return True
     return False

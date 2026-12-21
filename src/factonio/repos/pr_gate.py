@@ -706,6 +706,7 @@ def _inspect_pr_gate(
         "head_rollup_state_raw": head_rollup_state_raw,
         "superseded_checks": superseded_checks,
         "default_branch": default_branch,
+        "live_default_branch": str(data["_default_branch"]) if data.get("_default_branch") else None,
         "is_stacked": bool(base_branch and base_branch != default_branch),
         "approval_gates": approval_gates,
         "review_automation_running": bool(pending_automations),
