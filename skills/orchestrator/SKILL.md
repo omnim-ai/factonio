@@ -52,7 +52,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
    - **Formal upkeep:** on `stale_formal_specs`, run `factonio:verify-formal` before trusting it.
    - **Earned fast path:** derived from the passing receipt (or explicit `fast_path`) by `evaluate_verification_fast_path`; Mechanical Checks always run, only a clean pass skips Behavior Check.
 3. **High-Rigor Verification Panel:** `rigor: "high"` **fails closed** without >= 2 vendor families in `verify_panel`; only `factonio_evaluate_panel` `consensus: pass` counts.
-4. Retry only on a required specialist `reject` or a Code Check blocker `reject`; advice rides along, never a reason. Non-code findings (any Verdict): scenario fix (Define amendment) or verification fix, then re-Verify; never a Build Retry or countersign.
+4. Finding-based: Retry only on a required specialist `reject` or a Code Check blocker `reject`; advice rides along, never a reason. Non-code findings (any Verdict): scenario fix (Define amendment) or verification fix, then re-Verify; never a Build Retry or countersign.
 5. Behavior Check `verdict: inconclusive` is **not passed**: it blocks auto-merge; fix `disclosed_limits` or ask.
 6. **Fresh worker by default:** each Retry is a new Card.
 7. **Retry limit:** at `max_retries` one `[assess]` Card decides an outcome; ask the owner once. On the recorded decision or its wake, resume only its action; never on silence.
@@ -61,7 +61,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 ### 4b. Local-First Verify and Publish (`publish_policy: ask`)
 
 1. Call `factonio_spawn_verify(repo, workstream, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>, impl_card_id=...)` with no `change_id` (CI pre-gate `skipped`); `rigor="high"` reads consensus via `factonio_evaluate_panel(panel_id=..., branch=<branch>)`.
-2. On `reject`, run bounded local Retries; re-verify the new `head_sha`.
+2. A local finding alone never justifies bounded local Retries; re-verify the new `head_sha`.
 3. On pass, present a Human Handoff (Ketchup) (`pr_title`, `pr_body`, `head_sha`, diff stat, Verdicts): `publish` or `hold`?
 4. Only after explicit user approval, call `factonio_publish_change(repo, branch, expected_head_sha=..., title=<pr_title>, body=<pr_body>, base_branch=...)`; never on silence.
 5. Then CI, `factonio_change_gate(repo, change_id, verified_head_sha=...)`, and the Repository's `merge_policy` (§5).
@@ -82,7 +82,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
      - **Merge-result check on disjoint drift:** test it when trunk touched used APIs.
 5. **Stacked Changes:** land the bottom of `contiguous_ready_run` (`stack_change_ids=[...]`, CLI `--stack 12,13,14`), then `factonio_restack_change(repo, parent_change_id=...)` open children; landing settles merged ones (`absorbed_changes`), else ask the owner. `allow_stacked_merge: true` only for a deliberate, logged merge.
 6. `merge_policy` `auto` calls `factonio_land_change(repo, change_id, expected_head_sha=...)` after both passes; `ask` presents Change, checks, Verdicts, limits, then needs one-shot user approval of that Change and `head_sha` (or `hermes factonio land-change`). Owner `hermes factonio countersign` lets it land a rejected round; agents never countersign.
-7. **Land refusals:** a deferred kind: wait for CI or clear review state; a missing, unreadable or corrupt `kanban.db` / `trail.db`: restore it, never recreate it empty (it erases Verify evidence).
+7. **Land refusals:** a deferred kind: wait for CI or clear review state; a missing, unreadable or corrupt `kanban.db` / `trail.db`: restore it, never recreate it empty.
 8. **Live merge readback:** report merged only on live `MERGED`, `queued` as queued, and `local_synced`.
 
 ## Decision Trail (Show Your Work)
