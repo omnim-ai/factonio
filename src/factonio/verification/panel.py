@@ -348,14 +348,6 @@ def card_targets(task: dict[str, Any], runs: list[dict[str, Any]], *, header: Op
         return None, stamped
     if classify_phase(task) in VERIFY_PHASES:
         return extract_pr_ref(task, runs), None
-    return structured_run_target(task, runs) or (pr_ref_from_text(task), None)
-
-
-def structured_run_target(task: dict[str, Any], runs: list[dict[str, Any]]
-                          ) -> Optional[tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]]:
-    """``(pr, None)`` or ``(None, local_target)`` of the newest run carrying a structured target (PR metadata or a
-    local handoff), else ``None``: never a free-text mention (`card_targets` adds that fallback). ``task`` only
-    feeds `extract_pr_ref`'s own fallback when PR metadata names no parsable Change (``{}``: none)."""
     for run in reversed(runs):
         meta = parse_json_dict(run.get("metadata"))
         if _has_pr_metadata(meta):
@@ -363,7 +355,7 @@ def structured_run_target(task: dict[str, Any], runs: list[dict[str, Any]]
         local = local_target_from_metadata(meta)
         if local is not None:
             return None, local
-    return None
+    return pr_ref_from_text(task), None
 
 
 def panel_lane(task: dict[str, Any], runs: list[dict[str, Any]], tag: dict[str, str]) -> dict[str, Any]:
