@@ -45,6 +45,12 @@ sys.exit(code)
 CAPS = staticmethod(lambda: {"browser": ("0",)})
 
 
+# `approval_stub` for a nested run's child process, inline: importing the `tests` package there would isolate the
+# child into a fresh HERMES_HOME (`tests._env.isolate_test_process`), away from the outer run's slot store.
+NESTED_APPROVAL_STUB = ("from unittest import mock\n"
+                        "with mock.patch('factonio.harness.approval.evaluate_approval_match', return_value=(True, None)):")
+
+
 class Jobs:
     def __init__(self, home: Path) -> None:
         self.dir = home / "jobs"
@@ -324,8 +330,7 @@ class TestResourceRecovery(unittest.TestCase):
             inner = v5_repo(home, [jobs.hook("nested")])
             nested = ("import sys, json; sys.path.insert(0, sys.argv[1]);"
                       "from factonio.harness.runtime_parts import resource_store as s; s.POLL_INTERVAL_S = 0.02;"
-                      "from tests._harness_fixtures import approval_stub\n"
-                      "with approval_stub():\n"
+                      f"{NESTED_APPROVAL_STUB}\n"
                       "    from factonio.harness.runtime import run_harness_hooks; import factonio.harness.runtime as r\n"
                       "    r.POLL_INTERVAL_S = 0.02\n"
                       "    res = run_harness_hooks(sys.argv[2])\n"
@@ -352,8 +357,7 @@ class TestResourceRecovery(unittest.TestCase):
                       "gate = pathlib.Path(sys.argv[3]); gate.with_suffix('.held').write_text('')\n"
                       "while not gate.exists(): time.sleep(0.02)\n"
                       "from factonio.harness.runtime_parts import resource_store as s; s.POLL_INTERVAL_S = 0.02\n"
-                      "from tests._harness_fixtures import approval_stub\n"
-                      "with approval_stub():\n"
+                      f"{NESTED_APPROVAL_STUB}\n"
                       "    from factonio.harness.runtime import run_harness_hooks; import factonio.harness.runtime as r\n"
                       "    r.POLL_INTERVAL_S = 0.02\n"
                       "    res = run_harness_hooks(sys.argv[2])\n"
