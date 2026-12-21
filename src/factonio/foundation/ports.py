@@ -846,6 +846,16 @@ class ReportParser(Protocol):
     def parse(self, data: bytes) -> ReportSummary: ...
 
 
+ReportCase = tuple[Optional[str], Optional[str], str]  # raw, untrusted classname and name, then the outcome
+
+
+@runtime_checkable
+class CaseReportParser(Protocol):
+    """A `ReportParser` that also lists every case, in document order, under the same bounds and rejections."""
+
+    def cases(self, data: bytes) -> tuple[ReportCase, ...]: ...
+
+
 class FormalBackendError(RuntimeError):
     """A `FormalBackend` was handed a request it must not run (a foreign or unvalidated config)."""
 

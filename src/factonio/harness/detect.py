@@ -645,6 +645,24 @@ def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, An
     }
 
 
+def declared_root_commands(root: Path, files: set[str], kinds: tuple[str, ...]) -> list[tuple[str, str]]:
+    """``(kind, command)`` of the test / lint / build entries the root manifests among ``files`` declare; no other
+    file is opened and nothing runs."""
+    found: list[tuple[str, str]] = []
+
+    def add_cmd(kind: str, command: str) -> None:
+        if kind in kinds and command and (kind, command) not in found:
+            found.append((kind, command))
+
+    def add_stack(_: str) -> None:
+        return None
+
+    profile_package_json(root, files, [], [], {}, add_stack, add_cmd)
+    profile_cargo(root, files, [], [], {}, add_stack, add_cmd)
+    profile_other_manifests(root, files, [], [], add_stack, add_cmd)
+    return found
+
+
 # Flag registry candidates: `.factonio/` is in `SKIP_DIRS`, so its registry is read whether listed or not.
 FLAG_REGISTRY_PATHS: tuple[str, ...] = (f"{HARNESS_DIR_NAME}/flags.json", "flags.json")
 

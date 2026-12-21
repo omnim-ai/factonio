@@ -1,0 +1,1054 @@
+"""Verification economics (`harness/economy.py` and its CLI): replayed evidence, protection, cost and discovery.
+
+Kept fast: `tools/mutation_check.py` reruns this module once per mutant. Every case starts from a public example.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import copy
+import io
+import json
+import random
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Callable, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.entrypoints import commands_economy as cli
+from factonio.foundation.ports import CaseReportParser, ReportParseError
+from factonio.foundation.registries import REPORT_PARSER_REGISTRY
+from factonio.harness.economy import EconomyInputError, evaluate_economy
+from factonio.harness.economy_parts import accounting, evidence, inventory, records
+
+EXAMPLES = PLUGIN_ROOT / "docs" / "examples" / "economy"
+NAMES = ("factonio", "normal", "skipped", "retry", "command-only")
+DOCS = {name: json.loads((EXAMPLES / f"{name}.json").read_text(encoding="utf-8")) for name in NAMES}
+Doc = dict[str, Any]
+
+
+def example(name: str = "normal", change: Optional[Callable[[Doc], Any]] = None) -> Doc:
+    doc = copy.deepcopy(DOCS[name])
+    if change is not None:
+        change(doc)
+    return doc
+
+
+def report(name: str = "normal", change: Optional[Callable[[Doc], Any]] = None) -> Doc:
+    return evaluate_economy(example(name, change))
+
+
+def put(path: str, value: Any) -> Callable[[Doc], None]:
+    """Set the dotted ``path`` (integers index lists)."""
+    def change(doc: Doc) -> None:
+        *parents, leaf = [int(p) if p.isdigit() else p for p in path.split(".")]
+        node: Any = doc
+        for part in parents:
+            node = node[part]
+        node[leaf] = value
+    return change
+
+
+def both(*changes: Callable[[Doc], Any]) -> Callable[[Doc], None]:
+    def change(doc: Doc) -> None:
+        for one in changes:
+            one(doc)
+    return change
+
+
+def suite(*cases: tuple[str, str]) -> str:
+    tags = {"skipped": "<skipped/>", "failed": "<failure message='private words'/>", "passed": ""}
+    return "<testsuite>" + "".join(f"<testcase classname='Suite' name='{n}'>{tags[o]}</testcase>"
+                                   for n, o in cases) + "</testsuite>"
+
+
+def codes(doc: Doc, side: Optional[str] = "proposed") -> set[str]:
+    return {gap["code"] for gap in doc["gaps"] if gap["side"] == side}
+
+
+def row(doc: Doc, name: str) -> Doc:
+    return next(o for o in doc["obligations"] if o["id"] == name)
+
+
+def metrics(doc: Doc, view: str) -> tuple[Any, ...]:
+    return tuple(doc[view][m][k] for m in ("runner_ms", "elapsed_ms") for k in ("baseline", "proposed", "delta"))
+
+
+def deltas(doc: Doc) -> list[Any]:
+    return [doc[view][metric]["delta"] for view in ("recurring", "delivery") for metric in ("runner_ms", "elapsed_ms")]
+
+
+PROPOSED_XML = "proposed.attempts.0.jobs.0.junit_xml"
+
+
+class TestExamples(unittest.TestCase):
+    def test_normal_shows_both_opposite_movements(self) -> None:
+        found = report()
+        self.assertEqual((found["schema_version"], found["report_only"], found["protection"], found["limits"]),
+                         (1, True, "intact", []))
+        for view in ("recurring", "delivery"):
+            self.assertEqual(metrics(found, view), (10000, 12000, 2000, 9000, 6000, -3000))
+            self.assertTrue(all(found[view][m]["valid"] and found[view][m]["reason"] is None for m in found[view]))
+        self.assertEqual(found["gaps"], [])
+        self.assertIn("+2000 ms", found["cause"])
+        self.assertIn("-3000 ms", found["cause"])
+        self.assertEqual([c["case"] for c in row(found, "unit-tests")["cases"]], ["Suite.A", "Suite.B"])
+        self.assertEqual(row(found, "unit-tests")["evidence"]["proposed"],
+                         {"status": "passed", "reason": None, "attempt": 1, "precision": "case", "rule": None})
+
+    def test_skipped_with_the_same_case_count_earns_nothing(self) -> None:
+        found = report("skipped")
+        parser = REPORT_PARSER_REGISTRY.get("junit")
+        counts = [parser.parse(DOCS[n]["proposed"]["attempts"][0]["jobs"][0]["junit_xml"].encode()).metrics["tests"]
+                  for n in ("normal", "skipped")]
+        self.assertEqual(counts, [2, 2])
+        self.assertEqual(found["protection"], "insufficient_evidence")
+        self.assertEqual([(c["case"], c["proposed"]) for c in row(found, "unit-tests")["cases"]],
+                         [("Suite.A", "unknown"), ("Suite.B", "skipped")])
+        self.assertEqual(deltas(found), [None] * 4)
+        self.assertEqual(metrics(found, "delivery"), (10000, 10000, None, 9000, 6000, None))
+        self.assertEqual(metrics(found, "recurring"), (10000, None, None, 9000, None, None))
+        self.assertIn("No saving is claimed", found["cause"])
+        self.assertIn("Suite.A, Suite.B", found["cause"])
+
+    def test_retry_keeps_first_results_and_their_spend(self) -> None:
+        found = report("retry")
+        self.assertEqual(found["protection"], "intact")
+        self.assertEqual(metrics(found, "recurring"), (10000, 12000, 2000, 9000, 6000, -3000))
+        self.assertEqual(metrics(found, "delivery"), (10000, 15000, 5000, 9000, 9000, 0))
+        rows = [a for a in found["attempts"] if a["side"] == "proposed"]
+        self.assertEqual([(a["outcome"], a["runner_ms"], a["cancel_reason"], a["retry_delay_ms"]) for a in rows],
+                         [("failed", 2000, None, None), ("cancelled", 1000, "superseded", 0), ("passed", 12000, None, 0)])
+        self.assertEqual(found["history"][1], {
+            "side": "proposed", "scope": "pr", "first_outcome": "failed", "final_outcome": "passed", "attempts": 3,
+            "retries": 2, "failed": 1, "cancelled": 1})
+
+    def test_command_only_claims_no_case_and_no_duration(self) -> None:
+        found = report("command-only")
+        self.assertEqual(found["protection"], "intact")
+        self.assertEqual(row(found, "command:check")["evidence"]["proposed"]["precision"], "command")
+        self.assertEqual((metrics(found, "recurring"), metrics(found, "delivery")), ((None,) * 6, (None,) * 6))
+        self.assertIn("command_precision", codes(found))
+        self.assertEqual(found["contributors"], [])
+
+    def test_factonio_shows_owed_against_observed_at_each_scope(self) -> None:
+        found = report("factonio")
+        by_scope: dict[str, set[str]] = {}
+        for ob in found["obligations"]:
+            by_scope.setdefault(ob["scope"], set()).add(ob["proposed"])
+        self.assertEqual(by_scope, {"handoff": {"passed"}, "pr": {"passed", "not_applicable"},
+                                    "release": {"not_applicable"}})
+        self.assertEqual({ob["baseline"] for ob in found["obligations"]}, {"unknown"})  # a push run is not PR evidence
+        self.assertEqual(found["comparison"]["provenance"], "observed")
+        self.assertEqual(deltas(found), [None] * 4)
+        self.assertIsNone(found["recurring"]["runner_ms"]["proposed"])  # hook wall time measures no runner
+        self.assertEqual(found["recurring"]["runner_ms"]["partial"]["proposed"], 3467000)
+        bench = next(ob for ob in found["obligations"] if ob["job"] == "benchmarks")
+        self.assertEqual(bench["evidence"]["proposed"]["rule"], "benchmarks-run-on-full-suite-dispatch-only")
+        hook = next(j for a in found["attempts"] for j in a["jobs"] if j["job"] == "harness:tests-python")
+        self.assertEqual(hook["execution_ms"], 16745)
+
+    def test_replay_is_identical_and_input_order_and_copies_decide_nothing(self) -> None:
+        rng = random.Random(7)
+
+        def shuffle(value: Any) -> Any:
+            if isinstance(value, dict):
+                items = list(value.items())
+                rng.shuffle(items)
+                return {k: shuffle(v) for k, v in items}
+            if isinstance(value, list):
+                return rng.sample([shuffle(v) for v in value], len(value))
+            return value
+
+        for name in NAMES:
+            first = json.dumps(report(name))
+            self.assertEqual(json.dumps(report(name)), first)
+            for _ in range(5):
+                self.assertEqual(json.dumps(evaluate_economy(shuffle(example(name)))), first, name)
+        for name in ("normal", "retry"):
+            def repeat(doc: Doc) -> None:
+                doc["proposed"]["attempts"] += copy.deepcopy(doc["proposed"]["attempts"])
+            once, twice = report(name), report(name, repeat)
+            for key in ("protection", "recurring", "delivery", "obligations", "contributors", "history"):
+                self.assertEqual(twice[key], once[key], key)
+            self.assertIn("repeated_reference", codes(twice))
+
+
+class TestProtection(unittest.TestCase):
+    def test_every_unproven_case_result_is_named_and_never_a_pass(self) -> None:
+        for xml, status, code in (
+            (suite(("A", "passed")), "unknown", "case_not_reported"),
+            (suite(("A", "passed"), ("C", "passed")), "unknown", "case_not_reported"),
+            (suite(("A", "passed"), ("B", "skipped")), "skipped", "case_skipped"),
+            (suite(("A", "passed"), ("B", "passed"), ("B", "passed")), "unknown", "ambiguous_case"),
+            ("<testsuite><testcase classname='S' name='uite.A'/><testcase classname='Suite.B'/></testsuite>",
+             "unknown", "case_not_reported"),
+            ("<!DOCTYPE x><testsuite/>", "unknown", "case_evidence_invalid"),
+            (7, "unknown", "case_evidence_invalid"), ("\ud800", "unknown", "case_evidence_invalid"),
+            (None, "unknown", "case_evidence_missing"),
+        ):
+            found = report(change=put(PROPOSED_XML, xml))
+            self.assertEqual((found["protection"], row(found, "unit-tests")["proposed"]),
+                             ("insufficient_evidence", status), xml)
+            self.assertIn(code, codes(found))
+            self.assertEqual(deltas(found), [None] * 4)
+
+    def test_failures_stay_failed_whatever_else_is_green(self) -> None:
+        red_case = put(PROPOSED_XML, suite(("A", "failed"), ("B", "passed")))
+        red_job = put("proposed.attempts.0.jobs.0.outcome", "failure")
+        for change in (red_case, red_job, both(red_case, put("proposed.attempts.0.jobs.1.outcome", None))):
+            found = report(change=change)
+            self.assertEqual((found["protection"], row(found, "unit-tests")["proposed"]), ("failed", "failed"))
+            self.assertIn("failed: unit-tests", found["cause"])
+            self.assertEqual(deltas(found), [None] * 4)
+        self.assertNotIn("private words", json.dumps(report(change=red_case)))
+
+    def test_quarantined_case_is_not_a_pass(self) -> None:
+        found = report(change=put("proposed.attempts.0.jobs.0.quarantined_cases", [{"classname": "Suite", "name": "B"}, 3]))
+        self.assertEqual((found["protection"], row(found, "unit-tests")["proposed"]),
+                         ("insufficient_evidence", "quarantined"))
+
+    def test_job_statuses_map_to_the_public_vocabulary(self) -> None:
+        for fields, status in (
+            ({"outcome": "success"}, "passed"), ({"outcome": None, "conclusion": "timed_out"}, "failed"),
+            ({"outcome": None, "ok": True}, "passed"), ({"outcome": None, "ok": False}, "failed"),
+            ({"outcome": None, "ok": 1}, "unknown"), ({"outcome": None, "exit_code": 0}, "passed"),
+            ({"outcome": None, "exit_code": 2}, "failed"), ({"outcome": None, "exit_code": False}, "unknown"),
+            ({"outcome": "passed", "exit_code": 1}, "unknown"), ({"outcome": "neutral"}, "unknown"),
+            ({"outcome": ["passed"]}, "unknown"), ({"outcome": "cancelled"}, "unknown"),
+            ({"outcome": "skipped"}, "skipped"), ({"outcome": "not_run"}, "not_run"),
+            ({"outcome": "quarantined"}, "quarantined"), ({"outcome": "not_applicable"}, "unknown"),
+        ):
+            def change(doc: Doc, fields: Doc = fields) -> None:
+                doc["proposed"]["attempts"][0]["jobs"][1].update(fields)
+            found = report(change=change)
+            self.assertEqual(row(found, "static-checks")["proposed"], status, fields)
+            self.assertEqual(found["protection"] == "intact", status == "passed", fields)
+
+    def test_the_governing_result_is_the_latest_completed_one_not_the_best(self) -> None:
+        def reorder(first: str, last: str) -> str:
+            def change(doc: Doc) -> None:
+                old = doc["proposed"]["attempts"][0]
+                new = copy.deepcopy(old)
+                new.update(attempt=2, run_attempt=2, receipt_id="second")
+                for attempt, outcome, uid in ((old, first, "x"), (new, last, "y")):
+                    attempt["outcome"] = None
+                    attempt["jobs"][1].update(outcome=outcome, id=uid)
+                doc["proposed"]["attempts"] = [new, old]
+            return row(report(change=change), "static-checks")["proposed"]
+
+        self.assertEqual(reorder("passed", "failed"), "failed")
+        self.assertEqual(reorder("failed", "passed"), "passed")
+        self.assertEqual(reorder("passed", "skipped"), "skipped")
+        self.assertEqual(reorder("passed", "cancelled"), "passed")
+        self.assertEqual(reorder("failed", "cancelled"), "failed")
+        self.assertEqual(reorder("passed", "not_run"), "passed")
+        self.assertEqual(reorder("cancelled", "not_run"), "not_run")
+
+    def test_distinct_runs_of_one_attempt_number_must_agree(self) -> None:
+        def change(doc: Doc) -> None:
+            other = copy.deepcopy(doc["proposed"]["attempts"][0])
+            other.update(run_id="run-999", receipt_id="other", outcome=None)
+            other["jobs"] = [{"id": "z", "name": "lint", "outcome": "failed", "start_ms": 0, "end_ms": 1}]
+            doc["proposed"]["attempts"].append(other)
+        found = report(change=change)
+        self.assertEqual(row(found, "static-checks")["evidence"]["proposed"]["reason"], "conflicting_evidence")
+        self.assertEqual(found["protection"], "insufficient_evidence")
+
+    def test_a_part_never_proves_the_whole_and_one_job_answers_once(self) -> None:
+        for field in ("shard", "target"):
+            for path in (f"proposed.attempts.0.jobs.1.{field}", f"policy.obligations.1.{field}"):
+                found = report(change=put(path, "1/2"))
+                self.assertEqual(row(found, "static-checks")["evidence"]["proposed"]["reason"], "no_evidence", path)
+        found = report(change=both(put("proposed.attempts.0.jobs.1.shard", "1/2"),
+                                   put("policy.obligations.1.shard", "1/2")))
+        self.assertEqual((row(found, "static-checks")["proposed"], row(found, "static-checks")["shard"]), ("passed", "1/2"))
+        found = report(change=put("policy.obligations.1.workflow", "ci.yml"))
+        self.assertEqual(row(found, "static-checks")["proposed"], "unknown")
+        found = report(change=both(put("policy.obligations.1.workflow", "ci.yml"),
+                                   put("proposed.attempts.0.workflow", "ci.yml")))
+        self.assertEqual(row(found, "static-checks")["proposed"], "passed")
+        found = report(change=lambda d: d["proposed"]["attempts"][0]["jobs"].append(
+            {"id": "twin", "name": "lint", "outcome": "passed", "start_ms": 0, "end_ms": 1}))
+        self.assertEqual(row(found, "static-checks")["evidence"]["proposed"]["reason"], "ambiguous_evidence")
+        found = report(change=lambda d: d["policy"]["obligations"].append({**d["policy"]["obligations"][1], "id": "copy"}))
+        self.assertEqual({row(found, n)["proposed"] for n in ("copy", "static-checks")}, {"unknown"})
+
+    def test_a_run_for_another_trigger_is_not_evidence(self) -> None:
+        found = report(change=put("proposed.attempts.0.trigger", "push"))
+        self.assertEqual(found["protection"], "insufficient_evidence")
+
+    def test_one_local_pass_linked_twice_never_becomes_pr_evidence(self) -> None:
+        def change(doc: Doc) -> None:
+            handoff = {**doc["policy"]["obligations"][1], "id": "local-checks", "scope": "local"}
+            doc["policy"]["obligations"].append(handoff)
+            local = {"attempt": 1, "scope": "local", "receipt_id": "r-1", "context": "side", "triggered_ms": 0,
+                     "jobs": [{"name": "lint", "ok": True, "start_ms": 0, "end_ms": 700}]}
+            doc["proposed"]["attempts"] = [local, {**copy.deepcopy(local), "scope": "pr"}]
+        found = report(change=change)
+        attempts = [a for a in found["attempts"] if a["side"] == "proposed"]
+        self.assertEqual([(a["scope"], a["references"], a["runner_ms"]) for a in attempts], [("handoff", 2, 700)])
+        self.assertEqual((row(found, "local-checks")["proposed"], row(found, "static-checks")["proposed"]),
+                         ("passed", "unknown"))
+        self.assertEqual(found["delivery"]["runner_ms"]["proposed"], 700)
+        self.assertLessEqual({"scope_conflict", "no_evidence"}, codes(found))
+        self.assertEqual(found["protection"], "insufficient_evidence")
+
+    def test_optional_work_is_shown_but_does_not_decide(self) -> None:
+        def change(required: Any) -> Callable[[Doc], None]:
+            return both(put("policy.obligations.1.required", required), put("proposed.attempts.0.jobs.1.outcome", "failed"),
+                        put("proposed.attempts.0.outcome", "passed"))
+        optional = report(change=change(False))
+        self.assertEqual((optional["protection"], row(optional, "static-checks")["proposed"]), ("intact", "failed"))
+        for unknown in (None, "false", 0):
+            found = report(change=change(unknown))
+            self.assertEqual(found["protection"], "failed")
+            self.assertIn("required_unknown", codes(found, None))
+
+    def test_an_empty_or_incomplete_or_unusable_inventory_is_never_all_clear(self) -> None:
+        for change in (put("policy.obligations", []), put("policy.complete", False),
+                       lambda d: d["policy"]["obligations"].append("x"), lambda d: d["policy"]["obligations"].append({}),
+                       put("policy.version", None), put("policy.obligations.1.scope", "nightly"),
+                       put("policy.obligations.1.job", " "), put("policy.obligations.1.level", "case"),
+                       put("policy.obligations.0.level", "job"), put("policy.obligations.0.cases", []),
+                       put("policy.obligations.0.cases", [{"name": "A"}, 1]),
+                       put("policy.obligations.0.cases", [{"classname": "Suite", "name": "A"}] * 2),
+                       lambda d: [ob.update(required=False) for ob in d["policy"]["obligations"]]):
+            found = report(change=change)
+            self.assertEqual(found["protection"], "insufficient_evidence")
+            self.assertEqual(deltas(found), [None] * 4)
+
+    def test_an_unexplained_attempt_failure_leaves_protection_open(self) -> None:
+        found = report(change=put("proposed.attempts.0.outcome", "failed"))
+        self.assertEqual(found["protection"], "insufficient_evidence")
+        self.assertIn("unattributed_failure", codes(found))
+        self.assertIn("no listed job", found["cause"])
+
+    def test_removed_or_weakened_head_inventory_stays_owed(self) -> None:
+        def head(change: Callable[[list[Doc]], Any]) -> Callable[[Doc], None]:
+            def apply(doc: Doc) -> None:
+                doc["proposed"]["inventory"] = copy.deepcopy(doc["policy"]["obligations"])
+                change(doc["proposed"]["inventory"])
+            return apply
+        weaker = {"level": "job", "cases": None}
+        for change, expected in (
+            (lambda rows: rows.pop(1), [{"obligation": "static-checks", "change": "removed"}]),
+            (lambda rows: rows[0].update(weaker), [{"obligation": "unit-tests", "change": "precision_reduced"}]),
+            (lambda rows: rows[0]["cases"].pop(), [{"obligation": "unit-tests", "change": "precision_reduced"}]),
+            (lambda rows: rows[1].update(level="command"), [{"obligation": "static-checks", "change": "precision_reduced"}]),
+            (lambda rows: rows[1].update(required=False), [{"obligation": "static-checks", "change": "requirement_reduced"}]),
+            (lambda rows: rows[1].update(stage="push"), [{"obligation": "static-checks", "change": "changed"}]),
+        ):
+            found = report(change=head(change))
+            self.assertEqual(found["inventory_changes"], expected)
+            self.assertEqual((found["protection"], deltas(found)), ("intact", [None] * 4))
+            self.assertIn("inventory_changed", codes(found, None))
+        added = report(change=head(lambda rows: rows.append({**rows[1], "id": "new", "job": "new"})))
+        self.assertEqual(added["inventory_changes"], [{"obligation": "new", "change": "added"}])
+        self.assertEqual((row(added, "new")["change"], added["protection"]), ("added", "insufficient_evidence"))
+        self.assertNotIn("baseline_protection_insufficient_evidence", added["delivery"]["runner_ms"]["reason_codes"])
+        self.assertEqual(report(change=head(lambda rows: rows.reverse()))["inventory_changes"], [])
+
+
+class TestExclusions(unittest.TestCase):
+    RULE = {"id": "docs-only", "version": "v1", "obligation": "static-checks", "base_sha": "b" * 40,
+            "when": {"trigger": "pull_request"}}
+
+    def excluded(self, outcome: Any = "skipped", facts: Any = None, **rule: Any) -> Doc:
+        def change(doc: Doc) -> None:
+            doc["policy"]["rules"] = [{**self.RULE, **rule}, "junk", {"obligation": 4}]
+            doc["proposed"]["facts"] = {"trigger": "pull_request"} if facts is None else facts
+            doc["proposed"]["attempts"][0]["jobs"][1]["outcome"] = outcome
+        return report(change=change)
+
+    def test_a_verified_prior_rule_excludes_without_counting_as_a_pass(self) -> None:
+        for outcome in ("skipped", "not_run", "not_applicable"):
+            found = self.excluded(outcome)
+            self.assertEqual((row(found, "static-checks")["proposed"], found["protection"]), ("not_applicable", "intact"))
+            self.assertEqual(row(found, "static-checks")["evidence"]["proposed"]["rule"], "docs-only")
+
+    def test_an_unverifiable_rule_excludes_nothing(self) -> None:
+        for rule in ({"version": "v2"}, {"base_sha": "c" * 40}, {"base_sha": None}, {"when": {}}, {"when": None},
+                     {"when": {"trigger": "push"}}, {"when": {"other": 1}}, {"id": None}, {"obligation": "unit-tests"}):
+            self.assertEqual(self.excluded(**rule)["protection"], "insufficient_evidence", rule)
+        self.assertEqual(self.excluded(facts={})["protection"], "insufficient_evidence")
+        self.assertEqual(self.excluded(facts=[1])["protection"], "insufficient_evidence")
+
+    def test_a_missing_result_names_the_unverified_rule(self) -> None:
+        def change(doc: Doc) -> None:
+            doc["policy"]["rules"] = [{**self.RULE, "version": "v0"}]
+            doc["proposed"]["attempts"][0]["jobs"].pop()
+        self.assertIn("exclusion_unverified", codes(report(change=change)))
+
+    def test_a_completed_result_outranks_a_rule(self) -> None:
+        self.assertEqual(self.excluded("failed")["protection"], "failed")
+        self.assertEqual(row(self.excluded("passed"), "static-checks")["proposed"], "passed")
+        self.assertEqual(row(self.excluded("cancelled"), "static-checks")["proposed"], "unknown")
+
+    def test_only_exclusions_prove_nothing(self) -> None:
+        def change(doc: Doc) -> None:
+            doc["policy"]["obligations"].pop(0)
+            doc["policy"]["rules"] = [self.RULE]
+            doc["proposed"].update(facts={"trigger": "pull_request"}, attempts=[])
+        found = report(change=change)
+        self.assertEqual((row(found, "static-checks")["proposed"], found["protection"]),
+                         ("not_applicable", "insufficient_evidence"))
+
+    def test_an_excluded_case_roster_is_marked_case_by_case(self) -> None:
+        def change(doc: Doc) -> None:
+            doc["policy"]["rules"] = [{**self.RULE, "obligation": "unit-tests"}]
+            doc["proposed"]["facts"] = {"trigger": "pull_request"}
+            doc["proposed"]["attempts"][0]["jobs"].pop(0)
+        found = report(change=change)
+        self.assertEqual([c["proposed"] for c in row(found, "unit-tests")["cases"]], ["not_applicable"] * 2)
+
+
+class TestBinding(unittest.TestCase):
+    def test_every_unproven_binding_removes_credit(self) -> None:
+        inputs = DOCS["normal"]["proposed"]["inputs"]
+        for fields, code in (
+            ({"head_sha": "d" * 40}, "earlier_head"), ({"base_sha": "d" * 40}, "base_sha_mismatch"),
+            ({"policy_version": "v0"}, "policy_version_mismatch"), ({"runner_profile": "mac"}, "runner_profile_mismatch"),
+            *(({"inputs": {**inputs, key: "f0"}}, f"{key}_mismatch") for key in inputs),
+            ({"inputs": {}}, "plan_unverified"), ({"runner_profile": "Unknown"}, "runner_profile_unverified"),
+            ({"context": None}, "head_sha_unverified"), ({"context": "SIDE"}, "base_sha_unverified"),
+            ({"attempt": 0}, "attempt_unresolved"), ({"attempt": True}, "attempt_unresolved"),
+            ({"attempt": "1"}, "attempt_unresolved"), ({"scope": "nightly"}, "unresolved_scope"),
+            ({"scope": None}, "unresolved_scope"), ({"run_id": None, "receipt_id": None}, "execution_unidentified"),
+            ({"change": 43}, "other_change"), ({"repository": "example/other"}, "other_change"),
+        ):
+            def change(doc: Doc, fields: Doc = fields) -> None:
+                doc["proposed"]["attempts"][0].update(fields)
+            found = report(change=change)
+            self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), fields)
+            self.assertIn(code, codes(found), fields)
+
+    def test_an_own_context_binds_without_the_side(self) -> None:
+        def change(doc: Doc) -> None:
+            attempt, side = doc["proposed"]["attempts"][0], doc["proposed"]
+            del attempt["context"]
+            attempt.update({k: side[k] for k in ("base_sha", "inputs", "runner_profile", "policy_version")},
+                           head_sha=side["head_sha"].upper(), change="42", repository="example/project")
+        self.assertEqual(report(change=change)["protection"], "intact")
+
+    def test_forge_jobs_carry_their_own_head_and_run(self) -> None:
+        def change(head: str) -> Callable[[Doc], None]:
+            def apply(doc: Doc) -> None:
+                attempt = doc["proposed"]["attempts"][0]
+                del attempt["run_id"], attempt["run_attempt"]
+                for job in attempt["jobs"]:
+                    job.update(run_id=77, run_attempt=1, head_sha=doc["proposed"]["head_sha"])
+                attempt["jobs"][1]["head_sha"] = head
+            return apply
+        self.assertEqual(report(change=change("c" * 40))["protection"], "intact")
+        found = report(change=change("d" * 40))
+        self.assertIn("mixed_executions", codes(found))
+        self.assertEqual(found["protection"], "insufficient_evidence")
+
+    def test_each_side_must_share_everything_but_its_head(self) -> None:
+        for path, code in ((f"proposed.{k}", f"{k.split('.')[-1]}_changed") for k in (
+                "inputs.workload", "inputs.fixtures", "inputs.dependencies", "inputs.plan", "runner_profile")):
+            found = report(change=put(path, "0ther"))
+            self.assertEqual((found["protection"], deltas(found)), ("intact", [None] * 4), path)
+            self.assertEqual(found["recurring"]["runner_ms"]["reason_codes"], [code])
+            self.assertEqual((found["recurring"]["runner_ms"]["baseline"], found["recurring"]["runner_ms"]["proposed"]),
+                             (10000, 12000))
+            self.assertIn("not comparable", found["cause"])
+        found = report(change=put("baseline.head_sha", "d" * 40))
+        self.assertEqual(found["recurring"]["runner_ms"]["reason_codes"], ["baseline_not_base"])
+        for path in ("baseline.head_sha", "proposed.base_sha"):
+            self.assertIn("base_sha_unverified", report(change=put(path, None))["delivery"]["runner_ms"]["reason_codes"])
+        found = report(change=put("baseline.policy_version", "v0"))
+        self.assertIn("policy_version_changed", found["recurring"]["runner_ms"]["reason_codes"])
+        self.assertEqual(row(found, "unit-tests")["evidence"]["baseline"]["reason"], "policy_version_mismatch")
+        self.assertIn("baseline_missing", report(change=put("baseline", None))["recurring"]["runner_ms"]["reason_codes"])
+
+    def test_a_runner_profile_is_compared_per_owed_scope(self) -> None:
+        def change(doc: Doc) -> None:
+            doc["baseline"]["runner_profile"] = {"pr": "linux-4cpu", "release": "a"}
+            doc["proposed"]["runner_profile"] = {"pr": "linux-4cpu", "release": "b"}
+        found = report(change=change)
+        self.assertEqual(deltas(found), [2000, -3000, 2000, -3000])
+        self.assertEqual(found["comparison"]["runner_profiles"], {"pr": "linux-4cpu"})
+
+    def test_a_recorded_policy_fingerprint_must_match_and_ignores_limits(self) -> None:
+        mark = report()["comparison"]["policy_fingerprint"]
+        limit = put("policy.limits", [{"view": "delivery", "metric": "runner_ms", "ceiling_ms": 1}])
+        self.assertEqual(report(change=limit)["comparison"]["policy_fingerprint"], mark)
+        self.assertEqual(report(change=put("policy.fingerprint", mark))["protection"], "intact")
+        self.assertEqual(report(change=put("policy.fingerprint", "0" * 64))["protection"], "insufficient_evidence")
+
+    def test_an_unbound_failure_raises_a_doubt_but_an_unbound_pass_does_not(self) -> None:
+        def extra(outcome: str, **fields: Any) -> Callable[[Doc], None]:
+            def change(doc: Doc) -> None:
+                other = copy.deepcopy(doc["proposed"]["attempts"][0])
+                other.update({"attempt": 2, "run_attempt": 2, "receipt_id": "o", "runner_profile": "mac", "outcome": None,
+                              **fields})
+                other["jobs"][1]["outcome"] = outcome
+                doc["proposed"]["attempts"].append(other)
+            return change
+        self.assertIn("unbound_failure", codes(report(change=extra("failed"))))
+        self.assertEqual(report(change=extra("passed"))["protection"], "intact")
+        self.assertEqual(report(change=extra("failed", head_sha="d" * 40))["protection"], "intact")
+        self.assertEqual(report(change=extra("failed", change=7))["protection"], "intact")
+
+    def test_one_execution_cannot_serve_both_sides(self) -> None:
+        def change(doc: Doc) -> None:
+            doc["proposed"]["attempts"] = copy.deepcopy(doc["baseline"]["attempts"])
+        found = report(change=change)
+        self.assertIn("shared_execution", codes(found) & codes(found, "baseline"))
+        self.assertEqual({o[s] for o in found["obligations"] for s in ("baseline", "proposed")}, {"unknown"})
+
+
+class TestCoalescing(unittest.TestCase):
+    def wrapped(self, **fields: Any) -> Doc:
+        def change(doc: Doc) -> None:
+            again = copy.deepcopy(doc["proposed"]["attempts"][0])
+            for key, value in fields.items():
+                again["jobs"][1].update(value) if key == "job" else again.update({key: value})
+            doc["proposed"]["attempts"].append(again)
+        return report(change=change)
+
+    def test_a_new_wrapper_id_is_the_same_execution(self) -> None:
+        for fields in ({"receipt_id": "other"}, {"receipt_id": "other", "attempt": 5}, {"run_id": None},
+                       {"run_id": None, "receipt_id": "other"}):
+            found = self.wrapped(**fields)
+            self.assertEqual(metrics(found, "delivery"), (10000, 12000, 2000, 9000, 6000, -3000), fields)
+            self.assertEqual([a["references"] for a in found["attempts"]], [1, 2])
+
+    def test_contradicting_records_prove_nothing_and_never_win_by_order(self) -> None:
+        found = self.wrapped(job={"outcome": "failed"})
+        self.assertEqual(row(found, "static-checks")["evidence"]["proposed"]["reason"], "conflicting_evidence")
+        found = self.wrapped(job={"end_ms": 1})
+        self.assertIsNone(found["delivery"]["runner_ms"]["proposed"])
+        self.assertIn("invalid_measurement", codes(found))
+        found = self.wrapped(job={"name": "tests"})
+        self.assertNotEqual(row(found, "static-checks")["proposed"], "passed")
+        found = self.wrapped(outcome="failed")
+        self.assertEqual(next(a for a in found["attempts"] if a["references"] == 2)["outcome"], "unknown")
+        self.assertIsNone(self.wrapped(triggered_ms=1)["delivery"]["elapsed_ms"]["proposed"])
+
+    def test_a_blank_is_filled_from_another_record(self) -> None:
+        found = self.wrapped(job={"outcome": None, "start_ms": None, "end_ms": None}, outcome=None, triggered_ms=None,
+                             context=None)
+        self.assertEqual((found["protection"], deltas(found)), ("intact", [2000, -3000, 2000, -3000]))
+
+    def test_distinct_reruns_are_not_collapsed_but_carried_over_jobs_are(self) -> None:
+        def change(doc: Doc) -> None:
+            first = doc["proposed"]["attempts"][0]
+            first["outcome"] = None
+            first["jobs"][1]["outcome"] = "failed"
+            second = copy.deepcopy(first)
+            second.update(attempt=2, run_attempt=2, receipt_id="rerun", triggered_ms=7000)
+            second["jobs"][0]["id"] = "listed-again"
+            second["jobs"][1].update(id="rerun-lint", outcome="passed", start_ms=7000, end_ms=8000)
+            doc["proposed"]["attempts"].append(second)
+        found = report(change=change)
+        self.assertEqual(found["protection"], "intact")
+        self.assertEqual(found["delivery"]["runner_ms"]["proposed"], 13000)
+        self.assertEqual(found["delivery"]["elapsed_ms"]["proposed"], 8000)
+        self.assertEqual(found["recurring"]["runner_ms"]["proposed"], 7000)
+        self.assertEqual(found["recurring"]["elapsed_ms"]["proposed"], 1000)
+
+
+class TestAccounting(unittest.TestCase):
+    def costs(self, change: Callable[[Doc], Any], view: str = "delivery") -> tuple[Any, Any]:
+        found = report(change=change)[view]
+        return found["runner_ms"]["proposed"], found["elapsed_ms"]["proposed"]
+
+    def test_unknown_or_invalid_time_is_never_zero(self) -> None:
+        job = "proposed.attempts.0.jobs.1."
+        for value in (None, -1, True, "6000", float("nan"), float("inf"), 10**400, 10**16):
+            found = report(change=put(job + "end_ms", value))
+            self.assertEqual(metrics(found, "delivery"), (10000, None, None, 9000, None, None), value)
+            self.assertEqual(found["delivery"]["runner_ms"]["partial"], {"baseline": None, "proposed": 6000})
+            self.assertEqual("invalid_measurement" in codes(found), value is not None)
+        self.assertEqual(self.costs(both(put(job + "start_ms", 7), put(job + "end_ms", 6))), (None, None))
+        self.assertEqual(self.costs(put(job + "end_ms", 0)), (6000, 6000))  # a measured zero is a value
+        self.assertEqual(self.costs(put(job + "started_at", "2026-01-01T00:00:00Z")), (None, None))
+
+    def test_one_unknown_boundary_invalidates_only_feedback(self) -> None:
+        for value in (None, "x", 6001):
+            self.assertEqual(self.costs(put("proposed.attempts.0.triggered_ms", value)), (12000, None))
+        self.assertEqual(self.costs(put("proposed.attempts.0.triggered_ms", 5)), (12000, None))
+        self.assertEqual(self.costs(put("proposed.attempts.0.completed_ms", 6500)), (12000, 6500))
+        self.assertEqual(self.costs(put("proposed.attempts.0.completed_ms", 5999)), (12000, None))
+        self.assertEqual(self.costs(put("proposed.attempts.0.completed_ms", "x")), (12000, None))
+
+    def test_child_spans_waits_and_shared_runners_never_inflate(self) -> None:
+        def add(**fields: Any) -> Callable[[Doc], None]:
+            return lambda d: d["proposed"]["attempts"][0]["jobs"].append(
+                {"id": "extra", "name": "extra", "outcome": "passed", "start_ms": 1000, "end_ms": 3000, **fields})
+        self.assertEqual(self.costs(add()), (14000, 6000))
+        self.assertEqual(self.costs(add(parent="200-tests")), (12000, 6000))
+        self.assertEqual(self.costs(add(parent="nobody")), (None, 6000))
+        self.assertEqual(self.costs(add(parent="extra")), (None, 6000))
+        self.assertEqual(self.costs(add(outcome="skipped", start_ms=None, end_ms=None)), (12000, 6000))
+        shared = both(add(runner_id="r1"), put("proposed.attempts.0.jobs.1.runner_id", "r1"))
+        self.assertEqual(self.costs(shared), (12000, 6000))
+        apart = both(add(runner_id="r1", start_ms=6000, end_ms=8000), put("proposed.attempts.0.jobs.1.runner_id", "r1"))
+        self.assertEqual(self.costs(apart), (14000, 8000))
+
+        def waits(doc: Doc) -> None:
+            doc["proposed"]["attempts"][0]["jobs"][1].update(queue_ms=50, setup_ms=100, lock_wait_ms=-1, batch=2)
+        found = report(change=waits)
+        self.assertEqual(found["delivery"]["runner_ms"]["proposed"], 12000)
+        shown = found["attempts"][1]["jobs"][0]
+        self.assertEqual({k: shown[k] for k in ("job", "queue_ms", "setup_ms", "batch", "span_ms")},
+                         {"job": "static-checks", "queue_ms": 50, "setup_ms": 100, "batch": 2, "span_ms": 6000})
+        self.assertNotIn("lock_wait_ms", shown)
+
+    def test_a_session_runner_is_charged_once_for_its_hooks(self) -> None:
+        def change(doc: Doc) -> None:
+            doc["policy"]["obligations"] = [{"id": "hook", "scope": "handoff", "required": True, "level": "command",
+                                             "job": "mypy"}, {"id": "late", "scope": "handoff", "job": "late", "required": True},
+                                            {"id": "lost", "scope": "handoff", "job": "lost", "required": False}]
+            doc["proposed"]["attempts"] = [{
+                "attempt": 1, "scope": "pr", "receipt_id": "mv", "context": "side", "triggered_ms": 0, "start_ms": 100,
+                "end_ms": 4100, "runner_id": "host", "receipt": {
+                    "head_sha": doc["proposed"]["head_sha"], "required_hooks": [{"name": "mypy"}, {"name": "lost"}],
+                    "hook_results": [{"name": "mypy", "ok": True, "duration_s": 2.5, "batch": 1, "resource_wait_s": 0.25,
+                                      "host": {"lock_wait_s": 1}}],
+                    "optional_hook_results": [{"name": "extra", "ok": False, "duration_s": 9}, 5],
+                    "not_run_hooks": ["late"]}}]
+        found = report(change=change)
+        self.assertEqual((found["delivery"]["runner_ms"]["proposed"], found["delivery"]["elapsed_ms"]["proposed"]),
+                         (4000, 4100))
+        self.assertEqual([row(found, n)["proposed"] for n in ("hook", "late", "lost")], ["passed", "not_run", "unknown"])
+        self.assertEqual(row(found, "lost")["evidence"]["proposed"]["reason"], "result_not_reported")
+        self.assertIn("local_evidence_only", codes(found))
+        attempt = found["attempts"][-1]
+        self.assertEqual(attempt["scope"], "handoff")
+        hook = next(j for j in attempt["jobs"] if j["job"] == "hook")
+        self.assertEqual({k: hook[k] for k in ("execution_ms", "slot_wait_ms", "lock_wait_ms", "batch")},
+                         {"execution_ms": 2500, "slot_wait_ms": 250, "lock_wait_ms": 1000, "batch": 1})
+
+    def test_a_receipt_of_another_head_is_not_restamped(self) -> None:
+        def change(doc: Doc) -> None:
+            doc["proposed"]["attempts"][0]["receipt"] = {"head_sha": "d" * 40}
+            doc["proposed"]["attempts"][0]["head_sha"] = doc["proposed"]["head_sha"]
+        self.assertIn("head_sha_unverified", codes(report("command-only", change)))
+        found = report("command-only", put("proposed.attempts.0.receipt", {"head_sha": "d" * 40}))
+        self.assertIn("earlier_head", codes(found))
+
+    def test_forge_timestamps_share_one_utc_timeline(self) -> None:
+        def change(doc: Doc) -> None:
+            attempt = doc["proposed"]["attempts"][0]
+            del attempt["triggered_ms"]
+            attempt["created_at"] = "2026-01-01T00:00:00Z"
+            for job in attempt["jobs"]:
+                del job["start_ms"], job["end_ms"]
+                job.update(created_at="2026-01-01T00:00:01Z", started_at="2026-01-01T01:00:03+01:00",
+                           completed_at="2026-01-01T00:00:06.500Z")
+        self.assertEqual(self.costs(change), (7000, 6500))
+        self.assertEqual(report(change=change)["attempts"][1]["jobs"][0]["queue_ms"], 2000)
+        mixed = both(change, put("proposed.attempts.0.created_at", None), put("proposed.attempts.0.triggered_ms", 0))
+        self.assertEqual(self.costs(mixed), (7000, None))
+        self.assertEqual(self.costs(both(change, put("proposed.attempts.0.jobs.0.started_at", "soon"))), (None, None))
+
+    def test_earlier_heads_are_spend_and_history_but_never_credit(self) -> None:
+        def change(**fields: Any) -> Callable[[Doc], None]:
+            def apply(doc: Doc) -> None:
+                old = copy.deepcopy(doc["proposed"]["attempts"][0])
+                old.update({"run_id": "run-1", "receipt_id": "old", "head_sha": "e" * 40, "base_sha": "f" * 40, **fields})
+                for job in old["jobs"]:
+                    job["id"] += "-old"
+                for time in ("start_ms", "end_ms"):
+                    for job in doc["proposed"]["attempts"][0]["jobs"]:
+                        job[time] += 10000
+                doc["proposed"]["attempts"][0].update(attempt=2, triggered_ms=10000)
+                doc["proposed"]["attempts"].insert(0, old)
+            return apply
+        found = report(change=change())
+        self.assertEqual(metrics(found, "delivery"), (10000, 24000, 14000, 9000, 16000, 7000))
+        self.assertEqual(metrics(found, "recurring"), (10000, 12000, 2000, 9000, 6000, -3000))
+        old = found["attempts"][1]
+        self.assertEqual((old["history_only"], old["credited"], old["reasons"]), (True, False, ["earlier_head"]))
+        moved = report(change=change(runner_profile="mac"))["delivery"]["runner_ms"]
+        self.assertEqual((moved["proposed"], moved["delta"], moved["reason_codes"]), (24000, None, ["delivery_context_mixed"]))
+        foreign = report(change=change(change=7))  # its attempt 1 is another Change's, so this one's is missing
+        self.assertEqual(foreign["delivery"]["runner_ms"]["partial"]["proposed"], 12000)
+        self.assertIn("attempts_missing", codes(foreign))
+        unknown = report(change=change(context=None, head_sha=None))["delivery"]["runner_ms"]
+        self.assertEqual((unknown["proposed"], unknown["partial"]["proposed"]), (None, 12000))
+
+    def test_known_missing_work_makes_delivery_partial(self) -> None:
+        for value in ("partial", "unknown", None):
+            found = report(change=put("proposed.coverage.local", value))
+            self.assertEqual(metrics(found, "delivery"), (10000, None, None, 9000, None, None))
+            self.assertEqual(found["delivery"]["runner_ms"]["partial"]["proposed"], 12000)
+            self.assertEqual(found["recurring"]["runner_ms"]["delta"], 2000)
+        self.assertIn("coverage_unstated", codes(report(change=lambda d: d["proposed"].pop("coverage"))))
+        found = report(change=lambda d: d["proposed"]["attempts"].append("?"))
+        self.assertIsNone(found["delivery"]["runner_ms"]["proposed"])
+        self.assertIn("attempt_unreadable", codes(found))
+
+    def test_leaving_out_an_attempt_never_earns_a_saving(self) -> None:
+        for gone in (0, 1):
+            found = report("retry", lambda d, gone=gone: d["proposed"]["attempts"].pop(gone))
+            self.assertIn("attempts_missing", codes(found))
+            self.assertEqual(metrics(found, "delivery"), (10000, None, None, 9000, None, None))
+            self.assertEqual(found["recurring"]["runner_ms"]["delta"], 2000)
+
+        def renumber(doc: Doc) -> None:
+            doc["proposed"]["attempts"].pop(0)
+            for number, attempt in enumerate(doc["proposed"]["attempts"], 1):
+                attempt["attempt"] = number
+        self.assertIsNone(report("retry", renumber)["delivery"]["runner_ms"]["delta"])
+        self.assertNotIn("attempts_missing", codes(report("retry")))
+
+    def test_the_recurring_run_is_whole_clean_and_latest_not_the_cheapest(self) -> None:
+        def rerun(scale: int, **fields: Any) -> Callable[[Doc], None]:
+            def change(doc: Doc) -> None:
+                again = copy.deepcopy(doc["proposed"]["attempts"][0])
+                again.update(attempt=2, run_attempt=2, receipt_id="again", triggered_ms=6000, **fields)
+                for index, job in enumerate(again["jobs"]):
+                    job.update(id=f"again-{index}", start_ms=6000, end_ms=6000 + scale)
+                doc["proposed"]["attempts"].append(again)
+            return change
+        self.assertEqual(self.costs(rerun(9000), "recurring"), (18000, 9000))
+        self.assertEqual(self.costs(rerun(1, outcome="cancelled"), "recurring"), (12000, 6000))
+
+        def split(doc: Doc) -> None:
+            rerun(10)(doc)
+            doc["proposed"]["attempts"][0]["jobs"].pop(0)
+            doc["proposed"]["attempts"][1]["jobs"].pop(1)
+        found = report(change=split)
+        self.assertEqual(found["protection"], "intact")
+        self.assertEqual(found["recurring"]["runner_ms"]["reason_codes"], ["proposed_no_complete_run"])
+
+    def test_a_plan_over_two_scopes_adds_one_clean_run_of_each(self) -> None:
+        def change(doc: Doc) -> None:
+            doc["policy"]["obligations"][1]["scope"] = "handoff"
+            for name in ("baseline", "proposed"):
+                side = doc[name]
+                local = copy.deepcopy(side["attempts"][0])
+                local.update(scope="handoff", run_id=f"{name}-local", receipt_id=f"{name}-local", triggered_ms=20000,
+                             jobs=[{"id": f"{name}-l", "name": "lint", "ok": True, "start_ms": 20000, "end_ms": 21000}])
+                side["attempts"][0]["jobs"].pop(1)
+                side["attempts"].append(local)
+        found = report(change=change)
+        self.assertEqual(metrics(found, "recurring"), (6000, 7000, 1000, 6000, 7000, 1000))
+        self.assertEqual(metrics(found, "delivery"), (6000, 7000, 1000, 21000, 21000, 0))
+
+    def test_contributors_rank_by_time_then_name(self) -> None:
+        found = report(change=lambda d: d["proposed"]["attempts"][0]["jobs"].extend([
+            {"id": "s", "name": "my private setup", "outcome": "passed", "start_ms": 0, "end_ms": 6500}]))
+        rows = [(c["contributor"], c["runner_ms"]) for c in found["contributors"]
+                if (c["view"], c["side"]) == ("delivery", "proposed")]
+        self.assertEqual(rows, [("job#2", 6500), ("static-checks", 6000), ("unit-tests", 6000)])
+
+
+class TestLimits(unittest.TestCase):
+    def limit(self, change: Optional[Callable[[Doc], Any]] = None, **bounds: Any) -> tuple[Doc, Doc]:
+        given = {"view": "recurring", "metric": "runner_ms", **bounds}
+        found = report(change=both(put("policy.limits", [given]), *([change] if change else [])))
+        return found, found["limits"][0] if found["limits"] else {}
+
+    def test_both_bounds_are_shown_and_the_tighter_applies(self) -> None:
+        found, limit = self.limit(ceiling_ms=13000, allowance_ms=1000)
+        self.assertEqual(limit, {
+            "view": "recurring", "metric": "runner_ms", "ceiling_ms": 13000, "allowance_ms": 1000, "baseline_ms": 10000,
+            "relative_ms": 11000, "applicable_ms": 11000, "observed_ms": 12000, "exceeded": True, "reason": None})
+        self.assertEqual({k: v for k, v in found.items() if k != "limits"},
+                         {k: v for k, v in report().items() if k != "limits"})
+        self.assertEqual(self.limit(ceiling_ms=10500, allowance_ms=1000)[1]["applicable_ms"], 10500)
+        self.assertIs(self.limit(ceiling_ms=12000)[1]["exceeded"], False)
+        self.assertIs(self.limit(allowance_ms=0)[1]["exceeded"], True)
+
+    def test_an_allowance_needs_a_valid_baseline(self) -> None:
+        _, limit = self.limit(put("proposed.inputs.plan", "other"), ceiling_ms=11000, allowance_ms=500)
+        self.assertEqual((limit["relative_ms"], limit["applicable_ms"], limit["exceeded"], limit["reason"]),
+                         (None, 11000, True, "baseline_unavailable"))
+        _, limit = self.limit(put(PROPOSED_XML, None), allowance_ms=500)
+        self.assertEqual((limit["applicable_ms"], limit["observed_ms"], limit["exceeded"]), (10500, None, None))
+
+    def test_an_unusable_limit_is_a_gap(self) -> None:
+        for bad in ({}, {"ceiling_ms": -1}, {"ceiling_ms": True}, {"ceiling_ms": 1, "allowance_ms": "2"},
+                    {"ceiling_ms": 1, "view": "x"}, {"ceiling_ms": 1, "metric": "cost"}):
+            found, limit = self.limit(**bad)
+            self.assertEqual((limit, found["protection"]), ({}, "intact"))
+            self.assertIn("invalid_limit", codes(found, None))
+
+
+class TestEnvelopeAndRedaction(unittest.TestCase):
+    def test_unsupported_envelopes_are_refused(self) -> None:
+        for change in (put("schema_version", 2), put("schema_version", True), put("schema_version", "1"),
+                       put("repository", "project"), put("repository", 5), put("change", None), put("change", True),
+                       put("change", 0), put("change", " "), put("policy", []), put("policy.obligations", {}),
+                       put("policy.rules", None), put("policy.limits", {}), put("proposed", None), put("baseline", []),
+                       put("proposed.attempts", None), put("proposed.head_sha", "abc1234"), put("proposed.base_sha", 7),
+                       put("proposed.inventory", {}), put("unit", ""),
+                       lambda d: d["policy"]["obligations"].append(d["policy"]["obligations"][0])):
+            with self.assertRaises(EconomyInputError):
+                report(change=change)
+        for bad in (None, [], "x", 1):
+            with self.assertRaises(EconomyInputError):
+                evaluate_economy(bad)
+
+    def test_no_untrusted_text_reaches_a_report(self) -> None:
+        marker = "Zebra words /home/zebra/x"
+
+        def change(doc: Doc) -> None:
+            doc.update(workstream=marker, unit=marker, change=marker, provenance={"kind": marker})
+            doc["policy"]["obligations"][0].update(id=marker, trigger=marker, source=marker)
+            doc["policy"]["obligations"][0]["cases"][0]["name"] = marker
+            doc["policy"]["obligations"][1].update(shard=marker, target=marker, workflow=marker)
+            doc["proposed"].update(runner_profile=marker, coverage={"local": marker, "ci": [marker]})
+            doc["proposed"]["attempts"][0].update(receipt_id=marker, cancel_reason=marker, trigger=marker, outcome=marker)
+            doc["proposed"]["attempts"][0]["jobs"][0].update(name=marker, junit_xml=marker, id=marker, runner_id=marker)
+            doc["proposed"]["attempts"][0]["jobs"][1].update(name=marker, outcome=marker, start_ms=marker)
+        found = json.dumps(report(change=change))
+        self.assertNotIn("ebra", found)
+        self.assertIn("obligation#", found)
+        self.assertIn("case#", found)
+
+    def test_public_names(self) -> None:
+        for good in ("Suite.A", "ci:ci.yml:tests[shard=1]:push", "a" * 120, "3_x"):
+            self.assertEqual(records.public_name(good), good)
+        for bad in ("", " a", "a b", "a/b", "../x", "a..b", "a" * 121, "my-scenario", "FixtureX", "ghp_" + "a" * 20,
+                    "hold" + "out.x", "secret", "password1", "a\0", "é", None, 5, ".hidden"):
+            self.assertIsNone(records.public_name(bad), bad)
+        self.assertEqual([records.public_shard(v) for v in (None, "1/6", "a", "x/y")], [None, "1/6", "a", "[withheld]"])
+
+    def test_stories_name_at_most_three_checks(self) -> None:
+        def change(doc: Doc) -> None:
+            doc["policy"]["obligations"] = [{"id": f"c{i}", "scope": "pr", "required": True, "job": f"c{i}"}
+                                            for i in range(5)]
+        self.assertIn("c0, c1, c2 and 2 more", report(change=change)["cause"])
+
+
+class TestCaseTraversal(unittest.TestCase):
+    def test_cases_keep_structured_names_in_document_order(self) -> None:
+        parser = REPORT_PARSER_REGISTRY.get("junit")
+        assert isinstance(parser, CaseReportParser)
+        xml = b"<testsuites><testcase name='o'><testcase classname='a.b' name='c'/><error/></testcase><testcase/></testsuites>"
+        self.assertEqual(parser.cases(xml), ((None, "o", "error"), ("a.b", "c", "passed"), (None, None, "passed")))
+        for bad in (b"<!DOCTYPE x><testsuite/>", b"<x/>", b"<testsuite>", "<testsuite/>"):
+            with self.assertRaises(ReportParseError):
+                parser.cases(bad)  # type: ignore[arg-type]
+        with mock.patch.object(type(parser), "max_bytes", 5), self.assertRaises(ReportParseError):
+            parser.cases(b"<testsuite/>")
+
+    def test_classname_and_name_are_never_joined(self) -> None:
+        xml = "<testsuite><testcase classname='Suite.A' name='x'/><testcase classname='Suite' name='A.x'/></testsuite>"
+        cases = [{"classname": "Suite", "name": "A.x"}]
+        found = report(change=both(put(PROPOSED_XML, xml), put("policy.obligations.0.cases", cases)))
+        self.assertEqual(row(found, "unit-tests")["proposed"], "passed")
+
+
+GITHUB = {
+    "on": {"pull_request": {"paths": ["x"]}, "push": None, "schedule": [{"cron": "x"}]},
+    "jobs": {
+        "unit": {"strategy": {"matrix": {"os": ["linux", "mac"], "py": [3.12, True]}}, "steps": [{"run": "PRIVATE"}]},
+        "dynamic": {"strategy": {"matrix": "${{ PRIVATE }}"}, "if": "PRIVATE", "continue-on-error": True},
+        "call": {"uses": "./PRIVATE.yml"}, "bad": None, "PRIVATE scenario": {}}}
+
+
+class TestInventory(unittest.TestCase):
+    def found(self, part: inventory.Discovery) -> tuple[dict[str, Doc], dict[str, set[str]]]:
+        doc = inventory.summarize([part])
+        self.assertNotIn("PRIVATE", json.dumps(doc))
+        gaps: dict[str, set[str]] = {}
+        for gap in doc["gaps"]:
+            gaps.setdefault(gap["obligation"], set()).add(gap["code"])
+        return {r["id"]: r for r in doc["inventory"]}, gaps
+
+    def test_github_jobs_keep_event_matrix_and_unresolved_facts(self) -> None:
+        rows, gaps = self.found(inventory.github_inventory("ci.yml", GITHUB))
+        self.assertEqual(len(rows), 3 * (4 + 1 + 1 + 1))
+        unit = rows["ci:ci.yml:unit[os=linux,py=3.12]:push"]
+        self.assertEqual({k: unit[k] for k in ("source", "trigger", "stage", "scope", "required", "level", "job", "workflow",
+                                               "shard")},
+                         {"source": "ci", "trigger": "push", "stage": "push", "scope": "push", "required": None,
+                          "level": "job", "job": "unit", "workflow": "ci.yml", "shard": "os=linux,py=3.12"})
+        self.assertIn("ci:ci.yml:unit[os=mac,py=true]:push", rows)
+        self.assertNotIn("condition", unit)
+        self.assertEqual(gaps[unit["id"]], {"required_unknown"})
+        filtered = "ci:ci.yml:unit[os=linux,py=3.12]:pull_request"
+        self.assertEqual((rows[filtered]["scope"], rows[filtered]["condition"]), ("pr", "unresolved"))
+        self.assertEqual(gaps["ci:ci.yml:unit[os=linux,py=3.12]:schedule"], {"required_unknown", "scope_unresolved"})
+        self.assertEqual(gaps["ci:ci.yml:dynamic:push"], {"condition_unresolved", "matrix_unresolved"})
+        self.assertIs(rows["ci:ci.yml:dynamic:push"]["required"], False)
+        self.assertIn("reusable_workflow", gaps["ci:ci.yml:call:push"])
+        self.assertIn("name_withheld", gaps["ci:ci.yml:job#5:push"])
+
+    def test_github_triggers_and_matrices(self) -> None:
+        def ids(on: Any, matrix: Any = None, key: Any = "on") -> list[str]:
+            doc = {key: on, "jobs": {"a": {"strategy": {"matrix": matrix}}}}
+            return sorted(r["id"] for r in inventory.github_inventory("w.yml", doc).rows)
+        self.assertEqual(ids("push"), ["ci:w.yml:a:push"])
+        self.assertEqual(ids(["push", "merge_group"], key=True), ["ci:w.yml:a:merge_group", "ci:w.yml:a:push"])
+        for bad in (None, [1], 4, {"${{x}}": 1}):
+            self.assertEqual(ids(bad), ["ci:w.yml:a:unknown"])
+        self.assertEqual(len(ids("push", {"n": list(range(64))})), 64)
+        for bad in ({"n": list(range(65))}, {"n": []}, {"n": [[1]]}, {"n": [1], "include": []}, {"n": ["a b"]}, {}, [1],
+                    {"a b": [1]}, {"n": [1], "exclude": []}):
+            self.assertEqual(ids("push", bad), ["ci:w.yml:a:push"], bad)
+
+    def test_unreadable_ci_is_a_gap(self) -> None:
+        for part in (inventory.github_inventory("w.yml", None), inventory.github_inventory("w.yml", {"jobs": 1}),
+                     inventory.gitlab_inventory(None)):
+            self.assertEqual((part.rows, [g["code"] for g in part.gaps]), ([], ["workflow_unreadable"]))
+
+    def test_gitlab_jobs(self) -> None:
+        rows, gaps = self.found(inventory.gitlab_inventory({
+            "include": "PRIVATE", "stages": ["x"], "default": {"image": "PRIVATE"}, ".hidden": {"script": "PRIVATE"},
+            "unit tests": {"script": ["PRIVATE"], "parallel": 2}, "lint": {"script": "PRIVATE", "allow_failure": True},
+            "child": {"trigger": "PRIVATE", "rules": []}, "wide": {"script": "x", "parallel": {"matrix": []}}}))
+        self.assertEqual(sorted(rows), ["ci:gitlab:child:pipeline", "ci:gitlab:lint:pipeline",
+                                        "ci:gitlab:unit tests[1/2]:pipeline", "ci:gitlab:unit tests[2/2]:pipeline",
+                                        "ci:gitlab:wide:pipeline"])
+        self.assertEqual(rows["ci:gitlab:unit tests[1/2]:pipeline"]["shard"], "1/2")
+        self.assertIs(rows["ci:gitlab:lint:pipeline"]["required"], False)
+        self.assertEqual(gaps["ci:gitlab:lint:pipeline"], {"scope_unresolved"})
+        self.assertEqual(gaps["ci:gitlab:child:pipeline"],
+                         {"scope_unresolved", "condition_unresolved", "reusable_workflow", "required_unknown"})
+        self.assertIn("matrix_unresolved", gaps["ci:gitlab:wide:pipeline"])
+        self.assertEqual(gaps[None], {"external_include"})  # type: ignore[index]
+
+    def test_harness_and_command_rows_are_valid_obligations(self) -> None:
+        hooks = [{"name": "mypy", "command": "PRIVATE"}, {"name": "slow", "optional": True}, {"name": "/PRIVATE"}, 4]
+        rows, gaps = self.found(inventory.harness_inventory(hooks))
+        self.assertEqual({k: r["required"] for k, r in rows.items()},
+                         {"harness:mypy": True, "harness:slow": False, "harness:hook#3": True})
+        self.assertEqual(gaps, {"harness:hook#3": {"name_withheld"}})
+        commands, _ = self.found(inventory.command_inventory([("test", "PRIVATE"), ("test", "b"), ("lint", "c")]))
+        self.assertEqual(sorted(commands), ["command:lint-1", "command:test-1", "command:test-2"])
+        for raw in (*rows.values(), *commands.values()):
+            found = records.read_obligation(raw, "x")
+            self.assertEqual((found.problem, found.scope, found.level), (None, "handoff", "command"))
+
+
+class TestCli(unittest.TestCase):
+    def run_cli(self, *argv: str, stdin: bytes = b"") -> tuple[int, Any]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(cli.sys, "stdin", mock.Mock(buffer=io.BytesIO(stdin))):
+            code = cli.main(argv)
+        return code, json.loads(out.getvalue()) if "--json" in argv else out.getvalue()
+
+    def test_every_example_reports_from_a_file_and_stdin_with_exit_zero(self) -> None:
+        for name in NAMES:
+            path = EXAMPLES / f"{name}.json"
+            code, found = self.run_cli("report", str(path), "--json")
+            self.assertEqual((code, found), (0, report(name)))
+            self.assertEqual(self.run_cli("report", "-", "--json", stdin=path.read_bytes()), (0, found))
+            text = self.run_cli("report", str(path))[1]
+            self.assertIn(found["cause"], text)
+
+    def test_unusable_input_is_one_safe_error_document(self) -> None:
+        good = json.dumps(DOCS["normal"])
+        bad = (b"", b"{", b"[]", b"\xff", good.replace('"change"', '"repository": "a/b", "change"', 1).encode(),
+               b'{"a": NaN}', b'{"a": 1e999}', b"[" * 200000, good.replace('"schema_version": 1', '"schema_version": 9').encode(),
+               b'{"PRIVATE": ')
+        for data in bad:
+            code, found = self.run_cli("report", "-", "--json", stdin=data)
+            self.assertEqual((code, list(found), found["error"]["code"]), (2, ["error"], "invalid_input"))
+            self.assertNotIn("PRIVATE", json.dumps(found))
+        with mock.patch.object(cli, "MAX_INPUT_BYTES", 10):
+            self.assertEqual(self.run_cli("report", "-", "--json", stdin=b" " * 11)[0], 2)
+        for argv in (("report", "/nope/PRIVATE"), ("discover", "/nope/PRIVATE"), ("measure", "-"), ("measure", "/nope")):
+            code, found = self.run_cli(*argv, "--json")
+            self.assertEqual((code, found["error"]["code"]), (2, "invalid_input"))
+            self.assertNotIn("PRIVATE", json.dumps(found))
+
+    def test_measure_reads_the_input_again_for_every_sample(self) -> None:
+        path = str(EXAMPLES / "normal.json")
+        with mock.patch.object(cli, "read_input", wraps=cli.read_input) as read:
+            code, found = self.run_cli("measure", path, "--samples", "3", "--json")
+        overhead = found["collection_overhead"]
+        self.assertEqual((code, read.call_count, overhead["samples"]), (0, 4, 3))
+        self.assertGreaterEqual(overhead["max_ms"], overhead["median_ms"])
+        self.assertGreater(overhead["median_ms"], 0)
+        self.assertEqual(overhead["workload"], {"input_bytes": Path(path).stat().st_size, "obligations": 2, "attempts": 2,
+                                                "jobs": 4})
+        self.assertIn("median", self.run_cli("measure", path, "--samples", "1")[1])
+        for samples in ("0", "1001", "x"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.run_cli("measure", path, "--samples", samples)
+
+    def checkout(self, files: dict[str, str]) -> Path:
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(_remove, root)
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        return root
+
+    def discover(self, root: Path, *extra: str) -> tuple[list[str], set[str], Doc]:
+        before = {p: p.stat().st_mtime_ns for p in root.rglob("*")}
+        code, found = self.run_cli("discover", str(root), "--json", *extra)
+        self.assertEqual((code, {p: p.stat().st_mtime_ns for p in root.rglob("*")}), (0, before))
+        self.assertEqual((found["schema_version"], found["report_only"]), (1, True))
+        return [r["id"] for r in found["inventory"]], {g["code"] for g in found["gaps"]}, found
+
+    def test_discover_previews_without_writing_running_or_quoting(self) -> None:
+        root = self.checkout({})
+        self.assertEqual(self.discover(root)[:2], ([], {"no_checks_found"}))
+        self.assertEqual(self.discover(root, "--command", "touch PRIVATE", "--command", " ")[0], ["command:command-1"])
+        root = self.checkout({"package.json": '{"scripts": {"test": "touch PRIVATE", "build": "x"}}'})
+        ids, _, found = self.discover(root)
+        self.assertEqual(ids, ["command:build-1", "command:test-1"])
+        self.assertNotIn("PRIVATE", json.dumps(found))
+        self.assertIn("command:test-1", self.run_cli("discover", str(root))[1])
+
+    def test_discover_reads_ci_and_harness_through_bounded_confined_reads(self) -> None:
+        workflow = "on: push\njobs:\n  unit:\n    steps: [{run: PRIVATE}]\n"
+        files = {".github/workflows/a.yml": workflow, ".gitlab-ci.yml": "lint:\n  script: PRIVATE\n", "Makefile": "test:\n",
+                 ".factonio/harness.json": json.dumps({"schema_version": 4, "hooks": [{"name": "mypy", "command": "x"}]})}
+        root = self.checkout(files)
+        (root / ".github/workflows/link.yml").symlink_to(root / ".github/workflows/a.yml")
+        with mock.patch("factonio.harness.profiles._yaml_loader", lambda: _toy_yaml):
+            ids, _, found = self.discover(root)
+            self.assertEqual(ids, ["ci:a.yml:unit:push", "ci:gitlab:lint:pipeline", "harness:mypy"])
+            self.assertNotIn("PRIVATE", json.dumps(found))
+            with mock.patch.object(cli, "MAX_WORKFLOWS", 0):
+                self.assertIn("workflow_scan_partial", self.discover(root)[1])
+        with mock.patch("factonio.harness.profiles._yaml_loader", lambda: None):
+            ids, gaps, _ = self.discover(root)
+            self.assertEqual((ids, "workflow_unreadable" in gaps), (["harness:mypy"], True))
+        (root / ".factonio/harness.json").write_text("{", encoding="utf-8")
+        self.assertIn("harness_unreadable", self.discover(root)[1])
+
+
+def _toy_yaml(text: str) -> Any:
+    """The two literal documents above, so discovery is tested with or without a YAML package."""
+    if text.startswith("on:"):
+        return {"on": "push", "jobs": {"unit": {"steps": [{"run": "PRIVATE"}]}}}
+    return {"lint": {"script": "PRIVATE"}}
+
+
+def _remove(root: Path) -> None:
+    shutil.rmtree(root, ignore_errors=True)
+
+
+class TestReportOnly(unittest.TestCase):
+    def test_nothing_but_the_cli_reads_the_evaluator(self) -> None:
+        src = PLUGIN_ROOT / "src" / "factonio"
+        users = set()
+        for path in [*src.rglob("*.py"), *(PLUGIN_ROOT / "dashboard").rglob("*.py")]:
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.ImportFrom) and "economy" in f"{node.module} {[a.name for a in node.names]}":
+                    users.add(path.name)
+        self.assertEqual(users, {"economy.py", "commands_economy.py"})
+
+    def test_the_core_calls_no_clock_environment_or_file(self) -> None:
+        for module in (accounting, evidence, inventory, records):
+            tree = ast.parse(Path(str(module.__file__)).read_text(encoding="utf-8"))
+            names = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+            self.assertLessEqual(names, {"dataclasses", "itertools", "json", "re"})
+            calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+            self.assertFalse(calls & {"open", "eval", "exec", "__import__", "print", "input"})
+
+
+if __name__ == "__main__":
+    unittest.main()

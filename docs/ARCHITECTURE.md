@@ -181,6 +181,12 @@ The Pure Core picks the active ids (`active_quarantined_tests`), which reach the
 loosening. The exit code stays authoritative. The `quint` backend is the default. `tlc` is opt-in and runs `java`
 with `$FACTONIO_TLA2TOOLS_JAR`, rejecting a replay whose distinct-states count is below its record count.
 
+Verification economics is an offline, report-only consumer of evidence: no gate, Retry, approval or publication code
+imports it. The Pure Core [harness/economy.py](../src/factonio/harness/economy.py) and its `economy_parts/` replay one
+frozen input into one report. `python3 -m factonio.entrypoints.commands_economy` supplies the bytes and prints it
+([examples](examples/economy/README.md)). It reads JUnit cases through the optional `ports.CaseReportParser` seam
+(`cases`), resolved from the same registry and held to the same 16 MiB cap and DTD rejection as the report gate.
+
 The declarative [Stack Packs](https://factonio.omnim.ai/docs/reference/glossary/#term-stack-pack)
 ([adapters/stacks/](../src/factonio/adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
 `BUILTIN_STACK_PACK_FILES` tuple, never a directory glob. They are decoded by a safe YAML loader or its strict stdlib

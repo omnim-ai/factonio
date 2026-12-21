@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "kind": "synthetic",
+    "note": "Invented numbers that demonstrate the contract; not a measurement of any project."
+  },
+  "repository": "example/project",
+  "change": 42,
+  "policy": {
+    "version": "v1",
+    "obligations": [
+      {
+        "id": "command:check",
+        "source": "command",
+        "trigger": "manual",
+        "stage": "handoff",
+        "scope": "handoff",
+        "required": true,
+        "level": "command",
+        "job": "check"
+      }
+    ],
+    "rules": []
+  },
+  "baseline": {
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "inputs": {
+      "workload": "9288c10f7f1f092014ccf5bf539a84d485d920a94229842797d12a400e000c9c",
+      "fixtures": "aa552a5f91e59c70b0891d86405f334bf5e15ea9ee5dcb1b1cfc12248942d8f3",
+      "dependencies": "7ed7e9cd95c5e2ebda78999b8d6e717d6b2b6081d74977eba000bfb7350f913a",
+      "plan": "e10928cc4bb1210189cf42ddb268297a1273aad29da2a5d5f4f4d7b613ad39a4"
+    },
+    "runner_profile": "linux-4cpu",
+    "policy_version": "v1",
+    "coverage": {
+      "local": "complete",
+      "ci": "none"
+    },
+    "attempts": [
+      {
+        "attempt": 1,
+        "scope": "handoff",
+        "receipt_id": "command-1",
+        "context": "side",
+        "trigger": "manual",
+        "jobs": [
+          {
+            "name": "check",
+            "exit_code": 0
+          }
+        ]
+      }
+    ]
+  },
+  "proposed": {
+    "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "inputs": {
+      "workload": "9288c10f7f1f092014ccf5bf539a84d485d920a94229842797d12a400e000c9c",
+      "fixtures": "aa552a5f91e59c70b0891d86405f334bf5e15ea9ee5dcb1b1cfc12248942d8f3",
+      "dependencies": "7ed7e9cd95c5e2ebda78999b8d6e717d6b2b6081d74977eba000bfb7350f913a",
+      "plan": "e10928cc4bb1210189cf42ddb268297a1273aad29da2a5d5f4f4d7b613ad39a4"
+    },
+    "runner_profile": "linux-4cpu",
+    "policy_version": "v1",
+    "coverage": {
+      "local": "complete",
+      "ci": "none"
+    },
+    "attempts": [
+      {
+        "attempt": 1,
+        "scope": "handoff",
+        "receipt_id": "command-2",
+        "context": "side",
+        "trigger": "manual",
+        "jobs": [
+          {
+            "name": "check",
+            "exit_code": 0
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import heapq
 import re
-from typing import Any, NoReturn, Optional
+from typing import Any, Callable, NoReturn, Optional
 from xml.parsers import expat
 
-from ...foundation.ports import MAX_REPORT_FINDINGS, ReportParseError, ReportSummary, ReportThreshold
+from ...foundation.ports import MAX_REPORT_FINDINGS, ReportCase, ReportParseError, ReportSummary, ReportThreshold
 from .common import MAX_REPORT_BYTES, Findings, FindingsDigest
 
 ROOTS: tuple[str, ...] = ("testsuites", "testsuite")
@@ -54,7 +54,8 @@ class _Collector:
     `MAX_REPORT_FINDINGS` earliest in document order survive even when testcases nest, while ``digest`` hashes every
     failed or errored testcase's full identity (outcome, raw classname, name, message, file and line)."""
 
-    def __init__(self) -> None:
+    def __init__(self, observe: Optional[Callable[[_Testcase, str], None]] = None) -> None:
+        self.observe = observe
         self.stack: list[Optional[_Testcase]] = []
         self.counts = dict.fromkeys(("passed", *OUTCOMES), 0)
         self.started = self.finding_count = 0
@@ -79,6 +80,8 @@ class _Collector:
             return
         outcome = case.outcome()
         self.counts[outcome] += 1
+        if self.observe is not None:
+            self.observe(case, outcome)
         if outcome in OUTCOMES[:2]:
             self.finding_count += 1
             self.digest.add(outcome, case.attrs.get("classname"), case.attrs.get("name"), case.messages.get(outcome),
@@ -95,8 +98,12 @@ class _Collector:
         return findings
 
 
-def _collect(data: bytes) -> _Collector:
-    collector, parser = _Collector(), expat.ParserCreate()
+def _collect(data: bytes, max_bytes: int, observe: Optional[Callable[[_Testcase, str], None]] = None) -> _Collector:
+    if not isinstance(data, bytes):
+        raise ReportParseError("junit report must be bytes")
+    if len(data) > max_bytes:
+        raise ReportParseError(f"junit report exceeds {max_bytes} bytes")
+    collector, parser = _Collector(observe), expat.ParserCreate()
     parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
     parser.StartDoctypeDeclHandler = _reject_dtd
     parser.EntityDeclHandler = _reject_dtd
@@ -128,14 +135,17 @@ class JunitReportParser:
     )
 
     def parse(self, data: bytes) -> ReportSummary:
-        if not isinstance(data, bytes):
-            raise ReportParseError("junit report must be bytes")
-        if len(data) > self.max_bytes:
-            raise ReportParseError(f"junit report exceeds {self.max_bytes} bytes")
-        collector = _collect(data)
+        collector = _collect(data, self.max_bytes)
         counts = collector.counts
         metrics: dict[str, Optional[float]] = {
             "tests": sum(counts.values()), "passed": counts["passed"], "failures": counts["failure"],
             "errors": counts["error"], "skipped": counts["skipped"],
         }
         return collector.findings().summary(self.id, metrics)
+
+    def cases(self, data: bytes) -> tuple[ReportCase, ...]:
+        """Every testcase in document order (`ports.CaseReportParser`), names raw and never joined for display."""
+        found: list[tuple[int, ReportCase]] = []
+        _collect(data, self.max_bytes, lambda case, outcome: found.append(
+            (case.index, (case.attrs.get("classname"), case.attrs.get("name"), outcome))))
+        return tuple(row for _, row in sorted(found, key=lambda item: item[0]))

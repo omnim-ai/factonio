@@ -1946,7 +1946,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 
 SUBMODULES = ("schema", "markdown", "runtime", "detect", "read_only_probes", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
               "audit", "approval", "reports", "work_root", "dep_policy", "dep_snapshot", "storage", "journey_receipt", "journey_acceptance",
-              "stateful_core", "formal_starter", "gaps", "flags", "o11y_starter", "arch_starter", "structure_starter", "journey_eval", "failure_log", "checked_directory")
+              "stateful_core", "formal_starter", "gaps", "flags", "o11y_starter", "arch_starter", "structure_starter", "journey_eval", "failure_log", "economy", "checked_directory")
 
 
 PUBLIC = (
@@ -1956,7 +1956,7 @@ PUBLIC = (
     "MUTATION_META_KEYS", "MUTATION_PROOF_KEYS", "PHASE_KEYS", "REQUIRED_SECTIONS", "SCAN_EXTS",
     "SCHEMA_MIGRATION_HINT", "SENSITIVITY_PROBE_KEYS", "SKIP_DIRS", "SOURCE_EXTS", "VERIFY_MD_NAME",
     "VISUAL_META_KEYS", "audit_harness", "audit_stateful_core", "gap_report", "bootstrap_verify_harness", "check_formal_specs_at_commit", "check_harness",
-    "classify_harness_drift", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
+    "classify_harness_drift", "declared_root_commands", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
     "effective_hooks_and_phases", "glob_matches", "prove_probe_sensitivity", "prove_red_before_green",
     "render_verify_md", "resolve_holdout_scope", "resolve_parallel_hooks", "run_mechanical_checks", "walk_scenarios", "run_read_only_probes",
     "run_harness_hooks", "run_mechanical_verify_local", "show_harness", "split_sections", "summarize_harness_readonly",

@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "kind": "synthetic",
+    "note": "Invented numbers that demonstrate the contract; not a measurement of any project."
+  },
+  "repository": "example/project",
+  "change": 42,
+  "policy": {
+    "version": "v1",
+    "obligations": [
+      {
+        "id": "unit-tests",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "case",
+        "job": "tests",
+        "cases": [
+          {
+            "classname": "Suite",
+            "name": "A"
+          },
+          {
+            "classname": "Suite",
+            "name": "B"
+          }
+        ]
+      },
+      {
+        "id": "static-checks",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "job": "lint"
+      }
+    ],
+    "rules": []
+  },
+  "baseline": {
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "inputs": {
+      "workload": "9288c10f7f1f092014ccf5bf539a84d485d920a94229842797d12a400e000c9c",
+      "fixtures": "aa552a5f91e59c70b0891d86405f334bf5e15ea9ee5dcb1b1cfc12248942d8f3",
+      "dependencies": "7ed7e9cd95c5e2ebda78999b8d6e717d6b2b6081d74977eba000bfb7350f913a",
+      "plan": "e10928cc4bb1210189cf42ddb268297a1273aad29da2a5d5f4f4d7b613ad39a4"
+    },
+    "runner_profile": "linux-4cpu",
+    "policy_version": "v1",
+    "coverage": {
+      "local": "none",
+      "ci": "complete"
+    },
+    "attempts": [
+      {
+        "attempt": 1,
+        "scope": "pr",
+        "receipt_id": "receipt-run-100-1",
+        "run_id": "run-100",
+        "run_attempt": 1,
+        "context": "side",
+        "trigger": "pull_request",
+        "outcome": "passed",
+        "triggered_ms": 0,
+        "jobs": [
+          {
+            "id": "100-tests",
+            "name": "tests",
+            "outcome": "passed",
+            "start_ms": 0,
+            "end_ms": 5000,
+            "junit_xml": "<testsuite name=\"unit\" tests=\"2\"><testcase classname=\"Suite\" name=\"A\"/><testcase classname=\"Suite\" name=\"B\"/></testsuite>"
+          },
+          {
+            "id": "100-lint",
+            "name": "lint",
+            "outcome": "passed",
+            "start_ms": 4000,
+            "end_ms": 9000
+          }
+        ]
+      }
+    ]
+  },
+  "proposed": {
+    "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "inputs": {
+      "workload": "9288c10f7f1f092014ccf5bf539a84d485d920a94229842797d12a400e000c9c",
+      "fixtures": "aa552a5f91e59c70b0891d86405f334bf5e15ea9ee5dcb1b1cfc12248942d8f3",
+      "dependencies": "7ed7e9cd95c5e2ebda78999b8d6e717d6b2b6081d74977eba000bfb7350f913a",
+      "plan": "e10928cc4bb1210189cf42ddb268297a1273aad29da2a5d5f4f4d7b613ad39a4"
+    },
+    "runner_profile": "linux-4cpu",
+    "policy_version": "v1",
+    "coverage": {
+      "local": "none",
+      "ci": "complete"
+    },
+    "attempts": [
+      {
+        "attempt": 1,
+        "scope": "pr",
+        "receipt_id": "receipt-run-200-1",
+        "run_id": "run-200",
+        "run_attempt": 1,
+        "context": "side",
+        "trigger": "pull_request",
+        "outcome": "passed",
+        "triggered_ms": 0,
+        "jobs": [
+          {
+            "id": "200-tests",
+            "name": "tests",
+            "outcome": "passed",
+            "start_ms": 0,
+            "end_ms": 6000,
+            "junit_xml": "<testsuite name=\"unit\" tests=\"2\"><testcase classname=\"Suite\" name=\"A\"/><testcase classname=\"Suite\" name=\"B\"/></testsuite>"
+          },
+          {
+            "id": "200-lint",
+            "name": "lint",
+            "outcome": "passed",
+            "start_ms": 0,
+            "end_ms": 6000
+          }
+        ]
+      }
+    ]
+  }
+}

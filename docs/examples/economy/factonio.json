@@ -1,0 +1,554 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "kind": "observed",
+    "note": "Real records frozen on 2026-12-21, not a benchmark. CI jobs: GitHub Actions runs 50888828386 (pull request 699) and 50886087882 (push of its base). Hooks: two Harness hooks run once by a worker at the tested head. Obligations: .factonio/harness.json, ci.yml and release.yml. Fingerprints: Git object ids of tests/, tests/_harness_fixtures.py, bun.lock and ci.yml at each head."
+  },
+  "repository": "omnim-ai/factonio",
+  "change": 699,
+  "policy": {
+    "version": "factonio-2026-12-21",
+    "obligations": [
+      {
+        "id": "harness:tests-python",
+        "source": "harness",
+        "trigger": "mechanical_verification",
+        "stage": "handoff",
+        "scope": "handoff",
+        "required": true,
+        "level": "command",
+        "job": "tests-python"
+      },
+      {
+        "id": "harness:desktop-property-tests",
+        "source": "harness",
+        "trigger": "mechanical_verification",
+        "stage": "handoff",
+        "scope": "handoff",
+        "required": true,
+        "level": "command",
+        "job": "desktop-property-tests"
+      },
+      {
+        "id": "ci:ci.yml:lint:pull_request",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "workflow": "ci.yml",
+        "job": "lint"
+      },
+      {
+        "id": "ci:ci.yml:harness:pull_request",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "workflow": "ci.yml",
+        "job": "harness"
+      },
+      {
+        "id": "ci:ci.yml:tests[shard=1]:pull_request",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "workflow": "ci.yml",
+        "job": "tests",
+        "shard": "shard=1"
+      },
+      {
+        "id": "ci:ci.yml:tests[shard=2]:pull_request",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "workflow": "ci.yml",
+        "job": "tests",
+        "shard": "shard=2"
+      },
+      {
+        "id": "ci:ci.yml:tests[shard=3]:pull_request",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "workflow": "ci.yml",
+        "job": "tests",
+        "shard": "shard=3"
+      },
+      {
+        "id": "ci:ci.yml:tests[shard=4]:pull_request",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "workflow": "ci.yml",
+        "job": "tests",
+        "shard": "shard=4"
+      },
+      {
+        "id": "ci:ci.yml:tests[shard=5]:pull_request",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "workflow": "ci.yml",
+        "job": "tests",
+        "shard": "shard=5"
+      },
+      {
+        "id": "ci:ci.yml:tests[shard=6]:pull_request",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "workflow": "ci.yml",
+        "job": "tests",
+        "shard": "shard=6"
+      },
+      {
+        "id": "ci:ci.yml:benchmarks:pull_request",
+        "source": "ci",
+        "trigger": "pull_request",
+        "stage": "pr",
+        "scope": "pr",
+        "required": true,
+        "level": "job",
+        "workflow": "ci.yml",
+        "job": "benchmarks"
+      },
+      {
+        "id": "ci:release.yml:verify:workflow_dispatch",
+        "source": "ci",
+        "trigger": "workflow_dispatch",
+        "stage": "release",
+        "scope": "release",
+        "required": true,
+        "level": "job",
+        "workflow": "release.yml",
+        "job": "verify"
+      }
+    ],
+    "rules": [
+      {
+        "id": "benchmarks-run-on-full-suite-dispatch-only",
+        "version": "factonio-2026-12-21",
+        "obligation": "ci:ci.yml:benchmarks:pull_request",
+        "base_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+        "when": {
+          "trigger": "pull_request"
+        }
+      },
+      {
+        "id": "release-verification-runs-on-release-dispatch-only",
+        "version": "factonio-2026-12-21",
+        "obligation": "ci:release.yml:verify:workflow_dispatch",
+        "base_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+        "when": {
+          "trigger": "pull_request"
+        }
+      }
+    ]
+  },
+  "baseline": {
+    "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+    "base_sha": "83665f26288a8a7ace2d0e9cfec5c797d42f97a0",
+    "inputs": {
+      "workload": "54417378db5f3862a0bfdb5e3c9500931efb6fe4",
+      "fixtures": "37a89fe76a898a9eb383e5bce66cfe46978ed42e",
+      "dependencies": "b3b95d1adcac1bc01b21ad57137ce43d3115da60",
+      "plan": "b7016797492d5e51e8f596fd1e6197f5e04fca54"
+    },
+    "runner_profile": {
+      "handoff": "linux-aarch64-worker",
+      "pr": "github-ubuntu-24.04",
+      "push": "github-ubuntu-24.04"
+    },
+    "policy_version": "factonio-2026-12-21",
+    "coverage": {
+      "local": "partial",
+      "ci": "partial"
+    },
+    "attempts": [
+      {
+        "attempt": 1,
+        "scope": "push",
+        "receipt_id": "github-run-50886087882",
+        "context": "side",
+        "workflow": "ci.yml",
+        "trigger": "push",
+        "created_at": "2026-12-21T19:57:26Z",
+        "jobs": [
+          {
+            "id": 157069978344,
+            "name": "harness",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:29Z",
+            "completed_at": "2026-12-21T19:59:55Z"
+          },
+          {
+            "id": 157069978970,
+            "name": "lint",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:29Z",
+            "completed_at": "2026-12-21T19:58:00Z"
+          },
+          {
+            "id": 157069979003,
+            "name": "tests",
+            "shard": "shard=1",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:28Z",
+            "completed_at": "2026-12-21T20:04:28Z"
+          },
+          {
+            "id": 157069979024,
+            "name": "tests",
+            "shard": "shard=2",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:29Z",
+            "completed_at": "2026-12-21T20:07:36Z"
+          },
+          {
+            "id": 157069979042,
+            "name": "tests",
+            "shard": "shard=5",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:29Z",
+            "completed_at": "2026-12-21T20:04:01Z"
+          },
+          {
+            "id": 157069979099,
+            "name": "tests",
+            "shard": "shard=4",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:29Z",
+            "completed_at": "2026-12-21T20:02:46Z"
+          },
+          {
+            "id": 157069979144,
+            "name": "tests",
+            "shard": "shard=3",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:29Z",
+            "completed_at": "2026-12-21T20:06:52Z"
+          },
+          {
+            "id": 157069979170,
+            "name": "tests",
+            "shard": "shard=6",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:29Z",
+            "completed_at": "2026-12-21T20:06:24Z"
+          },
+          {
+            "id": 157069980708,
+            "name": "benchmarks",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "skipped",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:27Z",
+            "completed_at": "2026-12-21T19:57:27Z"
+          },
+          {
+            "id": 157069981214,
+            "name": "media",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "skipped",
+            "created_at": "2026-12-21T19:57:27Z",
+            "started_at": "2026-12-21T19:57:27Z",
+            "completed_at": "2026-12-21T19:57:27Z"
+          },
+          {
+            "id": 157076534533,
+            "name": "code-health",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:07:36Z",
+            "started_at": "2026-12-21T20:07:39Z",
+            "completed_at": "2026-12-21T20:08:20Z"
+          },
+          {
+            "id": 157077007211,
+            "name": "result",
+            "run_id": 50886087882,
+            "run_attempt": 1,
+            "head_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:08:20Z",
+            "started_at": "2026-12-21T20:08:22Z",
+            "completed_at": "2026-12-21T20:08:24Z"
+          }
+        ]
+      }
+    ],
+    "facts": {
+      "trigger": "push"
+    }
+  },
+  "proposed": {
+    "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+    "base_sha": "76bd3e2b6a505ba6a398be74892c813d8631a80b",
+    "inputs": {
+      "workload": "e5d629701a744197432d270bad74d349f3b5b98a",
+      "fixtures": "37a89fe76a898a9eb383e5bce66cfe46978ed42e",
+      "dependencies": "b3b95d1adcac1bc01b21ad57137ce43d3115da60",
+      "plan": "b7016797492d5e51e8f596fd1e6197f5e04fca54"
+    },
+    "runner_profile": {
+      "handoff": "linux-aarch64-worker",
+      "pr": "github-ubuntu-24.04",
+      "push": "github-ubuntu-24.04"
+    },
+    "policy_version": "factonio-2026-12-21",
+    "coverage": {
+      "local": "partial",
+      "ci": "partial"
+    },
+    "attempts": [
+      {
+        "attempt": 1,
+        "scope": "handoff",
+        "receipt_id": "worker-hooks-pr-699",
+        "context": "side",
+        "trigger": "mechanical_verification",
+        "receipt": {
+          "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+          "required_hooks": [
+            {
+              "name": "tests-python",
+              "kind": "custom",
+              "optional": false
+            },
+            {
+              "name": "desktop-property-tests",
+              "kind": "property_test",
+              "optional": false
+            }
+          ],
+          "hook_results": [
+            {
+              "name": "tests-python",
+              "ok": true,
+              "kind": "custom",
+              "duration_s": 16.745
+            },
+            {
+              "name": "desktop-property-tests",
+              "ok": true,
+              "kind": "property_test",
+              "duration_s": 17.088
+            }
+          ]
+        }
+      },
+      {
+        "attempt": 1,
+        "scope": "pr",
+        "receipt_id": "github-run-50888828386",
+        "context": "side",
+        "workflow": "ci.yml",
+        "trigger": "pull_request",
+        "created_at": "2026-12-21T20:12:07Z",
+        "jobs": [
+          {
+            "id": 157079460214,
+            "name": "harness",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:10Z",
+            "completed_at": "2026-12-21T20:14:10Z"
+          },
+          {
+            "id": 157079460484,
+            "name": "lint",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:10Z",
+            "completed_at": "2026-12-21T20:12:37Z"
+          },
+          {
+            "id": 157079460503,
+            "name": "tests",
+            "shard": "shard=6",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:10Z",
+            "completed_at": "2026-12-21T20:20:16Z"
+          },
+          {
+            "id": 157079460650,
+            "name": "tests",
+            "shard": "shard=2",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:10Z",
+            "completed_at": "2026-12-21T20:20:37Z"
+          },
+          {
+            "id": 157079460660,
+            "name": "tests",
+            "shard": "shard=3",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:10Z",
+            "completed_at": "2026-12-21T20:23:29Z"
+          },
+          {
+            "id": 157079460689,
+            "name": "tests",
+            "shard": "shard=4",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:10Z",
+            "completed_at": "2026-12-21T20:19:43Z"
+          },
+          {
+            "id": 157079460795,
+            "name": "tests",
+            "shard": "shard=5",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:10Z",
+            "completed_at": "2026-12-21T20:22:40Z"
+          },
+          {
+            "id": 157079460877,
+            "name": "tests",
+            "shard": "shard=1",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:10Z",
+            "completed_at": "2026-12-21T20:20:28Z"
+          },
+          {
+            "id": 157079461014,
+            "name": "media",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:10Z",
+            "completed_at": "2026-12-21T20:12:22Z"
+          },
+          {
+            "id": 157079462833,
+            "name": "benchmarks",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "skipped",
+            "created_at": "2026-12-21T20:12:08Z",
+            "started_at": "2026-12-21T20:12:08Z",
+            "completed_at": "2026-12-21T20:12:08Z"
+          },
+          {
+            "id": 157086805419,
+            "name": "code-health",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:23:29Z",
+            "started_at": "2026-12-21T20:23:31Z",
+            "completed_at": "2026-12-21T20:24:22Z"
+          },
+          {
+            "id": 157087378015,
+            "name": "result",
+            "run_id": 50888828386,
+            "run_attempt": 1,
+            "head_sha": "dfcac554079757f1fa03f0f8ae9b15963fd2f36f",
+            "conclusion": "success",
+            "created_at": "2026-12-21T20:24:23Z",
+            "started_at": "2026-12-21T20:24:25Z",
+            "completed_at": "2026-12-21T20:24:29Z"
+          }
+        ]
+      }
+    ],
+    "facts": {
+      "trigger": "pull_request"
+    }
+  }
+}

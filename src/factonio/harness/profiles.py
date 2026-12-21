@@ -433,6 +433,8 @@ def _load_yaml_mapping(text: Any) -> Optional[dict[Any, Any]]:
     return doc if isinstance(doc, dict) and _expanded_size_ok(doc) else None
 
 
+load_ci_mapping = _load_yaml_mapping
+
 def extract_workflow_run_commands(text: Any) -> list[str]:
     """Unique GitHub Actions step ``run:`` commands in order from the safely loaded workflow (every YAML scalar style
     decoded by the loader), each scoped to its step / job / workflow ``working-directory``. A step whose scope is

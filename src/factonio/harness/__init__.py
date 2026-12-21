@@ -92,6 +92,7 @@ from .runtime import (
     summarize_hook_results as summarize_hook_results,
 )
 from .detect import (
+    declared_root_commands as declared_root_commands,
     detect_repo_profile as detect_repo_profile,
 )
 from .profiles import (
@@ -283,6 +284,7 @@ __all__ = [
     "check_formal_specs_at_commit",
     "check_harness",
     "classify_harness_drift",
+    "declared_root_commands",
     "detect_harness_gate_loosening",
     "detect_repo_profile",
     "discover_harness",
