@@ -43,6 +43,7 @@ from ..trail.countersign import (
     countersign_row,
     covering_countersign_id,
     covering_specialist_countersign_id,
+    evidence_pinned,
     find_countersigns,
     specialist_countersign_rows,
     specialist_countersign_used,
@@ -62,6 +63,8 @@ from .registry import RepoNotFoundError
 from .specialist_gate import SpecialistStoreUnavailableError, countersign_expectation, specialist_review
 
 _T = TypeVar("_T")
+# A pre-upgrade request fingerprint and whether the decision its key names still is the current request's.
+LegacyRequest = tuple[Mapping[str, Any], Callable[[Mapping[str, Any]], bool]]
 _REVISION_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 # The caller's request inside the evidence: an idempotency key's fingerprint never covers the round's verdicts or the
 # forge's mutable ``live_state``, so the same request replays across an ``open`` -> ``merged`` transition. A branch
@@ -265,16 +268,40 @@ def _no_existing(conn: sqlite3.Connection) -> None:
 def _write(decision_kwargs: dict[str, Any], expected: dict[str, Any],
            existing: Callable[[sqlite3.Connection], Optional[str]] = _no_existing,
            request_evidence: Optional[Mapping[str, Any]] = None,
-           decision: str = COUNTERSIGN_DECISION) -> tuple[dict[str, Any], str]:
+           decision: str = COUNTERSIGN_DECISION, legacy: Optional[LegacyRequest] = None) -> tuple[dict[str, Any], str]:
     """``(row, "written" | "replayed" | "existing")`` of one `log_decision_once` write transaction (``existing``
-    may also raise `CountersignConflictError` to refuse the append inside it)."""
+    may also raise `CountersignConflictError` to refuse the append inside it); a key conflict may still replay a
+    ``legacy`` request (`_legacy_replay`)."""
     try:
         return log_decision_once(decision, existing=existing, request_evidence=request_evidence,
                                  **decision_kwargs)
     except IdempotencyConflictError as exc:
-        raise CountersignConflictError(str(exc), expected) from exc
+        conflict = exc
     except (sqlite3.Error, OSError) as exc:
         raise CountersignUnavailableError("trail.db is unwritable: the countersign was not recorded") from exc
+    replay = None if legacy is None else _legacy_replay(decision, decision_kwargs, legacy)
+    if replay is None:
+        raise CountersignConflictError(str(conflict), expected) from conflict
+    return replay
+
+
+def _refuse_append(conn: sqlite3.Connection) -> Optional[str]:
+    raise IdempotencyConflictError("a legacy idempotency_key replay never appends a decision")
+
+
+def _legacy_replay(decision: str, decision_kwargs: dict[str, Any],
+                   legacy: LegacyRequest) -> Optional[tuple[dict[str, Any], str]]:
+    """The replay of a key bound before branch pins joined the request fingerprint: only when it was fingerprinted
+    under exactly ``legacy``'s request evidence and its stored decision still is the request's (``legacy``'s
+    predicate); else ``None``. Never appends a row."""
+    request, still_current = legacy
+    try:
+        row, status = log_decision_once(decision, existing=_refuse_append, request_evidence=request, **decision_kwargs)
+    except IdempotencyConflictError:
+        return None
+    except (sqlite3.Error, OSError) as exc:
+        raise CountersignUnavailableError("trail.db is unreadable: the idempotency_key cannot be checked") from exc
+    return (row, status) if status == "replayed" and still_current(row) else None
 
 
 def _reconcile(entry: Mapping[str, Any], cid: Any, sha: str, state: Any, row: Mapping[str, Any],
@@ -320,6 +347,16 @@ def _branch_pins(cid: Any, evidence: Mapping[str, Any]) -> dict[str, Any]:
     return branch_decision_pins(forge=evidence["forge"], host=evidence.get("host"), base_branch=evidence["base_branch"])
 
 
+def _legacy_request(forge: str, cid: Any, evidence: Mapping[str, Any], pins: Mapping[str, Any],
+                    covers: Callable[[Mapping[str, Any]], bool]) -> Optional[LegacyRequest]:
+    """A local-forge branch key recorded before its fingerprint covered `_branch_pins` (the only branch target that
+    could be countersigned then) replays its decision while that decision is still active, covers the request and
+    is pinned to the same registration and verified base; no other target has a legacy fingerprint."""
+    if forge != "local" or not isinstance(cid, str):
+        return None
+    return {k: evidence[k] for k in _REQUEST_EVIDENCE_KEYS}, lambda row: evidence_pinned(row, pins) and covers(row)
+
+
 def countersign_change(
     repo: Any, change_id: Any, *, expected_head_sha: Any, verify_card_ids: Sequence[Any] = (), panel_id: Any = None,
     why: Any, actor: Any, workstream: Any = None, idempotency_key: Any = None,
@@ -358,6 +395,11 @@ def countersign_change(
         verify_card_ids=cards, panel_id=panel, verdicts=dict(outcome.verdicts),
         panel_consensus=outcome.panel_consensus, live_state=live, host=repo_identity(entry).host)
     pins = _branch_pins(cid, evidence)
+
+    def covers(r: Mapping[str, Any]) -> bool:
+        return countersign_covers(r, repo=full_repo, change_id=cid, head_sha=sha, failing_card_ids=cards,
+                                  panel_id=panel)
+
     row, status = _write(
         {"workstream": ws, "repo_slug": str(entry.get("slug") or ""), "phase": "merge",
          "card_id": cards[0] if cards else "", "actor": who, "why": why_text, "evidence": evidence,
@@ -365,11 +407,11 @@ def countersign_change(
         _expected(outcome),
         existing=lambda conn: covering_countersign_id(conn, repo=full_repo, change_id=cid, head_sha=sha,
                                                       failing_card_ids=cards, panel_id=panel, pinned=pins),
-        request_evidence={k: evidence.get(k) for k in (*_REQUEST_EVIDENCE_KEYS, *pins)})
+        request_evidence={k: evidence.get(k) for k in (*_REQUEST_EVIDENCE_KEYS, *pins)},
+        legacy=_legacy_request(forge, cid, evidence, pins, covers))
     reconciled = None
     if live == "merged":
-        reconciled = _reconcile(entry, cid, sha, state, row, who, lambda r: countersign_covers(
-            r, repo=full_repo, change_id=cid, head_sha=sha, failing_card_ids=cards, panel_id=panel), _expected(outcome))
+        reconciled = _reconcile(entry, cid, sha, state, row, who, covers, _expected(outcome))
     flag = {"replayed": "replayed", "existing": "already_countersigned"}.get(status)
     return {"ok": True, "countersign": row, "reconciled": reconciled, **({flag: True} if flag else {})}
 

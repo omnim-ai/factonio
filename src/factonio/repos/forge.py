@@ -13,11 +13,11 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..foundation.ports import ChangeId, ChangeState, ForgeAdapter, ForgeError, RepoIdentity
-from ..foundation.registries import FORGE_REGISTRY, resolve_repo_forge_id
+from ..foundation.registries import FORGE_REGISTRY, repo_registration, resolve_repo_forge_id
 from ..trail import capture_gate_snapshot
 from ..foundation.validators import is_local_only_entry, validate_change_id
 from ..foundation.vocabulary import forge_display_name as forge_display_name, format_change_ref as format_change_ref
-from .git_ops import fetch_refspec, is_local_only_repo, repo_host
+from .git_ops import fetch_refspec, is_local_only_repo
 
 logger = logging.getLogger(__name__)
 
@@ -41,9 +41,9 @@ def repo_forge(entry: Optional[Mapping[str, Any]]) -> ForgeAdapter:
 
 def repo_identity(entry: Mapping[str, Any]) -> RepoIdentity:
     """The registered entry as the `RepoIdentity` its Forge Adapter expects (``host`` validated, fail closed)."""
-    forge = repo_forge_id(entry)
+    forge, host = repo_registration(entry)
     return RepoIdentity(
-        forge=forge, host=None if forge == "local" else repo_host(entry), path=str(entry.get("repo") or ""),
+        forge=forge, host=host, path=str(entry.get("repo") or ""),
         slug=str(entry.get("slug") or ""), local_only=is_local_only_entry(entry),
     )
 

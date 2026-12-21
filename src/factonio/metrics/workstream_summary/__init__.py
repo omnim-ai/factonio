@@ -76,7 +76,7 @@ from .projection import (
     workstream_fallback_name as workstream_fallback_name,
     workstream_projection as workstream_projection,
 )
-from .governing import empty_session, public_governing_row
+from .governing import empty_session, public_governing_row, registered_governing_rows
 
 # Legacy private name (tests).
 _Scope = Scope
@@ -85,6 +85,6 @@ __all__ = [
     "EMPTY_COUNTS", "UNIT_PHASES", "barrier_str", "build_unit", "can_publish", "card_needs_attention",
     "card_unit_key", "chrono_key", "clip_line", "completion_durations", "compute_panels", "countersigned_card_ids", "design_awaiting", "empty_session",
     "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "order_workstreams", "parse_pr_unit_key",
-    "positive_int", "public_governing_row", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
+    "positive_int", "public_governing_row", "registered_governing_rows", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
     "unit_checks", "unit_change", "PANEL_SEVERITY",
 ]

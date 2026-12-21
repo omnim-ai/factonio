@@ -20,7 +20,7 @@ from .ports import (
     StackToolkitEntry as StackToolkitEntry, is_report_bound,
 )
 from .validators import (
-    TOOLKIT_TOOL_RE, is_local_only_entry, validate_cache_env, validate_dep_tree, validate_manifest_cache_env,
+    DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, TOOLKIT_TOOL_RE, is_local_only_entry, validate_forge_host, validate_cache_env, validate_dep_tree, validate_manifest_cache_env,
     validate_regenerable_dirs, validate_runner_rel_path,
 )
 # `harness_profiles` (Pure Core, one consumer) reaches Foundation only through this module, so the Stable
@@ -281,6 +281,27 @@ def resolve_repo_forge_id(entry: Mapping[str, Any]) -> str:
     if not isinstance(forge, str) or forge not in FORGE_IDS:
         raise ValueError(f"forge must be one of {', '.join(FORGE_IDS)}; got {forge!r}")
     return forge
+
+
+def resolve_repo_host(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The registry entry's validated self-hosted forge host (optionally ``host:port``: GitHub Enterprise or a
+    self-managed GitLab), or ``None`` on its forge's default host (``github.com`` / ``gitlab.com``) or no host.
+
+    A present but malformed ``host`` raises ``ValueError`` (fail closed) instead of falling back to a default host.
+    """
+    raw = entry.get("host") if isinstance(entry, Mapping) else None
+    if raw is None:
+        return None
+    host = validate_forge_host(raw, "repos.host")
+    default = DEFAULT_GITLAB_HOST if isinstance(entry, Mapping) and entry.get("forge") == "gitlab" else DEFAULT_GITHUB_HOST
+    return None if host == default else host
+
+
+def repo_registration(entry: Mapping[str, Any]) -> tuple[str, Optional[str]]:
+    """``(forge, self-hosted host)`` of a registry entry, as its `RepoIdentity` and every countersign it signs record
+    them (``None``: the forge's default host, or the local forge); ``ValueError`` on an invalid forge or host."""
+    forge = resolve_repo_forge_id(entry)
+    return forge, None if forge == "local" else resolve_repo_host(entry)
 
 
 def infer_forge_from_url_host(host: Any) -> Optional[str]:

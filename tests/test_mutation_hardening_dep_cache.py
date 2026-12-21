@@ -1,6 +1,6 @@
 """Mutation-hardening tests for the `dep_cache` pure core: `validators.validate_dep_cache` and friends,
 `registries` Stack Pack default trees and toolkit entries and `harness.dep_policy` (plan, key, entry verdict, eviction, receipt).
-Also the `harness.schema` hook ``flake_runs`` validation.
+Also the `harness.schema` hook ``flake_runs`` validation and the `registries` registry-entry forge host / registration.
 
 Each case pins one boundary or operator a mutant would flip; behavior-level coverage lives in `test_dep_cache.py`.
 """
@@ -502,6 +502,27 @@ class TestJourneyHookRulesHardening(unittest.TestCase):
         clash = hook("second", report=report(journey(id="b"), path="build/b.json"))
         with self.assertRaisesRegex(ValueError, "^hooks 'first' and 'second' both declare journey 'b'$"):
             hs.validate_hooks([first, clash])
+
+
+
+class TestRepoRegistrationHardening(unittest.TestCase):
+    def test_host_is_the_self_hosted_one_and_never_the_forges_default(self) -> None:
+        cases = [(None, None), ({"repo": "acme/app"}, None), ({"host": "github.com"}, None),
+                 ({"forge": "gitlab", "host": "gitlab.com"}, None), ({"forge": "gitlab", "host": "github.com"}, "github.com"),
+                 ({"forge": "github", "host": "gitlab.com"}, "gitlab.com"), ({"host": "ghe.example.com"}, "ghe.example.com")]
+        for entry, host in cases:
+            with self.subTest(entry=entry):
+                self.assertEqual(registries.resolve_repo_host(entry), host)
+        with self.assertRaises(ValueError):
+            registries.resolve_repo_host({"host": "bad host/x"})
+
+    def test_registration_pairs_the_forge_with_its_host_and_the_local_forge_has_none(self) -> None:
+        cases = [({"forge": "local", "host": "ghe.example.com"}, ("local", None)), ({"repo": "local/app"}, ("local", None)),
+                 ({"forge": "github", "host": "ghe.example.com"}, ("github", "ghe.example.com")),
+                 ({"forge": "gitlab"}, ("gitlab", None)), ({"repo": "acme/app"}, ("github", None))]
+        for entry, registration in cases:
+            with self.subTest(entry=entry):
+                self.assertEqual(registries.repo_registration(entry), registration)
 
 
 if __name__ == "__main__":

@@ -20,13 +20,11 @@ from ..foundation.git_cli import (
     run_gh,
     run_git,
 )
+from ..foundation.registries import resolve_repo_host
 from ..foundation.validators import (
-    DEFAULT_GITHUB_HOST,
-    DEFAULT_GITLAB_HOST,
     FULL_SHA_RE,
     is_local_only_entry,
     validate_default_branch,
-    validate_forge_host,
 )
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -49,18 +47,8 @@ def run_gh_default(
 is_local_only_repo = is_local_only_entry
 
 
-def repo_host(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
-    """The registry entry's validated self-hosted forge host (optionally ``host:port``: GitHub Enterprise or a
-    self-managed GitLab), or ``None`` on its forge's default host (``github.com`` / ``gitlab.com``) or no host.
-
-    A present but malformed ``host`` raises ``ValueError`` (fail closed) instead of falling back to a default host.
-    """
-    raw = entry.get("host") if isinstance(entry, Mapping) else None
-    if raw is None:
-        return None
-    host = validate_forge_host(raw, "repos.host")
-    default = DEFAULT_GITLAB_HOST if isinstance(entry, Mapping) and entry.get("forge") == "gitlab" else DEFAULT_GITHUB_HOST
-    return None if host == default else host
+# One registry-host rule shared with `foundation.registries.repo_registration` (the Workstream's countersign filter).
+repo_host = resolve_repo_host
 
 
 def local_only_error(entry: Mapping[str, Any], op: str) -> str:

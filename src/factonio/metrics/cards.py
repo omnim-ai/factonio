@@ -59,7 +59,7 @@ from .workstream_summary import (
     key_is_merged,
     order_workstreams,
     positive_int,
-    public_governing_row,
+    registered_governing_rows,
     session_counts,
     summarize_workstream,
     workstream_unresolved_attention,
@@ -351,7 +351,7 @@ def _resolve_workstreams(
     `trail.read_gate_snapshots_for_targets`), whose targets also fill the optional ``gate_targets`` sink per workstream;
     ``mechanical_verifications`` merges completed receipts with active live Mechanical Verification progress per
     ``(repo_slug, target)`` (`merge_live_gates`); ``governing_trail`` is every panel, design and merged-PR `trail.db`
-    row of the workstream, unwindowed and projected to its allowlisted public shape (`public_governing_row`; ``None``:
+    row of the workstream, unwindowed and projected to its public shape (`registered_governing_rows`; ``None``:
     `trail.db` unreadable). ``closure_inputs`` receives each workstream's `_unit_projection` closure inputs.
 
     ``snapshots`` are the workstreams' full snapshots preloaded on the caller's connection; when omitted they are
@@ -413,7 +413,7 @@ def _resolve_workstreams(
             inputs_sink=None if closure_inputs is None else closure_inputs.setdefault(workstream, {}),
         ))
         rows = governing.get(workstream, [])
-        entry["governing_trail"] = None if rows is None else [public_governing_row(r) for r in rows]
+        entry["governing_trail"] = None if rows is None else registered_governing_rows(rows, repos)
         gate_cards = [*page_by_workstream.get(workstream, []), *(snapshot[0] if snapshot is not None else [])]
         targets = change_gate_targets(gate_cards, repos)
         if gate_targets is not None:

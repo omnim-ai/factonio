@@ -8,6 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
+from ...foundation.registries import repo_registration
 from ...foundation.validators import FULL_SHA_RE, validate_change_id, validate_default_branch
 from ...foundation.vocabulary import contains_holdout_reference
 from ...trail.countersign import COUNTERSIGN_ACTORS, COUNTERSIGN_DECISION
@@ -158,6 +159,40 @@ def public_governing_row(row: Mapping[str, Any]) -> dict[str, Any]:
         out["actor"] = actor if actor in COUNTERSIGN_ACTORS else None
         out["why"] = why if why is not None and not contains_holdout_reference(why) else None
     return out
+
+
+def _registrations(repos: Mapping[str, Any]) -> dict[str, set[tuple[str, Optional[str]]]]:
+    """Lowercase ``owner/repo`` onto the ``(forge, host)`` of each of its current registrations (an entry with an
+    invalid forge or host registers nothing)."""
+    out: dict[str, set[tuple[str, Optional[str]]]] = {}
+    for info in repos.values():
+        full = info.get("repo") if isinstance(info, Mapping) else None
+        if not isinstance(full, str):
+            continue
+        try:
+            out.setdefault(full.lower(), set()).add(repo_registration(info))
+        except ValueError:
+            continue
+    return out
+
+
+def _current_registration(row: Mapping[str, Any], registrations: Mapping[str, set[tuple[str, Optional[str]]]]) -> bool:
+    """Whether ``row`` is not a branch ``countersign_rejection``, or its evidence ``forge`` / ``host`` is a current
+    registration of its repository (`branch_decision_pins`: publication honours no other)."""
+    ev = row.get("evidence")
+    if row.get("decision") != COUNTERSIGN_DECISION or not isinstance(ev, Mapping) or \
+            not isinstance(ev.get("change_id"), str):
+        return True
+    repo = ev.get("repo")
+    return isinstance(repo, str) and (ev.get("forge"), ev.get("host")) in registrations.get(repo.lower(), ())
+
+
+def registered_governing_rows(rows: Sequence[Mapping[str, Any]], repos: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """`public_governing_row` of each governing row, without the branch countersigns of a registration no longer in
+    ``repos`` (e.g. the same path re-added on another forge host): the Workstream never shows one as current nor
+    offers to revoke it, and its successor registration can be signed afresh."""
+    registrations = _registrations(repos)
+    return [public_governing_row(r) for r in rows if _current_registration(r, registrations)]
 
 
 def empty_session() -> dict[str, Any]:
