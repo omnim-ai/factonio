@@ -595,6 +595,10 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertEqual((no_open.exception.status, no_open.exception.message.endswith("nothing was recorded.")), (503, True))
         self.assertEqual(unread.exception.status, 503)
         self.assertIn("opened but could not be read back", unread.exception.message)
+        opened = re.search(r"The probe (d_[0-9a-f]{12}) was", unread.exception.message)
+        self.assertIsNotNone(opened, unread.exception.message)
+        assert opened is not None
+        self.assertIn(f"`hermes factonio decision-host show {opened[1]}`", unread.exception.message)
         self.assertEqual((lost.status_code, lost.json()["detail"]["code"]), (503, "store_unavailable"))
         self.assertIn("recorded but could not be read back", lost.json()["detail"]["message"])
         self.assertEqual((again.status_code, again.json()["replayed"]), (200, True), "the committed choice stands")
@@ -792,6 +796,17 @@ class TestAuthorityCli(unittest.TestCase):
             after = dh.probe_view(probe["id"], "cli")
         self.assertEqual((code, after["state"]), (1, "decided"))
         self.assertIn("may have been recorded", both)
+        self.assertNotIn("nothing was recorded", both)
+        real_open = dh.store.open_probe
+
+        def opened_then_interrupted(*args: Any, **kwargs: Any) -> Any:
+            real_open(*args, **kwargs)
+            raise KeyboardInterrupt
+        with owner_home() as home, mock.patch.object(dh.store, "open_probe", side_effect=opened_then_interrupted):
+            code, both, _ = self._run("open")
+            rows = trail_rows(home)
+        self.assertEqual((code, rows), (1, [("decision_host_probe", "cli")]))
+        self.assertIn("a probe may have been created", both)
         self.assertNotIn("nothing was recorded", both)
 
     def test_authority_an_unreadable_trail_after_a_committed_choice_is_unverified_never_unrecorded(self):

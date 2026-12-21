@@ -165,7 +165,8 @@ def _open(driver_session: Optional[str], actor: str, surface: str, now: Callable
                                actor=actor)
     except (sqlite3.Error, OSError):
         raise DecisionRefused(503, "store_unavailable", _UNAVAILABLE) from None
-    return _view(_load(str(row["id"]), _UNREAD_OPEN), surface, now())
+    probe_id = str(row["id"])
+    return _view(_load(probe_id, _UNREAD_OPEN.format(probe_id=probe_id)), surface, now())
 
 
 def open_probe(caller: Caller, *, driver_session: Optional[str], now: Callable[[], datetime] = _now) -> dict[str, Any]:
@@ -200,7 +201,8 @@ class _Probe:
         return "expired" if now >= datetime.fromisoformat(str(self.evidence["expires_at"])) else "open"
 
 
-_UNREAD_OPEN = "The probe was opened but could not be read back; check it with decision-host show."
+_UNREAD_OPEN = ("The probe {probe_id} was opened but could not be read back; check it with "
+                "`hermes factonio decision-host show {probe_id}`.")
 _UNREAD_CHOICE = "The choice was recorded but could not be read back; check the probe again."
 
 

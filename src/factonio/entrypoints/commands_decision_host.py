@@ -88,12 +88,20 @@ def _decide(args: Any, as_json: bool) -> dict[str, Any]:
     return result
 
 
+def _open(args: Any, as_json: bool) -> dict[str, Any]:
+    caller = _owner_caller(as_json)
+    try:
+        return {"request": dh.open_probe(caller, driver_session=args.driver_session)}
+    except KeyboardInterrupt:  # the probe row may already be appended
+        emit_error_and_exit("Interrupted while opening; a probe may have been created (unused, it expires in 30 "
+                            "minutes).", as_json)
+
+
 def _actions() -> dict[str, Callable[[Any, bool], dict[str, Any]]]:
     return {
         "status": lambda args, as_json: {"decision_support": dh.support()},
         "show": lambda args, as_json: {"request": dh.probe_view(str(args.probe_id), "cli")},
-        "open": lambda args, as_json: {"request": dh.open_probe(_owner_caller(as_json),
-                                                                driver_session=args.driver_session)},
+        "open": _open,
         "decide": _decide,
     }
 
