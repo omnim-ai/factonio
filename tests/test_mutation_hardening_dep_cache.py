@@ -44,6 +44,15 @@ class TestPositiveIntHardening(unittest.TestCase):
                 v.validate_positive_int(bad, "change_id")
 
 
+class TestSafeCardIdHardening(unittest.TestCase):
+    def test_only_a_card_id_string_passes_unchanged(self) -> None:
+        for good in ("t_40809f79", "A", "a" * 128):
+            self.assertIs(v.safe_card_id(good), good)
+        for bad in (None, 7, True, b"t_1", ["t_1"], "", " t_1", "t_1\n", "_t", "a" * 129, "t/1"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(v.safe_card_id(bad))
+
+
 class TestValidateDepCache(unittest.TestCase):
     def test_argv_bounds_and_tokens(self) -> None:
         self.assertEqual(v.validate_dep_argv(["a"] * 8, "f"), ["a"] * 8)
