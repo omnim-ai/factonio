@@ -21,7 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.foundation.vocabulary import fold_text  # noqa: E402  (sys.path set above)
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
 from factonio.verification import review_correction as rc  # noqa: E402
-from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
+from tests._mechanical_verify import SHA as GATE_HEAD, start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 from tests import test_merge_method_and_ask_defaults as ask_suite  # noqa: E402
 from tests._ledger_fixtures import (  # noqa: E402
     change_fields, mechanical_failure, seed_numbered, seed_with_mechanical_failure,
@@ -504,7 +504,10 @@ class TestAdvisoryFlowThroughCards(unittest.TestCase):
     def test_advisory_flow_pass_keeps_the_advisory_open_on_every_next_card_until_an_evidenced_fix(self):
 
         tasks = [card("t_b1", "build", 0), card("t_code", "code", 1), card("t_beh", "behavior", 2)]
-        runs = {"t_b1": [run(head_sha="1" * 40)], "t_code": [run("reject", [ADV_CODE, CODE])],
+        # Every round verifies Build ``t_b1`` of Change 7 at the gate's head and every report states that Change: a
+        # status report decides only through its round (`rounds.binder`).
+        stated = {**change_fields(), "head_sha": GATE_HEAD}
+        runs = {"t_b1": [run(head_sha=GATE_HEAD)], "t_code": [run("reject", [ADV_CODE, CODE])],
                 "t_beh": [run("pass", [])]}
         with contextlib.ExitStack() as stack:
             home = stack.enter_context(isolated_hermes_home())
@@ -515,20 +518,20 @@ class TestAdvisoryFlowThroughCards(unittest.TestCase):
             retry = _build_body()
             self.assertEqual(_ledger_groups(retry)[fl.GROUP_OPEN_CODE], ["t_code#2"])
             self.assertEqual(_ledger_groups(retry)[fl.GROUP_OPEN_ADVISORY], ["t_code#1"])
-            res = _spawn()
+            res = _spawn(impl_card_id="t_b1", head_sha=GATE_HEAD)
             code_id, beh_id = res["verify_code_task_id"], res["verify_behavior_task_id"]
             self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[code_id]),
                              {"t_code#1": ADVISORY, "t_code#2": BLOCKER})
-            checked = meta("pass", [], [status("t_code#1", "open"), status("t_code#2", "fixed")])
+            checked = meta("pass", [], [status("t_code#1", "open"), status("t_code#2", "fixed")], **stated)
             self.assertIsNone(complete(hook, code_id, checked))
             self.assertEqual(complete(hook, code_id, {**checked, "verdict": "reject"})["action"], "block")
             _finish(code_id, checked)
-            _finish(beh_id, meta("pass"))
-            nxt = _spawn()
+            _finish(beh_id, meta("pass", **stated))
+            nxt = _spawn(impl_card_id="t_b1", head_sha=GATE_HEAD)
             self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[nxt["verify_code_task_id"]]),
                              {"t_code#1": ADVISORY})
-            _finish(nxt["verify_code_task_id"], meta("pass", [], [status("t_code#1", "open")]))
-            _finish(nxt["verify_behavior_task_id"], meta("pass"))
+            _finish(nxt["verify_code_task_id"], meta("pass", [], [status("t_code#1", "open")], **stated))
+            _finish(nxt["verify_behavior_task_id"], meta("pass", **stated))
             before = (set(_bodies()), _spawn_rows())
             with self.assertRaisesRegex(ValueError, r"only open advisories t_code#1 remain and no repair is owed"):
                 _build_body()  # the advisory alone owes no Retry
@@ -539,12 +542,12 @@ class TestAdvisoryFlowThroughCards(unittest.TestCase):
                                                       fl.GROUP_OPEN_ADVISORY: ["t_code#1"],
                                                       fl.GROUP_FIXED: ["t_code#2"]})
             self.assertIn("open code 1, open non-code 0, fixed 1;", second)
-            third = _spawn()
+            third = _spawn(impl_card_id="t_b1", head_sha=GATE_HEAD)
             self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[third["verify_code_task_id"]]),
                              {"t_code#1": ADVISORY})
-            _finish(third["verify_code_task_id"], meta("pass", [], [status("t_code#1", "fixed")]))
-            _finish(third["verify_behavior_task_id"], meta("pass"))
-            last = _spawn()["verify_code_task_id"]
+            _finish(third["verify_code_task_id"], meta("pass", [], [status("t_code#1", "fixed")], **stated))
+            _finish(third["verify_behavior_task_id"], meta("pass", **stated))
+            last = _spawn(impl_card_id="t_b1", head_sha=GATE_HEAD)["verify_code_task_id"]
             self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[last]), {})
 
     def test_advisory_flow_advisories_never_turn_non_code_work_into_a_build_retry(self):

@@ -459,7 +459,7 @@ def stamp_build_target(board: Optional[str], build_id: Optional[str], *, workstr
 
 
 _HANDOFF_LABELS = {"repo": "Repository", "workstream": "Workstream", "unit": "Unit", "change": "Change",
-                   "head": "head"}
+                   "head": "head", "forge": "forge", "host": "host"}
 
 
 def refuse_build_target(board: Optional[str], build_id: Optional[str], *, workstream: str, repo: Mapping[str, Any],
@@ -477,9 +477,9 @@ def refuse_build_target(board: Optional[str], build_id: Optional[str], *, workst
     task = next((t for t in tasks if str(t.get("id")) == build_id), None)
     if task is None:
         return
-    full = str(repo["repo"]).lower()
-    want = {"repo": full, "aliases": registered_scope(repo)["aliases"], "workstream": workstream, "unit": unit,
-            "change": pr, "head": full_sha(head)}
+    scope = registered_scope(repo)
+    want = {"repo": str(repo["repo"]).lower(), "aliases": scope["aliases"], "workstream": workstream, "unit": unit,
+            "change": pr, "head": full_sha(head), "forge": scope["forge"] or None, "host": scope["host"]}
     why = build_handoff_conflict(task, build_report(runs.get(build_id)), want)
     if why is not None:
         raise ValueError(f"Build {build_id} names another {_HANDOFF_LABELS[why]} than Change {repo['repo']}#{pr}"

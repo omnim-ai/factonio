@@ -496,6 +496,13 @@ class TestRetryEligibilitySpawns(SpawnAssertions):
             with self.assertRaisesRegex(ValueError, f"Build {build} names another head"):
                 spawn_verification_pair(REPO, WS, 7, impl_card_id=build, unit="u1")
             self.assertEqual((_cards()[build]["body"], set(_cards()), len(_rows("spawn_verify"))), saved)
+        _complete(build, {"head_sha": SHA2, **CHANGE, "published_pr": "https://ghe.example.com/acme/svc/pull/7"})
+        with self.subTest("a Change URL on another host"), \
+                mock.patch("factonio.orchestrator.run_mechanical_verify", skipped_mechanical_verify):
+            with self.assertRaisesRegex(ValueError, f"Build {build} names another host"):
+                spawn_verification_pair(REPO, WS, 7, impl_card_id=build, head_sha=SHA2, unit="u1")
+            self.assertEqual((_cards()[build]["body"], set(_cards()), len(_rows("spawn_verify"))), saved)
+        _complete(build, {"head_sha": SHA2, **CHANGE, "published_pr": f"https://github.com/{REPO}/pull/7"})
         out = spawn_verification_pair(REPO, WS, 7, impl_card_id=build, head_sha=SHA2, unit="u1")
         self.assertEqual((out["ok"], _header(_cards()[build]["body"])["pr"]), (True, (REPO, 7)))
 
@@ -529,6 +536,7 @@ def _first_declarations(body: Any) -> dict[str, Any]:
 
 _REPORT_PAIRS, _NUMBERED, _ROUND_CLAIMS = rounds._declaration_pairs, rounds.numbered_change, rounds.round_claims
 _URL_PAIRS, _SPECIALIST_RESULT = rounds._url_pairs, rounds._specialist_result
+_CLAIMS = rounds._claims
 
 
 def _first_change_pairs(meta: Any) -> list[Any]:
@@ -545,9 +553,9 @@ def _numbered_ignoring_change(sources: Any) -> Any:
                       for c, needed in sources])
 
 
-def _round_claims_ignoring_local(row: Any, repo: str) -> Any:
+def _round_claims_ignoring_local(row: Any, repo: str, names: Any = None) -> Any:
     ev = {k: v for k, v in rounds.evidence_of(row).items() if k not in ("branch", "base_branch")}
-    return _ROUND_CLAIMS({**row, "evidence": {**ev, "target_mode": "pr"}}, repo)
+    return _ROUND_CLAIMS({**row, "evidence": {**ev, "target_mode": "pr"}}, repo, names)
 
 
 def _any_run_meta(run: Any) -> Any:
@@ -555,9 +563,10 @@ def _any_run_meta(run: Any) -> Any:
     return meta if meta.get("verdict") else None
 
 
-def _headers_state_only_their_scope(card: Any, meta: Any) -> list[Any]:
+def _headers_state_only_their_scope(card: Any, meta: Any, names: Any = None) -> list[Any]:
     """The `aa52cc5d` rule: a header need not state its Change and head (the report's fill the gap)."""
-    return [(rounds.header_claims(card), ("repo", "workstream", "unit")), (rounds.report_claims(meta), rounds.NUMBERED)]
+    return [(rounds.header_claims(card, names), ("repo", "workstream", "unit")),
+            (rounds.report_claims(meta, names), rounds.NUMBERED)]
 
 
 _BINDING = "TestRetryEligibilityBinding."
@@ -597,6 +606,10 @@ NEGATIVE_CONTROLS: dict[str, tuple[str, Any, tuple[str, ...]]] = {
         _BINDING + "test_retry_eligibility_a_prior_open_blocker_needs_its_validly_stamped_evidenced_report",)),
     "advisory-optional": ("factonio.verification.findings_ledger._advisory_entry", lambda *a: False, (
         _BINDING + "test_retry_eligibility_advice_is_optional_and_a_blocking_code_finding_stays_owed",)),
+    "alias-after-merge": ("factonio.verification.rounds._claims", lambda pairs, names=None: _CLAIMS(pairs), (
+        _BINDING + "test_retry_eligibility_a_registered_unambiguous_slug_names_the_repository",)),
+    "built-in-status-binding": ("factonio.verification.findings_ledger._same_change", lambda *a: True, (
+        _BINDING + "test_retry_eligibility_only_the_findings_build_or_a_newer_one_fixes_it",)),
 }
 FAULT = os.environ.get("FACTONIO_RETRY_ELIGIBILITY_FAULT", "").strip()
 if FAULT:  # for this process only: the imported `TestRetryEligibilityBinding` runs under it too

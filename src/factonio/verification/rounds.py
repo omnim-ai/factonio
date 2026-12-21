@@ -22,7 +22,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE
+from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, roster_policy_valid
 from ..foundation.vocabulary import normalize_card_phase
 from .land_gate import specialist_result_valid
 from .panel import classify_phase_from_card, local_target_from_body, parse_json_dict, parse_unit_slug
@@ -38,7 +38,6 @@ SEVERITIES = ("blocking", "non-blocking")
 FINDING_ID_PATTERN = r"[td]_[A-Za-z0-9_]+#[1-9][0-9]*"
 _PRIOR_STAMP_RE = re.compile(rf"`({FINDING_ID_PATTERN})`=({'|'.join(FINDING_KINDS)})/({'|'.join(SEVERITIES)})")
 _SOURCE_RE = re.compile(r"`([td]_[A-Za-z0-9_]+#[1-9][0-9]*)`=(?:`([0-9]+)`|none)@(?:`([0-9a-f]+)`|none)")
-_REVISION_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def _num_or_zero(value: Any) -> float:
@@ -213,6 +212,18 @@ def card_prior_stamps(card: Mapping[str, Any]) -> tuple[Any, Any]:
     return read(parse_prior_findings_stamp), read(parse_prior_sources_stamp)
 
 
+def prior_stamp_contract(entries: Optional[Sequence[Mapping[str, Any]]]) -> tuple[str, tuple[Any, Any]]:
+    """``(header lines, parsed stamps)`` for a Verify / specialist Card listing prior ``entries`` (each ``id``,
+    ``kind``, ``severity``, ``head_sha`` and its ``source`` ``run_id``; ``None``: no prior stamps): the
+    `prior_findings_stamp` and `prior_sources_stamp` lines, and the `card_prior_stamps` its generated body must read
+    back as before any Card exists. The one generator of both stamps."""
+    if entries is None:
+        return "", (None, None)
+    sources = {e["id"]: (e["source"].get("run_id"), e["head_sha"]) for e in entries}
+    lines = prior_findings_stamp(entries) + prior_sources_stamp(sources)
+    return lines, ({e["id"]: (e["kind"], e["severity"]) for e in entries}, parse_prior_sources(prior_sources_stamp(sources)))
+
+
 def bound_prior_status(stamps: tuple[Any, Any], meta: Any, finding_id: str, stamp: tuple[str, str],
                        source: tuple[Any, Any], change: Any, origin: Any) -> Optional[str]:
     """The per-id status (``open`` / ``fixed``) a later report validly records for ``finding_id``, else ``None``: the
@@ -335,14 +346,15 @@ def numbered_header(body: Any, repo: str, number: int, head: str) -> Optional[st
     return stamped if all(header_declarations(stamped)[k] == v for k, v in want.items()) else None
 
 
-_HANDOFF_DIMENSIONS = ("repo", "workstream", "unit", "change", "head")
+_HANDOFF_DIMENSIONS = ("repo", "workstream", "unit", "change", "head", "forge", "host")
 
 
 def build_handoff_conflict(card: Mapping[str, Any], report: Any, want: Mapping[str, Any]) -> Optional[str]:
     """The first dimension in which Build ``card``'s trusted header (its Unit stamp, Repository, Pull Request and
     Expected HEAD SHA) or its selected ``report`` (`build_report`) names another target than the numbered handoff
-    ``want`` (``repo`` lowercase with its ``aliases``, ``workstream``, ``unit``, ``change`` and ``head``, ``None``:
-    not known yet; ``unit`` ``None``: a Verify naming no Unit), else ``None`` (also for a Card that is no Build). A
+    ``want`` (``repo`` lowercase with its ``aliases``, ``workstream``, ``unit``, ``change``, ``head`` and the
+    registered ``forge`` and effective ``host`` a Change URL must name, ``None`` or absent: not known yet; ``unit``
+    ``None``: a Verify naming no Unit), else ``None`` (also for a Card that is no Build). A
     Build of another Unit than the one named conflicts; a value it does not state, or states malformed, is no claim
     here (Retry binding refuses those itself)."""
     body = card.get("body")
@@ -356,7 +368,8 @@ def build_handoff_conflict(card: Mapping[str, Any], report: Any, want: Mapping[s
              *(_declaration_pairs(report) if isinstance(report, Mapping) else ())]
     for dim, value in pairs:
         claimed = want["repo"] if dim == "repo" and value in want["aliases"] else value
-        if dim in _HANDOFF_DIMENSIONS and claimed is not INVALID and want[dim] is not None and claimed != want[dim]:
+        if dim in _HANDOFF_DIMENSIONS and claimed is not INVALID and want.get(dim) is not None \
+                and claimed != want[dim]:
             return dim
     return None
 
@@ -383,11 +396,17 @@ class NumberedChange(NamedTuple):
 Binding = tuple[Optional[NumberedChange], Optional[str]]
 
 
-def _claims(pairs: Sequence[tuple[str, Any]]) -> Any:
-    """``{dimension: value}`` of one source's ``(dimension, value)`` declarations (``None``: not declared); `INVALID`
-    when one is `INVALID` or two of the same dimension differ."""
+Names = Optional[Mapping[str, str]]  # lowercase registered unambiguous alias -> the Repository's full name
+
+
+def _claims(pairs: Sequence[tuple[str, Any]], names: Names = None) -> Any:
+    """``{dimension: value}`` of one source's ``(dimension, value)`` declarations (``None``: not declared), each
+    Repository named by an alias in ``names`` read as its full name first; `INVALID` when one is `INVALID` or two of
+    the same dimension differ."""
     out: dict[str, Any] = {}
     for dim, value in pairs:
+        if dim == "repo" and isinstance(value, str) and names:
+            value = names.get(value, value)
         if value is INVALID or out.setdefault(dim, value) != value:
             return INVALID
     return out
@@ -433,18 +452,18 @@ def _declaration_pairs(data: Mapping[str, Any]) -> list[tuple[str, Any]]:
     return out
 
 
-def report_claims(meta: Any) -> Any:
-    """One source: a selected report's own declarations (`_declaration_pairs`); `LOCAL_TARGET` when it names a local
-    or mixed target, `INVALID` without a report or with another mode."""
+def report_claims(meta: Any, names: Names = None) -> Any:
+    """One source: a selected report's own declarations (`_declaration_pairs`, `_claims` with ``names``);
+    `LOCAL_TARGET` when it names a local or mixed target, `INVALID` without a report or with another mode."""
     if not isinstance(meta, Mapping):
         return INVALID
     mode = _target_mode(meta, required=False)
-    return mode if mode == LOCAL_TARGET else INVALID if mode is not None else _claims(_declaration_pairs(meta))
+    return mode if mode == LOCAL_TARGET else INVALID if mode is not None else _claims(_declaration_pairs(meta), names)
 
 
-def header_claims(card: Optional[Mapping[str, Any]]) -> Any:
-    """One source: a Card's trusted header (`header_declarations`): its Repository, Workstream (its board's), Unit,
-    Pull Request (of that Repository) and Expected HEAD SHA; `LOCAL_TARGET` with a local branch target or an
+def header_claims(card: Optional[Mapping[str, Any]], names: Names = None) -> Any:
+    """One source: a Card's trusted header (`header_declarations`, `_claims` with ``names``): its Repository,
+    Workstream (its board's), Unit, Pull Request (of that Repository) and Expected HEAD SHA; `LOCAL_TARGET` with a local branch target or an
     unpublished ``- Change:`` line, `INVALID` without a Card or with a repeated, malformed or contradicting one."""
     if card is None:
         return INVALID
@@ -454,28 +473,28 @@ def header_claims(card: Optional[Mapping[str, Any]]) -> Any:
     pr = found["pr"]
     claims = _claims([*((key, found[key]) for key in ("repo", "workstream", "unit", "head") if found[key] is not None),
                       *(() if pr is None else [("change", INVALID)] if pr is INVALID
-                        else [("repo", pr[0]), ("change", pr[1])])])
+                        else [("repo", pr[0]), ("change", pr[1])])], names)
     # Its own `- Repository:` line is required: its Pull Request's Repository never stands in for it.
     return INVALID if claims is INVALID or found["repo"] is None or claims.get("workstream") != card.get("workstream") \
         else claims
 
 
-def card_sources(card: Optional[Mapping[str, Any]], meta: Any) -> list[Source]:
+def card_sources(card: Optional[Mapping[str, Any]], meta: Any, names: Names = None) -> list[Source]:
     """A Card's two sources, each checked on its own for every `NUMBERED` value: its trusted header (a Build's stamped
     at its numbered handoff, `numbered_header`: a legacy one without them binds nothing) and its selected report."""
-    return [(header_claims(card), NUMBERED), (report_claims(meta), NUMBERED)]
+    return [(header_claims(card, names), NUMBERED), (report_claims(meta, names), NUMBERED)]
 
 
-def round_claims(row: Mapping[str, Any], repo: str) -> Any:
+def round_claims(row: Mapping[str, Any], repo: str, names: Names = None) -> Any:
     """One source: a ``spawn_verify`` row of Repository ``repo`` (the caller resolved its slug) with every identity
-    its evidence declares (`_declaration_pairs`: a ``repo`` or Change URL too). Only a Pull Request round
+    its evidence declares (`_declaration_pairs`: a ``repo`` or Change URL too; `_claims` with ``names``). Only a Pull Request round
     (``target_mode: pr`` with null ``branch`` / ``base_branch`` placeholders) names a Change: local mode, a branch or
     a lone base beside it is `LOCAL_TARGET`, another or no mode `INVALID`."""
     ev = evidence_of(row)
     mode = _target_mode(ev, required=True)
     if mode is not None:
         return LOCAL_TARGET if mode == LOCAL_TARGET else INVALID
-    return _claims([("repo", repo), ("workstream", _text(row.get("workstream"))), *_declaration_pairs(ev)])
+    return _claims([("repo", repo), ("workstream", _text(row.get("workstream"))), *_declaration_pairs(ev)], names)
 
 
 def report_meta(run: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -572,13 +591,11 @@ def _roster(row: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
     a 64-hex revision (``null`` only without a required reviewer: the recorded-roster contract of
     `config.specialists.parse_roster`), else ``None``."""
     roster = evidence_of(row).get("specialists")
-    reviewers = _mappings(roster.get("reviewers")) if isinstance(roster, Mapping) else []
-    ids, cards = [r.get("id") for r in reviewers], [r.get("card_id") for r in reviewers if r.get("card_id")]
-    revision = roster.get("policy_revision") if isinstance(roster, Mapping) else None
-    policy = _REVISION_RE.fullmatch(revision) is not None if isinstance(revision, str) \
-        else revision is None and all(r.get("role") != "required" for r in reviewers)
-    return roster if isinstance(roster, Mapping) and policy and len(set(map(str, ids))) == len(ids) \
-        and len(set(map(str, cards))) == len(cards) else None
+    if not isinstance(roster, Mapping):
+        return None
+    cards = [str(r.get("card_id")) for r in _mappings(roster.get("reviewers")) if r.get("card_id")]
+    return roster if roster_policy_valid(roster.get("policy_revision"), roster.get("reviewers")) \
+        and len(set(cards)) == len(cards) else None
 
 
 def _specialist_result(card: Mapping[str, Any], entry: Any, roster: Optional[Mapping[str, Any]],
@@ -639,18 +656,9 @@ def binder(ev: Evidence) -> Callable[..., Binding]:
     builds = {cid for cid, t in cards.items() if classify_phase_from_card(t) == "build"}
     rows = [r for r in _mappings(ev.rounds) if r.get("repo_slug") == ev.repo["slug"] and r.get("decision") == ROUND_DECISION]
     scope, name = _scope(ev.repo, ev.workstream, ev.unit), str(ev.repo["repo"]).lower()
-    aliases = {a.lower() for a in ev.repo.get("aliases") or () if isinstance(a, str) and a.strip()} - {name}
-
-    def canonical(claims: Any) -> Any:
-        """A source's claims with a registered unambiguous alias (``aliases``: the slug) of the Repository as its
-        full name; any other value is kept and must agree."""
-        return {**claims, "repo": name} if isinstance(claims, dict) and claims.get("repo") in aliases else claims
-
-    def canonical_round(row: Mapping[str, Any]) -> Mapping[str, Any]:
-        """A round whose evidence names the Repository by that alias, as naming its full name."""
-        named = evidence_of(row).get("repo")
-        return {**row, "evidence": {**evidence_of(row), "repo": name}} \
-            if isinstance(named, str) and named.lower() in aliases else row
+    # A registered unambiguous alias (the slug) names the Repository in every declaration of every source, before
+    # any two declarations of one source are compared; any other value is kept and must agree.
+    names = {a.lower(): name for a in ev.repo.get("aliases") or () if isinstance(a, str) and a.strip()}
 
     def bound(card_id: str, lane: Optional[str], run: Optional[Mapping[str, Any]], ordinal: int = 0, *,
               origin: bool = False, required: bool = True) -> Binding:
@@ -663,13 +671,13 @@ def binder(ev: Evidence) -> Callable[..., Binding]:
         if (build not in unit_ids if origin else build != unit_ids[-1]
                 or any(str(r.get("card_id") or "") == build for r in rows[n + 1:])) \
                 or str(card.get("status") or "").strip().lower() != "done" or not _linked(card, build, cards, builds) \
-                or (ordinal and not _listed(meta, ordinal, lane is None)):
-            return None, UNBOUND
-        change, why = numbered_change([(canonical(claims), needed) for claims, needed in (
-            scope, (round_claims(canonical_round(row), name), NUMBERED),
-            *card_sources(cards[build], build_report(ev.runs.get(build))), *card_sources(card, meta))])
+                or (ordinal and not _listed(meta, ordinal, lane is None)) or (lane is not None and how != lane):
+            return None, UNBOUND  # another lane's Card never explains this one's refusal (no `LOCAL_TARGET`)
+        change, why = numbered_change([scope, (round_claims(row, name, names), NUMBERED),
+                                       *card_sources(cards[build], build_report(ev.runs.get(build)), names),
+                                       *card_sources(card, meta, names)])
         if change is None:
             return None, why or NO_IDENTITY
-        ok = how == lane if lane is not None else _specialist_result(card, how, _roster(row), meta, change.head, required)
+        ok = lane is not None or _specialist_result(card, how, _roster(row), meta, change.head, required)
         return (change, None) if ok else (None, UNBOUND)
     return bound

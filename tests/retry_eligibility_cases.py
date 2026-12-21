@@ -585,8 +585,9 @@ def assert_required_policy(tc: unittest.TestCase) -> None:
 
 
 def assert_repository_alias(tc: unittest.TestCase) -> None:
-    """A report or round naming the Repository by its registered unambiguous slug (any case) names it; an ambiguous
-    slug (no alias) or another name does not."""
+    """A report or round naming the Repository by its registered unambiguous slug (any case) names it, also beside
+    that Repository's own Change URL, and a Card header's slug beside its full Pull Request stamp does too; an
+    ambiguous slug (no alias), another name or a URL of another Change or host does not."""
     for path, (cid, _, fid) in IDENTITY_PATHS.items():
         for where in (cid, "t_b2", "round"):
             for value, aliases, want in (("svc", ["svc"], [fid]), ("SVC", ["svc"], [fid]), ("svc", [], []),
@@ -594,6 +595,22 @@ def assert_repository_alias(tc: unittest.TestCase) -> None:
                 with tc.subTest(path=path, where=where, repo=value, aliases=aliases):
                     tc.assertEqual(reasons_after(path, _alternate(where, {"repo": value}),
                                                  repo={**SLUG, "aliases": aliases}), want)
+            for url, aliases, want in ((PULL.format(7), ["svc"], [fid]), (PULL.format(7), [], []),
+                                       (PULL.format(8), ["svc"], []), (GHE_PULL, ["svc"], [])):
+                with tc.subTest(path=path, where=where, repo="svc", url=url, aliases=aliases):
+                    tc.assertEqual(reasons_after(path, _alternate(where, {"repo": "svc", "published_pr": url}),
+                                                 repo={**SLUG, "aliases": aliases}), want)
+        for card_id in (cid, "t_b2"):
+            for aliases, want in ((["svc"], [fid]), ([], [])):
+                with tc.subTest(path=path, header=card_id, repo="svc", aliases=aliases):
+                    tc.assertEqual(reasons_after(path, lambda r, c=card_id: edit_header(by_id(r[0], c), lambda h: h.replace(
+                        f"- Repository: `{REPO}`", "- Repository: `svc`")), repo={**SLUG, "aliases": aliases}), want)
+    for where in ("t_s3", "t_b3"):
+        for url, want in ((PULL.format(7), "fixed"), (PULL.format(8), "open")):
+            found = superseded("required")
+            set_report(found[1], where, repo="svc", published_pr=url)
+            with tc.subTest(fix_report=where, url=url):  # a consistent alias and URL discharge the same id
+                tc.assertEqual(ledger_of(*found)["t_s2#1"], (want, "blocking"))
 
 
 # A conflicting associated Build report (of the deciding round's Build), each alone.
@@ -695,6 +712,83 @@ def assert_specialist_status(tc: unittest.TestCase) -> None:
     tc.assertEqual(ledger_of(tasks, runs, [])["t_s2#1"], ("open", "blocking"))  # no recorded round: nothing decides
 
 
+def rebind_review(found: Round, cid: str, build: str, head: str) -> None:
+    """Move review Card ``cid`` (its round the last row) to Build ``build`` at ``head``, consistently: its header,
+    report, parent and recorded round all name that Build's verification."""
+    tasks, runs, rows = found
+    edit_header(by_id(tasks, cid), lambda h: h.replace(header(SHA3), header(head)).replace(header(SHA4), header(head)))
+    set_report(runs, cid, head_sha=head)
+    by_id(tasks, cid)["parents"] = (build,)
+    rows[-1].update(card_id=build, evidence={**rows[-1]["evidence"], "head_sha": head})
+
+
+def add_code_check(found: Round, n: int, head: str, *, mark: Optional[str] = "fixed", **meta: Any) -> str:
+    """A later Code Check ``t_c<n>`` of new Build ``t_b<n>`` of Change 7 at ``head`` (round ``d_r<n>``), stamped for
+    ``t_c2#1`` (read from ``t_c2``'s run at ``SHA2``), passing and reporting it ``mark`` with evidence (``meta``: more
+    of its report). Returns its Card id."""
+    tasks, runs, rows = found
+    cid, build = f"t_c{n}", f"t_b{n}"
+    tasks += [card(build, "build", 10 * n, header=header(head)),
+              {**card(cid, "code", 10 * n + 1, header=header(head)), "parents": (build,)}]
+    runs[build] = [{**run(head_sha=head, **CHANGE), "id": 10 * n}]
+    report = {"head_sha": head, **CHANGE, **({} if mark is None else {"prior_findings": [
+        {"id": "t_c2#1", "status": mark, "evidence": "re-ran the bound check"}]}), **meta}
+    runs[cid] = [{**run("pass", [], **report), "id": 10 * n + 1}]
+    stamp_prior(by_id(tasks, cid), "t_c2#1", "code/blocking", str(runs["t_c2"][-1]["id"]), SHA2)
+    rows.append({"id": f"d_r{n}", "decision": "spawn_verify", "repo_slug": "svc", "card_id": build, "workstream": WS,
+                 "evidence": {**_evidence(rows), "head_sha": head, "verify_code_task_id": cid,
+                              "verify_behavior_task_id": None}})
+    return cid
+
+
+# A later Code Check's evidenced fix of `t_c2#1` that is no report of a round of the same numbered Change, each one
+# change from the valid one (`add_code_check`): it neither fixes nor reopens the blocker.
+INVALID_CODE_DECIDERS: dict[str, Callable[[Round], None]] = {
+    "a report naming another Change": lambda r: set_report(r[1], "t_c3", pr_number=8),
+    "a report on another host": lambda r: set_report(r[1], "t_c3", published_pr=GHE_PULL),
+    "a crashed selected run": lambda r: r[1]["t_c3"][-1].update(outcome="crashed"),
+    "a superseded run followed by a newer crash": lambda r: r[1]["t_c3"].append(
+        {"id": 99, "outcome": "crashed", "metadata": "{}"}),
+    "a Card without its Build parent": lambda r: by_id(r[0], "t_c3").update(parents=()),
+    "a Card no round recorded": lambda r: r[2].pop()}
+
+
+def assert_build_order(tc: unittest.TestCase) -> None:
+    """A fix is recorded only on the Build owning the finding or a newer Build of the Unit: a correctly bound later
+    review of an older Build never retires a newer Build's finding (either role; a required one stays owed), while
+    a same-Build re-Verify and a later-Build evidenced fix still do. A built-in Code Check status claim decides only
+    through the same binding: an invalid one neither fixes nor reopens the blocker."""
+    for role in ("required", "advisory"):
+        sev = "blocking" if role == "required" else "non-blocking"
+        for name, (build, head, want) in {"a later Build": ("t_b3", SHA3, "fixed"),
+                                          "the same Build re-verified": ("t_b2", SHA2, "fixed"),
+                                          "an older Build": ("t_b1", SHA1, "open")}.items():
+            found = superseded(role)
+            rebind_review(found, "t_s3", build, head)
+            with tc.subTest(source=role, review=name):
+                tc.assertEqual(ledger_of(*found)["t_s2#1"], (want, sev))
+                if role == "required" and want == "open":
+                    tc.assertIn("t_s2#1", eligible(*found)["owed"])
+    found = superseded("required")
+    add_reviewer(found, 4, "required", SHA4, mark="open", evidence="re-ran it: still leaks")
+    rebind_review(found, "t_s4", "t_b1", SHA1)
+    tc.assertEqual(ledger_of(*found)["t_s2#1"], ("open", "blocking"))  # an older Build's review may keep it open
+    found = bound_round()
+    add_code_check(found, 3, SHA3)
+    tc.assertEqual((ledger_of(*found)["t_c2#1"], eligible(*found)), (("fixed", "blocking"), NONE_OPEN))
+    for name, edit in INVALID_CODE_DECIDERS.items():
+        found = bound_round()
+        add_code_check(found, 3, SHA3)
+        edit(found)
+        with tc.subTest(code_decider=name):
+            tc.assertEqual(ledger_of(*found)["t_c2#1"], ("open", "blocking"))
+            tc.assertEqual(eligible(*found), refused("t_c2#1", owed=("t_c2#1",)))
+    found = bound_round()
+    add_code_check(found, 3, SHA3)
+    add_code_check(found, 4, SHA4, mark="open", pr_number=8)
+    tc.assertEqual(ledger_of(*found)["t_c2#1"], ("fixed", "blocking"))  # an invalid open never reopens it
+
+
 def assert_admission(tc: unittest.TestCase) -> None:
     """Owed findings are obligations, never a reason by themselves: a Code Check blocker on a rejection or a required
     specialist's rejection qualifies only when bound; a conflicting one stays owed without a reason, whatever the
@@ -764,6 +858,9 @@ class TestRetryEligibilityBinding(unittest.TestCase):
 
     def test_retry_eligibility_a_registered_unambiguous_slug_names_the_repository(self):
         assert_repository_alias(self)
+
+    def test_retry_eligibility_only_the_findings_build_or_a_newer_one_fixes_it(self):
+        assert_build_order(self)
 
     def test_retry_eligibility_a_source_binds_only_through_its_board_link_to_the_rounds_build(self):
         assert_board_links(self)
@@ -989,3 +1086,26 @@ class TestRetryEligibilityBinding(unittest.TestCase):
             with self.subTest(build=name):
                 self.assertEqual(rounds.build_handoff_conflict(body, meta, {**want, **over}), why)
         self.assertIsNone(rounds.build_handoff_conflict(card("t_c", "code", 0, unit="u2"), {"pr_number": 8}, want))
+        hosted = {**want, "forge": "github", "host": "github.com"}  # the registered forge and effective host
+        for name, meta, why in (("its own host's URL", {**report, "published_pr": PULL.format(7)}, None),
+                                ("its slug beside its own URL", {**report, "repo": "svc", "published_pr": PULL.format(7)},
+                                 None),
+                                ("another host's URL", {**report, "published_pr": GHE_PULL}, "host"),
+                                ("another host", {**report, "host": "ghe.example.com"}, "host"),
+                                ("another forge's URL", {**report, "pr_url": "https://gitlab.com/acme/svc/-/merge_requests/7"},
+                                 "forge")):
+            with self.subTest(build=name):
+                self.assertEqual(rounds.build_handoff_conflict(stamped, meta, hosted), why)
+
+    def test_retry_eligibility_another_lanes_local_target_never_explains_a_code_refusal(self):
+        """A current Code rejection carrying an earlier blocker forward on another host refuses for that host, not
+        for an unrelated Behavior Check report's local branch (`rounds.binder` checks the lane first)."""
+        for behavior, local in (({}, ()), ({"branch": "feat"}, ())):
+            found = prior_round("t_c2")
+            set_report(found[1], "t_c2", published_pr=GHE_PULL)
+            set_report(found[1], "t_h2", **behavior)
+            with self.subTest(behavior=behavior):
+                self.assertEqual(eligible(*found), refused("t_c1#1", owed=("t_c1#1",), local=local))
+        found = prior_round("t_c2")
+        set_report(found[1], "t_c2", branch="feat")
+        self.assertEqual(eligible(*found), refused("t_c1#1", owed=("t_c1#1",), local=("t_c1#1",)))  # its own lane

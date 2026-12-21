@@ -12,11 +12,11 @@ from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_
 from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import (
     REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_card_count, build_findings_ledger, card_lane,
-    completed_verdict_lanes, non_code_recurrences, parse_prior_findings_stamp, parse_prior_sources_stamp,
-    prior_findings, prior_findings_stamp, prior_sources_stamp, recorded_findings, render_prior_findings,
+    completed_verdict_lanes, non_code_recurrences, prior_findings, recorded_findings, render_prior_findings,
     requires_repro_detail, resolved_recurrences, review_reports, surface_rule_section, unit_builds, unit_cards,
     verdict_report_section,
 )
+from ..verification.rounds import card_prior_stamps, prior_stamp_contract
 from ..verification.review_correction import (
     REVIEW_CONTRACT_STAMP, build_corrections, render_review_history, requires_review_contract,
 )
@@ -43,7 +43,9 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
                            "specialists": specialist_priors(workstream, board, repo, unit, tasks, runs)}
     if lanes:
         cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
-        ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
+        # Statuses as the Retry decision binds them (`guards.unit_eligibility`), so a Card lists what that owes.
+        ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden) if repo is None \
+            else unit_eligibility(workstream, board, repo, unit, tasks, runs, restricted_names=hidden)[0]
         recorded = recorded_findings(cards, runs, unit=unit)
         out.update({lane: prior_findings(ledger, lane, recorded) for lane in lanes})
         builds, reports = unit_builds(cards, unit), review_reports(cards, runs, unit=unit)
@@ -72,18 +74,12 @@ def specialist_priors(workstream: str, board: Optional[str], repo: Optional[Mapp
     return out
 
 
-def _sources(entries: list[dict[str, Any]]) -> dict[str, tuple[Any, Any]]:
-    """Each listed prior id's source run and head, from the same read as its text (`verify_round_inputs`)."""
-    return {e["id"]: (e["source"].get("run_id"), e["head_sha"]) for e in entries}
-
-
 def lane_additions(inputs: dict[str, Any], lane: str) -> tuple[str, str]:
     """``(header stamp lines, trailing sections)`` a ``lane`` Card adds: the Prior findings stamp, the source run and
     head each listed id was read from and the section when the lane has earlier Verdicts, then its review history,
     plus (Code Check) the ``repro_detail`` and review contract stamps and, in a Retry round, the public-surface rule."""
     entries = inputs.get(lane)
-    stamp, sections = ("", "") if entries is None else (
-        prior_findings_stamp(entries) + prior_sources_stamp(_sources(entries)), render_prior_findings(entries))
+    stamp, sections = prior_stamp_contract(entries)[0], "" if entries is None else render_prior_findings(entries)
     sections += (inputs.get("history") or {}).get(lane, "")
     stamp = (f"{REPRO_CONTRACT_STAMP}\n{REVIEW_CONTRACT_STAMP}\n" if lane == "code" else "") + stamp
     if lane == "code" and inputs.get("builds", 0) > 1:
@@ -104,12 +100,8 @@ def require_prior_stamp(body: str, inputs: dict[str, Any], lane: str) -> None:
     """A generated Card body must parse back to exactly the ids, kinds and severities it lists, each bound to its
     source run and head, and a Code Check Card (only) to the ``repro_detail`` and review contracts, before any Card
     exists."""
-    entries = inputs.get(lane)
-    expected = None if entries is None else {e["id"]: (e["kind"], e["severity"]) for e in entries}
-    sources = None if entries is None else parse_prior_sources_stamp(prior_sources_stamp(_sources(entries)))
-    if parse_prior_findings_stamp(body) != expected or requires_repro_detail(body) != (lane == "code") \
-            or requires_review_contract(body) != (lane == "code") \
-            or parse_prior_sources_stamp(body) != sources or set(sources or {}) != set(expected or {}):
+    if card_prior_stamps({"body": body}) != prior_stamp_contract(inputs.get(lane))[1] \
+            or requires_repro_detail(body) != (lane == "code") or requires_review_contract(body) != (lane == "code"):
         raise ValueError("Generated Verification card body: the Prior findings stamp does not parse back.")
 
 

@@ -14,6 +14,7 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any, Optional, TypedDict
 
+from ...foundation.validators import roster_policy_valid
 from ...foundation.vocabulary import REASONING_EFFORT_LEVELS, contains_holdout_reference
 
 POLICY_KEY = "specialist_reviewers"
@@ -236,12 +237,7 @@ def parse_roster(raw: Any) -> Optional[dict[str, Any]]:
     if type(version) is not int or version != ROSTER_SCHEMA_VERSION:  # `True` / `1.0` are not the schema 1
         return None
     revision, rows = raw.get("policy_revision"), raw.get("reviewers")
-    if revision is not None and not (isinstance(revision, str) and _HEX64_RE.fullmatch(revision)):
-        return None
-    if not isinstance(rows, list) or not all(_roster_row_ok(r) for r in rows) \
-            or len({r["id"] for r in rows}) != len(rows):
-        return None
-    if revision is None and any(r["role"] == "required" for r in rows):
+    if not isinstance(rows, list) or not all(_roster_row_ok(r) for r in rows) or not roster_policy_valid(revision, rows):
         return None
     return {"policy_revision": revision, "base_branch": raw.get("base_branch"), "reviewers": [dict(r) for r in rows]}
 

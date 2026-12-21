@@ -29,10 +29,7 @@ from ..foundation.vocabulary import StateUnknown
 from ..trail import scrub_public
 from ..verification.panel import parse_unit_slug
 from ..verification.panel_parts.stamps import parse_specialist_stamp, specialist_stamp_line
-from ..verification.rounds import (
-    parse_prior_findings_stamp, parse_prior_sources, parse_prior_sources_stamp, prior_findings_stamp,
-    prior_sources_stamp,
-)
+from ..verification.rounds import card_prior_stamps, prior_stamp_contract
 from .common import change_scope_fields, facade, mapping_or_empty, phase_model_kwargs, require_unit_stamp, shell_block
 from .verify_cards import local_target_lines, local_verify_commands
 
@@ -108,8 +105,7 @@ def specialist_card_body(ctx: Mapping[str, Any], reviewer: SpecialistReviewer, *
     common = ctx["common"]
     found = mapping_or_empty(mapping_or_empty(ctx.get("round")).get("specialists")).get(reviewer["id"])
     priors = list(found) if reviewer["role"] == "required" and isinstance(found, list) else None
-    sources = {e["id"]: (e["source"]["run_id"], e["head_sha"]) for e in priors or ()}
-    prior = "" if priors is None else prior_findings_stamp(priors) + prior_sources_stamp(sources)
+    prior, stamps = prior_stamp_contract(priors)
     digest = brief_sha256(reviewer["brief"])
     target = local_target_lines(common["local"]) if common["local"] is not None else \
         f"- Pull Request: `{common['pr_ref']}`\n"
@@ -145,10 +141,7 @@ def specialist_card_body(ctx: Mapping[str, Any], reviewer: SpecialistReviewer, *
     want = {"reviewer_id": reviewer["id"], "role": reviewer["role"], "policy_revision": policy_revision,
             "brief_sha256": digest}
     if parse_specialist_stamp(body) != want or parse_unit_slug(body) != ctx.get("unit") \
-            or parse_prior_findings_stamp(body) != (None if priors is None else {
-                e["id"]: (e["kind"], e["severity"]) for e in priors}) \
-            or parse_prior_sources_stamp(body) != (None if priors is None else parse_prior_sources(
-                prior_sources_stamp(sources))):
+            or card_prior_stamps({"body": body}) != stamps:
         raise ValueError(f"Generated specialist Card body for reviewer {reviewer['id']!r} does not parse back to "
                          "its own stamps")
     return body
