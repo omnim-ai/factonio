@@ -691,6 +691,58 @@ describe('Inspector decision: an older server that still serves a required Why',
   }
 })
 
+describe('Inspector decision: quick mixed choices (only the two served with a required Why ask for one)', () => {
+  const WHY = { name: 'why', label: 'Why', type: 'multiline' as const, required: true, max_length: 4000 }
+  const MIXED = ACTIONS.map(a => (['different_approach', 'spec_conflict'].includes(String(a.pins['choice'])) ? { ...a, inputs: [WHY] } : a))
+  const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
+  const mount = () => {
+    serve(OWNER, [{ ...ITEM_ROW, actions: MIXED }], { actions: MIXED })
+    const m = page(() => ({ ok: true, decision_id: 'd1', choice: 'x', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf' }))
+    atLocation(INSPECT, () => again(m))
+    return m
+  }
+  const pins = (c: string) => ({ workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', expected_run_id: 3, choice: c })
+
+  test('quick: the footer tells mixed choices apart and each row keeps its served consequence', () => {
+    const tree = again(mount())
+    const said = normText(decide(tree))
+    expect(said).toContain('A choice that asks for your reason records it; any other records the Retry assessment\u2019s recommendation as the reason.')
+    expect(said).not.toContain('Each choice asks for your reason and a confirmation')
+    for (const c of CHOICES) expect(normText(choiceRow(tree, c))).toContain(`Consequence of ${c}.`)
+  })
+
+  for (const c of ['different_approach', 'spec_conflict']) {
+    test(`quick ${c}: blank, spaces or cancel post nothing; the kept draft posts once with the why on Confirm`, async () => {
+      const m = mount()
+      fire(find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm')))
+      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
+      await settle()
+      const type = (v: string) => (get(decide(again(m)), n => n.type === 'textarea').props['onChange'] as (e: unknown) => void)({ target: { value: v } })
+      type('   ')
+      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
+      await settle()
+      expect([posts(m).length, normText(decide(again(m)))]).toEqual([0, expect.stringContaining('Why is required.')])
+      type('Stream each row.')
+      fire(find(decide(again(m)), byAttr('data-action', 'cancel')))
+      await settle()
+      expect(posts(m).length).toBe(0)
+      fire(find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm')))
+      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
+      await settle()
+      expect(posts(m).map(p => p.opts?.body)).toEqual([{ ...pins(c), why: 'Stream each row.', confirmed: true }])
+    })
+  }
+
+  test('quick: a choice served without an input posts only its pins, never a why', async () => {
+    const m = mount()
+    fire(find(choiceRow(again(m), 'complete_fix'), byAttr('data-action', 'open-confirm')))
+    expect(find(decide(again(m)), n => n.type === 'textarea')).toBeNull()
+    fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
+    await settle()
+    expect(posts(m).map(p => p.opts?.body)).toEqual([{ ...pins('complete_fix'), confirmed: true }])
+  })
+})
+
 test('contextMapFor: one map per plugin context, created on first use and shared by every later caller', () => {
   const registry = new WeakMap<object, Map<string, number>>()
   const [a, b] = [{}, {}]
