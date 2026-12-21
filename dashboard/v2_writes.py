@@ -19,6 +19,7 @@ _retry_limit = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.retry
 _watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _retry_wake = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.retry_wake")
+_actions = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.actions")
 STORE_DOWN = "trail.db or kanban.db is unavailable: the decision was not recorded."
 
 
@@ -96,6 +97,8 @@ def is_json_media_type(content_type: Optional[str]) -> bool:
 
 
 RETRY_DECISION_FIELDS = ("repo", "workstream", "unit", "assessment_card_id", "expected_run_id", "choice", "confirmed")
+RETRY_DECISION_OPTIONAL = ("why",)  # served as a required input only where the choice directs the next Build
+RETRY_RESPONSE_FIELDS = ("ok", "decision_id", "choice", "assessment_card_id", "workstream", "unit")
 RETRY_OWNER_ONLY = ("The Retry-limit decision is owner-only: it cannot be recorded from a Factonio worker; the owner "
                     f"uses {_retry_limit.OWNER_SURFACES}.")
 RECORDED = "Decision recorded. The Workstream's session was asked to continue with it."
@@ -106,11 +109,13 @@ ATTEMPTS = 3
 
 def retry_decision_request(body: dict[str, Any]) -> dict[str, Any]:
     """The arguments of a strictly validated `POST /retry-decision` body: exactly the served pins (``unit`` ``null``
-    for the implicit Unit, ``expected_run_id`` the assessed run, a positive integer) and ``confirmed: true``
-    (``HTTPException`` 422 on anything else; nothing is coerced, no why, actor or idempotency key is accepted: the
-    why recorded is that run's recommendation)."""
-    if set(body) != set(RETRY_DECISION_FIELDS):
-        raise validation.unprocessable(f"The body takes exactly: {', '.join(RETRY_DECISION_FIELDS)}.")
+    for the implicit Unit, ``expected_run_id`` the assessed run, a positive integer), ``confirmed: true`` and the
+    optional served ``why`` input (a clean multiline string of at most `actions.WHY_MAX_LENGTH`; ``None`` when absent)
+    (``HTTPException`` 422 on anything else; nothing is coerced, no actor or idempotency key is accepted). Whether
+    this choice requires or refuses ``why`` is decided by the recorder, never by the key's presence."""
+    if not set(RETRY_DECISION_FIELDS) <= set(body) <= {*RETRY_DECISION_FIELDS, *RETRY_DECISION_OPTIONAL}:
+        raise validation.unprocessable(f"The body takes exactly: {', '.join(RETRY_DECISION_FIELDS)}, and the "
+                                       "served why input where the action asks for it.")
     validation.require_confirmed(body)
     out: dict[str, Any] = {name: validation.require_clean_str(body, name, required=True)
                            for name in ("repo", "assessment_card_id")}
@@ -124,6 +129,7 @@ def retry_decision_request(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(choice, str) or choice not in _retry_limit.OUTCOMES:
         raise validation.unprocessable(f"choice must be one of {', '.join(_retry_limit.OUTCOMES)}.")
     out["choice"] = choice
+    out["why"] = validation.require_clean_str(body, "why", max_len=_actions.WHY_MAX_LENGTH, multiline=True)
     return out
 
 
@@ -166,12 +172,14 @@ def retry_decision(payload: Any, error: Callable[[int, str, str], Exception]) ->
     refuse_retry_worker(error)
     row = record_retry_decision(retry_decision_request(validation.require_json_object(payload)), error)
     notified = _retry_wake.wake_driving_session(row)
-    return {**row, "notified": notified, "message": RECORDED if notified else RECORDED_NO_WAKE}
+    return {**{k: row[k] for k in RETRY_RESPONSE_FIELDS if k in row}, "notified": notified,
+            "message": RECORDED if notified else RECORDED_NO_WAKE}
 
 
 def record_retry_decision(args: dict[str, Any], error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
     """Record the owner's one decision through `orchestrator.retry_limit.record_dashboard_decision` (actor ``human``,
-    why: the assessed run's recommendation; it revalidates the Card, run, binding and choice and writes at most one
+    why: the owner's typed reason where the choice directs the next Build, else the assessed run's recommendation;
+    it revalidates the Card, run, binding and choice and writes at most one
     row per assessment Card). Refusals write nothing and raise ``error(status, code, message)``: 403 worker, 409
     already decided / replaced, 422 refused, 503 store unavailable. A store failure on the way (a read torn by a
     concurrent decision's commit) is settled by the once-only key under the Trail write lock: a decision recorded
@@ -181,7 +189,7 @@ def record_retry_decision(args: dict[str, Any], error: Callable[[int, str, str],
         try:
             return dict(_retry_limit.record_dashboard_decision(
                 args["repo"], args["workstream"], args["unit"], args["assessment_card_id"], args["choice"],
-                expected_run_id=args["expected_run_id"]))
+                expected_run_id=args["expected_run_id"], why=args["why"]))
         except PermissionError:
             raise error(403, "forbidden", RETRY_OWNER_ONLY) from None
         except _retry_limit.RetryDecisionConflict as exc:

@@ -8,6 +8,11 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   budget (`summarize_unit_retries` / `check_unit_retry_budget`) over only the Builds stamped with it: a fresh
   ``max_retries`` Retries after the first. A refusal that is not the owner's choice is the **limit**: the shell then
   assesses.
+- **Owner-directed Builds** (`decision_effect`): in a Workstream whose resolved mode is ``quick`` (no amendable Define
+  contract) ``different_approach`` / ``spec_conflict`` need no amendment: the owner's non-blank why directs each Build
+  under the decision (`render_owner_direction`) within the same fresh budget, and each Build after the first needs a
+  new Verify rejection of the newest Build stamped with it (`newest_build_rejected`). Any other or
+  unknown mode keeps the amendment.
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
   (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
@@ -34,7 +39,7 @@ import re
 import shlex
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import ASSESS_PHASE, contains_holdout_reference
+from ..foundation.vocabulary import ASSESS_PHASE, REJECT_VERDICTS, contains_holdout_reference
 from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
 from .panel import (
     check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
@@ -47,9 +52,13 @@ ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 RETRY_LIMIT_DECISION = "retry_limit_decision"
 OUTCOMES: tuple[str, ...] = ("complete_fix", "different_approach", "spec_conflict", "verification_problem")
 AMENDMENT_CHOICES: tuple[str, ...] = ("different_approach", "spec_conflict")
+# Workstream modes without an amendable Define contract: there the owner's reason directs the next Build instead.
+OWNER_DIRECTED_MODES: tuple[str, ...] = ("quick",)
+EFFECTS: tuple[str, ...] = ("one_build", "directed_build", "amendment", "none")
 AWAITING: tuple[str, ...] = ("verify", "assessment", "owner_decision", "amendment", "none")
 INVENTORY_FIELDS: tuple[str, ...] = ("location", "violation", "fix")
 FIX_INVENTORY_HEADING = "## Fix Inventory"
+OWNER_DIRECTION_HEADING = "## Owner Direction"
 _DECISION_ID = r"d_[0-9a-f]{12}"
 _RETRY_DECISION_RE = re.compile(rf"^- Retry decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
@@ -221,6 +230,31 @@ def bound_decision(rows: Sequence[Any], *, repo: Mapping[str, Any], workstream: 
         r, repo=repo, workstream=workstream, unit=unit, tasks=tasks, runs=runs)], unit)
 
 
+def decision_effect(mode: Any, choice: Any) -> str:
+    """What the owner's ``choice`` does in a Workstream of resolved ``mode`` (one of `EFFECTS`): ``one_build``
+    (``complete_fix``), ``directed_build`` (an amendment choice in an `OWNER_DIRECTED_MODES` mode: the owner's why
+    directs the next Build), ``amendment`` (an amendment choice in any other or unknown mode) or ``none``."""
+    if choice == "complete_fix":
+        return "one_build"
+    if choice in AMENDMENT_CHOICES:
+        return "directed_build" if mode in OWNER_DIRECTED_MODES else "amendment"
+    return "none"
+
+
+def owner_reason_required(mode: Any, choice: Any) -> bool:
+    """Must the owner type the why of ``choice`` because it directs the next Build (``directed_build``)? Then no
+    surface may record it without one, nor substitute the assessment's recommendation for it."""
+    return decision_effect(mode, choice) == "directed_build"
+
+
+def owner_reason_failures(mode: Any, choice: Any, why: Any) -> list[str]:
+    """Why a required owner reason is missing: ``[]`` when none is required or ``why`` is a non-blank string."""
+    if owner_reason_required(mode, choice) and _blank(why):
+        return [f"why is required: in a {mode} Workstream the owner's {choice} reason is the direction the next Build "
+                "follows (there is no Specification amendment); give a non-blank why"]
+    return []
+
+
 # --- Allowance ---------------------------------------------------------------------------------------------------
 
 
@@ -245,16 +279,44 @@ def _fresh_budget(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], 
     return check_unit_retry_budget(next(iter(entries.values()), None), max_retries)
 
 
+def newest_build_rejected(builds: Sequence[Mapping[str, Any]], verdicts: Sequence[Any], unfinished: Sequence[str]
+                          ) -> bool:
+    """Has the Unit's newest Build a new Verify rejection: it is ``done``, no Verify Card of the Unit is unfinished,
+    and one of ``verdicts`` (`findings_ledger.newest_round_verdicts`: those governing its round) rejects? A pass, an
+    inconclusive Verdict alone, a receipt or an older round's rejection is not this signal."""
+    return bool(builds) and str(builds[-1].get("status") or "").strip().lower() == "done" and not unfinished \
+        and any(v in REJECT_VERDICTS for v in verdicts)
+
+
+def _directed_refusal(builds: Sequence[Mapping[str, Any]], decision: Mapping[str, Any],
+                      newest_rejected: bool) -> Optional[dict[str, Any]]:
+    """The refusal of a ``directed_build`` decision before its budget: no usable owner reason, or Builds already
+    stamped with it but the Unit's newest Build is not one of them with a new Verify rejection of its round."""
+    choice, did = decision["choice"], decision["id"]
+    if _blank(decision.get("why")):
+        return _verdict(False, f"the owner's {choice} decision {did} records no reason to direct a Build",
+                        awaiting="none", decision=decision)
+    if _stamped(builds, did) and not (newest_rejected and parse_retry_decision_stamp(builds[-1].get("body")) == did):
+        return _verdict(False, f"the Build the owner's {choice} decision {did} directed has no new Verify rejection; "
+                               "a further Build under it needs one", awaiting="verify", decision=decision)
+    return None
+
+
 def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], max_retries: Optional[int],
-                        decision: Mapping[str, Any], amendment_done: bool) -> dict[str, Any]:
-    choice = decision["choice"]
-    if choice == "verification_problem":
+                        decision: Mapping[str, Any], amendment_done: bool, mode: Any,
+                        newest_rejected: bool) -> dict[str, Any]:
+    choice, effect = decision["choice"], decision_effect(mode, decision["choice"])
+    if effect == "none":
         return _verdict(False, "the owner chose verification_problem: the fix is in verification, not a Build",
                         awaiting="none", decision=decision)
-    if choice in AMENDMENT_CHOICES and not amendment_done:
+    if effect == "directed_build":
+        refusal = _directed_refusal(builds, decision, newest_rejected)
+        if refusal is not None:
+            return refusal
+    elif effect == "amendment" and not amendment_done:
         return _verdict(False, f"the owner chose {choice}: a Build waits for the done amendment Card stamped with "
                                f"decision {decision['id']}", awaiting="amendment", decision=decision)
-    if choice == "complete_fix":
+    if effect == "one_build":
         stamped = _stamped(builds, decision["id"])
         allowed, why = stamped < 1, f"{stamped} of 1"
     else:
@@ -267,18 +329,20 @@ def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, 
 
 def retry_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[int],
                     decision: Optional[Mapping[str, Any]], amendment_done: bool, *,
-                    budget: tuple[bool, str], runs: Mapping[str, Any]) -> dict[str, Any]:
+                    budget: tuple[bool, str], runs: Mapping[str, Any], mode: Any = None,
+                    newest_rejected: bool = False) -> dict[str, Any]:
     """May another Build Card of the Unit be spawned? ``{allowed, reason, awaiting, limit, decision_id}``.
 
     ``builds`` are the Unit's Build Cards, ``runs`` the ``task_runs`` by Card id, ``decision`` its
-    `governing_decision`, ``amendment_done`` whether a ``done`` Card carries that decision's amendment stamp and
-    ``budget`` the `check_unit_retry_budget` result.
+    `governing_decision`, ``amendment_done`` whether a ``done`` Card carries that decision's amendment stamp,
+    ``budget`` the `check_unit_retry_budget` result, ``mode`` the Workstream's resolved mode (``None``: unknown, never
+    owner-directed) and ``newest_rejected`` `newest_build_rejected`.
     ``limit`` marks a refusal the assessment flow answers; ``awaiting`` names the owner's choice that refuses.
     """
     if decision is None:
         allowed, reason = budget
         return _verdict(allowed, reason, limit=not allowed)
-    return _decision_allowance(builds, runs, max_retries, decision, amendment_done)
+    return _decision_allowance(builds, runs, max_retries, decision, amendment_done, mode, newest_rejected)
 
 
 def can_assess(newest_build: Optional[Mapping[str, Any]], *, has_evidence: bool, unfinished: Sequence[str]) -> bool:
@@ -388,11 +452,32 @@ def render_fix_inventory(inventory: Sequence[Mapping[str, Any]], why: str) -> st
             f"Owner's why: {_shown(why)}\n\n" + ("\n".join(items) or "none") + "\n")
 
 
+def render_owner_direction(decision: Mapping[str, Any], recommendation: Any) -> str:
+    """The ``## Owner Direction`` of each Build a ``directed_build`` decision allows: the owner's why (folded,
+    holdout-scrubbed prose below the trusted header, never a stamp) binds; the assessment's recommendation is context
+    only."""
+    rec = recommendation if isinstance(recommendation, str) and recommendation.strip() else "none"
+    return (f"\n{OWNER_DIRECTION_HEADING}\n"
+            f"The owner chose `{decision['choice']}` (decision `{decision['id']}`) at the Retry limit. This Workstream "
+            "has no Specification amendment: the owner's direction below binds this Build and wins over the "
+            "assessment's recommendation wherever they differ.\n"
+            f"Owner's direction: {_shown(decision['why'])}\n"
+            f"Assessment recommendation (context only): {_shown(rec)}\n")
+
+
+def _choices_rule(mode: Any) -> str:
+    if decision_effect(mode, "different_approach") != "directed_build":
+        return ""
+    return (f" This `{mode}` Workstream has no Specification to amend: under `different_approach` or `spec_conflict` "
+            "the owner's typed reason directs the next Build.")
+
+
 def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[str, str]], ledger: str) -> str:
     """The assessment Card body: trusted header, read-only deliverable, Information Barrier, then the full ledger.
 
     ``header`` carries ``full_repo``, ``repo_path``, ``workstream``, ``unit_line``, ``retries_used``,
-    ``max_retries``, ``spec_path`` and ``diff_command``; ``builds`` every previous Build Card ``(id, title)``.
+    ``max_retries``, ``spec_path``, ``diff_command`` and optionally the Workstream's ``mode``; ``builds`` every previous
+    Build Card ``(id, title)``.
     """
     h = header
     previous = "".join(f"- Previous Build Card: `{cid}` ({_shown(title)})\n" for cid, title in builds)
@@ -408,7 +493,8 @@ def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[
         "## Assessment\n"
         "The Unit reached its Retry limit. Decide, read-only, exactly one outcome for the owner: `complete_fix` (one "
         "more Build can fix every remaining violation), `different_approach`, `spec_conflict` or "
-        "`verification_problem`. Each previous Build Card body (`hermes kanban show <id>`) is an earlier Retry brief.\n"
+        f"`verification_problem`.{_choices_rule(h.get('mode'))} Each previous Build Card body (`hermes kanban show "
+        "<id>`) is an earlier Retry brief.\n"
         "Complete with metadata `outcome`, a non-blank `why` with its evidence, a one-paragraph `recommendation` the "
         "orchestrator puts to the owner once, and for `complete_fix` an `inventory` of every remaining violation, "
         "each `{finding_ids, location, violation, fix}`, whose `finding_ids` cover every open-code id of the ledger "

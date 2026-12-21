@@ -22,10 +22,11 @@ describe('CI freshness', () => {
     let v = inspector(await settle(m))
     expect([v.badge, v.time, v.note, v.cells, scoped(s).length]).toEqual(['Checking', `Last checked ${utcStamp(T0, false)}`, null, ['CI Running', 'Reviews Pending', 'Branch Up to date'], 1])
     v = inspector(await until(m, 24_000))
-    expect([v.badge, v.cells[0]]).toEqual(['Checking', 'CI Running'])
+    expect([v.badge, v.cells[0], v.runningMarks]).toEqual(['Checking', 'CI Running', 1])
     // The served deadline passes: expired at once, though the 60 s throttle (the opening request) holds the POST.
     v = inspector(await until(m, 25_000))
     expect([v.badge, v.note, v.cells, v.step, scoped(s).length]).toEqual(['CI data expired', null, ['CI Last: Running', 'Reviews Last: Pending', 'Branch Last: Up to date'], 'Merge Gate Unconfirmed', 1])
+    expect(v.runningMarks).toBe(0)
     s.hold = settleIt => { release = settleIt }
     v = inspector(await until(m, 70_000))
     expect([scoped(s).map(p => p.at - T0), v.badge, v.note]).toEqual([[0, 60_000], 'CI data expired \u00b7 Requesting refresh', 'Requesting Workstream refresh\u2026'])
@@ -38,6 +39,7 @@ describe('CI freshness', () => {
     expect([v.badge, v.note, v.time, v.cells[0]]).toEqual(['CI unavailable', 'Could not read CI.', `Last checked ${utcStamp(T0, false)}`, 'CI'])
     v = inspector(await until(m, 160_000))
     expect([scoped(s).length, v.badge, v.note, v.cells[0], v.step]).toEqual([3, 'Held', null, 'CI Passed', 'Merge Gate waiting'])
+    expect(v.runningMarks).toBe(0)
     expect(v.time).toBe(`Last checked ${utcStamp(scoped(s)[2]?.at ?? 0, false)}`)
     // Passing CI is fresh for 180 s: no further request, bounded re-reads only while due.
     const gets = s.gets
