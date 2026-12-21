@@ -17,7 +17,7 @@ from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import ASSESS_PHASE, MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
 from ..metrics.cards import load_card_parents
 from ..verification.panel import classify_phase_from_card
-from ..verification.retry_assessment import RETRY_LIMIT_DECISION
+from ..verification.retry_assessment import RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
@@ -56,12 +56,13 @@ def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict
 
 
 
-_RETRY_ROWS = (RETRY_LIMIT_DECISION, *MECHANICAL_VERIFY_DECISIONS)
+_RETRY_ROWS = (RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, *MECHANICAL_VERIFY_DECISIONS)
 
 
 def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Optional[dict[str, list[dict[str, Any]]]]:
-    """Each workstream's `retry_limit_decision` and Mechanical Verification rows in Decision Trail append order (what
-    `guard_retry_limit` reads); ``None`` when a `trail.db` exists but could not be opened (unknown, never empty)."""
+    """Each workstream's `retry_limit_decision`, assessment spawn and Mechanical Verification rows in Decision Trail
+    append order (what `guard_retry_limit` reads); ``None`` when a `trail.db` exists but could not be opened (unknown,
+    never empty)."""
     if conn is None or not has_table(conn, "decisions"):
         return None if conn is not None or trail_db_exists(trail.trail_db_path()) else {n: [] for n in names}
     col = trail.workstream_column(conn, "decisions")
@@ -130,5 +131,6 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
-            receipts=[r for r in rows[name] if r["decision"] != RETRY_LIMIT_DECISION])
+            receipts=[r for r in rows[name] if r["decision"] in MECHANICAL_VERIFY_DECISIONS],
+            spawns=[r for r in rows[name] if r["decision"] == SPAWN_ASSESSMENT])
     return out

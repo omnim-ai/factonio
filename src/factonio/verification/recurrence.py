@@ -292,12 +292,12 @@ def _claimable(body: Any) -> set[str]:
 def _claimed(meta: Mapping[str, Any], claimable: Collection[str]) -> set[str]:
     """The ``claimable`` ids a readable report actually links: re-reported ``open`` with evidence, or named with
     evidence by a new blocking ``code`` finding's ``related_prior``."""
-    opened = {i.get("id") for i in _items(meta.get("prior_findings")) if isinstance(i, Mapping)
-              and i.get("status") == "open" and not _blank(i.get("evidence"))}
+    opened = [i.get("id") for i in _items(meta.get("prior_findings")) if isinstance(i, Mapping)
+              and i.get("status") == "open" and not _blank(i.get("evidence"))]
     related = [i.get("related_prior") for i in _items(meta.get("findings")) if isinstance(i, Mapping)
                and i.get("kind") == "code" and i.get("severity") == "blocking"]
-    linked = {r.get("id") for r in related if isinstance(r, Mapping) and not _blank(r.get("evidence"))}
-    return {fid for fid in opened | linked if isinstance(fid, str) and fid in claimable}
+    linked = [r.get("id") for r in related if isinstance(r, Mapping) and not _blank(r.get("evidence"))]
+    return {fid for fid in opened + linked if isinstance(fid, str) and fid in claimable}  # stored ids: any JSON value
 
 
 class _Records:
@@ -308,7 +308,12 @@ class _Records:
         self.round_of = {str(c["id"]): n for n, rnd in enumerate(self.rounds) for c in rnd}
 
     def unreadable(self, card: Mapping[str, Any]) -> bool:
-        return _decoded(settled_run(card, self.runs.get(card["id"]))) is None
+        """A ``done`` Card without any run row lost its completing record (archived without a run never completed,
+        and a cancelled, reclaimed or rerun newest run settles nothing); else its completing run does not decode."""
+        runs = self.runs.get(card["id"])
+        if str(card.get("status") or "").strip().lower() == "done" and not runs:
+            return True
+        return _decoded(settled_run(card, runs)) is None
 
     def round_records(self, n: int, lane: Optional[str]) -> list[Mapping[str, Any]]:
         """Round ``n``'s Build and, for ``lane``, its governing Verify Cards."""

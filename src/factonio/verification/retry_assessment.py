@@ -20,9 +20,12 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   apply to one snapshot. Over `recurrence.repeat_evidence` (an evidenced repeat of an earlier rejected blocking
   defect, readable absence, or governing records that cannot be read) and the newest Build's assessment it decides:
   an unanswered repeated-defect assessment holds every repair of that Build whatever newer reports show or whether
-  they can be read; unavailable evidence refuses with nothing created, decided or spent; a fresh repeat opens the one
-  assessment of the newest Build even with budget left. Only the owner's decision on that assessment answers the
-  episode. Such an assessment (`TRIGGER_STAMP`) also owes a diagnosis, checked at its handoff, at every read and when
+  they can be read, also once the allowance refuses; unavailable evidence refuses with nothing created, decided or
+  spent; a fresh repeat opens the one assessment of the newest Build even with budget left (at the limit the normal
+  assessment wins). The newest Build's assessment is a fact, never a search result (`current_assessment`): a keyed
+  Card stamped for another scope, or a key no Card holds while the Trail records an assessment spawned under it, is
+  unknown, never absence. Only the owner's decision on that assessment answers the episode. Such an assessment
+  (`TRIGGER_STAMP`) also owes a diagnosis, checked at its handoff, at every read and when
   the owner's decision is recorded or used (`assessment_result_failures`); it keeps its stop counts
   (`stop_counts`).
 - **Amendments** (`amendment_refusal`): an ``approach`` / ``spec_conflict`` Define amendment needs the Unit's
@@ -41,7 +44,7 @@ import hashlib
 import json
 import re
 import shlex
-from typing import Any, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.vocabulary import ASSESS_PHASE, contains_holdout_reference
@@ -473,7 +476,30 @@ def scoped_assessment(card: Optional[Mapping[str, Any]], *, repo: Optional[str],
     return card if assessment_stamps(card.get("body")) == (repo, workstream, unit) else None
 
 
+SPAWN_ASSESSMENT = "spawn_assessment"  # the Decision Trail transition recording each assessment Card's key
+
+
+def recorded_assessments(rows: Sequence[Any], key: str) -> list[str]:
+    """The Card ids the Decision Trail's `SPAWN_ASSESSMENT` ``rows`` record as spawned under assessment key ``key``:
+    the durable trace that the episode exists; rows of any other key are unrelated history."""
+    return [str(r.get("card_id")) for r in rows if isinstance(r, Mapping) and r.get("decision") == SPAWN_ASSESSMENT
+            and isinstance(r.get("evidence"), Mapping) and r["evidence"].get("idempotency_key") == key]
+
+
+def current_assessment(card: Optional[Mapping[str, Any]], *, recorded: Collection[str], repo: Optional[str],
+                       workstream: str, unit: Optional[str]) -> tuple[Optional[Mapping[str, Any]], bool]:
+    """``(current, known)`` of the newest Build: ``current`` its `scoped_assessment` of the key's Card ``card``
+    (`keyed_card`); ``known`` ``False`` when that cannot be established: a Card holds the key but is no assessment
+    Card stamped for this scope (never adopted as current, never absence), or no Card holds the key while the Trail
+    records an assessment spawned under it (``recorded``: `recorded_assessments`; a lost Card or key)."""
+    if card is None:
+        return None, not recorded
+    current = scoped_assessment(card, repo=repo, workstream=workstream, unit=unit)
+    return current, current is not None
+
+
 OPEN_EPISODE, PENDING_EPISODE, UNAVAILABLE_EPISODE = "open", "pending", "unavailable"
+INCONSISTENT_EPISODE = "inconsistent"
 
 
 def early_stop(links: Sequence[Any], *, unfinished: Sequence[str], decision: Optional[Mapping[str, Any]],
@@ -493,12 +519,22 @@ def early_stop(links: Sequence[Any], *, unfinished: Sequence[str], decision: Opt
     return UNAVAILABLE_EPISODE if unavailable else OPEN_EPISODE if links else None
 
 
-def repeat_decision(evidence: Any, *, unfinished: Sequence[str], decision: Optional[Mapping[str, Any]],
-                    current: Optional[Mapping[str, Any]]) -> Optional[str]:
-    """The one repeated-defect decision the Build guard and every owner view apply to the same snapshot:
-    `early_stop` over ``evidence`` (`recurrence.RepeatEvidence`: its links, or its unavailable governing records)."""
-    return early_stop(evidence.links, unfinished=unfinished, decision=decision, current=current,
+def repeat_decision(evidence: Any, *, verdict: Mapping[str, Any], unfinished: Sequence[str],
+                    decision: Optional[Mapping[str, Any]], current: Optional[Mapping[str, Any]],
+                    known: bool = True) -> Optional[str]:
+    """The one repeated-defect decision the Build guard and every owner view apply to the same snapshot, under the
+    `retry_allowance` ``verdict``: `INCONSISTENT_EPISODE` while the newest Build's assessment is not ``known``
+    (`current_assessment`), else `early_stop` over ``evidence`` (`recurrence.RepeatEvidence`: its links, or its
+    unavailable governing records). Once the allowance refuses only a `PENDING_EPISODE` still stops: the existing
+    hold keeps its episode and trigger, while a fresh repeat yields to the one normal limit assessment. A decision's
+    own wait (``awaiting`` ``none`` / ``amendment``) governs alone."""
+    if verdict["awaiting"] in ("none", "amendment"):
+        return None
+    if not known:
+        return INCONSISTENT_EPISODE
+    stop = early_stop(evidence.links, unfinished=unfinished, decision=decision, current=current,
                       unavailable=bool(evidence.unreadable))
+    return stop if verdict["allowed"] or stop == PENDING_EPISODE else None
 
 
 # --- Assessment of a repeat --------------------------------------------------------------------------------------

@@ -4,6 +4,7 @@ instead of surviving a full `tests.test_retry_limit` run."""
 
 from __future__ import annotations
 
+import functools
 import itertools
 import sys
 import unittest
@@ -22,6 +23,8 @@ from tests.test_retry_limit import (  # noqa: E402
 
 GHE = rounds.ChangeScope(REPO, "github", "github.example.com")
 LAB = rounds.ChangeScope(REPO, "gitlab", "gitlab.example.com:8443")
+ALLOWED = {"allowed": True, "reason": "", "awaiting": None, "limit": False, "decision_id": None}
+LIMIT = {**ALLOWED, "allowed": False, "reason": "spent", "limit": True}
 
 
 class TestRepeatPureCore(unittest.TestCase):
@@ -104,17 +107,80 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
         out = rec.repeat_evidence([t for t in tasks if t["id"] != "t_v1"], runs, unit="u1", scope=SCOPE)
         self.assertEqual((out.status, out.unreadable), (rec.UNAVAILABLE, ("t_v1",)))
 
+    def test_a_done_governing_card_without_run_rows_is_unavailable_but_archival_without_a_run_is_not(self):
+        for second, card_id in itertools.product((REOPENED, LINKED), ("t_b1", "t_v1", "t_b2", "t_v2")):
+            with self.subTest(via=second is REOPENED, card=card_id):
+                tasks, runs = repeat_round(second)
+                del runs[card_id]
+                out = rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE)
+                self.assertEqual((out.status, out.unreadable), (rec.UNAVAILABLE, (card_id,)))
+                runs[card_id] = []
+                self.assertEqual(rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE).status, rec.UNAVAILABLE)
+        for card_id in ("t_b1", "t_v1"):
+            with self.subTest(archived=card_id):
+                tasks, runs = repeat_round(LINKED)
+                tasks = [{**t, "status": "archived"} if t["id"] == card_id else t for t in tasks]
+                del runs[card_id]
+                out = rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE)
+                self.assertEqual((out.status, out.unreadable), (rec.ABSENT, ()))
+
+    def test_malformed_stored_link_ids_are_skipped_without_losing_a_valid_sibling(self):
+        for bad, sibling in itertools.product(([], ["t_v1#1"], {"id": "t_v1#1"}, 7), (False, True)):
+            reopened = {**REOPENED, "prior_findings": [{**REOPENED["prior_findings"][0], "id": bad}]
+                        + (list(REOPENED["prior_findings"]) if sibling else [])}
+            link = LINKED["findings"][0]
+            linked = {**LINKED, "findings": [{**link, "related_prior": {**link["related_prior"], "id": bad}}]
+                      + ([link] if sibling else [])}
+            for second in (reopened, linked):
+                with self.subTest(bad=bad, sibling=sibling, via=second is reopened):
+                    out = rec.repeat_evidence(*repeat_round(second), unit="u1", scope=SCOPE)
+                    self.assertEqual((out.status, len(out.links)), (rec.REPEAT, 1) if sibling else (rec.ABSENT, 0))
+
     def test_one_decision_holds_refuses_unavailable_or_opens(self):
         unavailable = rec.RepeatEvidence(rec.UNAVAILABLE, [], ("t_v2",))
         repeat = rec.RepeatEvidence(rec.REPEAT, [{"lane": "code"}], ())
         held = {"id": "t_as", "body": f"## Factonio Retry Assessment Card\n{ra.TRIGGER_STAMP}\n\n## A\n"}
-        decide = ra.repeat_decision
+        decide = functools.partial(ra.repeat_decision, verdict=ALLOWED)
         self.assertEqual(decide(unavailable, unfinished=[], decision=None, current=None), ra.UNAVAILABLE_EPISODE)
         self.assertEqual(decide(unavailable, unfinished=[], decision=None, current=held), ra.PENDING_EPISODE)
         self.assertIsNone(decide(unavailable, unfinished=["t_v3"], decision=None, current=None))
         self.assertEqual(decide(repeat, unfinished=[], decision=None, current=None), ra.OPEN_EPISODE)
         answer = {"id": "d_000000000001", "choice": "complete_fix", "assessment_card_id": "t_as"}
         self.assertIsNone(decide(unavailable, unfinished=[], decision=answer, current=held))
+
+    def test_a_refusing_allowance_keeps_only_the_hold_and_an_unknown_assessment_is_never_absence(self):
+        held = {"id": "t_as", "body": f"## Factonio Retry Assessment Card\n{ra.TRIGGER_STAMP}\n\n## A\n"}
+        repeat = rec.RepeatEvidence(rec.REPEAT, [{"lane": "code"}], ())
+        unavailable = rec.RepeatEvidence(rec.UNAVAILABLE, [], ("t_v2",))
+        for evidence in (repeat, unavailable):
+            with self.subTest(evidence=evidence.status):
+                for (current, want), unfinished in itertools.product(((held, ra.PENDING_EPISODE), (None, None)),
+                                                                     ([], ["t_v3"])):
+                    self.assertEqual(ra.repeat_decision(evidence, verdict=LIMIT, unfinished=unfinished, decision=None,
+                                                        current=current), want)  # a fresh repeat yields to the limit
+                for verdict in (ALLOWED, LIMIT):
+                    self.assertEqual(ra.repeat_decision(evidence, verdict=verdict, unfinished=[], decision=None,
+                                                        current=None, known=False), ra.INCONSISTENT_EPISODE)
+                for awaiting in ("none", "amendment"):  # the owner's own wait governs alone
+                    self.assertIsNone(ra.repeat_decision(evidence, verdict={**LIMIT, "awaiting": awaiting},
+                                                         unfinished=[], decision=None, current=held, known=False))
+        key = ra.assessment_idempotency_key("ws", "u1", "t_b2")
+        rows = [{"decision": ra.SPAWN_ASSESSMENT, "card_id": "t_as", "evidence": {"idempotency_key": key}},
+                {"decision": ra.SPAWN_ASSESSMENT, "card_id": "t_x", "evidence": {"idempotency_key": key + "0"}},
+                {"decision": "spawn_build", "card_id": "t_y", "evidence": {"idempotency_key": key}},
+                {"decision": ra.SPAWN_ASSESSMENT, "card_id": "t_z", "evidence": None}, "row"]
+        self.assertEqual(ra.recorded_assessments(rows, key), ["t_as"])
+        mine = {"id": "t_as", "title": "[assess] u1", "skills": f'["{ra.ASSESS_SKILL}"]',
+                "body": f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `ws`\n"
+                        "- Unit: `u1`\n\n## A\n"}
+        scope = {"repo": REPO, "workstream": "ws", "unit": "u1"}
+        self.assertEqual(ra.current_assessment(mine, recorded=[], **scope), (mine, True))
+        self.assertEqual(ra.current_assessment(mine, recorded=["t_as"], **scope), (mine, True))
+        self.assertEqual(ra.current_assessment(None, recorded=[], **scope), (None, True))  # genuine absence
+        self.assertEqual(ra.current_assessment(None, recorded=["t_as"], **scope), (None, False))  # lost Card or key
+        for other in ({**mine, "title": "[define] u1", "skills": "[]"}, {**mine, "body": mine["body"].replace("- Unit: `u1`\n", "")}):
+            self.assertEqual(ra.current_assessment(other, recorded=[], **scope), (None, False))
+        self.assertEqual(ra.current_assessment(mine, recorded=[], **{**scope, "unit": "u2"}), (None, False))
 
 
 class TestTargetScopePureCore(unittest.TestCase):

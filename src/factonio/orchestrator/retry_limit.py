@@ -30,8 +30,9 @@ from ..verification.panel import (
 )
 from ..verification.recurrence import UNAVAILABLE, RepeatEvidence, render_recurrence
 from ..verification.retry_assessment import (
-    AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PENDING_EPISODE, PROMISE_APPROVAL_DECISION,
-    PROMISE_APPROVAL_SURFACE, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, UNAVAILABLE_EPISODE,
+    AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, INCONSISTENT_EPISODE, OUTCOMES, PENDING_EPISODE,
+    PROMISE_APPROVAL_DECISION, PROMISE_APPROVAL_SURFACE, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION,
+    SPAWN_ASSESSMENT, UNAVAILABLE_EPISODE,
     amendment_binding_failures, amendment_done, amendment_idempotency_key, amendment_refusal, amendment_stamp_lines,
     amendment_stamps, assessment_awaiting, assessment_idempotency_key, assessment_metadata, assessment_result_failures,
     assessment_trigger, bound_decision, can_assess, change_diff_command, decision_binding_failures, newest_assessment,
@@ -41,8 +42,8 @@ from ..verification.retry_assessment import (
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
     RetryStoreUnavailable, closure_cards, guard_closed_workstream, keyed_assessment, ledger_snapshot, linked_cards,
-    mechanical_receipts, refuse_advisory_only, repeat_stop, restricted_scenario_names, unavailable_evidence, unit_label,
-    workstream_mode,
+    mechanical_receipts, refuse_advisory_only, repeat_stop, restricted_scenario_names, unavailable_evidence,
+    unknown_assessment, unit_label, workstream_mode,
 )
 
 OWNER_SURFACES = ("the Desktop Inbox (the dashboard's Retry assessment step), `hermes factonio retry-decision <repo> --workstream W "
@@ -100,8 +101,9 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     keyed = keyed_assessment(workstream, board, unit, tasks, builds)
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=runs)
-    evidence, stop = repeat_stop(workstream, board, repo, unit, tasks, runs, decision, keyed)
-    stop = stop if verdict["allowed"] else None
+    evidence, stop, current = repeat_stop(workstream, board, repo, unit, tasks, runs, decision, keyed, verdict)
+    if stop == INCONSISTENT_EPISODE:
+        raise unknown_assessment(unit, keyed)
     if stop == UNAVAILABLE_EPISODE:
         raise unavailable_evidence(unit, evidence)
     links = evidence.links if stop else []
@@ -112,13 +114,14 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"],
                "trigger": REPEATED_DEFECT if stop else RETRY_LIMIT}
     if verdict["limit"] or stop:
-        payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, links, keyed,
+        payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, links, current,
                                          pending=stop == PENDING_EPISODE, evidence=evidence))
-    reason = _repeat_reason(links, payload, decision) if stop else verdict["reason"]
+    early = bool(stop) and verdict["allowed"]  # the allowance permits; only the repeat refuses
+    reason = _repeat_reason(links, payload, decision) if early else verdict["reason"]
     if payload["trigger"] == RETRY_LIMIT and links:
         reason = (f"{reason}; the newest Build's Retry-limit assessment Card {payload['assessment_task_id']}, created "
                   "before, answers it (one assessment per Build)")
-    elif payload["trigger"] == REPEATED_DEFECT and not stop:
+    elif payload["trigger"] == REPEATED_DEFECT and not early:
         reason = (f"{reason}; the newest Build's repeated-defect assessment Card {payload['assessment_task_id']}, "
                   "created before, answers it with its diagnosis (one assessment per Build)")
     raise RetryLimitReached(_refusal_message(unit, reason, payload), payload)
@@ -211,7 +214,7 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
     title = f"[assess] {'Repeated defect' if links else 'Retry limit'}: {unit or workstream}"
     task_id = _create_worker_card(repo, workstream, board, title=title, body=body, key=key, skill=ASSESS_SKILL,
                                   session_id=None, workspace_kind="scratch", goal_mode=False)
-    record_transition("spawn_assessment", workstream=workstream, repo_slug=slug, phase="build", card_id=task_id,
+    record_transition(SPAWN_ASSESSMENT, workstream=workstream, repo_slug=slug, phase="build", card_id=task_id,
                       why=(f"Repeated blocking defect at {payload['retries_used']} of {payload['max_retries']} "
                            "retries" if links else
                            f"Retry limit reached at {payload['retries_used']} of {payload['max_retries']} retries"),

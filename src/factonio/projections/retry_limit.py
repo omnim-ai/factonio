@@ -22,11 +22,10 @@ from ..verification.panel import (
 )
 from ..verification.recurrence import UNAVAILABLE, repeat_evidence
 from ..verification.retry_assessment import (
-    OUTCOMES, PENDING_EPISODE, UNAVAILABLE_EPISODE, amendment_done, assessment_awaiting, assessment_idempotency_key,
-    assessment_metadata, assessment_result_failures, bound_amendments, bound_decision, can_assess, change_scope,
-    keyed_card,
-    newest_assessment, newest_run_id, parse_amendment_stamp, parse_retry_decision_stamp, repeat_decision,
-    requires_diagnosis, retry_allowance, scoped_assessment, stop_counts,
+    INCONSISTENT_EPISODE, OUTCOMES, PENDING_EPISODE, UNAVAILABLE_EPISODE, amendment_done, assessment_awaiting,
+    assessment_idempotency_key, assessment_metadata, assessment_result_failures, bound_amendments, bound_decision,
+    can_assess, change_scope, current_assessment, keyed_card, newest_assessment, newest_run_id, parse_amendment_stamp,
+    parse_retry_decision_stamp, recorded_assessments, repeat_decision, requires_diagnosis, retry_allowance, stop_counts,
 )
 from . import actions
 from .served import served_text
@@ -79,6 +78,7 @@ class RetryInputs(NamedTuple):
     keys: Mapping[str, str]  # card id -> its Kanban idempotency key
     decisions: Optional[Sequence[Mapping[str, Any]]]  # ``retry_limit_decision`` rows, append order
     receipts: Optional[Sequence[Mapping[str, Any]]]  # Mechanical Verification rows, append order
+    spawns: Sequence[Mapping[str, Any]]  # ``spawn_assessment`` rows (each assessment Card's key), append order
 
 
 def _lower(code: str) -> str:
@@ -115,12 +115,13 @@ def _card(ctx: _Ctx, row: Card) -> dict[str, Any]:
     return card_view(live if live is not None else fallback, ctx.attempts, ctx.roots)
 
 
-def _current_card(ctx: _Ctx, unit: Optional[str], newest_build: Card) -> Optional[Card]:
-    """The assessment Card of the current limit (`keyed_card` of the newest Build's key in the one keyed snapshot,
-    archived too) when it is stamped for exactly this Repository, Workstream and Unit (`scoped_assessment`)."""
-    card = keyed_card(ctx.inp.tasks, ctx.inp.keys, assessment_idempotency_key(ctx.workstream, unit,
-                                                                               str(newest_build["id"])))
-    return scoped_assessment(card, repo=(ctx.inp.repo or {}).get("repo"), workstream=ctx.workstream, unit=unit)
+def _current_card(ctx: _Ctx, unit: Optional[str], newest_build: Card) -> tuple[Optional[Card], bool]:
+    """``(card, known)``: the guard's `current_assessment` of the newest Build (`keyed_card` of its key in the one
+    keyed snapshot, archived too, and the Trail's spawn records of that key)."""
+    key = assessment_idempotency_key(ctx.workstream, unit, str(newest_build["id"]))
+    return current_assessment(keyed_card(ctx.inp.tasks, ctx.inp.keys, key),
+                              recorded=recorded_assessments(ctx.inp.spawns, key),
+                              repo=(ctx.inp.repo or {}).get("repo"), workstream=ctx.workstream, unit=unit)
 
 
 def _after_round(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> Optional[int]:
@@ -265,15 +266,16 @@ def _amendment(ctx: _Ctx, decision: Optional[Mapping[str, Any]], unit: Optional[
     return stamped[-1] if stamped else None
 
 
-def _repeat_stop(ctx: _Ctx, unit: Optional[str], decision: Optional[Mapping[str, Any]], card: Optional[Card]
-                 ) -> tuple[bool, Optional[str]]:
+def _repeat_stop(ctx: _Ctx, unit: Optional[str], decision: Optional[Mapping[str, Any]], card: Optional[Card],
+                 known: bool, verdict: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
     """``(evidence unavailable, stop)``: the Build guard's `repeat_decision` over the same snapshot
-    (`recurrence.repeat_evidence` in the Repository's scope, the newest Build's assessment ``card``)."""
+    (`recurrence.repeat_evidence` in the Repository's scope, the newest Build's assessment ``card`` and whether it is
+    ``known``, the allowance ``verdict``)."""
     unfinished = unfinished_verify_cards(ctx.inp.tasks, unit)
     evidence = repeat_evidence(ctx.inp.tasks, ctx.inp.runs, unit=unit, scope=change_scope(ctx.inp.repo),
                                unfinished=unfinished)
-    return evidence.status == UNAVAILABLE, repeat_decision(evidence, unfinished=unfinished, decision=decision,
-                                                           current=card)
+    return evidence.status == UNAVAILABLE, repeat_decision(evidence, verdict=verdict, unfinished=unfinished,
+                                                           decision=decision, current=card, known=known)
 
 
 def _waiting(ctx: _Ctx, unit: Optional[str], builds: Sequence[Card], decision: Optional[Mapping[str, Any]],
@@ -296,7 +298,8 @@ def _waiting(ctx: _Ctx, unit: Optional[str], builds: Sequence[Card], decision: O
 def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], builds: Sequence[Card]
            ) -> tuple[Optional[str], Optional[Mapping[str, Any]], Optional[Card]]:
     """``(state, governing bound decision, current assessment Card)`` of §8.2 (``state`` ``None``: nothing served,
-    also while governing evidence cannot be read and no assessment holds the Unit: the guard would refuse)."""
+    also while governing evidence cannot be read and no assessment holds the Unit, or while the newest Build's
+    assessment is not known: the guard would refuse)."""
     inp, limit = ctx.inp, ctx.inp.max_retries
     decision = bound_decision(inp.decisions or (), repo=inp.repo, workstream=ctx.workstream, unit=unit,
                               tasks=inp.tasks, runs=inp.runs) if inp.repo is not None else None
@@ -304,10 +307,9 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
                               budget=check_unit_retry_budget(entry, limit), runs=inp.runs)
     if verdict["awaiting"] in ("none", "amendment"):
         return ("stopped" if verdict["awaiting"] == "none" else "amendment"), decision, None
-    card = _current_card(ctx, unit, builds[-1])
-    unavailable, stop = _repeat_stop(ctx, unit, decision, card)
-    stop = stop if verdict["allowed"] else None
-    if stop == UNAVAILABLE_EPISODE or unavailable and card is None:
+    card, known = _current_card(ctx, unit, builds[-1])
+    unavailable, stop = _repeat_stop(ctx, unit, decision, card, known, verdict)
+    if stop in (UNAVAILABLE_EPISODE, INCONSISTENT_EPISODE) or unavailable and card is None:
         return None, None, None
     if verdict["allowed"] and stop is None:
         return ("build_allowed" if decision is not None else None), decision, None

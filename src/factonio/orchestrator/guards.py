@@ -28,12 +28,12 @@ from ..verification.panel import (
 )
 from ..verification.findings_ledger import (
     build_findings_ledger, has_build_card, newest_round_passed, open_advisories_only, open_non_code_only,
-    render_findings_ledger, unfinished_verify_cards,
+    render_findings_ledger, unfinished_verify_cards, unit_builds,
 )
 from ..verification.recurrence import RepeatEvidence, repeat_evidence
 from ..verification.retry_assessment import (
-    PROMISE_APPROVAL_DECISION, AmendmentStamps, advisory_only_retry, assessment_idempotency_key, change_scope,
-    keyed_card, promise_approved, repeat_decision, scoped_assessment,
+    PROMISE_APPROVAL_DECISION, SPAWN_ASSESSMENT, AmendmentStamps, advisory_only_retry, assessment_idempotency_key,
+    change_scope, current_assessment, keyed_card, promise_approved, recorded_assessments, repeat_decision,
 )
 from .common import facade
 
@@ -272,16 +272,45 @@ _CARD_ID_RE = re.compile(r"[td]_[A-Za-z0-9_]{1,64}")
 
 def repeat_stop(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                 tasks: list[dict[str, Any]], runs: Mapping[str, Any], decision: Optional[Mapping[str, Any]],
-                keyed: Optional[Mapping[str, Any]]) -> tuple[RepeatEvidence, Optional[str]]:
-    """The Retry-limit guard's repeated-defect read, ``(evidence, stop)``: what the governing rounds prove
+                keyed: Optional[Mapping[str, Any]], verdict: Mapping[str, Any]
+                ) -> tuple[RepeatEvidence, Optional[str], Optional[Mapping[str, Any]]]:
+    """The Retry-limit guard's repeated-defect read, ``(evidence, stop, current)``: what the governing rounds prove
     (`recurrence.repeat_evidence` in the Repository's `recurrence.change_scope`; nothing with an unfinished Verify
-    Card, which the complete-round guard refuses) and `retry_assessment.repeat_decision` over it and the newest
-    Build's assessment (``keyed``, its key's Card in the guard's snapshot); ``stop`` ``None``: nothing stops."""
+    Card, which the complete-round guard refuses), the newest Build's `current_assessment` (``keyed``: its key's
+    Card in the guard's snapshot, with the Trail's spawn records of that key) and `retry_assessment.repeat_decision`
+    over both under the allowance ``verdict``; ``stop`` ``None``: nothing stops."""
     unfinished = unfinished_verify_cards(tasks, unit)
     evidence = repeat_evidence(linked_cards(board, tasks), runs, unit=unit, scope=change_scope(repo),
                                unfinished=unfinished)
-    current = scoped_assessment(keyed, repo=repo.get("repo"), workstream=workstream, unit=unit)
-    return evidence, repeat_decision(evidence, unfinished=unfinished, decision=decision, current=current)
+    builds = unit_builds(tasks, unit)
+    key = assessment_idempotency_key(workstream, unit, str(builds[-1]["id"])) if builds else None
+    recorded = recorded_assessments(spawn_records(workstream), key) if key and keyed is None else []
+    current, known = current_assessment(keyed, recorded=recorded, repo=repo.get("repo"), workstream=workstream,
+                                        unit=unit)
+    return evidence, repeat_decision(evidence, verdict=verdict, unfinished=unfinished, decision=decision,
+                                     current=current, known=known), current
+
+
+def spawn_records(workstream: str) -> list[dict[str, Any]]:
+    """The Workstream's assessment spawn records (`retry_assessment.SPAWN_ASSESSMENT`) in Decision Trail order;
+    `RetryStoreUnavailable` when trail.db cannot be read: an unread record is never a proven absence."""
+    try:
+        return query_decisions_in_append_order((SPAWN_ASSESSMENT,), workstream=workstream)
+    except (sqlite3.Error, OSError, ValueError):
+        raise RetryStoreUnavailable("trail.db is unreadable, so whether an assessment still awaits the owner is "
+                                    "unknown. No Build Card or assessment Card was created.") from None
+
+
+def unknown_assessment(unit: Optional[str], keyed: Optional[Mapping[str, Any]]) -> "RetryStoreUnavailable":
+    """The refusal while the newest Build's assessment is not known (`retry_assessment.current_assessment`)."""
+    cid = str((keyed or {}).get("id") or "")
+    why = (f"Card {cid if _CARD_ID_RE.fullmatch(cid) else 'that'} holds its key but is no assessment Card stamped for "
+           "this Repository, Workstream and Unit") if keyed is not None else \
+        "the Decision Trail records an assessment Card spawned under its key, but no Card holds that key"
+    return RetryStoreUnavailable(
+        f"{unit_label(unit)}: the newest Build's assessment Card cannot be read consistently: {why}, so whether an "
+        "assessment still holds this repair is unknown. No Build Card or assessment Card was created, nothing was "
+        "decided and no Retry was spent; retry once that Card reads consistently again.")
 
 
 def unavailable_evidence(unit: Optional[str], evidence: RepeatEvidence) -> "RetryStoreUnavailable":
