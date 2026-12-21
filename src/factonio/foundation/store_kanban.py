@@ -457,20 +457,28 @@ def _file_problem(path: Path) -> Optional[str]:
     return None
 
 
+_ACCESS_LOOKS = 3
+
+
 def _entry_problem(path: Path) -> tuple[Optional[str], int]:
-    """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size."""
+    """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size.
+
+    SQLite removes and recreates a sidecar between our ``lstat`` and ``access``, so a failed access is re-observed
+    from a fresh ``lstat`` at most ``_ACCESS_LOOKS`` times in all: it passes only on a regular file that is then
+    readable and writable, is absent only on ``ENOENT``, and any other outcome, including denial on every look, is
+    refused."""
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode):
-            return f"unreadable ({path.name} is {'a symlink, ' * stat.S_ISLNK(st.st_mode)}not a regular file)", 0
-        if not os.access(path, _RW):
-            os.lstat(path)  # SQLite may have removed it meanwhile: only that ENOENT is absence
-            return f"unreadable (read-only: {path.name} is not readable and writable)", 0
+        for _ in range(_ACCESS_LOOKS):
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return f"unreadable ({path.name} is {'a symlink, ' * stat.S_ISLNK(st.st_mode)}not a regular file)", 0
+            if os.access(path, _RW):
+                return None, st.st_size
     except FileNotFoundError:
         return "missing", 0
     except OSError as exc:
         return f"unreadable ({exc.strerror or exc})", 0
-    return None, st.st_size
+    return f"unreadable (read-only: {path.name} is not readable and writable)", 0
 
 
 def board_health(path: Path) -> None:
