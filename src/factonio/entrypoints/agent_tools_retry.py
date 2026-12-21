@@ -24,8 +24,10 @@ _DECISION_FIELDS = ("workstream", "assessment_card_id", "choice", "why")
 
 RECORD_RETRY_DECISION_DESCRIPTION = (
     "Record the owner's one Retry-limit decision for a Unit after its assessment Card is done: `choice` is "
-    "complete_fix, different_approach, spec_conflict or verification_problem, with the owner's `why`. Always asks the "
-    "human to approve exactly these arguments; refused in workers, with approvals off, under YOLO or unattended."
+    "complete_fix, different_approach, spec_conflict or verification_problem, with the owner's `why`. In a quick "
+    "Workstream different_approach and spec_conflict need no Specification amendment: the owner's typed `why` is the "
+    "binding direction of the next Build, never the assessment's recommendation. Always asks the human to approve "
+    "exactly these arguments; refused in workers, with approvals off, under YOLO or unattended."
 )
 RECORD_RETRY_DECISION_PARAMETERS: dict[str, Any] = {
     "type": "object",
@@ -35,7 +37,9 @@ RECORD_RETRY_DECISION_PARAMETERS: dict[str, Any] = {
         "unit": {**UNIT_SCHEMA, "description": "Unit slug; omit for the Workstream's implicit Unit."},
         "assessment_card_id": {"type": "string", "description": "The Unit's newest, done assessment Card id."},
         "choice": {"type": "string", "enum": list(OUTCOMES), "description": "The owner's choice."},
-        "why": {"type": "string", "description": "The owner's reason, recorded on the Decision Trail."},
+        "why": {"type": "string", "description": (
+            "The owner's own reason, recorded on the Decision Trail; in a quick Workstream it directs the next Build "
+            "under different_approach / spec_conflict.")},
     },
     "required": ["repo", "workstream", "assessment_card_id", "choice", "why"],
 }
@@ -52,10 +56,11 @@ def decision_key(args: Any) -> Optional[tuple[Any, ...]]:
     return (RECORD_RETRY_DECISION, str(entry["slug"]), values[0], values[1], args.get("unit"), *values[2:])
 
 
-def _approval_message(key: tuple[Any, ...]) -> str:
+def _approval_message(key: tuple[Any, ...], effect: str) -> str:
     _, slug, workstream, card_id, unit, choice, why = key
+    directs = " This why is the binding direction of the next Build; no amendment." if effect == "directed_build" else ""
     return (f"Record the owner's Retry-limit decision {choice} for {unit or 'the implicit Unit'} of Workstream "
-            f"{workstream} in {slug} on assessment Card {card_id}, why: {why!r}.")
+            f"{workstream} in {slug} on assessment Card {card_id}, why: {why!r}.{directs}")
 
 
 def _block_reason(is_worker: bool, decision: str) -> str:
@@ -66,13 +71,14 @@ def _block_reason(is_worker: bool, decision: str) -> str:
     return "needs a registered repo and non-blank workstream, assessment_card_id, choice and why (unit a string)"
 
 
-def _refusal(args: Mapping[str, Any]) -> Optional[str]:
+def _validated(args: Mapping[str, Any]) -> tuple[Optional[str], str]:
+    """``(refusal, effect)``: the recorder's refusal (``None``: it would record) and the choice's effect."""
     try:
-        validate_retry_decision(args["repo"], args["workstream"], args.get("unit"), args["assessment_card_id"],
-                                args["choice"], args["why"])
+        row = validate_retry_decision(args["repo"], args["workstream"], args.get("unit"), args["assessment_card_id"],
+                                      args["choice"], args["why"])
     except ValueError as exc:
-        return str(exc)
-    return None
+        return str(exc), ""
+    return None, str(row["effect"])
 
 
 def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool, interactive_human: bool,
@@ -87,11 +93,11 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
     if decision != "approve" or key is None:
         return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} {_block_reason(is_worker, decision)}. "
                                               f"The owner uses {OWNER_SURFACES}."}
-    refusal = _refusal(args)
+    refusal, effect = _validated(args)
     if refusal is not None:
         return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} refused, nothing was recorded: "
                                               f"{refusal}."}
-    return approve_directive(key, _approval_message(key), register)
+    return approve_directive(key, _approval_message(key, effect), register)
 
 
 def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any, ...]], bool]) -> dict[str, Any]:

@@ -92,14 +92,19 @@ def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> t
     return out, assessed
 
 
+RetryRepo = tuple[Optional[dict[str, Any]], Optional[int], Optional[str]]  # registry entry, max_retries, mode
+_NO_REPO: RetryRepo = (None, None, None)
+
+
 def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
-                      repos: dict[str, tuple[Optional[dict[str, Any]], Optional[int]]]) -> dict[str, RetryInputs]:
+                      repos: dict[str, RetryRepo]) -> dict[str, RetryInputs]:
     """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, an assessment Card,
     or more Build executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more): the very
     rows
     `guard_retry_limit` reads (every Card, archived too,
     with its body, Kanban parents and idempotency key; full runs; the Trail rows), in one batch over the lent
-    connections. ``repos``: each workstream's registered Repository entry and resolved ``max_retries``.
+    connections. ``repos``: each workstream's registered Repository entry, resolved ``max_retries`` and resolved mode
+    (the snapshot's, start evidence first; ``None``: unknown).
     ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503). A `trail.db` these reads take as absent
     (`watermark.open_trail`) serves no step and no choice: unknown evidence authorizes nothing.
 
@@ -109,7 +114,7 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
     bound, assessed = _build_executions_bound(kconn, names) if names else ({}, set())
 
     def over(name: str) -> bool:
-        limit = repos.get(name, (None, None))[1]
+        limit = repos.get(name, _NO_REPO)[1]
         return limit is None or bound.get(name, 0) > limit or name in assessed
 
     wanted = [n for n in names if rows is not None and (bool(rows[n]) or over(n))]
@@ -127,10 +132,11 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
     for name in wanted:
         mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks.get(name, [])]
         out[name] = RetryInputs(
-            repo=repos.get(name, (None, None))[0], max_retries=repos.get(name, (None, None))[1], tasks=mine,
+            repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
             receipts=[r for r in rows[name] if r["decision"] in MECHANICAL_VERIFY_DECISIONS],
-            spawns=[r for r in rows[name] if r["decision"] == SPAWN_ASSESSMENT])
+            spawns=[r for r in rows[name] if r["decision"] == SPAWN_ASSESSMENT],
+            mode=repos.get(name, _NO_REPO)[2])
     return out

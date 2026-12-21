@@ -122,7 +122,7 @@ class TestActions(unittest.TestCase):
                    "/repos/acme/harness/approve": ("confirmed", "expected_digest", "revoke"),
                    "/changes/acme/7/refresh-gate": api._REFRESH_GATE_FIELDS, "/panels/evaluate": api._PANEL_EVALUATE_FIELDS,
                    f"/v2/inbox/{ITEM}/recheck": actions.RECHECK_BLOCKER_BODY,
-                   "/retry-decision": api._v2_writes.RETRY_DECISION_FIELDS}
+                   "/retry-decision": (*api._v2_writes.RETRY_DECISION_FIELDS, *api._v2_writes.RETRY_DECISION_OPTIONAL)}
         built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM), actions.record_retry_decision_action(
             repo="acme", workstream="ws-a", unit=None, assessment_card_id="t_as", expected_run_id=4, choice="complete_fix",
             label="L", consequence="C")]
@@ -138,6 +138,13 @@ class TestActions(unittest.TestCase):
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
                 self.assertIs(act["accepts_idempotency_key"], "idempotency_key" in allowed[act["endpoint"]])
+        directed = actions.record_retry_decision_action(
+            repo="acme", workstream="ws-a", unit="u1", assessment_card_id="t_as", expected_run_id=4,
+            choice="spec_conflict", label="L", consequence="C", owner_why=True)  # quick: the owner's why directs
+        _schemas().ActionV2.model_validate(directed)
+        self.assertEqual((directed["inputs"], built[-1]["inputs"]), ([actions.text_input(
+            "why", "Why", multiline=True, max_length=actions.WHY_MAX_LENGTH)], []))
+        self.assertEqual(set(directed["pins"]) | {"why", "confirmed"}, set(allowed["/retry-decision"]))
         for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],

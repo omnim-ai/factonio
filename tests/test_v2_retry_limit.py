@@ -23,7 +23,7 @@ from factonio.projections import retry_limit as rl  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
-    REVIEW, _cards, _complete, _db, _full_fix, _rows, amendment_card, at_limit, item,
+    REVIEW, _cards, _complete, _db, _full_fix, _mode, _rows, amendment_card, at_limit, item,
 )
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
@@ -631,6 +631,81 @@ class TestNoTypedReasonAndWake(unittest.TestCase):
                 res = api.post(_pins(acts[1]))
             self.assertEqual(res.status_code, 201, res.text)
             self.assertEqual(len(_rows("retry_limit_decision")), 1)
+
+
+class TestQuickRetryDecisionApi(unittest.TestCase):
+    """A quick Workstream: only `different_approach` / `spec_conflict` serve and need the owner's typed why."""
+
+    WHY = {"name": "why", "label": "Why", "type": "multiline", "required": True, "max_length": 4000}
+
+    def _ready(self, api: _Api, tools: dict[str, Any], unit: Optional[str] = "u1") -> tuple[str, list[dict[str, Any]]]:
+        _mode("quick")
+        card_id = _assessed(tools, unit=unit)
+        _complete(card_id, {"outcome": "spec_conflict", "why": "w", "recommendation": "Use a buffer."})
+        return card_id, [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+
+    def test_quick_inbox_and_detail_serve_the_same_mixed_choices(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id, acts = self._ready(api, tools)
+            self.assertEqual([a["inputs"] for a in acts], [[], [self.WHY], [self.WHY], []])
+            self.assertEqual([a["label"] for a in acts], ["Choose one more Build", "Choose a different approach",
+                                                         "Choose a change to the request", "Choose a verification fix"])
+            for act in acts[1:3]:
+                self.assertIn("Your reason is required: it directs the next Build", act["consequence_label"])
+                self.assertNotIn("amendment first", act["consequence_label"])
+            limit = api.unit()["retry_limit"]
+            self.assertEqual((limit["label"], limit["assessment"]["outcome_label"]),
+                             ("Recommends a change to the request", "A change to the request"))
+            [item_] = api.inbox()
+            self.assertEqual((item_["actions"], item_["card_id"], item_["intervention"]["recommendation"]["option_id"]),
+                             (acts, card_id, "spec_conflict"))
+
+    def test_quick_post_needs_exactly_a_non_blank_why_and_refusals_save_and_wake_nothing(self):
+        from factonio.orchestrator import retry_wake
+
+        api, tools = _Api(), _tools()
+        with _home(), mock.patch.object(retry_wake, "wake_driving_session", return_value=False) as wake:
+            card_id, acts = self._ready(api, tools)
+            pins = _pins(acts[2])
+            for body in (pins, {**pins, "why": "  \n"}, {**pins, "why": "x" * 4001}, {**pins, "why": 5},
+                         {**pins, "why": None}, {**pins, "why": "a\x00b"}, {**pins, "why": "ok", "note": "x"}):
+                with self.subTest(body=body):
+                    res = api.post(body)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
+            self.assertIn("why is required", api.post(pins).json()["detail"]["message"])
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                self.assertEqual(api.post(pins).status_code, 403)
+            self.assertEqual((_rows("retry_limit_decision"), wake.call_count), ([], 0))
+            res = api.post({**pins, "why": "Stream each row.\nKeep the last."})
+            self.assertEqual(res.status_code, 201, res.text)
+            self.assertEqual(set(res.json()), {"ok", "decision_id", "choice", "assessment_card_id", "workstream", "unit",
+                                               "notified", "message"})
+            self.assertEqual(wake.call_args.args[0]["effect"], "directed_build")
+            self.assertEqual([r["why"] for r in _rows("retry_limit_decision")], ["Stream each row.\nKeep the last."])
+            self.assertEqual(api.post({**pins, "why": "again"}).status_code, 409)
+            self.assertEqual(wake.call_count, 1)
+            unit = api.unit()
+            limit = unit["retry_limit"]
+            self.assertEqual((limit["state"], limit["amendment"], limit["label"], limit["decision"]["why"]),
+                             ("build_allowed", None, "You chose: a change to the request", "Stream each row. Keep the last."))
+            self.assertIn("with no amendment", limit["sentence"])
+            self.assertEqual(([a for a in unit["actions"] if a["kind"] == "record_retry_decision"], api.inbox()), ([], []))
+            self.assertEqual(_cards()[card_id]["status"], "done")
+
+    def test_quick_implicit_unit_build_once_then_no_duplicate_permission(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            _, acts = self._ready(api, tools, unit=None)
+            self.assertIsNone(acts[1]["pins"]["unit"])
+            res = api.post({**_pins(acts[1]), "why": "Stream rows."})
+            self.assertEqual(res.status_code, 201, res.text)
+            self.assertEqual(api.unit()["retry_limit"]["state"], "build_allowed")
+            build = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Fix", body="Fix")
+            self.assertIs(build["ok"], True, build)
+            limit = api.unit()["retry_limit"]
+            self.assertEqual((limit["state"], limit["decision"], limit["featured"]), ("verify", None, False))
+            self.assertIn("Only a new rejection lets another Build follow it.", limit["sentence"])
 
 
 class TestOwnerSurfaces(unittest.TestCase):

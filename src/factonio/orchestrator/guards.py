@@ -32,8 +32,9 @@ from ..verification.findings_ledger import (
 )
 from ..verification.recurrence import RepeatEvidence, repeat_evidence
 from ..verification.retry_assessment import (
-    PROMISE_APPROVAL_DECISION, SPAWN_ASSESSMENT, AmendmentStamps, advisory_only_retry, assessment_idempotency_key,
-    change_scope, current_assessment, keyed_card, promise_approved, recorded_assessments, repeat_decision,
+    PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, AmendmentStamps, advisory_only_retry,
+    assessment_idempotency_key, change_scope, current_assessment, keyed_card, promise_approved, recorded_assessments,
+    repeat_decision,
 )
 from .common import facade
 
@@ -79,6 +80,11 @@ def workstream_mode(workstream: str, cards: list[dict[str, Any]], runs_by_task: 
                    None) or {}
     trail_mode = (workstream_modes_from_trail([workstream], db_path=trail_db).get(workstream) or {}).get("mode")
     return trail_mode or stamped.get("mode"), stamped.get("report_path")
+
+
+def resolved_mode(workstream: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> Optional[str]:
+    """The Workstream's resolved mode, as its closure reads it (`workstream_mode`: start evidence first)."""
+    return workstream_mode(workstream, closure_cards(tasks, runs), runs, None)[0]
 
 
 def _run_dir(workstream: str) -> Path:
@@ -289,6 +295,36 @@ def repeat_stop(workstream: str, board: Optional[str], repo: Mapping[str, Any], 
                                         unit=unit)
     return evidence, repeat_decision(evidence, verdict=verdict, unfinished=unfinished, decision=decision,
                                      current=current, known=known), current
+
+
+def repeat_reason(links: list[dict[str, Any]], payload: Mapping[str, Any],
+                  decision: Optional[Mapping[str, Any]]) -> str:
+    pairs = ", ".join(f"{link['earlier']['id']} (round {link['earlier']['round']}) again in round "
+                      f"{link['current']['round']} ({link['current']['id']})" for link in links)
+    used, limit = int(payload["retries_used"]), payload["max_retries"]
+    left = f"the owner's {decision['choice']} decision {decision['id']} still allows a Build" if decision else \
+        f"{max(limit - used, 0)} of {limit} Retries remain" if type(limit) is int else "Retry budget remains"
+    if not links:
+        return (f"the repeated-defect assessment Card {payload['assessment_task_id']} of the newest Build still stops "
+                f"the next repair, although {left}: only the owner's decision on it answers it, never a newer Verify "
+                "report or silence")
+    return (f"a repeated blocking defect stops the next repair for one read-only assessment first, although {left}: "
+            f"{pairs}")
+
+
+def repair_builds(builds: list[dict[str, Any]], runs: Mapping[str, Any], links: list[dict[str, Any]]
+                  ) -> list[tuple[str, Any]]:
+    """``(Build Card id, its runs)`` of each repair Build after the earliest linked round, oldest first."""
+    first = min(link["earlier"]["round"] for link in links)
+    return [(str(b["id"]), runs.get(b["id"])) for b in builds[first:]]
+
+
+def retry_decision_rows(workstream: str) -> list[dict[str, Any]]:
+    """The Workstream's ``retry_limit_decision`` rows in Decision Trail append order; ``ValueError`` if unreadable."""
+    try:
+        return query_decisions_in_append_order((RETRY_LIMIT_DECISION,), workstream=workstream)
+    except (sqlite3.Error, OSError, ValueError):
+        raise ValueError("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
 
 
 def spawn_records(workstream: str) -> list[dict[str, Any]]:

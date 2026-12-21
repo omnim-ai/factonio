@@ -1,5 +1,6 @@
 """Unit `retry-limit-assessment` shells split from `tests.test_retry_limit`: Define amendment spawning (Unit
-`define-amendments`) and advisory-only routing through real spawns on an isolated board."""
+`define-amendments`), advisory-only routing and the early assessment of a repeated defect (Unit
+`early-assessment`) through real spawns on an isolated board."""
 
 from __future__ import annotations
 
@@ -18,13 +19,14 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.verification import findings_ledger as fl, retry_assessment as ra  # noqa: E402
+from factonio.verification import findings_ledger as fl, recurrence as rec, retry_assessment as ra  # noqa: E402
 from tests import test_retry_limit as trl  # noqa: E402
-from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
+from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
-    ACCEPTANCE, DIAGNOSIS, LINKED, SPEC, _cards, _complete, _db, _full_fix, _rows, _spawn, _worker_tools,
-    amendment_card, at_limit, repeat_board, supersede,
+    ACCEPTANCE, DIAGNOSIS, LINK, LINKED, REOPENED, SENTINEL, SIBLING, SPEC, UNSAFE_CORRECTIONS, _alter, _cards,
+    _complete, _db, _full_fix, _rows, _spawn, _worker_tools, amendment_card, assert_safe_recurrence, at_limit,
+    prior_header, repeat_board, supersede, target_stamp,
 )
 
 
@@ -528,3 +530,408 @@ class TestUnknownEpisodeEvidence(unittest.TestCase):
                                  json.loads(recorded)["decision_id"])
                 self.assertIs(_spawn(tools)["ok"], False)
                 self.assertEqual((len(_rows("spawn_build")), len(_rows("spawn_assessment"))), (1, 1))
+
+
+class TestEarlyAssessmentFlow(unittest.TestCase):
+    """Real spawns on an isolated board: one early assessment, the owner's decision and every normal safeguard."""
+
+    def test_early_assessment_a_repeat_stops_the_next_repair_once_with_budget_left(self):
+        tools = _tools()
+        for second, owed in ((REOPENED, ["t_v1#1"]), (LINKED, ["t_v2#1"])):
+            with self.subTest(via=second["prior_findings"][0]["status"]), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                repeat_board(second)
+                before = set(_cards())
+                out = _spawn(tools)
+                limit = out["retry_limit"]
+                self.assertEqual({k: limit[k] for k in ("retries_used", "max_retries", "decision_id", "awaiting",
+                                                        "trigger")}, {"retries_used": 1, "max_retries": 3,
+                                                                      "decision_id": None, "awaiting": "assessment",
+                                                                      "trigger": "repeated_defect"})
+                self.assertIn("2 of 3 Retries remain", out["error"])
+                self.assertIn("t_v1#1 (round 1) again in round 2", out["error"])
+                self.assertEqual(set(_cards()) - before, {limit["assessment_task_id"]})
+                row = _cards()[limit["assessment_task_id"]]
+                self.assertTrue(row["title"].startswith("[assess] Repeated defect: u1"))
+                body = row["body"]
+                self.assertTrue(ra.requires_diagnosis(body))
+                self.assertEqual(ra.ledger_open_code_ids(body), owed)
+                for text in ("- Retry assessment: retries 1 of 3", rec.RECURRENCE_HEADING, f"Card `t_v1`, round 1, head "
+                             f"`{SHA1}`", f"Card `t_v2`, round 2, head `{SHA2}`", "repair Build `t_b2`",
+                             json.dumps(second["prior_findings"][0]["evidence"] if second is REOPENED
+                                        else LINK["evidence"]), "`overlooked_sibling`"):
+                    self.assertIn(text, body)
+                again = _spawn(tools)["retry_limit"]  # a replay: the same Card, nothing spent
+                self.assertEqual((again["assessment_task_id"], again["trigger"]),
+                                 (limit["assessment_task_id"], "repeated_defect"))
+                self.assertEqual(set(_cards()) - before, {limit["assessment_task_id"]})
+                [spawned] = _rows("spawn_assessment")
+                self.assertEqual((spawned["evidence"]["trigger"], spawned["evidence"]["repeats"][0]["earlier"]),
+                                 ("repeated_defect", "t_v1#1"))
+                self.assertEqual(_rows("spawn_build"), [])
+
+    def test_early_assessment_needs_a_diagnosis_and_the_owners_decision_answers_only_its_episode(self):
+        from factonio.entrypoints.agent_tools import make_pre_tool_call_hook
+
+        tools, owner = _tools(), trl.TestOwnerDecision()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            repeat_board(REOPENED)
+            assess_id = _spawn(tools)["retry_limit"]["assessment_task_id"]
+            full = {**_full_fix(assess_id), **DIAGNOSIS}
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": assess_id}):
+                hook = make_pre_tool_call_hook(None)
+                out = hook(tool_name="kanban_complete", args={"metadata": _full_fix(assess_id)})
+                self.assertIn("metadata.diagnosis must be one of", out["message"])
+                self.assertIsNone(hook(tool_name="kanban_complete", args={"metadata": full}))
+            _complete(assess_id, full)
+            self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "owner_decision")  # silence grants nothing
+            self.assertEqual(owner._decide(assess_id, "complete_fix", "--confirm")[0], 0)
+            fixed = _spawn(tools)
+            self.assertIs(fixed["ok"], True, fixed)
+            self.assertIn(ra.FIX_INVENTORY_HEADING, _cards()[fixed["task_id"]]["body"])
+            _complete(fixed["task_id"], {"pr_number": 7, "repo": REPO, "head_sha": "3" * 40})
+            verify = {**card("t_v3", "code", 0, header=prior_header(linkable=None)), "created_at": 4_000_000_000,
+                      "parents": (fixed["task_id"],)}
+            _seed([verify], {"t_v3": [run(head_sha="3" * 40, **REOPENED)]})
+            again = _spawn(tools)  # the spent choice cannot pass the next stop: the normal limit path, once
+            self.assertEqual((again["retry_limit"]["trigger"], again["retry_limit"]["awaiting"]),
+                             ("retry_limit", "assessment"))
+            self.assertNotEqual(again["retry_limit"]["assessment_task_id"], assess_id)
+            self.assertFalse(ra.requires_diagnosis(_cards()[again["retry_limit"]["assessment_task_id"]]["body"]))
+            self.assertEqual(sorted(r["evidence"]["trigger"] for r in _rows("spawn_assessment")),
+                             ["repeated_defect", "retry_limit"])
+
+    def test_early_assessment_an_amended_approach_answers_its_episode_and_a_cap_is_assessed_once(self):
+        tools, owner = _tools(), trl.TestOwnerDecision()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            repeat_board(REOPENED)
+            assess_id = _spawn(tools)["retry_limit"]["assessment_task_id"]
+            _complete(assess_id, {"outcome": "different_approach", "why": "w", "recommendation": "r", **DIAGNOSIS})
+            decision_id = json.loads(owner._decide(assess_id, "different_approach", "--confirm")[1])["decision_id"]
+            self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "amendment")
+            _seed([amendment_card(decision_id, "approach", status="done")], {})
+            first = _spawn(tools)
+            self.assertIs(first["ok"], True, first)
+            self.assertEqual(ra.parse_retry_decision_stamp(_cards()[first["task_id"]]["body"]), decision_id)
+            self.assertEqual(len(_rows("spawn_assessment")), 1)
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)  # a repeat at the cap: the normal path, one Card, replay-safe
+            repeat_board(REOPENED)
+            first_out, second_out = _spawn(tools)["retry_limit"], _spawn(tools)["retry_limit"]
+            self.assertEqual((first_out["trigger"], first_out["assessment_task_id"]),
+                             ("retry_limit", second_out["assessment_task_id"]))
+            self.assertEqual(len(_rows("spawn_assessment")), 1)
+
+    def test_early_assessment_a_foreign_or_stale_report_keeps_normal_routing_in_every_lane_and_link(self):
+        tools = _tools()
+        cases = {"control": ((7, 7), None, 1), "local control": ((None, None), None, 1),
+                 "a foreign current PR": ((7, 7), (target_stamp(7, SHA1, 0), target_stamp(8, SHA2, 1)), 0),
+                 "a stale earlier head": ((7, 7), (target_stamp(7, SHA3, 0), target_stamp(7, SHA2, 1)), 0),
+                 "a stale current local head": ((None, None), (target_stamp(None, SHA1, 0),
+                                                               target_stamp(None, SHA3, 1)), 0)}
+        for lane, second, (name, (prs, stamps, stops)) in itertools.product(
+                ("code", "behavior"), (REOPENED, LINKED), cases.items()):
+            with self.subTest(lane=lane, via=second["prior_findings"][0]["status"], case=name), \
+                    isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                repeat_board(second, lane=lane, prs=prs, verified=stamps)
+                out = _spawn(tools)
+                self.assertEqual((out.get("retry_limit") or {}).get("trigger"), "repeated_defect" if stops else None)
+                self.assertEqual((len(_rows("spawn_assessment")), len(_rows("spawn_build"))), (stops, 1 - stops))
+
+    def test_early_assessment_an_unfinished_round_or_conflicting_identity_keeps_normal_routing(self):
+        tools, url = _tools(), f"https://github.com/{REPO}/pull/"
+        cases: dict[str, tuple[Optional[str], dict[str, Any], int]] = {
+            "control": (None, {}, 1), "an earlier Build archived after completing": ("t_b1", {"status": "archived"}, 1),
+            "a cancelled earlier Build": ("t_b1", {"status": "cancelled"}, 0),
+            "a blocked earlier Build": ("t_b1", {"status": "blocked"}, 0),
+            "a current Build archived mid-run": ("t_b2", {"status": "archived", "outcome": "reclaimed"}, 0),
+            "a current report naming two PRs": ("t_v2", {"published_pr": url + "7", "repo": REPO, "pr_number": 8}, 0),
+            "an earlier report with two PR URLs": ("t_v1", {"published_pr": url + "7", "pr_url": url + "8"}, 0),
+            "a current Build run naming two PRs": ("t_b2", {"published_pr": url + "8"}, 0)}
+        for lane, second, (name, (card_id, change, stops)) in itertools.product(
+                ("code", "behavior"), (REOPENED, LINKED), cases.items()):
+            with self.subTest(lane=lane, via=second["prior_findings"][0]["status"], case=name), \
+                    isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                repeat_board(second, lane=lane)
+                if card_id is not None:
+                    _alter(card_id, **change)
+                out = _spawn(tools)
+                self.assertEqual((out.get("retry_limit") or {}).get("trigger"), "repeated_defect" if stops else None)
+                self.assertEqual((len(_rows("spawn_assessment")), len(_rows("spawn_build"))), (stops, 1 - stops))
+
+    def test_early_assessment_an_interrupted_report_or_conflicting_local_target_keeps_normal_routing(self):
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        local = (None, None)
+        cases: dict[str, tuple[tuple[Any, Any], list[tuple[str, dict[str, Any]]], int]] = {
+            "control": ((7, 7), [], 1), "local control": (local, [], 1),
+            "an archived earlier Verify that completed": (local, [("t_v1", {"status": "archived"})], 1),
+            "an archived earlier report run reclaimed": ((7, 7), [("t_v1", {"status": "archived",
+                                                                            "outcome": "reclaimed"})], 0),
+            "a current report run cancelled": (local, [("t_v2", {"outcome": "cancelled"})], 0),
+            "a current local report of another repository": (local, [("t_v2", {"repo": "other/repo"})], 0),
+            "an earlier local Build completing on another head": (local, [("t_b1", {"head_sha": SHA3})], 0),
+            "mixed: a reclaimed current report and a foreign earlier Build": (
+                (7, 7), [("t_v2", {"status": "archived", "outcome": "reclaimed"}), ("t_b1", {"repo": "other/repo"})], 0)}
+        for lane, second, (name, (prs, edits, stops)) in itertools.product(
+                ("code", "behavior"), (REOPENED, LINKED), cases.items()):
+            with self.subTest(lane=lane, via=second["prior_findings"][0]["status"], case=name), \
+                    isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                repeat_board(second, lane=lane, prs=prs)
+                for card_id, change in edits:
+                    _alter(card_id, **change)
+                out = _spawn(tools)
+                self.assertEqual((out.get("retry_limit") or {}).get("trigger"), "repeated_defect" if stops else None)
+                self.assertEqual((len(_rows("spawn_assessment")), len(_rows("spawn_build"))), (stops, 1 - stops))
+                self.assertEqual((api.unit()["retry_limit"] or {}).get("state"), "assessment" if stops else None)
+
+    def test_early_assessment_an_archived_completed_newest_build_is_assessed_not_left_awaiting_verify(self):
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        for limit, trigger in ((3, ra.REPEATED_DEFECT), (1, ra.RETRY_LIMIT)):
+            with self.subTest(max_retries=limit), isolated_hermes_home() as home:
+                _register(home, max_retries=limit)
+                repeat_board(REOPENED)
+                _alter("t_b2", status="archived")  # its Verify round already completed
+                first, again = _spawn(tools)["retry_limit"], _spawn(tools)["retry_limit"]
+                self.assertEqual((first["trigger"], first["awaiting"]), (trigger, "assessment"))
+                self.assertEqual(again, first)  # a replay: the same Card, nothing spent
+                self.assertEqual(ra.requires_diagnosis(_cards()[first["assessment_task_id"]]["body"]),
+                                 trigger == ra.REPEATED_DEFECT)
+                self.assertEqual((len(_rows("spawn_assessment")), _rows("spawn_build")), (1, []))
+                self.assertEqual(api.unit()["retry_limit"]["state"], "assessment")
+        with isolated_hermes_home() as home:  # archived before its round completed: no repeat, the normal budget
+            _register(home, max_retries=3)
+            repeat_board(REOPENED)
+            _alter("t_b2", status="archived", outcome="reclaimed")
+            out = _spawn(tools)
+            self.assertIs(out["ok"], True, out)
+            self.assertEqual((len(_rows("spawn_build")), _rows("spawn_assessment")), (1, []))
+
+    def test_early_assessment_a_reused_card_keeps_its_trigger_and_diagnosis_when_the_limit_changes(self):
+        from factonio.entrypoints.agent_tools import make_pre_tool_call_hook
+        from factonio.projections import retry_limit as rl
+        from factonio.repos import update_repo
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        for first, then, trigger, says in ((1, 3, ra.RETRY_LIMIT, "Retry-limit assessment Card"),
+                                           (3, 1, ra.REPEATED_DEFECT, "repeated-defect assessment Card")):
+            with self.subTest(first=first, then=then), isolated_hermes_home() as home:
+                _register(home, max_retries=first)
+                repeat_board(REOPENED)
+                created = _spawn(tools)["retry_limit"]
+                card_id = created["assessment_task_id"]
+                self.assertEqual(created["trigger"], trigger)
+                update_repo(REPO, max_retries=then)
+                out = _spawn(tools)
+                again = out["retry_limit"]
+                self.assertEqual((again["assessment_task_id"], again["trigger"], again["max_retries"]),
+                                 (card_id, trigger, then))
+                self.assertIn(f"{says} {card_id}, created before, answers it", out["error"])
+                self.assertEqual(len(_rows("spawn_assessment")), 1)
+                self.assertEqual(ra.requires_diagnosis(_cards()[card_id]["body"]), trigger == ra.REPEATED_DEFECT)
+                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id}):
+                    gate = make_pre_tool_call_hook(None)(tool_name="kanban_complete",
+                                                         args={"metadata": _full_fix(card_id)})
+                self.assertEqual(gate is not None and "metadata.diagnosis" in gate["message"],
+                                 trigger == ra.REPEATED_DEFECT)
+                _complete(card_id, {**_full_fix(card_id), **DIAGNOSIS})
+                [item_] = api.inbox()
+                self.assertEqual(item_["intervention"]["headline"],
+                                 rl.REPEAT_HEADLINE if trigger == ra.REPEATED_DEFECT else rl.HEADLINE)
+                self.assertEqual(_spawn(tools)["retry_limit"]["trigger"], trigger)
+
+    def test_early_assessment_card_shows_only_safe_correction_evidence(self):
+        for listing in ([SENTINEL], None):
+            with self.subTest(listing=listing), isolated_hermes_home() as home, mock.patch(
+                    "factonio.orchestrator.retry_limit.restricted_scenario_names", return_value=listing):
+                _register(home, max_retries=3)
+                repeat_board(REOPENED, corrections=UNSAFE_CORRECTIONS)
+                limit = _spawn(_tools())["retry_limit"]
+                body = _cards()[limit["assessment_task_id"]]["body"]
+                assert_safe_recurrence(self, body.split(f"\n{rec.RECURRENCE_HEADING}\n", 1)[1], listing)
+                headings = [line for line in body.splitlines() if line.startswith("## ")]
+                self.assertEqual(headings.count("## Assessment"), 1)
+
+    def test_early_assessment_unrelated_or_unfinished_rounds_keep_normal_routing(self):
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            repeat_board({**LINKED, "findings": [dict(SIBLING)]})  # the same wording, no evidenced link
+            out = _spawn(tools)
+            self.assertIs(out["ok"], True, out)
+            self.assertEqual((len(_rows("spawn_build")), _rows("spawn_assessment")), (1, []))
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            repeat_board(REOPENED)
+            _seed([{**card("t_v2b", "code", 4, status="running"), "parents": ("t_b2",)}], {})
+            out = _spawn(tools)
+            self.assertNotIn("retry_limit", out)
+            self.assertIn("still unfinished", out["error"])
+            self.assertEqual((_rows("spawn_build"), _rows("spawn_assessment")), ([], []))
+
+    def test_early_assessment_the_served_step_and_inbox_show_the_repeat_and_the_owner_path(self):
+        from factonio.projections import retry_limit as rl
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            repeat_board(REOPENED)
+            self.assertIsNone(api.unit()["retry_limit"])  # served from the refused request that spawns its Card
+            assess_id = _spawn(tools)["retry_limit"]["assessment_task_id"]
+            self.assertEqual(api.unit()["retry_limit"]["state"], "assessment")
+            _complete(assess_id, {**_full_fix(assess_id), **DIAGNOSIS})
+            unit = api.unit()
+            self.assertEqual(unit["retry_limit"]["state"], "owner_decision")
+            self.assertEqual(len([a for a in unit["actions"] if a["kind"] == "record_retry_decision"]), 4)
+            [item_] = api.inbox()
+            brief = item_["intervention"]
+            self.assertEqual(brief["headline"], rl.REPEAT_HEADLINE)
+            self.assertEqual(brief["why"], "Round 2 was rejected after 1 Retries; a repeated blocking defect stopped "
+                                           "the next repair before the Retry limit of 3 Retries.")
+
+
+    def test_early_assessment_a_pending_episode_outlives_superseding_reports_until_its_owners_decision(self):
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        cases = itertools.product(("code", "behavior"), (REOPENED, LINKED), ((7, 7), (None, None)), (False, True))
+        for n, (lane, second, prs, done) in enumerate(cases):
+            how = ("statuses", "related_prior")[n % 2]
+            with self.subTest(lane=lane, via=second["prior_findings"][0]["status"], local=prs[0] is None, done=done,
+                              how=how), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                repeat_board(second, lane=lane, prs=prs)
+                first = _spawn(tools)["retry_limit"]
+                aid, awaiting = first["assessment_task_id"], "owner_decision" if done else "assessment"
+                if done:
+                    _complete(aid, {**_full_fix(aid), **DIAGNOSIS})
+                for where in ("rerun", "card"):  # a rerun of the rejecting Card, then a replacement Card
+                    supersede(lane, prs, how, where)
+                    self.assertEqual((api.unit()["retry_limit"] or {}).get("state"), awaiting, where)
+                    out = _spawn(tools)
+                    self.assertEqual(out["retry_limit"], {**first, "awaiting": awaiting}, where)
+                    self.assertIn(f"assessment Card {aid} of the newest Build still stops the next repair, although "
+                                  "2 of 3 Retries remain", out["error"])  # no fresh link: held by its episode alone
+                self.assertEqual((len(_rows("spawn_assessment")), _rows("spawn_build"), _rows("retry_limit_decision")),
+                                 (1, [], []))
+                self.assertEqual([t["status"] for t in _cards().values() if t["title"].startswith("[assess]")],
+                                 ["done" if done else "ready"])
+
+    def test_early_assessment_a_pending_episode_grants_one_build_only_to_its_matching_owner_decision(self):
+        from factonio.repos import update_repo
+
+        tools, owner = _tools(), trl.TestOwnerDecision()
+        for lane, prs in itertools.product(("code", "behavior"), ((7, 7), (None, None))):
+            with self.subTest(lane=lane, local=prs[0] is None), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                repeat_board(LINKED, lane=lane, prs=prs)
+                aid = _spawn(tools)["retry_limit"]["assessment_task_id"]
+                _complete(aid, {**_full_fix(aid), **DIAGNOSIS})
+                supersede(lane, prs, "related_prior", "rerun")
+                update_repo(REPO, max_retries=1)  # a collision with the normal cap: the same Card, nothing new
+                capped = _spawn(tools)["retry_limit"]
+                self.assertEqual((capped["assessment_task_id"], capped["trigger"], capped["awaiting"]),
+                                 (aid, ra.REPEATED_DEFECT, "owner_decision"))
+                update_repo(REPO, max_retries=3)
+                stale = trl._earlier_episode_decision(aid)  # governs, and would allow a Build, but answers another Card
+                held = _spawn(tools)
+                self.assertEqual((held["retry_limit"]["awaiting"], held["retry_limit"]["decision_id"]),
+                                 ("owner_decision", stale))
+                self.assertEqual((_rows("spawn_build"), len(_rows("spawn_assessment"))), ([], 1))
+                code, recorded = owner._decide(aid, "complete_fix", "--confirm")
+                self.assertEqual(code, 0, recorded)
+                built = _spawn(tools)
+                self.assertIs(built["ok"], True, built)
+                self.assertEqual(ra.parse_retry_decision_stamp(_cards()[built["task_id"]]["body"]),
+                                 json.loads(recorded)["decision_id"])
+                self.assertIs(_spawn(tools)["ok"], False)  # one-use: the answer is spent
+                self.assertEqual((len(_rows("spawn_build")), len(_rows("spawn_assessment"))), (1, 1))
+
+
+class TestQuickDirectedRepeat(unittest.TestCase):
+    """A repeated-defect assessment answered by a quick Workstream's owner direction (#695): the direction grants
+    the first Build without an amendment, only in `quick`, and never bypasses a later hold."""
+
+    REASON = "Escape every joined path through the one shared helper."
+
+    def _directed(self, tools: dict[str, Any], mode: Optional[str]) -> tuple[str, dict[str, Any]]:
+        if mode is not None:
+            trl._mode(mode)
+        repeat_board(REOPENED)
+        aid = _spawn(tools)["retry_limit"]["assessment_task_id"]
+        _complete(aid, {"outcome": "different_approach", "why": "w", "recommendation": "Use a buffer", **DIAGNOSIS})
+        code, out = _run_cli("retry-decision", REPO, "--workstream", WS, "--unit", "u1", "--assessment", aid,
+                             "--choice", "different_approach", "--why", self.REASON, "--confirm", "--json")
+        self.assertEqual(code, 0, out)
+        return aid, json.loads(out)
+
+    def test_only_a_quick_owner_direction_starts_the_repair_without_an_amendment(self):
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        for mode in ("quick", "feature", None):
+            with self.subTest(mode=mode), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                _, decided = self._directed(tools, mode)
+                before = set(_cards())
+                if mode != "quick":  # a Specification mode or no start evidence: the amendment still governs
+                    self.assertEqual(decided["effect"], "amendment")
+                    out = _spawn(tools)
+                    self.assertEqual((out["ok"], out["retry_limit"]["awaiting"]), (False, "amendment"), out)
+                    self.assertEqual((set(_cards()), _rows("spawn_build")), (before, []))
+                    self.assertEqual(api.unit()["retry_limit"]["state"], "amendment")
+                    continue
+                self.assertEqual(decided["effect"], "directed_build")
+                self.assertEqual(api.unit()["retry_limit"]["state"], "build_allowed")
+                first = _spawn(tools, idempotency_key="quick-repeat-1")
+                self.assertIs(first["ok"], True, first)
+                self.assertEqual(_spawn(tools, idempotency_key="quick-repeat-1")["task_id"], first["task_id"])
+                body = _cards()[first["task_id"]]["body"]
+                self.assertEqual(ra.parse_retry_decision_stamp(body), decided["decision_id"])
+                self.assertIn(f"Owner's direction: {self.REASON}", body.split(ra.OWNER_DIRECTION_HEADING, 1)[1])
+                waiting = _spawn(tools)  # a second Build needs a new rejection of the directed one
+                self.assertEqual((waiting["ok"], waiting["retry_limit"]["awaiting"]), (False, "verify"), waiting)
+                self.assertIn("needs a new Verify rejection", waiting["error"])
+                self.assertEqual(api.unit()["retry_limit"]["state"], "verify")
+                self.assertEqual(set(_cards()) - before, {first["task_id"]})
+                self.assertEqual(({r["card_id"] for r in _rows("spawn_build")}, len(_rows("spawn_assessment")),
+                                  _rows("spawn_amendment")), ({first["task_id"]}, 1, []))  # a replay creates none
+
+    def test_a_new_repeat_under_a_directed_decision_holds_through_an_unfinished_reverify(self):
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            aid, decided = self._directed(tools, "quick")
+            build_id = _spawn(tools)["task_id"]
+            _complete(build_id, {"pr_number": 7, "repo": REPO, "head_sha": SHA3})
+            header = target_stamp(7, SHA3, 2) + prior_header()
+            _seed([{**card("t_v3", "code", 0, header=header), "created_at": 4_000_000_000, "parents": (build_id,)}],
+                  {"t_v3": [run(head_sha=SHA3, **REOPENED)]})
+            again = _spawn(tools)["retry_limit"]  # the direction does not answer a new repeat: a new assessment
+            self.assertEqual((again["trigger"], again["awaiting"], again["decision_id"]),
+                             (ra.REPEATED_DEFECT, "assessment", decided["decision_id"]))
+            held_id = again["assessment_task_id"]
+            self.assertNotEqual(held_id, aid)
+            _seed([{**card("t_v3n", "code", 1, status="running", header=header), "created_at": 4_000_000_100,
+                    "parents": (build_id,)}], {})
+            for _ in range(2):  # an unfinished re-verify neither hides the hold nor spends anything
+                self.assertEqual(api.unit()["retry_limit"]["state"], "assessment")
+                held = _spawn(tools)
+                self.assertEqual(held["retry_limit"]["assessment_task_id"], held_id, held)
+                self.assertEqual((held["retry_limit"]["trigger"], held["retry_limit"]["awaiting"]),
+                                 (ra.REPEATED_DEFECT, "assessment"))
+                self.assertNotIn("needs a new Verify rejection", held["error"])
+            self.assertEqual(({r["card_id"] for r in _rows("spawn_build")}, len(_rows("spawn_assessment")),
+                              len(_rows("retry_limit_decision"))), ({build_id}, 2, 1))

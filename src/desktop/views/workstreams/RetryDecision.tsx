@@ -6,7 +6,8 @@
 // the Unit's served assessment Card, its choices, and the inbox item only while it names that same Card and agrees on
 // which choices are available. Drafts, the in-flight lock and a recorded decision are kept per assessment Card for this
 // plugin context, so a refresh, a remount or the inbox arriving late neither erases a draft, revives a choice no longer
-// served nor posts twice. No reason is typed: the server records the assessment's recommendation as the why. A POST
+// served nor posts twice. A choice types a reason only where its served action asks for one (its `why` input); for any
+// other the server records the assessment's recommendation as the why. A POST
 // whose answer leaves it unknown whether it recorded (no HTTP answer, 405, 5xx) locks every choice of that Card until
 // one direct read of the Workstream (`GET /v2/workstreams/{workstream}`) answers; a cache refresh is never that
 // evidence. The server revalidates every POST: placement and availability here are never authorization.
@@ -102,8 +103,8 @@ export function retrySnapshot(unit: UnitDetailV2, item: InboxItemV2 | undefined)
   return { card, run, scope: `${card}@${run}`, workstream: pinText(pins, 'workstream'), unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended }
 }
 
-/** One assessment Card's drafts: the open choice (its action id) and, for an older server that still serves a `why`
- * input, each choice's typed text. */
+/** One assessment Card's drafts: the open choice (its action id) and each choice's typed text (only a choice whose
+ * served action has an input takes one). */
 interface Draft { readonly open: string | null; readonly text: Readonly<Record<string, string>> }
 const EMPTY: Draft = { open: null, text: {} }
 const drafts = new WeakMap<object, Map<string, Draft>>()
@@ -138,8 +139,8 @@ interface FormProps { a: ActionV2; text: string; busy: boolean; error: string | 
 
 type Focusable = HTMLButtonElement & HTMLInputElement & HTMLTextAreaElement
 
-/** A pressed choice: the shipped confirm form in place of its row; Escape or Cancel restores the row. A current server
- * serves no input (no reason to type: focus lands on Confirm); an older one still serves its `why` field. */
+/** A pressed choice: the shipped confirm form in place of its row; Escape or Cancel restores the row. A choice served
+ * without an input has no reason to type (focus lands on Confirm); one served with its `why` input shows that field. */
 function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }: FormProps) {
   const ref = useFocusWhen<Focusable>(focus)
   const input = a.inputs[0]
@@ -349,17 +350,23 @@ export function RetryChoices({ ctx, snap }: { ctx: PluginContext; snap: RetrySna
   return <div className="fc2-ra-decide" data-part="choices" data-held={note === null && !s.unchecked ? undefined : 'true'}>
     {note === null ? null : <p key="n" className="fc2-note" role="status" data-part="held">{note}</p>}
     {awaiting ? null : choices.map(row)}
-    <ChoicesFooter key="f" s={s} awaiting={awaiting} typed={choices.some(a => a.inputs.length > 0)} />
+    <ChoicesFooter key="f" s={s} awaiting={awaiting} typed={choices.filter(a => a.inputs.length > 0).length} of={choices.length} />
   </div>
 }
 
+export const ALL_TYPED = 'Each choice asks for your reason and a confirmation before anything is recorded.'
+export const NONE_TYPED = 'Each choice asks for a confirmation before anything is recorded. The Retry assessment\u2019s recommendation is recorded as the reason.'
+export const MIXED_TYPED = 'Each choice asks for a confirmation before anything is recorded. A choice that asks for your reason records it; any other records the Retry assessment\u2019s recommendation as the reason.'
+
+/** The guidance line for `typed` of `of` served choices asking for a reason (the served inputs decide, never a mode). */
+export const footerText = (typed: number, of: number): string => (typed === 0 ? NONE_TYPED : typed === of ? ALL_TYPED : MIXED_TYPED)
+
 /** Under the choices: the kept refusal, `Refresh` while a read has not answered, and the guidance line. */
-function ChoicesFooter({ s, awaiting, typed }: { s: ReturnType<typeof useSubmit>; awaiting: boolean; typed: boolean }) {
+function ChoicesFooter({ s, awaiting, typed, of }: { s: ReturnType<typeof useSubmit>; awaiting: boolean; typed: number; of: number }) {
   return [
     s.error === null ? null : <p key="e" className="fc2-err" role="alert">{s.error}</p>,
     s.unchecked ? <button key="r" type="button" className="fc2-btn" data-action="recheck" disabled={s.busy} aria-busy={s.busy ? 'true' : 'false'} onClick={() => { void s.recheck() }}>{'Refresh'}</button> : null,
-    awaiting ? null : <p key="h" className="fc2-help" data-part="effect">{typed ? 'Each choice asks for your reason and a confirmation before anything is recorded.'
-      : 'Each choice asks for a confirmation before anything is recorded. The Retry assessment\u2019s recommendation is recorded as the reason.'}</p>,
+    awaiting ? null : <p key="h" className="fc2-help" data-part="effect">{footerText(typed, of)}</p>,
   ]
 }
 
