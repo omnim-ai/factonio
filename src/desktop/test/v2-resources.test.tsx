@@ -83,9 +83,10 @@ async function saveResources(m: { render: () => unknown }): Promise<unknown> {
 }
 const saved = { ok: true, resources: RESOURCES, confirm: null }
 const NO_BUSY: ResourcesConfirmV2 = { affected: [] }
-/** The server: a `confirmed: false` preview answers `confirm` (no busy slots by default), a write answers `written`. */
-const server = (confirm: ResourcesConfirmV2 = NO_BUSY, written: unknown = saved): RestHandler => (_path, opts) =>
-  (opts?.body as { confirmed?: boolean } | undefined)?.confirmed === false ? { ok: false, resources: RESOURCES, confirm } : written
+/** The server: a `confirmed: false` preview answers `confirm` (no busy slots by default) over its unchanged list
+ * (`listed`), a write answers `written`. */
+const server = (confirm: ResourcesConfirmV2 = NO_BUSY, written: unknown = saved, listed = RESOURCES): RestHandler => (_path, opts) =>
+  (opts?.body as { confirmed?: boolean } | undefined)?.confirmed === false ? { ok: false, resources: listed, confirm } : written
 /** Only the writes (`confirmed: true`) of a REST log, previews dropped. */
 const writes = (m: Mounted) => restLog(m).filter(r => (r.body as { confirmed?: boolean } | null)?.confirmed !== false)
 
@@ -205,7 +206,7 @@ describe('Shared resources (owner capacity)', () => {
   test('a save the server finds removing slots in use confirms they drain, and only the server decides which', async () => {
     const busy = { ...RESOURCES, items: [{ name: 'port', slots: ['10001', '10002', '10003'], in_use: 2, queued: 0, busy: ['10001', '10003'], retiring: [], configured: true }] }
     const confirm: ResourcesConfirmV2 = { affected: [{ name: 'port', labels: ['10003'] }] }
-    const m = openResources(server(confirm, { ok: true, resources: busy, confirm: null }), busy)
+    const m = openResources(server(confirm, { ok: true, resources: busy, confirm: null }, busy), busy)
     edit(m, 'port')
     let tree = press(m, 'fewer-slots')
     expect(find(resForm(tree), byAttr('data-removed-busy', 'port 10003'))).toBeNull()  // nothing inferred client-side
@@ -302,7 +303,7 @@ describe('Shared resources (owner capacity)', () => {
 
   test('a removed resource still draining is shown but never editable or resubmitted with another edit', async () => {
     const draining = { ...RESOURCES, items: [RESOURCES.items[0]!, { name: 'port', slots: [], in_use: 1, queued: 0, busy: ['4107'], retiring: ['4107'], configured: false }] }
-    const m = openResources(server(NO_BUSY, { ...saved, resources: draining }), draining)
+    const m = openResources(server(NO_BUSY, { ...saved, resources: draining }, draining), draining)
     let tree = m.render()
     const port = get(resSection(tree), byAttr('data-resource', 'port'))
     expect([normText(port), find(port, byAttr('aria-label', 'Edit port'))]).toEqual(['port 4107 Removed · 1 removed slot finishing', null])
@@ -321,7 +322,7 @@ describe('Shared resources (owner capacity)', () => {
   test('editing one resource resubmits every other resource and slot label exactly as served', async () => {
     const longest = 'a'.repeat(64)
     const exact = { ...RESOURCES, items: [RESOURCES.items[0]!, { name: 'Port_9', slots: [longest, 'x.y_z:9-1', '0'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true }] }
-    const m = openResources(server(NO_BUSY, { ...saved, resources: exact }), exact)
+    const m = openResources(server(NO_BUSY, { ...saved, resources: exact }, exact), exact)
     edit(m, 'browser')
     press(m, 'more-slots')
     await saveResources(m)
@@ -347,6 +348,97 @@ describe('Shared resources (owner capacity)', () => {
     expect([resInput(tree, 'name').props['value'], find(resForm(tree), byAttr('data-removed-busy', 'browser 0'))]).toEqual(['ports', null])
     expect(writes(m)).toEqual([])  // the superseded preview is never committed
     expect(get(tree, byAttr('aria-label', 'Edit browser')).props['disabled']).toBe(false)
+  })
+
+  // A replacement is committed only over the reading it was previewed from (busy reduction, busy removal, no busy slot).
+  const STORE_DOWN = { ...RESOURCES, items: [], error: 'Live slot use is unavailable: resources.db is unreadable: DatabaseError' }
+  const WIDE = { ...RESOURCES, items: [{ ...RESOURCES.items[0]!, slots: ['0', '1'], in_use: 2, busy: ['0', '1'] }, RESOURCES.items[1]!] }
+  const OTHER_TAB = { ...WIDE, items: [...WIDE.items, { name: 'gpu', slots: ['0'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true }] }
+  const DRAINS: ResourcesConfirmV2 = { affected: [{ name: 'browser', labels: ['1'] }] }
+  const EDITS = {
+    reduction: { start: (m: Mounted) => { edit(m, 'browser'); press(m, 'fewer-slots'); void (resForm(m.render()).props['onSubmit'] as (e: unknown) => void)(makeEvent()) }, kept: { browser: ['0'] } },
+    removal: { start: (m: Mounted) => { edit(m, 'browser'); press(m, 'remove-resource'); press(m, 'confirm-remove') }, kept: {} },
+  }
+  const PORT = { port: ['10001', '10002'] }
+  const committed = (m: Mounted) => writes(m).map(r => (r.body as { resources: unknown }).resources)
+  const show = (m: Mounted, resources: PolicyResponse['resources']) => { answer({ policy: ok({ ...POLICY, resources }) }); m.render(); return m.render() }
+  const finishBtn = (tree: unknown) => find(resForm(tree), byAttr('data-action', 'busy-finish'))
+  const invoke = (node: HostNode) => (node.props['onClick'] as () => void)()  // the handler itself, past `disabled`
+
+  for (const [kind, { start, kept }] of Object.entries(EDITS)) {
+    test(`a busy ${kind} confirmation never commits over an unreadable or changed list; a fresh preview after recovery saves once`, async () => {
+      let listed = WIDE
+      const m = openResources((path, opts) => server(DRAINS, saved, listed)(path, opts), WIDE)
+      start(m)
+      let tree = await settle(m)
+      const healthy = must(finishBtn(tree)).node
+      expect(healthy.props['disabled']).toBe(false)
+      tree = show(m, STORE_DOWN)
+      const down = must(finishBtn(tree)).node
+      expect([down.props['disabled'], normText(resForm(tree)).includes('Saving is off until the resource list loads')]).toEqual([true, true])
+      expect(find(resSection(tree), byAttr('data-resource', 'port'))).not.toBeNull()  // the last good rows and the draft stay
+      expect(resInput(tree, 'name').props['value']).toBe('browser')
+      for (const node of [healthy, down]) invoke(node)
+      tree = await settle(m)
+      expect(committed(m)).toEqual([])
+      listed = OTHER_TAB
+      tree = show(m, OTHER_TAB)  // recovered, with another tab's resource: the old confirmation is gone, the draft is not
+      expect([finishBtn(tree), resInput(tree, 'name').props['value'], normText(must(find(resForm(tree), byAttr('role', 'alert'))).node)]).toEqual([null, 'browser', 'The resource list changed since this edit was checked. Review it, then save again.'])
+      for (const node of [healthy, down]) invoke(node)
+      await settle(m)
+      expect(committed(m)).toEqual([])
+      if (kind === 'removal') { press(m, 'remove-resource'); press(m, 'confirm-remove') } else await saveResources(m)
+      await settle(m)
+      press(m, 'busy-finish')
+      await settle(m)
+      expect(committed(m)).toEqual([{ ...PORT, gpu: ['0'], ...kept }])
+    })
+
+    test(`a late ${kind} preview commits nothing, busy or not, once the list changed or became unreadable`, async () => {
+      for (const confirm of [DRAINS, NO_BUSY]) {
+        for (const next of [STORE_DOWN, OTHER_TAB]) {
+          let release: (v: unknown) => void = () => undefined
+          const late = new Promise(resolve => { release = resolve })
+          const m = openResources((_p, opts) => (opts?.body as { confirmed?: boolean } | undefined)?.confirmed === false ? late : saved, WIDE)
+          start(m)
+          show(m, next)
+          release({ ok: false, resources: WIDE, confirm })
+          let tree = await settle(m)
+          expect([committed(m), finishBtn(tree), resInput(tree, 'name').props['value']]).toEqual([[], null, 'browser'])
+          tree = show(m, WIDE)  // back to the first list: still nothing automatic
+          await settle(m)
+          expect([committed(m), finishBtn(tree)]).toEqual([[], null])
+        }
+      }
+    })
+  }
+
+  test('a list that failed and came back unchanged still needs a fresh preview, and live use alone never drops one', async () => {
+    const m = openResources(server(DRAINS, saved, WIDE), WIDE)
+    EDITS.reduction.start(m)
+    await settle(m)
+    show(m, STORE_DOWN)
+    expect(finishBtn(show(m, WIDE))).toBeNull()
+    await saveResources(m)
+    const tree = show(m, { ...WIDE, items: WIDE.items.map(r => ({ ...r, queued: r.queued + 1 })) })
+    expect(must(finishBtn(tree)).node.props['disabled']).toBe(false)
+    press(m, 'busy-finish')
+    await settle(m)
+    expect(committed(m)).toEqual([{ ...PORT, browser: ['0'] }])
+  })
+
+  test('a preview the server answers over a list this page has not read yet is not committed, and the list reloads', async () => {
+    const m = openResources(server(NO_BUSY, saved, OTHER_TAB), WIDE)
+    EDITS.reduction.start(m)
+    const tree = await settle(m)
+    expect([committed(m), m.client.invalidated, resInput(tree, 'name').props['value']]).toEqual([[], ['factonio/v2/policy', 'factonio/v2/resources'], 'browser'])
+  })
+
+  test('the tab switch still saves alone while the list is unreadable', async () => {
+    const m = openResources(server(), STORE_DOWN)
+    ;(get(resSection(m.render()), n => n.props['role'] === 'switch').props['onChange'] as () => void)()
+    await settle(m)
+    expect(restLog(m).map(r => r.body)).toEqual([{ tab: true, confirmed: true }])
   })
 
   test('Cancel and Escape drop the form', () => {

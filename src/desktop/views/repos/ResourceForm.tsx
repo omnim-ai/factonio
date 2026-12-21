@@ -135,14 +135,15 @@ function ConfirmRemove({ name, saving, onKeep, onRemove }: { name: string; savin
 }
 
 /** The server's answer to a save that removes slots in use: those busy slots (as the server lists them) finish their
- * hooks before they go. */
-export function DrainConfirm({ confirm, saving, onSave, onBack }: { confirm: ResourcesConfirmV2; saving: boolean; onSave: () => void; onBack: () => void }) {
+ * hooks before they go. `blocked` says why confirming is off (an unreadable list). */
+export function DrainConfirm({ confirm, saving, blocked, onSave, onBack }: { confirm: ResourcesConfirmV2; saving: boolean; blocked: string | null; onSave: () => void; onBack: () => void }) {
   const labels = confirm.affected.flatMap(a => a.labels.map(l => `${a.name} ${l}`))
   return <div className="fc2-res-busy" role="group" aria-label="Slots in use" data-removed-busy={labels.join(',')}>
     <p key="l" className="fc2-label">{`Slots in use: ${labels.join(', ')}. Busy slots finish their hooks before they are removed, and count toward the limit until then.`}</p>
+    {blocked === null ? null : <p key="w" className="fc2-help" aria-live="polite">{blocked}</p>}
     <div key="b" className="fc2-res-actions fc2-res-formbar">
       <button key="k" type="button" className="fc2-btn fc2-btn--sm" data-action="busy-back" disabled={saving} onClick={onBack}>{'Back'}</button>
-      <button key="f" type="button" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="busy-finish" disabled={saving} onClick={onSave}>{'Save; they finish first'}</button>
+      <button key="f" type="button" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="busy-finish" disabled={saving || blocked !== null} onClick={onSave}>{'Save; they finish first'}</button>
     </div>
   </div>
 }

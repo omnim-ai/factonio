@@ -9677,7 +9677,7 @@ function ConfirmRemove({ name, saving, onKeep, onRemove }) {
     ]
   });
 }
-function DrainConfirm({ confirm, saving, onSave, onBack }) {
+function DrainConfirm({ confirm, saving, blocked, onSave, onBack }) {
   const labels = confirm.affected.flatMap((a) => a.labels.map((l) => `${a.name} ${l}`));
   return /* @__PURE__ */ jsxs24("div", {
     className: "fc2-res-busy",
@@ -9689,6 +9689,11 @@ function DrainConfirm({ confirm, saving, onSave, onBack }) {
         className: "fc2-label",
         children: `Slots in use: ${labels.join(", ")}. Busy slots finish their hooks before they are removed, and count toward the limit until then.`
       }, "l"),
+      blocked === null ? null : /* @__PURE__ */ jsx33("p", {
+        className: "fc2-help",
+        "aria-live": "polite",
+        children: blocked
+      }, "w"),
       /* @__PURE__ */ jsxs24("div", {
         className: "fc2-res-actions fc2-res-formbar",
         children: [
@@ -9704,7 +9709,7 @@ function DrainConfirm({ confirm, saving, onSave, onBack }) {
             type: "button",
             className: "fc2-btn fc2-btn--sm fc2-btn--pri",
             "data-action": "busy-finish",
-            disabled: saving,
+            disabled: saving || blocked !== null,
             onClick: onSave,
             children: "Save; they finish first"
           }, "f")
@@ -9905,6 +9910,7 @@ var LOCK = "host";
 var RESOURCES_HREF = pageHref({ tab: "resources" });
 var plural2 = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 var UNREADABLE2 = "Saving is off until the resource list loads: a save replaces the whole list.";
+var CHANGED = { field: "form", message: "The resource list changed since this edit was checked. Review it, then save again." };
 function ResourceRow({ r, saving, onEdit }) {
   const retiring = r.retiring.length;
   return /* @__PURE__ */ jsxs25("li", {
@@ -9981,19 +9987,20 @@ function TabSwitch({ on, saving, onToggle }) {
   });
 }
 var othersOf = (resources, d) => Object.fromEntries(resources.items.filter((r) => r.configured && r.name !== d.original).map((r) => [r.name, r.slots]));
-function useResourcesWrite(ctx) {
-  const client = useQueryClient();
+var configOf = (resources) => resources === undefined || resources.error !== null ? null : JSON.stringify(resources.items.filter((r) => r.configured).map((r) => [r.name, r.slots]));
+function useReading(resources) {
+  const config = configOf(resources);
+  const reading = useMemo(() => ({ config }), [config]);
+  const latestRef = useRef(reading);
+  useEffect(() => {
+    latestRef.current = reading;
+  }, [reading]);
+  const fresh = (edit) => edit.reading === null || edit.reading.config !== null && edit.reading === latestRef.current;
+  return { reading, fresh, readable: () => latestRef.current.config !== null };
+}
+function useResourcesPut(ctx, current) {
   const locks = usePendingLocks(ctx, "resources");
   const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(null);
-  const [flight, setFlight] = useState(false);
-  const generationRef = useRef(0);
-  const current = (gen) => gen === generationRef.current;
-  const bump = () => {
-    generationRef.current += 1;
-    setBusy(null);
-    setError(null);
-  };
   const send = async (body, confirmed, gen) => {
     if (!locks.claim(LOCK))
       return null;
@@ -10008,31 +10015,65 @@ function useResourcesWrite(ctx) {
       locks.release(LOCK);
     }
   };
-  const commit = async (body, done, gen) => {
-    const res = await send(body, true, gen);
-    if (res === null)
-      return false;
+  return { send, error, setError, locked: locks.has(LOCK) };
+}
+function useResourcesWrite(ctx, resources) {
+  const client = useQueryClient();
+  const [busy, setBusy] = useState(null);
+  const [flight, setFlight] = useState(false);
+  const generationRef = useRef(0);
+  const current = (gen) => gen === generationRef.current;
+  const { send, error, setError, locked } = useResourcesPut(ctx, current);
+  const { reading, fresh, readable } = useReading(resources);
+  const bump = () => {
+    generationRef.current += 1;
+    setBusy(null);
+    setError(null);
+  };
+  const outlived = busy !== null && !flight && reading.config !== null && busy.edit.reading !== reading;
+  useEffect(() => {
+    if (!outlived)
+      return;
+    setBusy(null);
+    setError(CHANGED);
+  }, [outlived, setError]);
+  const refresh = () => {
     for (const key of ["policy", "resources"])
       client.invalidateQueries({ queryKey: v2Key(key) }).catch(() => {
         return;
       });
-    host.notify({ kind: "success", message: done });
+  };
+  const commit = async (edit, gen) => {
+    if (!fresh(edit))
+      return false;
+    const res = await send(edit.body, true, gen);
+    if (res === null)
+      return false;
+    refresh();
+    host.notify({ kind: "success", message: edit.done });
     if (!current(gen))
       return false;
     setBusy(null);
     return true;
   };
-  const preview = async (body, done, gen) => {
-    if (body.resources === undefined)
-      return commit(body, done, gen);
-    const previewed = await send(body, false, gen);
-    if (previewed === null || !current(gen))
+  const preview = async (edit, gen) => {
+    if (edit.reading === null)
+      return commit(edit, gen);
+    if (!fresh(edit))
       return false;
-    if (previewed.confirm !== null && previewed.confirm.affected.length > 0) {
-      setBusy({ body, done, confirm: previewed.confirm, gen });
+    const previewed = await send(edit.body, false, gen);
+    if (previewed === null || !current(gen) || !readable())
+      return false;
+    if (!fresh(edit) || configOf(previewed.resources) !== edit.reading.config) {
+      setError(CHANGED);
+      refresh();
       return false;
     }
-    return commit(body, done, gen);
+    if (previewed.confirm !== null && previewed.confirm.affected.length > 0) {
+      setBusy({ edit, confirm: previewed.confirm, gen });
+      return false;
+    }
+    return commit(edit, gen);
   };
   const flow = async (run) => {
     setFlight(true);
@@ -10042,13 +10083,14 @@ function useResourcesWrite(ctx) {
       setFlight(false);
     }
   };
-  const write = (body, done) => flow(preview(body, done, generationRef.current));
-  const confirmDrain = () => busy === null || !current(busy.gen) ? Promise.resolve(false) : flow(commit(busy.body, busy.done, busy.gen));
-  return { write, confirmDrain, busy, bump, error, setError, saving: flight || locks.has(LOCK) };
+  const write = (body, done) => flow(preview({ body, done, reading: body.resources === undefined ? null : reading }, generationRef.current));
+  const confirmDrain = () => busy === null || !current(busy.gen) ? Promise.resolve(false) : flow(commit(busy.edit, busy.gen));
+  return { write, confirmDrain, busy, bump, error, setError, saving: flight || locked };
 }
-var drainConfirm = (busy, saving, onSave, onBack) => busy === null ? null : /* @__PURE__ */ jsx34(DrainConfirm, {
+var drainConfirm = (busy, saving, blocked, onSave, onBack) => busy === null ? null : /* @__PURE__ */ jsx34(DrainConfirm, {
   confirm: busy.confirm,
   saving,
+  blocked,
   onSave,
   onBack
 }, "busy");
@@ -10127,7 +10169,7 @@ var AddButton = ({ saving, onAdd }) => /* @__PURE__ */ jsxs25("button", {
 });
 function ResourcesSection({ ctx, resources }) {
   const [draft, setDraft] = useState(null);
-  const { write, confirmDrain, busy, bump, error, setError, saving } = useResourcesWrite(ctx);
+  const { write, confirmDrain, busy, bump, error, setError, saving } = useResourcesWrite(ctx, resources);
   const good = useLastGood(resources);
   if (resources === undefined)
     return null;
@@ -10159,7 +10201,7 @@ function ResourcesSection({ ctx, resources }) {
     if (blocked === null)
       finish(write({ resources: othersOf(resources, d) }, `Removed ${d.original ?? ""}`));
   };
-  const choice = drainConfirm(busy, saving, () => finish(confirmDrain()), bump);
+  const choice = drainConfirm(busy, saving, blocked, () => finish(confirmDrain()), bump);
   const form = (d) => /* @__PURE__ */ jsx34(ResourceForm, {
     d,
     usage: shown.items.find((r) => r.name === d.original),
