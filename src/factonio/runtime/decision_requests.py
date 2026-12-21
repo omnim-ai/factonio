@@ -173,8 +173,12 @@ def snapshot(*, repo: Optional[str] = None, workstream: Optional[str] = None) ->
         rows = store.read_rows()
     except (sqlite3.Error, OSError):
         raise RequestRefused("store_unavailable", _UNAVAILABLE) from None
-    ids = list(dict.fromkeys(str(r["evidence"].get("request_id")) for r in rows if core.genuine(r)))
-    states = [s for s in (core.fold(rows, rid) for rid in ids) if s is not None and _in_scope(s, repo, workstream)]
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if core.genuine(row):
+            groups.setdefault(str(row["evidence"].get("request_id")), []).append(row)
+    states = [s for s in (core.fold(group, rid) for rid, group in groups.items())
+              if s is not None and _in_scope(s, repo, workstream)]
     current = [s for s in states if s.open]
     return {"version": core.snapshot_version(rows), "summary": core.counted(current),
             "requests": [core.public_summary(s) for s in current]}
