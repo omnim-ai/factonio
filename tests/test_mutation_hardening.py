@@ -613,7 +613,8 @@ class TestVocabularyHardening(unittest.TestCase):
         self.assertIsNone(scrub_public(float("nan")))
         self.assertIsNone(scrub_public(float("inf")))
         self.assertEqual(scrub_public(1.5), 1.5)
-        self.assertEqual(scrub_public({"holdout": 1, "k": ["holdout/y", 2, (3,)]}), {"k": [HOLDOUT_REDACTED, 2, [3]]})
+        self.assertEqual(scrub_public({"holdout": 1, "k": ["holdout/y", 2, (3,)]}),
+                         {"k": [HOLDOUT_REDACTED, 2, [3]]})
         self.assertEqual(scrub_public(7), 7)
         self.assertIsNone(scrub_public(None))
 
@@ -800,14 +801,13 @@ class TestVerificationParsingHardening(unittest.TestCase):
 
         url = "https://github.com/a/b/pull/7"
         self.assertEqual(pr_ref_from_text({"result": f"see {url}"}), {"repo": "a/b", "number": 7, "change_id": 7, "url": url})
-        self.assertEqual(pr_ref_from_text({"title": "x", "body": "fix c/d#12"}), {"repo": "c/d", "number": 12, "change_id": 12, "url": None})
+        self.assertEqual(pr_ref_from_text({"title": "x", "body": "fix c/d#12"}),
+                         {"repo": "c/d", "number": 12, "change_id": 12, "url": None})
         self.assertIsNone(pr_ref_from_text({}))
         runs = [{"metadata": json.dumps({"pr_number": 3, "repo": "e/f"})}, {"metadata": json.dumps({"pr_url": url})}]
         self.assertEqual(extract_pr_ref({}, runs)["number"], 7)
         self.assertEqual(extract_pr_ref({}, runs[:1]), {"repo": "e/f", "number": 3, "change_id": 3, "url": None})
         self.assertEqual(extract_pr_ref({"body": "g/h#9"}, [{"metadata": json.dumps({"pr_number": 3})}])["repo"], "g/h")
-        for s, has_url in (("", True), ("https://ghe.example.com/e/f/pulls/3", False)):  # an unreadable handoff URL keeps no url key
-            self.assertEqual("url" in extract_pr_ref({}, [{"metadata": json.dumps({"pr_number": 3, "repo": "e/f", "published_pr": s})}]), has_url, s)
 
     def test_nested_and_gitlab_change_refs_keep_the_full_path_and_never_synthesize_a_url(self):
         from factonio.verification.panel import extract_pr_ref, pr_ref_from_text

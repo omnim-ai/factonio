@@ -22,6 +22,8 @@ Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
 # forge; a GitLab path keeps its subgroups, e.g. ``acme/team/sample``).
 _STACK_PARENT_PREFIX = "- Stack parent Change:"
 _STACK_PARENT_RE = re.compile(r"- Stack parent Change: `([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#([1-9][0-9]{0,9})`[ \t]*")
+# The structured Change handoff fields a run's metadata may record (`refs.extract_pr_ref` reads the same keys).
+_HANDOFF_KEYS = ("published_pr", "pr_url", "repo", "pr_number")
 # ``(kind, card or run id)`` -> parse result of one read.
 CardMemo = dict[tuple[str, Any], Any]
 
@@ -60,6 +62,13 @@ def _stack_parent(header: str) -> Optional[dict[str, Any]]:
         if stack is not None and barrier_str(stack.group(1)) else None
 
 
+def handoffs(runs: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """Each run's recorded handoff fields (`_HANDOFF_KEYS`, raw values, only the keys it has; runs with none are left
+    out), oldest first: what the `/v2` stack reason checks for unreadable or conflicting evidence. Never served."""
+    found = ({k: meta[k] for k in _HANDOFF_KEYS if k in meta} for meta in (parse_json_dict(r.get("metadata")) for r in runs))
+    return tuple(f for f in found if f)
+
+
 def _stamped_once(header: str, *patterns: Pattern[str]) -> Optional[str]:
     """The value of the header's one line matching any of ``patterns``; none or several: ``None``."""
     found = [m for regex in patterns for m in regex.findall(header)]
@@ -70,7 +79,8 @@ def build_stamps(rows: Iterable[Mapping[str, Any]], seq: Mapping[str, int]) -> l
     """Each Build Card of ``rows`` (a Workstream's archival-inclusive snapshot) as the narrow facts retirement reads:
     ``id``, ``created_at``, its board order ``seq``, ``status`` and the trusted header's ``unit``, ``repo_stamp`` and
     ``stack_parent`` (`_stack_parent`), each ``None`` unless the header stamps it exactly once and validly (a missing,
-    repeated or conflicting stamp identifies nothing). A row's memoized ``header`` (`with_units`) is read instead of cutting its body again."""
+    repeated or conflicting stamp identifies nothing), and the row's run ``handoffs``. A row's memoized ``header``
+    (`with_units`) is read instead of cutting its body again."""
     out = []
     for row in rows:
         if classify_phase(dict(row)) != "build":
@@ -80,7 +90,7 @@ def build_stamps(rows: Iterable[Mapping[str, Any]], seq: Mapping[str, int]) -> l
         unit = unit_slug_anywhere(header) if _stamped_once(header, UNIT_STAMP_RE, UNIT_BARE_RE) is not None else None
         out.append({"id": cid, "created_at": row.get("created_at"), "seq": seq.get(cid), "status": row.get("status"),
                     "unit": unit, "repo_stamp": _stamped_once(header, REPO_LINE_RE),
-                    "stack_parent": _stack_parent(header)})
+                    "stack_parent": _stack_parent(header), "handoffs": row.get("handoffs") or ()})
     return out
 
 

@@ -47,8 +47,8 @@ from ..verification.panel import (
     text_or_none,
 )
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
-from .card_memo import (CardMemo, decode_run_metadata, decoded_metadata, header_once, known_cards, remember_cards,
-                        header_stamps, targets_once, with_units, workstream_mode_once)
+from .card_memo import (CardMemo, decode_run_metadata, decoded_metadata, handoffs, header_once, known_cards,
+                        remember_cards, header_stamps, targets_once, with_units, workstream_mode_once)
 from .card_summaries import WorkstreamKeys, enrich_with_summaries, latest_run_starts
 from .workstream_summary import (
     barrier_str,
@@ -266,7 +266,7 @@ def _header_or_body(task: dict[str, Any], memo: Optional[CardMemo]) -> Any:
 def _snapshot_row(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo] = None
                   ) -> dict[str, Any]:
     pr, local_target = targets_once(task, runs, memo)
-    return {**task, "pr": pr, "local_target": local_target}
+    return {**task, "pr": pr, "local_target": local_target, "handoffs": handoffs(runs)}
 
 
 def _unit_projection(

@@ -481,7 +481,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
     return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items, "ci_freshness": ci_freshness.index(unit_rows, facts),
-                    "stack_parent": dependencies.stack_candidates(detail["units"], unit_rows, rounds, facts.stack_targets, facts.stack_gates)}
+                    "stack_parent": dependencies.stack_candidates(detail["units"], unit_rows, rounds, facts.stack_targets, facts.stack_gates, facts.builds)}
 
 
 def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:

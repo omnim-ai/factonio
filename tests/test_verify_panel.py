@@ -967,27 +967,6 @@ class TestEvaluatePanel(unittest.TestCase):
         for text in (f"({url})", f"<{url}>", f"See {url}.", f"[PR]({url})"):
             self.assertEqual(extract_pr_ref({"body": text}, []), {"repo": "o/r", "number": 42, "change_id": 42, "url": url}, text)
 
-    def test_structured_enterprise_handoffs_keep_their_host_and_an_unreadable_one_keeps_no_url(self):
-        from factonio.verification.panel import extract_pr_ref
-
-        def run(**meta: object) -> list[dict[str, str]]:
-            return [{"metadata": json.dumps(meta)}]
-
-        for url in ("https://ghe.example.com/o/r/pull/42", "https://ghe.example.com:8443/o/r/pull/42", "https://github.com/o/r/pull/42"):
-            for meta in ({"published_pr": url}, {"pr_url": url, "repo": "o/r", "pr_number": 42}):
-                self.assertEqual(extract_pr_ref({}, run(**meta)), {"repo": "o/r", "number": 42, "change_id": 42, "url": url}, meta)
-        # Free text keeps today's github.com-only URL reading.
-        self.assertIsNone(extract_pr_ref({"body": "https://ghe.example.com/o/r/pull/42"}, []))
-        # A supplied handoff URL that is no readable Change URL is never repaired into an omitted one: the numbered
-        # target stays, without a ``url`` key; a genuinely omitted URL is ``None``.
-        for bad in ("https://GHE.example.com/o/r/pull/42", "http://ghe.example.com/o/r/pull/42", "https://ghe.example.com/o/r/pulls/42",
-                    "https://ghe.example.com/o/r/pull/42/files", "not-a-change-url", 42):
-            self.assertEqual(extract_pr_ref({}, run(published_pr=bad, repo="o/r", pr_number=42)),
-                             {"repo": "o/r", "number": 42, "change_id": 42}, bad)
-            self.assertIsNone(extract_pr_ref({}, run(published_pr=bad)), bad)
-        self.assertEqual(extract_pr_ref({}, run(published_pr=None, repo="o/r", pr_number=42))["url"], None)
-        self.assertEqual(extract_pr_ref({}, run(published_pr="", repo="o/r", pr_number=42))["url"], None)
-
     def test_delimiter_bearing_labels_keep_every_lane(self):
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair
 
@@ -1554,6 +1533,45 @@ class TestSpecialistSpawn(unittest.TestCase):
             write_spec("t-sp-cli2")
             code, text, _ = _cli()("verify", "acme/svc", "--workstream", "t-sp-cli2", "--change", "6")
             self.assertIn("Specialist black-box (required): t_", text)
+
+
+class TestEnterpriseHandoffsNeverRetargetSharedDecisions(unittest.TestCase):
+    """A run's GitHub Enterprise handoff URL is no github.com PR URL for the shared target parser: Verify verdict
+    selection, merge-trail inference and the close plan keep reading the card's own numbered target."""
+
+    GHE7 = "https://ghe.example.com/acme/sample/pull/7"
+
+    @staticmethod
+    def _card(cid: str, title: str, skill: str, created: float, meta: dict[str, Any], body: str = "") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        task = {"id": cid, "title": title, "status": "done", "workstream": "ws-st", "assignee": "factonio", "body": body,
+                "result": "", "skills": json.dumps([f"factonio:{skill}"]), "created_at": created}
+        return task, [{"metadata": json.dumps(meta)}]
+
+    def test_a_newer_code_rejection_with_an_enterprise_pr_url_still_refuses_its_own_change(self):
+        from factonio.repos.publish_verify import _card_pr_matches, _newest_per_phase_refusal
+
+        own = {"repo": "acme/sample", "pr_number": 8, "verdict": "pass"}
+        cards = [self._card("code1", "[verify:code] acme/sample#8", "verify-code", 10, own),
+                 self._card("behavior1", "[verify:behavior] acme/sample#8", "verify-behavior", 10, own),
+                 self._card("code2", "[verify:code] acme/sample#8", "verify-code", 20, {"pr_url": self.GHE7, "verdict": "reject"},
+                            "## Factonio Code Check Card\n- Pull Request: `acme/sample#8`\n")]
+        mine = [(t, r) for t, r in cards if _card_pr_matches(t, r, "acme/sample", 8)]
+        self.assertEqual([t["id"] for t, _ in mine], ["code1", "behavior1", "code2"])
+        self.assertFalse(_card_pr_matches(*cards[2], "acme/sample", 7))
+        self.assertEqual(_newest_per_phase_refusal(mine), "Verify card code2 is done with verdict reject")
+
+    def test_an_enterprise_only_build_is_no_merge_or_close_context_for_a_github_com_change(self):
+        from factonio.repos.close_archive import plan_pr_close_scope
+        from factonio.repos.publish_verify import infer_merge_trail_context
+
+        cards = [self._card("old", "[build] Old", "build", 10, {"published_pr": self.GHE7})]
+        self.assertEqual(infer_merge_trail_context("acme/sample", 7, cards), (None, None))
+        plan = plan_pr_close_scope("acme/sample", 7, cards, workstream=None, archive_workstream=False)
+        self.assertEqual((plan["matched_card_ids"], plan["archivable_card_ids"]), ([], []))
+        # control: the same Build handed off on github.com is that Change's context
+        github = [self._card("old", "[build] Old", "build", 10, {"published_pr": "https://github.com/acme/sample/pull/7"})]
+        self.assertEqual(infer_merge_trail_context("acme/sample", 7, github), ("ws-st", "old"))
+        self.assertEqual(plan_pr_close_scope("acme/sample", 7, github, workstream=None, archive_workstream=False)["archivable_card_ids"], ["old"])
 
 
 if __name__ == "__main__":

@@ -1237,5 +1237,116 @@ class TestStackParentContract(unittest.TestCase):
         self.assertEqual(payload["units"][0]["queue_reason"], ORDINARY)  # the memoized payload is untouched
 
 
+def _put_run_meta(home: Path, title: str, meta: dict[str, Any], body: Optional[tuple[str, str]] = None) -> None:
+    """Replace the recorded run metadata of the ``ws-st`` card titled ``title`` by ``meta`` (plus its head); ``body``:
+    an ``(old, new)`` replacement in its body."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(db_path=home / "kanban.db") as conn:
+        (cid,) = conn.execute("SELECT id FROM tasks WHERE title = ?", (title,)).fetchone()
+        conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?", (json.dumps({"head_sha": STACK_HEAD, **meta}), cid))
+        if body:
+            conn.execute("UPDATE tasks SET body = replace(body, ?, ?) WHERE id = ?", (*body, cid))
+        conn.commit()
+    ws.memo.clear()
+
+
+class TestStackParentHandoffEvidence(unittest.TestCase):
+    """Every structured handoff the child and the parent Build record must be readable and name its own Change on the
+    registered forge, host and path; only a genuinely omitted one proves nothing. Title text never repairs one."""
+
+    PARENT_TEXT = ("stacked on #7", "Change acme/sample#7")  # the parent's numbered target, in its card text only
+    CHILD_TEXT = ("## Factonio Build Card\n", "## Factonio Build Card\nacme/sample#8\n")  # read before its stamp
+
+    def _assert_reads(self, client: Any, linked: bool) -> None:
+        for cold in (True, False):
+            if cold:
+                ws.memo.clear()
+            if linked:
+                _linked(self, client)
+            else:
+                reason, detail = _stack_reads(client)
+                self.assertEqual(reason, ORDINARY)
+                self.assertNotIn("acme/sample/pull/7", json.dumps(_child(detail)))
+
+    def test_stack_parent_unreadable_url_only_handoffs_never_fall_back_to_the_card_text(self):
+        bad, ghe = "https://ghe.example.com/acme/sample/pulls/7", "https://ghe.example.com/acme/sample/pull/7"
+        cases = [  # (card, its recorded metadata, linked)
+            ("Parent", {"published_pr": bad}, False), ("Parent", {"published_pr": bad, "repo": "acme/sample", "pr_number": 7}, False),
+            ("Parent", {"pr_url": ghe}, False), ("Parent", {"published_pr": "https://github.com/acme/sample/pull/7/files"}, False),
+            ("Parent", {"published_pr": "https://github.com/acme/other/pull/7", "repo": "acme/sample", "pr_number": 7}, False),
+            ("Child", {"published_pr": bad.replace("/7", "/8")}, False), ("Child", {"pr_url": ghe.replace("/7", "/8")}, False),
+            # positive controls: a readable matching URL alone, or nothing at all (the text target, no URL supplied)
+            ("Parent", {"published_pr": _change_url("github", 7)}, True), ("Parent", {}, True),
+            ("Child", {"published_pr": _change_url("github", 8)}, True), ("Child", {}, True)]
+        for card, meta, linked in cases:
+            with self.subTest(card=card, meta=meta), _stacked() as (home, client):
+                _put_run_meta(home, f"[build] {card}", meta, self.PARENT_TEXT if card == "Parent" else self.CHILD_TEXT)
+                _observe()
+                self._assert_reads(client, linked)
+
+    def test_stack_parent_false_zero_or_conflicting_handoffs_on_either_build_keep_the_ordinary_reason(self):
+        number = {"Parent": 7, "Child": 8}
+        cases = [  # (card, fields merged into its recorded repo / pr_number metadata, linked)
+            *((card, {key: bad}, False) for card in number for key in ("published_pr", "pr_url") for bad in (False, 0, True, [], {})),
+            ("Child", {"published_pr": _change_url("github", 8), "pr_url": _change_url("github", 8, "ghe.example.com")}, False),
+            ("Child", {"published_pr": _change_url("github", 8, "ghe.example.com"), "pr_url": _change_url("github", 8)}, False),
+            ("Child", {"pr_url": _change_url("github", 9)}, False), ("Parent", {"published_pr": _change_url("github", 9)}, False),
+            ("Parent", {"pr_number": False}, False), ("Parent", {"pr_number": "7"}, False), ("Child", {"repo": "acme/other"}, False),
+            ("Child", {"repo": 7}, False),
+            # positive controls: omitted (None / empty) or matching URLs, also both keys at once
+            *((card, {key: None}, True) for card in number for key in ("published_pr", "pr_url")),
+            *((card, {"published_pr": "", "pr_url": _change_url("github", n)}, True) for card, n in number.items()),
+            *((card, {"published_pr": _change_url("github", n), "pr_url": _change_url("github", n)}, True) for card, n in number.items())]
+        for card, extra, linked in cases:
+            with self.subTest(card=card, extra=extra), _stacked() as (home, client):
+                _set_run_meta(home, number[card], **extra)
+                _observe()
+                self._assert_reads(client, linked)
+
+    def test_stack_parent_earlier_runs_handoffs_count_too(self):
+        # A Retry run of the same Build that records a readable URL never hides an earlier run's unreadable one.
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        for card, first, linked in (("Parent", "https://ghe.example.com/acme/sample/pulls/7", False), ("Parent", None, True),
+                                    ("Child", False, False), ("Child", None, True)):
+            with self.subTest(card=card, first=first), _stacked() as (home, client):
+                n = 7 if card == "Parent" else 8
+                with connect_closing(db_path=home / "kanban.db") as conn:
+                    (cid,) = conn.execute("SELECT id FROM tasks WHERE title = ?", (f"[build] {card}",)).fetchone()
+                    run = conn.execute("SELECT * FROM task_runs WHERE task_id = ?", (cid,)).fetchone()
+                    cols = [d[0] for d in conn.execute("SELECT * FROM task_runs LIMIT 0").description]
+                    old = dict(zip(cols, run, strict=True))
+                    old.pop("id")
+                    old["metadata"] = json.dumps({"repo": "acme/sample", "pr_number": n, "published_pr": first})
+                    conn.execute(f"INSERT INTO task_runs ({', '.join(old)}) VALUES ({', '.join('?' * len(old))})", tuple(old.values()))
+                    conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?", (json.dumps(
+                        {"repo": "acme/sample", "pr_number": n, "head_sha": STACK_HEAD, "published_pr": _change_url("github", n)}), run[0]))
+                    conn.commit()
+                ws.memo.clear()
+                _observe()
+                self._assert_reads(client, linked)
+
+    def test_stack_parent_handoffs_agree_is_strict_about_presence_type_host_and_path(self):
+        target = {"forge": "github", "repo": "acme/sample", "repo_slug": "acme-sample", "change_id": 7,
+                  "url": "https://ghe.example.com:8443/acme/sample/pull/7"}
+        url = "https://ghe.example.com:8443/acme/sample/pull/7"
+        agree = (((),), (({"published_pr": None, "pr_url": ""},),), (({"published_pr": url},),),
+                 (({"pr_url": url.replace("acme/sample", "ACME/Sample"), "repo": "acme-sample", "pr_number": 7},),))
+        for handoffs in agree:
+            self.assertTrue(deps.handoffs_agree(handoffs[0], target, 7), handoffs)
+        self.assertTrue(deps.handoffs_agree(({"pr_number": 8},), target, None))
+        for fields in ({"published_pr": url.replace(":8443", "")}, {"published_pr": url.replace("https", "http")},
+                       {"published_pr": url.replace("ghe.", "GHE.")}, {"published_pr": url + "/"}, {"published_pr": url + "\0"},
+                       {"published_pr": " " + url}, {"published_pr": "   "}, {"published_pr": False}, {"pr_url": 0},
+                       {"pr_url": url.replace("/pull/", "/-/merge_requests/")}, {"pr_number": 0}, {"pr_number": True},
+                       {"pr_number": 7.0}, {"repo": " "}, {"repo": False}, {"repo": "acme/other"}, {"pr_number": 8},
+                       {"published_pr": url.replace("/7", "/8")}):
+            self.assertFalse(deps.handoffs_agree((fields,), target, 7), fields)
+        self.assertFalse(deps.handoffs_agree(({"pr_number": 8}, {"pr_number": 9}), target, None))
+        for broken in (None, [], ({"published_pr": url}, "x")):
+            self.assertFalse(deps.handoffs_agree(broken, target, 7), broken)
+
+
 if __name__ == "__main__":
     unittest.main()
