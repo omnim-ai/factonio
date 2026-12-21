@@ -87,8 +87,6 @@ PAUSE_HOLD_KEY_PREFIX = "factonio-pause:"
 # Idempotency-key prefix of a Verify Card the owner's resume creates: ``<prefix><pause id>:<run nonce>:...``.
 RESUME_CARD_KEY_PREFIX = "factonio-resume:"
 JOURNEY_ACCEPTANCE_ACTOR = "cli"  # only the owner CLI writes one
-# Trail ``actor`` values of rows a person wrote (the owner's CLI or a human): never a Factonio system transition.
-HUMAN_ACTORS = frozenset({"human", "cli"})
 WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 # The modes whose Define Card writes `spec.md`, `acceptance.md` and hidden scenarios.
 SPEC_MODES: tuple[str, ...] = ("feature", "bug", "refactor", "perf")

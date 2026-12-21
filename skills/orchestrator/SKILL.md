@@ -99,4 +99,4 @@ When stopping for a user decision (`publish_policy: ask`, `merge_policy: ask`, `
 
 - **Card blocks with `needs_input`:** decide routine choices; escalate product/policy questions with a recommendation.
 - **Closing or superseding a Change:** never raw `gh pr close`/`glab mr close` a Factonio Change; use `hermes factonio close-change` (or `hermes factonio archive <workstream>`) to archive its Cards too.
-- **Crash pickup (reclaimed or crashed Card):** inspect runs, branch and PR; resume (`factonio:build` §1b) or cold-restart; never duplicate.
+- **Crash pickup (reclaimed or crashed Card):** inspect runs, branch, and open PR; respawn to resume (`factonio:build` §1b) or cold-restart; never duplicate either.

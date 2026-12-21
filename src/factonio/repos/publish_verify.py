@@ -23,9 +23,7 @@ from ..foundation.store_kanban import (
     table_columns,
     task_workstream,
 )
-from ..trail import (
-    find_active_spawn_verify, journey_acceptances, query_decisions_by_name_safe, query_decisions_in_append_order,
-)
+from ..trail import find_active_spawn_verify, journey_acceptances, query_decisions_by_name_safe
 from ..trail.countersign import (
     COUNTERSIGN_VERDICTS,
     countersign_covers,
@@ -47,7 +45,8 @@ from ..verification.panel import (
     verdict_bucket,
 )
 from ..verification.formal import validate_mechanical_verify_receipt
-from ..verification.rebase_only import REBASE_DECISION, VERIFY_ROUND_DECISION, maintained, round_refusal, sequenced
+from ..verification.rebase_only import VERIFY_ROUND_DECISION, round_refusal
+from .build_records import governing_history, send_history_rows
 from ..harness.journey_receipt import (
     acceptance_receipt_errors, claims_acceptance, is_journey_receipt, journey_receipt_errors, receipt_base_ref,
 )
@@ -55,8 +54,10 @@ from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     INACTIVE_CARD_STATUSES,
     VERIFY_PHASES,
+    StateUnknown,
     canonical_or_legacy,
 )
+from ..config.config import get_repo
 from .git_ops import remote_branch_commit, verify_commit, verify_patch_continuity
 from ..verification.land_gate import VerifyOutcome
 
@@ -252,41 +253,39 @@ def _card_panel_ids(cards: CardRuns) -> list[str]:
 HeadBinding = Callable[[Any], Optional[str]]
 
 
-MAINTAINED = ("a rebase-only update replaced this Change's head (it was sent or attempted, or the Decision Trail "
-              "cannot be read), and no Verdict carries across one: re-verify the exact live head in a fresh round")
+MAINTAINED = ("a rebase-only update replaced this Change's head, and no Verdict carries across one: re-verify the exact "
+              "head in a fresh round")
 
 
-def _maintenance_rows() -> Optional[list[dict[str, Any]]]:
-    """Every ``rebase_change`` and Verify round row of any Workstream, `sequenced` in Decision Trail append order
-    (``None``: the Decision Trail cannot be read)."""
+def _spellings(full_repo: str) -> frozenset[str]:
+    """Every spelling the Decision Trail may record ``full_repo`` under (its registered ``repo`` and ``slug``)."""
+    entry = get_repo(full_repo) or {}
+    return frozenset({full_repo.lower(), *(str(entry.get(k) or "").lower() for k in ("repo", "slug"))} - {""})
+
+
+def rebase_maintained(full_repo: str, change_id: Any, live_head: Optional[str]) -> bool:
+    """Whether ``full_repo#change_id`` at ``live_head`` needs exact-head Verify for a rebase-only send
+    (`_maintenance_refusal`); an unreadable or unresolved send history counts as one (fail closed)."""
+    return _maintenance_refusal(full_repo, change_id, None, live_head)[0]
+
+
+def _maintenance_refusal(full_repo: str, change_id: Any, round_row: Optional[Mapping[str, Any]],
+                         live_head: Optional[str]) -> tuple[bool, Optional[str]]:
+    """``(maintained, refusal)`` from the one send history of the Change's governing Build
+    (`build_records.governing_history`): legacy rules when it has no confirmed rebase-only send in that lineage; an
+    unreadable or unresolved history (`reconcile_required`) refuses; otherwise the active Verify round ``round_row``
+    must have started after the newest confirmed send (`rebase_only.round_refusal`) and vouch for the exact head."""
+    live = str(live_head).lower() if is_full_sha(live_head) else None
     try:
-        return sequenced(query_decisions_in_append_order((VERIFY_ROUND_DECISION, REBASE_DECISION), workstream=""))
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-
-
-def rebase_maintained(full_repo: str, change_id: Any) -> bool:
-    """Whether ``full_repo#change_id`` had a rebase-only send or attempt (`rebase_only.maintained`); an unreadable
-    Decision Trail counts as one (fail closed)."""
-    return _maintenance_refusal(full_repo, change_id, None)[0]
-
-
-def _maintenance_refusal(full_repo: str, change_id: Any, round_row: Optional[Mapping[str, Any]]
-                         ) -> tuple[bool, Optional[str]]:
-    """``(maintained, refusal)``: whether the Change had a rebase-only send or attempt (`rebase_maintained`) and, if
-    so, why the active Verify round ``round_row`` cannot vouch for it: none, or one recorded before its newest send
-    occurrence (`rebase_only.round_refusal`)."""
-    rows = _maintenance_rows()
-    if rows is None:
-        return True, f"the Decision Trail cannot be read: {MAINTAINED}"
-    repos = frozenset({full_repo.lower()})
-    if not maintained(rows, repos, change_id):
+        rows = send_history_rows()
+        history = governing_history(_spellings(full_repo), change_id, live, rows)
+    except (sqlite3.Error, OSError, ValueError, StateUnknown):
+        return True, "the Decision Trail or the board cannot be read, so this Change's sends cannot be resolved"
+    if history is None or (history.reconcile is None and not history.maintained):
         return False, None
-    if round_row is None:
-        return True, f"no Verify round at the live head: {MAINTAINED}"
-    seq = next((r["seq"] for r in rows if r["decision"] == VERIFY_ROUND_DECISION and r.get("id") == round_row.get("id")),
-               None)
-    stale = round_refusal(rows, repos, change_id, seq)
+    seq = next((r["seq"] for r in rows if r.get("decision") == VERIFY_ROUND_DECISION and round_row is not None
+                and r.get("id") == round_row.get("id")), None)
+    stale = round_refusal(history, seq)
     return True, None if stale is None else f"{stale}: {MAINTAINED}"
 
 
@@ -440,8 +439,8 @@ def verify_state_outcome(
     carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none. ``spawn`` is a
     `_latest_spawn_verify` result the caller already read (``None``: read it here). ``pinned`` also refuses a deciding
     verdict or round that records no head (positive exact-head proof, `absorption.exact_verified_head`). A Change
-    with a rebase-only send or attempt (`rebase_maintained`) needs exactly that from an active round recorded after its
-    newest send occurrence (`rebase_only.round_refusal`): no round, an older one, or one at another head refuses."""
+    whose governing Build's send history (`_maintenance_refusal`) holds a confirmed rebase-only send needs exactly that
+    from an active round started after it; an unresolved history refuses (``reconcile_required``)."""
     cards = _read_verify_cards()
     readable, row = spawn if spawn is not None else _latest_spawn_verify(full_repo, pr_number)
     if cards is None or not readable:
@@ -451,7 +450,7 @@ def verify_state_outcome(
     active = sorted(str(t["id"]) for t, _ in mine if t.get("status") not in INACTIVE_CARD_STATUSES)
     if active:
         return VerifyOutcome(f"Verification is pending: card(s) {', '.join(active)} are still active")
-    rebased, stale = _maintenance_refusal(full_repo, pr_number, row)
+    rebased, stale = _maintenance_refusal(full_repo, pr_number, row, head_sha)
     if stale is not None:
         return VerifyOutcome(stale)
     bind = head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch,
@@ -649,7 +648,7 @@ def verify_gate(
     if journey is not None:
         return None, VerifyOutcome(journey)
     bind = head_binding(live_head, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch,
-                        maintained_change=rebase_maintained(full_repo, change_id))
+                        maintained_change=rebase_maintained(full_repo, change_id, live_head))
     outcome = verify_state_outcome(full_repo, change_id, head_sha=live_head, allow_patch_continuity=allow_patch_continuity,
                                    cwd=cwd, base_branch=base_branch, spawn=spawn)
     if outcome.refusal is None:

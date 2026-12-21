@@ -12,7 +12,10 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, open_board_ro, query_workstream_cards, resolve_kanban_db_path,
     task_workstream,
 )
-from ..foundation.vocabulary import WORKER_PROFILE
+from ..foundation.vocabulary import WORKER_PROFILE, StateUnknown
+from ..trail import query_decisions_in_append_order
+from ..verification import rebase_only as sends
+from ..verification.findings_ledger import unit_builds
 from ..verification.panel import card_targets, parse_json_dict, parse_json_object_or_none
 from ..verification.pause import build_handoff, build_target, card_phase
 
@@ -62,6 +65,39 @@ def _handoff(raw: Any) -> Optional[dict[str, Any]]:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}
     return parse_json_object_or_none(raw)
+
+
+def newest_handoff(runs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The handoff of a Build's newest completed run itself (`readable_handoffs`: ``None`` when it cannot be read,
+    ``{}`` when nothing was recorded); an older run is never consulted."""
+    done = [r for r in runs if r.get("outcome") == "completed"]
+    return readable_handoffs(done[-1:])[0] if done else {}
+
+
+def send_history_rows() -> list[dict[str, Any]]:
+    """Every row the send history reads (`rebase_only.HISTORY_DECISIONS`, any Workstream), `rebase_only.sequenced` in
+    Decision Trail append order; `sqlite3.Error` / `OSError` / ``ValueError`` when the Trail cannot be read."""
+    return sends.sequenced(query_decisions_in_append_order(sends.HISTORY_DECISIONS, workstream=""))
+
+
+def governing_history(repos: frozenset[str], change_id: Any, live: Optional[str], rows: list[dict[str, Any]]
+                      ) -> Optional[sends.SendHistory]:
+    """The send history (`rebase_only.resolve_sends`) of the newest Build of the Unit whose Factonio rebase-only rows
+    the Change carries (`rebase_only.maintenance_scope`), rooted at that Build's own newest handoff (no head unless
+    it is done), else ``None`` when the Change has no confirmed rebase-only send or unsettled attempt. `StateUnknown`
+    when the board cannot be read."""
+    scope = sends.maintenance_scope(rows, repos, change_id)
+    if scope is None:
+        return None
+    workstream, unit = str(scope[0] or ""), scope[1]
+    tasks, runs = require_workstream_cards(workstream, lambda status: StateUnknown(
+        f"the board kanban.db is {status}; the Build of the Change cannot be bound", workstream))
+    newest = (unit_builds(tasks, unit) or [{}])[-1]
+    card = str(newest.get("id") or "")
+    head = sends.root_head(newest_handoff(list(runs.get(card) or [])), change_id) \
+        if newest.get("status") == "done" else None
+    identity = {"workstream": workstream, "change_id": change_id, "unit": unit, "build_card_id": card}
+    return sends.resolve_sends(identity, head, rows, repos, live)
 
 
 def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]], *, free_text: bool = True

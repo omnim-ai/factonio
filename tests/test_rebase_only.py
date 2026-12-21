@@ -117,10 +117,15 @@ class Fx:
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
+        from factonio import trail
+
         body = f"## Factonio Build Card\n- Repository: `{REPO}`\n- Unit: `{unit}`\n\n## Unit\nwork\n"
         with connect_closing() as conn:
             card = kb.create_task(conn, title=f"[build] {unit}", body=body, assignee="factonio", tenant=ws,
                                   skills=["factonio:build"])
+        trail.record_transition("spawn_build", workstream=ws, repo_slug=SLUG, phase="build", card_id=card,
+                                result="spawned")  # as `spawn_build_card` records every Build
+        with connect_closing() as conn:
             if status == "done":
                 kb.complete_task(conn, card, result="ok", summary="built", force=True,
                                  metadata={"repo": REPO, "pr_number": pr, "head_sha": head or self.head,
@@ -241,7 +246,7 @@ def _resolve(fx: Fx, *, completed_at: Any = "keep", equal_to: str = "") -> tuple
             conn.execute("UPDATE tasks SET completed_at = ? WHERE id = ?", (value, fx.builds[-1]))
     facts = _resume_facts(fx)
     build = next(b for b in facts["builds"] if b["card_id"] == fx.builds[-1])
-    return pause.resolve_head(build, facts["restacks"])
+    return pause.resolve_head(build, facts)
 
 
 def _resume_head(fx: Fx, **kw: Any) -> Optional[str]:
@@ -336,6 +341,20 @@ class Refusals:
         _recheck(cards, live)
         test.assertIsNone(_landing(fx, live))
 
+    def assert_unknown_refusal(self, fx: Fx, out: dict[str, Any], needle: str) -> None:
+        """A refusal that sent nothing and reports unreadable governing state (``blocked_by: state_unknown``)."""
+        self.assert_refused(fx, out, needle)
+        test: Any = self
+        test.assertEqual(out.get("blocked_by"), "state_unknown")
+
+    def assert_fix_spends_one_retry(self, before: dict[str, Any]) -> None:
+        """An ordinary Fix Build of Unit `u1` spends exactly one Retry, execution and Card more than ``before``."""
+        from factonio.orchestrator import spawn_build_card
+
+        test: Any = self
+        test.assertTrue(spawn_build_card(REPO, WS, "Fix", "Fix the finding", unit="u1")["task_id"])
+        test.assertEqual(_retries(), {key: count + 1 for key, count in before.items()})
+
     def assert_conflict(self, fx: Fx, **args: Any) -> dict[str, Any]:
         """A conflict at ``a.txt`` of the Change's commit: refused before push, with Build Retry guidance."""
         test: Any = self
@@ -352,8 +371,6 @@ class TestBudget(Refusals, unittest.TestCase):
         _isolate_tempdir(self)
 
     def test_disjoint_drift_at_four_of_five_advances_the_same_branch_and_leaves_the_fifth_for_a_fix(self):
-        from factonio.orchestrator import spawn_build_card
-
         with fixture(builds=5, max_retries=5) as fx:
             main = fx.trunk({"b.txt": "b\ntrunk\n"})
             before = _state()
@@ -371,10 +388,7 @@ class TestBudget(Refusals, unittest.TestCase):
                              _git(fx.origin, "log", "-1", "--format=%an <%ae> %ad|%cn %cd|%B", fx.head))
             self.assertEqual(_state(), before)  # no Card, run, Retry, assessment or other Trail row
             self.assertEqual(_kinds(), ["reverify_required", "send_attempted"])
-
-            fix = spawn_build_card(REPO, WS, "Fix", "Fix the finding", unit="u1")
-            self.assertTrue(fix["task_id"])
-            self.assertEqual(_retries(), {"retries": 5, "executions": 6, "cards": 6})
+            self.assert_fix_spends_one_retry(before["retries"])  # the fifth Retry is still there for a fix
 
     def test_clean_replay_at_retry_limit_requires_fresh_verify(self):
         with fixture(builds=2, max_retries=1) as fx:
@@ -389,20 +403,17 @@ class TestBudget(Refusals, unittest.TestCase):
                 "tool": "factonio_spawn_verify", "repo": REPO, "workstream": WS, "change_id": PR,
                 "head_sha": res["new_head_sha"], "impl_card_id": fx.builds[-1], "unit": "u1"})
             self.assertEqual(_state(), before)
-            self.assertEqual((_rows("spawn_assessment"), _rows("spawn_build"), _rows("spawn_verify")), ([], [], []))
+            self.assertEqual((_rows("spawn_assessment"), len(_rows("spawn_build")), _rows("spawn_verify")),
+                             ([], 2, []))  # only the two Builds the fixture spawned
 
     def test_a_conflict_stops_before_push_and_the_fix_spends_an_ordinary_retry(self):
-        from factonio.orchestrator import spawn_build_card
-
         with fixture(builds=2, max_retries=5, feature=[_lines(l10="line 10\nfeature entry")]) as fx:
             fx.trunk({"a.txt": _lines(l10="line 10\ntrunk entry", l20="trunk far edit")})
             before = _state()
             stop = self.assert_conflict(fx)
             self.assertNotIn("feature entry", json.dumps(stop))  # no file bodies
             self.assertEqual(_state(), before)  # no automatic Build, assessment or Retry
-            fix = spawn_build_card(REPO, WS, "Fix", "Resolve the conflict and rebase", unit="u1")
-            self.assertTrue(fix["task_id"])
-            self.assertEqual(_retries()["retries"], before["retries"]["retries"] + 1)
+            self.assert_fix_spends_one_retry(before["retries"])
 
     def test_a_real_fix_at_the_limit_follows_the_existing_limit_flow(self):
         with fixture(builds=2, max_retries=1) as fx:
@@ -666,9 +677,8 @@ class TestScope(Refusals, unittest.TestCase):
                 return real(args, **kw)
 
             with mock.patch.object(shell, "run_git", racing):
-                self.assert_refused(fx, fx.call(), "nothing was sent. Its attempt stays recorded", head=racer,
-                                    attempted=True)
-            self.assertEqual(_resolve(fx), (racer, None))  # resume reads the live head, the racer's
+                self.assert_refused(fx, fx.call(), "is settled as not sent", head=racer, attempted=True)
+            self.assertEqual(_resolve(fx), (fx.head, None))  # a settled non-send changes nothing: the recorded head
 
     def test_an_unrecordable_attempt_refuses_before_the_push(self):
         from factonio.repos import rebase_only as shell
@@ -684,8 +694,7 @@ class TestScope(Refusals, unittest.TestCase):
             fx.trunk({"b.txt": "b\nmoved\n"})
             with mock.patch.object(shell, "log_decision_once", unrecordable):
                 out = fx.call()
-            self.assert_refused(fx, out, "cannot record the attempt verifiably")
-            self.assertEqual(out["blocked_by"], "state_unknown")
+            self.assert_unknown_refusal(fx, out, "cannot record the attempt verifiably")
 
     def test_divergent_push_destination_refuses_before_write(self):
         configs = {"pushurl": [("remote", "set-url", "--push", "origin", "{other}")],
@@ -742,7 +751,9 @@ class TestScope(Refusals, unittest.TestCase):
                 self.assertNotIn(str(fx.origin), json.dumps(out))
                 self.assertEqual((fx.origin_ref(BRANCH), _kinds()),
                                  (fx.head, ["not_sent", "send_attempted"] if pushed is False else ["send_attempted"]))
-                self.assertEqual((out["reverify_required"], _resolve(fx)), (pushed is None, (fx.head, None)))
+                head, why = _resolve(fx)  # resume: a settled rejection keeps the head, an unsettled attempt reconciles
+                self.assertEqual((out["reverify_required"], head, "reconcile_required" in str(why)),
+                                 (pushed is None, None if pushed is None else fx.head, pushed is None))
                 if pushed is None:  # an unsettled attempt is never pushed again before reconciliation
                     again = fx.call()
                     self.assertEqual((again["pushed"], again.get("reconcile_required"), _kinds()),
@@ -795,7 +806,8 @@ class TestScope(Refusals, unittest.TestCase):
                 self.assertEqual((out["ok"], out["pushed"], out.get("reconcile_required")), (False, None, True), out)
                 self.assertEqual((fx.origin_ref(BRANCH), _kinds(), out.get("verify_handoff")),
                                  (out["new_head_sha"], ["send_attempted"], None))
-                self.assertEqual(_resolve(fx), (out["new_head_sha"], None))  # resume reads the Change's live head
+                head, why = _resolve(fx)  # resume never adopts the unconfirmed head the Change now shows
+                self.assertEqual((head, "has no confirmed outcome (reconcile_required)" in str(why)), (None, True))
                 again = fx.call(expected_head_sha=out["new_head_sha"])  # never pushed or recorded again
                 self.assertEqual((again["ok"], again["pushed"], _kinds()), (False, False, ["send_attempted"]))
                 self.assertIn("reconcile", again["error"])
@@ -830,9 +842,7 @@ class TestScope(Refusals, unittest.TestCase):
             fx.gh.default = "trunk"  # the forge's default moved; the Change still targets the registered main
             self.assert_refused(fx, fx.call(), "not the registered 'main'")
             fx.gh.default = None  # GitHub answered without its default branch
-            out = fx.call()
-            self.assert_refused(fx, out, "default branch cannot be read")
-            self.assertEqual(out["blocked_by"], "state_unknown")
+            self.assert_unknown_refusal(fx, fx.call(), "default branch cannot be read")
             for live, needle, blocked in (("trunk", "not the registered 'main'", None),
                                           (ForgeError("glab api failed"), "cannot be read", "state_unknown")):
                 with self.subTest(live=live):  # another forge: its gate only repeats the registered default
@@ -956,7 +966,7 @@ class TestVerification(Refusals, unittest.TestCase):
             self.assertIn("not its proven head", out["error"])
             self.assertEqual((_resume_head(fx), fx.origin_ref(BRANCH)), (fx.head, manual))  # legacy: recorded head
             self.assertEqual(pause.forge_operations([note], ""), [])
-            self.assertIs(publish_verify.rebase_maintained(REPO, PR), False)
+            self.assertIs(publish_verify.rebase_maintained(REPO, PR, manual), False)
             item = ledger.build_item(note, superseded_by=[], registered=[], flags={})  # never shown as a rebase
             self.assertEqual((item["label"], item["category"]), ("Rebase change", "system"))
 
@@ -1001,7 +1011,7 @@ class TestVerification(Refusals, unittest.TestCase):
                 self.assertIn("rebase-only update replaced", str(gate(**kw)))
             with mock.patch.object(publish_verify, "_maintenance_refusal", return_value=(False, None)):
                 self.assertIsNone(gate(allow_patch_continuity=True))  # the patches really match: only the row refuses
-            with mock.patch.object(publish_verify, "_maintenance_rows", return_value=None):
+            with mock.patch.object(publish_verify, "send_history_rows", side_effect=sqlite3.OperationalError("x")):
                 self.assertIn("cannot be read", str(gate(allow_patch_continuity=True)))
             _recheck(cards, None)  # a legacy pass that records no head never vouches for a maintained Change
             self.assertIn("records no head", str(gate()))
@@ -1023,7 +1033,7 @@ class TestVerification(Refusals, unittest.TestCase):
                 live = last["new_head_sha"]
                 _git(fx.local, "fetch", "-q", "origin")
                 bind = publish_verify.head_binding(live, allow_patch_continuity=True, cwd=fx.local, base_branch="main",
-                                                   maintained_change=publish_verify.rebase_maintained(REPO, PR))
+                                                   maintained_change=publish_verify.rebase_maintained(REPO, PR, live))
                 for verdict_head in (fx.head, first["new_head_sha"]):  # the lineage ancestor and the direct predecessor
                     with self.subTest(verdict_head=verdict_head):
                         self.assertIn("rebase-only update replaced", str(bind(verdict_head)))
@@ -1034,7 +1044,7 @@ class TestVerification(Refusals, unittest.TestCase):
             legacy = fx.legacy_restack()
             self.assertIsNone(_landing(fx, legacy["new_head_sha"]))
 
-    def test_an_attempted_send_needs_exact_head_verify_even_unconfirmed_or_unrecorded(self):
+    def test_an_attempted_send_needs_exact_head_verify_and_an_unsettled_one_reconciles(self):
         from factonio.repos import publish_verify
         from factonio.repos import rebase_only as shell
 
@@ -1062,12 +1072,18 @@ class TestVerification(Refusals, unittest.TestCase):
                                   "unrecorded": (False, True, True)}[how], out)
                 self.assertNotEqual(fx.origin_ref(BRANCH), fx.head)  # the push landed every time
                 self.assertIn("send_attempted", _kinds())
-                self.assertEqual(_resolve(fx), (fx.gh.head(), None))  # resume reads the forge's live head
                 untracked = gate()
                 self.assertEqual((untracked.untracked, "rebase-only update replaced" in str(untracked.refusal)),
                                  (False, True))
+                head, why = _resolve(fx)
+                if how == "confirmed":  # resume follows the confirmed send, landing needs a fresh round at it
+                    self.assertEqual((head, why), (fx.origin_ref(BRANCH), None))
+                    self.assert_fresh_verify_lands(fx, _checks(fx.head), fx.origin_ref(BRANCH))
+                    continue
+                self.assertEqual((head, "reconcile_required" in str(why)), (None, True))  # neither A nor B
                 fx.gh.frozen = None
-                self.assert_fresh_verify_lands(fx, _checks(fx.head), fx.origin_ref(BRANCH))
+                _checks(fx.origin_ref(BRANCH))  # even a passing round at the head the Change shows lands nothing
+                self.assertIn("has no confirmed outcome (reconcile_required)", str(_landing(fx, fx.origin_ref(BRANCH))))
 
     def test_a_later_send_back_to_an_earlier_head_resumes_at_that_sent_head(self):
         from factonio.repos import restack_pr
@@ -1118,7 +1134,7 @@ class TestVerification(Refusals, unittest.TestCase):
             self.assertEqual(sorted((r["result"], r["evidence"]["head_branch"], core.is_factonio_row(r)) for r in rows),
                              [("reverify_required", "[redacted]", True), ("send_attempted", "[redacted]", True)])
             self.assertEqual(res["trail_decision_id"], next(r["id"] for r in rows if r["result"] == "reverify_required"))
-            self.assertIs(publish_verify.rebase_maintained(REPO, PR), True)
+            self.assertIs(publish_verify.rebase_maintained(REPO, PR, res["new_head_sha"]), True)
             self.assertEqual(_resume_head(fx), res["new_head_sha"])
             self.assert_fresh_verify_lands(fx, cards, res["new_head_sha"])
 
@@ -1146,27 +1162,6 @@ class TestVerification(Refusals, unittest.TestCase):
             stale = fx.call(expected_head_sha=first["new_head_sha"])  # a stale repeat stays a non-send
             self.assertEqual((stale["ok"], stale["pushed"], stale["already_applied"], len(_sent())),
                              (False, False, True, 3))
-
-    def test_each_send_occurrence_needs_its_own_verify_round_even_at_a_head_verified_before(self):
-        from factonio.repos import restack_pr
-
-        dates = {"GIT_AUTHOR_DATE": "2001-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z"}
-        with mock.patch.dict(os.environ, dates), fixture() as fx:
-            base1 = fx.trunk({"b.txt": "b\nfirst\n"})
-            _git(fx.seed, "push", "-q", "origin", f"{base1}:refs/heads/previous")
-            first = fx.call()
-            base2 = fx.trunk({"b.txt": "b\nfirst\nsecond\n"})
-            c = fx.call(expected_head_sha=first["new_head_sha"])["new_head_sha"]
-            cards = _checks(c)  # a complete, passing round at C after its send
-            self.assertEqual((_landing(fx, c), _due(fx)), (None, ([], [])))
-            with fx.forge():  # a real legacy rollback C -> B, then the same B -> C sent again
-                restack_pr(REPO, PR, new_base="previous", old_base_sha=base2, retarget=False, workstream=WS)
-            again = fx.call(expected_head_sha=first["new_head_sha"])
-            self.assertEqual((again["pushed"], again["new_head_sha"]), (True, c), again)
-            self.assertIn("newest rebase-only send occurrence", str(_landing(fx, c)))
-            self.assertEqual(_due(fx), ([c], []))  # the round from before the resend never counts
-            self.assert_fresh_verify_lands(fx, cards, c)
-            self.assertEqual(_due(fx), ([], []))
 
     def test_a_superseding_build_keeps_its_head_after_older_mixed_sends(self):
         with fixture() as fx:
@@ -1222,7 +1217,7 @@ class TestVerification(Refusals, unittest.TestCase):
                 self.assertEqual(fx.origin_ref(BRANCH), last["new_head_sha"])
                 self.assertTrue(_needs_live(fx))  # after a rebase-only send resume reads the Change's live head
 
-    def test_resume_reads_the_live_change_head_never_the_send_history(self):
+    def test_resume_follows_the_proven_tip_and_reconciles_an_unreadable_live_head(self):
         from factonio import trail
 
         with fixture() as fx:
@@ -1231,7 +1226,7 @@ class TestVerification(Refusals, unittest.TestCase):
             self.assertTrue(first["ok"], first)
             trail.record_transition("restack_change", workstream="", repo_slug=SLUG, phase="gate", result="continuous",
                                     evidence={"change_id": PR, "old_head_sha": fx.head, "new_head_sha": "c" * 40,
-                                              "pushed": True, "dry_run": False})  # an unprovable, conflicting send
+                                              "pushed": True, "dry_run": False})  # an unattributable send: no link
             self.assertEqual(_resolve(fx), (first["new_head_sha"], None))
             out = fx.call(expected_head_sha=first["new_head_sha"])  # already current: nothing to send
             self.assertEqual((out["ok"], out["noop"], out["pushed"], out["reverify_required"]), (True, True, False, False))
@@ -1248,11 +1243,11 @@ class TestVerification(Refusals, unittest.TestCase):
         with fixture() as fx:
             fx.trunk({"b.txt": "b\nz\n"})
             res = fx.call()
-            facts = [f for f in pause_resume._restacks(REPO, WS) if f.get("decision") == "rebase_change"
+            facts = [f for f in pause_resume._sends(REPO) if f.get("decision") == "rebase_change"
                      and f["result"] == "reverify_required"]  # the pending attempt before it links nothing
-            self.assertEqual([(f["pr_number"], f["head_sha"], f["evidence"]["build_card_id"], f["evidence"]["unit"],
-                               f["evidence"]["old_head_sha"]) for f in facts],
-                             [(PR, res["new_head_sha"], fx.builds[-1], "u1", fx.head)])
+            self.assertEqual([(f["evidence"]["change_id"], f["evidence"]["new_head_sha"], f["evidence"]["build_card_id"],
+                               f["evidence"]["unit"], f["evidence"]["old_head_sha"], f["repo"]) for f in facts],
+                             [(PR, res["new_head_sha"], fx.builds[-1], "u1", fx.head, REPO)])
             self.assertEqual(_resume_head(fx), res["new_head_sha"])
             ops = pause.forge_operations(_rows("rebase_change"), "")
             self.assertEqual([(o["kind"], o["head_sha"]) for o in ops], [("rebase_change", res["new_head_sha"])])
@@ -1276,61 +1271,71 @@ class TestVerification(Refusals, unittest.TestCase):
     def test_pure_core_lineage_destination_and_send_outcomes(self):
         from factonio.verification import rebase_only as core
 
-        ident, repos = {"repo": REPO, "change_id": PR, "unit": "u1", "build_card_id": "t_b"}, frozenset({REPO})
+        ident, repos = {"workstream": WS, "change_id": PR, "unit": "u1", "build_card_id": "t_b"}, frozenset({REPO})
         b, c, d = "b" * 40, "c" * 40, "d" * 40
+        sent_, pend, unsent = "reverify_required", "send_attempted", "not_sent"
 
-        def own(old: str, new: str, **extra: Any) -> dict[str, Any]:
+        def own(old: str, new: str, result: str = sent_, occurrence: int = 0, **extra: Any) -> dict[str, Any]:
             ev = {"repo": "Acme/Sample", "change_id": PR, "unit": "u1", "build_card_id": "t_b", "old_head_sha": old,
-                  "new_head_sha": new, "pushed": True, **extra}
-            return {"decision": "rebase_change", "result": "reverify_required", "workstream": WS, "evidence": ev,
-                    "id": core.provenance_id(WS, ev)}
+                  "new_head_sha": new, "pushed": {sent_: True, pend: None}.get(result, False), "occurrence": occurrence,
+                  **extra}
+            return {"decision": "rebase_change", "result": result, "workstream": WS, "evidence": ev,
+                    "id": core.provenance_id(WS, ev, result)}
+
+        def sent(old: str, new: str, occurrence: int = 0, **extra: Any) -> list[dict[str, Any]]:
+            return [own(old, new, pend, occurrence, **extra), own(old, new, sent_, occurrence, **extra)]
 
         def legacy(old: str, new: str, result: str = "continuous", **extra: Any) -> dict[str, Any]:
-            shape = {k: False for k in core.LEGACY_EVIDENCE_KEYS}
-            return {"decision": "restack_change", "result": result, "repo_slug": REPO, "phase": "gate",
-                    "actor": "orchestrator", "evidence": {**shape, "change_id": PR, "old_head_sha": old,
-                                                          "new_head_sha": new, "pushed": True, **extra}}
+            ev = {**{k: False for k in core.LEGACY_EVIDENCE_KEYS}, "change_id": PR, "old_head_sha": old,
+                  "new_head_sha": new, "pushed": True, "receipt": f"r{old[0]}{new[0]}", **extra}
+            return {"decision": "restack_change", "result": result, "repo_slug": REPO, "workstream": "",
+                    "actor": "cli", "phase": "gate", "evidence": ev, "id": core.legacy_receipt_id("", ev, result)}
 
-        def pending(old: str, new: str, outcome: Optional[str] = None) -> dict[str, Any]:
-            row = own(old, new, pushed=None, occurrence=0)
-            result = outcome or "send_attempted"
-            return {**row, "result": result, "id": core.provenance_id(WS, row["evidence"], result)}
+        def history(rows: list[dict[str, Any]], live: Optional[str], head: Optional[str] = SHA_X) -> Any:
+            return core.resolve_sends(ident, head, core.sequenced(rows), repos, live)
 
-        def heads(rows: list[dict[str, Any]]) -> frozenset[str]:
-            return core.proven_heads(SHA_X, rows, ident, repos)
-
+        lookalike = {**legacy(SHA_X, d), "actor": "human", "phase": "note", "id": "d_000000000000"}
         ignored = [{**own(SHA_X, d), "id": "d_000000000000"}, {**own(SHA_X, d), "result": "refused"},
-                   own(SHA_X, d, build_card_id="t_other"), legacy(SHA_X, d, dry_run=True), legacy(SHA_X, d, pushed=False),
-                   legacy(d, c), pending(SHA_X, d), pending(SHA_X, d, "not_sent"), {**legacy(SHA_X, d), "actor": "cli"},
-                   {**legacy(SHA_X, d), "actor": "human"}, {**legacy(SHA_X, d), "phase": "note"},
-                   legacy(SHA_X, d, decision_kind="note"),
-                   {**legacy(SHA_X, d), "evidence": {"change_id": PR, "old_head_sha": SHA_X, "new_head_sha": d,
-                                                     "pushed": True, "dry_run": False}}]
-        # forged, unsent, another Build, previews, pre-history, a rejected attempt and every same-named note
-        self.assertEqual(heads(ignored), {SHA_X})
-        self.assertIn("reconcile_required", str(core.unresolved_attempt([*ignored, pending(b, c)], ident, repos)))
-        self.assertIsNone(core.unresolved_attempt([*ignored, pending(SHA_X, b), own(SHA_X, b, occurrence=0)], ident,
-                                                  repos))
-        self.assertEqual(heads([*ignored, pending(SHA_X, b), own(SHA_X, b, occurrence=0)]), {SHA_X, b})
-        self.assertEqual(core.next_occurrence([pending(SHA_X, b), pending(SHA_X, c)], WS, own(SHA_X, b)["evidence"]), 1)
-        for rows in ([own(SHA_X, b), legacy(b, c)], [legacy(SHA_X, b), own(b, c)], [own(SHA_X, b), own(b, c), legacy(c, b)],
-                     [own(SHA_X, b), legacy(b, c, result="error")]):  # a pushed legacy send whose retarget failed
-            self.assertEqual(heads([*ignored, *rows]), {SHA_X, b, c})
-        self.assertEqual(heads([own(d, b), legacy(d, c)]), {SHA_X})  # sends from outside the Build's own content
+                   *sent(SHA_X, d, build_card_id="t_other"), legacy(SHA_X, d, dry_run=True),
+                   legacy(SHA_X, d, pushed=False), legacy(d, c), own(SHA_X, d, pend), own(SHA_X, d, unsent),
+                   lookalike, {**legacy(SHA_X, d), "id": "d_000000000000"},  # the owner CLI's shape, not its receipt
+                   {**legacy(SHA_X, d), "evidence": {**legacy(SHA_X, d)["evidence"], "new_head_sha": c}},  # tampered
+                   {**legacy(SHA_X, d), "evidence": {k: v for k, v in legacy(SHA_X, d)["evidence"].items()
+                                                     if k != "receipt"}}]
+        # forged, unsent, another Build, previews, another head, a settled rejection and every same-named note
+        self.assertEqual(history(ignored, SHA_X), (SHA_X, None, False, None, frozenset({SHA_X})))
+        self.assertIn("not its proven head", str(history(ignored, d).reconcile))  # live d is no send of this Build
+        self.assertEqual((core.is_system_restack(legacy(SHA_X, b)), core.is_system_restack(lookalike)), (True, False))
+        for rows in ([own(SHA_X, b, pend)], [*sent(SHA_X, b), own(b, c, pend)], [own(SHA_X, b, sent_)],
+                     [own(SHA_X, b, pend), own(SHA_X, b, unsent), own(SHA_X, b, pend, 1)], sent(d, b)):
+            with self.subTest(unresolved=[r["result"] for r in rows]):  # unsettled, unmatched or off the chain
+                self.assertEqual((history(rows, b).tip, "reconcile_required" in str(history(rows, b).reconcile)),
+                                 (None, True))
+        self.assertIn("records no head", str(history([], SHA_X, head=None).reconcile))
+        for rows, tip in (([*sent(SHA_X, b), legacy(b, c)], c), ([legacy(SHA_X, b), *sent(b, c)], c),
+                          ([*sent(SHA_X, b), *sent(b, c), legacy(c, b)], b),  # a later send back to an earlier head
+                          ([*sent(SHA_X, b), legacy(b, c, result="error")], c),  # a pushed legacy send, retarget failed
+                          ([legacy(SHA_X, b), {"decision": "spawn_build", "card_id": "t_b"}], SHA_X)):  # superseded
+            with self.subTest(tip=tip[:1], kinds=[r["decision"] for r in rows]):
+                self.assertEqual(history([*ignored, *rows], tip)[:2], (tip, None))
+        resend = history([*sent(SHA_X, b), *sent(b, c), legacy(c, b), *sent(b, c, 1)], c)
+        self.assertEqual((resend.tip, resend.maintained, resend.boundary), (c, True, 6))  # the second B -> C counts
+        self.assertEqual(core.next_occurrence([own(SHA_X, b, pend), own(SHA_X, c, pend)], WS, own(SHA_X, b)["evidence"]),
+                         1)
+        self.assertEqual([core.round_refusal(resend, seq) is None for seq in (None, True, 3, 6, 7)],
+                         [False, False, False, False, True])
+        self.assertIsNone(core.round_refusal(history([legacy(SHA_X, b)], b), None))  # no rebase-only send: legacy
+        self.assertIn("reconcile_required", str(core.round_refusal(history(sent(SHA_X, b), d), 99)))
         spellings = frozenset({"acme/sample"})
-        for rows, expected in (([own(SHA_X, b)], True), ([pending(SHA_X, b)], True), ([ignored[2]], True),
-                               ([*ignored[:2], legacy(SHA_X, b)], False), ([own(SHA_X, b, change_id=8)], False)):
-            self.assertIs(core.maintained(rows, spellings, PR), expected, rows)
-        proven = frozenset({SHA_X, b, c})
-        self.assertEqual(core.head_refusal(SHA_X, b, proven)[1], True)  # already applied
-        self.assertEqual(core.head_refusal(d, b, proven)[1], False)
-        self.assertEqual(core.head_refusal(b, d, proven)[1], False)  # a live head outside them
-        for live in proven:  # the Build's own head, restored over a later send, and each proven successor
-            self.assertIsNone(core.head_refusal(live, live, proven))
-        sends = core.sequenced([pending(SHA_X, b), own(SHA_X, b, occurrence=0), legacy(b, c), pending(c, b)])
-        self.assertEqual([core.round_refusal(sends, spellings, PR, seq) is None for seq in (None, True, 2, 3, 4)],
-                         [False, False, False, True, True])
-        self.assertIsNone(core.round_refusal(sends[2:3], spellings, PR, None))  # no rebase-only row: legacy rules
+        for rows, scope in ((sent(SHA_X, b), (WS, "u1")), ([own(SHA_X, b, pend)], (WS, "u1")),
+                            ([own(SHA_X, b, pend), own(SHA_X, b, unsent)], None), (ignored[:2], None),
+                            ([legacy(SHA_X, b)], None), (sent(SHA_X, b, change_id=8), None)):
+            self.assertEqual(core.maintenance_scope(rows, spellings, PR), scope, rows)
+        chain = history([*sent(SHA_X, b), legacy(b, c)], c)
+        self.assertEqual(core.head_refusal(SHA_X, c, chain)[1:], (True, False))  # already applied
+        self.assertEqual(core.head_refusal(d, c, chain)[1:], (False, False))
+        self.assertEqual(core.head_refusal(c, d, history([*sent(SHA_X, b), legacy(b, c)], d))[1:], (False, True))
+        self.assertIsNone(core.head_refusal(c, c, chain))
         porcelain = f"To x\n!\t{b}:refs/heads/{BRANCH}\t[rejected] (stale info)\nDone\n"
         self.assertEqual([core.push_outcome(rc, out, BRANCH) for rc, out in (
             (0, ""), (1, porcelain), (128, ""), (1, porcelain.replace(BRANCH, "other")), (1, porcelain.replace("!", " ")))],
@@ -1434,6 +1439,200 @@ class TestVerification(Refusals, unittest.TestCase):
         self.assertEqual(mode.call_args.args, (args,))
         self.assertEqual(mode.call_args.kwargs["card_id"], "t_o")
 
+
+@contextlib.contextmanager
+def _push_fails(*, rejected: bool) -> Iterator[None]:
+    """Every `git push` of the rebase-only shell fails without moving the remote: Git's own report shows the ref
+    rejected (``rejected``: a definite non-send) or nothing (the connection dropped: an unconfirmed attempt)."""
+    from factonio.repos import rebase_only as shell
+
+    real = shell.run_git
+    report = f"To origin\n!\t{SHA_X}:refs/heads/{BRANCH}\t[remote rejected] (declined)\nDone\n" if rejected else ""
+
+    def run(args: list[str], **kw: Any) -> Any:
+        if "push" not in args[:2]:
+            return real(args, **kw)
+        return subprocess.CompletedProcess(args, 1 if rejected else 128, report, "push failed")
+
+    with mock.patch.object(shell, "run_git", run):
+        yield
+
+
+class TestSendHistory(Refusals, unittest.TestCase):
+    """Rebase-only authorization, resume and landing decide on one send history: each row of the agreement table runs
+    all three on the same disposable Git, board and Decision Trail history, next to a control that succeeds."""
+
+    def setUp(self) -> None:
+        _isolate_tempdir(self)
+
+    def observe(self, fx: Fx, pin: str, live: Optional[str] = None) -> tuple[Any, ...]:
+        """``(authorization, resume, landing)`` decided now, mutating no ref or Decision Trail row: a preview pinned at
+        ``pin`` (``ok``, ``reconcile_required``), the resume plan (heads it starts, reconcile reasons) and why landing
+        refuses the live head (``live``: the head landing reads; ``None``: it lands)."""
+        before = (_git(fx.origin, "for-each-ref"), _rows("rebase_change"))
+        auth = fx.call(dry_run=True, expected_head_sha=pin)
+        seen = ((auth["ok"], bool(auth.get("reconcile_required"))), _due(fx), _landing(fx, live or fx.origin_ref(BRANCH)))
+        self.assertEqual((_git(fx.origin, "for-each-ref"), _rows("rebase_change")), before)
+        self.assertFalse(auth["pushed"])
+        return seen
+
+    def assert_reconciles(self, fx: Fx, pin: str, live: Optional[str] = None, needle: str = "reconcile_required"
+                          ) -> None:
+        """All three consumers require reconciliation: no push, no guessed Verify target and no landing."""
+        (auth, (starts, unknown), landing) = self.observe(fx, pin, live)
+        self.assertEqual((auth, starts, len(unknown)), ((False, True), [], 1), unknown)
+        for why in (unknown[0], landing):
+            self.assertIn("reconcile_required", str(why))
+            self.assertIn(needle, str(why))
+
+    def test_rejected_push(self):
+        for prior_send in (False, True):
+            with self.subTest(prior_send=prior_send), fixture() as fx:
+                fx.trunk({"b.txt": "b\nfirst\n"})
+                head, cards = fx.head, _checks(fx.head)
+                if prior_send:  # a confirmed, freshly verified send A -> B comes first
+                    head = fx.call()["new_head_sha"]
+                    _recheck(cards, head)
+                    fx.trunk({"b.txt": "b\nfirst\nsecond\n"})
+                control = self.observe(fx, head)
+                self.assertEqual(control, ((True, False), ([], []), None))
+                with _push_fails(rejected=True):
+                    out = fx.call(expected_head_sha=head)
+                self.assertEqual((out["pushed"], out["reverify_required"], fx.origin_ref(BRANCH)), (False, False, head))
+                self.assertIn("not_sent", _kinds())
+                self.assertEqual(self.observe(fx, head), control)  # no send: the prior round still counts
+
+    def test_uncertain_attempt(self):
+        for how in ("unreachable", "rejected_then_unreachable", "landed_unconfirmed"):
+            with self.subTest(how), fixture() as fx:
+                fx.trunk({"b.txt": "b\nfirst\n"})
+                _checks(fx.head)
+                self.assertEqual(self.observe(fx, fx.head), ((True, False), ([], []), None))  # the control
+                if how == "rejected_then_unreachable":  # a settled first attempt, then the same transition again
+                    with _push_fails(rejected=True):
+                        self.assertIs(fx.call()["pushed"], False)
+                if how == "landed_unconfirmed":
+                    fx.gh.frozen = fx.head  # the push lands but the Change still reads back A
+                    out = fx.call()
+                    fx.gh.frozen = None  # now the forge shows B
+                else:
+                    with _push_fails(rejected=False):
+                        out = fx.call()
+                self.assertEqual((out["pushed"], out["reconcile_required"]), (None, True), out)
+                live = fx.origin_ref(BRANCH)
+                self.assertEqual(live == fx.head, how != "landed_unconfirmed")
+                _checks(live)  # even a pass at the head the Change shows lands nothing
+                self.assert_reconciles(fx, live, needle="has no confirmed outcome")
+                self.assertEqual((_kinds().count("send_attempted"), fx.origin_ref(BRANCH)),
+                                 (2 if how == "rejected_then_unreachable" else 1, live))  # never pushed again
+
+    def test_unrecorded_head(self):
+        url = f"https://github.com/{REPO}/pull/{PR}"
+        with fixture() as fx:
+            fx.trunk({"b.txt": "b\nfirst\n"})
+            b = fx.call()["new_head_sha"]
+            self.assertEqual(self.observe(fx, b)[:2], ((True, False), ([b], [])))  # the control: B is due
+            cards = _checks(b)
+            self.assertEqual(self.observe(fx, b), ((True, False), ([], []), None))
+            fx.gh.frozen = fx.head  # a stale forge answer A contradicts the confirmed send
+            self.assert_reconciles(fx, fx.head, live=fx.head, needle="not its proven head")
+            fx.gh.frozen = None
+            _git(fx.seed, "fetch", "-q", "origin", BRANCH)
+            _git(fx.seed, "checkout", "-q", b)
+            manual = _commit(fx.seed, {"m.txt": "manual fix\n"}, "manual fix")  # no recorded send
+            fx.push_branch(manual)
+            _recheck(cards, manual)
+            for pin in (manual, b):  # even a pin matching the live head
+                self.assert_reconciles(fx, pin, needle="not its proven head")
+            fx.push_branch(b)
+            _recheck(cards, b)
+            self.assertEqual(self.observe(fx, b), ((True, False), ([], []), None))  # back on the proven tip
+            _latest_run(fx, json.dumps({"repo": REPO, "pr_number": PR, "published_pr": url}))  # no Build head
+            self.assert_reconciles(fx, b, needle="records no head")
+
+    def test_owner_cli_restack(self):
+        import argparse
+
+        from factonio.entrypoints.commands_workstreams import _run_restack, build_restack_parser
+
+        def cli_restack(fx: Fx) -> str:
+            """The owner's unscoped `hermes factonio restack-change` (its real CLI binding, offline)."""
+            args = build_restack_parser(argparse.ArgumentParser()).parse_args([REPO, str(PR), "--no-retarget"])
+            with fx.forge():
+                res = _run_restack(args)
+            self.assertEqual((res["ok"], res["pushed"]), (True, True), res)
+            row = _rows("restack_change")[0]
+            self.assertEqual((row["actor"], row["workstream"] or ""), ("cli", ""))
+            return res["new_head_sha"]
+
+        for order in ("cli_then_maintenance", "maintenance_cli_maintenance"):
+            with self.subTest(order), fixture() as fx:
+                cards = _checks(fx.head)
+                fx.trunk({"b.txt": "b\nfirst\n"})
+                head = fx.head if order == "cli_then_maintenance" else fx.call()["new_head_sha"]
+                fx.trunk({"b.txt": "b\nfirst\nsecond\n"})
+                b = cli_restack(fx)
+                self.assertNotEqual(b, head)
+                before = _state()
+                fx.trunk({"b.txt": "b\nfirst\nsecond\nthird\n"})
+                self.assertEqual(self.observe(fx, b)[0], (True, False))  # B qualifies
+                c = fx.call(expected_head_sha=b)
+                self.assertEqual((c["ok"], c["pushed"], c["old_head_sha"]), (True, True, b), c)
+                self.assertEqual(_state()["retries"], before["retries"])  # sent without a Build
+                self.assertEqual(_due(fx), ([c["new_head_sha"]], []))
+                self.assert_fresh_verify_lands(fx, cards, c["new_head_sha"])
+
+    def test_rollback_resend(self):
+        from factonio.repos import restack_pr
+
+        dates = {"GIT_AUTHOR_DATE": "2001-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z"}
+        with mock.patch.dict(os.environ, dates), fixture() as fx:
+            base1 = fx.trunk({"b.txt": "b\nfirst\n"})
+            _git(fx.seed, "push", "-q", "origin", f"{base1}:refs/heads/previous")
+            b = fx.call()["new_head_sha"]
+            base2 = fx.trunk({"b.txt": "b\nfirst\nsecond\n"})
+            first = fx.call(expected_head_sha=b)
+            c = first["new_head_sha"]
+            cards = _checks(c)  # a complete, passing round at C after its send
+            self.assertEqual(self.observe(fx, c), ((True, False), ([], []), None))
+            with fx.forge():  # a real confirmed legacy rollback C -> B
+                rollback = restack_pr(REPO, PR, new_base="previous", old_base_sha=base2, retarget=False, workstream=WS)
+            self.assertEqual((rollback["pushed"], rollback["new_head_sha"]), (True, b), rollback)
+            self.assertEqual(self.observe(fx, b)[0], (True, False))  # B qualifies
+            again = fx.call(expected_head_sha=b)  # the same B -> C, really sent again
+            self.assertEqual((again["pushed"], again["new_head_sha"]), (True, c), again)
+            self.assertNotEqual(again["trail_decision_id"], first["trail_decision_id"])
+            refusal = str(_landing(fx, c))  # the old C pass, because the resend is a new occurrence
+            for needle in ("new occurrence", "fresh exact-head round", "rebase-only update replaced"):
+                self.assertIn(needle, refusal)
+            self.assertEqual(_due(fx), ([c], []))
+            self.assert_fresh_verify_lands(fx, cards, c)
+            self.assertEqual(_due(fx), ([], []))
+
+    def test_lookalike_note(self):
+        from factonio import trail
+        from factonio.verification import rebase_only as core
+
+        with fixture() as fx:
+            _checks(fx.head)
+            main = fx.trunk({"b.txt": "b\nfirst\n"})
+            _git(fx.seed, "checkout", "-q", "-B", "manual", main)
+            d = _commit(fx.seed, {"a.txt": _lines(l5="feature line 5", l15="manual")}, "manual")
+            _git(fx.seed, "push", "-q", "origin", "manual")  # D exists, the Change stays at A
+            control = self.observe(fx, fx.head)
+            self.assertEqual(control, ((True, False), ([], []), None))
+            claim = {"repo": REPO, "change_id": PR, "old_head_sha": fx.head, "new_head_sha": d, "pushed": True,
+                     "dry_run": False}
+            cli_shaped = {**{k: False for k in core.LEGACY_EVIDENCE_KEYS}, **claim, "head_branch": BRANCH,
+                          "receipt": "0" * 16}
+            for phase, actor, evidence in (("note", "human", claim), ("gate", "cli", cli_shaped)):
+                trail.log_decision("restack_change", workstream="", repo_slug=SLUG, phase=phase, actor=actor,
+                                   why="historical user note", result="continuous", evidence=evidence)
+            self.assertEqual(self.observe(fx, fx.head), control)  # never followed: no Verify, A still lands
+            auth = fx.call(dry_run=True, expected_head_sha=d)
+            self.assertEqual((auth["ok"], auth["pushed"], fx.origin_ref(BRANCH)), (False, False, fx.head))
+            self.assertIn("not the Change's live head", auth["error"])
+            self.assertIsNotNone(_landing(fx, d))  # the note grants nothing at D
 
 def _needs_live(fx: Fx) -> bool:
     from factonio.verification import pause

@@ -4,6 +4,7 @@ whole stack (``restack_change`` rows); GitLab reads, retargets and lists childre
 from __future__ import annotations
 
 import json
+import secrets
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from typing import Any, Callable, Optional
 from ..config.config import get_repo, resolve_generated_rebuild_command
 from ..foundation.git_cli import git_err
 from ..foundation.validators import is_full_sha, normalize_repo, validate_default_branch, validate_full_sha, validate_pr_number
-from ..verification.rebase_only import LEGACY_EVIDENCE_KEYS, open_change_refusal
+from ..verification.rebase_only import LEGACY_EVIDENCE_KEYS, legacy_receipt_id, open_change_refusal
 from .generated import (
     ConflictReport,
     amend_rebuilt_tip,
@@ -225,6 +226,8 @@ def _record_restack(result: dict[str, Any], *, repo_slug: str, workstream: Optio
         "after_patch_id", "conflict", "conflict_files", "generated_conflict_files", "generated_only_conflict",
         "generated_overlapping_files", "generated_overlap_checked", "generated_rebuilt",
     )
+    evidence = {"change_id": result.get("pr_number"), **{k: result.get(k) for k in keys},
+                "receipt": secrets.token_hex(8)}
     record_transition(
         "restack_change",
         workstream=workstream or "",
@@ -233,8 +236,9 @@ def _record_restack(result: dict[str, Any], *, repo_slug: str, workstream: Optio
         card_id=card_id or "",
         actor=actor,
         why=str(why)[:500],
-        evidence={"change_id": result.get("pr_number"), **{k: result.get(k) for k in keys}},
+        evidence=evidence,
         result=outcome,
+        row_id=legacy_receipt_id(workstream, evidence, outcome),  # writer provenance: no note has this id
     )
 
 

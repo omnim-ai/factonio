@@ -1,12 +1,14 @@
 """Rebase-only update of one tracked, open, unstacked Change (`factonio_restack_change` with ``rebase_only: true``).
 
-The shell of `verification.rebase_only`: it gathers the board's Build records, the Decision Trail's confirmed sends,
-the forge's live Change, the remote's push destination and Git's history, replays the Change cleanly in an isolated
-repository (`repos.rebase_replay`) and, only when every proof holds, pushes the proven tip once to the registered
-remote's same head branch with a lease on the expected head. Just before that push it records a pending
-``rebase_change`` attempt (so even an unconfirmed send requires exact-head Verify at landing); it reports a send only
-after the registered Change reads back the exact new head, then records the one confirmed ``rebase_change`` decision. No Build Card, Retry, assessment, owner
-decision, retarget, new Change or carried Verdict is ever created; a refusal sends nothing and grants nothing.
+The shell of `verification.rebase_only`: it gathers the board's Build records, the Decision Trail's send history
+(`build_records.send_history_rows`, resolved once by `core.resolve_sends` against the live head), the forge's live
+Change, the remote's push destination and Git's history, replays the Change cleanly in an isolated repository
+(`repos.rebase_replay`) and, only when every proof holds, pushes the proven tip once to the registered remote's same
+head branch with a lease on the expected head. Just before that push it records a pending ``rebase_change`` attempt
+(an outcome that is never confirmed leaves the history uncertain: reconcile); it reports a send only after the
+registered Change reads back the exact new head, then records the one confirmed ``rebase_change`` decision. No Build
+Card, Retry, assessment, owner decision, retarget, new Change or carried Verdict is ever created; a refusal sends
+nothing and grants nothing.
 """
 
 from __future__ import annotations
@@ -23,11 +25,11 @@ from ..config.config import get_repo
 from ..foundation.git_cli import clean_git_env, run_git
 from ..foundation.validators import is_full_sha, validate_default_branch
 from ..foundation.vocabulary import StateUnknown
-from ..trail import get_decision, log_decision_once, query_decisions_in_append_order
+from ..trail import get_decision, log_decision_once
 from ..verification import rebase_only as core
 from ..verification.findings_ledger import unit_builds
 from ..verification.panel import local_target_from_body, parse_unit_slug
-from .build_records import readable_handoffs, recorded_target, require_workstream_cards
+from .build_records import newest_handoff, recorded_target, require_workstream_cards, send_history_rows
 from .forge import FORGE_ERRORS, change_url, entry_checkout, repo_forge, repo_forge_id, repo_identity
 from .generated import classify_restack_overlap
 from .git_ops import fetch_refspec, is_local_only_repo, local_only_error, remote_branch_commit, verify_or_fetch_commit
@@ -72,9 +74,9 @@ def _repos(entry: Mapping[str, Any]) -> frozenset[str]:
 def _recorded(req: core.RebaseRequest, entry: Mapping[str, Any], card: Mapping[str, Any],
               runs: list[dict[str, Any]]) -> tuple[str, Optional[str]]:
     """The head and branch the Build's own newest completed run handed off (`core.recorded_change`), when the target
-    resume and Verify project for the Card (`build_records.recorded_target`) is that same Change."""
-    done = [r for r in runs if r.get("outcome") == "completed"]
-    handoff = readable_handoffs(done[-1:])[0] if done else {}
+    resume and Verify project for the Card (`build_records.recorded_target`) is that same Change. A handoff that
+    binds the Change but records no head leaves the send history without a root: reconcile."""
+    handoff = newest_handoff(runs)
     url = change_url(entry, req.change_id)
     try:
         target: Mapping[str, Any] = recorded_target(card, runs)[2]
@@ -85,28 +87,15 @@ def _recorded(req: core.RebaseRequest, entry: Mapping[str, Any], card: Mapping[s
         change_id=req.change_id, local_stamp=local_target_from_body(card.get("body")) is not None,
         projected=(target["repo"], target["pr_number"]))
     if error is not None or head is None:
-        unreadable = {"blocked_by": UNKNOWN} if handoff is None else {}  # recorded, but it cannot be decoded
-        raise Refused(f"Build Card {req.impl_card_id} does not bind to Change #{req.change_id}: {error}", **unreadable)
+        extra = {"blocked_by": UNKNOWN} if handoff is None else {"reconcile_required": True} \
+            if error == core.NO_HEAD else {}  # unreadable: unknown state; readable without a head: no root
+        raise Refused(f"Build Card {req.impl_card_id} does not bind to Change #{req.change_id}: {error}", **extra)
     return head, branch
 
 
-def _lineage(entry: Mapping[str, Any], identity: Mapping[str, Any], head: str
-             ) -> tuple[frozenset[str], list[dict[str, Any]]]:
-    """``(proven heads, rows)``: the Build's `core.proven_heads` and the ``rebase_change`` / ``restack_change`` rows,
-    in Decision Trail append order, they were read from. An own attempt without an outcome refuses: reconcile."""
-    try:
-        rows = query_decisions_in_append_order((core.LEGACY_DECISION, core.REBASE_DECISION), workstream="")
-    except (sqlite3.Error, OSError, ValueError):
-        raise Refused("the Decision Trail cannot be read; nothing was sent", blocked_by=UNKNOWN) from None
-    unresolved = core.unresolved_attempt(rows, identity, _repos(entry))
-    if unresolved is not None:
-        raise Refused(f"{unresolved}; reconcile the branch and the Decision Trail (or route the work to an ordinary "
-                      "Build Retry) before any rebase-only update", reconcile_required=True)
-    return core.proven_heads(head, rows, identity, _repos(entry)), rows
-
-
 def _bind(req: core.RebaseRequest, entry: Mapping[str, Any]) -> dict[str, Any]:
-    """The Build, Unit, recorded branch and proven heads this request binds to (`Refused` otherwise)."""
+    """The Build, Unit, recorded head and branch this request binds to and the send history rows (`Refused`
+    otherwise); the history itself is resolved against the live head (`_gate`)."""
     tasks, runs = _board(req)
     card = next((t for t in tasks if str(t.get("id")) == req.impl_card_id), None)
     if card is None:
@@ -116,10 +105,17 @@ def _bind(req: core.RebaseRequest, entry: Mapping[str, Any]) -> dict[str, Any]:
     if error is not None:
         raise Refused(error)
     head, branch = _recorded(req, entry, card, list(runs.get(req.impl_card_id) or []))
+    try:
+        rows = send_history_rows()
+    except (sqlite3.Error, OSError, ValueError):
+        raise Refused("the Decision Trail cannot be read; nothing was sent", blocked_by=UNKNOWN) from None
     identity = {"workstream": req.workstream, "repo": str(entry["repo"]).lower(), "change_id": req.change_id,
                 "unit": unit, "build_card_id": req.impl_card_id}
-    heads, rows = _lineage(entry, identity, head)
-    return {"unit": unit, "branch": branch, "identity": identity, "heads": heads, "rows": rows}
+    unsettled = core.resolve_sends(identity, head, rows, _repos(entry), None, confirm=False).reconcile
+    if unsettled is not None:  # an unresolved history refuses before any forge read or push
+        raise Refused(f"{unsettled}; reconcile the branch and the Decision Trail before any rebase-only update; "
+                      "nothing was sent", reconcile_required=True)
+    return {"unit": unit, "branch": branch, "identity": identity, "head": head, "rows": rows}
 
 
 def _paused(req: core.RebaseRequest, full_repo: str) -> None:
@@ -152,9 +148,12 @@ def _gate(req: core.RebaseRequest, entry: Mapping[str, Any], facts: Mapping[str,
                               registered_default=str(entry.get("default_branch") or "main"))
     if error is not None:
         raise Refused(error)
-    refusal = core.head_refusal(req.expected_head_sha, str(gate["head_sha"]).lower(), facts["heads"])
+    live = str(gate["head_sha"]).lower()
+    history = core.resolve_sends(facts["identity"], facts["head"], facts["rows"], _repos(entry), live)
+    refusal = core.head_refusal(req.expected_head_sha, live, history)
     if refusal is not None:
-        raise Refused(refusal[0], already_applied=refusal[1])
+        error, applied, reconcile = refusal
+        raise Refused(error, already_applied=applied, **({"reconcile_required": True} if reconcile else {}))
     return gate
 
 
@@ -357,8 +356,8 @@ def _reject(result: dict[str, Any], evidence: Mapping[str, Any], entry: Mapping[
     recorded = _log(result, {**evidence, "pushed": False}, entry, core.NOT_SENT_RESULT, why, card_id=card_id,
                     actor=actor)
     result["error"] = ("the push was rejected (the lease on the expected head failed or the remote refused it); "
-                       f"nothing was sent. Its attempt stays recorded as Decision Trail row "
-                       f"{result['attempt_decision_id']}, so landing this Change needs exact-head Verify")
+                       f"nothing was sent. Its attempt, Decision Trail row {result['attempt_decision_id']}, is settled "
+                       "as not sent: the Change keeps its head and its existing Verify state")
     if recorded is None:
         result.update(reconcile_required=True, error=result["error"] + (
             "; the rejection itself could not be recorded: reconcile the Decision Trail before resuming"))
