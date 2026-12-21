@@ -162,14 +162,14 @@ def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, 
     reused Card keeps the trigger it was created for (`assessment_trigger`), whatever the Retry limit is now; a
     ``pending`` one (`early_stop`) is served as it stands, even while a newer Verify Card is unfinished. No Card is
     created while governing ``evidence`` cannot be read, even at the limit (`guards.unavailable_evidence`)."""
+    if keyed is None and evidence.status == UNAVAILABLE:
+        raise unavailable_evidence(unit, evidence)
     linked, receipts = linked_cards(board, tasks), mechanical_receipts(workstream)
     newest = builds[-1] if builds else None
     if newest is None or not pending and not can_assess(
             newest, runs=runs.get(newest["id"]), unfinished=unfinished_verify_cards(tasks, unit),
             has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit)):
         return {"awaiting": "verify"}
-    if keyed is None and evidence.status == UNAVAILABLE:
-        raise unavailable_evidence(unit, evidence)
     if keyed is None:
         key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
         names = restricted_scenario_names(workstream)

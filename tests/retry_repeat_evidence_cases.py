@@ -132,6 +132,21 @@ class TestEarlyAssessmentGoverningEvidence(unittest.TestCase):
                 repeat_board(second, lane=lane, prs=prs)
                 self._held_once(**facts)
 
+    def test_early_assessment_at_the_limit_damage_creates_nothing_and_one_normal_assessment_wins(self):
+        for lane, damaged in itertools.product(LANES, ("t_b1", "t_v2")):
+            facts = {"lane": lane, "damaged": damaged, "max_retries": 1}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                repeat_board(REOPENED, lane=lane)
+                before, original = _effects(), _metadata(damaged, "{")
+                self._refused_unavailable(before, phase="at_limit", **facts)
+                _restore(damaged, original)
+                first = _spawn(_tools())["retry_limit"]
+                effects = _effects()
+                _summary(**facts, phase="restored", trigger=first["trigger"], **effects)
+                self.assertEqual((first["trigger"], effects["spawn_assessment"], effects["spawn_build"]),
+                                 ("retry_limit", 1, 0))  # the exhausted allowance wins: one normal assessment
+
     def test_early_assessment_readable_absence_or_unrelated_damage_keeps_an_ordinary_build(self):
         """Readable non-recurrence is no stop, and damage to a record no claimed link depends on is no veto."""
         legacy = {**LINKED, "findings": [dict(SIBLING)]}  # the sibling without its optional related_prior
