@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -51,6 +52,39 @@ sys.stdin.read()
 RELAY = "import json, subprocess, sys; sys.exit(subprocess.run(json.loads(sys.argv[1]), env=json.loads(sys.argv[2])).returncode)"
 OWNER_ONLY_SKIP = ("owner-context CLI e2e runs outside Kanban worker context (enforced in CI via "
                    "FACTONIO_REQUIRE_OWNER_CLI_TESTS=1)")
+# A hook command: appends argv[2] (`start`: then holds until argv[1]/<ident>.release exists, bounded, and appends
+# `end`) with its granted browser label and pid to argv[1]/log.jsonl. `ident` names the branch tip it runs from.
+HOLD = """import json, os, pathlib, sys, time
+marks = pathlib.Path(sys.argv[1])
+who = pathlib.Path("ident").read_text(encoding="utf-8").strip()
+def log(event):
+    line = json.dumps({"who": who, "event": event, "t": time.time(), "pid": os.getpid(),
+                       "label": os.environ.get("FACTONIO_RESOURCE_BROWSER")})
+    fd = os.open(marks / "log.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    os.write(fd, (line + chr(10)).encode())
+    os.close(fd)
+log(sys.argv[2])
+deadline = time.time() + 240
+while sys.argv[2] == "start" and not (marks / (who + ".release")).exists():
+    if time.time() > deadline:
+        sys.exit(3)
+    time.sleep(0.05)
+if sys.argv[2] == "start":
+    log("end")
+"""
+SLOT_SETTINGS = ("plugins:\n  enabled: [factonio]\n  entries:\n    factonio:\n      settings:\n        resources:\n"
+                 "          browser: {slots}\nsecurity:\n  allow_lazy_installs: false\n")
+# The owner's `PUT /v2/resources` through the real Dashboard router, one request per JSON body in argv[1].
+OWNER_PUT = """import json, sys
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from dashboard import plugin_api
+app = FastAPI()
+app.include_router(plugin_api.router)
+with TestClient(app) as client:
+    print(json.dumps([[r.status_code, r.json()] for r in
+                      (client.put("/v2/resources", json=body) for body in json.loads(sys.argv[1]))]))
+"""
 
 
 def _tree(top: Path) -> dict[str, tuple[int, int, int]]:
@@ -466,6 +500,267 @@ class TestOwnerContextCli(unittest.TestCase):
             self.assertEqual((code, [e["batch"] for e in res["commands"]["hook_batches"]]), (0, [1, 2, 3]), res)
             code, check = h.run("harness", "check", h.slug, "--run-hooks")
             self.assertEqual((code, check["hook_results"]["ran"]), (0, 3), check)
+
+
+def _until(probe: Any, what: str, timeout: float = 120.0) -> Any:
+    """Poll ``probe`` until it returns a truthy value (returned) or fail naming ``what``: positive synchronization."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = probe()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+class _Slots:
+    """`_Hermes` as a v5 shared-slot fixture: committed ``browser`` (claims one ``browser`` slot) and unclaimed
+    ``lint`` hooks (both `HOLD`) on ``main``, linked Worktrees on their own committed branch tips and a marks log."""
+
+    def __init__(self, h: _Hermes) -> None:
+        self.h = h
+        self.marks = h.home / "marks"
+        self.marks.mkdir()
+        self.trees: dict[str, Path] = {}
+        self.shas: dict[str, str] = {}
+        self.procs: list[subprocess.Popen[str]] = []
+
+    def init_stores(self) -> None:
+        """A fresh board (`hermes kanban init`) and Decision Trail, as a new install and its first `start` create."""
+        for argv in (["-m", "hermes_cli.main", "kanban", "init"],
+                     ["-c", "from factonio.trail.store import bootstrap_store; bootstrap_store()"]):
+            subprocess.run([sys.executable, *argv], env=self.h.env(), capture_output=True, timeout=CLI_TIMEOUT,
+                           check=True)
+
+    def commit_v5(self) -> None:
+        path = self.h.repo / ".factonio" / "harness.json"
+        hold = [sys.executable, "hold.py", str(self.marks)]
+        hooks = [{"name": "browser", "kind": "custom", "command": [*hold, "start"], "resources": {"browser": 1}},
+                 {"name": "lint", "kind": "static_check", "command": [*hold, "lint"]}]
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "schema_version": 5,
+                                    "hooks": hooks}, indent=2) + "\n", encoding="utf-8")
+        (self.h.repo / "hold.py").write_text(HOLD, encoding="utf-8")
+        (self.h.repo / "ident").write_text("main\n", encoding="utf-8")
+        _commit_all(self.h.repo, "v5 shared slots")
+
+    def capacity(self, slots: int) -> None:
+        (self.h.home / "config.yaml").write_text(SLOT_SETTINGS.format(slots=slots), encoding="utf-8")
+
+    def branch(self, name: str) -> None:
+        tree = self.h.repo.parent / name
+        _git(self.h.repo, "worktree", "add", "-q", "-b", name, str(tree), "main")
+        (tree / "ident").write_text(name + "\n", encoding="utf-8")
+        self.shas[name] = _commit_all(tree, f"{name} tip")
+        self.trees[name] = tree
+
+    def spawn(self, *argv: str, **extra: str) -> subprocess.Popen[str]:
+        proc = subprocess.Popen([*CLI, *argv, "--json"], env=self.h.env(**extra), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        self.procs.append(proc)
+        return proc
+
+    def run_hooks(self, name: str) -> subprocess.Popen[str]:
+        """Build's managed run of the claimed hook in branch ``name``'s Worktree."""
+        return self.spawn("harness", "run-hooks", str(self.trees[name]), "--base", "main", "--hook", "browser")
+
+    @staticmethod
+    def finish(proc: subprocess.Popen[str]) -> tuple[int, Any]:
+        out, err = proc.communicate(timeout=CLI_TIMEOUT)
+        try:
+            return proc.returncode, json.loads(out)
+        except json.JSONDecodeError:
+            raise AssertionError(f"exit {proc.returncode}, stdout {out[-2000:]!r}, stderr {err[-2000:]!r}") from None
+
+    def release(self, name: str) -> None:
+        (self.marks / f"{name}.release").write_text("", encoding="utf-8")
+
+    def events(self, who: str, event: str) -> list[dict[str, Any]]:
+        path = self.marks / "log.jsonl"
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        return [e for e in map(json.loads, lines) if e["who"] == who and e["event"] == event]
+
+    def board(self) -> dict[str, Any]:
+        code, res = self.h.run("harness", "resources", str(self.h.repo))
+        assert code == 0 and res["ok"], res
+        return res["resources"]["browser"]
+
+    def queued(self) -> int:
+        return len(self.board()["queued"])
+
+    def running(self, proc: subprocess.Popen[str]) -> bool:
+        """True while ``proc`` runs; an early exit fails with its output instead of a later timeout."""
+        if proc.poll() is not None:
+            raise AssertionError(f"exited early: {self.finish(proc)}")
+        return True
+
+    def cleanup(self) -> None:
+        for name in self.trees:
+            self.release(name)
+        for proc in self.procs:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.communicate(timeout=60)
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
+
+class TestOwnerContextSharedSlots(unittest.TestCase):
+    """Outside a Kanban worker only: real branch runs (`harness run-hooks` for Build, `verify --mechanical-only`)
+    contend for one installation's shared slots through real CLI subprocesses; nothing is stubbed."""
+
+    def setUp(self) -> None:
+        if in_worker_context():
+            if os.environ.get("FACTONIO_REQUIRE_OWNER_CLI_TESTS") == "1":
+                self.fail("FACTONIO_REQUIRE_OWNER_CLI_TESTS=1 requires running outside Kanban worker context")
+            self.skipTest(OWNER_ONLY_SKIP)
+
+    def _approve(self, h: _Hermes) -> None:
+        code, res = h.run("harness", "approve", h.slug)
+        self.assertEqual((code, res["ok"], res["approved"]), (0, True, True), res)
+
+    def _owner_put(self, h: _Hermes, *bodies: dict[str, Any]) -> list[tuple[int, Any]]:
+        path = os.pathsep.join(filter(None, [str(PLUGIN_ROOT / "src"), str(PLUGIN_ROOT), os.environ.get("PYTHONPATH")]))
+        proc = subprocess.run([sys.executable, "-c", OWNER_PUT, json.dumps(list(bodies))], env=h.env(PYTHONPATH=path),
+                              cwd=PLUGIN_ROOT, capture_output=True, text=True, timeout=CLI_TIMEOUT, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        return [(code, body) for code, body in json.loads(proc.stdout.splitlines()[-1])]
+
+    @contextlib.contextmanager
+    def _slots(self, capacity: int, *branches: str, controls: Any = None) -> Iterator[_Slots]:
+        with _hermes() as h:
+            s = _Slots(h)
+            try:
+                if controls is not None:
+                    controls(s)
+                s.init_stores()
+                s.commit_v5()
+                s.capacity(capacity)
+                for name in branches:
+                    s.branch(name)
+                self._approve(h)
+                yield s
+            finally:
+                s.cleanup()
+
+    def _unclaimed_controls(self, s: _Slots) -> None:
+        h, store = s.h, s.h.data / "resources.db"
+        code, refused = h.run("harness", "run-hooks", str(h.repo))
+        self.assertEqual((code, refused["ok"], refused.get("results") or []), (1, False, []), refused)  # no grant
+        self.assertIn("approv", json.dumps(refused))
+        self._approve(h)
+        code, flat = h.run("harness", "check", h.slug, "--run-hooks")
+        self.assertEqual((code, flat["hook_results"]["ran"], store.exists()), (0, 1, False), flat)
+
+    def test_a_build_and_a_fresh_mechanical_verification_on_two_branches_take_turns_on_one_slot(self) -> None:
+        with self._slots(1, "build-v5", "verify-v5", controls=self._unclaimed_controls) as s:
+            h = s.h
+            code, lint = h.run("harness", "run-hooks", str(h.repo), "--base", "main", "--hook", "lint")
+            self.assertEqual((code, lint["ran"], (h.data / "resources.db").exists()), (0, 1, False), lint)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=PLUGIN_ROOT, capture_output=True, text=True,
+                                  check=False).stdout.strip()
+            self.assertNotIn(head, s.shas.values())  # fixture tips, never the installed revision
+
+            build = s.run_hooks("build-v5")
+            _until(lambda: s.events("build-v5", "start"), "the Build's browser hook to hold the slot")
+            s.release("verify-v5")
+            verify = s.spawn("verify", h.slug, "--workstream", "fresh-v5", "--branch", "verify-v5", "--head-sha",
+                             s.shas["verify-v5"], "--base-branch", "main", "--mechanical-only",
+                             FACTONIO_PARALLEL_HOOKS="1")
+            board = _until(lambda: s.running(verify) and (b := s.board())["queued"] and b,
+                           "the verification's browser hook to queue")
+            self.assertEqual(([(x["label"], x["hook"]) for x in board["held"]], len(board["queued"])),
+                             ([("0", "browser")], 1), board)
+            _until(lambda: s.events("verify-v5", "lint"), "the verification's unclaimed lint to finish meanwhile")
+            direct = subprocess.run([sys.executable, "hold.py", str(s.marks), "lint"], cwd=s.trees["build-v5"],
+                                    env=h.env(), timeout=60, check=False)
+            self.assertEqual((direct.returncode, [e["label"] for e in s.events("build-v5", "lint")]), (0, [None]))
+            self.assertEqual((s.events("verify-v5", "start"), s.events("build-v5", "end"), s.queued()), ([], [], 1))
+
+            s.release("build-v5")
+            code, built = s.finish(build)
+            self.assertEqual((code, built["ok"], built["results"][0]["resources"]), (0, True, {"browser": ["0"]}),
+                             built)
+            code, verified = s.finish(verify)
+            self.assertEqual((code, verified["ok"], verified["status"], verified["spawned_cards"]),
+                             (0, True, "pass", []), verified)
+            (b_start,), (b_end,) = s.events("build-v5", "start"), s.events("build-v5", "end")
+            (v_start,), (v_end,) = s.events("verify-v5", "start"), s.events("verify-v5", "end")
+            self.assertLessEqual(b_end["t"], v_start["t"])  # handed off without overlap
+            self.assertLess(v_start["t"], v_end["t"])
+            self.assertEqual((b_start["label"], v_start["label"], len(s.events("verify-v5", "lint"))), ("0", "0", 1))
+            from factonio import trail
+
+            receipts = [d for d in trail.query_decisions(workstream="fresh-v5", db_path=h.data / "trail.db")
+                        if d["decision"] == "mechanical_verify"]
+            self.assertEqual([d["id"] for d in receipts], [verified["mechanical_verify_decision_id"]])
+            self.assertIn(s.shas["verify-v5"], json.dumps(receipts[0]))
+            self.assertEqual((s.board()["held"], s.board()["queued"]), ([], []))
+
+    def test_a_killed_runners_surviving_command_keeps_its_slot_and_a_cancelled_waiter_never_starts(self) -> None:
+        with self._slots(1, "crash-a", "crash-b", "crash-c") as s:
+            runner = s.run_hooks("crash-a")
+            (held,) = _until(lambda: s.events("crash-a", "start"), "the first branch's command to hold the slot")
+            runner.send_signal(signal.SIGKILL)  # only the runner: its command keeps the inherited hold
+            runner.communicate(timeout=60)
+            os.kill(held["pid"], 0)  # the command survives its runner
+            waiter = s.run_hooks("crash-b")
+            _until(lambda: s.queued() == 1, "the second branch to queue behind the surviving command")
+            cancelled = s.run_hooks("crash-c")
+            _until(lambda: s.queued() == 2, "the third branch to queue")
+            cancelled.send_signal(signal.SIGTERM)
+            cancelled.communicate(timeout=60)
+            _until(lambda: s.queued() == 1, "the cancelled waiter to leave the queue")
+            self.assertEqual([x["label"] for x in s.board()["held"]], ["0"])  # the surviving command's hold
+            self.assertEqual((s.events("crash-b", "start"), s.events("crash-c", "start")), ([], []))
+            s.release("crash-b")
+            s.release("crash-a")
+            code, res = s.finish(waiter)
+            self.assertEqual((code, res["ok"], res["results"][0]["resources"]), (0, True, {"browser": ["0"]}), res)
+            (a_end,), (b_start,) = s.events("crash-a", "end"), s.events("crash-b", "start")
+            self.assertLessEqual(a_end["t"], b_start["t"])
+            self.assertEqual((s.events("crash-c", "start"), s.board()["held"], s.board()["queued"]), ([], [], []))
+
+    def test_lowering_capacity_drains_the_busy_slot_through_the_owner_route(self) -> None:
+        with self._slots(2, "drain-a", "drain-b", "drain-c") as s:
+            config = s.h.home / "config.yaml"
+            holders = {name: s.run_hooks(name) for name in ("drain-a", "drain-b")}
+            labels = {name: _until(lambda n=name: s.events(n, "start"), f"{name} to hold a slot")[0]["label"]
+                      for name in holders}
+            third = s.run_hooks("drain-c")
+            _until(lambda: s.queued() == 1, "the third claimant to queue")
+            self.assertEqual(sorted(labels.values()), ["0", "1"])
+            retained, retiring = sorted(holders, key=lambda name: labels[name])
+
+            before = config.read_bytes()
+            preview, bad = self._owner_put(s.h, {"resources": {"browser": 1}, "confirmed": False},
+                                           {"resources": {"browser": 1}, "stop": True, "confirmed": True})
+            self.assertEqual((preview[0], preview[1]["ok"]), (200, False), preview)
+            self.assertIn('"1"', json.dumps(preview[1]["confirm"]["affected"]))
+            self.assertEqual((bad[0], config.read_bytes()), (422, before), bad)  # nothing written
+            ((code, saved),) = self._owner_put(s.h, {"resources": {"browser": 1}, "confirmed": True})
+            self.assertEqual((code, saved["ok"]), (200, True), saved)
+            board = s.board()
+            self.assertEqual((board["labels"], board["retiring"], len(board["queued"])),
+                             (["0"], ["1"], 1), board)
+
+            s.release("drain-c")
+            s.release(retained)
+            self.assertEqual(s.finish(holders[retained])[0], 0)
+            _until(lambda: not any(x["label"] == "0" for x in s.board()["held"]), "label 0 to be released")
+            self.assertEqual((s.queued(), s.events("drain-c", "start")), (1, []))  # the retiring slot still counts
+            s.release(retiring)
+            self.assertEqual(s.finish(holders[retiring])[0], 0)
+            code, res = s.finish(third)
+            self.assertEqual((code, res["ok"], res["results"][0]["resources"]), (0, True, {"browser": ["0"]}), res)
+            self.assertLessEqual(s.events(retiring, "end")[0]["t"], s.events("drain-c", "start")[0]["t"])
+
+            store, before = s.h.data / "resources.db", config.read_bytes()
+            store.chmod(0)
+            try:
+                ((code, body),) = self._owner_put(s.h, {"resources": {"browser": 3}, "confirmed": True})
+            finally:
+                store.chmod(0o600)
+            self.assertEqual((code, config.read_bytes()), (503, before), body)
 
 
 if __name__ == "__main__":
