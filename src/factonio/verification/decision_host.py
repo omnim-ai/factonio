@@ -88,10 +88,10 @@ def _prerequisites(surface: str, capability: str, facts: HostFacts) -> list[str]
 
 
 def _capability(surface: str, capability: str, facts: HostFacts) -> bool:
-    """Review, and owner input on the CLI and the Dashboard review page (the host's signed-in plugin route in a
-    browser), are checks Factonio enforces itself, so they count once their prerequisites hold. Desktop owner input
-    (the host forwards `ctx.rest` calls as it sees fit) and exact-session continuation depend on the real host and
-    session and also need `HostFacts.demonstrated` evidence."""
+    """Review, and owner input on the CLI and the Dashboard's Factonio page (``/factonio?probe=<id>``, which reaches
+    the host's signed-in plugin routes through the host plugin SDK), are checks Factonio enforces itself, so they count
+    once their prerequisites hold. Desktop owner input (the host forwards `ctx.rest` calls as it sees fit) and
+    exact-session continuation depend on the real host and session and also need `HostFacts.demonstrated` evidence."""
     if capability not in REQUIRED[surface] or _prerequisites(surface, capability, facts):
         return False
     local = capability == "review" or (capability == "owner_input" and surface != "desktop")

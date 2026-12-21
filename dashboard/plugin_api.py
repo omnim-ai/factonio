@@ -938,9 +938,9 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     200: {"model": _schemas.DecisionHostProbeResponse}, **{code: {"model": _schemas.V2Error} for code in (404, 503)}})
 def v2_decision_host_probe(probe_id: str, request: Request):
     """One disposable decision-host probe ``{request}`` for ``?surface=`` (default ``dashboard``): each open choice
-    carries its binding ``intent``; ``?format=sheet`` serves its static review page. Read-only; ``404``, ``503``."""
-    body = _decision_host.view(probe_id, _v2_query(request, ("format", "surface")), _v2_error)
-    return body if isinstance(body, Response) else _v2_public(_schemas.DecisionHostProbeResponse, body)
+    carries its binding ``intent``. Read-only; ``404``, ``422``, ``503``."""
+    body = _decision_host.view(probe_id, _v2_query(request, ("surface",)), _v2_error)
+    return _v2_public(_schemas.DecisionHostProbeResponse, body)
 
 
 def _refuse_decision_caller(request: Request) -> None:

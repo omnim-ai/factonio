@@ -5,10 +5,8 @@ isolated `/api/plugins/factonio` router and the human CLI against throwaway stor
 from __future__ import annotations
 
 import argparse
-import base64
 import contextlib
 import functools
-import hashlib
 import io
 import json
 import re
@@ -465,9 +463,8 @@ class TestAuthorityHttp(unittest.TestCase):
             self.assertEqual(len(trail_rows(home)), 1)
         self.assertEqual((res.status_code, view["state"], view["choices"]), (409, "expired", []))
 
-    def test_authority_sheet_never_offers_a_retry_on_a_probe_that_expired_under_it(self):
-        from dashboard.decision_host_sheet import SHEET_SCRIPT
-
+    def test_authority_page_never_offers_a_retry_on_a_probe_that_expired_under_it(self):
+        page_script = (PLUGIN_ROOT / "dashboard" / "review.js").read_text(encoding="utf-8")
         api, host = _Http(), FakeHost()
         def late() -> datetime:
             return datetime.now(timezone.utc) + timedelta(hours=1)
@@ -480,9 +477,9 @@ class TestAuthorityHttp(unittest.TestCase):
             self.assertEqual((len(trail_rows(home)), host.calls), (1, []))
         self.assertEqual((refused.status_code, refused.json()["detail"]["code"]), (409, "stale_snapshot"))
         self.assertEqual((refreshed["state"], refreshed["receipt"], refreshed["choices"]), ("expired", None, []))
-        retry = SHEET_SCRIPT.index('"Review the probe and choose again."')
-        self.assertIn("now.choices.length ?", SHEET_SCRIPT[retry - 60:retry], "retry only while choices are served")
-        self.assertIn("This probe is ${now.state}; nothing can be recorded.", SHEET_SCRIPT[retry:])
+        retry = page_script.index('"Review the probe and choose again."')
+        self.assertIn("now.choices.length ?", page_script[retry - 60:retry], "retry only while choices are served")
+        self.assertIn("This probe is ${now.state}; nothing can be recorded.", page_script[retry:])
 
     def test_authority_undelivered_continuation_is_recorded_not_retried(self):
         api, host = _Http(), FakeHost(accept=False)
@@ -586,12 +583,18 @@ class TestAuthorityHttp(unittest.TestCase):
             self.assertEqual(trail_rows(home), [])
             with mock.patch.object(dh.store, "read_probe", side_effect=locked), self.assertRaises(dh.DecisionRefused) as unread:
                 dh.open_probe(owner_cli(), driver_session=None)
-            probe = api.open(session=None)
+            probe, driven = api.open(session=None), api.open()
             real = dh.store.read_probe
-            reads = iter([real, mock.Mock(side_effect=locked)])
-            with mock.patch.object(dh.store, "read_probe", side_effect=lambda *a, **k: next(reads)(*a, **k)):
-                lost = api.post(probe["id"], choice_body(probe))
+
+            def unread_after_commit(body: dict[str, Any], probe_id: str) -> Any:
+                reads = iter([real, mock.Mock(side_effect=locked)])
+                with mock.patch.object(dh.store, "read_probe", side_effect=lambda *a, **k: next(reads)(*a, **k)):
+                    return api.post(probe_id, body)
+            lost = unread_after_commit(choice_body(probe), probe["id"])
             again = api.post(probe["id"], choice_body(probe))
+            replayed = unread_after_commit(choice_body(probe), probe["id"])
+            notified = unread_after_commit(choice_body(driven, "decline", key="key-0009"), driven["id"])
+            standing = api.get(driven["id"]).json()["request"]
         self.assertEqual((no_open.exception.status, no_open.exception.message.endswith("nothing was recorded.")), (503, True))
         self.assertEqual(unread.exception.status, 503)
         self.assertIn("opened but could not be read back", unread.exception.message)
@@ -599,9 +602,16 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertIsNotNone(opened, unread.exception.message)
         assert opened is not None
         self.assertIn(f"`hermes factonio decision-host show {opened[1]}`", unread.exception.message)
-        self.assertEqual((lost.status_code, lost.json()["detail"]["code"]), (503, "store_unavailable"))
-        self.assertIn("recorded but could not be read back", lost.json()["detail"]["message"])
-        self.assertEqual((again.status_code, again.json()["replayed"]), (200, True), "the committed choice stands")
+        # A commit whose read-back fails answers with its own receipt: recorded, never an error or unknown.
+        self.assertEqual((lost.status_code, lost.json()["request"]["state"]), (201, "decided"))
+        receipt = lost.json()["receipt"]
+        self.assertEqual((receipt["choice"], receipt["surface"]), ("confirm", "dashboard"))
+        self.assertEqual((again.status_code, again.json()["replayed"], again.json()["receipt"]), (200, True, receipt))
+        self.assertEqual((replayed.status_code, replayed.json()["receipt"]), (200, receipt))
+        self.assertEqual(replayed.json()["request"]["continuation"], "not_requested")
+        self.assertEqual(notified.status_code, 201, notified.text)
+        self.assertEqual(notified.json()["request"]["continuation"], "accepted")
+        self.assertEqual((standing["receipt"], standing["continuation"]), (notified.json()["receipt"], "accepted"))
 
     def test_authority_a_session_key_the_trail_would_rewrite_is_refused_before_any_write(self):
         host = FakeHost()
@@ -685,22 +695,23 @@ class TestAuthorityContinuation(unittest.TestCase):
         self.assertEqual(uses, [], "mobile and chat delivery are deferred to #675")
         self.assertFalse(hasattr(dh, "open_from_chat") or hasattr(cli, "register_probe_command"))
 
-    def test_authority_sheet_is_static_text_rendering_under_a_strict_policy(self):
+    def test_authority_review_is_the_dashboard_page_never_a_raw_api_page(self):
+        """The owner reviews on the Dashboard's Factonio page, which reaches the API only through the host SDK's
+        `authedFetch`: a browser navigating to the API carries no host sign-in (the host answers 401), so no route
+        serves a review page, and the page never handles a credential or renders server text as markup."""
         api = _Http()
         with owner_home():
             probe = api.open()
-            page = api.client.get(f"{API}/v2/decision-host/probes/{probe['id']}?format=sheet")
-            bad = api.client.get(f"{API}/v2/decision-host/probes/{probe['id']}?format=html")
-        self.assertEqual((page.status_code, bad.status_code), (200, 422))
-        self.assertTrue(page.headers["content-type"].startswith("text/html"))
-        policy = page.headers["content-security-policy"]
-        script = page.text.partition("<script>")[2].rpartition("</script>")[0]
-        self.assertTrue(script.strip(), "the sheet carries one inline script")
-        digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
-        self.assertIn(f"script-src 'sha256-{digest}'", policy)
-        self.assertIn("frame-ancestors 'none'", policy)
-        self.assertNotIn(probe["id"], page.text, "the page embeds no probe data")
-        self.assertNotIn("innerHTML", script)
+            raw = api.client.get(f"{API}/v2/decision-host/probes/{probe['id']}?format=sheet")
+        self.assertEqual((raw.status_code, raw.json()["detail"]["code"]), (422, "invalid_request"))
+        manifest = json.loads((PLUGIN_ROOT / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual((manifest["tab"], manifest["entry"]), ({"path": "/factonio", "hidden": True}, "review.js"))
+        script = (PLUGIN_ROOT / "dashboard" / manifest["entry"]).read_text(encoding="utf-8")
+        self.assertIn('plugins.register("factonio", FactonioPage)', script)
+        self.assertEqual(re.findall(r"\bfetch\(", script), [], "every request goes through SDK.authedFetch")
+        for forbidden in ("__HERMES_SESSION_TOKEN__", "sessionStorage", "localStorage", "document.cookie",
+                          "innerHTML", "dangerouslySetInnerHTML", "eval(", "location.assign", "location.href ="):
+            self.assertNotIn(forbidden, script)
 
 
 class TestAuthorityCli(unittest.TestCase):

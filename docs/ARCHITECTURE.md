@@ -77,7 +77,8 @@ Who may propose, authorize and execute an owner decision is one server-side rule
 reports `state` `supported` / `unavailable` / `unproven`, a safe `reason` and the booleans `owner_input`, `review`,
 `edit_in_place` and `driver`. The report describes the installation and is never authority for one caller. Checks
 Factonio enforces itself count once their host prerequisites hold: review everywhere, and owner input on the CLI and
-the Dashboard's signed-in review page. Desktop owner input and exact-session continuation depend on how the host
+the Dashboard's Factonio page (`/factonio?probe=<id>` in the signed-in Dashboard tab). That page reaches the API only
+through the host plugin SDK's `authedFetch`, because a browser navigation to an API route carries no host sign-in. Desktop owner input and exact-session continuation depend on how the host
 forwards or delivers them. They count only after the owner demonstrates them on a real configuration and the evidence
 is recorded in `DEMONSTRATED`. A simulated channel never does. Mobile is deferred to
 [#675](https://github.com/omnim-ai/factonio/issues/675) pending upstream Hermes support: it reports `unavailable`

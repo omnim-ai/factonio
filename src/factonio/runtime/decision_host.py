@@ -203,7 +203,6 @@ class _Probe:
 
 _UNREAD_OPEN = ("The probe {probe_id} was opened but could not be read back; check it with "
                 "`hermes factonio decision-host show {probe_id}`.")
-_UNREAD_CHOICE = "The choice was recorded but could not be read back; check the probe again."
 
 
 def _load(probe_id: str, unavailable: str = _UNAVAILABLE) -> _Probe:
@@ -264,14 +263,16 @@ def _keyed_route(key: str) -> Optional[str]:
     return key if callable(surface) and surface() != "cli" else None
 
 
-def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> None:
-    """After a new choice: one attempt to queue the fixed notice for the named session; record the host's answer."""
+def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """After a new choice: one attempt to queue the fixed notice for the named session; record the host's answer.
+    The recorded outcome row, or ``None`` when no session was named or the outcome could not be recorded."""
     key = probe.evidence.get("driver_session")
     if key is None:
-        return
+        return None
     accepted = inject_session_notice(lambda: _keyed_route(key), lambda: result_text(probe.id, receipt))
     with contextlib.suppress(sqlite3.Error, OSError):  # the choice stands; its outcome then reads unknown
-        store.record_continuation(probe.id, receipt, accepted=accepted)
+        return store.record_continuation(probe.id, receipt, accepted=accepted)
+    return None
 
 
 def _record(probe: _Probe, terms: Terms, intent: str, key: Any, now: Callable[[], datetime]) -> tuple[Any, bool]:
@@ -296,7 +297,8 @@ def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempote
     malformed version 422, a changed version or a confirmation that does not match these exact terms 409
     ``stale_snapshot``, a malformed idempotency key 422, an existing choice, expiry or reused key 409 ``conflict``.
     Every refusal writes nothing. An unavailable Trail is 503 ``_UNCHECKED``: it cannot rule out that an earlier
-    submission of this choice committed."""
+    submission of this choice committed. Once the choice commits the answer is its receipt, even when the Trail
+    cannot be read back afterwards."""
     _refuse(caller_verdict(caller, support()), 403)
     probe = _load(probe_id, _UNCHECKED)
     if choice not in probe.evidence["choices"] or not isinstance(version, str):
@@ -308,7 +310,14 @@ def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempote
     terms = probe.terms(choice, caller.surface)
     _refuse(confirm(terms), 409)
     row, replayed = _record(probe, terms, intent_digest(terms), idempotency_key, now)
-    if not replayed:
-        _wake(probe, row)
-    view = _view(_load(probe_id, _UNREAD_CHOICE), caller.surface, now())
+    outcome = None if replayed else _wake(probe, row)
+    try:
+        record = store.read_probe(probe_id)
+    except (sqlite3.Error, OSError):
+        record = None
+    if record is None or record["choice"] is None:
+        # The choice committed but the Trail could not be read back: answer from the commit itself, so a recorded
+        # choice is never reported as failed or unknown. A replay keeps the notice outcome its first read saw.
+        record = {**probe.record, "choice": row, "continuation": probe.record["continuation"] if replayed else outcome}
+    view = _view(_Probe(record), caller.surface, now())
     return {"request": view, "receipt": view["receipt"], "replayed": replayed}

@@ -13,9 +13,8 @@ import importlib
 from typing import Any, Callable, Mapping
 
 from fastapi import Request
-from fastapi.responses import HTMLResponse
 
-from . import bootstrap, decision_host_sheet
+from . import bootstrap
 
 _dh = importlib.import_module(f"{bootstrap.PKG_NAME}.runtime.decision_host")
 _core = importlib.import_module(f"{bootstrap.PKG_NAME}.verification.decision_host")
@@ -49,17 +48,13 @@ def _domain(error: Error, call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         raise error(exc.status, exc.code, exc.message) from None
 
 
-def view(probe_id: str, query: Mapping[str, str], error: Error) -> Any:
-    """`GET /v2/decision-host/probes/{probe_id}`: ``{request}``, or with ``format=sheet`` the static review page
-    (`decision_host_sheet`; any other format is a ``422``)."""
-    if "format" not in query:
-        surface = _surface(query)
-        if surface not in _core.HTTP_SURFACES:  # an intent bound to any other audience could never be confirmed
-            raise error(422, "invalid_request", "surface must be desktop or dashboard.")
-        return {"request": _domain(error, lambda: _dh.probe_view(probe_id, surface))}
-    if query["format"] != "sheet":
-        raise error(422, "invalid_request", "format must be sheet.")
-    return HTMLResponse(decision_host_sheet.SHEET_HTML, headers=decision_host_sheet.SHEET_HEADERS)
+def view(probe_id: str, query: Mapping[str, str], error: Error) -> dict[str, Any]:
+    """`GET /v2/decision-host/probes/{probe_id}`: ``{request}``. The owner reviews it on the Dashboard's Factonio page
+    (`dashboard/review.js`, ``/factonio?probe=<id>``), which reads and submits through the host SDK."""
+    surface = _surface(query)
+    if surface not in _core.HTTP_SURFACES:  # an intent bound to any other audience could never be confirmed
+        raise error(422, "invalid_request", "surface must be desktop or dashboard.")
+    return {"request": _domain(error, lambda: _dh.probe_view(probe_id, surface))}
 
 
 def _choice_body(payload: Any, error: Error) -> dict[str, Any]:

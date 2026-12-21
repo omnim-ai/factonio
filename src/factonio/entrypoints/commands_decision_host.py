@@ -112,6 +112,9 @@ def _print(action: str, res: dict[str, Any]) -> None:
             print(f"{surface:9} {entry['state']:11} {entry['reason'] or ''}")
         return
     _print_probe(res["request"])
+    if action == "open":
+        print(f"  Review it in the Dashboard: in the tab `hermes dashboard` signed in, open "
+              f"/factonio?probe={res['request']['id']}")
     if "replayed" in res:
         print("Recorded." if not res["replayed"] else "Already recorded (same receipt).")
 
