@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import unittest
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -364,7 +364,7 @@ def at_limit(*, newest_status: str = "done", verify_status: str = "done", unit: 
     change, said = ({"repo": REPO, "pr_number": 7}, {}) if mechanical else (change_fields(unit),) * 2
     _seed(tasks, {"t_b1": [run(head_sha=SHA1, **change)], "t_b2": [run(head_sha=SHA2, **change)],
                   "t_c1": [run("reject", REVIEW, head_sha=SHA1, **said)],
-                  "t_c2": [run("reject", [{"rule": "r2", "kind": "code", "issue": "still"}], head_sha=SHA2, **said)]})
+                  "t_c2": [run("reject", [{"rule": "r2", "kind": "code", "severity": "blocking", "issue": "still"}], head_sha=SHA2, **said)]})
     if not mechanical:
         record_round("t_b1", SHA1, code="t_c1", unit=unit)
         record_round("t_b2", SHA2, code="t_c2", unit=unit)
@@ -376,7 +376,7 @@ def at_limit(*, newest_status: str = "done", verify_status: str = "done", unit: 
                                      **({"unit": unit} if unit is not None else {})})
 
 
-REJECT_AGAIN = [{"rule": "r3", "kind": "code", "issue": "again"}]
+REJECT_AGAIN = [{"rule": "r3", "kind": "code", "severity": "blocking", "issue": "again"}]
 
 
 def verifying(build_id: str, card_id: str = "t_c3", head: str = SHA3) -> None:
@@ -481,7 +481,7 @@ class TestLimitSpawnsOneAssessment(unittest.TestCase):
                 with contextlib.closing(_db()) as conn, conn:
                     conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c2'", (json.dumps({
                         "head_sha": SHA2, **(change_fields() if blocker else {}),  # an unbound advisory alone
-                        **({"verdict": "reject", "findings": [advisory, {"rule": "r2", "kind": "code", "issue": "x"}]}
+                        **({"verdict": "reject", "findings": [advisory, {"rule": "r2", "kind": "code", "severity": "blocking", "issue": "x"}]}
                            if blocker else {"verdict": "pass", "findings": [advisory], "prior_findings": [
                                {"id": i, "status": "fixed", "evidence": "re-ran"} for i in ("t_c1#1", "t_c1#2")]})}),))
                 if blocker:
@@ -1455,6 +1455,18 @@ def _persisted() -> tuple[set[str], int, int]:
     return set(_cards()), len(_rows("spawn_build")), len(_rows("spawn_assessment"))
 
 
+def assert_spawn_refused(tc: unittest.TestCase, tools: dict[str, Any], *phrases: str,
+                         spawn: Callable[[dict[str, Any]], dict[str, Any]] = _spawn) -> None:
+    """The public Retry refusal: the Build tool returns ``ok: false`` with each of ``phrases`` in its ``error``, no
+    ``retry_limit`` or ``task_id``, and persists no Card, Build or assessment receipt (`_persisted`)."""
+    before = _persisted()
+    out = spawn(tools)
+    tc.assertEqual((out["ok"], "retry_limit" in out, "task_id" in out), (False, False, False), out)
+    for phrase in phrases:
+        tc.assertIn(phrase, out["error"])
+    tc.assertEqual(_persisted(), before)
+
+
 def _mechanical_failure(build_id: str = "t_b2") -> str:
     from factonio import trail
 
@@ -1476,10 +1488,8 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
                                     ) as caught:
             spawn_build_card(REPO, WS, "Again", "Only advice is open", unit="u1")
         self.assertNotIsInstance(caught.exception, RetryLimitReached)
-        out = _spawn(tools)
-        self.assertEqual((out["ok"], "retry_limit" in out), (False, False), out)
-        self.assertIn("never spends a Retry or starts an assessment", out["error"])
         self.assertEqual(_persisted(), before)
+        assert_spawn_refused(self, tools, "never spends a Retry or starts an assessment")
 
     def test_an_open_advisory_alone_spawns_nothing_in_either_lane_below_or_at_the_limit(self):
         tools = _tools()
@@ -1504,7 +1514,7 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
                 self.assertEqual(ra.ledger_open_code_ids(body), [f"{receipt}#1"])
                 self.assertIn("`t_c1#1`", body.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
                 self.assertEqual(_persisted()[1:], (1, 0) if limit == 3 else (0, 1))
-        blocking = {"t_c2": [run("reject", [{"rule": "r", "kind": "code", "issue": "x"}])]}
+        blocking = {"t_c2": [run("reject", [{"rule": "r", "kind": "code", "severity": "blocking", "issue": "x"}])]}
         # ``(lane, newest runs, every record numbered, a Build starts)``: a non-passing or unverified newest round is
         # no reason by itself, nor is an unbound repair.
         cases = {"clean ledger": (None, None, False, True), "a bound blocking finding": ("code", blocking, True, True),

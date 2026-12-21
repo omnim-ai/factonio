@@ -51,8 +51,7 @@ from .panel import (
 )
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .rounds import (
-    LOCAL_TARGET, UNBOUND, Evidence, NumberedChange, binder, board_order, parse_prior_findings_stamp,
-    parse_prior_sources_stamp, run_of,
+    LOCAL_TARGET, UNBOUND, Evidence, NumberedChange, binder, board_order, bound_prior_status, card_prior_stamps, run_of,
 )
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
@@ -326,19 +325,13 @@ def _rows(value: Any) -> list[Mapping[str, Any]]:
     return [v for v in value if isinstance(v, Mapping)] if isinstance(value, (list, tuple)) else []
 
 
-def _run_verdict(run: Optional[Mapping[str, Any]]) -> Any:
-    """The Verdict of a run the binding already selected (`rounds.binder`)."""
-    return parse_json_dict(run.get("metadata")).get("verdict") if run is not None else None
-
-
 def _prior_open(entry: Mapping[str, Any], ev: Evidence, bound: Any, origin: Optional[NumberedChange]) -> Optional[str]:
     """Does a current Code Check rejection carry the earlier Code Check blocker ``entry`` forward (its originating
-    report bound to a round of this Unit as ``origin``)? Only a Code Check Card of the newest round (``bound``) on the
-    same numbered Change, rejecting, whose trusted stamps list exactly this id with its recorded kind and severity
-    read from its source run at its head, and whose report records it once ``open`` with non-blank evidence. A
-    missing, malformed, repeated, contradictory, ``none``, other-id or stale stamp, or an ``open`` history row alone,
-    supports nothing. ``None`` when supported, else why not (`rounds.LOCAL_TARGET` when a candidate's round names a
-    local or mixed target)."""
+    ``reject`` report bound to a round of this Unit as ``origin``)? Only a rejecting Code Check Card of the newest
+    round (``bound``) whose report validly records this id ``open`` (`rounds.bound_prior_status`: the same
+    numbered Change, trusted stamps naming the id with its recorded kind and blocking severity read from its source
+    run at its head, non-blank evidence). An ``open`` history row alone supports nothing. ``None`` when supported,
+    else why not (`rounds.LOCAL_TARGET` when a candidate's round names a local or mixed target)."""
     fid, src, whys = entry["id"], entry["source"], set()
     if origin is None:
         return UNBOUND
@@ -346,15 +339,10 @@ def _prior_open(entry: Mapping[str, Any], ev: Evidence, bound: Any, origin: Opti
         runs = _rows(ev.runs.get(str(card["id"])))
         change, why = bound(str(card["id"]), "code", runs[-1]) if runs else (None, UNBOUND)
         whys.add(why)
-        meta = parse_json_dict(runs[-1].get("metadata")) if change is not None and change[:4] == origin[:4] else None
-        try:
-            stamps = (parse_prior_findings_stamp(card.get("body")) or {}, parse_prior_sources_stamp(card.get("body")) or {})
-        except ValueError:  # a malformed or repeated stamp: contradictory, never support
-            continue
-        mine = [i for i in _rows((meta or {}).get("prior_findings")) if i.get("id") == fid]
-        if meta is not None and meta.get("verdict") == "reject" and stamps[0].get(fid) == (entry["kind"], "blocking") \
-                and stamps[1].get(fid) == (src["run_id"], entry["head_sha"]) and len(mine) == 1 \
-                and mine[0].get("status") == "open" and not _blank(mine[0].get("evidence")):
+        meta = parse_json_dict(runs[-1].get("metadata")) if change is not None else {}
+        if meta.get("verdict") == "reject" and bound_prior_status(
+                card_prior_stamps(card), meta, fid, (entry["kind"], "blocking"), (src["run_id"], entry["head_sha"]),
+                change, origin) == "open":
             return None
     return LOCAL_TARGET if LOCAL_TARGET in whys else UNBOUND
 
@@ -392,9 +380,9 @@ def retry_eligibility(ledger: Mapping[str, Any], ev: Evidence, bound: Optional[A
             return bound(src["card_id"], None, run, src["ordinal"])[1]
         if lane != "code" or entry.get("advisory") or entry.get("severity") != "blocking":
             return UNBOUND  # Behavior Check and advice never authorize
-        change, why = bound(src["card_id"], "code", run, src["ordinal"])
+        change, why = bound(src["card_id"], "code", run, src["ordinal"])  # a ``reject`` report's blocker only
         if change is not None:
-            return None if _run_verdict(run) == "reject" else UNBOUND
+            return None
         origin, origin_why = bound(src["card_id"], "code", run, src["ordinal"], origin=True)
         prior_why = _prior_open(entry, ev, bound, origin)
         return None if prior_why is None else LOCAL_TARGET if LOCAL_TARGET in (why, origin_why, prior_why) else why

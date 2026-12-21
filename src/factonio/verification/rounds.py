@@ -38,6 +38,7 @@ SEVERITIES = ("blocking", "non-blocking")
 FINDING_ID_PATTERN = r"[td]_[A-Za-z0-9_]+#[1-9][0-9]*"
 _PRIOR_STAMP_RE = re.compile(rf"`({FINDING_ID_PATTERN})`=({'|'.join(FINDING_KINDS)})/({'|'.join(SEVERITIES)})")
 _SOURCE_RE = re.compile(r"`([td]_[A-Za-z0-9_]+#[1-9][0-9]*)`=(?:`([0-9]+)`|none)@(?:`([0-9a-f]+)`|none)")
+_REVISION_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def _num_or_zero(value: Any) -> float:
@@ -198,6 +199,38 @@ def stamped_run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, 
     return "unknown", None
 
 
+FINDING_STATUSES = ("fixed", "open")
+
+
+def card_prior_stamps(card: Mapping[str, Any]) -> tuple[Any, Any]:
+    """A Card's trusted ``(Prior findings, Prior finding sources)`` stamps as parsed (``None`` without one, `INVALID`
+    when repeated or malformed)."""
+    def read(parse: Callable[[Any], Any]) -> Any:
+        try:
+            return parse(card.get("body"))
+        except ValueError:
+            return INVALID
+    return read(parse_prior_findings_stamp), read(parse_prior_sources_stamp)
+
+
+def bound_prior_status(stamps: tuple[Any, Any], meta: Any, finding_id: str, stamp: tuple[str, str],
+                       source: tuple[Any, Any], change: Any, origin: Any) -> Optional[str]:
+    """The per-id status (``open`` / ``fixed``) a later report validly records for ``finding_id``, else ``None``: the
+    report is bound to the same numbered Change as the finding's own (``change`` and ``origin``, each at its own
+    head), its Card's trusted ``stamps`` (`card_prior_stamps`) list exactly this id as ``stamp`` (kind, severity)
+    read from ``source`` (its run id and head), and the report records it once with a known status and non-blank
+    evidence. A missing, malformed, ``none``, other-id or stale stamp supports nothing. The one per-id status rule of
+    specialist status (`findings_ledger`) and the prior-open Retry reason (`retry_assessment`)."""
+    prior, sources = stamps
+    mine = [i for i in _mappings(meta.get("prior_findings")) if i.get("id") == finding_id] \
+        if isinstance(meta, Mapping) else []
+    if change is None or origin is None or tuple(change)[:4] != tuple(origin)[:4] or not isinstance(prior, dict) \
+            or not isinstance(sources, dict) or prior.get(finding_id) != stamp or sources.get(finding_id) != source \
+            or len(mine) != 1 or _blank(mine[0].get("evidence")) or mine[0].get("status") not in FINDING_STATUSES:
+        return None
+    return str(mine[0]["status"])
+
+
 # --- The numbered Change a Retry's evidence names ----------------------------------------------------------------
 
 ROUND_DECISION = "spawn_verify"
@@ -300,6 +333,32 @@ def numbered_header(body: Any, repo: str, number: int, head: str) -> Optional[st
     kept = header.rstrip("\n")
     stamped = f"{kept}\n{stamps.rstrip(chr(10))}{header[len(kept):]}{str(body)[len(header):]}" if stamps else body
     return stamped if all(header_declarations(stamped)[k] == v for k, v in want.items()) else None
+
+
+_HANDOFF_DIMENSIONS = ("repo", "workstream", "unit", "change", "head")
+
+
+def build_handoff_conflict(card: Mapping[str, Any], report: Any, want: Mapping[str, Any]) -> Optional[str]:
+    """The first dimension in which Build ``card``'s trusted header (its Unit stamp, Repository, Pull Request and
+    Expected HEAD SHA) or its selected ``report`` (`build_report`) names another target than the numbered handoff
+    ``want`` (``repo`` lowercase with its ``aliases``, ``workstream``, ``unit``, ``change`` and ``head``, ``None``:
+    not known yet; ``unit`` ``None``: a Verify naming no Unit), else ``None`` (also for a Card that is no Build). A
+    Build of another Unit than the one named conflicts; a value it does not state, or states malformed, is no claim
+    here (Retry binding refuses those itself)."""
+    body = card.get("body")
+    if classify_phase_from_card(card) != "build":
+        return None
+    if want["unit"] is not None and parse_unit_slug(body) != want["unit"]:
+        return "unit"
+    found = header_declarations(body)
+    pairs = [*((("repo", found["pr"][0]), ("change", found["pr"][1])) if isinstance(found["pr"], tuple) else ()),
+             *((dim, found[key]) for dim, key in (("repo", "repo"), ("head", "head")) if isinstance(found[key], str)),
+             *(_declaration_pairs(report) if isinstance(report, Mapping) else ())]
+    for dim, value in pairs:
+        claimed = want["repo"] if dim == "repo" and value in want["aliases"] else value
+        if dim in _HANDOFF_DIMENSIONS and claimed is not INVALID and want[dim] is not None and claimed != want[dim]:
+            return dim
+    return None
 
 
 # One rule binds every piece of Retry evidence to one numbered Change (`numbered_change`): each source states every
@@ -461,7 +520,8 @@ def numbered_change(sources: Sequence[Source]) -> Binding:
 class Evidence(NamedTuple):
     """What a Retry decision reads, gathered by the shell: the Workstream's Cards (board order) and runs, its
     ``spawn_verify`` rows in Trail append order, the registry entry (``slug``, full ``repo``, resolved ``forge`` and
-    effective ``host``) and the request's Workstream and Unit."""
+    effective ``host``, ``aliases``: the slug when it resolves to no other entry) and the request's Workstream and
+    Unit."""
 
     tasks: Sequence[Any]
     runs: Mapping[str, Any]
@@ -494,23 +554,30 @@ def _blank(value: Any) -> bool:
 
 
 def _listed(meta: Mapping[str, Any], ordinal: int, specialist: bool) -> bool:
-    """Finding ``ordinal`` of a report's own ``findings``: a built-in finding object, or a specialist ``reject``'s
-    non-blank text beside a non-blank reason (the `land_gate` result shape)."""
+    """Finding ``ordinal`` of a ``reject`` report's own ``findings``: a built-in finding object recording its ``kind``
+    and ``severity`` explicitly beside a non-blank ``rule`` or ``issue`` (an empty or legacy object is no finding), or
+    a specialist's non-blank text beside a non-blank reason (the `land_gate` result shape)."""
     found = meta["findings"] if isinstance(meta.get("findings"), list) else []
-    if not 0 < ordinal <= len(found):
+    if meta.get("verdict") != "reject" or not 0 < ordinal <= len(found):
         return False
+    item = found[ordinal - 1]
     if not specialist:
-        return isinstance(found[ordinal - 1], Mapping)
-    return meta.get("verdict") == "reject" and not _blank(meta.get("reason")) \
-        and all(isinstance(f, str) for f in found) and not _blank(found[ordinal - 1])
+        return isinstance(item, Mapping) and item.get("kind") in FINDING_KINDS and item.get("severity") in SEVERITIES \
+            and not (_blank(item.get("rule")) and _blank(item.get("issue")))
+    return not _blank(meta.get("reason")) and all(isinstance(f, str) for f in found) and not _blank(item)
 
 
 def _roster(row: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    """A round's specialist roster when each reviewer id and Card id appears once in it, else ``None`` (ambiguous)."""
+    """A round's specialist roster when each reviewer id and Card id appears once in it and its ``policy_revision`` is
+    a 64-hex revision (``null`` only without a required reviewer: the recorded-roster contract of
+    `config.specialists.parse_roster`), else ``None``."""
     roster = evidence_of(row).get("specialists")
     reviewers = _mappings(roster.get("reviewers")) if isinstance(roster, Mapping) else []
     ids, cards = [r.get("id") for r in reviewers], [r.get("card_id") for r in reviewers if r.get("card_id")]
-    return roster if isinstance(roster, Mapping) and len(set(map(str, ids))) == len(ids) \
+    revision = roster.get("policy_revision") if isinstance(roster, Mapping) else None
+    policy = _REVISION_RE.fullmatch(revision) is not None if isinstance(revision, str) \
+        else revision is None and all(r.get("role") != "required" for r in reviewers)
+    return roster if isinstance(roster, Mapping) and policy and len(set(map(str, ids))) == len(ids) \
         and len(set(map(str, cards))) == len(cards) else None
 
 
@@ -559,7 +626,8 @@ def binder(ev: Evidence) -> Callable[..., Binding]:
     rule of Retry reasons (`retry_assessment.retry_eligibility`) and specialist status (`findings_ledger`).
 
     The round is the one ``spawn_verify`` row of this Repository listing the Card once (`round_cards`), the newest
-    recorded for its Build, in the lane (``lane`` ``None``: the specialist roster, `_specialist_result`, a
+    recorded for its Build (``origin``: any, a re-Verify of the same Build keeps an earlier round's finding), in the
+    lane (``lane`` ``None``: the specialist roster, `_specialist_result`, a
     ``required`` reviewer's); the Card is ``done``, linked to that Build and no other (`_linked`), and ``run`` is its
     newest run, holding finding ``ordinal`` (``0``: none named). The request scope (`_scope`), the round, the Build's
     header and its report, and the Card's header and ``run`` each state the same Repository, Workstream, Unit, Change
@@ -571,6 +639,18 @@ def binder(ev: Evidence) -> Callable[..., Binding]:
     builds = {cid for cid, t in cards.items() if classify_phase_from_card(t) == "build"}
     rows = [r for r in _mappings(ev.rounds) if r.get("repo_slug") == ev.repo["slug"] and r.get("decision") == ROUND_DECISION]
     scope, name = _scope(ev.repo, ev.workstream, ev.unit), str(ev.repo["repo"]).lower()
+    aliases = {a.lower() for a in ev.repo.get("aliases") or () if isinstance(a, str) and a.strip()} - {name}
+
+    def canonical(claims: Any) -> Any:
+        """A source's claims with a registered unambiguous alias (``aliases``: the slug) of the Repository as its
+        full name; any other value is kept and must agree."""
+        return {**claims, "repo": name} if isinstance(claims, dict) and claims.get("repo") in aliases else claims
+
+    def canonical_round(row: Mapping[str, Any]) -> Mapping[str, Any]:
+        """A round whose evidence names the Repository by that alias, as naming its full name."""
+        named = evidence_of(row).get("repo")
+        return {**row, "evidence": {**evidence_of(row), "repo": name}} \
+            if isinstance(named, str) and named.lower() in aliases else row
 
     def bound(card_id: str, lane: Optional[str], run: Optional[Mapping[str, Any]], ordinal: int = 0, *,
               origin: bool = False, required: bool = True) -> Binding:
@@ -580,14 +660,14 @@ def binder(ev: Evidence) -> Callable[..., Binding]:
             return None, UNBOUND
         n, row, how = found[0]
         build = str(row.get("card_id") or "")
-        if (build not in unit_ids if origin else build != unit_ids[-1]) \
-                or any(str(r.get("card_id") or "") == build for r in rows[n + 1:]) \
+        if (build not in unit_ids if origin else build != unit_ids[-1]
+                or any(str(r.get("card_id") or "") == build for r in rows[n + 1:])) \
                 or str(card.get("status") or "").strip().lower() != "done" or not _linked(card, build, cards, builds) \
                 or (ordinal and not _listed(meta, ordinal, lane is None)):
             return None, UNBOUND
-        change, why = numbered_change([scope, (round_claims(row, name), NUMBERED),
-                                       *card_sources(cards[build], build_report(ev.runs.get(build))),
-                                       *card_sources(card, meta)])
+        change, why = numbered_change([(canonical(claims), needed) for claims, needed in (
+            scope, (round_claims(canonical_round(row), name), NUMBERED),
+            *card_sources(cards[build], build_report(ev.runs.get(build))), *card_sources(card, meta))])
         if change is None:
             return None, why or NO_IDENTITY
         ok = how == lane if lane is not None else _specialist_result(card, how, _roster(row), meta, change.head, required)

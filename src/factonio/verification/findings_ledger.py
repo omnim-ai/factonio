@@ -59,14 +59,14 @@ from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
 from .rounds import (  # the prior-finding stamps live beside the rounds they bind (re-exported here)
-    FINDING_ID_PATTERN, FINDING_KINDS as FINDING_KINDS, PRIOR_FINDINGS_LABEL as PRIOR_FINDINGS_LABEL,
-    SEVERITIES as SEVERITIES, board_order, full_sha as _full_sha, parse_prior_findings_stamp as parse_prior_findings_stamp,
+    FINDING_ID_PATTERN, FINDING_KINDS as FINDING_KINDS, FINDING_STATUSES as FINDING_STATUSES,
+    PRIOR_FINDINGS_LABEL as PRIOR_FINDINGS_LABEL, SEVERITIES as SEVERITIES, board_order, bound_prior_status,
+    full_sha as _full_sha, parse_prior_findings_stamp as parse_prior_findings_stamp,
     parse_prior_sources_stamp as parse_prior_sources_stamp, prior_findings_stamp as prior_findings_stamp,
     prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds,
 )
 
 LEDGER_HEADING = "## Findings Ledger"
-FINDING_STATUSES = ("fixed", "open")
 BEHAVIOR_SYMPTOMS = ("input", "observed", "expected")
 CODE_EVIDENCE = ("location", "issue", "repro", "attribution", "fix")
 _LANE_TEXT_FIELDS = {"code": CODE_EVIDENCE, "behavior": BEHAVIOR_SYMPTOMS}
@@ -290,21 +290,18 @@ def _specialist_status(finding_id: str, ordinal: int, source: Mapping[str, Any],
                        stamp: tuple[str, str], bind: Optional[Callable[..., Any]]) -> str:
     """A specialist finding (either role) stays ``open`` until the newest valid per-id status of the same reviewer,
     still required: a later completed Card of its lane that ``bind`` (`rounds.binder`) binds, like the finding's own
-    report, to a round of the same numbered Change (each at its own head), whose stamps list the id as ``stamp`` read
-    from the finding's run (`_seen`) and whose report records it once ``open`` or ``fixed`` with non-blank evidence.
-    An advisory Card, a pass alone or an invalid report votes in neither direction."""
+    report, to a round of the same numbered Change (`bound_prior_status`, its stamps naming the finding's run). An
+    advisory Card, a pass alone or an invalid report votes in neither direction."""
     origin = bind(source["card_id"], None, source["run"], ordinal, origin=True, required=False)[0] if bind else None
     if bind is None or origin is None:
         return "open"
     later = [v for v in verdicts if v["completed"] and _decides_after(v, source)]
     for v in sorted(later, key=lambda v: v["index"], reverse=True):
-        change, mine = bind(v["card_id"], None, v["run"], origin=True)[0], [
-            i for i in _prior_items(v["meta"]) if i.get("id") == finding_id]
-        if change is not None and change[:4] == origin[:4] and isinstance(v["prior"], dict) \
-                and v["prior"].get(finding_id) == stamp and isinstance(v["sources"], dict) \
-                and _seen(v, source, finding_id)[0] == "bound" and len(mine) == 1 and _nonblank(mine[0].get("evidence")) \
-                and mine[0].get("status") in FINDING_STATUSES:
-            return str(mine[0]["status"])
+        change = bind(v["card_id"], None, v["run"], origin=True)[0]
+        status = bound_prior_status((v["prior"], v["sources"]), v["meta"], finding_id, stamp,
+                                    (source["run_id"], source["head_sha"]), change, origin)
+        if status is not None:
+            return status
     return "open"
 
 

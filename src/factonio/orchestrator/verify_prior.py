@@ -6,26 +6,28 @@ Verify (kanban.db and trail.db reads only; the rules live in `verification.findi
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import (
-    REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_card_count, build_findings_ledger,
+    REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_card_count, build_findings_ledger, card_lane,
     completed_verdict_lanes, non_code_recurrences, parse_prior_findings_stamp, parse_prior_sources_stamp,
     prior_findings, prior_findings_stamp, prior_sources_stamp, recorded_findings, render_prior_findings,
-    requires_repro_detail, resolved_recurrences, review_reports, surface_rule_section, unit_builds,
+    requires_repro_detail, resolved_recurrences, review_reports, surface_rule_section, unit_builds, unit_cards,
     verdict_report_section,
 )
 from ..verification.review_correction import (
     REVIEW_CONTRACT_STAMP, build_corrections, render_review_history, requires_review_contract,
 )
-from .guards import linked_cards, restricted_scenario_names, unit_label
+from .guards import linked_cards, restricted_scenario_names, unit_eligibility, unit_label
 
 
-def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[str]) -> dict[str, Any]:
+def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[str],
+                        repo: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """``{"code" | "behavior": open prior entries (each with its ``recorded`` finding) or None, "builds": n,
-    "history": {lane: its ``## Prior Review History`` section}}`` for ``unit`` (``None``: the implicit Unit).
+    "history": {lane: its ``## Prior Review History`` section}, "specialists": {reviewer id: its open prior ids}}``
+    for ``unit`` (``None``: the implicit Unit) of Repository ``repo`` (`specialist_priors`).
 
     A lane gets a list (possibly empty) only when the Unit already has a completed Verdict of that lane; ``None``
     means its Cards carry no Prior Findings. History comes from the same read: the lane's own completed Verdicts and,
@@ -37,7 +39,8 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
         raise ValueError(f"{unit_label(unit)}: kanban.db is unreadable; the Verify Cards' Prior Findings cannot be "
                          "assembled.")
     lanes = completed_verdict_lanes(tasks, runs, unit=unit) & set(VERIFY_LANES)
-    out: dict[str, Any] = {"code": None, "behavior": None, "builds": build_card_count(tasks, unit), "history": {}}
+    out: dict[str, Any] = {"code": None, "behavior": None, "builds": build_card_count(tasks, unit), "history": {},
+                           "specialists": specialist_priors(workstream, board, repo, unit, tasks, runs)}
     if lanes:
         cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
         ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
@@ -47,6 +50,25 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
         corrections = build_corrections(str(builds[-1]["id"]), runs.get(builds[-1]["id"])) if builds else None
         out["history"] = {lane: render_review_history(lane, ledger["entries"], reports, corrections, hidden)
                           for lane in lanes}
+    return out
+
+
+def specialist_priors(workstream: str, board: Optional[str], repo: Optional[Mapping[str, Any]], unit: Optional[str],
+                      tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """``{reviewer id: its open prior entries}`` for every specialist reviewer with a finding in the Unit's ledger,
+    statuses decided by the recorded rounds (`guards.unit_eligibility`, the binding Retry reads): only each
+    entry's id, kind, severity, source run and head (the reviewer's own authorized references, never a finding's
+    text). ``{}`` without a Repository or a specialist Card of the Unit."""
+    if repo is None or not any(str(card_lane(c, advisory=True) or "").startswith("specialist:")
+                               for c in unit_cards(tasks, unit, advisory=True)):
+        return {}
+    ledger, _ = unit_eligibility(workstream, board, repo, unit, tasks, runs)
+    out: dict[str, list[dict[str, Any]]] = {}
+    for e in ledger["entries"]:
+        if e["lane"].startswith("specialist:"):
+            mine = out.setdefault(e["lane"].split(":", 1)[1], [])
+            mine += [{"id": e["id"], "kind": e["kind"], "severity": e["severity"], "head_sha": e["head_sha"],
+                      "source": {"run_id": e["source"].get("run_id")}}] if e["status"] == "open" else []
     return out
 
 

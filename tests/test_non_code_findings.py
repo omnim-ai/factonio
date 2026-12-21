@@ -60,7 +60,7 @@ class TestBuildRefusal(unittest.TestCase):
                 tasks = [card("t_i1", "build", 0), card("t_c1", "code", 1), card("t_i2", "build", 2),
                          card("t_c2", "code", 3), card("t_b2", "behavior", 4)]
                 tasks[1]["parents"], tasks[3]["parents"], tasks[4]["parents"] = ("t_i1",), ("t_i2",), ("t_i2",)
-                seed_numbered(tasks, {"t_c1": [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])],
+                seed_numbered(tasks, {"t_c1": [run("reject", [{"rule": "x", "kind": "code", "severity": "blocking", "issue": "bad"}])],
                                       "t_c2": [run("pass", [], prior_findings=[status("t_c1#1", "fixed")])],
                                       "t_b2": [run("reject", [{**NC_SCENARIO, "kind": kind}])]})
                 with self.assertRaises(refused) as caught:
@@ -72,7 +72,7 @@ class TestBuildRefusal(unittest.TestCase):
         from factonio.orchestrator import spawn_build_card
 
         tasks, runs = nc_first_round()
-        runs["t_c1"] = [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])]
+        runs["t_c1"] = [run("reject", [{"rule": "x", "kind": "code", "severity": "blocking", "issue": "bad"}])]
         with isolated_hermes_home() as home:
             _register(home, max_retries=3)
             seed_numbered(tasks, runs)

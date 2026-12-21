@@ -33,6 +33,8 @@ def run(verdict: Optional[str] = None, findings: Optional[list[Any]] = None, **m
 # --- Numbered-Change evidence a Retry binds to (`retry_assessment.retry_eligibility`) ------------------------------
 
 BUILD_HEADER = f"- Repository: `{REPO}` (`/x`)\n- Workstream: `{WS}`\n"
+# The required-policy revision a round rostering a required reviewer records, and its Card's stamp of it.
+POLICY_REVISION = "c" * 64
 
 
 def verify_header(head: str, pr: int = 7) -> str:
@@ -113,8 +115,9 @@ def numbered(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]],
             got = rounds.setdefault(build, {"build": build, "unit": unit, "pr": pr, "head": head})
             if kind == "specialist" and (entry := _rostered(task)):
                 fill(cid, head_sha=head, reviewer_id=entry["id"], reason="found")
-                got.setdefault("specialists", {"schema_version": 1, "policy_revision": None, "base_branch": "main",
-                                               "reviewers": []})["reviewers"].append(entry)
+                task["body"] = task["body"].replace("policy=`none`", f"policy=`{POLICY_REVISION}`", 1)
+                got.setdefault("specialists", {"schema_version": 1, "policy_revision": POLICY_REVISION,
+                                               "base_branch": "main", "reviewers": []})["reviewers"].append(entry)
             elif kind in ("code", "behavior"):
                 fill(cid, head_sha=head)
                 got.update({kind: cid, "head": head})

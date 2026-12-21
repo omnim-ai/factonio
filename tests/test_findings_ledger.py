@@ -447,7 +447,8 @@ def tied_older_build_pass(lane: str, *, seqs: bool = True) -> tuple[list[dict[st
     tasks = [tied("t_z_old", "build", s(1)), tied("t_a_new", "build", s(2)),
              tied("t_m_find", lane, s(3), header=header, parents=("t_a_new",)),
              tied("t_b_late", lane, s(4), header=header, parents=("t_z_old",))]
-    runs = {"t_m_find": [run("reject", [{"rule": "r", "input": "i", "observed": "o", "expected": "e"}])],
+    runs = {"t_m_find": [run("reject", [{"rule": "r", "kind": "code", "severity": "blocking", "input": "i", "observed": "o",
+                                         "expected": "e"}])],
             "t_b_late": [run("pass", [], prior_findings=[{"id": "t_m_find#1", "status": "fixed"}])]}
     return tasks, runs
 
@@ -625,7 +626,8 @@ class TestRetryBuildCards(unittest.TestCase):
             _register(home, max_retries=3)
             seed_numbered([card("t_b1", "build", 0), card("t_b2", "build", 1), card("t_new", "code", 2),
                            {**card("t_late", "code", 3), "parents": ["t_b1"]}],
-                          {"t_new": [run("reject", [{"issue": "broken"}])], "t_late": [run("reject", [{"issue": "stale"}])]})
+                          {"t_new": [run("reject", [{"kind": "code", "severity": "blocking", "issue": "broken"}])],
+                           "t_late": [run("reject", [{"kind": "code", "severity": "blocking", "issue": "stale"}])]})
             task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
             body = _bodies()[task_id]
             self.assertIn("`t_late#1` (lane `code`, round 1", body)

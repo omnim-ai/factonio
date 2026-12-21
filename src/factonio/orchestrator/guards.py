@@ -209,14 +209,19 @@ def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit
 def registered_scope(repo: Mapping[str, Any]) -> dict[str, Any]:
     """The registry entry with its resolved ``forge`` and effective ``host`` (its own, else the forge's default host):
     what every Change URL of Retry evidence must name (`rounds.binder`). An unknown forge or a malformed host names no
-    Change (both blank: every finding stays unbound)."""
+    Change (both blank: every finding stays unbound). ``aliases`` holds its slug when no other entry's full name is
+    that slug (a report naming it names this Repository), else nothing."""
     try:
         forge = resolve_repo_forge_id(repo)
         host = validate_forge_host(repo["host"], "repos.host") if repo.get("host") is not None \
             else {"github": DEFAULT_GITHUB_HOST, "gitlab": DEFAULT_GITLAB_HOST}.get(forge)
     except ValueError:
         forge, host = "", None
-    return {**repo, "forge": forge, "host": host}
+    slug, entries = str(repo.get("slug") or "").strip().lower(), list_repos()
+    others = [info for key, info in entries.items() if str(key).lower() != slug]
+    unambiguous = slug in {str(key).lower() for key in entries} and not any(
+        isinstance(i, Mapping) and str(i.get("repo") or "").strip().lower() == slug for i in others)
+    return {**repo, "forge": forge, "host": host, "aliases": [slug] if unambiguous else []}
 
 
 def unit_eligibility(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
