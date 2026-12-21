@@ -25,6 +25,6 @@ describe('running indicator', () => {
 
   test('the same stage changes shape as it starts, settles and runs again', () => {
     const mark = (state: string) => get(expand({ type: StateGlyph, props: { state }, key: 'stage' }), n => n.type === 'svg').props['data-glyph']
-    expect(['pending', 'running', 'pass', 'running', 'fail'].map(mark)).toEqual(['ring', 'running', 'dot', 'running', 'x'])
+    expect(['pending', 'running', 'pass', 'running', 'fail'].map(mark)).toEqual(['ring', 'running', 'check', 'running', 'x'])
   })
 })

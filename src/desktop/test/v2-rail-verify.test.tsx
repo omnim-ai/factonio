@@ -175,10 +175,10 @@ describe('rail verification clarity', () => {
     const rows = (m: Mounted) => { openStage(m, 'ai_verification'); return glyphs(findAll(get(stageLi(m, 'ai_verification'), hasCls('fc2-sp-peek')), hasCls('fc2-ln'))) }
     const cells = (m: Mounted) => glyphs(findAll(get(stageLi(m, 'merge_gate'), hasCls('fc2-sp-cells')), hasCls('fc2-cell')))
     const running = open(unit(card('db', 'verify-behavior', 'running', null, 'grok', 0, NOW - 37_000), { key: 'ci', label: 'CI', state: 'info', value: 'Running' }), 320)
-    expect([cells(running), rows(running)]).toEqual([[['CI Running', 'running'], ['Reviews Approved', 'dot'], ['Branch Up to date', 'dot']],
-      [['Code Check Pass 2m 14s', 'dot'], ['Behavior Check Running 37s', 'running']]])
+    expect([cells(running), rows(running)]).toEqual([[['CI Running', 'running'], ['Reviews Approved', 'check'], ['Branch Up to date', 'check']],
+      [['Code Check Pass 2m 14s', 'check'], ['Behavior Check Running 37s', 'running']]])
     const queued = open(unit(card('db', 'verify-behavior', 'ready', null, 'grok', null), { key: 'ci', label: 'CI', state: 'bad', value: 'Rejected' }), 320)
-    expect([cells(queued)[0], rows(queued)]).toEqual([['CI Rejected', 'x'], [['Code Check Pass 2m 14s', 'dot'], ['Behavior Check Queued \u2014', 'ring']]])
+    expect([cells(queued)[0], rows(queued)]).toEqual([['CI Rejected', 'x'], [['Code Check Pass 2m 14s', 'check'], ['Behavior Check Queued \u2014', 'ring']]])
   })
 
   test('only a running lane ticks: queued lanes with stale served anchors keep their recorded time (genuine 0 included) or —, folded and open', () => {

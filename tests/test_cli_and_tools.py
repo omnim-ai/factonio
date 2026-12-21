@@ -1629,8 +1629,8 @@ class TestRailHeaderLayoutInChromium(unittest.TestCase):
         self.assertLessEqual({(f, p) for f in ("host", "Arial") for p in (260, 280, 320, 344)}, wrapped)  # wide panes may fit it
 
     def test_each_status_reads_its_words_after_one_leading_glyph_and_only_collapsed_running_work_has_a_running_mark(self):
-        running, x, dot = ([[g, "true", True]] for g in ("running", "x", "dot"))
-        want = {"run-short": running, "run-badge": running, "run-nounits": running, "run-long": running, "wait-badge": [], "attn-long": x, "done-badge": dot}
+        running, x, check = ([[g, "true", True]] for g in ("running", "x", "check"))
+        want = {"run-short": running, "run-badge": running, "run-nounits": running, "run-long": running, "wait-badge": [], "attn-long": x, "done-badge": check}
         words = {"in_progress": "In progress", "waiting": "Waiting · Between units", "attention": "Attention", "done": "Done"}
         self.assertEqual({(r["ws"], r["expanded"], json.dumps(r["glyphs"]), r["badgeText"], r["nameText"] == r["toggleText"]) for r in self.rows},
                          {(r["ws"], r["expanded"], json.dumps([] if want[r["ws"]] == running and r["expanded"] == "true" else want[r["ws"]]), words[r["status"]], True) for r in self.rows})

@@ -1,11 +1,13 @@
 import type { ReactNode } from 'react'
 
 // State glyphs differ by shape so state survives forced colours. Disclosure controls use a single chevron.
-export type GlyphKind = 'ring' | 'running' | 'dot' | 'x' | 'dia' | 'half' | 'dash' | 'pause'
+export type GlyphKind = 'ring' | 'running' | 'check' | 'dot' | 'x' | 'dia' | 'half' | 'dash' | 'pause'
 
 const SHAPES: Readonly<Record<GlyphKind, ReactNode>> = {
   ring: <circle className="fc2-g-s" cx={5.5} cy={5.5} r={3.6} />,
   running: <path className="fc2-g-s" strokeLinejoin="round" d="M1.5 2.25 4.75 5.5 1.5 8.75M6 2.25 9.25 5.5 6 8.75" />,
+  check: <path className="fc2-g-s" strokeLinejoin="round" d="M1.5 5.75 4.25 8.5 9.5 2.5" />,
+  // Availability and health are current conditions, not completed work.
   dot: <circle cx={5.5} cy={5.5} r={4.2} />,
   x: <path className="fc2-g-s" d="M2.2 2.2l6.6 6.6M8.8 2.2 2.2 8.8" />,
   dia: <path d="M5.5.6 10.4 5.5 5.5 10.4.6 5.5Z" />,

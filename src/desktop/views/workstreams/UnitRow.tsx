@@ -35,7 +35,7 @@ export function ReasonLine({ reason, units }: { reason: QueueReasonV2; units: Na
 }
 
 /**
- * One unit row: the 4-dot spine, title and served state; a click opens it in the Inspector (`current` while open). A
+ * One unit row: the stage spine, title and served state; a click opens it in the Inspector (`current` while open). A
  * served queue reason is a second line under the title.
  */
 export function UnitRow({ unit, labels, onOpen, current = false, units = NONE }: { unit: RowUnit; labels: readonly string[]; onOpen: () => void; current?: boolean; units?: Named }) {

@@ -63,7 +63,7 @@ export const phaseOrder = (phases: Iterable<string>): string[] => {
 }
 
 /** Decorative (the visible word names the state): the running mark on a served running card, the verdict's tone, a
- * finished non-check card's done dot, else a muted ring. */
+ * finished non-check card's checkmark, else a muted ring. */
 function LaneGlyph({ lane, taxonomy, check }: { lane: LaneView; taxonomy: Tax; check: boolean }) {
   if (lane.status === 'running') return <RunningGlyph />
   if (lane.verdict) return <ToneGlyph tone={verdictTone(taxonomy, lane.verdict)} />

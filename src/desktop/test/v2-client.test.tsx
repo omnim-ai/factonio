@@ -540,7 +540,7 @@ describe('design-system primitives', () => {
     const badge = (props: Rec) => get(renderOnce(() => h(Badge, { ...props, children: 'Label' })), n => n.type === 'span')
     const read = (n: HostNode) => [n.props['className'], n.props['data-tone'], find(n, x => x.type === 'svg')?.node.props['data-glyph'] ?? null]
     expect([{ tone: 'ok' }, { tone: 'bad', size: 'md' }, { tone: 'warn' }, { tone: 'info' }, {}, { tone: 'ok', glyph: null }, { tone: 'info', glyph: 'running' }].map(p => read(badge(p)))).toEqual([
-      ['fc2-badge fc2-badge--sm', 'ok', 'dot'], ['fc2-badge fc2-badge--md', 'bad', 'x'], ['fc2-badge fc2-badge--sm', 'warn', 'dia'],
+      ['fc2-badge fc2-badge--sm', 'ok', 'check'], ['fc2-badge fc2-badge--md', 'bad', 'x'], ['fc2-badge fc2-badge--sm', 'warn', 'dia'],
       ['fc2-badge fc2-badge--sm', 'info', null], ['fc2-badge fc2-badge--sm', 'muted', null], ['fc2-badge fc2-badge--sm', 'ok', null], ['fc2-badge fc2-badge--sm', 'info', 'running'],
     ])
   })
@@ -549,7 +549,10 @@ describe('design-system primitives', () => {
     const tree = renderOnce(() => h(Spine, { states: ['pass', 'running', 'pending', 'fail'], labels: ['Build', 'Mechanical Verification', 'AI Verification', 'Merge Gate'] }))
     const spine = get(tree, byAttr('role', 'img'))
     expect(spine.props['aria-label']).toBe('Build passed, Mechanical Verification running, AI Verification waiting, Merge Gate rejected')
-    expect(findAll(spine, n => n.type === 'svg').map(x => x.node.props['data-glyph'])).toEqual(['dot', 'running', 'ring', 'x'])
+    expect(findAll(spine, n => n.type === 'svg').map(x => x.node.props['data-glyph'])).toEqual(['check', 'running', 'ring', 'x'])
+    const passed = get(spine, byAttr('data-glyph', 'check'))
+    expect(passed.props['aria-hidden']).toBe('true')
+    expect(get(passed, n => n.type === 'path').props['d']).toBe('M1.5 5.75 4.25 8.5 9.5 2.5')
     expect(get(renderOnce(() => h(Spine, { states: ['warn', 'skipped'], labels: [] })), byAttr('role', 'img')).props['aria-label']).toBe('Stage 1 needs attention, Stage 2 skipped')
   })
 
