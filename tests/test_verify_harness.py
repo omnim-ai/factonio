@@ -1333,7 +1333,7 @@ class TestParallelHooks(unittest.TestCase):
             for flag in (False, True):
                 with self.subTest(parallel_hooks=flag), \
                         mock.patch("factonio.harness.check.run_harness_hooks",
-                                   return_value={"warnings": [], "failed_required": []}) as run:
+                                   return_value={"ok": True, "warnings": [], "failed_required": []}) as run:
                     check_harness(str(repo), run_hooks=True, parallel_hooks=flag)
                     self.assertIs(run.call_args.kwargs["parallel_hooks"], flag)
             real = check_harness(str(repo), run_hooks=True, parallel_hooks=True)

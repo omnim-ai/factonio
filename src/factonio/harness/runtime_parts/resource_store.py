@@ -234,7 +234,7 @@ def _schema_state(conn: sqlite3.Connection) -> Optional[str]:
     columns: dict[str, set[str]] = {}
     for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
         columns[str(table)] = {str(c[0]) for c in conn.execute("SELECT name FROM pragma_table_info(?)", (table,))}
-    if version == 0 and not columns:
+    if not version and not columns:
         return "blank"
     if version != SCHEMA_VERSION:
         return f"schema version {version} is not {SCHEMA_VERSION}"

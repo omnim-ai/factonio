@@ -79,7 +79,7 @@ from .runtime_parts.hook_runs import (
     hook_env,
     hook_public, journey_env, hook_schedule, resolve_parallel_hooks, run_flake_attempts, serialized_progress,
     summarize_hook_results, CHANGED_FILES_FILE_ENV as CHANGED_FILES_FILE_ENV, HOOK_CACHE_ENV as HOOK_CACHE_ENV,
-    HOOK_ENV_VARS as HOOK_ENV_VARS, attempt_outcome as attempt_outcome,
+    HOOK_ENV_VARS as HOOK_ENV_VARS, attempt_outcome as attempt_outcome, hook_run_errors as hook_run_errors,
 )
 from .runtime_parts.host_lock import (
     HOST_LOCK_ENV, LOCK_UNAVAILABLE_PREFIX, HostLockGate, HostLockUnavailable, held_lock_env, host_hook_lock,

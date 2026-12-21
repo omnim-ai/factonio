@@ -20,7 +20,6 @@ from .loosening import (
     merge_gate,
     pre_execution_frozen_contract,
 )
-from .runtime_parts.hook_runs import hook_run_errors
 from .runtime_parts.resource_store import ResourceStoreError, live_board
 from .runtime import (
     ProgressCallback,
@@ -42,6 +41,7 @@ from .runtime import (
     owned_label,
     owned_worktree,
     resolve_repo,
+    hook_run_errors,
     run_harness_hooks,
     run_setup_steps,
     runner_session_scope,
