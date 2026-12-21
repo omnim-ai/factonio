@@ -24,6 +24,7 @@ from ..foundation.validators import (
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
+    DECISION_REQUEST_DECISIONS,
     HOLDOUT_REDACTED,
     JOURNEY_ACCEPTANCE_DECISION,
     MECHANICAL_VERIFY_DECISIONS,
@@ -101,8 +102,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     *WORKSTREAM_PAUSE_DECISIONS,
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
-    # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`).
-    "decision_host_probe", "decision_host_choice", "decision_host_continuation",
+    # Owner-opened probes, their choice and notice outcome (`trail.decision_host`); Decision Requests' own rows.
+    "decision_host_probe", "decision_host_choice", "decision_host_continuation", *DECISION_REQUEST_DECISIONS,
 })
 
 
