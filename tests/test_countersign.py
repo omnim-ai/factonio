@@ -1017,6 +1017,37 @@ class TestLocalBranchCountersign(unittest.TestCase):
         landed = self._land()
         self.assertEqual((landed["countersign_decision_id"], self._main()), (row["id"], landed["landed_sha"]), landed)
 
+    def test_a_pre_upgrade_idempotency_key_replays_only_its_unchanged_still_current_request(self):
+        from factonio.repos import revoke_countersign
+        from factonio.repos.countersign import CountersignConflictError, countersign_change
+        from tests._repo_fixtures import _trail_rows, seed_local_verification
+
+        cards = sorted(seed_local_verification("local/app", "feat/x", self.sha, "main", verdict="reject"))
+        # The pre-upgrade writer (d1a7947e): no branch pins in its request fingerprint or its existing coverage.
+        legacy = mock.patch("factonio.repos.countersign._branch_pins", return_value={})
+        with legacy:
+            first = self._countersign(cards, idempotency_key="pre-upgrade")["countersign"]
+            bound = self._countersign(cards, idempotency_key="bound-to-existing")
+        self.assertEqual((bound.get("already_countersigned"), bound["countersign"]["id"]), (True, first["id"]))
+        written = len(_trail_rows("countersign_rejection"))
+        for key in ("pre-upgrade", "bound-to-existing"):
+            again = self._countersign(cards, idempotency_key=key)
+            self.assertEqual((again.get("replayed"), again["countersign"]["id"]), (True, first["id"]), key)
+        for change in ({"why": "owner accepts again"}, {"actor": "human"}):
+            with self.subTest(change=change), self.assertRaises(CountersignConflictError):
+                countersign_change("local-app", "feat/x", verify_card_ids=cards, expected_head_sha=self.sha,
+                                   idempotency_key="pre-upgrade", **{"why": "owner accepts", "actor": "cli", **change})
+        self.assertEqual(len(_trail_rows("countersign_rejection")), written)
+        revoke_countersign("local-app", "feat/x", first["id"], why="owner withdraws", actor="cli")
+        with self.assertRaises(CountersignConflictError):  # a revoked decision is no longer the request's
+            self._countersign(cards, idempotency_key="pre-upgrade")
+        with legacy, mock.patch("factonio.repos.countersign._base_branch", return_value="release"):
+            released = self._countersign(cards, idempotency_key="release-base")["countersign"]
+        self.assertEqual(released["evidence"]["base_branch"], "release")
+        with self.assertRaises(CountersignConflictError):  # the same legacy fingerprint, another verified base
+            self._countersign(cards, idempotency_key="release-base")
+        self.assertEqual(len(_trail_rows("countersign_rejection")), written + 2)  # the revocation and release rows
+
     def _code_card(self) -> str:
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing

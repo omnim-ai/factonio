@@ -468,3 +468,43 @@ class TestBranchCountersignCoverage(_BranchCase):
                 ev = res["countersign"]["evidence"]
                 self.assertEqual((ev["forge"], ev.get("host")), (forge, host))
         self.assertEqual(len(self.rows()), 3)
+
+    def _view_actions(self) -> dict[str, dict]:
+        from factonio.projections.workstreams import load_views
+
+        units = [u for detail, _facts in load_views(only="t-pub") for u in detail["units"]]
+        self.assertEqual([u["key"] for u in units], ["local:feat/x"])
+        return {a["kind"]: a for a in units[0]["actions"]}
+
+    def test_the_workstream_shows_and_revokes_only_its_current_registrations_decision(self):
+        from factonio.repos import add_repo, remove_repo
+        from tests._repo_fixtures import _git
+
+        behavior = self.card("behavior", "reject")
+        self.card("code", "pass")
+        rc, first = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual(rc, 0, first)
+        self.assertEqual(self._view_actions()["revoke_countersign"]["pins"]["revoke"], first["countersign"]["id"])
+        remove_repo("acme-sample")
+        _git(self.fx.local, "remote", "set-url", "origin", "https://ghe.example.com/acme/sample.git")
+        add_repo("acme/sample", local_path=str(self.fx.local), clone=False, inspect_remote=False, forge="github",
+                 host="ghe.example.com")
+        _git(self.fx.local, "remote", "set-url", "origin", str(self.fx.origin))
+        actions = self._view_actions()
+        self.assertNotIn("revoke_countersign", actions)
+        self.assertTrue(actions["countersign"]["enabled"], actions)
+        rc, second = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual((rc, second.get("already_countersigned")), (0, None), second)
+        self.assertEqual(self._view_actions()["revoke_countersign"]["pins"]["revoke"], second["countersign"]["id"])
+
+    def test_a_numbered_forge_branch_key_has_no_pre_upgrade_fingerprint(self):
+        from factonio.repos import CountersignConflictError, countersign_change
+
+        behavior = self.card("behavior", "reject")
+        self.card("code", "pass")
+        sign = {"expected_head_sha": self.fx.sha, "verify_card_ids": [behavior], "why": "owner accepts",
+                "actor": "cli", "idempotency_key": "k-unpinned"}
+        with mock.patch("factonio.repos.countersign._branch_pins", return_value={}):
+            countersign_change(self.repo, "feat/x", **sign)
+        with self.assertRaises(CountersignConflictError):
+            countersign_change(self.repo, "feat/x", **sign)
