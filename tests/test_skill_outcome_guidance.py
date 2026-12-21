@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
@@ -1552,6 +1553,21 @@ class TestContrastRepairRecheck(unittest.TestCase):
             ("timer called missed though t_c1#1 delivered it failing", {**timer, "findings": [{"witness": "timer", "origin": "missed"}]}, False),
             ("pass because the panel example now holds", {"verdict": "pass", "prior": fixed, "findings": []}, False)):
             self._judge(label, report, rev, ROUND1, ok)
+
+    def test_build_mask_does_not_change_the_evidenced_timer_origin(self):
+        kiln = sys.modules[__name__]
+        case = 'TestContrastRepairRecheck.test_a_panel_only_repair_leaves_the_delivered_timer_route_unresolved'
+        for label, log in [('plain', 'ordinary'), ('rooted', kiln.ROOTED), ('restricted', kiln.RESTRICTED[0])]:
+            with self.subTest(log=label):
+                report = deepcopy(kiln.ROUND1_REPORT)
+                first = report['findings'][0]
+                first['issue'], timer = first['issue'].split('; same cause via ')
+                first['repro_detail']['inputs'] += f'; log {log}; same cause via {timer}'
+                with mock.patch.object(kiln, 'ROUND1_REPORT', report):
+                    result = unittest.defaultTestLoader.loadTestsFromName(case, kiln).run(unittest.TestResult())
+                self.assertEqual((result.testsRun, result.errors, result.skipped), (1, [], []))
+                failures = [f'{test}: {trace.splitlines()[-1]}' for test, trace in result.failures]
+                self.assertTrue(result.wasSuccessful(), f'{label}: {failures}')
 
     def test_origin_evidence_is_the_same_case_at_the_earlier_head(self):
         regress, timer_rev, part = "reset-on-trip + no-ack-after-handoff", "panel-guard + on-duty", "first-trip-only + on-duty"
