@@ -21,15 +21,13 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
 from ..foundation.git_cli import clean_git_env, run_git
-from ..foundation.store_kanban import require_workstream_cards
 from ..foundation.validators import is_full_sha, validate_default_branch
 from ..foundation.vocabulary import StateUnknown
 from ..trail import get_decision, log_decision_once, query_decisions_in_append_order
 from ..verification import rebase_only as core
 from ..verification.findings_ledger import unit_builds
-from ..verification.panel import card_targets, local_target_from_body, parse_json_dict, parse_unit_slug
-from ..verification.pause import build_handoff, build_target
-from .build_records import readable_handoffs
+from ..verification.panel import local_target_from_body, parse_unit_slug
+from .build_records import readable_handoffs, recorded_target, require_workstream_cards
 from .forge import FORGE_ERRORS, change_url, entry_checkout, repo_forge, repo_forge_id, repo_identity
 from .generated import classify_restack_overlap
 from .git_ops import fetch_refspec, is_local_only_repo, local_only_error, remote_branch_commit, verify_or_fetch_commit
@@ -74,12 +72,14 @@ def _repos(entry: Mapping[str, Any]) -> frozenset[str]:
 def _recorded(req: core.RebaseRequest, entry: Mapping[str, Any], card: Mapping[str, Any],
               runs: list[dict[str, Any]]) -> tuple[str, Optional[str]]:
     """The head and branch the Build's own newest completed run handed off (`core.recorded_change`), when the target
-    resume and Verify project for the Card (`pause.build_target`) is that same Change."""
+    resume and Verify project for the Card (`build_records.recorded_target`) is that same Change."""
     done = [r for r in runs if r.get("outcome") == "completed"]
     handoff = readable_handoffs(done[-1:])[0] if done else {}
     url = change_url(entry, req.change_id)
-    target = build_target(*card_targets(dict(card), runs),
-                          build_handoff([parse_json_dict(r.get("metadata")) for r in runs]))
+    try:
+        target: Mapping[str, Any] = recorded_target(card, runs)[2]
+    except (TypeError, ValueError):  # a target resume cannot parse names no Change: the sources disagree
+        target = {"repo": None, "pr_number": None}
     error, head, branch = core.recorded_change(
         handoff, repos=_repos(entry), change_urls=frozenset({url.lower()} if url else ()),
         change_id=req.change_id, local_stamp=local_target_from_body(card.get("body")) is not None,

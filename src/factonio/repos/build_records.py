@@ -6,9 +6,12 @@ failure policy.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, open_board_ro, task_workstream
+from ..foundation.store_kanban import (
+    KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, open_board_ro, query_workstream_cards, resolve_kanban_db_path,
+    task_workstream,
+)
 from ..foundation.vocabulary import WORKER_PROFILE
 from ..verification.panel import card_targets, parse_json_dict, parse_json_object_or_none
 from ..verification.pause import build_handoff, build_target, card_phase
@@ -27,6 +30,15 @@ def worker_builds(*, scoped: bool = False
         builds = [c for c in cards if card_phase(c) == "build"]
         workstreams = frozenset(ws for c in cards if (ws := task_workstream(c)))
         return builds, load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}, workstreams
+
+
+def require_workstream_cards(workstream: str, unavailable: Callable[[str], Exception], board: Optional[str] = None
+                             ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """`query_workstream_cards` of ``board``'s `kanban.db`; raises ``unavailable(status)`` unless it is ``ok``."""
+    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
+    if status != "ok":
+        raise unavailable(status)
+    return tasks, runs
 
 
 def board_builds() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:

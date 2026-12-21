@@ -853,15 +853,6 @@ def query_workstream_cards(
     return status, tasks_by_workstream.get(workstream, []), runs
 
 
-def require_workstream_cards(workstream: str, unavailable: Callable[[str], Exception], board: Optional[str] = None
-                             ) -> tuple[list[dict[str, Any]], RunsByTask]:
-    """`query_workstream_cards` of ``board``'s `kanban.db`; raises ``unavailable(status)`` unless it is ``ok``."""
-    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
-    if status != "ok":
-        raise unavailable(status)
-    return tasks, runs
-
-
 _FULL_CARD_COLUMNS = (
     f"rowid AS seq, id, title, assignee, status, {WORKSTREAM_SELECT}, session_id, skills, model_override, "
     "provider_override, block_kind, created_at, started_at, completed_at, result, body"
