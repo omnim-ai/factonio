@@ -68,7 +68,7 @@ from .rounds import (  # the prior-finding stamps live beside the rounds they bi
     card_target_head as card_target_head, full_sha as _full_sha, parse_prior_findings_stamp as parse_prior_findings_stamp,
     parse_prior_sources_stamp as parse_prior_sources_stamp, prior_findings_stamp as prior_findings_stamp,
     prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds, INVALID, card_prior_stamps,
-    valid_prior_status, votes_with,
+    specialist_text, valid_prior_status, votes_with,
 )
 
 LEDGER_HEADING = "## Findings Ledger"
@@ -448,9 +448,12 @@ def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any
                   restricted_names: Optional[Sequence[str]], bind: Optional[Callable[..., Any]]) -> list[dict[str, Any]]:
     lane, out = source["lane"], []
     siblings = cause_siblings(_findings(source["meta"])) if lane == "code" else {}  # one report's shared causes
-    stamp = ("code", "non-blocking" if source["advisory"] else "blocking")
     for n, item in enumerate(_findings(source["meta"]), start=1):
         fid = f"{source['card_id']}#{n}"
+        # A specialist finding its report records as no text beside a reason (`rounds.specialist_text`) is malformed
+        # evidence, read as the binder reads it: optional advice, never a correction owed, mandatory or a vote.
+        advisory = source["advisory"] or (lane.startswith("specialist:") and not specialist_text(source["meta"], n))
+        stamp = ("code", "non-blocking" if advisory else "blocking")
         status = _specialist_status(fid, n, source, verdicts, stamp, bind) if lane.startswith("specialist:") \
             else _verify_status(fid, source, verdicts, is_advisory(lane, item), bind)
         where = {"card_id": source["card_id"], "run_id": source["run_id"], "ordinal": n}
@@ -458,7 +461,7 @@ def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any
                           status=status, source=where, reports=_status_reports(fid, source, verdicts, restricted_names),
                           restricted_names=restricted_names,
                           shared=[f"`{source['card_id']}#{m}`" for m in siblings.get(n, [])],
-                          advisory=source["advisory"]))
+                          advisory=advisory))
     return out
 
 
@@ -539,10 +542,14 @@ def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit:
     """
     runs, cards, numbers = _unit_rounds(tasks, runs_by_task, unit, advisory=True)
     verdicts = _verdicts(cards, runs, numbers)
-    entries = [e for source in verdicts if _entry_source(source)
-               for e in _card_entries(source, verdicts, numbers, restricted_names, bind)]
+    found = [(source, e) for source in verdicts if not source["advisory"] or source["verdict"] == "reject"
+             for e in _card_entries(source, verdicts, numbers, restricted_names, bind)]
+    entries = [e for source, e in found if _entry_source(source)]
     entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, numbers, restricted_names)
-    return {"unit": unit, "entries": entries,
+    # An omitted Verdict's open findings are shown nowhere and owed by no Retry, yet they are no Retry reason either:
+    # ``unlisted``, they still refuse a finding-only Retry request (`retry_assessment.retry_eligibility`).
+    unlisted = [e["id"] for source, e in found if not _entry_source(source) and e["status"] == "open"]
+    return {"unit": unit, "entries": entries, **({"unlisted": unlisted} if unlisted else {}),
             "history": [h for source in verdicts for h in _history(source, verdicts, restricted_names)]}
 
 

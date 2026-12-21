@@ -1158,7 +1158,7 @@ class TestRetryEligibilityBinding(unittest.TestCase):
     def test_retry_eligibility_a_malformed_specialist_completion_authorizes_no_amendment_or_retry(self):
         """A specialist's findings are text: one recorded as a structure (here claiming ``kind: scenario``) is code
         kind in the ledger, never scenario or verification work, so it authorizes no scenario amendment and (either
-        role) no Retry; the valid text-only rejection of a required reviewer is the control."""
+        role) no Retry, yet still refuses one; the valid text-only rejection of a required reviewer is the control."""
         malformed = {**SEC, "findings": [{"kind": "scenario", "rule": "scenario gap"}]}
         for role in ("advisory", "required"):
             tasks, runs, rows = bound_round(None, specialist=malformed, role=role)
@@ -1168,9 +1168,49 @@ class TestRetryEligibilityBinding(unittest.TestCase):
                 self.assertEqual(non_code, [])
                 self.assertEqual([e["kind"] for e in ledger(tasks, runs, rows)["entries"]], ["code"])
                 self.assertIsNotNone(ra.amendment_refusal("scenario_fix", None, non_code))
-                self.assertEqual(eligible(tasks, runs, rows)["reasons"], [])
+                self.assertEqual(eligible(tasks, runs, rows), refused("t_s2#1"))
                 self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
         self.assertEqual(eligible(*bound_round(None, specialist=SEC)), admitted("t_s2#1"))
+
+    def test_retry_eligibility_a_malformed_specialist_finding_is_never_a_mandatory_correction(self):
+        """Beside a Code Check blocker that independently authorizes the Retry, a required specialist report recording
+        a finding as a structure (either claimed kind) is malformed evidence: never owed, never a Mandatory finding,
+        never required at completion: optional advice, as the binder reads it. A valid text rejection stays
+        mandatory, and a blank text finding beside a valid one is no correction either."""
+        from factonio.verification.review_correction import correction_failures, mandatory_findings_stamp
+
+        fix = {"corrections": [{"finding_ids": ["t_c2#1"], "scope": "bound", "proof": "ran the bound check"}]}
+        for kind in ("scenario", "verification"):
+            found = bound_round(BLOCKER, specialist={**SEC, "findings": [{"kind": kind, "rule": f"{kind} gap"}]})
+            rendered = fl.render_findings_ledger(ledger(*found), retry_number=1, max_retries=3)
+            ids = ra.ledger_open_code_ids(rendered)
+            with self.subTest(kind=kind):
+                self.assertEqual(rounds.binder(evidence_of(*found))("t_s2", None, found[1]["t_s2"][-1], 1,
+                                                                     origin=True), (None, rounds.UNBOUND))
+                self.assertEqual(eligible(*found), admitted("t_c2#1"))
+                self.assertEqual(ids, ["t_c2#1"])
+                self.assertEqual([e["id"] for e in fl.ledger_groups(ledger(*found))[fl.GROUP_OPEN_ADVISORY]], ["t_s2#1"])
+                self.assertNotIn("t_s2#1", mandatory_findings_stamp(ids))
+                self.assertEqual(correction_failures(fix, ids), [])
+        valid = bound_round(BLOCKER, specialist=SEC)
+        self.assertEqual(eligible(*valid), admitted("t_c2#1", "t_s2#1"))
+        self.assertNotEqual(correction_failures(fix, ra.ledger_open_code_ids(
+            fl.render_findings_ledger(ledger(*valid), retry_number=1, max_retries=3))), [])
+        blank = bound_round(None, specialist={**SEC, "findings": ["leak", " "]})
+        self.assertEqual(eligible(*blank), admitted("t_s2#1"))
+        self.assertEqual([e["id"] for e in fl.ledger_groups(ledger(*blank))[fl.GROUP_OPEN_ADVISORY]], ["t_s2#2"])
+
+    def test_retry_eligibility_an_unlisted_advisory_rejection_still_refuses_a_finding_only_retry(self):
+        """With both built-ins passing, an advisory rejection whose run reports another head, or none, is left out of
+        the ledger but never out of the refusal: the finding-only request stays refused, as at the target head."""
+        for name, meta in (("the target", {}), ("another head", {"head_sha": SHA1}), ("no head", {"head_sha": None})):
+            found = bound_round(None, verdict="pass", role="advisory",
+                                specialist={k: v for k, v in {**SEC, **meta}.items() if v is not None})
+            want = refused("t_s2#1")
+            with self.subTest(reported=name):
+                self.assertEqual(eligible(*found), want)
+                self.assertEqual(ra.unbound_only_retry(want["ineligible"], [by_id(found[0], "t_b2")], unfinished=[],
+                                                       decision=None), ["t_s2#1"])
 
     def test_retry_eligibility_an_advisory_finding_is_listed_only_under_the_head_its_run_reported(self):
         """An advisory specialist's rejection is a ledger entry at the full head its run reported, only when its Card's

@@ -625,7 +625,16 @@ def _listed(meta: Mapping[str, Any], ordinal: int, specialist: bool) -> bool:
     if not specialist:
         return isinstance(item, Mapping) and item.get("kind") in FINDING_KINDS and item.get("severity") in SEVERITIES \
             and not (_blank(item.get("rule")) and _blank(item.get("issue")))
-    return not _blank(meta.get("reason")) and all(isinstance(f, str) for f in found) and not _blank(item)
+    return specialist_text(meta, ordinal)
+
+
+def specialist_text(meta: Mapping[str, Any], ordinal: int) -> bool:
+    """Is finding ``ordinal`` of specialist report ``meta`` non-blank text beside a non-blank reason, every finding
+    text (the `land_gate` result shape)? A report recording any finding as a structure is malformed: no finding of it
+    is evidence (`_listed`), nor a correction the ledger owes (`findings_ledger`: optional advice)."""
+    found = meta["findings"] if isinstance(meta.get("findings"), list) else []
+    return 0 < ordinal <= len(found) and not _blank(meta.get("reason")) \
+        and all(isinstance(f, str) for f in found) and not _blank(found[ordinal - 1])
 
 
 def _roster(row: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:

@@ -383,7 +383,8 @@ def retry_eligibility(ledger: Mapping[str, Any], ev: Evidence, bound: Optional[A
       Check, history, a pass, text, chronology or a shared head never qualify.
     - ``non_code_only``: without a reason, the open scenario / verification ids (refused before any assessment); with
       a reason they stay routed beside it.
-    - ``ineligible``: without a reason or a non-code finding, every open finding (owed or advice): the request refuses
+    - ``ineligible``: without a reason or a non-code finding, every open finding (owed, advice or the ledger's
+      ``unlisted``: a malformed specialist report's, an advisory rejection at another head): the request refuses
       (`unbound_only_retry`).
     - ``local_target``: without a reason, the qualifying-kind ids whose evidence names a local or mixed target (a
       refusal explains that a finding drives a Retry only on a numbered Change)."""
@@ -412,7 +413,7 @@ def retry_eligibility(ledger: Mapping[str, Any], ev: Evidence, bound: Optional[A
     refused = {e["id"]: refusal(e) for key in (GROUP_OPEN_CODE, GROUP_OPEN_ADVISORY) for e in groups[key]}
     reasons = [fid for fid, why in refused.items() if why is None]
     return {"owed": owed, "reasons": reasons, "non_code_only": [] if reasons else non_code,
-            "ineligible": [] if reasons or non_code else list(refused),
+            "ineligible": [] if reasons or non_code else [*refused, *(ledger.get("unlisted") or ())],
             "local_target": [] if reasons else [fid for fid, why in refused.items() if why == LOCAL_TARGET]}
 
 

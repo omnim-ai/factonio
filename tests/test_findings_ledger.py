@@ -1374,7 +1374,8 @@ class TestAdvisoryStatusHardening(unittest.TestCase):
     def test_only_built_in_lanes_have_advisories(self):
         sec = "- Specialist reviewer: `sec` (role=`required`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
         tasks = [card("t_b1", "build", 0), card("t_sp", "specialist", 1, header=sec), card("t_c1", "code", 2)]
-        runs = {"t_sp": [run("pass", [ADVICE])], "t_c1": [run("pass", [ADVICE])]}
+        # a specialist's findings are text (a structure is malformed: optional, `rounds.specialist_text`)
+        runs = {"t_sp": [run("pass", ["could be tidier"], reason="advice")], "t_c1": [run("pass", [ADVICE])]}
         ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
         self.assertEqual([(e["id"], e["severity"]) for e in ledger["entries"]],
                          [("t_sp#1", "blocking"), ("t_c1#1", "non-blocking")])
@@ -1891,10 +1892,12 @@ class TestRetryEvidenceClassification(unittest.TestCase):
                         ids = [f"t_a#{n}" for n in range(1, size + 1)]
                         self.assertEqual(([e["id"] for e in ledger["entries"]], [h["id"] for h in ledger["history"]]),
                                          (ids, [f"t_a#{n}" for n in range(size + 1, 3)]))
+                        # a specialist's structured finding is malformed (no text): optional advice, never owed
+                        severity, group = ("non-blocking", 2) if lane == "specialist" else ("blocking", 0)
                         self.assertEqual({(e["kind"], e["severity"], e["status"]) for e in ledger["entries"]},
-                                         {("code", "blocking", "open")} if size else set())  # fixed ONE never moves
+                                         {("code", severity, "open")} if size else set())  # fixed ONE never moves
                         groups = fl.ledger_groups(ledger)
-                        self.assertEqual([len(groups[g]) for g in groups], [size, 0, 0, 0])
+                        self.assertEqual([len(groups[g]) for g in groups], [size if n == group else 0 for n in range(4)])
                         for n in (1, 2):
                             old = before[f"t_a#{n}"]
                             (was,), (now,) = old["status_reports"], after[f"t_a#{n}"]["status_reports"]

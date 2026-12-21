@@ -261,11 +261,15 @@ class TestRetryEvidenceSeverityProjection(unittest.TestCase):
                 seen = now["status_reports"][0]["observed"]
                 self.assertEqual((now["evidence"]["severity"], now["details"]["severity"], now["severity"],
                                   seen["fields"]["severity"], seen["classification"]["severity"]),
-                                 (fl.CLASS_INVALID, fl.CLASS_INVALID, "blocking", fl.CLASS_INVALID, fl.CLASS_INVALID))
+                                 (fl.CLASS_INVALID, fl.CLASS_INVALID,  # a specialist's structure is malformed
+                                  "non-blocking" if lane == "specialist" else "blocking", fl.CLASS_INVALID,
+                                  fl.CLASS_INVALID))
                 self.assertEqual(kept["evidence"]["severity"], "non-blocking")
                 self.assertNotIn("INTERNAL-TRIAGE-LABEL", fl.render_findings_ledger(led, retry_number=1, max_retries=3))
-                self.assertEqual([e["id"] for e in fl.ledger_groups(led)[fl.GROUP_OPEN_CODE]],
-                                 ["t_a#1"] + (["t_a#2"] if lane == "specialist" else []))  # never advisory
+                groups = fl.ledger_groups(led)  # an invalid severity is never advisory; a specialist's structure is
+                self.assertEqual(([e["id"] for e in groups[fl.GROUP_OPEN_CODE]],
+                                  [e["id"] for e in groups[fl.GROUP_OPEN_ADVISORY]]),
+                                 ([], ["t_a#1", "t_a#2"]) if lane == "specialist" else (["t_a#1"], ["t_a#2"]))
 
 
 NAME = "Secret-Login.MD"
