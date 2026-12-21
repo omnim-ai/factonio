@@ -1629,7 +1629,7 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
         first, revoked, forged = by_card[("t_v0", "countersigned")], by_card[("t_v0", "revoked")], by_card[("t_v1", "countersigned")]
         self.assertEqual((first["is_superseded"], first["actor"], first["why"]), (True, "cli", "flaky e2e accepted"))
         self.assertEqual(first["evidence"], {"change_id": 7, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
-                                             "verify_card_ids": ["t_v0"]})
+                                             "base_branch": "main", "verify_card_ids": ["t_v0"]})
         self.assertEqual((revoked["is_superseded"], revoked["actor"], revoked["why"], revoked["evidence"]["head_sha"]),
                          (False, "human", None, "b" * 40))
         self.assertEqual((forged["actor"], forged["evidence"]["panel_id"]), (None, "vp_abc"))

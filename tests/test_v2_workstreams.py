@@ -580,7 +580,7 @@ class TestRepoScopedUnits(unittest.TestCase):
         self.assertEqual((sign["enabled"], sign["pins"]["change_id"]), (True, "feat-x"))
         row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
                "result": "countersigned", "is_superseded": False, "actor": "human",
-               "evidence": {"repo": "acme/api", "change_id": "feat-x", "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
+               "evidence": {**local, "change_id": "feat-x", "verify_card_ids": ["t_vc"]}}
         unit = ws.project_workstream(_facts(cards, meta={"governing_trail": [row]}))["units"][0]
         self.assertEqual(unit["state"], "countersigned")
         self.assertEqual(list(_kinds(unit)), ["revoke_countersign"])
@@ -593,7 +593,7 @@ class TestRepoScopedUnits(unittest.TestCase):
                  _card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="reject")]
         row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
                "result": "countersigned", "is_superseded": False, "actor": "human",
-               "evidence": {"repo": "acme/api", "change_id": "feat-x", "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
+               "evidence": {**local, "change_id": "feat-x", "verify_card_ids": ["t_vc"]}}
         home = {"meta": {"repo": "zeta/web"}, "registered_repo": "zeta-web"}
         for policies, slug in (({"acme/api": ("ask", "squash", "acme-registered")}, "acme-registered"),
                                ({"acme/api": ("ask", "squash", None)}, None), ({}, None)):

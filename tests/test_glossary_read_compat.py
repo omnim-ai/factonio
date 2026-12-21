@@ -1328,7 +1328,8 @@ class TestCountersignGoverningProjection(unittest.TestCase):
     def test_projects_only_the_allowlisted_identity_fields(self):
         out = self._row(is_superseded=True)
         self.assertEqual(out["evidence"], {"change_id": 252, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
-                                           "verify_card_ids": ["t_va", "t_vb"], "panel_id": "vp_abc"})
+                                           "base_branch": "main", "verify_card_ids": ["t_va", "t_vb"],
+                                           "panel_id": "vp_abc"})
         self.assertEqual((out["actor"], out["why"], out["is_superseded"], out["result"]),
                          ("cli", "owner accepts the flaky e2e risk", True, "countersigned"))
         self.assertEqual(self._row(actor="human", evidence={**self.EV, "change_id": "feat/x"})["evidence"]["change_id"],
@@ -1336,7 +1337,8 @@ class TestCountersignGoverningProjection(unittest.TestCase):
 
     def test_unsafe_values_become_null_or_are_dropped(self):
         bad_ev = {**self.EV, "change_id": True, "repo": "file:///srv/private/repo", "head_sha": "a" * 12,
-                  "verify_card_ids": ["t_ok", "/srv/private/x", 7, "holdout dir"], "panel_id": "../vp"}
+                  "base_branch": "../srv/private", "verify_card_ids": ["t_ok", "/srv/private/x", 7, "holdout dir"],
+                  "panel_id": "../vp"}
         self.assertEqual(self._row(evidence=bad_ev)["evidence"], {"verify_card_ids": ["t_ok"]})
         for sha in (" " + "a" * 40, "g" * 40, None, 40):
             self.assertNotIn("head_sha", self._row(evidence={**self.EV, "head_sha": sha})["evidence"], sha)

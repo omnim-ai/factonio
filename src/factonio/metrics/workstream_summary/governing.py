@@ -11,7 +11,7 @@ from typing import Any, Optional
 from ...foundation.registries import repo_registration
 from ...foundation.validators import FULL_SHA_RE, validate_change_id, validate_default_branch
 from ...foundation.vocabulary import contains_holdout_reference
-from ...trail.countersign import COUNTERSIGN_ACTORS, COUNTERSIGN_DECISION
+from ...trail.countersign import COUNTERSIGN_ACTORS, COUNTERSIGN_DECISION, signed_under_registration
 from .core import EMPTY_COUNTS, SPAWN_LANE_KEYS
 
 
@@ -120,7 +120,7 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
                                "has_disagreement": _pub_bool, "disagreement_summary": _pub_text},
     "land_change": {"change_id": _pub_change_id, "repo": _pub_repo, "url": _pub_change_url},
     COUNTERSIGN_DECISION: {"change_id": _pub_change_id, "repo": _pub_repo, "head_sha": _pub_full_sha,
-                           "verify_card_ids": _pub_ids, "panel_id": _pub_id},
+                           "base_branch": _pub_branch, "verify_card_ids": _pub_ids, "panel_id": _pub_id},
     # Historical read-only pre-rename rows: numbered Changes only, never a branch string.
     "merge_pr": {"pr_number": _pub_pr_number, "change_id": _pub_pr_number, "repo": _pub_repo, "url": _pub_change_url},
     # Published numbered Changes only (`published_changes_from_trail`), never a branch-string change id.
@@ -176,23 +176,30 @@ def _registrations(repos: Mapping[str, Any]) -> dict[str, set[tuple[str, Optiona
     return out
 
 
-def _current_registration(row: Mapping[str, Any], registrations: Mapping[str, set[tuple[str, Optional[str]]]]) -> bool:
-    """Whether ``row`` is not a branch ``countersign_rejection``, or its evidence ``forge`` / ``host`` is a current
-    registration of its repository (`branch_decision_pins`: publication honours no other)."""
-    ev = row.get("evidence")
-    if row.get("decision") != COUNTERSIGN_DECISION or not isinstance(ev, Mapping) or \
-            not isinstance(ev.get("change_id"), str):
+def _landed_countersign_ids(rows: Sequence[Mapping[str, Any]]) -> set[str]:
+    """Ids of the countersigns an unsuperseded merged ``land_change`` row cites (`countersign_landed`)."""
+    return {cs for r in rows if r.get("decision") == "land_change" and r.get("result") == "merged"
+            and r.get("is_superseded") is False and isinstance(ev := r.get("evidence"), Mapping)
+            and isinstance(cs := ev.get("countersign_decision_id"), str)}
+
+
+def _shown(row: Mapping[str, Any], registrations: Mapping[str, set[tuple[str, Optional[str]]]],
+           landed: set[str]) -> bool:
+    """A landed countersign stays in the history (audit trail) whatever the registry now holds; any other branch
+    countersign shows only under a current registration of its repository (`signed_under_registration`)."""
+    if row.get("id") in landed:
         return True
-    repo = ev.get("repo")
-    return isinstance(repo, str) and (ev.get("forge"), ev.get("host")) in registrations.get(repo.lower(), ())
+    ev = row.get("evidence")
+    repo = ev.get("repo") if isinstance(ev, Mapping) else None
+    return signed_under_registration(row, registrations.get(repo.lower(), set()) if isinstance(repo, str) else set())
 
 
 def registered_governing_rows(rows: Sequence[Mapping[str, Any]], repos: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """`public_governing_row` of each governing row, without the branch countersigns of a registration no longer in
-    ``repos`` (e.g. the same path re-added on another forge host): the Workstream never shows one as current nor
-    offers to revoke it, and its successor registration can be signed afresh."""
-    registrations = _registrations(repos)
-    return [public_governing_row(r) for r in rows if _current_registration(r, registrations)]
+    """`public_governing_row` of each governing row, without the unlanded branch countersigns of a registration no
+    longer in ``repos`` (e.g. the same path re-added on another forge host): the Workstream never shows one as
+    current nor offers to revoke it, and its successor registration can be signed afresh."""
+    registrations, landed = _registrations(repos), _landed_countersign_ids(rows)
+    return [public_governing_row(r) for r in rows if _shown(r, registrations, landed)]
 
 
 def empty_session() -> dict[str, Any]:

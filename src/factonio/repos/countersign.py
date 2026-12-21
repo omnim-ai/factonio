@@ -45,6 +45,7 @@ from ..trail.countersign import (
     covering_specialist_countersign_id,
     evidence_pinned,
     find_countersigns,
+    signed_under_registration,
     specialist_countersign_rows,
     specialist_countersign_used,
     validate_countersign_id,
@@ -435,8 +436,10 @@ def revoke_countersign(repo: Any, change_id: Any, decision_id: Any, *, why: Any,
     key = None if idempotency_key is None else validate_idempotency_key(idempotency_key)
     full_repo = validate_repo_path(entry["repo"])
     target = next((r for r in _rows(full_repo, cid) if r["id"] == target_id), None)
-    if target is None or target.get("result") != "countersigned":
-        raise CountersignConflictError(f"{target_id} is not a countersign of {full_repo} Change {cid}")
+    if target is None or target.get("result") != "countersigned" or \
+            not signed_under_registration(target, {(repo_forge_id(entry), repo_identity(entry).host)}):
+        raise CountersignConflictError(f"{target_id} is not a countersign of {full_repo} Change {cid} under its "
+                                       "current registration")
 
     def revocable(conn: sqlite3.Connection) -> None:
         current = countersign_row(conn, target_id)

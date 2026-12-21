@@ -15,7 +15,7 @@ import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Container, Iterable, Mapping, Optional
 
 from ..foundation.validators import (
     is_full_sha,
@@ -140,6 +140,16 @@ def branch_decision_pins(*, forge: str, host: Optional[str], base_branch: Option
     self-hosted ``host``, ``None`` on the default host) and its verified ``base_branch``. Signing (existing coverage,
     replay) and every gate honouring a branch decision compare exactly these (`evidence_pinned`)."""
     return {"forge": forge, "host": host, "base_branch": base_branch}
+
+
+def signed_under_registration(row: Mapping[str, Any], registrations: Container[tuple[str, Optional[str]]]) -> bool:
+    """Whether ``row`` is not a branch ``countersign_rejection``, or its evidence ``(forge, host)`` is one of
+    ``registrations`` (`repo_registration`): a branch decision belongs only to the registration that signed it."""
+    ev = row.get("evidence")
+    if row.get("decision") != COUNTERSIGN_DECISION or not isinstance(ev, Mapping) or \
+            not isinstance(ev.get("change_id"), str):
+        return True
+    return (ev.get("forge"), ev.get("host")) in registrations
 
 
 def evidence_pinned(row: Mapping[str, Any], pinned: Mapping[str, Any]) -> bool:

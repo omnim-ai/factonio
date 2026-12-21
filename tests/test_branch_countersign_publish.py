@@ -468,19 +468,12 @@ class TestBranchCountersignCoverage(_BranchCase):
         return {a["kind"]: a for a in units[0]["actions"]}
 
     def test_the_workstream_shows_and_revokes_only_its_current_registrations_decision(self):
-        from factonio.repos import add_repo, remove_repo
-        from tests._repo_fixtures import _git
-
         behavior = self.card("behavior", "reject")
         self.card("code", "pass")
         rc, first = self.countersign("--card", behavior, *_WHY)
         self.assertEqual(rc, 0, first)
         self.assertEqual(self._view_actions()["revoke_countersign"]["pins"]["revoke"], first["countersign"]["id"])
-        remove_repo("acme-sample")
-        _git(self.fx.local, "remote", "set-url", "origin", "https://ghe.example.com/acme/sample.git")
-        add_repo("acme/sample", local_path=str(self.fx.local), clone=False, inspect_remote=False, forge="github",
-                 host="ghe.example.com")
-        _git(self.fx.local, "remote", "set-url", "origin", str(self.fx.origin))
+        self._readd_on_ghe()
         actions = self._view_actions()
         self.assertNotIn("revoke_countersign", actions)
         self.assertTrue(actions["countersign"]["enabled"], actions)
@@ -493,6 +486,73 @@ class TestBranchCountersignCoverage(_BranchCase):
         with mock.patch("factonio.metrics.list_repos", side_effect=OSError("repos.json unreadable")):
             meta = metrics.thread_cards(resolve_kanban_db_path(), workstream="t-pub")["workstreams"]["t-pub"]
         self.assertIsNone(meta["governing_trail"])  # unknown registrations: unavailable, never a partial trail
+
+    def _readd_on_ghe(self) -> None:
+        from factonio.repos import add_repo, remove_repo
+        from tests._repo_fixtures import _git
+
+        remove_repo("acme-sample")
+        _git(self.fx.local, "remote", "set-url", "origin", "https://ghe.example.com/acme/sample.git")
+        add_repo("acme/sample", local_path=str(self.fx.local), clone=False, inspect_remote=False, forge="github",
+                 host="ghe.example.com")
+        _git(self.fx.local, "remote", "set-url", "origin", str(self.fx.origin))
+
+    def _governing_ids(self) -> list[str]:
+        from factonio import metrics
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        meta = metrics.thread_cards(resolve_kanban_db_path(), workstream="t-pub")["workstreams"]["t-pub"]
+        return [r["id"] for r in meta["governing_trail"] or ()]
+
+    def test_the_workstream_counts_a_countersign_current_only_at_the_base_it_was_recorded_at(self):
+        from factonio.projections import memo
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        cards = [self.card("code", "pass"), self.card("behavior", "reject")]
+        signed = self.signed("--card", cards[1])
+        self.assertEqual(self._view_actions()["revoke_countersign"]["pins"]["revoke"], signed["id"])
+        with connect_closing() as conn:
+            for card in cards:
+                body = conn.execute("SELECT body FROM tasks WHERE id = ?", (card,)).fetchone()[0]
+                conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body.replace("base=`main`", "base=`release`"),
+                                                                        card))
+            conn.commit()
+        memo.clear()  # the raw body rewrite bypasses the Kanban versions the view memo is keyed on
+        actions = self._view_actions()  # stale at release: the unit shows its rejection and offers a fresh sign
+        self.assertNotIn("revoke_countersign", actions)
+        self.assertTrue(actions["countersign"]["enabled"], actions)
+
+    def test_revoke_refuses_a_decision_of_another_registration(self):
+        from factonio.repos import CountersignConflictError, revoke_countersign
+
+        behavior = self.card("behavior", "reject")
+        self.card("code", "pass")
+        old = self.signed("--card", behavior)
+        self._readd_on_ghe()
+        with self.assertRaisesRegex(CountersignConflictError, "current registration"):
+            revoke_countersign(self.repo, "feat/x", old["id"], why="owner withdraws", actor="cli")
+        self.assertEqual([r["result"] for r in self.rows()], ["countersigned"])
+        fresh = self.signed("--card", behavior)
+        revoked = revoke_countersign(self.repo, "feat/x", fresh["id"], why="owner withdraws", actor="cli")
+        self.assertEqual(revoked["revoked"]["supersedes_id"], fresh["id"])
+
+    def test_a_landed_countersign_stays_in_the_workstream_history_after_its_repository_is_removed(self):
+        from factonio import trail
+        from factonio.repos import remove_repo
+
+        behavior = self.card("behavior", "reject")
+        self.card("code", "pass")
+        landed = self.signed("--card", behavior)
+        trail.log_decision("land_change", workstream="t-pub", repo_slug="acme-sample", phase="merge", result="merged",
+                           evidence={"repo": self.repo, "change_id": "feat/x", "head_sha": self.fx.sha,
+                                     "countersign_decision_id": landed["id"]})
+        self._readd_on_ghe()
+        unlanded = self.signed("--card", behavior)
+        self.assertEqual({landed["id"], unlanded["id"]} - set(self._governing_ids()), set())
+        remove_repo("acme-sample")
+        ids = self._governing_ids()
+        self.assertIn(landed["id"], ids)  # the audit trail keeps what landed
+        self.assertNotIn(unlanded["id"], ids)
 
     def test_a_numbered_forge_branch_key_has_no_pre_upgrade_fingerprint(self):
         from factonio.repos import CountersignConflictError, countersign_change

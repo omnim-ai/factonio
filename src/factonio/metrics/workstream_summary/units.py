@@ -307,18 +307,28 @@ def _failing_set(cards: Sequence[Card], panels: Panels, *, single_round: bool = 
     return sorted(str(c.get("id")) for c in failing), panel, failing + lanes
 
 
+def _branch_base(card: Card) -> Optional[str]:
+    """The verified base a branch card's ``local_target`` names (``None``: none), which a branch countersign must have
+    been recorded at to count as current (`branch_decision_pins`): after a base change it is stale."""
+    ref = card.get("local_target")
+    base = ref.get("base_branch") if isinstance(ref, Mapping) else None
+    return base.strip() if isinstance(base, str) and base.strip() else None
+
+
 def _matching_countersign(change: tuple[str, int | str], failing: tuple[list[str], Optional[str], list[Card]],
                           rows: Sequence[Mapping[str, Any]]) -> Optional[tuple[Mapping[str, Any], list[Card]]]:
     card_ids, panel, covered = failing
     heads = set().union(*(card_target_heads(c) for c in covered))
-    if len(heads) > 1:
+    bases = {_branch_base(c) for c in covered} if isinstance(change[1], str) else set()
+    if len(heads) > 1 or len(bases) > 1:
         return None
 
     def covers(row: Mapping[str, Any]) -> bool:
         ev = row.get("evidence")
         head = next(iter(heads)) if heads else ev.get("head_sha") if isinstance(ev, Mapping) else None
         return countersign_covers(row, repo=change[0], change_id=change[1], head_sha=head,
-                                  failing_card_ids=card_ids, panel_id=panel)
+                                  failing_card_ids=card_ids, panel_id=panel) and \
+            all(isinstance(ev, Mapping) and ev.get("base_branch") == base for base in bases)
 
     row = newest_row(r for r in rows if covers(r))
     return (row, covered) if row is not None else None
