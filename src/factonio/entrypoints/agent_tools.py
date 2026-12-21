@@ -622,6 +622,9 @@ _PUBLISH_CHANGE_TOOL = ToolSpec(
 
 
 def _harness_init(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    if args.get("prove") and args.get("dry_run"):
+        raise ValueError("action=init refuses prove=true with dry_run=true (nothing was written or run): the proof "
+                         "runs the approved hooks in the checkout; preview with dry_run=true alone")
     if args.get("prove") and (args.get("hooks") is not None or args.get("sensitivity_probes") is not None):
         raise ValueError("action=init refuses prove=true with model-supplied hooks or sensitivity_probes (nothing "
                          "was written or run): write the harness without prove, have the owner review and run "
@@ -719,6 +722,9 @@ def _tool_bootstrap_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
     run = _HARNESS_ACTIONS.get(action)
     if run is None:
         raise ValueError(f"action must be one of {', '.join(_HARNESS_ACTIONS)}; got {action!r}")
+    if action not in ("init", "migrate") and args.get("dry_run") not in (None, False):
+        raise ValueError(f"action={action} has no dry run (nothing was run or written); dry_run applies only to "
+                         "action=init and action=migrate")
     return {"action": action, **run(repo, args)}
 
 

@@ -82,6 +82,7 @@ from .commands_common import (
     usage_error_exit,
 )
 from .commands_harness import (
+    HARNESS_DRY_RUN_ACTIONS,
     build_harness_parser,
     hook_timeout,
     print_harness,
@@ -621,7 +622,11 @@ def _run_harness_approve(args: Any) -> dict[str, Any]:
     if getattr(args, "allow_paths", None) and not accept:
         raise ValueError("--allow-path applies only to harness approve --accept-journey-loosening")
     if not accept:
-        return approve_harness(args.repo, ref=getattr(args, "ref", None), revoke=bool(getattr(args, "revoke", False)))
+        return approve_harness(args.repo, ref=getattr(args, "ref", None), revoke=bool(getattr(args, "revoke", False)),
+                               dry_run=bool(getattr(args, "dry_run", False)))
+    if getattr(args, "dry_run", False):
+        raise ValueError("harness approve --accept-journey-loosening has no dry run (nothing was written): review the "
+                         "loosening with `hermes factonio harness audit <repo> --base <ref>` instead")
     if getattr(args, "revoke", False):
         raise ValueError("--accept-journey-loosening cannot be combined with --revoke")
     if getattr(args, "ref", None) is None or getattr(args, "base_ref", None) is None:
@@ -660,7 +665,14 @@ def _run_harness(args: Any) -> dict[str, Any]:
     action = args.action
     if getattr(args, "evidence", None) is not None and action != "journeys":
         raise ValueError(f"--evidence applies only to harness journeys, not {action}")
+    if getattr(args, "dry_run", False) and action not in HARNESS_DRY_RUN_ACTIONS:
+        raise ValueError(f"harness {action} has no dry run (nothing was run or written); --dry-run applies only to "
+                         f"harness {', '.join(HARNESS_DRY_RUN_ACTIONS)}")
     if action == "init":
+        if args.dry_run and args.prove:
+            raise ValueError("harness init --prove has no dry run: the proof runs the approved hooks in the checkout "
+                             "(nothing was run or written); preview with `harness init --dry-run`, then prove with "
+                             "`harness init --force --prove`")
         return bootstrap_verify_harness(args.repo, force=bool(args.force), dry_run=bool(args.dry_run), prove=bool(args.prove))
     if action == "check":
         return check_harness(
