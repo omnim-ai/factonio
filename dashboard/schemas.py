@@ -283,9 +283,6 @@ class PolicyDefaultsV2(_PolicyFieldsV2):
     """Every inheritable repository setting at the global level."""
 
 
-_HEX: Final = frozenset("0123456789abcdef")
-
-
 class RepoHarnessV2(_Wire):
     """`GET /v2/repos/{slug}/harness`: the live `.factonio/` command digest vs the owner-approved one (read-only)."""
 
@@ -299,7 +296,7 @@ class RepoHarnessV2(_Wire):
                               or self.live_digest != self.approved_digest):
             raise ValueError("an approved harness has no reason and its live digest equals the approved digest")
         digests = self.approved_digests
-        if digests != sorted(set(digests)) or not all(len(d) == 64 and set(d) <= _HEX for d in digests):
+        if digests != sorted(set(digests)) or not all(len(d) == 64 and set(d) <= set("0123456789abcdef") for d in digests):
             raise ValueError("approved_digests are sorted unique full lowercase SHA-256 digests")
         if (self.approved_digest is None) != (not digests) or (self.approved_digest is not None
                                                                  and self.approved_digest not in digests):
@@ -507,7 +504,8 @@ if TYPE_CHECKING:
                                            RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
-    from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueReasonV2, _check_dependencies
+    from dashboard.schemas_dependencies import (CiFreshnessV2, DependencyNodeV2, DependencyPlanV2, QueueReasonV2,
+                                                _check_dependencies)
 with open(__file__.removesuffix("schemas.py") + "schemas_dependencies.py", encoding="utf-8") as _deps: exec(compile(_deps.read(), _deps.name, "exec"))  # the same way
 
 
@@ -588,15 +586,6 @@ def _check_unit_line(status_line: str, active_seconds: Optional[int], live_ancho
     _non_negative(active_seconds, "active_seconds")
     if live_anchors_ms != sorted(live_anchors_ms) or (active_seconds is None and live_anchors_ms):
         raise ValueError("live_anchors_ms must ascend, and be empty while active_seconds is null (no clock)")
-
-
-class CiFreshnessV2(_Wire):
-    """When a refreshable remote Unit's CI was last observed and next eligible (UTC epoch ms), at the read: ``fresh``,
-    ``expired`` (age only), ``unavailable`` (a failed forge read), ``outdated`` (another HEAD or before the Build) or
-    ``missing``. ``last_ok_ms``: the last successful observation, never a failed attempt. Display only."""
-
-    state: Literal["fresh", "expired", "unavailable", "outdated", "missing"]
-    last_ok_ms: Optional[int] = Field(ge=0); refresh_at_ms: int = Field(ge=0)
 
 
 class _UnitFieldsV2(_Wire):

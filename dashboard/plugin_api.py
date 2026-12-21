@@ -633,9 +633,6 @@ def v2_trail(request: Request):
 _V2_ERROR_CODES = {403: "forbidden", 404: "not_found", 409: "conflict", 422: "invalid_request", 503: "store_unavailable"}
 
 
-_OVERRIDE_OWNER_ONLY = "Overrides are owner-only: they cannot be recorded from a Factonio worker."
-
-
 @contextlib.contextmanager
 def _as_v2_error() -> Iterator[None]:
     """Re-raise a shared (v1) request validator's `HTTPException` in the `/v2` error envelope."""
@@ -699,7 +696,7 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
     with _as_v2_error():
         body = _validation.require_json_object(payload)
         if body.get("kind") == "override" and _config.in_worker_context():
-            raise _v2_error(403, "forbidden", _OVERRIDE_OWNER_ONLY)
+            raise _v2_error(403, "forbidden", "Overrides are owner-only: they cannot be recorded from a Factonio worker.")
         decision, fields, key = _v2_writes.v2_decision_request(request, body)
     registered = _v2_registry()
     if decision == "correction":

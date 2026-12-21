@@ -1,5 +1,6 @@
 # The additive /v2 Unit-dependency wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like it): a
-# workstream's served `dependency_plan` (its spec's Task DAG) and a Queued Unit's served `queue_reason`.
+# workstream's served `dependency_plan` (its spec's Task DAG), a Queued Unit's served `queue_reason` and a remote
+# Unit's served `ci_freshness`.
 #
 # Never imported: `dashboard/schemas.py` is loaded by file path, so it runs this file in its own namespace after its
 # shared base ``_Wire`` and before the models that use these. The models below are therefore that module's own (its
@@ -53,3 +54,12 @@ def _check_dependencies(plan: Optional[DependencyPlanV2], units: list[Any]) -> N
     if plan is not None and (sorted([n.unit_key for n in plan.nodes if n.unit_key is not None] + plan.outside_unit_keys)
                              != sorted(keys) or plan.outside_unit_keys != [k for k in keys if k in plan.outside_unit_keys]):
         raise ValueError("dependency_plan places every served Unit exactly once, outside Units in served order")
+
+
+class CiFreshnessV2(_Wire):
+    """When a refreshable remote Unit's CI was last observed and next eligible (UTC epoch ms), at the read: ``fresh``,
+    ``expired`` (age only), ``unavailable`` (a failed forge read), ``outdated`` (another HEAD or before the Build) or
+    ``missing``. ``last_ok_ms``: the last successful observation, never a failed attempt. Display only."""
+
+    state: Literal["fresh", "expired", "unavailable", "outdated", "missing"]
+    last_ok_ms: Optional[int] = Field(ge=0); refresh_at_ms: int = Field(ge=0)
