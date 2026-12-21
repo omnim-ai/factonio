@@ -39,9 +39,8 @@ export const STYLES = `
 .fc2-mono, .fc2-cmd code { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); font-variant-ligatures: none; }
 .fc2-g { width: 11px; height: 11px; flex: none; fill: currentColor; overflow: visible; }
 .fc2-g .fc2-g-s { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
-.fc2-spin { fill: none; transform-origin: 50% 50%; animation: fc2-spin 1.2s linear infinite; }
-@keyframes fc2-spin { to { transform: rotate(360deg); } }
-:root[data-renderer-animations-paused] .fc2-spin { animation: none !important; }
+/* Shift the theme's info hue toward cyan, keeping the mark distinct from green success and neutral disclosures. */
+.fc2-g[data-glyph="running"] { --fc2-running: color-mix(in oklch, var(--ui-info, LinkText) 60%, var(--fc2-ok)); color: color-mix(in srgb, var(--fc2-running) 80%, var(--fc2-fg-0)); }
 .fc2-chev { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: transform var(--fc2-dur) var(--fc2-ease); }
 [aria-expanded="true"] > .fc2-chev { transform: rotate(90deg); }
 .fc2-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; flex: none; border: 1px solid color-mix(in srgb, var(--fc2-tone) 40%, transparent); border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-tone) 12%, transparent); color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-weight: 500; line-height: 16px; white-space: nowrap; }
@@ -719,7 +718,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 /* The gutter is reserved, so opening or closing a block never moves the header controls when the rail starts or stops
    scrolling. */
 .fc2-rail { height: 100%; overflow: auto; scrollbar-gutter: stable; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
-/* Green only for passed or done: links, running timers and the spinner are neutral in the rail (a host info colour
+/* Green only for passed or done: links and running timers are neutral in the rail (a host info colour
    still applies; the accent never stands in for it). */
 .fc2-rail { --fc2-info: var(--ui-info, var(--fc2-fg-1)); --fc2-info-text: var(--fc2-info); }
 /* Level shapes (owner-approved Workstream and Unit cards): neutral base-mix edges, rules, focus and head plate over
@@ -813,7 +812,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-toggle:hover { background: var(--fc2-bg-2); }
 .fc2-rws-toggle > .fc2-chev { margin-top: 4px; color: var(--fc2-fg-2); }
 .fc2-rws-name { min-width: 0; overflow-wrap: anywhere; }
-/* The served status · reason (a flat word, its tone glyph or a collapsed workstream's one spinner in the gutter under
+/* The served status · reason (a flat word, its tone glyph or a collapsed workstream's running mark in the gutter under
    the chevron) and Units x/y at the end, open or collapsed; a long reason wraps in its row. Words on a tinted head mix
    less tone than the rail's 53% so they stay AA (about 5.6:1 or more) over the amber, red and green plates. */
 .fc2-rws-meta { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; min-width: 0; min-height: 18px; padding: 0 5px 0 26px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; font-variant-numeric: tabular-nums; }
@@ -1210,7 +1209,6 @@ ${IDLE}::after {
 }
 @media (prefers-reduced-motion: reduce) {
   :is(.fc2-page, .fc2-beacon-wrap, .fc2-root) *, :is(.fc2-page, .fc2-beacon-wrap, .fc2-root) *::before { transition-duration: 0ms !important; }
-  .fc2-spin { animation: none; }
   .fc2-hold[data-holding="true"]::before { transition: transform 1000ms steps(4) !important; }
 }
 :root[data-renderer-animations-paused] :is(.fc2-page, .fc2-beacon-wrap, .fc2-root) :is(*, *::before) { transition-duration: 0ms !important; }

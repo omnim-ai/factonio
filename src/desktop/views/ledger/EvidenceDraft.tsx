@@ -146,7 +146,7 @@ export function DraftStrip({ feature, state, applied, disabled, onDraft }: { fea
   return [
     <div key="d" className="fc2-led-draft">
       <button key="b" type="button" className="fc2-btn fc2-btn--sm" data-action="draft-evidence" disabled={loading || disabled} aria-busy={loading ? 'true' : 'false'} onClick={onDraft}>
-        {loading ? <Glyph key="g" kind="spin" label="Drafting" /> : null}
+        {loading ? <Glyph key="g" kind="running" label="Drafting" /> : null}
         {'Draft from session'}
       </button>
       <StripHelp key="h" modelConfigured={feature.modelConfigured} />
