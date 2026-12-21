@@ -262,7 +262,7 @@ hermes factonio harness check owner/repo --run-doctor --run-hooks --json
 - `harness init --force` keeps `toolkit` and `gap_waivers` verbatim, plus each prior `stack` token that selects a Stack Pack they reference but auto-detection no longer finds. It refuses (writing nothing, `--dry-run` included) when the regenerated manifest would not validate.
 - A live schema v2 manifest fails closed (`schema_version 2 is retired`) in `harness check`, `audit`, `show` and [Mechanical Verification](https://factonio.omnim.ai/docs/reference/glossary/#term-mechanical-verification) before anything runs.
 - `hermes factonio harness migrate <repo>` converts a schema v2 or v3 Harness to schema v4, keeping every key verbatim. A v5 Harness is already current: never downgraded, its schedule kept. `--dry-run --json` prints the migrated manifest, `from_schema_version`, `already_current` and an `approval_reminder` (`null` when the digest is unchanged, as for v3 -> v4).
-- `hermes factonio harness approve <repo>` pins the exact SHA-256 digest of the auto-executed commands, and nothing runs until the live digest matches.
+- `hermes factonio harness approve <repo>` pins the exact SHA-256 digest of the auto-executed commands, and nothing runs until the live digest matches one approved digest. Approvals of different digests (main and a PR's `--ref`) coexist until `--revoke` clears them all.
 
 ### Stack Packs
 

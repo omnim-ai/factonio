@@ -10,7 +10,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 
 # Allow importing the plugin package by name `factonio` during unit tests.
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -36,6 +36,7 @@ def readme_and_guides() -> str:
 class TestPluginRegistration(unittest.TestCase):
     def test_hermes_plugin_manager_loads_factonio_cleanly(self):
         from hermes_cli.plugins import PluginManager
+        from hermes_cli.plugins_loader import _LOAD_TIMEOUT_SECS, _resolve_plugin_load_timeout
         from hermes_cli.plugins_manifest import parse_manifest_file
 
         with isolated_hermes_home() as home:
@@ -43,11 +44,7 @@ class TestPluginRegistration(unittest.TestCase):
             plugin_link.parent.mkdir(parents=True, exist_ok=True)
             os.symlink(str(PLUGIN_ROOT), str(plugin_link))
 
-            # Write minimal vanilla config enabling factonio
-            (home / "config.yaml").write_text(
-                "plugins:\n  enabled:\n    - factonio\n",
-                encoding="utf-8",
-            )
+            (home / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
 
             manifest = parse_manifest_file(plugin_link / "plugin.yaml", plugin_link, "user", "")
             self.assertIsNotNone(manifest)
@@ -56,6 +53,8 @@ class TestPluginRegistration(unittest.TestCase):
 
             mgr = PluginManager()
             mgr.discover_and_load(force=True)
+            self.assertEqual(mgr.failed_loads(), [])
+            self.assertEqual(_resolve_plugin_load_timeout(), _LOAD_TIMEOUT_SECS)  # host default deadline (10 s)
 
             # 1. All 6 phase auxiliary tasks registered
             aux_keys = set(mgr._aux_tasks.keys())
@@ -153,7 +152,7 @@ class TestPluginRegistration(unittest.TestCase):
             owner = Ctx()
             register_tools(owner)
             self.assertEqual(sorted(owner.tools), sorted(spec.name for spec in TOOL_SPECS))
-            self.assertEqual(len(owner.tools), 20)
+            self.assertEqual(len(owner.tools), 21)
             for label, ctx, env in (("profile", Ctx("factonio"), {}), ("kanban run", Ctx(), {"HERMES_KANBAN_TASK": "t_w"})):
                 with self.subTest(label), mock.patch.dict(os.environ, env):
                     register_tools(ctx)
@@ -279,8 +278,8 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         self.assertEqual(manifest["provides_hooks"], [
             "on_kanban_dispatch_tick", "kanban_task_blocked", "kanban_task_completed", "on_kanban_worker_exited",
             "pre_tool_call", "post_approval_response", "pre_llm_call", "post_compaction", "post_api_request"])
-        self.assertEqual(len(manifest["provides_tools"]), 20)
-        self.assertEqual(len(set(manifest["provides_tools"])), 20)
+        self.assertEqual(len(manifest["provides_tools"]), 21)
+        self.assertEqual(len(set(manifest["provides_tools"])), 21)
         for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_land_change",
                      "factonio_publish_change", "factonio_evaluate_panel", "factonio_triage_issues"):
             self.assertIn(tool, manifest["provides_tools"])
@@ -1831,7 +1830,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]
-        self.assertEqual(len(tools), 20)
+        self.assertEqual(len(tools), 21)
         for tool in tools:
             self.assertIn(f"- `{tool}` —", readme, tool)
         self.assertIn(f"all {len(tools)} agent tool names (including `factonio_spawn_build`) and all {len(COMMAND_SPECS)} CLI subcommands", readme)

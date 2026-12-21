@@ -76,12 +76,20 @@ WORKSTREAM_PAUSE_DECISIONS: tuple[str, ...] = (PAUSE_WORKSTREAM_DECISION, RESUME
 # (reserved); with ``start_workstream`` these are the origin rows naming the one board a Workstream lives on.
 WORKSTREAM_BOARD_DECISION = "workstream_board"
 ORIGIN_DECISIONS: tuple[str, ...] = ("start_workstream", WORKSTREAM_BOARD_DECISION)
+# The two owner choices on a Design Card, each keyed by every spelling that records it (the orchestrator's legacy
+# ``design_approved`` / ``design_revision_requested`` included): one source for `design_awaiting` and the once-only rule.
+DESIGN_DECISION_CHOICES: dict[str, str] = {
+    "approve_design": "approve_design", "design_approved": "approve_design",
+    "request_design_revision": "request_design_revision", "design_revision_requested": "request_design_revision",
+}
 # Idempotency-key prefix of a pause's unassigned hold Card.
 PAUSE_HOLD_KEY_PREFIX = "factonio-pause:"
 # Idempotency-key prefix of a Verify Card the owner's resume creates: ``<prefix><pause id>:<run nonce>:...``.
 RESUME_CARD_KEY_PREFIX = "factonio-resume:"
 JOURNEY_ACCEPTANCE_ACTOR = "cli"  # only the owner CLI writes one
 WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
+# The modes whose Define Card writes `spec.md`, `acceptance.md` and hidden scenarios.
+SPEC_MODES: tuple[str, ...] = ("feature", "bug", "refactor", "perf")
 # Global `otlp_export` setting: which live pipeline-trace sinks run (`off` is the default).
 OTLP_EXPORT_MODES: tuple[str, ...] = ("off", "file", "http", "both")
 ARENA_TARGETS: tuple[str, ...] = ("define", "design")
@@ -573,6 +581,15 @@ def canonical_or_legacy(mapping: Mapping[Any, Any], key: str, legacy_key: str, d
     return mapping[legacy_key] if legacy_key in mapping else default
 
 
+def workstream_archived(workstream: str, tasks: Collection[Mapping[str, Any]]) -> bool:
+    """Whether ``workstream`` is archived: it has at least one worker Card (``WORKER_PROFILE``, with an id) and every
+    one is ``archived``. Unassigned holds and other assignees never count; no Card or a partial archive is not."""
+    statuses = [t.get("status") for t in tasks
+                if t.get("assignee") == WORKER_PROFILE and t.get("id") and isinstance(t.get("workstream"), str)
+                and str(t["workstream"]).strip() == workstream]
+    return bool(statuses) and all(status == "archived" for status in statuses)
+
+
 def mechanical_check_failed_flags(receipt: Mapping[Any, Any]) -> list[str]:
     """Sorted Mechanical Checks boolean sub-flags (`MECHANICAL_CHECK_BOOL_FLAGS`,
     `LEGACY_MECHANICAL_CHECK_BOOL_FLAGS` or any ``*_ok`` key) whose value is not exactly ``True``.
@@ -672,6 +689,11 @@ def scrub_public(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [scrub_public(v) for v in value]
     return value
+
+
+def stored_text(value: Any) -> str:
+    """``value`` as a Decision Trail row stores a text field (trimmed, `scrub_public`-cleaned): compare identities in it."""
+    return str(scrub_public(str(value or "").strip()))
 
 
 # --- host-path vocabulary -------------------------------------------------------------------------

@@ -68,6 +68,7 @@ DOCTOR_MEMO_MAX = 8
 REDACTED_PATH = "<path>"
 REGISTRY_IDENTITY_FIELDS: tuple[str, ...] = ("repo", "path", "slug")
 SETTINGS_UNAVAILABLE = "config.yaml or the repository registry (repos.json) is unreadable or corrupt"
+APPROVALS_UNAVAILABLE = "the Harness approval store is unreadable"
 _TOKEN_RE = re.compile(r"\S+")
 # A `file:` URI, or any URI whose path starts at a home / host directory (`vocabulary` misses ``file:///home/...``).
 _URI_HOST_PATH_RE = re.compile(
@@ -310,31 +311,32 @@ def _command_texts(commands: Iterable[Any], aliases: Iterable[str]) -> list[str]
 @dataclass(frozen=True)
 class HarnessFacts:
     """What the loader read: ``checkout`` exists, `.factonio/` files ``unreadable``, ``present``, their live
-    ``digest`` / ``commands`` (`compute_harness_command_digest`) and the active approval ``record``."""
+    ``digest`` / ``commands`` (`compute_harness_command_digest`) and every owner ``grants`` record (grant order)."""
 
     checkout: bool
     unreadable: bool = False
     present: bool = False
     digest: Optional[str] = None
     commands: Optional[dict[str, Any]] = None
-    record: Optional[dict[str, Any]] = None
+    grants: tuple[dict[str, Any], ...] = ()
 
 
-def _harness_state(facts: HarnessFacts) -> tuple[bool, Optional[str]]:
-    """``(approved, reason)``: approved only when the live harness matches the recorded owner approval."""
+def _harness_state(facts: HarnessFacts, record: Optional[dict[str, Any]]) -> tuple[bool, Optional[str]]:
+    """``(approved, reason)``: approved only when the live harness matches ``record``, its `approval.select_grant`."""
     if not facts.checkout:
         return False, "the local checkout is missing"
     if facts.unreadable:
         return False, "the .factonio/ files are unreadable"
     if not facts.present or facts.digest is None:
         return False, "the checkout has no .factonio/ harness"
-    return approval.evaluate_approval_match(facts.digest, facts.record or {})
+    return approval.evaluate_approval_match(facts.digest, record or {})
 
 
 def harness_actions(slug: str, *, live_digest: Optional[str], approved: bool, approved_digest: Optional[str],
                     worker: bool) -> list[dict[str, Any]]:
-    """``approve_harness`` (pinning the live digest) while unapproved, ``revoke_harness`` while an approval is
-    recorded; both disabled in a worker context (owner-only)."""
+    """``approve_harness`` (pinning the live digest) while unapproved, ``revoke_harness`` (clearing every grant)
+    while any approval is recorded (none for a missing checkout, which cannot be revoked); both disabled in a worker
+    context (owner-only)."""
     reason = approval.OWNER_ONLY_ERROR if worker else None
     out = []
     try:
@@ -348,11 +350,13 @@ def harness_actions(slug: str, *, live_digest: Optional[str], approved: bool, ap
 
 
 def harness_view(slug: str, facts: HarnessFacts, *, worker: bool, aliases: Iterable[str] = ()) -> dict[str, Any]:
-    """`GET /v2/repos/{slug}/harness`: live vs approved command digest, the command diff and its actions."""
+    """`GET /v2/repos/{slug}/harness`: the live command digest vs its grant (else the latest grant, for comparison
+    only), every approved digest, the command diff and its actions."""
     aliases = tuple(aliases)
-    record = facts.record if isinstance(facts.record, dict) else {}
-    approved, reason = _harness_state(facts)
     live_digest = facts.digest if facts.checkout and facts.present and not facts.unreadable else None
+    grants = list(facts.grants)
+    record = approval.select_grant(grants, live_digest) or {}
+    approved, reason = _harness_state(facts, record)
     digest = record.get("digest")
     approved_digest = digest if isinstance(digest, str) and digest else None
     live = approval.flatten_commands(facts.commands) if live_digest is not None else []
@@ -360,15 +364,15 @@ def harness_view(slug: str, facts: HarnessFacts, *, worker: bool, aliases: Itera
     live_keys, granted_keys = ({approval.command_key(c) for c in group} for group in (live, granted))
     return {
         "present": facts.present, "approved": approved, "reason": _public(reason, aliases),
-        "live_digest": live_digest, "approved_digest": approved_digest,
+        "live_digest": live_digest, "approved_digest": approved_digest, "approved_digests": approval.grant_digests(grants),
         "approved_at": record.get("approved_at") if isinstance(record.get("approved_at"), str) else None,
         "approved_by": record.get("actor") if isinstance(record.get("actor"), str) else None,
         "commands": _command_texts(live, aliases),
         "added_commands": _command_texts((c for c in live if approval.command_key(c) not in granted_keys), aliases),
         "removed_commands": _command_texts((c for c in granted if approval.command_key(c) not in live_keys),
                                            aliases),
-        "actions": harness_actions(slug, live_digest=live_digest, approved=approved, approved_digest=approved_digest,
-                                   worker=worker),
+        "actions": harness_actions(slug, live_digest=live_digest, approved=approved, worker=worker,
+                                   approved_digest=approved_digest if facts.checkout else None),
     }
 
 
@@ -542,20 +546,31 @@ def _version(registry: Mapping[str, Mapping[str, Any]]) -> tuple[Any, ...]:
     return tuple(_store_token(p) for p in stores), tuple(checkouts), config.in_worker_context()
 
 
-def read_harness_facts(slug: str, entry: Mapping[str, Any]) -> HarnessFacts:
-    """Direct file reads only (`approval.read_live_harness`): no git, no subprocess, nothing written."""
+def read_approval_grants() -> dict[str, list[dict[str, Any]]]:
+    """One `approval.load_approval_snapshot` per projection batch; an inaccessible store is a path-free
+    `StoreUnavailableError`, never an empty one."""
+    try:
+        return approval.load_approval_snapshot()
+    except OSError:
+        raise StoreUnavailableError(APPROVALS_UNAVAILABLE) from None
+
+
+def read_harness_facts(slug: str, entry: Mapping[str, Any], grants: Mapping[str, list[dict[str, Any]]]
+                       ) -> HarnessFacts:
+    """Direct file reads only (`approval.read_live_harness`) plus ``repo:<slug>``'s ``grants`` of the batch's
+    `read_approval_grants` (kept when the checkout is missing): no git, no subprocess, nothing written."""
+    granted = tuple(grants.get(f"repo:{slug}") or ())
     root = _checkout(entry)
     if root is None or not root.is_dir():
-        return HarnessFacts(checkout=False)
-    record = approval.load_approval_record(f"repo:{slug}")
+        return HarnessFacts(checkout=False, grants=granted)
     try:
         manifest, md = approval.read_live_harness(root)
     except OSError:  # `HarnessApprovalError`: an unreadable `.factonio/` file
-        return HarnessFacts(checkout=True, unreadable=True, record=record)
+        return HarnessFacts(checkout=True, unreadable=True, grants=granted)
     if manifest is None and md is None:
-        return HarnessFacts(checkout=True, record=record)
+        return HarnessFacts(checkout=True, grants=granted)
     digest, commands = approval.compute_harness_command_digest(manifest, md)
-    return HarnessFacts(checkout=True, present=True, digest=digest, commands=commands, record=record)
+    return HarnessFacts(checkout=True, present=True, digest=digest, commands=commands, grants=granted)
 
 
 def _models(slug: Optional[str], reads: Optional[config.ConfigReads] = None) -> dict[str, dict[str, Any]]:
@@ -568,10 +583,11 @@ def _models(slug: Optional[str], reads: Optional[config.ConfigReads] = None) -> 
 def _compute_repos(settings: dict[str, Any], registry: dict[str, dict[str, Any]], worker: bool) -> dict[str, Any]:
     reads: config.ConfigReads = {}  # one config read per batch, not per repository and phase
     global_models = _models(None, reads)
+    grants = read_approval_grants()
     repos = []
     for slug, entry in registry.items():
         aliases = _aliases(entry)
-        harness = harness_view(slug, read_harness_facts(slug, entry), worker=worker, aliases=aliases)
+        harness = harness_view(slug, read_harness_facts(slug, entry, grants), worker=worker, aliases=aliases)
         try:
             policy = specialists.policy_view(slug, entry, worker=worker, reads=reads)
         except (OSError, ValueError):

@@ -30,6 +30,7 @@ from ..harness import (
 from ..repos.issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
 from ..metrics import capture_metrics_snapshot
 from ..orchestrator import define_guardrails, spawn_build_card
+from ..orchestrator.design_decision import design_choice, record_design_decision
 from ..orchestrator.retry_limit import OWNER_SURFACES, RetryLimitReached
 from ..repos import inspect_change_gate, inspect_stack_gate, land_change, publish_pr, restack_pr, restack_stack
 from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
@@ -41,7 +42,7 @@ from .agent_tools_common import json_err, json_ok, passthrough, present, strict_
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
     assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
-    RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate,
+    RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate, SPAWN_AMENDMENT_TOOL,
 )
 from .agent_tools_verify_handoff import verify_handoff_gate
 from ..projections.interventions import parse_run_id
@@ -621,6 +622,9 @@ _PUBLISH_CHANGE_TOOL = ToolSpec(
 
 
 def _harness_init(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    if args.get("prove") and args.get("dry_run"):
+        raise ValueError("action=init refuses prove=true with dry_run=true (nothing was written or run): the proof "
+                         "runs the approved hooks in the checkout; preview with dry_run=true alone")
     if args.get("prove") and (args.get("hooks") is not None or args.get("sensitivity_probes") is not None):
         raise ValueError("action=init refuses prove=true with model-supplied hooks or sensitivity_probes (nothing "
                          "was written or run): write the harness without prove, have the owner review and run "
@@ -718,6 +722,9 @@ def _tool_bootstrap_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
     run = _HARNESS_ACTIONS.get(action)
     if run is None:
         raise ValueError(f"action must be one of {', '.join(_HARNESS_ACTIONS)}; got {action!r}")
+    if action not in ("init", "migrate") and args.get("dry_run") not in (None, False):
+        raise ValueError(f"action={action} has no dry run (nothing was run or written); dry_run applies only to "
+                         "action=init and action=migrate")
     return {"action": action, **run(repo, args)}
 
 
@@ -768,18 +775,19 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     evidence = args.get("evidence")
     if isinstance(evidence, str) and evidence.strip():
         evidence = json.loads(evidence)
-    row = log_decision(
-        str(args.get("decision") or ""),
-        repo_slug=args.get("repo"),
-        phase=args.get("phase"),
-        why=args.get("why"),
-        evidence=evidence,
-        result=args.get("result"),
-        supersedes_id=args.get("supersedes_id"),
-        reject_reserved=True,
-        **_trail_context(args, kwargs.get("plugin_ctx")),
-    )
-    out: dict[str, Any] = {"ok": True, "decision": row}
+    decision, context = str(args.get("decision") or ""), _trail_context(args, kwargs.get("plugin_ctx"))
+    fields: dict[str, Any] = {"repo_slug": args.get("repo"), "phase": args.get("phase"), "why": args.get("why"),
+                              "evidence": evidence, "result": args.get("result"),
+                              "supersedes_id": args.get("supersedes_id"), "reject_reserved": True}
+    choice = design_choice(decision, phase=fields["phase"], workstream=context["workstream"],
+                           card_id=context["card_id"], supersedes_id=fields["supersedes_id"])
+    out: dict[str, Any] = {"ok": True}
+    if choice is None:
+        row = log_decision(decision, **fields, **context)
+    else:  # a Design Card records one decision: echoing a recorded (human) one returns it, writes nothing
+        row, status = record_design_decision(decision, choice, **fields, **context)
+        out["replayed"] = status != "written"
+    out["decision"] = row
     if str(row.get("phase") or "").lower() == "retro":
         snapshot = capture_metrics_snapshot(
             source="retro",
@@ -878,6 +886,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     _RESTACK_CHANGE_TOOL,
     _LOG_DECISION_TOOL,
     _RECORD_RETRY_DECISION_TOOL,
+    SPAWN_AMENDMENT_TOOL,
     _TRIAGE_ISSUES_TOOL,
     REQUEST_INTERVENTION_TOOL,
 )

@@ -33,6 +33,7 @@ from ..foundation.vocabulary import (
     canonical_or_legacy,
     contains_holdout_reference,
     scrub_public,
+    stored_text as _public,
 )
 from .audit import (
     ACTIVE_DV_SQL,
@@ -87,8 +88,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
     "countersign_rejection", "countersign_specialist",
     # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
-    # `retry-decision` CLI / approval-gated `factonio_record_retry_decision`; the Retry-limit Card spawns.
-    "update_specialist_policy", "retry_limit_decision", "spawn_assessment", "spawn_amendment",
+    # `retry-decision` CLI (also `--approve-promise`) / approval-gated `factonio_record_retry_decision`; Card spawns.
+    "update_specialist_policy", "retry_limit_decision", "promise_approval", "spawn_assessment", "spawn_amendment",
     # Owner-only: written by `hermes factonio harness approve --accept-journey-loosening`, never by an agent tool.
     JOURNEY_ACCEPTANCE_DECISION,
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).
@@ -208,10 +209,6 @@ def _chain_head(conn: sqlite3.Connection, values: tuple[Any, ...], chain: Chain)
         "decisions s WHERE s.supersedes_id = d.id) ORDER BY ts DESC, rowid DESC",  # id: a `with_retry` rerun's own row
         (values[7], values[5], values[0])).fetchall()
     return (*values[:-1], chain(enrich(conn, rows)))
-
-
-def _public(value: Any) -> str:
-    return str(scrub_public(str(value or "").strip()))
 
 
 def _decision_evidence(evidence: Optional[Mapping[str, Any]]) -> Any:

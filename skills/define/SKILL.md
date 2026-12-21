@@ -8,7 +8,6 @@ license: MIT
 
 ## When to Use
 
-- Modes: `feature`, `bug`, `refactor`, `perf`, `investigate` (§1c).
 - Reference: `skill_view(name="factonio:define", file_path="references/spec-and-modes-reference.md")`.
 
 ## Inputs
@@ -19,14 +18,19 @@ The Card body names the Repository, mode and output paths: `spec.md`, `acceptanc
 
 Define is done when Build can start without guessing product requirements and Code Check and Behavior Check can each decide whether the result meets them. The method is yours: each step names a required output.
 
+## Amendment
+
+An `[amend]` Card delivers `spec.md`, `acceptance.md` and the Unit's scenarios amended consistently, other Units' content kept, promised behaviour unchanged unless the Card says the owner approved it.
+
 ## Core Principles
 
-- **Evidence over ritual:** support each consequential decision with evidence; supplied evidence stands unless contradicted. A small change needs no invented alternative, probe or extra Unit.
+- **Evidence over ritual:** support each consequential decision with evidence; supplied evidence stands unless contradicted.
 - **Boundary discipline:** each Unit owns its state behind a narrow interface; validate at the boundary.
-- **Smallest change, deletion bias:** reuse beats a parallel path; new abstractions need a second concrete caller.
+- **Smallest change, deletion bias:** reuse beats a parallel path; a new abstraction needs a second caller.
 - **Build the Lever:** a recurring manual check may earn a test or Harness hook.
 - **Idempotency:** every Unit is safe to re-run.
-- **Minimize Reader Load:** `spec.md` for a zero-context reader: short sections, concrete paths, each rule stated as its target behaviour (a prohibition only as a hard guardrail, paired with its target).
+- **Minimize Reader Load:** `spec.md` for a zero-context reader: concrete paths, each rule as its target behaviour.
+- **Worker-reachable checks:** every scenario and acceptance check, setup included, needs no owner success (`harness approve`, `countersign`, landing, owner Dashboard writes, policy): target the worker refusal without mutation, read-only state or a public worker-runnable entrypoint, never a private helper or guard bypass; owner-side runs go to CI owner-context tests and Code Check, or a disclosed limit.
 - **"No is an acceptable answer":** for an unsafe, solved, contradicted or not-worth-its-cost request, say so with evidence and an alternative (`needs_input`).
 
 ## Procedure
@@ -73,9 +77,9 @@ Never mention or leak `holdout/` scenarios inside `spec.md`.
 
 **Task DAG:** each Unit is an independently verifiable, mergeable delivery; `depends on` lists only real dependencies, so independent Units run in parallel. Sharing a file alone does not force a separate Unit.
 
-**Rigor:** mark Units touching security, auth, data migrations, money movement, or a public API contract `rigor: high recommended`.
+**Rigor:** mark Units touching security, auth, migrations, money or a public API contract `rigor: high recommended`.
 
-**Merge Gate criteria:** local Verify cannot run a criterion needing a published Change, so list it under `### Merge Gate criteria` in Goals (`spec.md`, `acceptance.md`): `` - [ ] `<kind>`: <criterion> ``, kind `forge_checks` / `forge_review`, GitHub / GitLab only (`deferred_criteria`, `inconclusive_cause`: reference). Keep others locally checkable.
+**Merge Gate criteria:** local Verify cannot run a criterion needing a published Change, so list it under `### Merge Gate criteria` in Goals (`spec.md`, `acceptance.md`): `` - [ ] `<kind>`: <criterion> ``, kind `forge_checks` / `forge_review`, GitHub / GitLab only (`deferred_criteria`, `inconclusive_cause`: reference).
 
 **Done when** `spec.md` holds those sections in order and the Phase receiving each acceptance criterion can check it with its own role: Build runs a named test, Code Check reads the diff, Behavior Check drives a public entrypoint.
 
@@ -96,9 +100,8 @@ Zero Technical approach, internal names, Task DAG, or `holdout/` content. Scope 
 Write a few prose `.md` scenarios under `holdout/` on edge cases and seams, each stating setup, action, expected result and failure signal.
 
 - **Prose only, never executable:** never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh` scripts under `holdout/`; nothing there is ever executed. Executable `mode: bug` proof lives in `repro/`.
-- **Strictly public-surface observable:** exercisable through public CLI / HTTP / UI entrypoints with exact commands, payloads and output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
+- **Strictly public-surface observable:** exercisable through public CLI / HTTP / UI entrypoints with exact commands, payloads and output; never require reading source, AST inspection, `git diff`, or grepping code (else `inconclusive`).
 - **Read-only scenarios:** never ask Behavior Check to create, edit or append source or test files, nor call private / unexported / test-only helpers; with no external entrypoint, drive existing test binaries or filters (env, flags, `--test-threads`, permissions, isolated fixtures).
-- **Worker-reachable surfaces only:** never require owner-only, worker-refused commands (`harness approve`, `cache prune`, `countersign`); assert their worker-context refusal guard and worker-reachable/read-only surfaces, leaving owner-side runs to Mechanical Verification / CI owner-context CLI tests and Code Check.
 - **Baseline-check assumed CLI contracts:** before a scenario relies on an unchanged/incidental CLI flag, stdout vs stderr, log noise, or default formatting, run it on an unmodified base checkout when runnable; expect what base does. Behavior the Change intentionally modifies comes from the Acceptance Contract.
 - **Per-Unit scoping for multi-PR DAGs:** with >1 Unit, each Unit's scenarios go in `holdout/<unit-slug>/`.
 

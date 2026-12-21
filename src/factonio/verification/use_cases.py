@@ -16,35 +16,35 @@ from typing import NamedTuple
 
 USE_CASE_LABELS = ("Starting state:", "Action:", "Expected:")
 USE_CASE_SHAPE = "- Starting state: the state before. Action: what happens. Expected: the observable result."
-_GOALS_TITLE = "Goals and acceptance criteria"
+GOALS_TITLE = "Goals and acceptance criteria"
 _USE_CASES_TITLE = "Use cases"
 _NOT_PLAIN_RE = re.compile(r"```|~~~|[<&]")
 _ENTRY_RE = re.compile(r"- Starting state: (.+) Action: (.+) Expected: (.+)")
 _WORD_RE = re.compile(r"[^\W_]")
 # The line endings markdown-it-py normalizes, so its line maps index these lines (`str.splitlines` also splits on U+2028).
-_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
-class _Heading(NamedTuple):
+class Heading(NamedTuple):
     level: int
     start: int  # first source line of the heading
     stop: int  # first source line after it
     title: str
 
 
-def _headings(text: str) -> list[_Heading]:
+def markdown_headings(text: str) -> list[Heading]:
     """Every heading the CommonMark parser reports, in document order. Raises `ImportError` without markdown-it-py."""
     from markdown_it import MarkdownIt
 
     tokens = MarkdownIt("commonmark").parse(text)
-    return [_Heading(int(tok.tag[1:]), tok.map[0], tok.map[1], tokens[i + 1].content)
+    return [Heading(int(tok.tag[1:]), tok.map[0], tok.map[1], tokens[i + 1].content)
             for i, tok in enumerate(tokens) if tok.type == "heading_open" and tok.map]
 
 
-def _goals_section(headings: list[_Heading], line_count: int) -> tuple[int, list[range]] | None:
+def _goals_section(headings: list[Heading], line_count: int) -> tuple[int, list[range]] | None:
     """The line index ending the first Goals section and the line ranges under each ``Use cases`` heading inside it,
     or None without a Goals section."""
-    first = next((i for i, h in enumerate(headings) if h.level == 2 and h.title == _GOALS_TITLE), None)
+    first = next((i for i, h in enumerate(headings) if h.level == 2 and h.title == GOALS_TITLE), None)
     if first is None:
         return None
     after = headings[first + 1:]
@@ -69,8 +69,8 @@ def has_use_cases(text: str) -> bool:
     """True only when the text is plain down to the end of the first ``## Goals and acceptance criteria`` and some line
     under one of its ``Use cases`` headings is a complete `USE_CASE_SHAPE` entry. Raises `ImportError` when
     markdown-it-py cannot be imported, so the caller can refuse instead of guessing."""
-    lines = _LINE_BREAK_RE.split(text)
-    section = _goals_section(_headings(text), len(lines))
+    lines = LINE_BREAK_RE.split(text)
+    section = _goals_section(markdown_headings(text), len(lines))
     if section is None:
         return False
     end, blocks = section

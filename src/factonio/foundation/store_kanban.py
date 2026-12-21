@@ -287,10 +287,11 @@ class WorkstreamOnOtherBoard(CardCreationRefused):
         self.recorded, self.here = recorded, here
 
 
-# ``(conn, workstream, resume_of, card {title, skills, body, parents}) -> refusal or None``: the pause gate, installed
-# once by the package (`register_card_gate`; Foundation cannot import the Trail it reads). It raises `StateUnknown`
-# when the state cannot be established, and `WorkstreamOnOtherBoard` on a board the Workstream does not live on.
-CardGate = Callable[[Any, str, Optional[str], Mapping[str, Any]], Optional[str]]
+# ``(conn, workstream, resume_of, card {title, skills, body, parents}, pause_hold) -> refusal or None``: the pause gate,
+# installed once by the package (`register_card_gate`; Foundation cannot import the Trail it reads). It raises
+# `StateUnknown` when the state cannot be established, and `WorkstreamOnOtherBoard` on a board the Workstream does not
+# live on; ``pause_hold`` exempts the hold Card from the pause, never from archive.
+CardGate = Callable[[Any, str, Optional[str], Mapping[str, Any], bool], Optional[str]]
 _CARD_GATE: list[CardGate] = []
 # ``(conn, workstream)``: records, before the Card's board transaction commits, the board of a Workstream whose
 # Trail names none yet (`register_card_gate`), so the gate reads the board the Workstream's first Card is on.
@@ -371,7 +372,7 @@ def created_in_this_hold() -> frozenset[str]:
 
 _BOARD_TABLES = ("tasks", "task_links", "task_events", "task_runs", "task_comments")
 _BOARD_TASK_COLUMNS = ("id", "title", "status", "assignee", "created_by", "idempotency_key", KANBAN_WORKSTREAM_COLUMN)
-_RW = os.R_OK | os.W_OK
+_RW, _ACCESS_LOOKS = os.R_OK | os.W_OK, 3
 
 
 class StoreProblem(sqlite3.OperationalError):
@@ -425,37 +426,37 @@ def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Seq
 
 
 def _file_problem(path: Path) -> Optional[str]:
-    """`store_health`'s file checks: a regular, non-empty file whose file, directory and sidecars are readable and
-    writable."""
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return "missing"
-    except OSError as exc:
-        return f"unreadable ({exc.strerror or exc})"
-    if not stat.S_ISREG(st.st_mode):
-        return "unreadable (not a regular file)"
-    if st.st_size == 0:
+    """`store_health`'s file checks, by ``lstat`` / ``access`` only (closing any descriptor of these files would drop
+    this process's SQLite record locks): a non-empty store, its directory and every existing sidecar usable."""
+    problem, size = _entry_problem(path)
+    if problem is not None:
+        return problem
+    if size == 0:
         return "uninitialized (an empty file with no schema)"
-    for item, mode in ((path.parent, _RW | os.X_OK), (path, _RW)):
-        if not os.access(item, mode):
-            return f"unreadable (read-only: {item.name} is not readable and writable)"
+    if not os.access(path.parent, _RW | os.X_OK):
+        return f"unreadable (read-only: {path.parent.name} is not readable and writable)"
     for sidecar in (path.with_name(path.name + end) for end in ("-wal", "-shm", "-journal")):
-        if _unwritable(sidecar):
-            return f"unreadable (read-only: {sidecar.name} is not readable and writable)"
+        problem, _ = _entry_problem(sidecar)
+        if problem is not None and problem != "missing":  # SQLite removes and recreates its sidecars
+            return problem
     return None
 
 
-def _unwritable(sidecar: Path) -> bool:
-    """Whether an existing SQLite sidecar refuses a read-write open (``O_RDWR``, never created): one that SQLite
-    removes or recreates meanwhile is no problem."""
+def _entry_problem(path: Path) -> tuple[Optional[str], int]:
+    """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size. SQLite
+    may replace a sidecar mid-check: a denial gets fresh looks (``_ACCESS_LOOKS`` in all); only ENOENT is absence."""
     try:
-        os.close(os.open(sidecar, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)))
+        for _ in range(_ACCESS_LOOKS):
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return f"unreadable ({path.name} is {'a symlink, ' * stat.S_ISLNK(st.st_mode)}not a regular file)", 0
+            if os.access(path, _RW):
+                return None, st.st_size
     except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return False
+        return "missing", 0
+    except OSError as exc:
+        return f"unreadable ({exc.strerror or exc})", 0
+    return f"unreadable (read-only: {path.name} is not readable and writable)", 0
 
 
 def board_health(path: Path) -> None:
@@ -561,14 +562,14 @@ def _require_exemption_shape(workstream: str, kwargs: Mapping[str, Any], *, paus
 
 
 def gate_state(conn: Any, workstream: str, resume_of: Optional[str] = None,
-               card: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+               card: Optional[Mapping[str, Any]] = None, pause_hold: bool = False) -> Optional[str]:
     """The registered pause gate's verdict for ``workstream`` on board ``conn``: its refusal, or ``None``. Raises
     `CardStateUnknown` when the state cannot be established (any gate error counts) and `CardCreationRefused`
     (`WorkstreamOnOtherBoard`) when the gate refuses with a structured error."""
     if not _CARD_GATE:
         raise CardStateUnknown("no pause gate is registered, so the pause state cannot be checked", workstream)
     try:
-        return _CARD_GATE[0](conn, workstream, resume_of, card or {})
+        return _CARD_GATE[0](conn, workstream, resume_of, card or {}, pause_hold)
     except (CardStateUnknown, CardCreationRefused):
         raise
     except StateUnknown as exc:  # a store's own failure (the Trail's `TrailUnavailable`) refuses the Card as is
@@ -594,16 +595,15 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
                           pause_hold: bool = False, card: Optional[Mapping[str, Any]] = None) -> None:
     """Raise `CardCreationRefused` (or `CardStateUnknown`) unless this thread holds `kanban_spawn_lock` for ``conn``'s board and the pause
     gate, reading the Workstream's governing pause / resume row under that lock, allows a Card. ``resume_of`` (the
-    owner's resume of that pause) and ``pause_hold`` (the hold Card itself) are the two exemptions."""
+    owner's resume of that pause) and ``pause_hold`` (the hold Card itself) are the two pause exemptions; neither
+    exempts an archived Workstream."""
     board = board_file(conn)
     if board is None or board not in _thread_list(_SPAWN_LOCKS):
         raise CardCreationRefused("a Factonio Card is created only while holding kanban_spawn_lock for its board")
     if not any(c is conn for c in _thread_list(_OPEN_BOARDS)):
         raise CardCreationRefused("a Factonio Card is created only on a board opened with open_board, which never "
                                   "creates a missing kanban.db")
-    if pause_hold:
-        return
-    refusal = gate_state(conn, workstream, resume_of, card)
+    refusal = gate_state(conn, workstream, resume_of, card, pause_hold)
     if refusal is not None:
         raise CardCreationRefused(refusal)
 

@@ -49,7 +49,7 @@ export const STYLES = `
 .fc2-spine { display: inline-flex; align-items: center; gap: 3px; flex: none; }
 .fc2-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; min-width: 28px; padding: 3px 10px; flex: none; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); font-weight: 500; line-height: 20px; white-space: nowrap; cursor: pointer; user-select: none; transition: background-color var(--fc2-dur) var(--fc2-ease), border-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-btn:hover:not(:disabled) { background: var(--fc2-bg-2); }
-.fc2-btn:disabled { opacity: .55; cursor: default; }
+.fc2-btn:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: default; }
 .fc2-btn--pri { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }
 .fc2-btn--pri:hover:not(:disabled) { background: var(--fc2-fg-0); opacity: .9; }
 .fc2-btn--sm { min-height: 24px; min-width: 24px; padding: 1px 8px; font-size: var(--fc2-t12); line-height: 16px; }
@@ -638,6 +638,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-repos-tab .fc2-drawer-sub { margin: 0 0 4px; font-size: var(--fc2-t12); font-weight: 500; color: var(--fc2-fg-1); }
 .fc2-repos-tab .fc2-drawer .fc2-note { display: flex; align-items: center; gap: 6px; margin: 0; }
 .fc2-repos-tab .fc2-note[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc2-tone) 45%, transparent); background: color-mix(in srgb, var(--fc2-tone) 10%, transparent); color: var(--fc2-fg-0); }
+.fc2-repos-tab .fc2-digests { display: flex; flex-wrap: wrap; gap: 0 12px; margin: 0; padding: 0; list-style: none; }
 .fc2-repos-tab .fc2-cmds, .fc2-repos-tab .fc2-diff-l, .fc2-repos-tab .fc2-vp-adv, .fc2-repos-tab .fc2-vp-members, .fc2-repos-tab .fc2-doc { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .fc2-repos-tab .fc2-diff { padding: 8px 12px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-2); }
 .fc2-repos-tab .fc2-diff-h { margin: 0 0 6px; font-size: var(--fc2-t12); font-weight: 500; }
@@ -1017,6 +1018,14 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp-more { margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 20px; }
 .fc2-facts > span + span::before { content: "\\00b7"; margin-right: 6px; color: var(--fc2-fg-2); }
+/* CI evidence: the last successful observation (tabular UTC), historical facts (fg-1, no verdict colour) and the
+   request / state lines, each on its own line; wraps instead of clipping at the 260px rail. */
+.fc2-ci-time { margin: 0 0 6px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; overflow-wrap: anywhere; }
+.fc2-ci-time time { color: var(--fc2-fg-0); font-variant-numeric: tabular-nums; }
+.fc2-ci-note { display: flex; flex-direction: column; gap: 2px; text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-ci-last { color: var(--fc2-fg-1); }
+.fc2-cell[data-tone="muted"] > .fc2-cell-v { color: var(--fc2-fg-1); white-space: normal; }
+.fc2-u-body :is(.fc2-ci-time, .fc2-ci-note) { font-size: var(--fc2-t11); }
 /* Lanes: one grid across every check group (glyph / name / word / end-aligned duration), so durations line up. */
 .fc2-lanes { display: grid; grid-template-columns: 11px minmax(0, 1fr) fit-content(40%) max-content; gap: 0 6px; align-items: center; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-lanes > .fc2-lanes-l { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; }
@@ -1036,6 +1045,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp-peek .fc2-act > .fc2-help { color: var(--fc2-fg-1); }
 .fc2-ck { display: grid; grid-template-columns: 11px minmax(0, 1fr) auto; gap: 0 6px; align-items: center; min-height: 20px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-ck > code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-ck > .fc2-ci-last { grid-row: 2; grid-column: 2 / -1; }
 .fc2-ck-x { display: inline-flex; align-items: center; gap: 6px; color: var(--fc2-fg-1); font-variant-numeric: tabular-nums; }
 .fc2-ck-x .fc2-link { min-height: 20px; font-size: var(--fc2-t12); }
 .fc2-sp-peek .fc2-cmd { align-self: flex-start; }

@@ -12,10 +12,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import in_worker_context
-from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, StoreChangedError, board_file,
-                                       chunked_in_query, guarded_ro, open_kanban_ro, resolve_kanban_db_path)
+from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, CardStateUnknown,
+                                       StoreChangedError, board_file, chunked_in_query, guarded_ro, open_kanban_ro,
+                                       resolve_kanban_db_path, sqlite_problem)
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX, WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints
+from ..foundation.vocabulary import (PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS,
+                                     scrub_loosening_hints, workstream_archived)
 from ..trail import log_decision_once
 from ..trail.decisions import workstream_repos_on_conn
 from ..trail.pause import latest_on, read_known
@@ -96,6 +98,33 @@ def pending_on_board(workstream: str, db_path: Optional[str], *, strict: bool = 
 
 def refused(workstream: Any, error: str, **extra: Any) -> dict[str, Any]:
     return {"ok": False, "workstream": workstream if isinstance(workstream, str) else None, "error": error, **extra}
+
+
+class WorkstreamArchived(CardCreationRefused):
+    """Every worker Card of the Workstream is archived (`workstream_archived`): it takes no new Card, pause or resume,
+    whatever the override, replay key or pause. Nothing was created or recorded."""
+
+    def __init__(self, workstream: str) -> None:
+        super().__init__(f"Workstream {workstream!r} is archived: all of its Cards are archived, so it takes no new "
+                         "Card. Nothing was created or recorded.")
+        self.workstream: Optional[str] = workstream
+
+
+def archived(conn: sqlite3.Connection, workstream: str) -> bool:
+    """Whether board ``conn`` shows ``workstream`` archived, from every worker Card in any status, read afresh on
+    each call; a board that cannot be read is `CardStateUnknown`, never "not archived"."""
+    try:
+        rows = conn.execute(f"SELECT id, assignee, status, {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE "
+                            f"{KANBAN_WORKSTREAM_COLUMN} = ? AND assignee = ?", (workstream, WORKER_PROFILE)).fetchall()
+    except (sqlite3.Error, OSError) as exc:
+        raise CardStateUnknown(f"the board kanban.db is {sqlite_problem(exc)} ({exc})", workstream) from None
+    keys = ("id", "assignee", "status", "workstream")
+    return workstream_archived(workstream, [dict(zip(keys, row, strict=True)) for row in rows])
+
+
+def archived_refusal(conn: sqlite3.Connection, workstream: str) -> Optional[dict[str, Any]]:
+    """The owner's pause or resume refusal of an archived Workstream (`archived`), else ``None``."""
+    return refused(workstream, str(WorkstreamArchived(workstream))) if archived(conn, workstream) else None
 
 
 def unknown_workstream(workstream: str) -> dict[str, Any]:

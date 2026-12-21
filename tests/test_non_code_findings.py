@@ -144,8 +144,33 @@ class TestOrchestratorRouting(unittest.TestCase):
     def test_the_skill_routes_non_code_findings_away_from_build_retries(self):
         text = (PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
         verify = text.split("### 4. Isolated Parallel Verify", 1)[1].split("### 5. Merge Gate", 1)[0]
-        for phrase in ("non-code findings", "scenario fix (Define amendment)", "verification fix", "never a Build Retry"):
+        for phrase in ("Non-code findings (any Verdict)", "scenario fix (Define amendment)", "verification fix",
+                       "then re-Verify", "never a Build Retry or countersign"):
             self.assertIn(phrase, verify)
+
+
+class TestOwnerAuthorityHandoff(unittest.TestCase):
+    """A check needing owner success is a blocking `scenario` finding: `inconclusive` alone, `reject` beside a
+    confirmed blocking code failure, never `pass`."""
+
+    SCENARIO = {"rule": "the check runs with worker authority", "kind": "scenario", "severity": "blocking",
+                "input": "the documented approve command in a worker", "observed": "exit 1: owner-only",
+                "expected": "a precondition a worker can prepare"}
+    CODE = {"rule": "r", "kind": "code", "severity": "blocking", "input": "POST /x", "observed": "500", "expected": "200"}
+
+    def _fails(self, verdict: str, findings: list[dict[str, str]]) -> list[str]:
+        meta = {"verdict": verdict, "findings": findings, "coverage": {"checked": ["c"], "unchecked": []},
+                "disclosed_limits": ["owner-authority: approve — approve command -> owner-only refusal"]}
+        return fl.verify_handoff_failures("behavior", None, meta)
+
+    def test_owner_authority_scenario_finding_alone_is_inconclusive(self):
+        self.assertEqual(self._fails("inconclusive", [self.SCENARIO]), [])
+        self.assertIn("pass allows no blocking finding", self._fails("pass", [self.SCENARIO]))
+        self.assertTrue(self._fails("reject", [self.SCENARIO]))
+
+    def test_a_confirmed_blocking_code_failure_still_wins_reject(self):
+        self.assertEqual(self._fails("reject", [self.CODE, self.SCENARIO]), [])
+        self.assertTrue(self._fails("inconclusive", [self.CODE, self.SCENARIO]))
 
 
 if __name__ == "__main__":

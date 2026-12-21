@@ -1,9 +1,10 @@
 """Owner approval of a Repository's auto-executed `.factonio/` commands, pinned by a canonical SHA-256 digest.
 
 Pure core: `extract_harness_commands` (the 6 auto-executed command sources, never metadata), the canonical
-`compute_harness_command_digest` and `evaluate_approval_match`. Thin shell: one active approved digest per
-Repository key in ``<HERMES_HOME>/plugin-data/factonio/harness_approvals.json`` (outside every git repository;
-locked, atomic fsync + replace), the read-only `git show` reader for ``--ref`` approvals, the owner-only
+`compute_harness_command_digest`, `evaluate_approval_match` and the grant set of one Repository key (`entry_grants`,
+`select_grant`, `plan_grant`): every approved digest coexists, each authorizing only its own commands. Thin shell:
+the grants per Repository key in ``<HERMES_HOME>/plugin-data/factonio/harness_approvals.json`` (outside every git
+repository; locked, atomic fsync + replace), the read-only `git show` reader for ``--ref`` approvals, the owner-only
 `approve_harness` and the fail-closed `require_harness_approved` / `enforce_harness_approval` guards that run before
 any Doctor command, hook, `mutation_proof`, sensitivity probe, read-only probe command, ``setup_command`` or schema-v3
 ``setup_steps`` executes. `find_worktree_owner` maps a registered checkout or one of its listed Worktrees to the
@@ -42,13 +43,16 @@ from ..foundation.registries import pack_dep_trees, token_stack_ids, validate_re
 from ..foundation.vocabulary import is_v3_plus_manifest
 from .markdown import effective_hooks_and_phases, split_sections
 
-APPROVAL_SCHEMA_VERSION = 1
+APPROVAL_SCHEMA_VERSION = 1  # part of every pinned digest: never bump for a store layout change
+# Layout of `APPROVALS_FILE` (v1: one record per key; v2: ``{"grants": [...]}`` per key, v1 records still read).
+STORE_VERSION = 2
 APPROVALS_FILE = "harness_approvals.json"
 # `harness.schema` owns these names; they are repeated here to keep this module off the schema dependency.
 _HARNESS_JSON_REL = ".factonio/harness.json"
 _VERIFY_MD_REL = ".factonio/verify.md"
 BATCH_KEY = "batch"
 _DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_GRANT_TEXT_FIELDS = ("approved_at", "actor", "ref", "commit")
 _ACTORS = ("cli", "human")
 _ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
 COMMAND_SOURCES = ("setup_command", "doctor", "hooks", "mutation_proofs", "sensitivity_probes", "read_only_probe_commands")
@@ -222,8 +226,13 @@ def compute_harness_command_digest(manifest: Optional[dict[str, Any]], verify_md
     """``(sha256_hex, commands)`` over the canonical JSON of `extract_harness_commands` (sorted keys, compact
     separators, ASCII), so the digest only moves when an auto-executed command does."""
     commands = extract_harness_commands(manifest, verify_md_text)
+    return commands_digest(commands), commands
+
+
+def commands_digest(commands: dict[str, Any]) -> str:
+    """The digest of an `extract_harness_commands` result (`compute_harness_command_digest`)."""
     payload = _canonical({"schema_version": APPROVAL_SCHEMA_VERSION, **commands})
-    return hashlib.sha256(payload.encode("ascii")).hexdigest(), commands
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 def command_key(command: Any) -> str:
@@ -353,6 +362,55 @@ def active_runtime_entries(manifest: Any, runtime: Any = None) -> list[Any]:
     return v3_required_entries(runtime=manifest["runtime"])
 
 
+def valid_grant(record: Any) -> bool:
+    """Whether ``record`` is a consistent grant: a well-formed digest its own ``commands`` reproduce and text-or-null
+    provenance (``approved_at``, ``actor``, ``ref`` and the ``commit`` `read_harness_at_ref` resolved)."""
+    if not isinstance(record, dict) or not isinstance(record.get("commands"), dict):
+        return False
+    digest = record.get("digest")
+    if not isinstance(digest, str) or not _DIGEST_RE.match(digest) or commands_digest(record["commands"]) != digest:
+        return False
+    return all(isinstance(record.get(key), (str, type(None))) for key in _GRANT_TEXT_FIELDS)
+
+
+def entry_grants(entry: Any) -> Optional[list[dict[str, Any]]]:
+    """The grants of one present Repository entry in grant order: a v1 record is a singleton grant, a v2 entry is
+    exactly ``{"grants": [...]}``. None when malformed (including an explicit ``null``), inconsistent or pinning a (digest, commit) twice:
+    such an entry confers no trust and is never overwritten."""
+    if isinstance(entry, dict) and "grants" not in entry:
+        return [dict(entry)] if valid_grant(entry) else None
+    grants = entry.get("grants") if isinstance(entry, dict) and set(entry) == {"grants"} else None
+    if not isinstance(grants, list) or not grants or not all(valid_grant(g) for g in grants):
+        return None
+    pins = {(g["digest"], g.get("commit")) for g in grants}
+    return [dict(g) for g in grants] if len(pins) == len(grants) else None
+
+
+def select_grant(grants: list[dict[str, Any]], digest: Optional[str]) -> Optional[dict[str, Any]]:
+    """The latest grant of ``digest`` (the only one that may authorize it), else the latest grant (comparison only,
+    never a match), else None."""
+    matching = [g for g in grants if g.get("digest") == digest] or grants
+    return matching[-1] if matching else None
+
+
+def grant_digests(grants: Iterable[dict[str, Any]]) -> list[str]:
+    """The sorted unique digests of ``grants``."""
+    return sorted({str(g["digest"]) for g in grants})
+
+
+def plan_grant(grants: list[dict[str, Any]], record: dict[str, Any]
+               ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    """``(approval_change, resulting grants, persisted grant)`` of granting ``record``: ``added`` (new digest),
+    ``extended`` (a new explicit commit of an approved digest) or ``unchanged`` (already granted; a live approval of
+    an approved digest pins nothing new). A grant never replaces another; the persisted grant is ``record`` when
+    appended, else the existing grant it duplicates (the pinned commit, or `select_grant` of a live approval)."""
+    same = [g for g in grants if g["digest"] == record["digest"]]
+    pinned = [g for g in same if g.get("commit") == record["commit"]] if record.get("commit") is not None else same
+    if pinned:
+        return "unchanged", grants, pinned[-1]
+    return ("extended" if same else "added"), [*grants, record], record
+
+
 NOT_A_REGISTERED_WORKTREE = "not a Worktree of a registered Repository"
 # ``(registered entry, checkout realpath, its common-dir realpath, realpaths its `git worktree list` names)``
 OwnerCandidate = tuple[dict[str, Any], str, str, Collection[str]]
@@ -450,31 +508,51 @@ def approval_store_lock() -> Iterator[None]:
             os.close(fd)  # closing the only descriptor releases the flock
 
 
-def _load_store(*, strict: bool) -> dict[str, Any]:
-    """The ``approvals`` mapping; a missing store is empty. A corrupt store reads as empty (nothing approved), and
-    ``strict`` (writers) refuses it instead of silently overwriting it."""
+def _load_store(*, strict: bool, raise_unreadable: bool = False) -> dict[str, Any]:
+    """The raw ``approvals`` mapping; a missing store is empty. A corrupt or unsupported store reads as empty (nothing
+    approved), and ``strict`` (writers) refuses it instead of silently overwriting it; ``raise_unreadable`` re-raises
+    an access `OSError` (a projection reports the store unavailable)."""
     path = approvals_store_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, ValueError, RecursionError) as exc:
+        if raise_unreadable and isinstance(exc, OSError):
+            raise
         if strict:
             raise ValueError(f"{APPROVALS_FILE} is unreadable or corrupt ({type(exc).__name__}); fix or remove it "
                              "and re-approve") from exc
         return {}
-    approvals = data.get("approvals") if isinstance(data, dict) else None
-    if isinstance(approvals, dict):
+    # An absent store_version is a v1 store; an explicit null is unsupported, never read as absent.
+    version = data.get("store_version", 1) if isinstance(data, dict) else 1
+    if not (type(version) is int and 1 <= version <= STORE_VERSION):
+        if strict:
+            raise ValueError(f"{APPROVALS_FILE} has an unsupported store_version; nothing was written")
+        return {}
+    approvals: Any = data.get("approvals") if isinstance(data, dict) else None
+    problem = _container_problem(data, approvals)
+    if problem is None:
         return dict(approvals)
     if strict:
-        raise ValueError(f"{APPROVALS_FILE} has no approvals object; fix or remove it and re-approve")
+        raise ValueError(f"{APPROVALS_FILE} {problem}")
     return {}
+
+
+def _container_problem(data: Any, approvals: Any) -> Optional[str]:
+    """Why a supported-version store's ``approvals`` cannot be read, else None: it must be an object, and an explicitly
+    v1 store holds only singleton records (a v2 ``grants`` container contradicts its tag)."""
+    if not isinstance(approvals, dict):
+        return "has no approvals object; fix or remove it and re-approve"
+    if data.get("store_version") == 1 and any(isinstance(e, dict) and "grants" in e for e in approvals.values()):
+        return "is a v1 store holding v2 grants; nothing was written"
+    return None
 
 
 def _write_store(approvals: dict[str, Any]) -> None:
     path = approvals_store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"schema_version": APPROVAL_SCHEMA_VERSION, "approvals": approvals}, indent=2,
+    payload = json.dumps({"store_version": STORE_VERSION, "approvals": approvals}, indent=2,
                          sort_keys=True) + "\n"
     fd, tmp = tempfile.mkstemp(prefix=f".{APPROVALS_FILE}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -489,10 +567,23 @@ def _write_store(approvals: dict[str, Any]) -> None:
         raise
 
 
-def load_approval_record(approval_key: str) -> Optional[dict[str, Any]]:
-    """The active approval of ``approval_key`` (read-only; None when absent or the store is unreadable)."""
-    record = _load_store(strict=False).get(approval_key)
-    return dict(record) if isinstance(record, dict) else None
+def load_approval_grants(approval_key: str) -> list[dict[str, Any]]:
+    """Every valid grant of ``approval_key`` in grant order (read-only; ``[]`` when absent, malformed or the store is
+    unreadable)."""
+    approvals = _load_store(strict=False)
+    return (entry_grants(approvals[approval_key]) if approval_key in approvals else None) or []
+
+
+def load_approval_record(approval_key: str, digest: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """`select_grant` of ``approval_key`` for ``digest`` (read-only; None when nothing valid is granted)."""
+    return select_grant(load_approval_grants(approval_key), digest)
+
+
+def load_approval_snapshot() -> dict[str, list[dict[str, Any]]]:
+    """Every key's valid grants from one store read (read-only): a missing or corrupt store is empty and a malformed
+    key has none; an inaccessible store raises `OSError`."""
+    return {str(key): entry_grants(entry) or [] for key, entry in _load_store(strict=False,
+                                                                            raise_unreadable=True).items()}
 
 
 def _registered(spec: str) -> Optional[dict[str, Any]]:
@@ -670,20 +761,37 @@ def _validate_approve_args(actor: Any, revoke: bool, ref: Any, expected_digest: 
     if in_worker_context():
         raise HarnessOwnerOnlyError(OWNER_ONLY_ERROR)
     if revoke and (ref is not None or expected_digest is not None):
-        raise ValueError("revoke clears the active approval; it takes no ref or expected_digest")
+        raise ValueError("revoke clears every approval of the Repository; it takes no ref or expected_digest")
     if expected_digest is not None and not (isinstance(expected_digest, str) and _DIGEST_RE.match(expected_digest)):
         raise ValueError("expected_digest must be a 64-character lowercase hex SHA-256 digest")
 
 
-def _store_approval(approval_key: str, record: Optional[dict[str, Any]]) -> Optional[str]:
-    """Replace (or, with ``record`` None, clear) the single active approval; returns the previous digest."""
-    with approval_store_lock():
+def _store_approval(approval_key: str, record: Optional[dict[str, Any]], *, dry_run: bool = False) -> dict[str, Any]:
+    """Under the store lock, merge ``record`` into the latest grants of ``approval_key`` (`plan_grant`) or, with
+    ``record`` None, clear all of them; only that key is written, and only when it changes. Returns
+    ``{approval_change, previous_digest, approved_digests, revoked_digests}`` plus, for a grant, the persisted grant's
+    ``approved_at``; a malformed (or explicit ``null``) key is refused. ``dry_run`` plans the same change from a
+    lock-free read (the store is replaced atomically) and writes nothing, not even the lock file."""
+    with contextlib.nullcontext() if dry_run else approval_store_lock():
         approvals = _load_store(strict=True)
-        previous = approvals.pop(approval_key, None)
-        if record is not None:
-            approvals[approval_key] = record
-        _write_store(approvals)
-    return previous.get("digest") if isinstance(previous, dict) else None
+        grants = entry_grants(approvals[approval_key]) if approval_key in approvals else []
+        if grants is None:
+            raise ValueError(f"{APPROVALS_FILE} holds a corrupt or unsupported approval for {approval_key}; fix or "
+                             "remove it and re-approve (nothing was written)")
+        result: list[dict[str, Any]] = []
+        provenance: dict[str, Any] = {}
+        if record is None:
+            change = "revoked" if grants else "unchanged"
+            approvals.pop(approval_key, None)
+        else:
+            change, result, persisted = plan_grant(grants, record)
+            approvals[approval_key] = {"grants": result}
+            provenance = {"approved_at": persisted.get("approved_at")}
+        if change != "unchanged" and not dry_run:
+            _write_store(approvals)
+    return {"approval_change": change, "previous_digest": grants[-1]["digest"] if grants else None,
+            "approved_digests": grant_digests(result),
+            "revoked_digests": grant_digests(grants) if record is None else [], **provenance}
 
 
 def _refuse_linked_worktree(repo_spec: Any, path: Path, key: str) -> None:
@@ -696,19 +804,27 @@ def _refuse_linked_worktree(repo_spec: Any, path: Path, key: str) -> None:
 
 
 def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool = False,
-                    expected_digest: Optional[str] = None, actor: str = "cli") -> dict[str, Any]:
-    """Owner-only: approve the exact auto-executed `.factonio/` command set (the live checkout, or ``ref`` read via
-    `git show`) as the Repository's single active digest, or ``revoke`` it. Every actor (``cli`` and the Dashboard's
+                    expected_digest: Optional[str] = None, actor: str = "cli", dry_run: bool = False) -> dict[str, Any]:
+    """Owner-only: grant the exact auto-executed `.factonio/` command set (the live checkout, or ``ref`` read via
+    `git show` and pinned to its commit) alongside the Repository's other grants, or ``revoke`` all of them. Every actor (``cli`` and the Dashboard's
     ``human``) is refused inside the factonio worker profile or a Kanban worker run; ``expected_digest`` (Dashboard) must equal the digest being
-    approved, else nothing is written (``refused``)."""
+    approved, else nothing is written (``refused``). ``dry_run`` returns the same result plus ``dry_run: True`` and
+    writes nothing (the owner-only refusal still applies); with ``ref`` it is refused before anything is resolved or
+    read, since reading a committed ref can fetch objects (a partial clone's promisor) on any Git version."""
+    if not isinstance(dry_run, bool):
+        raise ValueError("dry_run must be a boolean")
     _validate_approve_args(actor, revoke, ref, expected_digest)
+    if dry_run and ref is not None:
+        raise HarnessApprovalError("a preview of a committed ref (approve --ref --dry-run) is not supported because "
+                                   "reading it can fetch objects into the clone; preview the checkout with `approve --dry-run` (no --ref), "
+                                   "or run a real `approve --ref` (nothing was read, fetched or written)")
     path, key, label = _resolve_target(repo_spec)
     _refuse_linked_worktree(repo_spec, path, key)
-    base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor}
+    base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor,
+            **({"dry_run": True} if dry_run else {})}
     if revoke:
-        previous = _store_approval(key, None)
         return {**base, "ok": True, "approved": False, "revoked": True, "approved_digest": None,
-                "previous_digest": previous}
+                **_store_approval(key, None, dry_run=dry_run)}
     manifest, md, commit = read_harness_at_ref(path, ref) if ref is not None else (*read_live_harness(path), None)
     if manifest is None and md is None:
         raise ValueError(f"No {_VERIFY_MD_REL} or {_HARNESS_JSON_REL} to approve"
@@ -720,17 +836,18 @@ def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
                 "error": "expected_digest does not match the harness commands; review the current list and retry"}
     record = {"digest": digest, "commands": commands, "approved_at": _now_iso(), "actor": actor, "ref": ref,
               "commit": commit}
-    previous = _store_approval(key, record)
-    return {**out, "ok": True, "approved": True, "revoked": False, "approved_digest": digest,
-            "previous_digest": previous, "approved_at": record["approved_at"]}
+    change = _store_approval(key, record, dry_run=dry_run)
+    return {**out, "ok": True, "approved": True, "revoked": False, "approved_digest": digest, **change}
 
 
 def get_harness_approval_status(repo_spec: str) -> dict[str, Any]:
-    """Read-only: the live digest and command list vs the active approved digest (nothing is written or run)."""
+    """Read-only: the live digest and command list vs the grant of that digest (else the latest grant, for
+    comparison) and every approved digest (nothing is written or run)."""
     path, key, label = _resolve_target(repo_spec)
     manifest, md = read_live_harness(path)
     digest, commands = compute_harness_command_digest(manifest, md)
-    record = load_approval_record(key) or {}
+    grants = load_approval_grants(key)
+    record = select_grant(grants, digest) or {}
     approved, reason = evaluate_approval_match(digest, record)
     return {
         "ok": True, "repo": label, "repo_path": str(path), "approval_key": key,
@@ -738,6 +855,7 @@ def get_harness_approval_status(repo_spec: str) -> dict[str, Any]:
         "approved": approved, "reason": reason, "approved_digest": record.get("digest"),
         "approved_commands": record.get("commands"), "approved_at": record.get("approved_at"),
         "approved_by": record.get("actor"), "approved_ref": record.get("ref"),
+        "approved_digests": grant_digests(grants),
     }
 
 
@@ -761,7 +879,7 @@ def require_harness_approved(
     setup_steps: Any = None, cache_env: Any = None, runtime: Any = None, dep_cache: Any = None,
 ) -> dict[str, Any]:
     """Fail-closed approval verdict before any repository command runs: the live digest of ``manifest`` /
-    ``verify_md_text`` (default: the checkout's `.factonio/` files) must equal the active approval of
+    ``verify_md_text`` (default: the checkout's `.factonio/` files) must be granted under
     ``approval_key`` (default `resolve_approval_key(repo_path)`), and every command about to run must be in the
     approved set. ``snapshot`` is the exact ``(manifest, verify_md_text)`` a caller already discovered: the digest
     is then computed from it (``None`` halves included) and `.factonio/` is never re-read, so the approved plan is
@@ -779,7 +897,7 @@ def require_harness_approved(
     elif manifest is None and verify_md_text is None:
         manifest, verify_md_text = read_live_harness(repo_path)
     digest, _ = compute_harness_command_digest(manifest, verify_md_text)
-    record = load_approval_record(key) or {}
+    record = load_approval_record(key, digest) or {}
     if required is not None:
         required = [*required, *active_runtime_entries(manifest, runtime)]
     approved, reason = evaluate_approval_match(digest, record, required_commands=required, hooks=hooks)

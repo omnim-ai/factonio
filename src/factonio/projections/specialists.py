@@ -36,7 +36,7 @@ from ..repos.specialist_gate import (
 )
 from . import actions
 from .served import served_text
-from .workstream_actions import WorkstreamFacts, retry_reason, retry_round, unit_policy
+from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
 from .workstream_units import lifecycle_unit, safe_card_id
 
 TEXT_MAX = 2000
@@ -195,17 +195,30 @@ def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], ro
             "actions": [] if read_only else review_actions(review, decided, slug=slug, retry_reason=retry_reason)}
 
 
-def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dict[str, Any]]:
+def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retirements = NO_RETIREMENTS
+                ) -> Optional[dict[str, Any]]:
     """The served ``specialist_review`` of one Unit row of `workstreams.project_view` (``None`` when nothing applies),
-    its countersign pinned to the registered slug of the Change's Repository and disabled while a Build retry
-    runs."""
+    its countersign pinned to the registered slug of the Change's Repository, disabled while a Build retry runs
+    (also a newer one of the same Unit in any group: ``retired``, `workstream_actions.Retirements`) and withdrawn
+    once a Build newer than its roster round superseded it."""
     decided = facts.specialist_reviews.get(str(unit["key"]))
     if decided is None:
         return None
-    retry = retry_round(unit["cards"])
+    retry, key = retry_round(unit["cards"]), str(unit["key"])
     slug = unit_policy({"repo": decided["repo"]}, facts)[2] if str(decided["repo"]).strip() else None
-    return review_view(decided, slug=slug, roots=facts.host_roots,
-                       retry_reason=retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None)
+    done, reason = (True, retry_reason(retry, facts.meta.get("max_retries"))) if retry is not None else \
+        retired.retirement(key, retired.round_start(_roster_cards(decided.get("review"))),
+                           facts.meta.get("max_retries"))
+    view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=reason)
+    if view is not None and reason is None and done:
+        view["actions"] = [a for a in view["actions"] if a["kind"] != "countersign_specialists"]
+    return view
+
+
+def _roster_cards(review: Any) -> set[str]:
+    """Ids of the specialist Cards the review's governing roster round started."""
+    rows = review.get("reviewers") if isinstance(review, Mapping) else None
+    return {str(r["card_id"]) for r in rows or () if isinstance(r, Mapping) and r.get("card_id")}
 
 
 # --- Unit reviews (thin shell) -------------------------------------------------------------------------------------

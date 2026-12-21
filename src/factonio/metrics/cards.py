@@ -43,13 +43,12 @@ from ..verification.panel import (
     parse_arena_tag,
     parse_json_dict,
     parse_panel_tag,
-    parse_unit_slug,
     summarize_unit_retries,
     text_or_none,
 )
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
 from .card_memo import (CardMemo, decode_run_metadata, decoded_metadata, header_once, known_cards, remember_cards,
-                        targets_once, with_units, workstream_mode_once)
+                        header_stamps, targets_once, with_units, workstream_mode_once)
 from .card_summaries import WorkstreamKeys, enrich_with_summaries, latest_run_starts
 from .workstream_summary import (
     barrier_str,
@@ -844,7 +843,7 @@ def _thread_card(
         "local_target": local_target,
         "runs": len(runs),
         "retries": max(0, len(runs) - 1),
-        "unit": parse_unit_slug(header),
+        **header_stamps(header),
         "elapsed_seconds": elapsed,
         "created_at": created,
         "completed_at": completed,

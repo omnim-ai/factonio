@@ -973,9 +973,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
         self.assertIn("schema_version 4", md)
         self.assertNotIn("(`invariant`,", md)
         self.assertIn("| `cli-readonly` | Read-only CLI queries (read-only) |", md)
-        drive = "\n".join(manifest["phases"]["drive"])
-        for needle in ("env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src", "python3 -m unittest discover -s tests"):
-            self.assertIn(needle, drive)
+        self.assertEqual(manifest["phases"]["drive"][0], "PYTHONPATH=src python3 -m unittest discover -s tests -v")
 
         info = discover_harness(PLUGIN_ROOT)
         self.assertEqual(info["mode"], "full")

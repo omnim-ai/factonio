@@ -371,6 +371,21 @@ def split_conclusions(gate: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     return gate.get(CHECK_CONCLUSIONS), {k: v for k, v in gate.items() if k != CHECK_CONCLUSIONS}
 
 
+_UNSET: Any = object()
+
+
+def head_repository(full_repo: str, cross: Any, attested: Any = _UNSET) -> dict[str, Any]:
+    """The gate's ``is_cross_repository`` (``None``: unknown) and ``head_repository``: the repository the forge names
+    for the Change's head (GitHub ``headRepository.nameWithOwner``), else ``full_repo`` itself when the forge names
+    none but attests the head is in it (not cross-repository), else ``None`` (unknown)."""
+    cross = cross if isinstance(cross, bool) else None
+    if attested is _UNSET or attested is None:
+        named: Any = full_repo if cross is False else None
+    else:
+        named = attested.get("nameWithOwner") if isinstance(attested, dict) else None
+    return {"is_cross_repository": cross, "head_repository": named if isinstance(named, str) and named else None}
+
+
 def _public(gate: dict[str, Any], raw_conclusions: bool) -> dict[str, Any]:
     """``gate`` without the internal `CHECK_CONCLUSIONS` key unless a land path asked for it."""
     return gate if raw_conclusions else split_conclusions(gate)[1]
@@ -515,6 +530,7 @@ def _inspect_forge_gate(
         "ok": True, "forge": forge, "repo": full_repo, "change_id": state.change_id,
         "pr_number": state.change_id if isinstance(state.change_id, int) else None, "url": state.url, "title": None,
         "state": state_u, "is_draft": state.draft, "head_branch": state.head_branch, "head_sha": state.head_sha,
+        **head_repository(full_repo, state.is_cross_repository),
         "base_branch": state.base_branch, "mergeable": _FORGE_MERGEABLE[state.mergeable], "merge_state_status": None,
         "checks": {"passed": [c.name for c in state.checks if c.status in ("pass", "skipped")],
                    "failed": [c.name for c in state.checks if c.status == "fail"],
@@ -670,6 +686,7 @@ def _inspect_pr_gate(
         "state": state,
         "is_draft": is_draft,
         "head_branch": data.get("headRefName"),
+        **head_repository(full_repo, data.get("isCrossRepository"), data.get("headRepository", _UNSET)),
         "head_sha": head_sha,
         "base_branch": base_branch,
         "mergeable": raw_mergeable,

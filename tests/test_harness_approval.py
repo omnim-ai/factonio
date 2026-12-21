@@ -20,8 +20,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
-    _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_test_repo, as_v2_manifest, fake_env_runner,
-    harness_cli,
+    _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_cli_json, approve_test_repo, as_v2_manifest,
+    fake_env_runner, harness_cli,
 )
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -74,6 +74,50 @@ def _markers(marker_dir: Path) -> list[str]:
 
 def _store_path(home: Path) -> Path:
     return home / "plugin-data" / "factonio" / "harness_approvals.json"
+
+
+def _home_files(home: Path, repo: Path) -> dict[str, bytes]:
+    """Every file under the Hermes home outside the checkout (approvals store, its lock, trail.db and its WAL, ...);
+    take it after `_trail_rows`, whose first read creates the WAL files."""
+    return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*"))
+            if p.is_file() and repo not in p.parents}
+
+
+def _trail_rows() -> list[dict[str, Any]]:
+    from factonio import trail
+
+    return list(trail.query_decisions(limit=500))
+
+
+@contextlib.contextmanager
+def _writes_nothing(test: unittest.TestCase, home: Path, repo: Path) -> Any:
+    """Fails unless the block leaves every Hermes-home file (approvals store, lock, Trail) and the Trail unchanged."""
+    rows = _trail_rows()
+    before = _home_files(home, repo)
+    yield
+    test.assertEqual(_home_files(home, repo), before, "wrote under the Hermes home")
+    test.assertEqual(_trail_rows(), rows, "wrote a Trail row")
+
+
+def _refused_cli(test: unittest.TestCase, *argv: str) -> str:
+    """``hermes factonio *argv --json`` exits 1; its error text."""
+    code, out, _ = harness_cli()(*argv, "--json")
+    test.assertEqual(code, 1, out)
+    return str(json.loads(out)["error"])
+
+
+def _git_objects(repo: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(repo)): p.read_bytes() for p in sorted((repo / ".git" / "objects").rglob("*"))
+            if p.is_file()}
+
+
+def _blob_filtered_clone(home: Path, origin: Path) -> Path:
+    """A ``--filter=blob:none`` clone of ``origin``: HEAD's blobs are checked out, older revisions' are promised."""
+    _git(origin, "config", "uploadpack.allowFilter", "true")
+    _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+    clone = home / f"{origin.name}-partial"
+    _git(home, "clone", "-q", "--filter=blob:none", origin.as_uri(), str(clone))
+    return clone
 
 
 def _register(repo: Path) -> None:
@@ -461,7 +505,7 @@ class TestApprovalStore(unittest.TestCase):
             key = f"path:{repo.resolve()}"
             store = json.loads(_store_path(home).read_text(encoding="utf-8"))
             self.assertEqual(list(store["approvals"]), [key])
-            self.assertEqual(store["approvals"][key]["digest"], first["digest"])
+            self.assertEqual([g["digest"] for g in store["approvals"][key]["grants"]], [first["digest"]])
             self.assertEqual(_git(repo, "status", "--porcelain", "--untracked-files=all"), "")
             _write(repo, "svc/new.py", "x = 1\n")
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
@@ -472,6 +516,7 @@ class TestApprovalStore(unittest.TestCase):
             again = approve_harness(str(repo))
             self.assertEqual(again["previous_digest"], first["digest"])
             self.assertEqual(len(json.loads(_store_path(home).read_text(encoding="utf-8"))["approvals"]), 1)
+            self.assertEqual(again["approved_digests"], sorted([first["digest"], again["digest"]]))
             self.assertTrue(get_harness_approval_status(str(repo))["approved"])
             revoked = approve_harness(str(repo), revoke=True)
             self.assertEqual((revoked["revoked"], revoked["previous_digest"], revoked["approved_digest"]),
@@ -499,11 +544,14 @@ class TestApprovalStore(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             for env in ({"HERMES_KANBAN_TASK": "t_1"}, {"HERMES_PROFILE": "factonio"}):
-                for kw in ({}, {"actor": "human"}, {"actor": "human", "revoke": True}):
+                for kw in ({}, {"actor": "human"}, {"actor": "human", "revoke": True}, {"dry_run": True},
+                           {"dry_run": True, "revoke": True}):
                     with self.subTest(env=env, kw=kw), mock.patch.dict(os.environ, env), \
                             self.assertRaises(HarnessApprovalError) as ctx:
                         approve_harness(str(repo), **kw)
                     self.assertIn("owner-only", str(ctx.exception))
+            with self.assertRaises(ValueError):
+                approve_harness(str(repo), dry_run="yes")  # type: ignore[arg-type]  # a non-bool is refused
             self.assertFalse(_store_path(home).exists())
             self.assertTrue(approve_harness(str(repo), actor="human")["approved"])  # owner Dashboard session
 
@@ -1445,6 +1493,195 @@ class TestGapWaiverApproval(unittest.TestCase):
             code, out, _ = run("harness", "check", str(repo), "--run-doctor", "--run-hooks", "--json")
             self.assertEqual(code, 0, out)
             self.assertEqual(_markers(marks), ["doctor", "hook"])
+
+
+class TestApproveDryRunWritesNothing(unittest.TestCase):
+    def assert_dry_run_unwritten(self, home: Path, repo: Path, *args: str) -> dict[str, Any]:
+        with _writes_nothing(self, home, repo):
+            res = approve_cli_json(self, str(repo), *args, "--dry-run")
+        self.assertIs(res["dry_run"], True)
+        self.assertEqual(_git(repo, "status", "--porcelain", "--untracked-files=all"), "")
+        return res
+
+    def test_new_and_already_approved_digests_and_revoke_are_byte_identical(self):
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            store = _store_path(home)
+            fresh = self.assert_dry_run_unwritten(home, repo)
+            self.assertFalse(store.exists())
+            real = approve_cli_json(self, str(repo))
+            self.assertEqual({k: v for k, v in fresh.items() if k not in ("dry_run", "approved_at")},
+                             {k: v for k, v in real.items() if k != "approved_at"}, "same result shape")
+            self.assertEqual(real["approval_change"], "added")
+            before = store.read_bytes()
+
+            unchanged = self.assert_dry_run_unwritten(home, repo)
+            self.assertEqual(unchanged["approval_change"], "unchanged")
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            manifest["phases"]["doctor"].append("true")
+            _write(repo, ".factonio/harness.json", json.dumps(manifest))
+            _git(repo, "commit", "-qam", "edit doctor")
+            edited = self.assert_dry_run_unwritten(home, repo)
+            self.assertEqual((edited["approval_change"], edited["previous_digest"]), ("added", real["digest"]))
+            self.assertEqual(store.read_bytes(), before)
+
+            revoked = self.assert_dry_run_unwritten(home, repo, "--revoke")
+            self.assertEqual((revoked["revoked"], revoked["approval_change"], revoked["revoked_digests"]),
+                             (True, "revoked", [real["digest"]]))
+            self.assertEqual(store.read_bytes(), before)
+            self.assertEqual(approve_cli_json(self, str(repo), "--revoke")["approval_change"], "revoked")
+            self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["approvals"], {})
+            after = store.read_bytes()
+            self.assertEqual(self.assert_dry_run_unwritten(home, repo, "--revoke")["approval_change"], "unchanged")
+            self.assertEqual(store.read_bytes(), after)
+
+    def test_text_output_names_the_dry_run(self):
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            code, out, err = harness_cli()("harness", "approve", str(repo), "--dry-run")
+            self.assertEqual(code, 0, out + err)
+            self.assertTrue(out.startswith("DRY RUN: nothing was written"), out)
+            self.assertFalse(_store_path(home).exists())
+
+
+class TestActionsWithoutDryRunRefuseIt(unittest.TestCase):
+    def test_cli_refuses_dry_run_where_it_cannot_be_honored(self):
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            head = _git(repo, "rev-parse", "HEAD")
+            with _writes_nothing(self, home, repo):
+                for argv in (["audit"], ["check"], ["setup"], ["run-mechanical-checks"],
+                             ["approve", "--accept-journey-loosening", "--ref", head, "--base", head, "--why", "x"]):
+                    with self.subTest(argv=argv):
+                        self.assertIn("no dry run", _refused_cli(self, "harness", argv[0], str(repo), *argv[1:],
+                                                                  "--dry-run"))
+            self.assertEqual(sorted(p.name for p in (home / "m").iterdir()), [])
+
+    def test_bootstrap_verify_tool_refuses_dry_run_outside_init_and_migrate(self):
+        from factonio.entrypoints.agent_tools import _tool_bootstrap_verify
+
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            rows = _trail_rows()
+            for action in ("audit", "check", "show"):
+                with self.subTest(action=action), self.assertRaises(ValueError) as ctx:
+                    _tool_bootstrap_verify({"action": action, "repo": str(repo), "dry_run": True})
+                self.assertIn("no dry run", str(ctx.exception))
+            self.assertEqual(_trail_rows(), rows)
+            self.assertTrue(_tool_bootstrap_verify({"action": "init", "repo": str(repo), "force": True,
+                                                    "dry_run": True})["dry_run"])
+
+    def test_init_prove_dry_run_is_refused_before_any_approved_hook_runs_in_the_checkout(self):
+        from factonio.entrypoints.agent_tools import _tool_bootstrap_verify
+        from factonio.harness import approve_harness, bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            hooks = [{"name": "report", "kind": "custom", "command": "touch report.txt"}]
+            self.assertTrue(bootstrap_verify_harness(str(repo), hooks=hooks)["written"])
+            _commit_all(repo, "harness")
+            approve_harness(str(repo))  # an approved hook that writes into the checkout when the proof runs it
+            files = {str(p.relative_to(repo)): p.read_bytes() for p in sorted(repo.rglob("*")) if p.is_file()}
+            with _writes_nothing(self, home, repo):
+                self.assertIn("has no dry run", _refused_cli(self, "harness", "init", str(repo), "--force", "--prove",
+                                                             "--dry-run"))
+                with self.assertRaisesRegex(ValueError, "refuses prove=true with dry_run=true"):
+                    _tool_bootstrap_verify({"action": "init", "repo": str(repo), "force": True, "prove": True,
+                                            "dry_run": True})
+            self.assertEqual({str(p.relative_to(repo)): p.read_bytes() for p in sorted(repo.rglob("*"))
+                              if p.is_file()}, files, "the checkout is byte-identical")
+
+
+class TestApproveRefDryRunRefused(unittest.TestCase):
+    """`approve --ref --dry-run` (also with `--revoke`) is refused in every clone before any Git call: reading a
+    committed ref can lazily fetch objects; a real `approve --ref` reads the ref exactly as before."""
+
+    def _origin_and_clone(self, home: Path, rel: str = ".factonio/harness.json") -> tuple[Path, Path]:
+        origin = _harness_repo(home, home / "m")
+        if rel.endswith(".json"):
+            manifest = json.loads((origin / rel).read_text(encoding="utf-8"))
+            manifest["phases"]["doctor"].append("true")
+            _write(origin, rel, json.dumps(manifest))
+        else:  # prose only: the manifest's hooks and Doctor make verify.md immaterial to the digest
+            _write(origin, rel, (origin / rel).read_text(encoding="utf-8") + "\nMore prose.\n")
+        _git(origin, "commit", "-qam", f"edit {rel}")
+        return origin, _blob_filtered_clone(home, origin)
+
+    @staticmethod
+    def _digest_at(repo: Path, ref: str) -> str:
+        from factonio.harness import compute_harness_command_digest, read_harness_at_ref
+
+        manifest, md, _ = read_harness_at_ref(repo, ref)
+        return compute_harness_command_digest(manifest, md)[0]
+
+    def test_ref_dry_run_refuses_in_every_clone_before_any_fetch_or_write(self):
+        with isolated_hermes_home() as home:
+            origin, partial = self._origin_and_clone(home)
+            full = home / "full"
+            _git(home, "clone", "-q", origin.as_uri(), str(full))
+            unset = home / "unset"
+            _git(home, "clone", "-q", "--filter=blob:none", origin.as_uri(), str(unset))
+            _git(unset, "config", "--unset", "remote.origin.promisor")
+            empty = home / "empty.gitconfig"
+            empty.write_text("", encoding="utf-8")
+            for name, clone, env in (("full", full, {}), ("blob-filtered", partial, {}), ("promisor-unset", unset, {}),
+                                     ("inherited-GIT_CONFIG", partial, {"GIT_CONFIG": str(empty)})):
+                for extra in ((), ("--revoke",)):
+                    with self.subTest(clone=name, extra=extra), mock.patch.dict(os.environ, env):
+                        objects = _git_objects(clone)
+                        with _writes_nothing(self, home, clone):
+                            error = _refused_cli(self, "harness", "approve", str(clone), *extra, "--ref", "HEAD~1",
+                                                 "--dry-run")
+                        self.assertEqual(_git_objects(clone), objects, "a dry run wrote into .git/objects")
+                        if not extra:
+                            self.assertIn("preview of a committed ref", error)
+                            self.assertIn("can fetch objects", error)
+                            self.assertIn("`approve --dry-run` (no --ref)", error)
+                            self.assertIn("real `approve --ref`", error)
+            self.assertFalse(_store_path(home).exists())
+            self.assertIs(approve_cli_json(self, str(partial), "--dry-run")["dry_run"], True)  # no --ref: as before
+            self.assertIs(approve_cli_json(self, str(partial), "--revoke", "--dry-run")["dry_run"], True)
+            self.assertFalse(_store_path(home).exists())
+            real = approve_cli_json(self, str(partial), "--ref", "HEAD~1")  # a real approve may lazy-fetch, as on main
+            self.assertEqual((real["approval_change"], real["digest"]), ("added", self._digest_at(origin, "HEAD~1")))
+
+    def test_python_api_refuses_before_resolving_the_repository(self):
+        from factonio.harness import HarnessApprovalError, approve_harness
+
+        with isolated_hermes_home() as home, \
+                mock.patch("factonio.harness.approval._resolve_target", side_effect=AssertionError("resolved")), \
+                mock.patch("factonio.harness.approval.run_git_ro", side_effect=AssertionError("ran git")):
+            with self.assertRaisesRegex(HarnessApprovalError, "preview of a committed ref"):
+                approve_harness(str(home / "nowhere"), ref="HEAD", dry_run=True)
+            self.assertFalse(_store_path(home).exists())
+
+    def test_real_ref_approve_offline_grants_without_an_immaterial_missing_verify_md(self):
+        with isolated_hermes_home() as home:
+            origin, clone = self._origin_and_clone(home, ".factonio/verify.md")
+            _git(clone, "remote", "set-url", "origin", (home / "gone").as_uri())  # fetch unavailable
+            real = approve_cli_json(self, str(clone), "--ref", "HEAD~1")
+            self.assertEqual((real["approval_change"], real["digest"]), ("added", self._digest_at(origin, "HEAD~1")))
+
+
+class TestRealRefApproveFromNestedPath(unittest.TestCase):
+    """A real `approve --ref` from a nested directory reads the Repository root's committed `.factonio/`."""
+
+    def test_nested_path_grants_the_root_harness(self):
+        from factonio.harness import compute_harness_command_digest
+
+        for nested_harness in (True, False):
+            with self.subTest(nested_harness=nested_harness), isolated_hermes_home() as home:
+                repo = _harness_repo(home, home / "m")
+                root = repo / ".factonio"
+                want = compute_harness_command_digest(json.loads((root / "harness.json").read_text(encoding="utf-8")),
+                                                      (root / "verify.md").read_text(encoding="utf-8"))[0]
+                _write(repo, "app/README.md", "app\n")
+                if nested_harness:
+                    _write(repo, "app/.factonio/harness.json", json.dumps({"schema_version": 2, "phases": {
+                        "doctor": ["echo nested"]}}))
+                _commit_all(repo, "app")
+                real = approve_cli_json(self, str(repo / "app"), "--ref", "HEAD")
+                self.assertEqual((real["approved"], real["digest"]), (True, want))
 
 
 class TestJourneyLooseningAcceptanceCli(unittest.TestCase):

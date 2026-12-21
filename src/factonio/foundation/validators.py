@@ -324,6 +324,14 @@ def validate_full_sha(value: Any, field: str = "expected_head_sha") -> str:
     return sha
 
 
+def full_sha_or_none(value: Any) -> Optional[str]:
+    """``value`` as one full commit id (`validate_full_sha`), else ``None`` (never coerced)."""
+    try:
+        return validate_full_sha(value)
+    except ValueError:
+        return None
+
+
 def validate_pr_number(value: Any, field: str = "pr_number") -> int:
     if isinstance(value, bool):
         raise ValueError(f"{field} must be a positive integer; got {_safe_repr(value)}")

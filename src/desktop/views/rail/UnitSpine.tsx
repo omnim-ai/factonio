@@ -15,12 +15,14 @@ import { RETRY_KIND, RETRY_STAGE, gateHref, inspectorHref, specialistsHref } fro
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
+import { CiNote, LastChecked, STALE_GATE, ciDerived, gateHead, lastOf, useCiView } from '../../components/CiEvidence'
+import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { Cell, RunningGlyph, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
 import { Glyph } from '../../components/Glyph'
 import { GATE_SETTLED, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
-import type { ActionV2, CheckV2, InboxItemV2, RetryLimitDetailV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
+import type { ActionV2, CheckV2, InboxItemV2, MergeGateV2, RetryLimitDetailV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
 import { DashLink, NavLink } from './NavLink'
 import { RETRY_NAME, RetryDetail, RetryLive, RetryMark, retryView, servedRetryDetail } from './RetryStage'
 import { SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, hasNonGreen, specialistView } from './Specialists'
@@ -51,32 +53,35 @@ export const domId = (...parts: string[]) => ['fc2', ...parts.map(idPart)].join(
 export const Lane = ({ card, taxonomy }: { card: Parameters<typeof cardLane>[0]; taxonomy: Tax }) =>
   <LaneRow lane={cardLane(card)} taxonomy={taxonomy} check={false} model />
 
-function CheckList({ ctx, checks }: { ctx: PluginContext; checks: readonly CheckV2[] }) {
+/** CI rows of historical evidence (`last`) keep their word as `Last: …` beside a static ring, never a live glyph. */
+function CheckList({ ctx, checks, last = null }: { ctx: PluginContext; checks: readonly CheckV2[]; last?: CiView | null }) {
   if (checks.length === 0) return null
+  const old = last?.historical === true
   return <ul className="fc2-ck-list">
-    {checks.map(c => <li key={`${c.group}/${c.name}`} className="fc2-ck" data-state={c.state} data-name={c.name}>
-      <StateGlyph key="g" state={c.state} label={`${c.name} ${stageStateWord(c.state)}`} />
+    {checks.map(c => <li key={`${c.group}/${c.name}`} className="fc2-ck" data-state={old ? 'pending' : c.state} data-name={c.name}>
+      <StateGlyph key="g" state={old ? 'pending' : c.state} label={`${c.name} ${old ? lastOf(last, stateWord(c.state)) : stageStateWord(c.state)}`} />
       <code key="n" className="fc2-mono">{c.name}</code>
       <span key="x" className="fc2-ck-x">
         {c.status_text ? <span key="w" data-role="check-status">{c.status_text}</span> : null}
         {c.duration_seconds == null ? null : <span key="d">{fmtDur(c.duration_seconds)}</span>}
         {c.url ? <button key="u" type="button" className="fc2-link" data-action="open-run" onClick={() => openExternalUrl(ctx, c.url ?? '')}>{'Open the run'}</button> : null}
       </span>
+      {old ? <span key="l" className="fc2-ci-last">{lastOf(last, stateWord(c.state))}</span> : null}
     </li>)}
   </ul>
 }
 
 /** Up to three checks that are not green, then "and N more in the Inspector"; nothing when all are green. */
-function OpenChecks({ ctx, checks }: { ctx: PluginContext; checks: readonly CheckV2[] }) {
+function OpenChecks({ ctx, checks, last = null }: { ctx: PluginContext; checks: readonly CheckV2[]; last?: CiView | null }) {
   const open = notGreen(checks)
   if (open.length === 0) return null
   return [
-    <CheckList key="l" ctx={ctx} checks={open.slice(0, LIVE_MAX)} />,
+    <CheckList key="l" ctx={ctx} checks={open.slice(0, LIVE_MAX)} last={last} />,
     open.length > LIVE_MAX ? <p key="m" className="fc2-sp-more">{`and ${open.length - LIVE_MAX} more in the Inspector`}</p> : null,
   ]
 }
 
-interface StageProps { ctx: PluginContext; unit: UnitDetailV2; stage: StageV2; taxonomy: Tax }
+interface StageProps { ctx: PluginContext; unit: UnitDetailV2; stage: StageV2; taxonomy: Tax; ci: CiShownAt }
 
 function aiChips(unit: UnitDetailV2): string[] {
   const out = unit.panel === null ? [] : ['Panel']
@@ -111,9 +116,14 @@ function gateWord(unit: UnitDetailV2, s: StageV2, taxonomy: Tax, fallback: strin
 
 /** The stage's glyph and visible word from its served status (and, for `pending`, whether anything is served); the
  * Merge Gate's word is its served `merge_state` label. */
-function stateView(unit: UnitDetailV2, s: StageV2, taxonomy: Tax): StateView {
+function stateView(unit: UnitDetailV2, s: StageV2, taxonomy: Tax, ci: CiView | null): StateView {
   const name = (word: string) => [s.label, word.toLowerCase()].filter(Boolean).join(' ')
   const say = (fallback: string) => (s.stage === 'merge_gate' ? gateWord(unit, s, taxonomy, fallback) : fallback)
+  if (s.stage === 'merge_gate' && ci?.historical === true) {
+    // Historical CI: a static ring, never a running or verdict glyph; CI-derived status reads the CI word.
+    const word = ci.word !== null && ciDerived(unit) ? ci.word : say(stateWord(s.status))
+    return { glyph: <span className="fc2-spine-step" data-tone="muted" data-state="pending"><Glyph kind="ring" label={name(word)} /></span>, word, tone: 'hold' }
+  }
   if (s.status === 'pending') {
     const waiting = hasEvidence(unit, s.stage)
     const word = say(waiting ? 'Waiting' : 'Not started')
@@ -123,8 +133,10 @@ function stateView(unit: UnitDetailV2, s: StageV2, taxonomy: Tax): StateView {
   return { glyph: <StateGlyph state={s.status} label={name(word)} />, word, tone: s.status }
 }
 
-/** CI, Reviews, Branch: the served Merge Gate cells and their served words; an `info` cell (CI `Running`) spins. */
-function GateCells({ unit }: { unit: UnitDetailV2 }) {
+/** CI, Reviews, Branch: the served Merge Gate cells and their served words; an `info` cell (CI `Running`) spins. Of
+ * historical evidence: `Last: <word>`, no glyph. */
+function GateCells({ unit, ci }: { unit: UnitDetailV2; ci: CiView | null }) {
+  if (ci?.historical === true) return (unit.merge_gate?.cells ?? []).map(c => <Cell key={c.key} glyph={null} label={c.label} value={c.value ? lastOf(ci, c.value) : null} tone="muted" />)
   return (unit.merge_gate?.cells ?? []).map(c => <Cell key={c.key} glyph={c.state === 'info' ? <RunningGlyph /> : <ToneGlyph tone={c.state} />} label={c.label} value={c.value} tone={c.state} />)
 }
 
@@ -137,10 +149,10 @@ function AiRows({ unit, taxonomy, all }: { unit: UnitDetailV2; taxonomy: Tax; al
 
 /** What a stage shows without a click: its current rows (a panel: its line and undecided lanes), the checks that are
  * not green, or what a waiting AI Verification answers. */
-function StageLive({ ctx, unit, stage, taxonomy }: StageProps) {
+function StageLive({ ctx, unit, stage, taxonomy, ci }: StageProps) {
   if (stage.stage === 'build') return <BuildRows unit={unit} taxonomy={taxonomy} />
   if (stage.stage === 'ai_verification') return <AiRows unit={unit} taxonomy={taxonomy} all={false} />
-  if (stage.stage === 'merge_gate') return <OpenChecks ctx={ctx} checks={checksOf(unit, 'ci')} />
+  if (stage.stage === 'merge_gate') return <OpenChecks ctx={ctx} checks={checksOf(unit, 'ci')} last={ci.view} />
   return [<MechRows key="r" unit={unit} />, <OpenChecks key="c" ctx={ctx} checks={mechChecks(unit)} />]
 }
 
@@ -199,21 +211,30 @@ const msAgo = (ms: number | null) => (ms === null ? '—' : fmtAgo(new Date(ms).
 /** The not-green CI checks an open Merge Gate lists: all, or while its live strip shows the first three, the rest. */
 const detailChecks = (open: readonly CheckV2[], live: boolean) => (live ? open.slice(LIVE_MAX) : open)
 
-function GateDetail({ ctx, unit, live }: { ctx: PluginContext; unit: UnitDetailV2; live: boolean }) {
+/** Method, the (observed) head and, without served freshness, its relative `Checked` time. */
+function GateFacts({ gate, ci }: { gate: MergeGateV2; ci: CiView | null }) {
+  const head = gateHead(gate, ci)
+  return <p className="fc2-facts">
+    <span key="m">{gate.method ?? 'No method'}</span>
+    {head ? <span key="h">{ci?.historical === true ? 'Observed head ' : 'Head '}<code className="fc2-mono">{shortSha(head)}</code></span> : null}
+    {gate.snapshot_ms === null || ci !== null ? null : <span key="c">{`Checked ${msAgo(gate.snapshot_ms)}`}</span>}
+  </p>
+}
+
+function GateDetail({ ctx, unit, live, ci }: { ctx: PluginContext; unit: UnitDetailV2; live: boolean; ci: CiShownAt }) {
   const g = unit.merge_gate
-  if (g === null) return [<More key="n">{gateIdle(unit)}</More>, <StageActions key="a" ctx={ctx} unit={unit} stage="merge_gate" />]
-  const ci = checksOf(unit, 'ci')
-  const open = notGreen(ci)
+  const v = ci.view
+  const lead = [<CiNote key="ci" view={v} />, <LastChecked key="t" view={v} nowMs={ci.nowMs} />]
+  if (g === null) return [...lead, <More key="n">{gateIdle(unit)}</More>, <StageActions key="a" ctx={ctx} unit={unit} stage="merge_gate" />]
+  const rows = checksOf(unit, 'ci')
+  const open = notGreen(rows)
   return [
-    g.stale ? <p key="s" className="fc2-note" data-tone="warn" role="status">{'This Merge Gate snapshot is stale; a refresh is under way.'}</p> : null,
-    <CheckList key="l" ctx={ctx} checks={detailChecks(open, live)} />,
-    ci.length > 0 ? <More key="n">{`${ci.filter(isPass).length} of ${plural(ci.length, 'CI check', 'CI checks')} passed.`}</More> : null,
+    v === null && g.stale ? <p key="s" className="fc2-note" data-tone="warn" role="status">{STALE_GATE}</p> : null,
+    ...lead,
+    <CheckList key="l" ctx={ctx} checks={detailChecks(open, live)} last={v} />,
+    rows.length > 0 ? <More key="n">{lastOf(v, `${rows.filter(isPass).length} of ${plural(rows.length, 'CI check', 'CI checks')} passed.`)}</More> : null,
     unit.state === 'merged' && g.cells.length === 0 ? <More key="m">{GATE_SETTLED}</More> : null,
-    <p key="f" className="fc2-facts">
-      <span key="m">{g.method ?? 'No method'}</span>
-      {g.head_sha ? <span key="h">{'Head '}<code className="fc2-mono">{shortSha(g.head_sha)}</code></span> : null}
-      {g.snapshot_ms === null ? null : <span key="c">{`Checked ${msAgo(g.snapshot_ms)}`}</span>}
-    </p>,
+    <GateFacts key="f" gate={g} ci={v} />,
     <StageActions key="a" ctx={ctx} unit={unit} stage="merge_gate" />,
   ]
 }
@@ -222,7 +243,7 @@ function DetailBody(p: StageProps) {
   if (p.stage.stage === 'build') return <BuildDetail unit={p.unit} taxonomy={p.taxonomy} />
   if (p.stage.stage === 'mechanical_verification') return <MechDetail ctx={p.ctx} unit={p.unit} />
   if (p.stage.stage === 'ai_verification') return <AiDetail {...p} />
-  return <GateDetail ctx={p.ctx} unit={p.unit} live={LIVE.has(p.stage.status)} />
+  return <GateDetail ctx={p.ctx} unit={p.unit} live={LIVE.has(p.stage.status)} ci={p.ci} />
 }
 
 /** Escape closes an open stage's detail (and stops there); other keys pass through to the host. */
@@ -280,8 +301,8 @@ function StageRow({ workstream, ...p }: RowProps) {
   const gate = s.stage === 'merge_gate'
   const cellsId = `${p.controls}-cells`
   const cells = gate && (p.unit.merge_gate?.cells.length ?? 0) > 0
-    ? <span key="c" className="fc2-sp-cells" id={cellsId} data-stage={s.stage}><GateCells unit={p.unit} /></span> : null
-  return <StageShell {...p} code={s.stage} label={s.label} status={s.status} view={stateView(p.unit, s, p.taxonomy)} chips={chips(p.unit, s)}
+    ? <span key="c" className="fc2-sp-cells" id={cellsId} data-stage={s.stage}><GateCells unit={p.unit} ci={p.ci.view} /></span> : null
+  return <StageShell {...p} code={s.stage} label={s.label} status={s.status} view={stateView(p.unit, s, p.taxonomy, p.ci.view)} chips={chips(p.unit, s)}
     href={inspectorHref(workstream, p.unit.key, s.stage)} live={showsLive(p.unit, s, p.taxonomy) ? <StageLive {...p} /> : null}
     detail={<DetailBody {...p} />} cells={cells} describedBy={cells === null ? undefined : cellsId} keepLive={gate} />
 }
@@ -358,6 +379,8 @@ export interface SpineProps {
 export interface StageDisclosure {
   isOpen(code: string, status: string): boolean
   set(code: string, status: string, open: boolean): void
+  /** The key the choice is stored under (the Merge Gate's: its served revision, else the status). */
+  key(code: string, status: string): string
 }
 
 /** The served review, when this backend serves the field and the unit has one. */
@@ -370,18 +393,29 @@ export function UnitSpine(p: SpineProps) {
   // Escape hands focus back to the closed stage's row after the commit, so a host that rebuilds the row still focuses it.
   const [refocus, setRefocus] = useState<{ code: string } | null>(null)
   useEffect(() => { if (refocus !== null) rows.current[refocus.code]?.focus() }, [refocus])
+  // Each stage's shown state at its override key while mounted: a served status change under the same key (a Merge Gate
+  // recheck of one revision) keeps what is shown, even where only the default would flip.
+  const shown = useRef(new Map<string, { key: string; open: boolean }>())
   const wiring = (code: string, status: string): Wiring => {
-    const open = p.stages.isOpen(code, status)
+    const key = p.stages.key(code, status)
+    const kept = shown.current.get(code)
+    const open = kept !== undefined && kept.key === key ? kept.open : p.stages.isOpen(code, status)
+    shown.current.set(code, { key, open })
+    const choose = (next: boolean) => {
+      shown.current.set(code, { key, open: next })
+      p.stages.set(code, status, next)
+    }
     const onClose = () => {
       setRefocus({ code })
-      p.stages.set(code, status, false)
+      choose(false)
     }
-    return { open, controls: `${p.bodyId}-${code}`, rowRef: el => { rows.current[code] = el }, onToggle: () => p.stages.set(code, status, !open), onClose }
+    return { open, controls: `${p.bodyId}-${code}`, rowRef: el => { rows.current[code] = el }, onToggle: () => choose(!open), onClose }
   }
   const review = reviewOf(p.unit)
   const specialists = review === null ? null
     : <SpecialistStage key={SPECIALISTS} workstream={p.workstream} unit={p.unit} review={review} {...wiring(SPECIALISTS, review.state)} />
-  const common = { ctx: p.ctx, unit: p.unit, taxonomy: p.taxonomy, workstream: p.workstream }
+  const ci = useCiView(p.ctx, p.workstream, p.unit, false)
+  const common = { ctx: p.ctx, unit: p.unit, taxonomy: p.taxonomy, workstream: p.workstream, ci }
   const retry = servedRetryDetail(p.unit)
   const retryRow = retry === null ? null
     : <RetryLimitStage key={RETRY_STAGE} workstream={p.workstream} unit={p.unit} retry={retry} taxonomy={p.taxonomy} {...wiring(RETRY_STAGE, retry.state)} />

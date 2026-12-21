@@ -25,6 +25,7 @@ from ..verification.panel import (
 from ..verification.findings_ledger import (
     build_findings_ledger, has_build_card, open_non_code_only, render_findings_ledger, unfinished_verify_cards,
 )
+from ..verification.retry_assessment import PROMISE_APPROVAL_DECISION, AmendmentStamps, promise_approved
 from .common import facade
 
 
@@ -125,9 +126,10 @@ def workstream_closure_status(
     return facade()._closure_snapshot(workstream, board, trail_db)[0]
 
 
-def guard_closed_workstream(workstream: str, board: Optional[str], allow: bool
+def guard_closed_workstream(workstream: str, board: Optional[str], allow: Optional[bool]
                             ) -> tuple[bool, list[dict[str, Any]], Mapping[str, Any]]:
-    """Refuse (``ValueError``) to spawn onto a closed or undeterminable workstream unless ``allow``.
+    """Refuse (``ValueError``) to spawn onto a closed or undeterminable workstream unless ``allow``. ``None`` means
+    the caller has no ``allow_closed_workstream`` override, so the refusal never advertises one.
 
     Returns ``(override_used, workstream tasks, runs_by_task)``.
     """
@@ -135,9 +137,10 @@ def guard_closed_workstream(workstream: str, board: Optional[str], allow: bool
     if not closure["ok"]:
         raise ValueError(f"Refusing to spawn onto workstream {workstream!r}: {closure['error']}.")
     if closure["closed"] and not allow:
+        override = "" if allow is None else " or pass allow_closed_workstream=True"
         raise ValueError(
             f"Workstream {workstream!r} is closed ({closure['reason']}). Start a new workstream "
-            "(factonio_start(..., escaped_from=<card id>) for a regression) or pass allow_closed_workstream=True."
+            f"(factonio_start(..., escaped_from=<card id>) for a regression){override}."
         )
     return bool(closure["closed"]), tasks, runs
 
@@ -225,3 +228,16 @@ def guard_non_code_only(workstream: str, board: Optional[str], unit: Optional[st
             "finding is open; they go to a scenario fix or a verification fix, never a Build Retry. No Build Card "
             "was created."
         )
+
+
+def promise_approval_recorded(card_id: str, workstream: str, unit: Optional[str],
+                              stamps: Optional[AmendmentStamps]) -> bool:
+    """Whether the owner's ``promise_approval`` binds to this digest-stamped amendment Card (`promise_approved`);
+    ``False`` (fail closed) for any other Card or when ``trail.db`` cannot be read."""
+    if stamps is None or stamps.digest is None:
+        return False
+    try:
+        rows = query_decisions_in_append_order((PROMISE_APPROVAL_DECISION,), workstream=workstream)
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    return promise_approved(rows, card_id=card_id, workstream=workstream, unit=unit, digest=stamps.digest)

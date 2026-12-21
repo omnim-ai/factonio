@@ -25,7 +25,7 @@ __all__ = [
     "InsightsPerformance", "InsightsPerformanceResponse", "InsightsDetailGroup", "InsightsDetailContributor",
     "InsightsDetailResponse", "InsightsCallDistribution", "InsightsHookTiming", "InsightsContributorResponse",
     "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
-    "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2",
+    "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2", "CiFreshnessV2",
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
     "CountersignV2", "EarlierRunV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
@@ -283,18 +283,27 @@ class PolicyDefaultsV2(_PolicyFieldsV2):
     """Every inheritable repository setting at the global level."""
 
 
+_HEX: Final = frozenset("0123456789abcdef")
+
+
 class RepoHarnessV2(_Wire):
     """`GET /v2/repos/{slug}/harness`: the live `.factonio/` command digest vs the owner-approved one (read-only)."""
 
     present: bool; approved: bool; reason: Optional[str]; live_digest: Optional[str]; approved_digest: Optional[str]
-    approved_at: Optional[str]; approved_by: Optional[str]; commands: list[str]; added_commands: list[str]
-    removed_commands: list[str]; actions: list[ActionV2]
+    approved_digests: list[str]; approved_at: Optional[str]; approved_by: Optional[str]; commands: list[str]
+    added_commands: list[str]; removed_commands: list[str]; actions: list[ActionV2]
 
     @model_validator(mode="after")
     def _consistent(self) -> "RepoHarnessV2":
         if self.approved and (self.reason is not None or self.live_digest is None
                               or self.live_digest != self.approved_digest):
             raise ValueError("an approved harness has no reason and its live digest equals the approved digest")
+        digests = self.approved_digests
+        if digests != sorted(set(digests)) or not all(len(d) == 64 and set(d) <= _HEX for d in digests):
+            raise ValueError("approved_digests are sorted unique full lowercase SHA-256 digests")
+        if (self.approved_digest is None) != (not digests) or (self.approved_digest is not None
+                                                                 and self.approved_digest not in digests):
+            raise ValueError("approved_digest is one of approved_digests, and null exactly when there are none")
         if not self.approved and not self.reason:
             raise ValueError("an unapproved harness carries its reason")
         return self
@@ -581,6 +590,15 @@ def _check_unit_line(status_line: str, active_seconds: Optional[int], live_ancho
         raise ValueError("live_anchors_ms must ascend, and be empty while active_seconds is null (no clock)")
 
 
+class CiFreshnessV2(_Wire):
+    """When a refreshable remote Unit's CI was last observed and next eligible (UTC epoch ms), at the read: ``fresh``,
+    ``expired`` (age only), ``unavailable`` (a failed forge read), ``outdated`` (another HEAD or before the Build) or
+    ``missing``. ``last_ok_ms``: the last successful observation, never a failed attempt. Display only."""
+
+    state: Literal["fresh", "expired", "unavailable", "outdated", "missing"]
+    last_ok_ms: Optional[int] = Field(ge=0); refresh_at_ms: int = Field(ge=0)
+
+
 class _UnitFieldsV2(_Wire):
     """The leading fields a unit summary row and a unit detail share, in wire order (merged iff the Change merged)."""
 
@@ -595,6 +613,7 @@ class _UnitFieldsV2(_Wire):
     merge_state: MergeStateV2
     activity: UnitActivityV2; retry_summary: Optional[RetrySummaryV2] = None  # summary and detail alike; absent from an older backend
     queue_reason: Optional[QueueReasonV2] = None  # a Queued Unit's served reason; absent from an older backend
+    ci_freshness: Optional[CiFreshnessV2] = None  # null: no automatic refresh target; absent from an older backend
 
     @model_validator(mode="after")
     def _merge_truth(self) -> "_UnitFieldsV2":
@@ -749,6 +768,7 @@ class MergeGateV2(_Wire):
     state: StageStatusV2; method: Optional[str]; head_sha: Optional[str]; cells: list[MergeGateCellV2]
     snapshot_ms: Optional[int]; stale: bool
     ready_to_land: Optional[bool] = None  # merged, or exactly the land precondition (a green state is evidence only)
+    observed_head_sha: Optional[str] = None  # an open snapshot's own HEAD (vs the Unit's head_sha); absent: older backend
 
 
 class PanelLaneV2(_Wire): card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]; model_short: Optional[str]

@@ -26,13 +26,13 @@ export const API: RepoV2 = {
   models: {}, specialist_policy_summary: null,
   harness: {
     present: true, approved: false, reason: 'the harness commands changed since the approval', live_digest: DIGEST, approved_digest: '0123abcd9999',
-    approved_at: '2026-12-01T10:00:00Z', approved_by: 'tozes', commands: ['bun test', 'bunx oxlint .'], added_commands: ['bunx oxlint .'],
+    approved_digests: ['0123abcd9999'], approved_at: '2026-12-01T10:00:00Z', approved_by: 'tozes', commands: ['bun test', 'bunx oxlint .'], added_commands: ['bunx oxlint .'],
     removed_commands: ['eslint .'], actions: [APPROVE, REVOKE],
   },
 }
 export const WEB: RepoV2 = {
   ...API, slug: 'grp-web', repo: 'grp/web', forge: 'gitlab', host: 'gitlab.internal:8443', default_branch: 'develop', ...repoDefaults,
-  harness: { ...API.harness, approved: true, reason: null, approved_digest: DIGEST, added_commands: [], removed_commands: [], actions: [{ ...REVOKE, endpoint: '/repos/grp-web/harness/approve', enabled: false, disabled_reason: WORKER_REASON }] },
+  harness: { ...API.harness, approved: true, reason: null, approved_digest: DIGEST, approved_digests: [DIGEST], added_commands: [], removed_commands: [], actions: [{ ...REVOKE, endpoint: '/repos/grp-web/harness/approve', enabled: false, disabled_reason: WORKER_REASON }] },
 }
 export const REPOS: ReposResponse = { repos: [API, WEB], defaults: DEFAULTS }
 

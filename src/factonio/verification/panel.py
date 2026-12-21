@@ -55,7 +55,7 @@ from .panel_parts.consensus import (
 from .panel_parts.refs import (
     card_pr_key as _card_pr_key, card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
     closure as _closure, counted_cards as _counted_cards, extract_pr_ref,
-    merged_keys as _merged_keys, parse_json_dict,
+    merged_keys as _merged_keys, parse_json_dict, parse_json_object_or_none as parse_json_object_or_none,
     positive_int as _positive_int, pr_ref_from_text, retry_entry as _retry_entry, run_spends_retry as run_spends_retry,
     task_budgeted_runs as task_budgeted_runs,
     task_run_count as _run_count,

@@ -510,6 +510,85 @@ class TestReposRoutes(unittest.TestCase):
                 client.get(f"{API}/v2/repos")
                 self.assertEqual(len(calls), 3)
 
+    def test_multi_digest_projection_serves_every_grant_and_agrees_on_every_route(self):
+        from factonio.harness import approve_harness
+        from tests._harness_fixtures import _commit_all, _git
+        from tests.test_harness_approval import _store_path
+
+        with _home() as (home, client, repo):
+            web = _harness_repo(home, home / "wmarks", name="web")
+            from factonio.repos import add_repo
+
+            add_repo("acme/web", local_path=str(web), clone=False, inspect_remote=False)
+            manifest_path = repo / ".factonio" / "harness.json"
+            main_text = manifest_path.read_text(encoding="utf-8")
+            manifest = json.loads(main_text)
+            pr_manifest = {**manifest, "hooks": [*manifest["hooks"], {"name": "x", "kind": "static_check",
+                                                                       "command": "make pr"}]}
+            main = _git(repo, "rev-parse", "HEAD")
+            manifest_path.write_text(json.dumps(pr_manifest), encoding="utf-8")
+            pr = _commit_all(repo, "PR")
+            _git(repo, "checkout", "-q", "--detach", main)
+            live = client.get(f"{API}/v2/repos/{SLUG}/harness").json()["live_digest"]
+            res = client.post(f"{API}/repos/{SLUG}/harness/approve", json={"confirmed": True, "expected_digest": live})
+            self.assertEqual((res.status_code, res.json()["approval_change"]), (200, "added"), res.text)
+            pr_digest = approve_harness("acme/svc", ref=pr)["digest"]
+            both = sorted([live, pr_digest])
+
+            def views() -> list[dict[str, Any]]:
+                listing = client.get(f"{API}/v2/repos").json()["repos"]
+                harness = {r["slug"]: r["harness"] for r in listing}
+                detail = client.get(f"{API}/v2/repos/{SLUG}").json()["harness"]
+                direct = client.get(f"{API}/v2/repos/{SLUG}/harness").json()
+                self.assertEqual((harness[SLUG], detail), (direct, direct))
+                status = client.get(f"{API}/repos/{SLUG}/harness/approval").json()
+                fields = ("approved", "approved_digest", "approved_digests", "live_digest")
+                self.assertEqual({k: status[k] for k in fields}, {k: direct[k] for k in fields})
+                return [direct, harness["acme-web"]]
+
+            on_main, other = views()
+            self.assertEqual((on_main["approved"], on_main["approved_digest"], on_main["approved_digests"]),
+                             (True, live, both))
+            self.assertEqual((other["approved"], other["approved_digest"], other["approved_digests"]), (False, None, []))
+            self.assertEqual([a["kind"] for a in on_main["actions"]], ["revoke_harness"])
+            self.assertIn("every harness approval", on_main["actions"][0]["consequence_label"])
+            manifest_path.write_text(json.dumps(pr_manifest), encoding="utf-8")  # live now matches the PR grant
+            on_pr, _ = views()
+            self.assertEqual((on_pr["approved"], on_pr["approved_digest"], on_pr["approved_digests"]),
+                             (True, pr_digest, both))
+            manifest_path.write_text(main_text.replace('"name": "arch"', '"name": "arch2"').replace(
+                "touch", "touch -c"), encoding="utf-8")
+            drifted, _ = views()  # none of several grants matches: compare with the latest, approve the live one
+            self.assertEqual((drifted["approved"], drifted["approved_digest"], drifted["approved_digests"]),
+                             (False, pr_digest, both))
+            self.assertIn("changed since the owner approved", drifted["reason"])
+            self.assertIn("make pr", drifted["removed_commands"])
+            self.assertEqual([a["kind"] for a in drifted["actions"]], ["approve_harness", "revoke_harness"])
+            store = _store_path(home)
+            before = store.read_bytes()
+            stale = client.post(f"{API}/repos/{SLUG}/harness/approve", json={"confirmed": True, "expected_digest": live})
+            self.assertEqual((stale.status_code, store.read_bytes()), (409, before))  # stored, yet not the review
+            ok = client.post(f"{API}/repos/{SLUG}/harness/approve",
+                             json={"confirmed": True, "expected_digest": drifted["live_digest"]}).json()
+            three = sorted([*both, drifted["live_digest"]])
+            self.assertEqual((ok["approval_change"], ok["approved_digests"], ok["revoked_digests"]), ("added", three, []))
+            self.assertEqual(views()[0]["approved_digests"], three)  # the next read after a write refreshes
+            if os.geteuid() != 0:
+                os.chmod(store, 0)
+                memo.clear()  # a mode change keeps the stat version: read as a fresh process would
+                try:
+                    for path in ("/v2/repos", f"/v2/repos/{SLUG}", f"/v2/repos/{SLUG}/harness"):
+                        res = client.get(API + path)
+                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                        self.assertNotIn(str(home), res.text)
+                    self.assertFalse(client.get(f"{API}/repos/{SLUG}/harness/approval").json()["approved"])
+                finally:
+                    os.chmod(store, 0o600)
+            revoked = client.post(f"{API}/repos/{SLUG}/harness/approve", json={"confirmed": True, "revoke": True}).json()
+            self.assertEqual((revoked["approval_change"], revoked["revoked_digests"], revoked["approved_digests"]),
+                             ("revoked", three, []))
+            self.assertEqual(views()[0]["approved_digests"], [])
+
 
 class TestPolicyRoute(unittest.TestCase):
     def test_policy_shape(self):
@@ -634,8 +713,9 @@ class TestPolicyRoute(unittest.TestCase):
             manifest["hooks"][0]["command"] = "pytest --rootdir=file:///home/u/r file:~/x"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             store = config.repos_store_path().parent / "harness_approvals.json"
+            granted = {"hooks": ["make /Users/u/x"]}  # a consistent grant: its commands reproduce its digest
             store.write_text(json.dumps({"approvals": {f"repo:{SLUG}": {
-                "digest": "0" * 64, "commands": {"hooks": ["make /Users/u/x"]}, "approved_at": "~/when",
+                "digest": proj.approval.commands_digest(granted), "commands": granted, "approved_at": "~/when",
                 "actor": "/home/u/actor"}}}), encoding="utf-8")
             _patch_entry(repo="/home/u/r", host="~/h", default_branch=f"{home}/b", models={"build": "/home/u/m"})
             doc = {"auxiliary": {"factonio_verify": {"provider": "openrouter", "model": f"file://{home}/aux"}},

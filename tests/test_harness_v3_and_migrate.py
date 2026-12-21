@@ -957,6 +957,9 @@ class TestProveRedSetup(unittest.TestCase):
             self.assertEqual(res["head_result"]["exit_code"], 0)
             self.assertIn("setup failed at the base (setup_steps[0]: exited with code 1): a setup failure is no red "
                           "proof", res["errors"])
+            from factonio.harness import approve_harness
+
+            approve_harness(str(repo), revoke=True)  # grants coexist: clear the base's, then approve only HEAD's
             approve_test_repo(repo)  # approving only HEAD's harness leaves the base's setup unapproved
             unapproved = prove_red_before_green(str(repo), base_ref=base, command=check)
             self.assertEqual((unapproved["red_proven"], unapproved["head_result"]), (False, None))

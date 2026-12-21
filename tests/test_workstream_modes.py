@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -862,9 +862,10 @@ class TestInterventionProducer(unittest.TestCase):
             self.addCleanup(clear)
         (self.home / "plugins").mkdir(parents=True, exist_ok=True)
         os.symlink(str(PLUGIN_ROOT), str(self.home / "plugins" / "factonio"))
-        (self.home / "config.yaml").write_text("plugins:\n  enabled:\n    - factonio\n", encoding="utf-8")
+        (self.home / "config.yaml").write_text(BEHAVIOR_PLUGIN_CONFIG, encoding="utf-8")
         self.mgr = PluginManager()
         self.mgr.discover_and_load(force=True)
+        self.assertEqual(self.mgr.failed_loads(), [])
         _register(self.home)
 
     def _card(self, n: int = 1, skills: Any = None) -> tuple[str, int]:
@@ -1157,11 +1158,15 @@ class TestInterventionProducer(unittest.TestCase):
             finally:
                 release.set()
 
-        with mock.patch.object(shell["iv"], "current_request_id", held):
+        # One environment binding until the resume, which still resolves the Trail, has joined: restoring it
+        # (clear, then update) would briefly point the resume's lookup at an empty home.
+        with self._env(card, run), mock.patch.object(shell["iv"], "current_request_id", held):
             thread = threading.Thread(target=resume)
             thread.start()
-            fixed = self._request(card, run, headline="Correction in flight")
-            thread.join(30)
+            try:
+                fixed = self._dispatch(headline="Correction in flight")
+            finally:
+                thread.join(30)
         self.assertFalse(thread.is_alive())
         self.assertEqual(contended, [True])
         self.assertEqual((fixed["ok"], fixed["supersedes_id"]), (True, first["request_id"]))

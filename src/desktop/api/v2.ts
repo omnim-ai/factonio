@@ -262,11 +262,21 @@ export function refreshOnOpen(ctx: Rest, status: Pick<StatusResponse, 'capabilit
 
 /** `POST /v2/refresh {workstream}` at most once per 60 s per workstream, only when `v2_refresh` is advertised. */
 export function refreshWorkstream(ctx: Rest, status: Pick<StatusResponse, 'capabilities'> | null | undefined, workstream: string, nowMs: number = Date.now()): boolean {
-  if (!nonBlank(workstream) || !hasCapability(status, 'v2_refresh')) return false
-  const s = refreshState(ctx)
-  const last = s.last.get(workstream)
-  if (last !== undefined && nowMs - last < REFRESH_WORKSTREAM_MS) return false
-  s.last.set(workstream, nowMs)
-  quietly(postRefresh(ctx, workstream))
-  return true
+  const sent = requestWorkstreamRefresh(ctx, status, workstream, nowMs)
+  if (sent !== null) quietly(sent)
+  return sent !== null
+}
+
+/** `refreshWorkstream`'s request itself (its reply or rejection), sharing its throttle; null when nothing was sent. */
+export function requestWorkstreamRefresh(ctx: Rest, status: Pick<StatusResponse, 'capabilities'> | null | undefined, workstream: string, nowMs: number = Date.now()): Promise<V2RefreshResponse> | null {
+  if (!nonBlank(workstream) || !hasCapability(status, 'v2_refresh')) return null
+  if (nowMs < workstreamRefreshAt(ctx, workstream)) return null
+  refreshState(ctx).last.set(workstream, nowMs)
+  return new Promise<V2RefreshResponse>(resolve => { resolve(postRefresh(ctx, workstream)) })
+}
+
+/** When the throttle next accepts `POST /v2/refresh {workstream}` (epoch ms; 0: now). */
+export function workstreamRefreshAt(ctx: Rest, workstream: string): number {
+  const last = refreshState(ctx).last.get(workstream)
+  return last === undefined ? 0 : last + REFRESH_WORKSTREAM_MS
 }
