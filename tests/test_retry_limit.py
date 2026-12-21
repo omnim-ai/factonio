@@ -1985,11 +1985,9 @@ def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
 def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: Optional[str]) -> unittest.TestSuite:
     """The zero-I/O cases first, so a failfast mutation run (`mutation-core`) kills a pure-core mutant before the
     slower shell cases run."""
-    from tests import retry_repeat_evidence_cases as persisted  # its persisted-board `early_assessment` cases
-
     first = [loader.loadTestsFromTestCase(case) for case in PURE_CORE_CASES]
     rest = [test for test in _cases(tests) if not isinstance(test, PURE_CORE_CASES)]
-    return unittest.TestSuite([*first, unittest.TestSuite(rest), *map(loader.loadTestsFromTestCase, persisted._cases())])
+    return unittest.TestSuite([*first, unittest.TestSuite(rest)])
 
 
 if __name__ == "__main__":

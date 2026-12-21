@@ -1,6 +1,6 @@
 """`early_assessment` regressions over persisted boards (Unit 4, `d_5ebab67db51c`): one decision for repeat
 detection, Build permission and the owner views, observed only through the public interfaces (`factonio_spawn_build`,
-the owner CLI, `/v2` reads) after reopening the stores. Imported by `tests.test_retry_limit`, so its
+the owner CLI, `/v2` reads) after reopening the stores. `tests.test_verify_reports` loads them, so the public
 ``-k early_assessment`` route runs these cases; each case writes one safe fixture summary line to stderr.
 
 The same module runs unchanged on the failed candidate ``391e20dd`` as the red control: it uses only fixtures and
