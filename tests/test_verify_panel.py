@@ -967,6 +967,27 @@ class TestEvaluatePanel(unittest.TestCase):
         for text in (f"({url})", f"<{url}>", f"See {url}.", f"[PR]({url})"):
             self.assertEqual(extract_pr_ref({"body": text}, []), {"repo": "o/r", "number": 42, "change_id": 42, "url": url}, text)
 
+    def test_structured_enterprise_handoffs_keep_their_host_and_an_unreadable_one_keeps_no_url(self):
+        from factonio.verification.panel import extract_pr_ref
+
+        def run(**meta: object) -> list[dict[str, str]]:
+            return [{"metadata": json.dumps(meta)}]
+
+        for url in ("https://ghe.example.com/o/r/pull/42", "https://ghe.example.com:8443/o/r/pull/42", "https://github.com/o/r/pull/42"):
+            for meta in ({"published_pr": url}, {"pr_url": url, "repo": "o/r", "pr_number": 42}):
+                self.assertEqual(extract_pr_ref({}, run(**meta)), {"repo": "o/r", "number": 42, "change_id": 42, "url": url}, meta)
+        # Free text keeps today's github.com-only URL reading.
+        self.assertIsNone(extract_pr_ref({"body": "https://ghe.example.com/o/r/pull/42"}, []))
+        # A supplied handoff URL that is no readable Change URL is never repaired into an omitted one: the numbered
+        # target stays, without a ``url`` key; a genuinely omitted URL is ``None``.
+        for bad in ("https://GHE.example.com/o/r/pull/42", "http://ghe.example.com/o/r/pull/42", "https://ghe.example.com/o/r/pulls/42",
+                    "https://ghe.example.com/o/r/pull/42/files", "not-a-change-url", 42):
+            self.assertEqual(extract_pr_ref({}, run(published_pr=bad, repo="o/r", pr_number=42)),
+                             {"repo": "o/r", "number": 42, "change_id": 42}, bad)
+            self.assertIsNone(extract_pr_ref({}, run(published_pr=bad)), bad)
+        self.assertEqual(extract_pr_ref({}, run(published_pr=None, repo="o/r", pr_number=42))["url"], None)
+        self.assertEqual(extract_pr_ref({}, run(published_pr="", repo="o/r", pr_number=42))["url"], None)
+
     def test_delimiter_bearing_labels_keep_every_lane(self):
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair
 

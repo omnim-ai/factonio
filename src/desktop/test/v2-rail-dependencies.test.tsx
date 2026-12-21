@@ -238,11 +238,12 @@ describe('rail Unit dependencies', () => {
   test('a stack_parent reason: the reference opens the exact PR and the parent Unit link reaches its card, inline and in Dependencies', async () => {
     const PR = 'https://github.com/omnim-ai/factonio/pull/568'
     const STACKED = "Its Build passed. It's stacked on #568, which hasn't landed yet."
-    const stacked = (unitKey: string | null) => ({ kind: 'stack_parent', sentence: STACKED, on: [], parent: { ref: '#568', url: PR, unit_key: unitKey } })
+    const stacked = (unitKey: string) => ({ kind: 'stack_parent', sentence: STACKED, on: [], parent: { ref: '#568', url: PR, unit_key: unitKey } })
     const units = (r: unknown) => UNITS.map(u => (u['key'] === 'pr:570' ? { ...u, queue_reason: r } : u))
     const controls = (n: HostNode) => findAll(n, h => h.type === 'button').map(h => [h.node.props['data-action'], normText(h.node)])
-    const cases: [Rec | null, string | null, string[][]][] = [[null, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]],
-      [PLAN, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]], [null, null, [['open-parent-change', '#568']]]]
+    // A served parent key this Workstream's collection does not hold (`pr:9`) is never reconstructed: the PR link only.
+    const cases: [Rec | null, string, string[][]][] = [[null, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]],
+      [PLAN, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]], [null, 'pr:9', [['open-parent-change', '#568']]]]
     for (const [plan, key, wanted] of cases) {
       const opened: string[] = []
       const m = mountRail(LIST(ws('alpha', units(stacked(key)), { dependency_plan: plan })), { os: { openExternal: async (u: string) => { opened.push(u); return true } } })
@@ -250,7 +251,7 @@ describe('rail Unit dependencies', () => {
       const why = must(lines(section(m.render()), 'pr:570')).node
       expect([normText(get(why, hasCls('fc2-dep-why'))).replace('#568 ,', '#568,'), controls(why).slice(0, plan === null ? undefined : wanted.length)]).toEqual([STACKED, wanted]) // then plan parents
       await expectParentChange(why, opened, PR, 0)
-      if (key !== null) {
+      if (key === 'pr:568') {
         expectUnitJump(m, 'pr:570', T2)
       }
     }

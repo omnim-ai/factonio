@@ -10,8 +10,8 @@ with Unit dependencies and an ordinary one beside it, and lands on the first one
 - `dependencies-stress`: twelve nodes with long titles and a one-character one (`A`, Change `#3`), several parents,
   Units waiting on two Units and a node that depends on an unspawned one.
 - `dependencies-legacy`: the `dependencies` Units from a backend before both fields (neither is served).
-- Opt-in `&stack=1` (never a default scene): Insights 3 stacked on open #568 (Insights 2, served here) and Insights 2
-  stacked on #567 outside this Workstream, both `stack_parent` reasons in omnim-ai/factonio.
+- Opt-in `&stack=1` (never a default scene): Insights 3's `stack_parent` reason, stacked on open #568 of
+  omnim-ai/factonio (Insights 2, served here); Insights 2, stacked on #567 outside this Workstream, keeps the ordinary reason.
 
 Not a production route and not a README capture.
 """
@@ -75,10 +75,10 @@ const WD_STRESS_PLAN = { nodes: [
 const WD_HOUSE_WS = railWs(WD_HOUSE, 'Repository housekeeping', 'in_progress', [
   wdUnit('pr:581', 'Refresh the contributor guide', 'merged'), wdUnit('pr:582', 'Update the licence year', 'running'), wdUnit('pr:579', 'Archive old examples', 'merged'),
 ], { framing: { define: 'done', design: 'skipped' }, dependency_plan: null });
-/** A served `stack_parent` reason: stacked on Change `n` of omnim-ai/factonio, its Unit `unitKey` here (null: none). */
+/** A served `stack_parent` reason: stacked on Change `n` of omnim-ai/factonio, its Unit `unitKey` here. */
 const wdStacked = (n, unitKey) => ({ kind: 'stack_parent', sentence: `Its Build passed. It's stacked on #${n}, which hasn't landed yet.`, on: [],
   parent: { ref: `#${n}`, url: `https://github.com/omnim-ai/factonio/pull/${n}`, unit_key: unitKey } });
-const WD_STACKED = { 'pr:571': wdStacked(568, 'pr:568'), 'pr:568': wdStacked(567, null) };
+const WD_STACKED = { 'pr:571': wdStacked(568, 'pr:568') };  // #568's own parent #567 is outside this Workstream
 /** A unit or Workstream as a backend before Unit dependencies serves it: neither field. */
 const wdLegacy = ({ dependency_plan: _plan, queue_reason: _reason, ...rest }) => (Array.isArray(rest.units) ? { ...rest, units: rest.units.map(wdLegacy) } : rest);
 

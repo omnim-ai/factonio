@@ -12,11 +12,13 @@ from typing import Any, Mapping, Optional
 # `path#N` / `path!N` reference starts a token, so it never matches the tail of a longer path. It is only searched
 # before a token's first `://`, so it never matches inside a URL's path, query or fragment either.
 _PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)[#!]([1-9][0-9]{0,17})(?![0-9])")
-# Structured `published_pr` / `pr_url` values must be exactly one GitHub PR or GitLab MR URL (fullmatch).
+# A Change URL in free text must be exactly one github.com PR or GitLab MR URL (fullmatch).
+_GITLAB_MR_RE = re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/merge_requests/([1-9][0-9]{0,17})")
 _PR_URL_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"),
-    re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/merge_requests/([1-9][0-9]{0,17})"),
-)
+    re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"), _GITLAB_MR_RE)
+# A structured `published_pr` / `pr_url` handoff may also be a GitHub Enterprise PR on its own host (and port).
+_HANDOFF_URL_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"), _GITLAB_MR_RE)
 # Free text is scanned token by token: a whitespace-delimited token, or a markdown link `[label](target)` that
 # starts one. Only a token / link target that, once its outer wrappers are stripped, is exactly one PR URL counts,
 # so a PR URL embedded in another URL's path or query string never does.
@@ -53,8 +55,8 @@ def _change_target(repo: str, number: int, url: Optional[str]) -> dict[str, Any]
     return {"repo": repo, "number": number, "change_id": number, "url": url}
 
 
-def _change_url_target(text: str) -> Optional[dict[str, Any]]:
-    for pattern in _PR_URL_RES:
+def _change_url_target(text: str, patterns: tuple[re.Pattern[str], ...] = _PR_URL_RES) -> Optional[dict[str, Any]]:
+    for pattern in patterns:
         m = pattern.fullmatch(text)
         if m:
             return _change_target(m.group(1), int(m.group(2)), m.group(0))
@@ -62,16 +64,21 @@ def _change_url_target(text: str) -> Optional[dict[str, Any]]:
 
 
 def extract_pr_ref(task: dict[str, Any], runs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The newest run's structured Change handoff (its URL, else its ``repo`` and ``pr_number``), else a reference in
+    the card's text. A run that supplied a handoff URL that is no readable Change URL still targets its numbered
+    Change, but without a ``url`` key (``url`` is ``None`` only when none was supplied), so a host check can tell an
+    unreadable host from an omitted one."""
     for r in reversed(runs):
         meta = parse_json_dict(r.get("metadata"))
         pr_url = meta.get("published_pr") or meta.get("pr_url")
-        found = _change_url_target(pr_url) if isinstance(pr_url, str) else None
+        found = _change_url_target(pr_url, _HANDOFF_URL_RES) if isinstance(pr_url, str) else None
         if found:
             return found
         pr_num = positive_int(meta.get("pr_number"))
         pr_repo = meta.get("repo")
         if pr_num is not None and pr_repo:
-            return _change_target(str(pr_repo), pr_num, None)
+            target = _change_target(str(pr_repo), pr_num, None)
+            return target if pr_url is None or pr_url == "" else {k: v for k, v in target.items() if k != "url"}
     return pr_ref_from_text(task)
 
 

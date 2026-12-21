@@ -8,8 +8,8 @@ passed, a matched root, an unspawned node and a Unit outside the plan, beside a 
 parents and a reference to a planned node; `dependencies-ids` Queued cards with a reason and Change numbers `#1`, `#12`
 and `#12345`, with a plan and without one;
 `dependencies-legacy` the `dependencies` data with both additions omitted (an older backend). Opt-in `&stack=1` on
-`dependencies*` (never a default scene): Insights 4 stacked on open #568 (Insights 2, served here) and Insights 2 stacked
-on #567 outside this Workstream, both `stack_parent` reasons in omnim-ai/factonio. Every list and detail
+`dependencies*` (never a default scene): Insights 4's `stack_parent` reason, stacked on open #568 of omnim-ai/factonio
+(Insights 2, served here); Insights 2, stacked on #567 outside this Workstream, keeps the ordinary reason. Every list and detail
 payload validates against `dashboard/schemas.py` (`tests/test_desktop_plugin.py`). Not a production route.
 """
 
@@ -85,12 +85,12 @@ const depIds = () => [
   railWs(DW_SOLO, 'Change numbers without a plan', 'in_progress', [depQueued('pr:12345', 'Z', DEP_UNKNOWN, { n: 12345 }),
     depQueued('pr:12', 'Y', DEP_VERIFY, { built: true, n: 12 }), depQueued('pr:1', 'X', DEP_UNKNOWN, { n: 1 })], { planned_units: 3, dependency_plan: null }),
 ];
-/** A served `stack_parent` reason: stacked on Change `n` of omnim-ai/factonio, its Unit `unitKey` here (null: none). */
+/** A served `stack_parent` reason: stacked on Change `n` of omnim-ai/factonio, its Unit `unitKey` here. */
 const depStacked = (n, unitKey) => ({ kind: 'stack_parent', sentence: `Its Build passed. It's stacked on #${n}, which hasn't landed yet.`, on: [],
   parent: { ref: `#${n}`, url: `https://github.com/omnim-ai/factonio/pull/${n}`, unit_key: unitKey } });
-/** `&stack=1`: the Insights Workstream's two stacked Queued children (#570 on #568 here, #568 on #567 elsewhere). */
+/** `&stack=1`: the Insights Workstream's stacked Queued child #570 on #568 here (#568's own parent #567 is outside it). */
 const depStack = (w) => (w.workstream !== DW_INSIGHTS ? w : { ...w, units: w.units.map(u => (u.key === 'pr:570'
-  ? depQueued('pr:570', u.title, depStacked(568, 'pr:568'), { built: true, n: 570 }) : u.key === 'pr:568' ? { ...u, queue_reason: depStacked(567, null) } : u)) });
+  ? depQueued('pr:570', u.title, depStacked(568, 'pr:568'), { built: true, n: 570 }) : u)) });
 /** An older backend's Workstream: both additions omitted. */
 const depLegacy = ({ dependency_plan: _plan, ...w }) => ({ ...w, units: w.units.map(({ queue_reason: _reason, ...u }) => u) });
 const DEP_LISTS = {

@@ -60,7 +60,8 @@ STACK_JS = MEASURE_JS.split("  const work =")[0] + r"""  for (const w of documen
     const row = el => [el.dataset.action, el.textContent.trim(), Math.min(box(el).width, box(el).height) >= 24, Number(ratio(el).toFixed(2)) >= 4.5,
       !!el.parentElement.closest('button'), host(el).scrollWidth <= host(el).clientWidth + 1];
     done({ overflow: document.body.dataset.qaOverflow ?? null, scroll_x: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-      sentences: [...new Set(links.map(said))].sort(), links: links.map(row), units: units.map(row) });
+      sentences: [...new Set(links.map(said))].sort(), links: links.map(row), units: units.map(row),
+      stale: document.body.textContent.includes('#567') });  // Insights 2's parent outside this Workstream: never shown
   }, 200));
 })()"""
 STACK_SENTENCE = "Its Build passed. It's stacked on #{}, which hasn't landed yet."
@@ -74,15 +75,19 @@ ROW_JS = r"""(() => { const a = document.activeElement, r = a.getBoundingClientR
     outline: getComputedStyle(a).outlineStyle }; })()"""
 
 
-def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
+def _measure(page: Any, base: str, paths: dict[str, str], probe: str, prefix: str = "") -> dict[str, Any]:
+    """``probe`` on every page of ``paths`` (name -> harness path with a query) at each width and theme."""
     out: dict[str, Any] = {}
-    for scene in SCENES:
-        for width in WIDTHS:
-            for theme in ("dark", "light"):
-                page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1100, "deviceScaleFactor": 1, "mobile": False})
-                page.goto(f"{base}/__harness/dashboard.html?scene={scene}&theme={theme}")
-                page.settle(300)
-                out[f"{scene} {width} {theme}"] = page.evaluate(MEASURE_JS)
+    for (name, path), width, theme in itertools.product(paths.items(), WIDTHS, ("dark", "light")):
+        page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1100, "deviceScaleFactor": 1, "mobile": False})
+        page.goto(f"{base}{path}&theme={theme}")
+        page.settle(300)
+        out[f"{prefix}{name} {width} {theme}"] = page.evaluate(probe)
+    return out
+
+
+def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
+    out = _measure(page, base, {scene: f"/__harness/dashboard.html?scene={scene}" for scene in SCENES}, MEASURE_JS)
     page.send("Emulation.setDeviceMetricsOverride", {"width": 1024, "height": 500, "deviceScaleFactor": 1, "mobile": False})
     for key in ("Enter", "Space"):
         page.goto(f"{base}/__harness/dashboard.html?scene=dependencies")
@@ -93,11 +98,7 @@ def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
         page.evaluate("window.scrollTo(0, 0); document.querySelectorAll('*').forEach(e => { e.scrollTop = 0; })")
         page.press(key, 300)
         out[f"chip {key}"] = {"chip": chip, "row": page.evaluate(ROW_JS), "after": page.focus()}
-    for (name, path), width, theme in itertools.product(STACK_PAGES.items(), WIDTHS, ("dark", "light")):
-        page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1100, "deviceScaleFactor": 1, "mobile": False})
-        page.goto(f"{base}{path}&theme={theme}")
-        page.settle(300)
-        out[f"stack {name} {width} {theme}"] = page.evaluate(STACK_JS)
+    out.update(_measure(page, base, STACK_PAGES, STACK_JS, "stack "))
     page.goto(f"{base}/__harness/dashboard.html?scene=dependencies&stack=1")
     page.settle(300)
     page.evaluate("""(() => { document.querySelector('.fc2-work-detail .fc2-dep-row[data-unit="pr:571"] [data-action="open-unit"]').focus();
@@ -171,9 +172,11 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
             r = self.runs[react][f"stack {name}"]
             with self.subTest(react=react, page=name):
                 self.assertEqual((r["overflow"] or "", r["scroll_x"]), ("", False), json.dumps(r))
-                self.assertEqual(r["sentences"], sorted([STACK_SENTENCE.format(567), STACK_SENTENCE.format(568)]), json.dumps(r))
-                self.assertEqual({x[1] for x in r["links"]}, {"#567", "#568"}, json.dumps(r))
-                # Only the #568 child names its parent Unit (served here); #567's parent is outside this Workstream.
+                # Only the #568 child is stacked (its parent Unit served here); Insights 2's parent #567 is outside
+                # this Workstream, so no #567 sentence or link renders anywhere.
+                self.assertEqual(r["sentences"], [STACK_SENTENCE.format(568)], json.dumps(r))
+                self.assertEqual({x[1] for x in r["links"]}, {"#568"}, json.dumps(r))
+                self.assertFalse(r["stale"], json.dumps(r))
                 self.assertEqual({x[1] for x in r["units"]}, {"Insights 2: performance summary API" if name.startswith("dashboard")
                                                               else "Insights 2: performance summary API (stacked on #556)"}, json.dumps(r))
                 self.assertEqual([x[2:] for x in r["links"] + r["units"]], [ok] * (len(r["links"]) + len(r["units"])), json.dumps(r))

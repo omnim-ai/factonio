@@ -10,7 +10,7 @@ edge is never the cause of a wait.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, NamedTuple, Optional
 from urllib.parse import urlsplit
@@ -18,8 +18,7 @@ from urllib.parse import urlsplit
 from ..foundation.validators import UNIT_SLUG_RE
 from ..foundation.vocabulary import contains_holdout_reference, format_change_ref
 from ..metrics.workstream_summary import norm_phase
-from ..trail import PENDING_TTL_S, is_gate_snapshot_due
-from ..trail.live_progress import parse_iso_utc
+from ..trail import is_gate_snapshot_due
 from ..verification.rounds import card_age_key
 
 Card = Mapping[str, Any]
@@ -283,27 +282,56 @@ def attach(detail: Mapping[str, Any], spec_text: Any, units: Sequence[Sequence[C
             "dependency_plan": dependency_plan(spec_text, keys, titles, units)}
 
 
-def _parent_unit(index: int, target: Mapping[str, Any], unit_rows: Sequence[Mapping[str, Any]]) -> Optional[list[int]]:
-    """The other Units served as ``target``'s ``pr:`` Change (canonical Repository and number, never a title or a
-    number alone), not made only of Builds stamped on it (``stacked``), whose cards hand it off on ``target``'s
-    registered forge and host only; ``None`` when any Unit on that Change has landed (a known landing beats any open
-    observation)."""
-    names, stacked = {str(target["repo"]).lower(), str(target["repo_slug"]).lower()}, set(target.get("stacked") or ())
-    hits = [j for j, u in enumerate(unit_rows) if j != index and u.get("kind") == "pr"
-            and u.get("number") == target["change_id"] and str(u.get("repo") or "").strip().lower() in names]
+Key = tuple[str, Any]  # a Change's lowercase ``(repo or slug, number)``
+GateKey = tuple[Any, ...]
+
+
+def _owners(unit_rows: Sequence[Mapping[str, Any]]) -> dict[Key, list[int]]:
+    """Each served ``pr:`` Unit's index by its Change's `Key` (canonical Repository and number, never a title or a
+    number alone), built once per Workstream projection."""
+    out: dict[Key, list[int]] = {}
+    for j, u in enumerate(unit_rows):
+        if u.get("kind") == "pr":
+            out.setdefault((str(u.get("repo") or "").strip().lower(), u.get("number")), []).append(j)
+    return out
+
+
+def handoff_agrees(pr: Any, target: Mapping[str, Any]) -> bool:
+    """Whether a card's recorded Change handoff (`refs.extract_pr_ref`) can be ``target``'s: no handoff URL supplied
+    (``url`` ``None``) agrees; an unreadable one (no ``url`` key) or one on another forge or host never does."""
+    if not isinstance(pr, Mapping):
+        return True
+    return "url" in pr and (pr["url"] is None or same_change_host(pr["url"], target))
+
+
+def _parent_unit(target: Mapping[str, Any], unit_rows: Sequence[Mapping[str, Any]], owners: Mapping[Key, list[int]]
+                 ) -> Optional[int]:
+    """The one served Unit owning ``target``'s Change: served as its ``pr:`` Change (registered ``owner/repo`` or
+    slug), not made only of Builds stamped on it (``stacked``), every card handing it off on ``target``'s registered
+    forge and host (`handoff_agrees`). None, several, or any Unit on that Change landed (a known landing beats any
+    open observation): ``None``."""
+    stacked = target.get("stacked") or frozenset()
+    keys = {(str(target[name]).strip().lower(), target["change_id"]) for name in ("repo", "repo_slug")}
+    hits = sorted({j for key in keys for j in owners.get(key, ())})
     if any(unit_rows[j].get("merged") for j in hits):
         return None
-    return [j for j in hits if any(str(c.get("id")) not in stacked for c in unit_rows[j]["cards"])
-            and all(not isinstance(c.get("pr"), Mapping) or c["pr"].get("url") is None
-                    or same_change_host(c["pr"]["url"], target) for c in unit_rows[j]["cards"])]
+    found = [j for j in hits if any(str(c.get("id")) not in stacked for c in unit_rows[j]["cards"])
+             and all(handoff_agrees(c.get("pr"), target) for c in unit_rows[j]["cards"])]
+    return found[0] if len(found) == 1 else None
 
 
-def _observation(target: Mapping[str, Any], gates: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
-    """The one successful stored gate observation of exactly ``target`` showing it ``open`` or ``closed`` (closed
-    without merge is unmerged); none, several, a failed read or another state (``merged``, unknown): ``None``."""
-    same = [g for g in gates if g.get("forge") == target["forge"] and g.get("change_id") == target["change_id"]
-            and str(g.get("repo_slug") or "").lower() == str(target["repo_slug"]).lower()
-            and str(g.get("repo") or "").strip().lower() == str(target["repo"]).lower()]
+def gate_key(target: Mapping[str, Any]) -> GateKey:
+    """A gate observation's or target's exact identity: forge, lowercase slug and ``owner/repo``, Change number."""
+    return (target.get("forge"), str(target.get("repo_slug") or "").lower(),
+            str(target.get("repo") or "").strip().lower(), target.get("change_id"))
+
+
+def _observation(target: Mapping[str, Any], gates: Mapping[GateKey, Sequence[Mapping[str, Any]]]
+                 ) -> Optional[Mapping[str, Any]]:
+    """The one successful stored gate observation of exactly ``target`` (`gate_key`) showing it ``open`` or
+    ``closed`` (closed without merge is unmerged); none, several, a failed read or another state (``merged``,
+    unknown): ``None``."""
+    same = gates.get(gate_key(target), ())
     snap = same[0] if len(same) == 1 else None
     return snap if snap is not None and snap.get("ok") is True and snap.get("state") in ("open", "closed") else None
 
@@ -330,64 +358,70 @@ def same_change_host(url: Any, target: Mapping[str, Any]) -> bool:
 def stack_candidates(served: Sequence[Mapping[str, Any]], unit_rows: Sequence[Mapping[str, Any]],
                      rounds: Sequence[Sequence[Sequence[Card]]], targets: Mapping[str, Mapping[str, Any]],
                      gates: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Clock-free ``{reason, observation, change, served, head_sha}`` by served key of each Queued Unit whose served
-    reason is ``verify_not_started`` and whose newest round's Build (also its latest Build: a tie gives nothing)
-    carries a stack parent target (`stack_reads.gather`) with one `_observation`: ``reason`` is the ``stack_parent``
-    reason (``parent.unit_key`` the one other served Unit on that Change, else ``None``; several: nothing),
-    ``observation`` what the gate observation's refresh deadline reads, ``change`` the lowercase ``(repo, number)``
-    a landing vetoes, ``served`` whether this Workstream serves the parent Change and ``head_sha`` its served target
-    head. `stack_at` adds the clock and the landing veto at read time."""
-    found = (_candidate(i, served, unit_rows, rounds[i], targets, gates) for i in range(len(served)))
+    """Clock-free ``{reason, observation, change, head_sha}`` by served key of each Queued Unit whose served reason
+    is ``verify_not_started`` and whose newest round's Build (also its latest Build: a tie gives nothing) carries a
+    stack parent target (`stack_reads.gather`) this Workstream serves (``served``; any other parent proves nothing),
+    with one `_observation` and one owning `_parent_unit`: ``reason`` is the ``stack_parent`` reason, ``observation``
+    what the gate observation's refresh deadline reads, ``change`` the lowercase ``(repo, number)`` a landing vetoes
+    and ``head_sha`` the parent's served target head. Owners and observations are indexed once, and each distinct
+    parent's owner is found once, before the per-Unit lookups. `stack_at` adds the clock and the landing veto."""
+    owners, seen, parents = _owners(unit_rows), dict[GateKey, list[Mapping[str, Any]]](), dict[GateKey, Optional[int]]()
+    for g in gates:
+        if isinstance(g, Mapping):
+            seen.setdefault(gate_key(g), []).append(g)
+
+    def parent_of(target: Mapping[str, Any]) -> Optional[int]:
+        key = gate_key(target)
+        if key not in parents:
+            parents[key] = _parent_unit(target, unit_rows, owners)
+        return parents[key]
+
+    found = (_candidate(i, served, unit_rows, rounds[i], targets, seen, parent_of) for i in range(len(served)))
     return {served[i]["key"]: c for i, c in enumerate(found) if c is not None}
 
 
 def _candidate(i: int, served: Sequence[Mapping[str, Any]], unit_rows: Sequence[Mapping[str, Any]],
                rounds: Sequence[Sequence[Card]], targets: Mapping[str, Mapping[str, Any]],
-               gates: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+               gates: Mapping[GateKey, Sequence[Mapping[str, Any]]],
+               parent_of: Callable[[Mapping[str, Any]], Optional[int]]) -> Optional[dict[str, Any]]:
     reason, newest = served[i].get("queue_reason"), rounds[-1] if rounds else ()
     if not reason or reason["kind"] != "verify_not_started" or not newest:
         return None
     build = newest[0]
     target = targets.get(str(build.get("id"))) \
         if _latest([c for c in unit_rows[i]["cards"] if norm_phase(c) == "build"]) is build else None
-    snap = _observation(target, gates) if target is not None else None
-    if target is None or snap is None:
-        return None
-    parents = _parent_unit(i, target, unit_rows)
-    ref, url, pr = format_change_ref(target["forge"], target["change_id"]), target.get("url"), build.get("pr")
-    own = pr.get("url") if isinstance(pr, Mapping) else None  # the Build's own handoff URL, when it recorded one
-    if parents is None or len(parents) > 1 or ref is None or not isinstance(url, str) \
-            or not same_change_host(snap.get("url"), target) or (own is not None and not same_change_host(own, target)):
-        return None  # forge or host disagree (e.g. a re-registered Repository): no stack fact
-    parent = {"ref": ref, "url": url, "unit_key": served[parents[0]]["key"] if parents else None}
+    if target is None or target.get("served") is not True:
+        return None  # only a parent Change this Workstream serves: it cannot establish another's current target
+    snap, parent = _observation(target, gates), parent_of(target)
+    ref, url = format_change_ref(target["forge"], target["change_id"]), target.get("url")
+    if snap is None or parent is None or parent == i or ref is None or not isinstance(url, str) \
+            or not same_change_host(snap.get("url"), target) or not handoff_agrees(build.get("pr"), target):
+        return None  # no one owner here, or forge or host disagree (e.g. a re-registered Repository): no stack fact
     raw_ci = snap.get("ci")
     ci = {k: raw_ci.get(k) for k in ("checks_passed", "checks_failed", "checks_pending")} \
         if isinstance(raw_ci, Mapping) else {}  # what its deadline reads
     deadline = {**{k: snap.get(k) for k in ("ok", "checked_at", "head_sha", "has_required_checks")}, "ci": ci}
-    head = target.get("head_sha") if target.get("served") is True else None
-    return {"reason": {"kind": "stack_parent", "sentence": STACK_PARENT.format(ref=ref), "on": [], "parent": parent},
+    head = target.get("head_sha")
+    return {"reason": {"kind": "stack_parent", "sentence": STACK_PARENT.format(ref=ref), "on": [],
+                       "parent": {"ref": ref, "url": url, "unit_key": served[parent]["key"]}},
             "observation": deadline, "change": [str(target["repo"]).lower(), target["change_id"]],
-            "served": target.get("served") is True, "head_sha": head if isinstance(head, str) else None}
+            "head_sha": head if isinstance(head, str) else None}
 
 
 def stack_at(candidates: Any, now_ms: int, landed: Optional[frozenset[tuple[str, int]]]) -> dict[str, dict[str, Any]]:
     """The ``stack_parent`` reason of each `stack_candidates` entry still proven at ``now_ms`` (UTC epoch ms): its
-    observation is neither future-dated nor due under the existing gate deadline (`trail.is_gate_snapshot_due` at the
-    parent's ``head_sha`` its Workstream serves, else unknown), an external (not ``served``) parent's is also younger
-    than `PENDING_TTL_S` (nothing this Workstream reads refreshes it), and ``landed`` (the governing landings read
-    for this request) does not settle its Change. An unreadable landing read (``None``), or a view predating the
-    candidates, serves none. Every input is the Workstream's own, so every read scope clocks it alike."""
+    observation is not due under the existing gate deadline alone (`trail.is_gate_snapshot_due` at the parent's
+    served ``head_sha``, ``None`` when its served target has none; a future-dated one is due), and ``landed`` (the
+    governing landings read for this request) does not settle its Change. An unreadable landing read (``None``), or
+    a view predating the candidates, serves none. Every input is the Workstream's own, so every read scope clocks it
+    alike."""
     if landed is None or not isinstance(candidates, Mapping):
         return {}
     now = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
 
     def current(c: Mapping[str, Any]) -> bool:
-        seen, served = c.get("observation"), c.get("served")
-        if not isinstance(seen, Mapping) or not isinstance(served, bool):
-            return False
-        checked = parse_iso_utc(seen.get("checked_at"))
-        fresh = served or (checked is not None and (now - checked).total_seconds() < PENDING_TTL_S)
-        return fresh and not is_gate_snapshot_due(seen, now, head_sha=c.get("head_sha"))
+        seen = c.get("observation")
+        return isinstance(seen, Mapping) and not is_gate_snapshot_due(seen, now, head_sha=c.get("head_sha"))
 
     return {key: c["reason"] for key, c in candidates.items() if tuple(c["change"]) not in landed and current(c)}
 

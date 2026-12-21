@@ -12,6 +12,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Iterator, Optional
 
 from tests._env import PLUGIN_ROOT
@@ -673,33 +674,48 @@ def _stack_reads(client: Any, now: float = STACK_T0 + 61) -> tuple[dict[str, Any
     return child["queue_reason"], detail
 
 
+def _child(detail: dict[str, Any]) -> dict[str, Any]:
+    return next(u for u in detail["units"] if u["title"] == "Child")
+
+
+def _linked(test: unittest.TestCase, client: Any, ref: str = "#7", url: str = "https://github.com/acme/sample/pull/7",
+            now: float = STACK_T0 + 61) -> tuple[dict[str, Any], str]:
+    """``(detail, parent key)``: both reads serve the child the full same-Workstream ``stack_parent`` reason naming
+    ``ref`` at ``url`` and its served ``Parent`` Unit, a distinct Unit."""
+    reason, detail = _stack_reads(client, now)
+    parent = next(u["key"] for u in detail["units"] if u["title"] == "Parent")
+    test.assertEqual(reason, {"kind": "stack_parent", "sentence": _stack_sentence(ref), "on": [],
+                              "parent": {"ref": ref, "url": url, "unit_key": parent}})
+    test.assertNotEqual(parent, _child(detail)["key"])
+    return detail, parent
+
+
 class TestStackParentRoutes(unittest.TestCase):
     def test_stack_parent_same_workstream_parent_links_the_change_and_its_unit(self):
         with _stacked() as (_, client):
             _observe()
-            reason, detail = _stack_reads(client)
-            parent = next(u for u in detail["units"] if u["key"].endswith("#7"))
-            self.assertEqual(reason, {"kind": "stack_parent", "sentence": _stack_sentence("#7"), "on": [],
-                                      "parent": {"ref": "#7", "url": "https://github.com/acme/sample/pull/7",
-                                                 "unit_key": parent["key"]}})
+            _, parent = _linked(self, client)
+            self.assertTrue(parent.endswith("#7"), parent)
 
     def test_stack_parent_closed_without_merge_is_unlanded(self):
         with _stacked() as (_, client):
             _observe(state="CLOSED")
-            self.assertEqual(_stack_reads(client)[0]["kind"], "stack_parent")
+            _linked(self, client)
 
-    def test_stack_parent_outside_the_workstream_links_only_the_change(self):
+    def test_stack_parent_outside_the_workstream_falls_back_even_when_freshly_observed(self):
+        # No Unit of ws-st serves #7: a successful open observation of it, right away or later, proves nothing here.
         with _stacked(parent_card=False) as (_, client):
-            _observe()
-            self.assertEqual(_stack_reads(client)[0]["parent"],
-                             {"ref": "#7", "url": "https://github.com/acme/sample/pull/7", "unit_key": None})
+            _observe(checks=("pass",))
+            for age in (0.001, 1, 24, 25, 100, 179):
+                with self.subTest(age=age):
+                    reason, detail = _stack_reads(client, STACK_T0 + 60 + age)
+                    self.assertEqual(reason, ORDINARY)
+                    self.assertNotIn("acme/sample/pull/7", json.dumps(detail))
 
     def test_stack_parent_gitlab_uses_the_merge_request_reference(self):
-        with _stacked(parent_card=False, forge="gitlab") as (_, client):
+        with _stacked(forge="gitlab") as (_, client):
             _observe(forge="gitlab")
-            reason, _ = _stack_reads(client)
-            self.assertEqual((reason["sentence"], reason["parent"]["ref"]), (_stack_sentence("!7"), "!7"))
-            self.assertRegex(reason["parent"]["url"], r"^https://gitlab\.com/acme/sample/-/merge_requests/7$")
+            _linked(self, client, "!7", "https://gitlab.com/acme/sample/-/merge_requests/7")
 
     def test_stack_parent_doubt_serves_the_ordinary_reason(self):
         cases = {
@@ -741,10 +757,10 @@ class TestStackParentRoutes(unittest.TestCase):
     def test_stack_parent_landing_and_gate_changes_show_on_the_next_warm_read(self):
         from factonio import trail
 
-        with _stacked(parent_card=False) as (_, client):
+        with _stacked() as (_, client):
             _observe()
             self.assertEqual(_stack_reads(client)[0]["kind"], "stack_parent")
-            _observe(ok=False, at=STACK_T0 + 61)  # an external gate-only transition re-keys the warm view
+            _observe(ok=False, at=STACK_T0 + 61)  # a gate-only transition re-keys the warm view
             self.assertEqual(_stack_reads(client, STACK_T0 + 62)[0], ORDINARY)
             _observe(at=STACK_T0 + 63)
             self.assertEqual(_stack_reads(client, STACK_T0 + 64)[0]["kind"], "stack_parent")
@@ -755,8 +771,8 @@ class TestStackParentRoutes(unittest.TestCase):
             self.assertEqual(_stack_reads(client, STACK_T0 + 64)[0], ORDINARY)
 
     def test_stack_parent_keeps_badges_actions_attention_and_refresh_targets(self):
-        def facts(stamp: Optional[str]) -> tuple[Any, ...]:
-            with _stacked(stamp, parent_card=False) as (home, client):
+        def facts(stamp: Optional[str], parent_card: bool) -> tuple[Any, ...]:
+            with _stacked(stamp, parent_card=parent_card) as (home, client):
                 _observe()
                 before = enrichment_snapshot(home)
                 reason, detail = _stack_reads(client)
@@ -768,10 +784,12 @@ class TestStackParentRoutes(unittest.TestCase):
                 units = [(u["key"], u["badge"], u["actions"], u.get("need")) for u in detail["units"]]
                 return reason["kind"], units, detail["needs_you_count"], detail["status"], targets
 
-        stacked, plain = facts("acme/sample#7"), facts(None)
-        self.assertEqual((stacked[0], plain[0]), ("stack_parent", "verify_not_started"))
-        self.assertEqual(stacked[1:], plain[1:])
-        self.assertNotIn(("acme-sample", 7), stacked[4])
+        for parent_card, kind in ((True, "stack_parent"), (False, "verify_not_started")):
+            with self.subTest(parent_card=parent_card):
+                stacked, plain = facts("acme/sample#7", parent_card), facts(None, parent_card)
+                self.assertEqual((stacked[0], plain[0]), (kind, "verify_not_started"))
+                self.assertEqual(stacked[1:], plain[1:])
+                self.assertEqual((("acme-sample", 7) in stacked[4]), parent_card)  # served here, else never read
 
 
 def _sibling_stack(conn: Any, title: str, at: float, tenant: str, number: Optional[int]) -> str:
@@ -812,24 +830,25 @@ class TestStackParentRetry1(unittest.TestCase):
         return home, client
 
     def test_stack_parent_one_observation_reads_alike_in_every_projection_scope(self):
+        # A shared stamp, but only ws-st serves #7: only its own child qualifies, in the joint list (either order of
+        # cold reads) and in each scoped detail, cold and warm; ws-other's child never borrows ws-st's evidence.
         _, client = self._two_workstreams()
         _observe()
         for cold in (True, False):
             with self.subTest(cold=cold):
                 found = _scope_reasons(client, cold=cold)
                 parent_key, child = found["ws-st"]["Parent"][0], found["ws-st"]["Child"][1]
-                other = found["ws-other"]["Other"][1]
                 self.assertEqual(child, {"kind": "stack_parent", "sentence": _stack_sentence("#7"), "on": [], "parent": {
                     "ref": "#7", "url": "https://github.com/acme/sample/pull/7", "unit_key": parent_key}})
-                self.assertEqual(other, {**child, "parent": {**child["parent"], "unit_key": None}})  # never another Workstream's card
+                self.assertEqual(found["ws-other"]["Other"][1], ORDINARY)
 
     def test_stack_parent_deadline_is_the_same_on_every_workstream(self):
-        # The existing gate deadline (`gate_snapshot_ttl_s`) at the parent's served target head, in every scope:
+        # The existing gate deadline (`gate_snapshot_ttl_s`) alone, at the parent's served target head, in every scope:
         # ws-st serves #7 (settled at that head or with no served head: 180 s; pending checks or a moved head: 25 s);
-        # ws-other never does, so its external parent holds at most the pending 25 s.
+        # ws-other never does, so its child never shows the stack, like ws-st's own child once no Unit serves #7.
         cases = {"settled, served head": (True, STACK_HEAD, ("pass",), 180),
                  "settled, no served head": (None, STACK_HEAD, ("pass",), 180),
-                 "settled, external to both": (False, STACK_HEAD, ("pass",), 25),
+                 "settled, served by neither": (False, STACK_HEAD, ("pass",), 0),
                  "moved head": (True, "b" * 40, ("pass",), 25), "pending checks": (True, STACK_HEAD, ("running",), 25)}
         for name, (parent_card, head, checks, ttl) in cases.items():
             with self.subTest(name):
@@ -837,8 +856,8 @@ class TestStackParentRetry1(unittest.TestCase):
                 if parent_card is None:
                     _set_run_meta(home, 7, head_sha=None)
                 _observe(head=head, checks=checks)
-                for age in sorted({1, 24, 25, 30, 179, ttl - 1, ttl}):
-                    want = ["stack_parent" if age < limit else "verify_not_started" for limit in (ttl, 25)]
+                for age in sorted({1, 24, 25, 30, 179, 180, max(ttl - 1, 1), max(ttl, 1)}):
+                    want = [("stack_parent" if age < ttl else "verify_not_started"), "verify_not_started"]
                     found = _scope_reasons(client, STACK_T0 + 60 + age)
                     self.assertEqual([found[w][t][1]["kind"] for w, t in (("ws-st", "Child"), ("ws-other", "Other"))],
                                      want, (name, age))
@@ -851,12 +870,10 @@ class TestStackParentRetry1(unittest.TestCase):
                 with connect_closing(db_path=home / "kanban.db") as conn:
                     _sibling_stack(conn, "Sibling", STACK_T0 + 4, "ws-st", None)  # still building: no handoff
                 _observe()
-                reason, detail = _stack_reads(client)
-                titles = {u["key"]: u["title"] for u in detail["units"]}
-                self.assertEqual(reason["kind"], "stack_parent")
-                self.assertEqual(titles.get(reason["parent"]["unit_key"]), "Parent" if parent_card else None, reason)
-                if not parent_card:
-                    self.assertIsNone(reason["parent"]["unit_key"])
+                if parent_card:
+                    _linked(self, client)
+                else:  # the still-running sibling grouped on #7 is stacked on it: no owner, no stack fact
+                    self.assertEqual(_stack_reads(client)[0], ORDINARY)
 
     def test_stack_parent_a_conflicting_build_repository_vetoes_the_stamp(self):
         from hermes_cli.kanban_db_connect import connect_closing
@@ -864,7 +881,7 @@ class TestStackParentRetry1(unittest.TestCase):
         from factonio.repos import add_repo
 
         for conflict in (None, "pr", "local"):
-            with self.subTest(conflict=conflict), _stacked(parent_card=False) as (home, client):
+            with self.subTest(conflict=conflict), _stacked() as (home, client):
                 other = home / "dev" / "other"
                 (other / ".git").mkdir(parents=True)
                 add_repo("acme/other", local_path=str(other), clone=False, inspect_remote=False)
@@ -880,11 +897,12 @@ class TestStackParentRetry1(unittest.TestCase):
                             conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?", (json.dumps(meta), run_id))
                     conn.commit()
                 ws.memo.clear()
-                reason, detail = _stack_reads(client)
-                self.assertEqual(reason["kind"], "verify_not_started" if conflict else "stack_parent")
                 if conflict:
+                    reason, detail = _stack_reads(client)
                     self.assertEqual(reason, ORDINARY)
-                    self.assertNotIn("acme/sample/pull/7", json.dumps(detail))
+                    self.assertNotIn("acme/sample/pull/7", json.dumps(_child(detail)))
+                else:
+                    _linked(self, client)
 
     def test_stack_parent_stamp_never_reaches_the_cards_response(self):
         for stamp in ("acme/sample#7", "/home/u/.hermes/profiles/x#7", "acme-sample#7"):
@@ -932,17 +950,13 @@ class TestStackParentRetry2(unittest.TestCase):
             kinds = _poll(client, range(1, 302, 5), tuple(60 * k + 2 for k in range(1, 6)))
             self.assertEqual((len(kinds), set(kinds)), (61, {"stack_parent"}))
 
-    def test_stack_parent_external_parent_shows_until_due_then_never_flickers_back(self):
-        from factonio.trail.gate_snapshots import PENDING_TTL_S
-
-        with _stacked(parent_card=False) as (_, client):  # no projected read refreshes an external parent
+    def test_stack_parent_outside_the_workstream_never_shows_while_polled(self):
+        # The same cadence, but no Unit of ws-st serves #7: from the first read on, it stays the ordinary reason.
+        with _stacked(parent_card=False) as (_, client):
             _observe(checks=("pass",))
-            ages = range(0, 301, 5)
-            self.assertEqual(_poll(client, ages), ["stack_parent" if a < PENDING_TTL_S else "verify_not_started" for a in ages])
-            self.assertEqual(_stack_reads(client, STACK_T0 + 60 + PENDING_TTL_S - 0.001)[0]["kind"], "stack_parent")
-            _observe(at=STACK_T0 + 60 + 301, checks=("pass",))  # only a new observation brings it back
-            self.assertEqual(_stack_reads(client, STACK_T0 + 60 + 302)[0]["kind"], "stack_parent")
-            self.assertEqual(_stack_reads(client, STACK_T0 + 60 + 301 + PENDING_TTL_S)[0], ORDINARY)
+            self.assertEqual(_stack_reads(client, STACK_T0 + 60.001)[0], ORDINARY)
+            kinds = _poll(client, range(1, 302, 5), tuple(60 * k + 2 for k in range(1, 6)))
+            self.assertEqual((len(kinds), set(kinds)), (61, {"verify_not_started"}))
 
     def test_stack_parent_each_workstream_clocks_its_own_served_head_in_every_scope(self):
         # ws-other serves #7 through its own Verify at ``other_head``; ws-st at the parent Build's head. Neither
@@ -961,38 +975,47 @@ class TestStackParentRetry2(unittest.TestCase):
                     self.assertEqual([found["ws-st"]["Child"][1]["kind"], found["ws-other"]["Other"][1]["kind"]], want)
 
     def test_stack_parent_needs_one_forge_and_host_across_registry_observation_and_build(self):
-        ghe, lab = "ghe.example.com", "https://gitlab.com/acme/sample/-/merge_requests/7"
+        ghe, port, lab = "ghe.example.com", "ghe.example.com:8443", "https://gitlab.com/acme/sample/-/merge_requests/7"
         cases = {  # (registry, observation, the Build's own handoff URL, the served parent URL or None: ordinary)
             "github.com read vs Enterprise registration": ({"host": ghe}, {}, None, None),
             "Enterprise read and registration": ({"host": ghe}, {"url": _change_url("github", 7, ghe)}, None,
                                                  _change_url("github", 7, ghe)),
+            "Enterprise Build on its registered port": ({"host": port}, {"url": _change_url("github", 7, port)},
+                                                        _change_url("github", 8, port), _change_url("github", 7, port)),
+            "Enterprise Build without the registered port": ({"host": port}, {"url": _change_url("github", 7, port)},
+                                                             _change_url("github", 8, ghe), None),
             "GitHub Build vs GitLab re-registration": ({"forge": "gitlab"}, {"forge": "gitlab"}, _change_url("github", 8), None),
+            "Enterprise Build vs GitLab re-registration": ({"forge": "gitlab"}, {"forge": "gitlab"}, _change_url("github", 8, ghe), None),
+            "unreadable Build handoff": ({}, {}, "https://github.com/acme/sample/pulls/8", None),
             "GitLab Build and registration": ({"forge": "gitlab"}, {"forge": "gitlab"}, _change_url("gitlab", 8), lab),
             "GitHub read vs GitLab registration": ({"forge": "gitlab"}, {"forge": "gitlab", "url": _change_url("github", 7)}, None, None),
         }
         for name, (registry, observe, handoff, url) in cases.items():
-            with self.subTest(name), _stacked(parent_card=False, **registry) as (home, client):
+            with self.subTest(name), _stacked(**registry) as (home, client):
                 if handoff:
                     _set_run_meta(home, 8, published_pr=handoff)
                 _observe(**observe)
-                reason, detail = _stack_reads(client)
                 if url is None:
+                    reason, detail = _stack_reads(client)
                     self.assertEqual(reason, ORDINARY)
-                    self.assertNotIn("acme/sample/pull/7", json.dumps(detail))
-                    self.assertNotIn("merge_requests/7", json.dumps(detail))
+                    for link in ("pull/7", "merge_requests/7"):
+                        self.assertNotIn(link, json.dumps(_child(detail)))
                 else:
-                    self.assertEqual((reason["kind"], reason["parent"]["url"], reason["parent"]["unit_key"]), ("stack_parent", url, None))
+                    _linked(self, client, "!7" if "merge_requests" in url else "#7", url)
 
-    def test_stack_parent_an_old_parent_card_on_another_forge_is_not_the_parent_unit(self):
-        for parent_url, owned in ((_change_url("github", 7), False), (_change_url("gitlab", 7), True)):
-            with self.subTest(owned=owned), _stacked(forge="gitlab") as (home, client):
+    def test_stack_parent_an_old_parent_card_on_another_forge_or_host_is_not_the_parent_unit(self):
+        # After a GitLab re-registration, a parent card handed off on github.com or an Enterprise host, or with an
+        # unreadable handoff, owns no GitLab !7: with no owner here the child keeps the ordinary reason.
+        for parent_url, owned in ((_change_url("github", 7), False), (_change_url("github", 7, "ghe.example.com"), False),
+                                  ("https://gitlab.com/acme/sample/merge_requests/7", False), (_change_url("gitlab", 7), True)):
+            with self.subTest(parent_url=parent_url), _stacked(forge="gitlab") as (home, client):
                 _set_run_meta(home, 7, published_pr=parent_url)
                 _set_run_meta(home, 8, published_pr=_change_url("gitlab", 8))
                 _observe(forge="gitlab")
-                reason, detail = _stack_reads(client)
-                parent = next(u["key"] for u in detail["units"] if u["title"] == "Parent")
-                self.assertEqual((reason["kind"], reason["parent"]["ref"], reason["parent"]["unit_key"]),
-                                 ("stack_parent", "!7", parent if owned else None))
+                if owned:
+                    _linked(self, client, "!7", _change_url("gitlab", 7))
+                else:
+                    self.assertEqual(_stack_reads(client)[0], ORDINARY)
 
 
 def _subgroup(home: Path, repo: str) -> str:
@@ -1072,11 +1095,7 @@ class TestStackParentRetry3(unittest.TestCase):
                 self.assertTrue(capture_gate_snapshot(
                     {"ok": True, "repo": repo, "url": url, "state": "OPEN", "head_sha": STACK_HEAD, "check_details": []},
                     repo_slug=slug, forge="gitlab", change_id=7, url=url, now=datetime.fromtimestamp(STACK_T0 + 60, timezone.utc)))
-                reason, detail = _stack_reads(client)
-                parent = next(u["key"] for u in detail["units"] if u["title"] == "Parent")
-                self.assertEqual(reason, {"kind": "stack_parent", "sentence": _stack_sentence("!7"), "on": [],
-                                          "parent": {"ref": "!7", "url": url, "unit_key": parent}})
-                self.assertNotEqual(parent, next(u["key"] for u in detail["units"] if u["title"] == "Child"))
+                _linked(self, client, "!7", url)
 
     def test_stack_parent_malformed_subgroup_stamps_stay_ordinary(self):
         for stamp in ("acme//sample#7", "/acme/team/sample#7", "acme/team/sample/#7", "acme/team/other#7", "acme/team/sample#0"):
@@ -1085,11 +1104,82 @@ class TestStackParentRetry3(unittest.TestCase):
                 self.assertEqual(_stack_reads(client)[0], ORDINARY)
 
 
+class _Counted(Mapping[str, Any]):
+    """A stack stamp counting every read of it (key lookups and iteration) into ``count[0]``."""
+
+    def __init__(self, raw: Mapping[str, Any], count: list[int]) -> None:
+        self.raw, self.count = raw, count
+
+    def __getitem__(self, key: str) -> Any:
+        self.count[0] += 1
+        return self.raw[key]
+
+    def __len__(self) -> int:
+        return len(self.raw)
+
+    def __iter__(self) -> Iterator[str]:
+        self.count[0] += 1
+        return iter(self.raw)
+
+
+class TestStackParentLinearCost(unittest.TestCase):
+    def test_stack_parent_stamp_visits_grow_linearly_with_builds_on_one_parent(self):
+        # 100, 200 and 400 finished Builds stamped on the one served parent #7, each its own Queued Unit: both reads
+        # serve every one the stack reason while the stamps are read a bounded number of times per Build.
+        from unittest import mock
+
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.metrics import card_memo
+
+        real, visits = card_memo._stack_parent, {}
+        for n in (100, 200, 400):
+            count = [0]
+            with self.subTest(builds=n), _stacked() as (home, client):
+                with connect_closing(db_path=home / "kanban.db") as conn:
+                    for k in range(n - 1):
+                        _sibling_stack(conn, f"Sib{k}", STACK_T0 + 4, "ws-st", 100 + k)
+                _observe()
+                with mock.patch.object(card_memo, "_stack_parent",
+                                       lambda header, c=count: None if (found := real(header)) is None else _Counted(found, c)):
+                    ws.memo.clear()
+                    _, detail = _stack_reads(client)
+                kinds = [(u["queue_reason"] or {}).get("kind") for u in detail["units"] if u["title"] != "Parent"]
+                self.assertEqual((len(kinds), set(kinds)), (n, {"stack_parent"}))
+                visits[n] = count[0]
+        self.assertLessEqual(visits[400], 12 * 400, visits)
+        for small, big in ((100, 200), (200, 400)):
+            self.assertLessEqual(visits[big], 2 * visits[small] + 24, visits)  # linear: e31c5911 grew 4x per doubling
+
+    def test_stack_parent_builds_on_one_parent_share_one_membership_set(self):
+        from factonio.projections import stack_reads
+
+        registry = {"acme-sample": {"slug": "acme-sample", "repo": "acme/sample", "forge": "github"}}
+        cards = [{"id": str(i), "phase": "build", "repo_stamp": "acme/sample", "pr": {"repo": "acme/sample", "number": 100 + i}}
+                 for i in range(300)]
+        builds = [{"id": str(i), "stack_parent": {"repo": "acme/sample" if i % 2 else "acme-sample", "number": 7 + i % 3}}
+                  for i in range(300)]
+        own = [{"forge": "github", "repo": "acme/sample", "repo_slug": "acme-sample", "change_id": c, "head_sha": None} for c in (7, 8)]
+        targets, gates = stack_reads.gather({"ws": cards}, {"workstreams": {"ws": {"change_gates": []}}}, {"ws": own},
+                                            registry, {"ws": builds})
+        by_parent: dict[int, list[Any]] = {}
+        for t in targets["ws"].values():
+            by_parent.setdefault(t["change_id"], []).append(t["stacked"])
+        self.assertEqual(sorted(by_parent), [7, 8, 9])
+        for change, sets in by_parent.items():
+            with self.subTest(change=change):
+                self.assertEqual(len({id(m) for m in sets}), 1)  # one shared collection, never a copy per Build
+                self.assertIsInstance(sets[0], frozenset)
+                self.assertEqual(sets[0], {str(i) for i in range(300) if 7 + i % 3 == change})  # by repo or slug alike
+        self.assertEqual({c: t["served"] for t in targets["ws"].values() for c in [t["change_id"]]}, {7: True, 8: True, 9: False})
+        self.assertEqual(gates, {"ws": []})
+
+
 class TestStackParentContract(unittest.TestCase):
     def test_stack_parent_reason_invariants(self):
         schemas = _schemas()
         ok = {"kind": "stack_parent", "sentence": _stack_sentence("#568"), "on": [],
-              "parent": {"ref": "#568", "url": "https://github.com/acme/api/pull/568", "unit_key": None}}
+              "parent": {"ref": "#568", "url": "https://github.com/acme/api/pull/568", "unit_key": "pr:acme/api#568"}}
         schemas.QueueReasonV2.model_validate(ok)
         schemas.QueueReasonV2.model_validate({**ok, "sentence": _stack_sentence("!5"), "parent": {**ok["parent"], "ref": "!5"}})
         parent = ok["parent"]
@@ -1097,6 +1187,7 @@ class TestStackParentContract(unittest.TestCase):
                {**ok, "on": ["pr:x"]}, {**ok, "parent": {**parent, "url": "http://github.com/x"}},
                {**ok, "parent": {**parent, "url": "javascript:alert(1)"}}, {**ok, "parent": {**parent, "url": "https://a b"}},
                {**ok, "parent": {**parent, "ref": "568"}}, {**ok, "parent": {**parent, "unit_key": ""}},
+               {**ok, "parent": {**parent, "unit_key": None}}, {**ok, "parent": {k: parent[k] for k in ("ref", "url")}},
                {**ORDINARY, "parent": parent}, {**ok, "parent": {**parent, "extra": 1}}]
         for payload in bad:
             with self.subTest(payload=payload), self.assertRaises(ValueError):
@@ -1124,22 +1215,20 @@ class TestStackParentContract(unittest.TestCase):
 
         seen = {"ok": True, "checked_at": "2026-12-20T00:00:10Z", "head_sha": None, "has_required_checks": None, "ci": {}}
         at = 1_797_724_810_000  # seen["checked_at"] in UTC epoch ms
-        cand = {"u": {"reason": {"kind": "stack_parent"}, "observation": seen, "change": ["acme/a", 7],
-                      "served": True, "head_sha": None}}
+        cand = {"u": {"reason": {"kind": "stack_parent"}, "observation": seen, "change": ["acme/a", 7], "head_sha": None}}
         self.assertEqual(deps.stack_at(cand, at, frozenset()), {"u": {"kind": "stack_parent"}})
         self.assertEqual(deps.stack_at(cand, at + PENDING_TTL_S * 1000 - 1, frozenset()), {"u": {"kind": "stack_parent"}})
         for now, landed in ((at - 1, frozenset()), (at + PENDING_TTL_S * 1000, frozenset()),
                             (at, frozenset({("acme/a", 7)})), (at, None)):
             self.assertEqual(deps.stack_at(cand, now, landed), {}, (now, landed))
         self.assertEqual(deps.stack_at({"u": {**cand["u"], "observation": {**seen, "checked_at": None}}}, at, frozenset()), {})
-        for missing in ("served", "observation"):
-            self.assertEqual(deps.stack_at({"u": {k: v for k, v in cand["u"].items() if k != missing}}, at, frozenset()), {})
+        self.assertEqual(deps.stack_at({"u": {k: v for k, v in cand["u"].items() if k != "observation"}}, at, frozenset()), {})
         self.assertEqual(deps.stack_at(None, at, frozenset()), {})
-        # A settled observation: the terminal deadline at its served head or with none served; a moved head, or an
-        # external parent (nothing this Workstream reads refreshes it), is due at the pending one.
+        # A settled observation: the terminal deadline at its served head or with none served; a moved head is due
+        # at the pending one. The existing deadline alone: no other age cap.
         settled = {**cand["u"], "observation": {**seen, "head_sha": STACK_HEAD, "ci": {"checks_passed": 1, "checks_failed": 0, "checks_pending": 0}}}
-        for found, ttl in (({"served": True, "head_sha": None}, TERMINAL_TTL_S), ({"served": True, "head_sha": STACK_HEAD}, TERMINAL_TTL_S),
-                           ({"served": True, "head_sha": "b" * 40}, PENDING_TTL_S), ({"served": False, "head_sha": None}, PENDING_TTL_S)):
+        for found, ttl in (({"head_sha": None}, TERMINAL_TTL_S), ({"head_sha": STACK_HEAD}, TERMINAL_TTL_S),
+                           ({"head_sha": "b" * 40}, PENDING_TTL_S)):
             self.assertEqual(deps.stack_at({"u": {**settled, **found}}, at + ttl * 1000 - 1, frozenset()), {"u": {"kind": "stack_parent"}}, found)
             self.assertEqual(deps.stack_at({"u": {**settled, **found}}, at + ttl * 1000, frozenset()), {}, found)
         payload = {"units": [{"key": "u", "queue_reason": dict(ORDINARY)}, {"key": "v", "queue_reason": None}]}

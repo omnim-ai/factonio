@@ -221,7 +221,7 @@ describe('Work tab: Unit identity reads stay linear in the served collection', (
 describe('Work tab: a stack_parent reason', () => {
   const STACKED = "Its Build passed. It's stacked on #568, which hasn't landed yet."
   const PR = 'https://github.com/omnim-ai/factonio/pull/568'
-  const stacked = (unitKey: string | null) => ({ kind: 'stack_parent', sentence: STACKED, on: [], parent: { ref: '#568', url: PR, unit_key: unitKey } })
+  const stacked = (unitKey: string) => ({ kind: 'stack_parent', sentence: STACKED, on: [], parent: { ref: '#568', url: PR, unit_key: unitKey } })
   const withReason = (r: unknown) => [OUTSIDE, GRAND, { ...CHILD, queue_reason: r }, ROOT]
   /** Mount with a recording host and return the tree, the opened URLs and the mount. */
   function mounted(hash: string) {
@@ -247,10 +247,10 @@ describe('Work tab: a stack_parent reason', () => {
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&unit=pr%3A1`)
   })
 
-  test('Workstreams list and no-plan list: the reason is a sibling line under the row button; an outside parent links only the PR', async () => {
+  test('Workstreams list and no-plan list: the reason is a sibling line under the row button; a parent key not in that list links only the PR', async () => {
     for (const [hash, plan] of [['#/factonio?tab=work', PLAN], [INSPECT, null]] as const) {
       v2Env()
-      current.list = listOf([summary({ units: withReason(stacked(null)) })])
+      current.list = listOf([summary({ units: withReason(stacked('pr:9')) })])  // pr:9: not a Unit of this list
       current.detail = detail({ units: withReason(stacked('pr:1')), dependency_plan: plan })
       const { tree, opened } = mounted(hash)
       const row = get(hash === INSPECT ? unitsOf(tree) : tree, n => hasCls('fc2-unit')(n) && n.props['data-unit'] === 'pr:2', 'pr:2')

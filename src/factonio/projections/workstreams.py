@@ -743,11 +743,11 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
         ws, {}).get("repo"), policies) for ws in names})
     builds = {ws: metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq) for ws in names}
-    out, (stack, stack_gates, stack_reads_of) = {}, stack_reads.gather(by_ws, result, gates, registry, builds)
+    out, (stack, stack_gates) = {}, stack_reads.gather(by_ws, result, gates, registry, builds)
     for ws in names:
         mine = by_ws.get(ws, [])
-        if reads is not None:  # parent-only targets: read, never refreshed (`open_gate_targets`)
-            reads[ws] = (tuple([*gates.get(ws, ()), *stack_reads_of.get(ws, ())]), metrics.summary_read_set(mine, ws, keys.get(ws)))
+        if reads is not None:
+            reads[ws] = (tuple(gates.get(ws, ())), metrics.summary_read_set(mine, ws, keys.get(ws)))
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), builds[ws])

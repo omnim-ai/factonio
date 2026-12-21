@@ -1,11 +1,10 @@
 """Thin shell of a Queued Unit's ``stack_parent`` reason (`dependencies.stack_candidates` decides, `stack_at` clocks).
 
-`gather` runs inside one `/v2` Workstream projection: each Workstream's stamped stack parent targets
-(`card_repos.stack_parent_targets`) and their stored gate observations, reusing the ones the Workstream already read
-and batch-reading the rest **for display only** (never a refresh, action, attention or closure input); those extra
-targets join the view's read set, so a parent gate write re-keys it. A parent the Workstream serves (one of its
-`change_gate_targets`) is clocked at that served target head; any other parent is external. `clock` runs per
-request: one batched landing read (`trail.merged_prs_from_trail` semantics, by Repository and number on any
+`gather` runs inside one `/v2` Workstream projection and reads nothing new: each Workstream's stamped stack parent
+targets (`card_repos.stack_parent_targets`), whether it serves each one (one of its own `change_gate_targets`, at that
+target's head) and the gate observations of those it serves from its own `metrics.thread_cards` read. A parent it
+does not serve proves nothing, so no other Workstream's evidence and no extra gate read is ever used. `clock` runs
+per request: one batched landing read (`trail.merged_prs_from_trail` semantics, by Repository and number on any
 Workstream) and the clock, so a warm, scoped or restored view drops the stack fact once its parent lands or its
 observation falls due. No forge request and no board read beyond the Workstream's own projection.
 """
@@ -32,43 +31,44 @@ def _key(target: Mapping[str, Any]) -> tuple[str, str, Any]:
     return str(target.get("forge") or ""), str(target.get("repo") or "").strip().lower(), target.get("change_id")
 
 
-def _stacked_on(target: Mapping[str, Any], stamps: Mapping[str, Any]) -> list[str]:
-    """The Builds whose stack stamp names ``target`` (by its repo or slug and number): stacked on it, never its
-    owner, even while a still-running one's card is served on that Change."""
-    names = {str(target["repo"]).lower(), str(target["repo_slug"]).lower()}
-    return sorted(cid for cid, s in stamps.items() if isinstance(s, Mapping) and s.get("number") == target["change_id"]
-                  and str(s.get("repo") or "").lower() in names)
+def _members(stamps: Mapping[str, Any]) -> dict[tuple[str, Any], set[str]]:
+    """The Builds stamped on each ``(lowercase repo or slug as stamped, number)``, indexed in one pass."""
+    out: dict[tuple[str, Any], set[str]] = {}
+    for cid, s in stamps.items():
+        if isinstance(s, Mapping):
+            out.setdefault((str(s.get("repo") or "").lower(), s.get("number")), set()).add(cid)
+    return out
 
 
 def gather(by_ws: Mapping[Any, Sequence[Mapping[str, Any]]], result: Mapping[str, Any],
            own: Mapping[str, Sequence[Mapping[str, Any]]], registry: Mapping[str, Any],
            builds: Mapping[str, Sequence[Mapping[str, Any]]]
-           ) -> tuple[dict[str, Targets], dict[str, list[Mapping[str, Any]]], dict[str, tuple[dict[str, Any], ...]]]:
-    """``(stack targets, their gate observations, extra read targets)`` per Workstream of ``by_ws`` (its cards):
-    ``builds`` holds each Workstream's `card_memo.build_stamps` (the only stack stamps), ``own`` its
-    `change_gate_targets` and ``result`` the `metrics.thread_cards` read (its ``change_gates``). A target the
-    Workstream serves (one of ``own``) is ``served`` at that target's ``head_sha``; any other is external
-    (``served`` false, no head); ``stacked`` lists the Builds stamped on it (`_stacked_on`). Each Change is observed from exactly one source per Workstream (its own read, else
-    one batched read of every Workstream's missing parents), so the batch a view is projected in never changes its
-    evidence."""
-    served = {str(ws): {_key(o): o.get("head_sha") for o in ts} for ws, ts in own.items()}
+           ) -> tuple[dict[str, Targets], dict[str, list[Mapping[str, Any]]]]:
+    """``(stack targets, their gate observations)`` per Workstream of ``by_ws`` (its cards): ``builds`` holds each
+    Workstream's `card_memo.build_stamps` (the only stack stamps), ``own`` its `change_gate_targets` and ``result``
+    the `metrics.thread_cards` read (its ``change_gates``). A target is ``served`` when it is one of ``own``, at that
+    target's ``head_sha``; ``stacked`` is the one shared, immutable set of the Builds stamped on it (never its owner),
+    built once per distinct parent from a one-pass index of the stamps, and its observations are the Workstream's
+    own read of it."""
     targets: dict[str, Targets] = {}
+    gates: dict[str, list[Mapping[str, Any]]] = {}
     for ws, cards in by_ws.items():
-        stamps, mine = {str(b.get("id")): b.get("stack_parent") for b in builds.get(str(ws), ())}, served.get(str(ws), {})
-        targets[str(ws)] = {cid: {**t, "url": change_url(registry.get(t["entry"]), t["change_id"]),
-                                  "served": _key(t) in mine, "head_sha": mine.get(_key(t)), "stacked": _stacked_on(t, stamps)}
-                            for cid, t in stack_parent_targets(cards, stamps, registry).items()}
-    extra = {ws: tuple({_key(t): {k: t[k] for k in ("forge", "repo", "repo_slug", "change_id")} | {"head_sha": None}
-                        for t in ts.values() if not t["served"]}.values()) for ws, ts in targets.items()}
-    batch = {_key(t): t for ts in extra.values() for t in ts}
-    read = trail.read_gate_snapshots_for_targets(batch.values()) if batch else []
-    meta, gates = result.get("workstreams") or {}, dict[str, list[Mapping[str, Any]]]()
-    for ws, ts in targets.items():
-        here = {_key(t) for t in ts.values() if t["served"]}
-        away = {_key(t) for t in ts.values()} - here
-        gates[ws] = [*(g for g in (meta.get(ws) or {}).get("change_gates") or () if isinstance(g, Mapping) and _key(g) in here),
-                     *(g for g in read if isinstance(g, Mapping) and _key(g) in away)]
-    return targets, gates, extra
+        stamps = {str(b.get("id")): b.get("stack_parent") for b in builds.get(str(ws), ())}
+        mine = {_key(o): o.get("head_sha") for o in own.get(str(ws), ())}
+        index, parents = _members(stamps), dict[tuple[str, str, Any], dict[str, Any]]()
+        found: Targets = {}
+        for cid, t in stack_parent_targets(cards, stamps, registry).items():
+            key = _key(t)
+            if key not in parents:
+                names = {(str(t[k]).lower(), t["change_id"]) for k in ("repo", "repo_slug")}
+                parents[key] = {"url": change_url(registry.get(t["entry"]), t["change_id"]), "served": key in mine,
+                                "head_sha": mine.get(key), "stacked": frozenset().union(*(index.get(n, ()) for n in names))}
+            found[cid] = {**t, **parents[key]}
+        targets[str(ws)] = found
+        here = {key for key, p in parents.items() if p["served"]}
+        gates[str(ws)] = [g for g in ((result.get("workstreams") or {}).get(ws) or {}).get("change_gates") or ()
+                          if isinstance(g, Mapping) and _key(g) in here]
+    return targets, gates
 
 
 def landed(changes: Iterable[tuple[str, int]]) -> Optional[frozenset[tuple[str, int]]]:
