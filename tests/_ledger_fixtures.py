@@ -182,6 +182,25 @@ def mechanical_failure(build: str, *, unit: Optional[str] = "u1") -> str:
                                  **({"unit": unit} if unit is not None else {})})["id"]) + "#1"
 
 
+def assert_unbound_then_retry(tc: Any, refusal: str, build: str, *, unit: Optional[str] = "u1") -> str:
+    """The shared refusal-then-retry contract: a Build of ``unit`` whose open findings give no reason refuses
+    (``refusal``) on TestCase ``tc``, then a failing Mechanical Verification receipt of ``build`` (an independent
+    reason, `mechanical_failure`) lets the same request start the Retry: its Card body."""
+    import os
+    import sqlite3
+
+    from factonio.orchestrator import spawn_build_card
+
+    def build_card() -> str:
+        return str(spawn_build_card(REPO, WS, "Unit", "Fix", **({"unit": unit} if unit is not None else {}))["task_id"])
+    with tc.assertRaisesRegex(ValueError, refusal):
+        build_card()
+    mechanical_failure(build, unit=unit)
+    task_id = build_card()
+    with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
+        return str(conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()[0])
+
+
 def reviewer(role: str, *, head: str = SHA1, pr: int = 7) -> str:
     """Specialist ``sec``'s Card header (``role``) on Change ``pr`` at ``head``: a valid decider (`reviewed`)."""
     return SPECIALIST.format(role=role) + verify_header(head, pr)

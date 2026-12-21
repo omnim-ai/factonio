@@ -61,7 +61,7 @@ from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
 from .rounds import (  # the prior-finding stamps live beside the rounds they bind (re-exported here)
-    FINDING_ID_PATTERN, FINDING_KINDS as FINDING_KINDS, FINDING_STATUSES as FINDING_STATUSES,
+    FINDING_ID_PATTERN, LANE_OF_PHASE, FINDING_KINDS as FINDING_KINDS, FINDING_STATUSES as FINDING_STATUSES,
     PRIOR_FINDINGS_LABEL as PRIOR_FINDINGS_LABEL, SEVERITIES as SEVERITIES, board_order, bound_prior_status,
     full_sha as _full_sha, parse_prior_findings_stamp as parse_prior_findings_stamp,
     parse_prior_sources_stamp as parse_prior_sources_stamp, prior_findings_stamp as prior_findings_stamp,
@@ -94,7 +94,6 @@ QUALIFYING_LABEL = "Qualifying findings (this Retry's reason; their repairs are 
 GROUP_HISTORY = "History: a reported id its Card's selected run does not record (no repair owed, never counted or decided)"
 NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or CLI flag that the Specification does "
                           "not ask for.")
-_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 _COMPLETED_STATUSES = ("done", "archived")
 _EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
 _INERT_ESCAPES_RE = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
@@ -111,8 +110,8 @@ def card_lane(card: Mapping[str, Any], *, advisory: bool = False) -> Optional[st
     advisory reviewer too, which only the ledger's entries read: never a round's pass or an unfinished Card), else
     ``None``."""
     phase = classify_phase_from_card(card)
-    if phase in _LANE_OF_PHASE:
-        return _LANE_OF_PHASE[phase]
+    if phase in LANE_OF_PHASE:
+        return LANE_OF_PHASE[phase]
     stamp = parse_specialist_stamp(card.get("body")) if phase == SPECIALIST_PHASE else None
     if stamp is not None and (stamp["role"] == "required" or advisory and stamp["role"] == "advisory"):
         return f"specialist:{stamp['reviewer_id']}"
@@ -270,48 +269,57 @@ def _same_change(change: Any, origin: Any) -> bool:
     return change is not None and origin is not None and tuple(change)[:4] == tuple(origin)[:4]
 
 
-def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], advisory: bool,
-                   bind: Optional[Callable[..., Any]] = None) -> str:
-    """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel
-    (even one created before ``source``'s Card) that saw the selected run (`_seen`); one that decides nothing, or a
-    ``fixed`` outcome from a Card on an older Build or beside a member that saw another run, is skipped for the next
-    older decider. With none: ``open``. When ``bind`` binds ``source``'s own report to a numbered Change, only a
-    report it binds to that same Change votes (`_change`): an invalid one (another Change, a crashed or superseded
-    run, an unlinked Card) neither fixes nor reopens it."""
-    origin = _change(bind, source)
-
-    def bound(v: Mapping[str, Any]) -> bool:
-        return _seen(v, source, finding_id)[0] == "bound" and (origin is None or _same_change(_change(bind, v), origin))
-    later = [v for v in verdicts if v["completed"] and _decides_after(v, source) and bound(v)]
+def _latest_status(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
+                   admits: Callable[[Mapping[str, Any]], bool],
+                   decide: Callable[[Mapping[str, Any]], tuple[Optional[str], Sequence[Mapping[str, Any]]]]) -> str:
+    """The one status-selection rule of every lane: the newest completed later Verdict of ``source``'s lane
+    (`_decides_after`) that ``admits`` and whose ``decide`` (``(outcome, the deciding Verdicts)``) is ``open``, or
+    ``fixed`` with every deciding Verdict on the finding's Build or a newer one (never an older Build's review),
+    decides; one deciding nothing is skipped for the next older. With none: ``open``."""
+    later = [v for v in verdicts if v["completed"] and _decides_after(v, source) and admits(v)]
     for decider in sorted(later, key=lambda v: v["index"], reverse=True):
-        deciding = [v for v in verdicts if v["completed"] and v["lane"] == decider["lane"]
-                    and v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
-        voting = [v for v in deciding if bound(v)]  # a member that saw another run votes nothing, nor fixes alone
-        outcome = _outcome(finding_id, voting, advisory)
-        if outcome == "open" or (outcome == "fixed" and len(voting) == len(deciding)
-                                 and all(v["round"] >= source["round"] for v in deciding)):
+        outcome, deciding = decide(decider)
+        if outcome == "open" or (outcome == "fixed" and all(v["round"] >= source["round"] for v in deciding)):
             return outcome
     return "open"
 
 
+def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], advisory: bool,
+                   bind: Optional[Callable[..., Any]] = None) -> str:
+    """`_latest_status` of a built-in finding: a decider votes together with every completed lane of its panel (even
+    one created before ``source``'s Card) that saw the selected run (`_seen`); a ``fixed`` outcome beside a member that
+    saw another run decides nothing. When ``bind`` binds ``source``'s own report to a numbered Change, only a report it
+    binds to that same Change votes (`_change`): an invalid one (another Change, a crashed or superseded run, an
+    unlinked Card) neither fixes nor reopens it."""
+    origin = _change(bind, source)
+
+    def bound(v: Mapping[str, Any]) -> bool:
+        return _seen(v, source, finding_id)[0] == "bound" and (origin is None or _same_change(_change(bind, v), origin))
+
+    def decide(decider: Mapping[str, Any]) -> tuple[Optional[str], Sequence[Mapping[str, Any]]]:
+        deciding = [v for v in verdicts if v["completed"] and v["lane"] == decider["lane"]
+                    and v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
+        voting = [v for v in deciding if bound(v)]  # a member that saw another run votes nothing, nor fixes alone
+        outcome = _outcome(finding_id, voting, advisory)
+        return (None if outcome == "fixed" and len(voting) != len(deciding) else outcome), deciding
+    return _latest_status(source, verdicts, bound, decide)
+
+
 def _specialist_status(finding_id: str, ordinal: int, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
                        stamp: tuple[str, str], bind: Optional[Callable[..., Any]]) -> str:
-    """A specialist finding (either role) stays ``open`` until the newest valid per-id status of the same reviewer,
-    still required: a later completed Card of its lane that ``bind`` (`rounds.binder`) binds, like the finding's own
-    report, to a round of the same numbered Change (`bound_prior_status`, its stamps naming the finding's run). An
-    advisory Card, a pass alone or an invalid report votes in neither direction, and (as `_verify_status`) a review of
-    an older Build than the finding's (its bound round: the Build its Card is linked to) never fixes it."""
+    """A specialist finding (either role) stays ``open`` until the newest valid per-id status (`_latest_status`) of
+    the same reviewer, still required: a later completed Card of its lane that ``bind`` (`rounds.binder`) binds, like
+    the finding's own report, to a round of the same numbered Change (`bound_prior_status`, its stamps naming the
+    finding's run). An advisory Card, a pass alone or an invalid report votes in neither direction."""
     origin = _change(bind, source, ordinal)
     if bind is None or origin is None:
         return "open"
-    later = [v for v in verdicts if v["completed"] and _decides_after(v, source)]
-    for v in sorted(later, key=lambda v: v["index"], reverse=True):
+
+    def decide(v: Mapping[str, Any]) -> tuple[Optional[str], Sequence[Mapping[str, Any]]]:
         change = bind(v["card_id"], None, v["run"], origin=True)[0]
-        status = bound_prior_status((v["prior"], v["sources"]), v["meta"], finding_id, stamp,
-                                    (source["run_id"], source["head_sha"]), change, origin)
-        if status is not None and (status == "open" or v["round"] >= source["round"]):
-            return status
-    return "open"
+        return bound_prior_status((v["prior"], v["sources"]), v["meta"], finding_id, stamp,
+                                  (source["run_id"], source["head_sha"]), change, origin), [v]
+    return _latest_status(source, verdicts, lambda v: True, decide)
 
 
 # --- Entry projection --------------------------------------------------------------------------------------------

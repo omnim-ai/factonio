@@ -228,6 +228,13 @@ CONTROLS: dict[str, tuple[Callable[[], Round], str, tuple[str, ...]]] = {
     "an advisory specialist rejection": (lambda: lane_round("t_s2", role="advisory"), "t_s2#1", ())}
 
 
+def behavior_in_code_slot(found: Round) -> Round:
+    """``found`` with its Code Check slot ``t_c2`` holding a Behavior Check Card (its own lane: never a Code Check
+    report, whatever the round recorded)."""
+    by_id(found[0], "t_c2")["skills"] = by_id(found[0], "t_h2")["skills"]
+    return found
+
+
 def reasons_after(path: str, edit: Optional[Callable[[Round], None]] = None, *, local: bool = False,
                   **over: Any) -> list[str]:
     cid, fixture, _ = IDENTITY_PATHS[path]
@@ -426,6 +433,7 @@ PRIOR_OPEN_BREAKS: dict[str, Callable[[Round], None]] = {
     "no status report": lambda r: set_report(r[1], "t_c2", prior_findings=[]),
     "a pass reporting it open": lambda r: set_report(r[1], "t_c2", verdict="pass"),
     "a current Card of another Change": lambda r: set_report(r[1], "t_c2", pr_number=8),
+    "a Behavior Check Card in the round's Code Check slot": behavior_in_code_slot,
     "an originating report that is no blocker": lambda r: set_report(r[1], "t_c1", findings=[ADVICE]),
     **{f"an originating {verdict}": (lambda r, v=verdict: set_report(r[1], "t_c1", verdict=v))
        for verdict in ("pass", "inconclusive")},
@@ -557,6 +565,11 @@ def _no_policy(text: str) -> str:
     return text.replace(f"policy=`{POLICY_REVISION}`", "policy=`none`")
 
 
+# A recorded roster `config.specialists.parse_roster` refuses (an unsupported or missing schema version), each alone.
+ROSTER_SCHEMA_BREAKS: dict[str, Callable[[Round], Any]] = {
+    "an unsupported roster schema": lambda r: _evidence(r[2])["specialists"].update(schema_version=9),
+    "no roster schema": lambda r: _evidence(r[2])["specialists"].pop("schema_version"),
+    "a boolean roster schema": lambda r: _evidence(r[2])["specialists"].update(schema_version=True)}
 # A required reviewer's round without valid policy evidence (`rounds._roster`), each alone: it binds nothing.
 POLICY_BREAKS: dict[str, Callable[[Round], Any]] = {
     "no policy recorded or stamped": lambda r: (_evidence(r[2])["specialists"].update(policy_revision=None),
@@ -565,7 +578,8 @@ POLICY_BREAKS: dict[str, Callable[[Round], Any]] = {
                                          edit_header(by_id(r[0], "t_s2"), _no_policy)),
     "a null recorded revision": lambda r: _evidence(r[2])["specialists"].update(policy_revision=None),
     "a malformed recorded revision": lambda r: _evidence(r[2])["specialists"].update(policy_revision="C" * 64),
-    "a Card stamped without the policy": lambda r: edit_header(by_id(r[0], "t_s2"), _no_policy)}
+    "a Card stamped without the policy": lambda r: edit_header(by_id(r[0], "t_s2"), _no_policy),
+    **ROSTER_SCHEMA_BREAKS}
 
 
 def assert_required_policy(tc: unittest.TestCase) -> None:
@@ -656,6 +670,8 @@ INVALID_DECIDERS: dict[str, Callable[[Round], None]] = {
     "a round without its policy revision": lambda r: (_round(3)(r)["specialists"].update(policy_revision=None),
                                                       edit_header(by_id(r[0], "t_s3"), _no_policy)),
     "an advisory roster entry": lambda r: _round(3)(r)["specialists"]["reviewers"][0].update(role="advisory"),
+    **{f"a round with {n}": (lambda r, e=e: e((r[0], r[1], [row for row in r[2] if row["id"] == "d_r3"])))
+       for n, e in ROSTER_SCHEMA_BREAKS.items()},
     "no sources stamp": lambda r: edit_header(by_id(r[0], "t_s3"), lambda h: "".join(
         f"{x}\n" for x in h.rstrip("\n").split("\n") if not x.startswith("- Prior finding sources:"))),
     "a stale source run": lambda r: edit_header(by_id(r[0], "t_s3"), lambda h: h.replace("`6`@", "`5`@")),

@@ -25,8 +25,8 @@ from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path
 from factonio.verification.panel import summarize_unit_retries  # noqa: E402
 
 from tests._ledger_fixtures import (  # noqa: E402,F401
-    FIXED, REPO, SHA1, SHA2, SHA3, SHA4, SPECIALIST, WS, card, mechanical_failure, reviewed, reviewer, run,
-    seed_numbered,
+    FIXED, REPO, SHA1, SHA2, SHA3, SHA4, SPECIALIST, WS, assert_unbound_then_retry, card, mechanical_failure, reviewed,
+    reviewer, run, seed_numbered,
 )
 
 
@@ -644,11 +644,10 @@ class TestRetryBuildCards(unittest.TestCase):
                     runs["t_m_find"] = [run("reject", ["leak"])]
                 seed_numbered(tasks, runs)  # inserted oldest first: rowid is the true creation order
                 if lane == "behavior":  # Behavior Check never drives a Retry: an independent reason carries it
-                    with self.assertRaisesRegex(ValueError, r"t_m_find#1 are not bound"):
-                        spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
-                    mechanical_failure("t_a_new")
-                task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
-                body = _bodies()[task_id]
+                    body = assert_unbound_then_retry(self, r"t_m_find#1 are not bound", "t_a_new")
+                else:
+                    task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
+                    body = _bodies()[task_id]
                 ledger = body[body.index(fl.LEDGER_HEADING):]
                 self.assertIn(f"Counts: open code {2 if lane == 'behavior' else 1}, open non-code 0, fixed 0;", ledger)
                 open_code = ledger.split(f"### {fl.GROUP_OPEN_CODE}", 1)[1].split("\n### ", 1)[0]
@@ -737,17 +736,13 @@ class TestRetryBuildCards(unittest.TestCase):
             self.assertEqual(_spawn_rows(), [])
 
     def test_implicit_unit_retry_within_budget_carries_its_ledger(self):
-        from factonio.orchestrator import spawn_build_card
-
         with isolated_hermes_home() as home:
             _register(home, max_retries=2)
             _seed([card("t_n1", "build", 0, unit=None), card("t_c", "code", 1, unit=None)],
                   {"t_c": [run("reject", ["broken"])]})
-            with self.assertRaisesRegex(ValueError, r"t_c#1 are not bound to the Unit's reviewed Change"):
-                spawn_build_card(REPO, WS, "Again", "Do it")  # an omitted Unit names no Change
-            mechanical_failure("t_n1", unit=None)  # an independent reason: the ledger still carries t_c#1
-            task_id = spawn_build_card(REPO, WS, "Again", "Do it")["task_id"]
-            body = _bodies()[task_id]
+            # an omitted Unit names no Change; an independent reason: the ledger still carries t_c#1
+            body = assert_unbound_then_retry(self, r"t_c#1 are not bound to the Unit's reviewed Change", "t_n1",
+                                             unit=None)
             self.assertIn("this is Retry 1 of max_retries 2", body)
             self.assertIn("`t_c#1`", body)
 
@@ -770,6 +765,15 @@ class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
         runs = {"t_b1": [UNBUDGETED_RUNS[outcome]],
                 **({"t_c": [run("reject", ["broken"])]} if verify_status == "done" else {})}
         return tasks, runs
+
+    def assert_unbudgeted_retry_ledger(self) -> str:
+        """The Unit's unbound ``t_c#1`` (no completed Build report) refuses; a mechanical failure of ``t_b1`` (an
+        independent reason) then starts the Retry, its ledger carrying ``t_c#1`` beside it: its body."""
+        body = assert_unbound_then_retry(self, r"t_c#1 are not bound", "t_b1")
+        ledger = body[body.index(fl.LEDGER_HEADING):]
+        self.assertIn("open code 2, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
+        self.assertIn("`t_c#1` (lane `code`, round 1", ledger)
+        return body
 
     def test_the_unit_already_has_a_build_whatever_its_runs_spent(self):
         for outcome in UNBUDGETED_RUNS:
@@ -797,20 +801,11 @@ class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
                 self.assertEqual(_spawn_rows(), [])
 
     def test_with_verify_done_the_new_build_carries_the_findings_ledger(self):
-        from factonio.orchestrator import spawn_build_card
-
         for outcome in UNBUDGETED_RUNS:
             with self.subTest(outcome=outcome), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
                 _seed(*self._earlier_build(outcome, "done"))
-                with self.assertRaisesRegex(ValueError, r"t_c#1 are not bound"):  # no completed Build report
-                    spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
-                mechanical_failure("t_b1")  # an independent reason
-                task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
-                body = _bodies()[task_id]
-                ledger = body[body.index(fl.LEDGER_HEADING):]
-                self.assertIn("open code 2, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
-                self.assertIn("`t_c#1` (lane `code`, round 1", ledger)
+                self.assert_unbudgeted_retry_ledger()
 
     def test_with_every_earlier_build_archived_a_running_verify_still_refuses_another_build(self):
         from factonio.orchestrator import spawn_build_card
@@ -826,22 +821,11 @@ class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
                 self.assertEqual(_spawn_rows(), [])
 
     def test_with_every_earlier_build_archived_and_verify_done_the_new_build_carries_the_ledger(self):
-        from factonio.orchestrator import spawn_build_card
-
         for outcome in UNBUDGETED_RUNS:
             with self.subTest(outcome=outcome), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
                 _seed(*self._earlier_build(outcome, "done", build_status="archived"))
-                with self.assertRaisesRegex(ValueError, r"t_c#1 are not bound"):  # no completed Build report
-                    spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
-                mechanical_failure("t_b1")  # an independent reason
-                task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
-                body = _bodies()[task_id]
-                self.assertIn(fl.LEDGER_HEADING, body)
-                ledger = body[body.index(fl.LEDGER_HEADING):]
-                self.assertIn("open code 2, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
-                self.assertIn("`t_c#1` (lane `code`, round 1", ledger)
-                self.assertIn(fl.NO_UNREQUESTED_SURFACE, body)
+                self.assertIn(fl.NO_UNREQUESTED_SURFACE, self.assert_unbudgeted_retry_ledger())
 
 
 

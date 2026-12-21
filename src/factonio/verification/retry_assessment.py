@@ -311,11 +311,27 @@ def unbound_only_retry(unbound_ids: Sequence[str], builds: Sequence[Mapping[str,
     unfinished Verify Card (refused by its own guard), or the owner's governing ``decision`` with no Build stamped with
     it yet. A round without a governing pass is none: it never makes an unbound finding a reason.
     """
-    if not unbound_ids or not builds or unfinished:
-        return []
-    if decision is not None and _stamped(builds, decision["id"]) == 0:
+    if not unbound_ids or not builds or unfinished or owner_extension(builds, decision):
         return []
     return list(unbound_ids)
+
+
+def owner_extension(builds: Sequence[Mapping[str, Any]], decision: Optional[Mapping[str, Any]]) -> bool:
+    """Is the owner's governing ``decision`` (`bound_decision`) unspent, no Build stamped with it yet? Then it is the
+    request's independent reason, whatever finding-based reason the ledger lacks (its budget and amendment
+    constraints stay `retry_allowance`'s)."""
+    return decision is not None and _stamped(builds, decision["id"]) == 0
+
+
+def non_code_refusal(non_code_ids: Sequence[str], owed: Sequence[str], builds: Sequence[Mapping[str, Any]], *,
+                     unfinished: Sequence[str], decision: Optional[Mapping[str, Any]]) -> list[str]:
+    """The open scenario / verification findings that refuse a requested Retry (`retry_eligibility`'s
+    ``non_code_only``: no finding-based reason), else ``[]``: a Build cannot fix them. An owner's unspent extension
+    (`owner_extension`) with code corrections ``owed`` authorizes the Build beside them (they stay separately routed,
+    the corrections owed); without owed corrections they still refuse."""
+    if not non_code_ids or not builds or unfinished or (owed and owner_extension(builds, decision)):
+        return []
+    return list(non_code_ids)
 
 
 # --- Retry eligibility -------------------------------------------------------------------------------------------

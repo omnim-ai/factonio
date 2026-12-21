@@ -12,8 +12,10 @@ from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.validators import DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, validate_forge_host
-from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
+from ..foundation.store_kanban import (
+    chunked_in_query, current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path, table_columns,
+)
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, PAUSE_HOLD_KEY_PREFIX
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
 )
@@ -174,17 +176,31 @@ def verify_rounds(workstream: str, repo: Mapping[str, Any]) -> list[dict[str, An
     return [r for r in rows if r.get("repo_slug") == repo["slug"]]
 
 
+def hold_ids(conn: sqlite3.Connection, ids: Sequence[str]) -> set[str]:
+    """Which of Cards ``ids`` are a pause's hold Card (unassigned, keyed `PAUSE_HOLD_KEY_PREFIX`, as
+    `verification.pause.is_hold` tells them); none on a board without idempotency keys."""
+    if not ids or "idempotency_key" not in table_columns(conn, "tasks"):
+        return set()
+    return {str(r["id"]) for r in chunked_in_query(
+        conn, "SELECT id FROM tasks WHERE id IN ({placeholders}) AND substr(idempotency_key, 1, ?) = ? "
+        "AND (assignee IS NULL OR assignee = '')", ids, suffix_params=(len(PAUSE_HOLD_KEY_PREFIX), PAUSE_HOLD_KEY_PREFIX))}
+
+
 def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to."""
+    """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to. An edge
+    from a pause's hold Card (`hold_ids`: the owner's resume links each Card it releases or creates under it) is no
+    work parent and is left out, so a resumed review keeps its one Build link (`rounds.binder`)."""
+    ids = [t["id"] for t in tasks]
     try:
         conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
         if conn is None:
             raise sqlite3.OperationalError("the database is missing")
         with closing(conn):
-            parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True)
+            parents = load_card_parents(conn, ids, strict=True)
+            holds = hold_ids(conn, sorted({str(p) for found in parents.values() for p in found} - {str(i) for i in ids}))
     except sqlite3.Error as exc:
         raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
-    return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
+    return [{**t, "parents": [p for p in parents.get(str(t["id"]), []) if str(p) not in holds]} for t in tasks]
 
 
 def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
@@ -260,25 +276,6 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
     return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries,
                                   snapshot=ledger_snapshot(board, str(repo["repo"]), workstream, unit),
                                   qualifying=eligible["reasons"])
-
-
-def guard_non_code_only(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                        tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> None:
-    """Refuse (``ValueError``) a Retry Build while the Unit's complete ledger holds open non-code findings and gives no
-    reason for a Build (`retry_eligibility`): a Build cannot fix them, so they never spend a Retry. Runs before the
-    Retry limit, so the refusal spawns no assessment either; with an unfinished Verify Card the later guards refuse
-    instead."""
-    if not has_build_card(tasks, unit) or unfinished_verify_cards(tasks, unit):
-        return
-    eligible = unit_eligibility(workstream, board, repo, unit, tasks, runs)[1]
-    ids = eligible["non_code_only"]
-    if ids:
-        raise ValueError(
-            f"{unit_label(unit)}: open findings {', '.join(ids)} are scenario or verification findings and no "
-            f"qualifying finding of the Unit's reviewed Change gives a Build a reason ({QUALIFYING}); they go to a "
-            f"scenario fix or a verification fix, never a Build Retry.{local_target_note(eligible['local_target'])} "
-            "No Build Card was created."
-        )
 
 
 QUALIFYING = ("only a required specialist's rejection or a Code Check rejection with an open blocking code finding "

@@ -39,7 +39,7 @@ from tests._mechanical_verify import (  # noqa: E402
 from tests.test_findings_ledger import NC_SCENARIO, REPO, SHA2, SHA3, WS, _register, _seed  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
 from tests.retry_eligibility_cases import (  # noqa: E402,F401  (the pure cases run here too, faulted or not)
-    ADVICE, BEHAVIOR_BLOCKER, BLOCKER, CHANGE, LOCAL_DECLARATIONS, POLICY_BREAKS, SEC, TestRetryEligibilityBinding,
+    ADVICE, BEHAVIOR_BLOCKER, BLOCKER, CHANGE, LANES, LOCAL_DECLARATIONS, POLICY_BREAKS, SEC, TestRetryEligibilityBinding,
     add_reviewer, assert_admission, assert_board_links, assert_complete_evidence, assert_local_target,
     assert_required_policy, assert_round_target, assert_specialist_status, bound_round, by_id, edit_header, header,
     lane_round, panel, prior_round, reverify_round, set_report, superseded,
@@ -472,6 +472,62 @@ class TestRetryEligibilitySpawns(SpawnAssertions):
                         rows[0]["evidence"].update(pr_number=8), set_report(r, "t_c2", verdict=v)))
                     self.assert_refused(tools, "t_c2#1", NO_REASON)
 
+    def test_retry_eligibility_an_unspent_owner_extension_is_never_vetoed_by_non_code_work(self):
+        """Code Check or required-specialist debt whose Build header lost its Change stamp is owed, never a reason. The
+        owner's recorded ``complete_fix`` extension (the real assessment and `retry-decision` CLI) then starts the one
+        Build it allows, with or without separately routed scenario / verification work; refused before it and once
+        spent."""
+        from tests.test_orchestrator_unit_guards import _run_cli
+        from tests.test_retry_limit import _full_fix
+
+        for cid in LANES:
+            for kind in (None, "scenario", "verification"):
+                with self.subTest(lane=cid, gap=kind):
+                    gap = [{**NC_SCENARIO, "kind": kind}] if kind else []
+                    tools, _ = self.spawned(1, fixture=_fixture(lane_round, cid, lambda t, r, rows, g=gap: g and set_report(
+                        r, "t_h2", verdict="inconclusive", findings=g)))
+                    assessment = spawn(tools)["retry_limit"]["assessment_task_id"]
+                    _complete(assessment, _full_fix(assessment))
+                    with contextlib.closing(_db()) as conn, conn:  # a legacy header: the debt is owed, no reason
+                        body = conn.execute("SELECT body FROM tasks WHERE id = 't_b2'").fetchone()[0]
+                        conn.execute("UPDATE tasks SET body = ? WHERE id = 't_b2'", ("".join(
+                            line for line in body.splitlines(keepends=True) if not line.startswith("- Pull Request:")),))
+                    refusal = ("t_h2#1", "scenario or verification findings") if kind else (f"{cid}#1", NO_REASON)
+                    self.assert_refused(tools, *refusal)  # no owner decision yet
+                    code, out = _run_cli("retry-decision", REPO, "--workstream", WS, "--unit", "u1", "--assessment",
+                                         assessment, "--choice", "complete_fix", "--why", "owner says", "--confirm",
+                                         "--json")
+                    self.assertEqual(code, 0, out)
+                    before, built = _persisted(), spawn(tools)
+                    self.assertIs(built["ok"], True, built)
+                    body = _cards()[built["task_id"]]["body"]
+                    self.assertEqual(ra.parse_retry_decision_stamp(body), json.loads(out)["decision_id"])
+                    self.assertEqual(parse_mandatory_findings(body), [f"{cid}#1"])  # the debt is carried, owed
+                    self.assertNotIn(fl.QUALIFYING_LABEL, body)  # the extension is the reason, never the debt
+                    self.assertEqual(group(body, fl.GROUP_OPEN_NON_CODE), ["t_h2#1"] if kind else [])
+                    self.assertEqual(_persisted(), (before[0] | {built["task_id"]}, before[1] + 1, before[2]))
+                    self.assert_refused(tools, *refusal)  # spent: the extension allows exactly one Build
+
+    def test_retry_eligibility_a_resumed_review_keeps_its_completed_runs_evidence(self):
+        """The owner's resume links each review Card it releases or creates under the pause hold Card (unassigned,
+        absent from the Workstream's worker Cards): that edge is no second work parent, so the completed review's
+        rejection still binds through its one Build link and starts one Build."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX
+        from tests.test_findings_ledger import _board
+
+        for cid in LANES:
+            with self.subTest(lane=cid):
+                tools, _ = self.spawned(fixture=_fixture(lane_round, cid))
+                with connect_closing(db_path=_board()) as conn:  # as `pause.ensure_hold` and `release_holds` do
+                    hold = kb.create_task(conn, title=f"[pause] {WS}", tenant=WS, initial_status="blocked",
+                                          idempotency_key=f"{PAUSE_HOLD_KEY_PREFIX}d_pause", workspace_kind="scratch")
+                    kb.link_tasks(conn, hold, cid)
+                    self.assertTrue(kb.complete_task(conn, hold, result="released", summary="resumed"))
+                self.assert_retry(spawn(tools), [f"{cid}#1"], board=frozenset({hold, cid}))
+
     def test_retry_eligibility_verify_never_hands_off_a_build_naming_another_target(self):
         """`spawn_verification_pair` with ``impl_card_id`` refuses a Build whose own report or Unit names another
         Change, head or Unit, before Mechanical Verification when the head is known, and writes nothing: no stamp,
@@ -585,6 +641,10 @@ NEGATIVE_CONTROLS: dict[str, tuple[str, Any, tuple[str, ...]]] = {
         _SPAWNS + "test_retry_eligibility_an_unlinked_source_card_refuses")),
     "fallthrough": ("factonio.orchestrator.retry_limit.unbound_only_retry", lambda *a, **k: [], (
         _SPAWNS + "test_retry_eligibility_an_unbound_finding_never_falls_through_to_a_build_or_assessment",)),
+    "owner-extension": ("factonio.orchestrator.retry_limit.non_code_refusal", lambda ids, *a, **k: list(ids), (
+        _SPAWNS + "test_retry_eligibility_an_unspent_owner_extension_is_never_vetoed_by_non_code_work",)),
+    "hold-parent": ("factonio.orchestrator.guards.hold_ids", lambda conn, ids: set(), (
+        _SPAWNS + "test_retry_eligibility_a_resumed_review_keeps_its_completed_runs_evidence",)),
     "identity-declarations": ("factonio.verification.rounds.header_declarations", _first_declarations, (
         _BINDING + "test_retry_eligibility_a_card_declaring_a_repeated_or_malformed_identity_binds_in_no_lane",)),
     "report-identity": ("factonio.verification.rounds._declaration_pairs", _first_change_pairs, (

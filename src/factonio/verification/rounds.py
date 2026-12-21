@@ -22,7 +22,8 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, roster_policy_valid
+from ..config.config.specialists import parse_roster
+from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE
 from ..foundation.vocabulary import normalize_card_phase
 from .land_gate import specialist_result_valid
 from .panel import classify_phase_from_card, local_target_from_body, parse_json_dict, parse_unit_slug
@@ -245,6 +246,8 @@ def bound_prior_status(stamps: tuple[Any, Any], meta: Any, finding_id: str, stam
 # --- The numbered Change a Retry's evidence names ----------------------------------------------------------------
 
 ROUND_DECISION = "spawn_verify"
+# The built-in lane of a Verify Card's own phase (`classify_phase_from_card`).
+LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 # The target stamps of a Verify / specialist Card's trusted header (landing's `specialist_gate` reads them too; each
 # caller keeps its own cardinality rules).
 WORKSTREAM_LINE_RE = re.compile(r"^- Workstream: `([^`\n]+)`$", re.MULTILINE)
@@ -587,15 +590,14 @@ def _listed(meta: Mapping[str, Any], ordinal: int, specialist: bool) -> bool:
 
 
 def _roster(row: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    """A round's specialist roster when each reviewer id and Card id appears once in it and its ``policy_revision`` is
-    a 64-hex revision (``null`` only without a required reviewer: the recorded-roster contract of
-    `config.specialists.parse_roster`), else ``None``."""
+    """A round's recorded specialist roster when `config.specialists.parse_roster` accepts it (the integer schema 1, a
+    64-hex ``policy_revision``, ``null`` only without a required reviewer, well-formed reviewers with unique ids) and
+    each Card id appears once in it, else ``None``: an unsupported or malformed roster neither clears a correction
+    nor authorizes a Retry."""
     roster = evidence_of(row).get("specialists")
-    if not isinstance(roster, Mapping):
-        return None
-    cards = [str(r.get("card_id")) for r in _mappings(roster.get("reviewers")) if r.get("card_id")]
-    return roster if roster_policy_valid(roster.get("policy_revision"), roster.get("reviewers")) \
-        and len(set(cards)) == len(cards) else None
+    parsed = parse_roster(roster) if isinstance(roster, Mapping) else None
+    cards = [str(r["card_id"]) for r in parsed["reviewers"] if r.get("card_id")] if parsed else []
+    return parsed if parsed is not None and len(set(cards)) == len(cards) else None
 
 
 def _specialist_result(card: Mapping[str, Any], entry: Any, roster: Optional[Mapping[str, Any]],
@@ -671,7 +673,8 @@ def binder(ev: Evidence) -> Callable[..., Binding]:
         if (build not in unit_ids if origin else build != unit_ids[-1]
                 or any(str(r.get("card_id") or "") == build for r in rows[n + 1:])) \
                 or str(card.get("status") or "").strip().lower() != "done" or not _linked(card, build, cards, builds) \
-                or (ordinal and not _listed(meta, ordinal, lane is None)) or (lane is not None and how != lane):
+                or (ordinal and not _listed(meta, ordinal, lane is None)) or (lane is not None and how != lane) \
+                or (isinstance(how, str) and LANE_OF_PHASE.get(classify_phase_from_card(card)) != how):
             return None, UNBOUND  # another lane's Card never explains this one's refusal (no `LOCAL_TARGET`)
         change, why = numbered_change([scope, (round_claims(row, name, names), NUMBERED),
                                        *card_sources(cards[build], build_report(ev.runs.get(build)), names),

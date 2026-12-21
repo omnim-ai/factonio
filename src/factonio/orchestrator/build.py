@@ -57,7 +57,7 @@ from ..verification.retry_assessment import ledger_open_code_ids, retry_decision
 from ..verification.rounds import build_handoff_conflict, build_report, full_sha, numbered_header
 from ..verification.review_correction import correction_section, mandatory_findings_stamp, parse_mandatory_findings
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
-from .guards import guard_closed_workstream, guard_non_code_only, registered_scope, retry_findings_ledger, unit_label
+from .guards import guard_closed_workstream, registered_scope, retry_findings_ledger, unit_label
 from .retry_limit import guard_retry_limit
 from .verify_cards import ref_check_cwd, validate_local_branch
 
@@ -160,9 +160,9 @@ def seed_worktree_branch(
 
 def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                        allow_closed: bool, idempotency_key: Optional[str]) -> tuple[dict[str, Any], bool, str, str]:
-    """``(trail evidence, replay, header stamp lines, generated sections)``: closed-workstream, non-code-only
-    (`guards.guard_non_code_only`), advisory-only and Retry-limit (`retry_limit.guard_retry_limit`) and complete-round
-    guards (each reading the one `retry_assessment.retry_eligibility`), then a Retry's ``## Fix Inventory`` (under an
+    """``(trail evidence, replay, header stamp lines, generated sections)``: closed-workstream, then non-code-only,
+    advisory-only and Retry-limit (`retry_limit.guard_retry_limit`, under one governing owner decision) and
+    complete-round guards (each reading the one `retry_assessment.retry_eligibility`), then a Retry's ``## Fix Inventory`` (under an
     owner's ``complete_fix``) and generated ``## Findings Ledger`` (``""`` for a Unit's first Build), whose ``Open: fix
     in this Change`` ids a Retry's ``- Mandatory findings:`` stamp and ``## Correction Report`` list for its
     completion's ``corrections``.
@@ -173,7 +173,6 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     if find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None:
         return {}, True, "", ""
     closed_override, tasks, runs = guard_closed_workstream(workstream, board, allow_closed)
-    guard_non_code_only(workstream, board, repo, unit, tasks, runs)
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs)
     ledger = retry_findings_ledger(workstream, board, unit, tasks, runs,
                                    retry_number=(limit["entry"] or {}).get("executions") or 0,

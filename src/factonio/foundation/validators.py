@@ -306,20 +306,6 @@ def is_full_sha(value: Any) -> bool:
     return isinstance(value, str) and FULL_SHA_RE.fullmatch(value) is not None
 
 
-_POLICY_REVISION_RE = re.compile(r"[0-9a-f]{64}")
-
-
-def roster_policy_valid(revision: Any, reviewers: Any) -> bool:
-    """The policy rules of a recorded specialist roster: ``revision`` is a 64-lowercase-hex policy revision (``None``
-    only without a ``required`` reviewer) and each reviewer ``id`` appears once; each entry's own shape is the
-    caller's. The one rule `config.specialists.parse_roster` and `verification.rounds` (Retry binding) both read."""
-    rows = [r for r in reviewers if isinstance(r, Mapping)] if isinstance(reviewers, list) else []
-    ids = [str(r.get("id")) for r in rows]
-    policy = _POLICY_REVISION_RE.fullmatch(revision) is not None if isinstance(revision, str) \
-        else revision is None and all(r.get("role") != "required" for r in rows)
-    return policy and len(set(ids)) == len(ids)
-
-
 def validate_full_sha(value: Any, field: str = "expected_head_sha") -> str:
     """Accept only a full 40/64-hex commit id (lowercased); abbreviations, refs and any surrounding whitespace or
     control character are refused (strip raw ``git`` stdout at the subprocess boundary, never here)."""
