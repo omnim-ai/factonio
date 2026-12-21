@@ -28,8 +28,9 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   they can be read, also once the allowance refuses; unavailable evidence refuses with nothing created, decided or
   spent; a fresh repeat opens the one assessment of the newest Build even with budget left (at the limit the normal
   assessment wins). The newest Build's assessment is a fact, never a search result (`current_assessment`): a keyed
-  Card stamped for another scope, or a key no Card holds while the Trail records an assessment spawned under it, is
-  unknown, never absence. Only the owner's decision on that assessment answers the episode. Such an assessment
+  Card stamped for another scope or contradicting its append-only creation record (`creation_agrees`: Card id, key and
+  original trigger), or a key no Card holds while the Trail records an assessment spawned under it, is unknown, never
+  absence and never an ordinary assessment. Only the owner's decision on that assessment answers the episode. Such an assessment
   (`TRIGGER_STAMP`) also owes a diagnosis, checked at its handoff, at every read and when
   the owner's decision is recorded or used (`assessment_result_failures`); it keeps its stop counts
   (`stop_counts`).
@@ -49,7 +50,7 @@ import hashlib
 import json
 import re
 import shlex
-from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.vocabulary import ASSESS_PHASE, REJECT_VERDICTS, contains_holdout_reference
@@ -78,7 +79,9 @@ _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]
 _ENTRY_ID_RE = re.compile(r"^- `([^`\n]+)` \(lane `", re.MULTILINE)
 _WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 REPEATED_DEFECT, RETRY_LIMIT = "repeated_defect", "retry_limit"
-TRIGGER_STAMP = f"- Assessment trigger: `{REPEATED_DEFECT}`"
+_TRIGGER_LABEL = "- Assessment trigger:"
+TRIGGER_STAMP = f"{_TRIGGER_LABEL} `{REPEATED_DEFECT}`"
+REPEATED_TITLE = "[assess] Repeated defect:"  # how an early assessment Card's title starts
 DIAGNOSES: tuple[str, ...] = ("overlooked_sibling", "regression", "incomplete_correction", "unclear_contract")
 RECURRENCE_FIELDS: tuple[str, ...] = ("recurrence", "disproof")
 AMENDMENT_REASONS: tuple[str, ...] = ("approach", "spec_conflict", "scenario_fix")
@@ -571,16 +574,69 @@ def recorded_assessments(rows: Sequence[Any], key: str) -> list[str]:
             and isinstance(r.get("evidence"), Mapping) and r["evidence"].get("idempotency_key") == key]
 
 
-def current_assessment(card: Optional[Mapping[str, Any]], *, recorded: Collection[str], repo: Optional[str],
-                       workstream: str, unit: Optional[str]) -> tuple[Optional[Mapping[str, Any]], bool]:
-    """``(current, known)`` of the newest Build: ``current`` its `scoped_assessment` of the key's Card ``card``
-    (`keyed_card`); ``known`` ``False`` when that cannot be established: a Card holds the key but is no assessment
-    Card stamped for this scope (never adopted as current, never absence), or no Card holds the key while the Trail
-    records an assessment spawned under it (``recorded``: `recorded_assessments`; a lost Card or key)."""
+def _stamped_trigger(body: Any) -> Optional[str]:
+    """The trigger the trusted header states: `REPEATED_DEFECT` for exactly one `TRIGGER_STAMP`, `RETRY_LIMIT` without
+    any trigger line, ``None`` for a malformed, unknown or repeated one."""
+    lines = [s for s in (line.strip() for line in card_header_block(body).splitlines()) if s.startswith(_TRIGGER_LABEL)]
+    return RETRY_LIMIT if not lines else REPEATED_DEFECT if lines == [TRIGGER_STAMP] else None
+
+
+def _recorded_trigger(row: Mapping[str, Any], body: Any, repo_slug: Optional[str]) -> Optional[str]:
+    """The original trigger a `SPAWN_ASSESSMENT` ``row`` records; ``None`` when its evidence cannot be read or names
+    another Repository, Workstream, Unit or Build than its own key and the Card's header. A record from before early
+    assessments states no trigger (`RETRY_LIMIT`); one listing ``repeats`` was opened by a repeated defect."""
+    evidence = row.get("evidence")
+    if not isinstance(evidence, Mapping) or row.get("repo_slug") != repo_slug:
+        return None
+    _, workstream, unit = assessment_stamps(body)
+    if evidence.get("idempotency_key") != assessment_idempotency_key(str(workstream), unit,
+                                                                     str(evidence.get("newest_build_id"))):
+        return None
+    trigger = evidence.get("trigger", RETRY_LIMIT)
+    return None if "repeats" in evidence and trigger != REPEATED_DEFECT else trigger
+
+
+def creation_agrees(card: Mapping[str, Any], spawns: Sequence[Any], *, repo_slug: Optional[str],
+                    key: Optional[str] = None) -> bool:
+    """Do assessment Card ``card``'s trusted header and its append-only creation records among ``spawns`` (the
+    Workstream's `SPAWN_ASSESSMENT` rows) state the same scope, Build and trigger, and, given the ``key`` the Card
+    holds, that key? ``False``: which episode it answers is unknown, so it is neither a repeated-defect nor an ordinary
+    assessment. The record is best effort: a Card never recorded stands on its own header, unless its title still
+    names a repeated defect or its key was recorded for another Card."""
+    body, cid, stamped = card.get("body"), str(card.get("id")), _stamped_trigger(card.get("body"))
+    own = [r for r in spawns if isinstance(r, Mapping) and r.get("decision") == SPAWN_ASSESSMENT
+           and str(r.get("card_id")) == cid]
+    if stamped is None:
+        return False
+    if not own:
+        lost = stamped == RETRY_LIMIT and str(card.get("title") or "").startswith(REPEATED_TITLE)
+        return not lost and not (key and recorded_assessments(spawns, key))
+    return all(_recorded_trigger(r, body, repo_slug) == stamped and key in (None, r["evidence"]["idempotency_key"])
+               for r in own)
+
+
+def decision_card_agrees(decision: Optional[Mapping[str, Any]], tasks: Sequence[Any], spawns: Sequence[Any], *,
+                         repo_slug: Optional[str]) -> bool:
+    """`creation_agrees` of the assessment Card a governing ``decision`` answered (``True`` without one): while it is
+    ``False`` the decision is neither used nor dropped, because either could allow a Build its episode does not."""
+    card = _assessment_card(tasks, decision["assessment_card_id"]) if decision is not None else None
+    return card is None or creation_agrees(card, spawns, repo_slug=repo_slug)
+
+
+def current_assessment(card: Optional[Mapping[str, Any]], *, key: str, spawns: Sequence[Any],
+                       repo: Mapping[str, Any], workstream: str, unit: Optional[str]
+                       ) -> tuple[Optional[Mapping[str, Any]], bool]:
+    """``(current, known)`` of the newest Build: ``current`` its `scoped_assessment` of the Card ``card`` holding its
+    assessment ``key`` (`keyed_card`); ``known`` ``False`` when that cannot be established: that Card is no assessment
+    Card stamped for this scope or contradicts its creation record (`creation_agrees`; never adopted as current, never
+    absence), or no Card holds the key while ``spawns`` record an assessment spawned under it (a lost Card or key).
+    ``repo``: the registered Repository's ``slug`` and full ``repo`` name."""
     if card is None:
-        return None, not recorded
-    current = scoped_assessment(card, repo=repo, workstream=workstream, unit=unit)
-    return current, current is not None
+        return None, not recorded_assessments(spawns, key)
+    current = scoped_assessment(card, repo=repo.get("repo"), workstream=workstream, unit=unit)
+    if current is None or not creation_agrees(current, spawns, repo_slug=repo.get("slug"), key=key):
+        return None, False
+    return current, True
 
 
 OPEN_EPISODE, PENDING_EPISODE, UNAVAILABLE_EPISODE = "open", "pending", "unavailable"

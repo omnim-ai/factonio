@@ -28,9 +28,9 @@ from ..verification.recurrence import UNAVAILABLE, repeat_evidence
 from ..verification.retry_assessment import (
     INCONSISTENT_EPISODE, OUTCOMES, PENDING_EPISODE, UNAVAILABLE_EPISODE, amendment_done, assessment_awaiting,
     assessment_idempotency_key, assessment_metadata, assessment_result_failures, bound_amendments, bound_decision,
-    can_assess, change_scope, current_assessment, decision_effect, keyed_card, newest_assessment,
+    can_assess, change_scope, current_assessment, decision_card_agrees, decision_effect, keyed_card, newest_assessment,
     newest_build_rejected, newest_run_id, owner_reason_required, parse_amendment_stamp, parse_retry_decision_stamp,
-    recorded_assessments, repeat_decision, requires_diagnosis, retry_allowance, stop_counts,
+    repeat_decision, requires_diagnosis, retry_allowance, stop_counts,
 )
 from . import actions
 from .served import served_text
@@ -141,9 +141,8 @@ def _current_card(ctx: _Ctx, unit: Optional[str], newest_build: Card) -> tuple[O
     """``(card, known)``: the guard's `current_assessment` of the newest Build (`keyed_card` of its key in the one
     keyed snapshot, archived too, and the Trail's spawn records of that key)."""
     key = assessment_idempotency_key(ctx.workstream, unit, str(newest_build["id"]))
-    return current_assessment(keyed_card(ctx.inp.tasks, ctx.inp.keys, key),
-                              recorded=recorded_assessments(ctx.inp.spawns, key),
-                              repo=(ctx.inp.repo or {}).get("repo"), workstream=ctx.workstream, unit=unit)
+    return current_assessment(keyed_card(ctx.inp.tasks, ctx.inp.keys, key), key=key, spawns=ctx.inp.spawns,
+                              repo=ctx.inp.repo or {}, workstream=ctx.workstream, unit=unit)
 
 
 def _after_round(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> Optional[int]:
@@ -334,14 +333,26 @@ def _waiting(ctx: _Ctx, unit: Optional[str], builds: Sequence[Card], decision: O
              None, card))
 
 
+def _governing(ctx: _Ctx, unit: Optional[str]) -> tuple[Optional[Mapping[str, Any]], bool]:
+    """``(decision, known)``: the guard's governing `bound_decision` and `decision_card_agrees` of the assessment Card
+    it answers."""
+    inp = ctx.inp
+    if inp.repo is None:
+        return None, True
+    decision = bound_decision(inp.decisions or (), repo=inp.repo, workstream=ctx.workstream, unit=unit,
+                              tasks=inp.tasks, runs=inp.runs)
+    return decision, decision_card_agrees(decision, inp.tasks, inp.spawns, repo_slug=inp.repo.get("slug"))
+
+
 def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], builds: Sequence[Card]
            ) -> tuple[Optional[str], Optional[Mapping[str, Any]], Optional[Card]]:
     """``(state, governing bound decision, current assessment Card)`` of §8.2 (``state`` ``None``: nothing served,
     also while governing evidence cannot be read and no assessment holds the Unit, or while the newest Build's
-    assessment is not known: the guard would refuse)."""
+    assessment or the one the decision answered is not known: the guard would refuse)."""
     inp, limit = ctx.inp, ctx.inp.max_retries
-    decision = bound_decision(inp.decisions or (), repo=inp.repo, workstream=ctx.workstream, unit=unit,
-                              tasks=inp.tasks, runs=inp.runs) if inp.repo is not None else None
+    decision, answered = _governing(ctx, unit)
+    if not answered:
+        return None, None, None
     directed = decision is not None and decision_effect(inp.mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=inp.runs, mode=inp.mode,

@@ -13,9 +13,9 @@ from typing import Any, Mapping, Optional
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.store_kanban import (
-    current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path,
+    WORKSTREAM_SELECT, current_board, open_kanban_ro, query_workstream_cards, read_task_row, resolve_kanban_db_path,
 )
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
+from ..foundation.vocabulary import ASSESS_PHASE, MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
 )
@@ -24,6 +24,7 @@ from ..harness import resolve_holdout_scope, walk_scenarios
 from ..metrics.workstream_closure import workstream_closure
 from ..verification.panel import (
     card_targets,
+    classify_phase_from_card,
     parse_workstream_mode,
 )
 from ..verification.findings_ledger import (
@@ -33,8 +34,8 @@ from ..verification.findings_ledger import (
 from ..verification.recurrence import RepeatEvidence, repeat_evidence
 from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, AmendmentStamps, advisory_only_retry,
-    assessment_idempotency_key, change_scope, current_assessment, keyed_card, promise_approved, recorded_assessments,
-    repeat_decision,
+    assessment_idempotency_key, assessment_stamps, bound_decision, change_scope, creation_agrees, current_assessment,
+    decision_card_agrees, keyed_card, promise_approved, repeat_decision,
 )
 from .common import facade
 
@@ -278,21 +279,20 @@ _CARD_ID_RE = re.compile(r"[td]_[A-Za-z0-9_]{1,64}")
 
 def repeat_stop(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                 tasks: list[dict[str, Any]], runs: Mapping[str, Any], decision: Optional[Mapping[str, Any]],
-                keyed: Optional[Mapping[str, Any]], verdict: Mapping[str, Any]
+                keyed: Optional[Mapping[str, Any]], verdict: Mapping[str, Any], spawns: list[dict[str, Any]]
                 ) -> tuple[RepeatEvidence, Optional[str], Optional[Mapping[str, Any]]]:
     """The Retry-limit guard's repeated-defect read, ``(evidence, stop, current)``: what the governing rounds prove
     (`recurrence.repeat_evidence` in the Repository's `recurrence.change_scope`; nothing with an unfinished Verify
     Card, which the complete-round guard refuses), the newest Build's `current_assessment` (``keyed``: its key's
-    Card in the guard's snapshot, with the Trail's spawn records of that key) and `retry_assessment.repeat_decision`
-    over both under the allowance ``verdict``; ``stop`` ``None``: nothing stops."""
+    Card in the guard's snapshot, reconciled with the Trail's ``spawns`` (`spawn_records`)) and
+    `retry_assessment.repeat_decision` over both under the allowance ``verdict``; ``stop`` ``None``: nothing stops."""
     unfinished = unfinished_verify_cards(tasks, unit)
     evidence = repeat_evidence(linked_cards(board, tasks), runs, unit=unit, scope=change_scope(repo),
                                unfinished=unfinished)
     builds = unit_builds(tasks, unit)
-    key = assessment_idempotency_key(workstream, unit, str(builds[-1]["id"])) if builds else None
-    recorded = recorded_assessments(spawn_records(workstream), key) if key and keyed is None else []
-    current, known = current_assessment(keyed, recorded=recorded, repo=repo.get("repo"), workstream=workstream,
-                                        unit=unit)
+    current, known = current_assessment(
+        keyed, key=assessment_idempotency_key(workstream, unit, str(builds[-1]["id"])), spawns=spawns, repo=repo,
+        workstream=workstream, unit=unit) if builds else (None, True)
     return evidence, repeat_decision(evidence, verdict=verdict, unfinished=unfinished, decision=decision,
                                      current=current, known=known), current
 
@@ -338,15 +338,43 @@ def spawn_records(workstream: str) -> list[dict[str, Any]]:
 
 
 def unknown_assessment(unit: Optional[str], keyed: Optional[Mapping[str, Any]]) -> "RetryStoreUnavailable":
-    """The refusal while the newest Build's assessment is not known (`retry_assessment.current_assessment`)."""
+    """The refusal while the assessment governing the Unit is not known (`retry_assessment.current_assessment`,
+    `decision_card_agrees`)."""
     cid = str((keyed or {}).get("id") or "")
-    why = (f"Card {cid if _CARD_ID_RE.fullmatch(cid) else 'that'} holds its key but is no assessment Card stamped for "
-           "this Repository, Workstream and Unit") if keyed is not None else \
+    why = (f"Card {cid if _CARD_ID_RE.fullmatch(cid) else 'that'} is no assessment Card whose header states this "
+           "Repository, Workstream and Unit and the Build and trigger it was created for") if keyed is not None else \
         "the Decision Trail records an assessment Card spawned under its key, but no Card holds that key"
     return RetryStoreUnavailable(
-        f"{unit_label(unit)}: the newest Build's assessment Card cannot be read consistently: {why}, so whether an "
+        f"{unit_label(unit)}: the governing assessment Card cannot be read consistently: {why}, so whether an "
         "assessment still holds this repair is unknown. No Build Card or assessment Card was created, nothing was "
         "decided and no Retry was spent; retry once that Card reads consistently again.")
+
+
+def governing_retry_decision(workstream: str, repo: Mapping[str, Any], unit: Optional[str], tasks: list[dict[str, Any]],
+                             runs: Mapping[str, Any], spawns: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The Unit's governing `bound_decision`; `RetryStoreUnavailable` while the assessment Card it answers contradicts
+    its creation record (`decision_card_agrees`)."""
+    decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
+                              tasks=tasks, runs=runs)
+    if decision is not None and not decision_card_agrees(decision, tasks, spawns, repo_slug=repo["slug"]):
+        raise unknown_assessment(unit, {"id": decision["assessment_card_id"]})
+    return decision
+
+
+def load_assessment_card(card_id: str, board: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """The Card ``card_id`` (read-only) when it is an assessment Card, else ``None`` (also with no `kanban.db`).
+    `RetryStoreUnavailable` while its creation record contradicts it or cannot be read (`creation_agrees`): what its
+    result owes, and which episode a decision on it would answer, is unknown."""
+    card = read_task_row(resolve_kanban_db_path(board), card_id,
+                         f"id, title, body, skills, idempotency_key, {WORKSTREAM_SELECT}")
+    if card is None or classify_phase_from_card(card) != ASSESS_PHASE:
+        return None
+    full_repo, _, unit = assessment_stamps(card["body"])
+    repo = facade().get_repo(full_repo) if full_repo else None
+    if not creation_agrees(card, spawn_records(str(card["workstream"])), key=str(card["idempotency_key"] or ""),
+                           repo_slug=repo["slug"] if repo else None):
+        raise unknown_assessment(unit, card)
+    return card
 
 
 def unavailable_evidence(unit: Optional[str], evidence: RepeatEvidence) -> "RetryStoreUnavailable":

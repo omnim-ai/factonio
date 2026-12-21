@@ -12,9 +12,13 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import os
+import sqlite3
 import sys
 import unittest
+from collections.abc import Iterator
 from typing import Any, Optional
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
@@ -22,7 +26,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from tests.test_findings_ledger import REPO, SHA1, _register  # noqa: E402
-from tests.test_orchestrator_unit_guards import _tools  # noqa: E402
+from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
 from tests import test_retry_limit as trl  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
     DIAGNOSIS, LINKED, REOPENED, SIBLING, _cards, _complete, _db, _full_fix, _rows, _spawn, prior_header,
@@ -335,6 +339,66 @@ def _hold(lane: str, prs: Any, *, done: bool = False) -> str:
     return aid
 
 
+_STAMP = "- Assessment trigger: `repeated_defect`\n"
+_TRIGGER_DAMAGE = ("stamp_removed", "stamp_contradicted", "stamp_doubled", "record_contradicted", "record_unreadable",
+                   "record_of_another_card")
+
+
+def _record_sql(sql: str, *params: Any) -> list[Any]:
+    """Run ``sql`` on this isolated `trail.db` with its append-only triggers set aside, as store damage would."""
+    from factonio import trail
+
+    with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn, conn:
+        guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'")
+        guards = guards.fetchall()
+        for name, _ in guards:
+            conn.execute(f"DROP TRIGGER {name}")
+        rows = conn.execute(sql, params).fetchall()
+        for _, create in guards:
+            conn.execute(create)
+    return rows
+
+
+@contextlib.contextmanager
+def _damaged_trigger(aid: str, damage: str) -> Iterator[None]:
+    """``aid``'s trigger stamp or creation record damaged in the stores, then restored byte for byte."""
+    row = _task_row(aid)
+    [(rowid, raw)] = _record_sql("SELECT rowid, evidence_json FROM decisions WHERE decision = 'spawn_assessment' AND "
+                                 "card_id = ?", aid)
+    assert _STAMP in row["body"]
+    contradicted = _STAMP.replace("repeated_defect", "retry_limit")
+    stamps = {"stamp_removed": "", "stamp_contradicted": contradicted, "stamp_doubled": _STAMP + contradicted}
+    records = {"record_contradicted": (aid, json.dumps({**json.loads(raw), "trigger": "retry_limit"})),
+               "record_unreadable": (aid, "{"), "record_of_another_card": ("t_other", raw)}
+    write = "UPDATE decisions SET card_id = ?, evidence_json = ? WHERE rowid = ?"
+    if damage in stamps:
+        _update(aid, body=row["body"].replace(_STAMP, stamps[damage], 1))
+    else:
+        _record_sql(write, *records[damage], rowid)
+    try:
+        yield
+    finally:
+        _update(aid, body=row["body"])
+        _record_sql(write, aid, raw, rowid)
+
+
+def _dashboard_decision(aid: str) -> int:
+    """The status of the owner's `POST /retry-decision` on ``aid``'s newest run."""
+    from tests.test_v2_retry_limit import _Api, _run_id
+
+    return int(_Api().post({"repo": "acme-svc", "workstream": trl.WS, "unit": "u1", "assessment_card_id": aid,
+                            "expected_run_id": _run_id(aid), "choice": "verification_problem", "confirmed": True}
+                           ).status_code)
+
+
+def _handoff(aid: str, metadata: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The `kanban_complete` gate's directive for the assessment worker of ``aid`` (``None``: it may complete)."""
+    from factonio.entrypoints.agent_tools import make_pre_tool_call_hook
+
+    with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": aid}):
+        return make_pre_tool_call_hook(None)(tool_name="kanban_complete", args={"summary": "s", "metadata": metadata})
+
+
 class TestEarlyAssessmentHoldState(unittest.TestCase):
     """An existing repeat hold is a fact: an inconsistent, missing or unkeyed assessment Card, a reduced cap or an
     unfinished replacement Verify Card never releases it; only restoring the record shows the same episode again."""
@@ -402,6 +466,105 @@ class TestEarlyAssessmentHoldState(unittest.TestCase):
                 self._refused(_effects(), phase="lost", **facts)  # its spawn record still names the episode
                 _put_row(row)
                 self._held(aid, "assessment", phase="restored", **facts)
+
+    def test_early_assessment_a_lost_or_contradicted_trigger_holds_unknown_until_restored(self):
+        """After the opening link is superseded only the Card and its creation record state the episode: when either
+        side's trigger is lost or contradicts the other, nothing starts, is decided or completes until it is restored."""
+        for (lane, prs), done, damage in itertools.product(self.CASES, (False, True), _TRIGGER_DAMAGE):
+            facts = {"lane": lane, "local": prs[0] is None, "done": done, "damaged": damage}
+            awaiting = "owner_decision" if done else "assessment"
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                aid = _hold(lane, prs, done=done)
+                self._held(aid, awaiting, phase="intact", **facts)
+                row = _task_row(aid)
+                with _damaged_trigger(aid, damage):
+                    before = _effects()
+                    self._refused(before, phase="damaged", **facts)
+                    code, out = trl.TestOwnerDecision()._decide(aid, "verification_problem", "--confirm")
+                    self.assertNotEqual(code, 0, out)
+                    self.assertIn("cannot be read consistently", out)
+                    self.assertEqual(_dashboard_decision(aid), 503)
+                    for meta in ({**_full_fix(aid), **DIAGNOSIS}, _full_fix(aid)):
+                        self.assertEqual((_handoff(aid, meta) or {}).get("action"), "block")
+                    self.assertEqual(_effects(), before)
+                self.assertEqual(_task_row(aid), row)
+                self.assertIsNone(_handoff(aid, {**_full_fix(aid), **DIAGNOSIS}))
+                self.assertIn("metadata.diagnosis", (_handoff(aid, _full_fix(aid)) or {}).get("message", ""))
+                self._held(aid, awaiting, phase="restored", **facts)
+                if not done:
+                    _complete(aid, {**_full_fix(aid), **DIAGNOSIS})
+                self._one_build(aid)
+
+    def _one_build(self, aid: str) -> None:
+        code, out = trl.TestOwnerDecision()._decide(aid, "complete_fix", "--confirm")
+        self.assertEqual(code, 0, out)
+        with _damaged_trigger(aid, "stamp_removed"):  # the recorded decision is neither used nor dropped
+            before = _effects()
+            self.assertIs(_spawn(_tools())["ok"], False)
+            self.assertEqual((_effects(), _owner_step()), (before, (None, None, [])))
+        built = _spawn(_tools())
+        self.assertIs(built["ok"], True, built)
+        self.assertIn(json.loads(out)["decision_id"], _cards()[built["task_id"]]["body"])
+        self.assertIs(_spawn(_tools())["ok"], False)
+        self.assertEqual((_effects()["spawn_build"], _effects()["spawn_assessment"]), (1, 1))
+
+    def test_early_assessment_damage_after_the_one_build_refunds_no_ordinary_retry(self):
+        from tests.test_findings_ledger import _seed, card, run
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            aid = _hold("code", (7, 7), done=True)
+            code, out = trl.TestOwnerDecision()._decide(aid, "complete_fix", "--confirm")
+            self.assertEqual(code, 0, out)
+            build = _spawn(_tools())["task_id"]
+            _complete(build, {"pr_number": 7, "repo": REPO, "head_sha": trl.SHA3})
+            _seed([{**card("t_v3", "code", 0, header=trl.target_stamp(7, trl.SHA3, 2) + prior_header(linkable=None)),
+                    "created_at": 4_000_000_000, "parents": (build,)}],
+                  {"t_v3": [run(verdict="reject", findings=[dict(SIBLING)], prior_findings=[], head_sha=trl.SHA3)]})
+            with _damaged_trigger(aid, "stamp_removed"):
+                self._refused(_effects(), case="spent_decision", damaged="stamp_removed")
+            limit = _spawn(_tools())["retry_limit"]  # the decision's one Build is spent: a new limit assessment
+            self.assertEqual((limit["trigger"], limit["awaiting"]), ("retry_limit", "assessment"))
+            self.assertEqual((_effects()["spawn_build"], _effects()["spawn_assessment"]), (1, 2))
+
+    def test_early_assessment_an_amendment_waits_while_its_decisions_assessment_contradicts_its_creation(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            aid = _hold("code", (7, 7), done=True)
+            code, out = trl.TestOwnerDecision()._decide(aid, "different_approach", "--confirm")
+            self.assertEqual(code, 0, out)
+            with _damaged_trigger(aid, "stamp_removed"):
+                refused = _call_tool(_tools(), "factonio_spawn_amendment", repo=REPO, workstream=trl.WS, unit="u1",
+                                     reason="approach", brief="Use approach B")
+                self.assertIn("cannot be read consistently", refused.get("error", ""), refused)
+                self.assertEqual((_rows("spawn_amendment"), _owner_step()), ([], (None, None, [])))
+            self.assertEqual(_owner_step()[0], "amendment")
+
+    def test_early_assessment_a_genuine_limit_assessment_keeps_its_contract_with_or_without_a_recorded_trigger(self):
+        """Limit Cards from before early assessments record no trigger; they owe no diagnosis and stay decidable."""
+        for (lane, prs), recorded in itertools.product(self.CASES, ("trigger", "legacy", "none")):
+            facts = {"lane": lane, "local": prs[0] is None, "recorded": recorded, "max_retries": 1}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                repeat_board(REOPENED, lane=lane, prs=prs)
+                aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+                if recorded == "legacy":
+                    _record_sql("UPDATE decisions SET evidence_json = json_remove(evidence_json, '$.trigger') "
+                                "WHERE card_id = ?", aid)
+                elif recorded == "none":
+                    _record_sql("DELETE FROM decisions WHERE card_id = ?", aid)
+                self.assertIsNone(_handoff(aid, _full_fix(aid)))
+                _complete(aid, _full_fix(aid))
+                limit = _spawn(_tools())["retry_limit"]
+                _summary(**facts, retry_limit=limit, served=_owner_step(), **_effects())
+                self.assertEqual((limit["assessment_task_id"], limit["trigger"], limit["awaiting"]),
+                                 (aid, "retry_limit", "owner_decision"))
+                self.assertEqual((_owner_step()[0], len(_owner_step()[2])), ("owner_decision", 4))
+                code, out = trl.TestOwnerDecision()._decide(aid, "complete_fix", "--confirm")
+                self.assertEqual(code, 0, out)
+                self.assertIs(_spawn(_tools())["ok"], True)
+                self.assertIs(_spawn(_tools())["ok"], False)
 
     def test_early_assessment_genuine_absence_and_unrelated_spawn_history_keep_an_ordinary_build(self):
         from factonio import trail

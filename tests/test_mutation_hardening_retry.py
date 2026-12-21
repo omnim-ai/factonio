@@ -8,6 +8,7 @@ import functools
 import itertools
 import sys
 import unittest
+from typing import Optional
 
 from tests._env import PLUGIN_ROOT
 
@@ -173,14 +174,86 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
         mine = {"id": "t_as", "title": "[assess] u1", "skills": f'["{ra.ASSESS_SKILL}"]',
                 "body": f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `ws`\n"
                         "- Unit: `u1`\n\n## A\n"}
-        scope = {"repo": REPO, "workstream": "ws", "unit": "u1"}
-        self.assertEqual(ra.current_assessment(mine, recorded=[], **scope), (mine, True))
-        self.assertEqual(ra.current_assessment(mine, recorded=["t_as"], **scope), (mine, True))
-        self.assertEqual(ra.current_assessment(None, recorded=[], **scope), (None, True))  # genuine absence
-        self.assertEqual(ra.current_assessment(None, recorded=["t_as"], **scope), (None, False))  # lost Card or key
+        scope = {"key": key, "repo": {"slug": "acme-svc", "repo": REPO}, "workstream": "ws", "unit": "u1"}
+        self.assertEqual(ra.current_assessment(mine, spawns=[], **scope), (mine, True))
+        self.assertEqual(ra.current_assessment(mine, spawns=[spawned()], **scope), (mine, True))
+        self.assertEqual(ra.current_assessment(None, spawns=[], **scope), (None, True))  # genuine absence
+        self.assertEqual(ra.current_assessment(None, spawns=[spawned()], **scope), (None, False))  # lost Card or key
         for other in ({**mine, "title": "[define] u1", "skills": "[]"}, {**mine, "body": mine["body"].replace("- Unit: `u1`\n", "")}):
-            self.assertEqual(ra.current_assessment(other, recorded=[], **scope), (None, False))
-        self.assertEqual(ra.current_assessment(mine, recorded=[], **{**scope, "unit": "u2"}), (None, False))
+            self.assertEqual(ra.current_assessment(other, spawns=[], **scope), (None, False))
+        self.assertEqual(ra.current_assessment(mine, spawns=[], **{**scope, "unit": "u2"}), (None, False))
+        self.assertEqual(ra.current_assessment(mine, spawns=[spawned(trigger=ra.REPEATED_DEFECT)], **scope),
+                         (None, False))  # the stamp its creation recorded is lost: no ordinary assessment
+
+
+def spawned(card_id: str = "t_as", slug: str = "acme-svc", **evidence: object) -> dict[str, object]:
+    """The creation record of assessment ``card_id`` of `u1`'s Build ``t_b2`` as written before early assessments."""
+    return {"decision": ra.SPAWN_ASSESSMENT, "card_id": card_id, "repo_slug": slug,
+            "evidence": {"idempotency_key": KEY, "newest_build_id": "t_b2", "unit": "u1", **evidence}}
+
+
+KEY = ra.assessment_idempotency_key("ws", "u1", "t_b2")
+REPEATED = {"trigger": ra.REPEATED_DEFECT, "repeats": [{"lane": "code"}]}
+
+
+class TestCreationRecordPureCore(unittest.TestCase):
+    """`retry_assessment.creation_agrees`: the header and the append-only creation record state one episode."""
+
+    def agrees(self, stamp: str, rows: list[object], *, title: str = "[assess] Retry limit: u1",
+               key: Optional[str] = KEY) -> bool:
+        body = (f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `ws`\n- Unit: `u1`\n"
+                f"{stamp}- Retry assessment: retries 1 of 3\n\n## A\n{ra.TRIGGER_STAMP}\n")
+        return ra.creation_agrees({"id": "t_as", "title": title, "body": body}, rows, repo_slug="acme-svc", key=key)
+
+    def test_only_the_recorded_trigger_matches_its_header(self):
+        stamp, other = ra.TRIGGER_STAMP + "\n", "- Assessment trigger: `retry_limit`\n"
+        limit, legacy = spawned(trigger=ra.RETRY_LIMIT), spawned()
+        for row, repeated in ((spawned(**REPEATED), True), (limit, False), (legacy, False)):
+            with self.subTest(row=row):
+                self.assertEqual(self.agrees(stamp, [row]), repeated)
+                self.assertEqual(self.agrees("", [row]), not repeated)
+                for bad in (other, stamp + other, stamp + stamp, "- Assessment trigger:\n"):
+                    self.assertFalse(self.agrees(bad, [row]))
+
+    def test_a_record_of_another_episode_or_an_unreadable_one_agrees_with_no_trigger(self):
+        good = spawned(**REPEATED)
+        evidence = dict(REPEATED, idempotency_key=KEY, newest_build_id="t_b2")
+        bad = {"slug": spawned(slug="other", **REPEATED), "evidence": {**good, "evidence": None},
+               "empty": {**good, "evidence": {}}, "build": spawned(**REPEATED, newest_build_id="t_b1"),
+               "key": spawned(**REPEATED, idempotency_key=ra.assessment_idempotency_key("ws", "u2", "t_b2")),
+               "trigger": spawned(**{**REPEATED, "trigger": "x"}), "null": spawned(**{**REPEATED, "trigger": None}),
+               "lost trigger": {**good, "evidence": {k: v for k, v in evidence.items() if k != "trigger"}},
+               "limit with repeats": spawned(**{**REPEATED, "trigger": ra.RETRY_LIMIT})}
+        for name, row in bad.items():
+            for stamp in (ra.TRIGGER_STAMP + "\n", ""):
+                with self.subTest(damaged=name, stamp=stamp):
+                    self.assertFalse(self.agrees(stamp, [row]))
+                    self.assertFalse(self.agrees(stamp, [good, row]))
+        older = spawned(**REPEATED, idempotency_key=ra.assessment_idempotency_key("ws", "u1", "t_b1"),
+                        newest_build_id="t_b1")
+        self.assertFalse(self.agrees(ra.TRIGGER_STAMP + "\n", [older]))  # a whole record of an older Build
+        self.assertTrue(self.agrees(ra.TRIGGER_STAMP + "\n", [older], key=None))  # its Card's key was not read
+        self.assertFalse(self.agrees(ra.TRIGGER_STAMP + "\n", [good], key=""))  # the Card lost its key
+
+    def test_an_unrecorded_card_stands_on_its_header_unless_its_title_or_key_contradicts_it(self):
+        stamp, repeat = ra.TRIGGER_STAMP + "\n", "[assess] Repeated defect: u1"
+        unrelated: list[object] = ["row", {**spawned(), "decision": "spawn_build"}]
+        for title, stamped, want in (("[assess] Retry limit: u1", "", True), ("[assess] Retry limit: u1", stamp, True),
+                                     (repeat, stamp, True), (repeat, "", False)):
+            with self.subTest(title=title, stamped=stamped):
+                self.assertEqual(self.agrees(stamped, unrelated, title=title), want)
+        self.assertFalse(self.agrees(stamp, [spawned("t_other", **REPEATED)]))  # its key was another Card's
+        self.assertTrue(self.agrees(stamp, [spawned("t_other", **REPEATED)], key=None))
+        self.assertTrue(self.agrees("", [spawned("t_older"), spawned()]))  # two Cards of one key, both recorded
+
+    def test_a_decision_is_known_only_while_its_own_card_agrees(self):
+        card_ = {"id": "t_as", "title": "[assess] u1", "skills": f'["{ra.ASSESS_SKILL}"]',
+                 "body": f"## A\n- Repository: `{REPO}` (`/r`)\n- Workstream: `ws`\n- Unit: `u1`\n\n## B\n"}
+        for decision, row, want in ((None, spawned(**REPEATED), True), ("t_as", spawned(), True),
+                                    ("t_as", spawned(**REPEATED), False), ("t_gone", spawned(**REPEATED), True)):
+            with self.subTest(decision=decision, row=row):
+                chosen = None if decision is None else {"assessment_card_id": decision}
+                self.assertEqual(ra.decision_card_agrees(chosen, [card_], [row], repo_slug="acme-svc"), want)
 
 
 class TestTargetScopePureCore(unittest.TestCase):
