@@ -423,8 +423,9 @@ def rebase_only_change(args: Mapping[str, Any], *, card_id: Optional[str] = None
     Returns the restack-shaped result: ``ok``, ``pushed``, ``old_head_sha``, ``new_head_sha``, ``base_sha``,
     ``verdict_continuous`` (always false) and ``reverify_required``; a sent update adds ``verify_handoff``. A conflict
     is ``conflict: true`` with ``conflicts`` (``commit_sha``, ``path``) and Build Retry guidance. Every refusal is
-    ``ok: false`` with an actionable, sanitized ``error`` (``blocked_by: state_unknown`` when a store cannot be read;
-    ``reconcile_required: true`` when a send is uncertain or was not recorded)."""
+    ``ok: false`` with an actionable, sanitized ``error`` (``blocked_by: state_unknown`` when a store, the live Change,
+    its default branch or base cannot be read; ``reconcile_required: true`` when a send is uncertain or was not
+    recorded)."""
     req = core.parse_request(args)
     entry = get_repo(req.repo)
     if entry is None:
