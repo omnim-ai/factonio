@@ -18,9 +18,10 @@ from ..verification.panel_parts.stamps import REPO_LINE_RE, UNIT_BARE_RE, UNIT_S
 from .workstream_summary.core import barrier_str
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
-# `orchestrator.build.stack_sections`'s ``- Stack parent Change: `owner/repo#N` `` (the same `#` on every forge).
+# `orchestrator.build.stack_sections`'s ``- Stack parent Change: `<registered repo path>#N` `` (the same `#` on every
+# forge; a GitLab path keeps its subgroups, e.g. ``acme/team/sample``).
 _STACK_PARENT_PREFIX = "- Stack parent Change:"
-_STACK_PARENT_RE = re.compile(r"- Stack parent Change: `([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})`[ \t]*")
+_STACK_PARENT_RE = re.compile(r"- Stack parent Change: `([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#([1-9][0-9]{0,9})`[ \t]*")
 # ``(kind, card or run id)`` -> parse result of one read.
 CardMemo = dict[tuple[str, Any], Any]
 
@@ -51,7 +52,7 @@ def header_stamps(header: str) -> dict[str, Optional[str]]:
 
 def _stack_parent(header: str) -> Optional[dict[str, Any]]:
     """The header's one valid ``- Stack parent Change:`` stamp as ``{repo, number}``; none, several, malformed (not
-    ``owner/repo#N``) or barrier-tainted: ``None``. Internal to the `/v2` stack reason (`build_stamps`), never on a
+    ``owner[/group...]/repo#N``) or barrier-tainted: ``None``. Internal to the `/v2` stack reason (`build_stamps`), never on a
     card row: it is unvalidated worker-visible text until `card_repos.stack_parent_targets` binds it to the registry."""
     lines = [line for line in header.split("\n") if line.startswith(_STACK_PARENT_PREFIX)]
     stack = _STACK_PARENT_RE.fullmatch(lines[0]) if len(lines) == 1 else None

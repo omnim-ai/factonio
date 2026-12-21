@@ -995,6 +995,27 @@ class TestStackParentRetry2(unittest.TestCase):
                                  ("stack_parent", "!7", parent if owned else None))
 
 
+def _subgroup(home: Path, repo: str) -> str:
+    """Re-home every ``ws-st`` card and run on registered GitLab ``repo`` (``acme/sample`` stays registered); its slug."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    from factonio.metrics.card_repos import registry_snapshot
+    from factonio.repos import add_repo
+
+    if repo != "acme/sample":
+        local = home / "dev" / repo.replace("/", "-")
+        (local / ".git").mkdir(parents=True)
+        add_repo(repo, local_path=str(local), clone=False, inspect_remote=False, forge="gitlab")
+    with connect_closing(db_path=home / "kanban.db") as conn:
+        for cid, body in conn.execute("SELECT id, body FROM tasks").fetchall():
+            conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body.replace("acme/sample", repo), cid))
+        for run_id, raw in conn.execute("SELECT id, metadata FROM task_runs").fetchall():
+            conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?", (json.dumps({**json.loads(raw), "repo": repo}), run_id))
+        conn.commit()
+    ws.memo.clear()
+    return next(v["slug"] for v in registry_snapshot()[0].values() if v["repo"] == repo)
+
+
 class TestStackParentRetry3(unittest.TestCase):
     def test_stack_parent_a_newer_verify_head_without_run_targets_moves_the_parent_head(self):
         # A newer Verify Card names #7 in its title and header and completes with only ``head_sha`` and ``verdict``:
@@ -1026,6 +1047,42 @@ class TestStackParentRetry3(unittest.TestCase):
                         self.assertEqual(reason["kind"], "stack_parent" if age < ttl else "verify_not_started", (age, cold))
                         if age < ttl:
                             self.assertIn(reason["parent"]["unit_key"], {u["key"] for u in detail["units"]})
+
+    def test_stack_parent_gitlab_subgroup_stamp_serves_the_merge_request(self):
+        # `stack_sections` writes the full registered path; a subgroup project is stamped, bound and linked like
+        # a two-component one, its parent Unit a distinct same-Workstream Unit.
+        from datetime import datetime, timezone
+
+        from factonio.orchestrator.build import stack_sections
+        from factonio.trail.gate_snapshots import capture_gate_snapshot
+
+        for repo in ("acme/sample", "acme/team/sample"):
+            with self.subTest(repo=repo), _stacked(None, forge="gitlab") as (home, client):
+                header, _ = stack_sections(full_repo=repo, target_base="parent", default_branch="main", stack_parent_pr=7,
+                                           publish_policy="auto", forge="gitlab")
+                self.assertIn(f"- Stack parent Change: `{repo}#7`\n", header)
+                from hermes_cli.kanban_db_connect import connect_closing
+
+                with connect_closing(db_path=home / "kanban.db") as conn:
+                    conn.execute("UPDATE tasks SET body = replace(body, '\n\n## Unit', ?) WHERE title = '[build] Child'",
+                                 ("\n" + header + "\n## Unit",))
+                    conn.commit()
+                slug = _subgroup(home, repo)
+                url = f"https://gitlab.com/{repo}/-/merge_requests/7"
+                self.assertTrue(capture_gate_snapshot(
+                    {"ok": True, "repo": repo, "url": url, "state": "OPEN", "head_sha": STACK_HEAD, "check_details": []},
+                    repo_slug=slug, forge="gitlab", change_id=7, url=url, now=datetime.fromtimestamp(STACK_T0 + 60, timezone.utc)))
+                reason, detail = _stack_reads(client)
+                parent = next(u["key"] for u in detail["units"] if u["title"] == "Parent")
+                self.assertEqual(reason, {"kind": "stack_parent", "sentence": _stack_sentence("!7"), "on": [],
+                                          "parent": {"ref": "!7", "url": url, "unit_key": parent}})
+                self.assertNotEqual(parent, next(u["key"] for u in detail["units"] if u["title"] == "Child"))
+
+    def test_stack_parent_malformed_subgroup_stamps_stay_ordinary(self):
+        for stamp in ("acme//sample#7", "/acme/team/sample#7", "acme/team/sample/#7", "acme/team/other#7", "acme/team/sample#0"):
+            with self.subTest(stamp=stamp), _stacked(stamp.replace("acme/team/sample", "acme/sample"), forge="gitlab") as (home, client):
+                _subgroup(home, "acme/team/sample")
+                self.assertEqual(_stack_reads(client)[0], ORDINARY)
 
 
 class TestStackParentContract(unittest.TestCase):
