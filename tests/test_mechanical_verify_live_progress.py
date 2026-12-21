@@ -254,6 +254,25 @@ class TestLiveSnapshotCore(unittest.TestCase):
         self.assertTrue(is_stale_snapshot(fresh, NOW, writer_alive=False))
         self.assertTrue(is_stale_snapshot({**fresh, "updated_at": "nope"}, NOW, writer_alive=True))
 
+    def test_a_live_slot_wait_outlives_the_stale_window_but_never_its_writer(self):
+        from factonio.trail.live_progress import MAX_STALE_S, apply_progress_event, is_stale_snapshot
+
+        t0 = _iso(NOW)
+        planned = apply_progress_event(_snap(), _planned(("e2e", "static_check", False, 600)), t0)
+        wait = {"event": "hook_waiting", "name": "e2e", "message": "Waiting for browser resource: 1 ahead in the queue"}
+        waiting = apply_progress_event(planned, wait, t0)
+
+        def stale(snap: dict[str, Any], seconds: int, alive: bool = True) -> bool:
+            return is_stale_snapshot(snap, NOW + timedelta(seconds=seconds), writer_alive=alive)
+
+        self.assertEqual([stale(planned, 181), stale(waiting, 181), stale(waiting, MAX_STALE_S)], [True, False, False])
+        self.assertTrue(stale(waiting, 0, alive=False))  # a dead writer is dropped at once, waiting or not
+        self.assertTrue(stale(waiting, MAX_STALE_S + 1))  # a silent one (a reused PID) is still bounded
+        again = apply_progress_event(waiting, wait, _iso(NOW + timedelta(seconds=MAX_STALE_S)))  # the repeated report
+        self.assertFalse(stale(again, MAX_STALE_S + 181))
+        done = apply_progress_event(waiting, {"event": "hook_finished", "name": "e2e", "ok": True, "duration_s": 1}, t0)
+        self.assertTrue(stale(done, 181))
+
     def test_merge_prefers_the_newer_of_receipt_and_live_run(self):
         from factonio.trail.live_progress import live_gate_entry, merge_live_gates
 

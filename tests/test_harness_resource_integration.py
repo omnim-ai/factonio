@@ -201,6 +201,43 @@ class TestResourceContention(unittest.TestCase):
                 self.assertLessEqual(end, start)  # one slot: never overlapping
             self.assertEqual(jobs.start("pw1")[0], spans[0][0])  # FIFO in declaration order
 
+    def test_a_long_slot_wait_keeps_the_live_run_over_the_earlier_pass_until_it_completes(self):
+        from datetime import timedelta
+
+        from factonio.trail import live_progress as lp
+
+        pass_ = {"live": False, "repo_slug": "acme-svc", "target_mode": "pr", "pr_number": 7, "branch": None,
+                 "ts": "2026-01-01T00:00:00.000000Z", "status": "pass"}
+        with isolated_hermes_home() as home, mock.patch.object(store, "WAIT_REFRESH_S", 0.05):
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("e2e")])
+            other = store.Reservation({"browser": 1}, "build", "branch-a")
+            self.assertIsNone(other.poll(CAPS))
+            tracker = lp.LiveCheckTracker.start(workstream="ws", repo="acme/svc", repo_slug="acme-svc", target_mode="pr",
+                                                pr_number=7, branch=None, base_branch="main", head_sha="a" * 40,
+                                                ci_policy="auto", ci_required=False)
+
+            def shown(later_s: float = 0) -> Any:
+                """The one displayed check, read ``later_s`` after the last published report."""
+                updated = lp.parse_iso_utc(tracker.snapshot["updated_at"])
+                assert updated is not None
+                live = lp.read_live_check_progress(["ws"], now=updated + timedelta(seconds=later_s))["ws"]
+                [gate] = lp.merge_live_gates([pass_], live)
+                return gate
+
+            thread, out = in_thread(lambda: hr.run_harness_hooks(repo, progress_cb=tracker.progress))
+            until(lambda: any(h["waiting_message"] for h in shown().get("hooks") or []))
+            first = shown()
+            until(lambda: shown()["updated_at"] > first["updated_at"])  # an unchanged wait still reports
+            self.assertEqual((shown()["hooks"], jobs.start("e2e")), (first["hooks"], None))
+            self.assertEqual((shown(lp.MIN_STALE_S + 1)["status"], shown(lp.MIN_STALE_S + 1)["live"]), ("running", True))
+            other.close()
+            thread.join(60)
+            self.assertTrue(out[0]["ok"], out)
+            tracker.clear()
+            self.assertEqual(shown(), pass_)  # completed: its own receipt decides from here
+
     def test_an_explicit_reversed_subset_queues_and_runs_in_manifest_order(self):
         with isolated_hermes_home() as home:
             write_resources(home, "        resources:\n          browser: 1\n")

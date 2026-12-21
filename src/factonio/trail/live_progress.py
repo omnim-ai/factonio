@@ -235,7 +235,11 @@ def snapshot_key(snapshot: Mapping[str, Any]) -> str:
 
 
 def max_stale_s(snapshot: Mapping[str, Any]) -> int:
-    """``min(1800, max(180, active_timeout_s + 60))``: the longest silence a live writer can legitimately have."""
+    """``min(1800, max(180, active_timeout_s + 60))``: the longest silence a live writer can legitimately have, and
+    the full 1800 while a pending hook waits for shared slots (its writer reports the wait again every minute, so
+    only a writer that stopped reporting, e.g. a reused PID, ever reaches it)."""
+    if any(h.get("status") == "pending" and h.get("waiting_message") for h in snapshot.get("hooks") or []):
+        return MAX_STALE_S
     timeouts = [timeout_or_none(snapshot.get("active_timeout_s")) or 0]
     timeouts += [timeout_or_none(h.get("timeout_s")) or 0 for h in snapshot.get("hooks") or [] if h.get("status") == "running"]
     return min(MAX_STALE_S, max(MIN_STALE_S, max(timeouts) + STALE_GRACE_S))

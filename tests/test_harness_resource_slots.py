@@ -261,6 +261,9 @@ class TestStore(unittest.TestCase):
             self.assertEqual(second.poll(self.CAPS), [{"resource": "browser", "needed": 1,
                                                        "message": "Waiting for browser resource: all 1 slot in use"}])
             self.assertEqual(second.poll(self.CAPS), [])  # unchanged reason: no repeated event
+            with mock.patch.object(store, "WAIT_REFRESH_S", 0.0):  # until a refresh is due: the wait is still live
+                self.assertEqual([e["message"] for e in second.poll(self.CAPS)],
+                                 ["Waiting for browser resource: all 1 slot in use"])
             self.assertEqual(store.waiting_card_ids(), frozenset({"t_wait"}))
             self.assertEqual(first.env(), {"FACTONIO_RESOURCE_BROWSER": "0", store.HOLD_ENV: first.hold,
                                            store.FD_ENV: f"{first._fd}:{first.hold}"})

@@ -42,6 +42,8 @@ HOLD_ENV = "FACTONIO_HOLD_IDS"
 # Comma-separated ``<descriptor>:<hold>`` pairs: where the managed runner handed each hold's lock down to the command.
 FD_ENV = "FACTONIO_HOLD_FDS"
 POLL_INTERVAL_S = 0.5
+# An unchanged wait is reported again this often, well inside `live_progress.MIN_STALE_S`: a long wait stays live.
+WAIT_REFRESH_S = 60.0
 # Polls in a row that must find the same cycle before its victim gives up, so a hold mid-release is never blamed.
 DEADLOCK_CONFIRM_POLLS = 2
 BUSY_TIMEOUT_MS = 10_000
@@ -295,6 +297,7 @@ class Reservation:
         self._host: Optional[tuple[int, float]] = None
         self._first = sorted(claims.items())[0]
         self._message: Optional[str] = None
+        self._told = 0.0  # monotonic time of the last reported wait
         self._cycles = 0
         self._fd: Optional[int] = None
         path = _lock_path(self.hold)
@@ -343,8 +346,9 @@ class Reservation:
 
     def poll(self, capacities_fn: CapacityFn = resolve_host_resources) -> Optional[list[dict[str, Any]]]:
         """Take every claimed slot (and, with a ``gate``, the host hook lock) now if `resource_slots.admission`
-        allows (``None``), else the wait events whose message changed since the last poll (``[]`` when unchanged).
-        A hook whose slots are free but whose lock is not is marked ``lock_wait`` (holds behind it may pass it).
+        allows (``None``), else the wait event when its message changed or `WAIT_REFRESH_S` passed since the last one
+        (``[]`` otherwise). A hook whose slots are free but whose lock is not is marked ``lock_wait`` (holds behind
+        it may pass it).
         `ResourceDeadlock` once the same cycle names this hold on `DEADLOCK_CONFIRM_POLLS` polls in a row;
         `ResourceStoreError` when the store is unusable; `HostLockUnavailable` when the lock cannot be opened."""
         try:
@@ -374,9 +378,10 @@ class Reservation:
         wait = None if lock_wait else decision.waits[0]
         event = {"resource": self._first[0], "needed": self._first[1], "message": LOCK_WAIT_MESSAGE} if wait is None \
             else {"resource": wait.resource, "needed": wait.needed, "message": core.wait_message(wait)}
-        if event["message"] == self._message:
+        now = time.monotonic()
+        if event["message"] == self._message and now - self._told < WAIT_REFRESH_S:
             return []
-        self._message = str(event["message"])
+        self._message, self._told = str(event["message"]), now
         return [event]
 
     def _lock_wait(self, slots_free: bool) -> bool:
