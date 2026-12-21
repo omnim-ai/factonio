@@ -1375,7 +1375,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
-              "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
+              "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
     **_domain("orchestrator", "define_executable_tests", "define_use_cases", "direct_build_spec", "journey_receipts",
               "mechanical_verify_gate",
