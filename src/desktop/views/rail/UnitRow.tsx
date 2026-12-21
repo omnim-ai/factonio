@@ -22,7 +22,7 @@ import type { StageDisclosure } from './UnitSpine'
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
 
-/** Merged and done rows carry the completed dot the finished Define / Design rows carry. */
+/** Merged and done rows use the same checkmark as finished Define and Design rows. */
 const isComplete = (u: UnitSummaryV2) => u.state === 'merged' || u.state === 'done'
 
 const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
@@ -37,12 +37,12 @@ function UnitTime({ unit }: { unit: TimedUnit }) {
   return <span className="fc2-urow-time" title="Active time">{text}</span>
 }
 
-/** Running: the spinner and the served live active time; a served need: a flat `◆ Needs you` (the amber head is the
+/** Running: double chevrons and the served live active time; a served need: a flat `◆ Needs you` (the amber head is the
  * chip); else nothing. */
 function RightSlot({ unit }: { unit: UnitSummaryV2 }) {
   if (unit.state === 'running') {
     return <span className="fc2-urow-run">
-      <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="spin" label="Running" /></span>
+      <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="running" label="Running" /></span>
       {hasTimer(unit) ? <UnitTime key="t" unit={unit} /> : null}
     </span>
   }

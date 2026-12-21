@@ -46,7 +46,7 @@ export function ReasonLine({ reason, units, links }: { reason: QueueReasonV2; un
 }
 
 /**
- * One unit row: the 4-dot spine, title and served state; a click opens it in the Inspector (`current` while open). A
+ * One unit row: the stage spine, title and served state; a click opens it in the Inspector (`current` while open). A
  * served queue reason is a second line under the title; one with a stack parent link (`links`) is a sibling line under
  * the row button instead, so its links never nest in it.
  */

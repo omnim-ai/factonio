@@ -148,12 +148,13 @@ describe('rail', () => {
     expect(String(link.props['href'])).toContain(`ws=${WS}&unit=pr%3A571&stage=retry_limit`)
   })
 
-  test('a running assessment spins on its row, an amendment Card row spins while it runs, a recorded decision reads primary', () => {
+  test('running assessment and amendment rows show the running mark, a recorded decision reads primary', () => {
     serve({ state: 'assessment', status: 'running', label: 'Running', sentence: 'It reviews why 9 Retries did not pass.', featured: true, assessment: { ...ASSESSMENT, card: card('t_a', 'assess', { status: 'running' }), outcome: null, outcome_label: null }, decision: null, amendment: null }, [], { need: null })
     let m = rail()
     again(m)
     toggleUnit(m)
     expect(get(retryRow(again(m))?.node, n => n.props['data-state'] === 'assessment').props['data-tone']).toBe('info')
+    expect(find(retryRow(again(m))?.node, byAttr('data-glyph', 'running'))).not.toBeNull()
     serve({ state: 'amendment', status: 'pending', label: 'You chose: a different approach', sentence: 'No Build starts until the amendment is done.', featured: true, assessment: ASSESSMENT,
       decision: { id: 'd1', choice: 'different_approach', choice_label: 'A different approach', why: 'Move the handoff.', decided_ms: NOW - 9 * 60_000 }, amendment: card('t_am', 'define', { status: 'running' }) }, [], { need: null })
     m = rail()
@@ -161,6 +162,7 @@ describe('rail', () => {
     toggleUnit(m)
     const row = retryRow(again(m))?.node
     expect([row?.props['data-tone'], normText(row)]).toEqual(['said', expect.stringContaining('Amendment')])
+    expect(find(row, byAttr('data-glyph', 'running'))).not.toBeNull()
   })
 
   test('an older backend (no retry_limit) and a malformed one draw no step, no head line and no error', () => {
