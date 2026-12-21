@@ -45,8 +45,7 @@ from ..verification.panel import (
     verdict_bucket,
 )
 from ..verification.formal import validate_mechanical_verify_receipt
-from ..verification.rebase_only import VERIFY_ROUND_DECISION, round_refusal
-from .build_records import governing_history, send_history_rows
+from .build_records import maintenance_round
 from ..harness.journey_receipt import (
     acceptance_receipt_errors, claims_acceptance, is_journey_receipt, journey_receipt_errors, receipt_base_ref,
 )
@@ -57,7 +56,6 @@ from ..foundation.vocabulary import (
     StateUnknown,
     canonical_or_legacy,
 )
-from ..config.config import get_repo
 from .git_ops import remote_branch_commit, verify_commit, verify_patch_continuity
 from ..verification.land_gate import VerifyOutcome
 
@@ -257,12 +255,6 @@ MAINTAINED = ("a rebase-only update replaced this Change's head, and no Verdict 
               "head in a fresh round")
 
 
-def _spellings(full_repo: str) -> frozenset[str]:
-    """Every spelling the Decision Trail may record ``full_repo`` under (its registered ``repo`` and ``slug``)."""
-    entry = get_repo(full_repo) or {}
-    return frozenset({full_repo.lower(), *(str(entry.get(k) or "").lower() for k in ("repo", "slug"))} - {""})
-
-
 def rebase_maintained(full_repo: str, change_id: Any, live_head: Optional[str]) -> bool:
     """Whether ``full_repo#change_id`` at ``live_head`` needs exact-head Verify for a rebase-only send
     (`_maintenance_refusal`); an unreadable or unresolved send history counts as one (fail closed)."""
@@ -271,22 +263,15 @@ def rebase_maintained(full_repo: str, change_id: Any, live_head: Optional[str]) 
 
 def _maintenance_refusal(full_repo: str, change_id: Any, round_row: Optional[Mapping[str, Any]],
                          live_head: Optional[str]) -> tuple[bool, Optional[str]]:
-    """``(maintained, refusal)`` from the one send history of the Change's governing Build
-    (`build_records.governing_history`): legacy rules when it has no confirmed rebase-only send in that lineage; an
-    unreadable or unresolved history (`reconcile_required`) refuses; otherwise the active Verify round ``round_row``
-    must have started after the newest confirmed send (`rebase_only.round_refusal`) and vouch for the exact head."""
+    """``(maintained, refusal)`` of the active Verify round ``round_row`` from the Change's one send history
+    (`build_records.maintenance_round`); an unreadable Decision Trail or board refuses (fail closed)."""
     live = str(live_head).lower() if is_full_sha(live_head) else None
     try:
-        rows = send_history_rows()
-        history = governing_history(_spellings(full_repo), change_id, live, rows)
+        maintained, stale = maintenance_round(full_repo, change_id, None if round_row is None else round_row.get("id"),
+                                              live)
     except (sqlite3.Error, OSError, ValueError, StateUnknown):
         return True, "the Decision Trail or the board cannot be read, so this Change's sends cannot be resolved"
-    if history is None or (history.reconcile is None and not history.maintained):
-        return False, None
-    seq = next((r["seq"] for r in rows if r.get("decision") == VERIFY_ROUND_DECISION and round_row is not None
-                and r.get("id") == round_row.get("id")), None)
-    stale = round_refusal(history, seq)
-    return True, None if stale is None else f"{stale}: {MAINTAINED}"
+    return maintained, None if stale is None else f"{stale}: {MAINTAINED}"
 
 
 def _verified_head_refusal(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping, Optional
 
+from ..config.config import get_repo
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, open_board_ro, query_workstream_cards, resolve_kanban_db_path,
     task_workstream,
@@ -80,12 +81,15 @@ def send_history_rows() -> list[dict[str, Any]]:
     return sends.sequenced(query_decisions_in_append_order(sends.HISTORY_DECISIONS, workstream=""))
 
 
-def governing_history(repos: frozenset[str], change_id: Any, live: Optional[str], rows: list[dict[str, Any]]
+def governing_history(full_repo: str, change_id: Any, live: Optional[str], rows: list[dict[str, Any]]
                       ) -> Optional[sends.SendHistory]:
     """The send history (`rebase_only.resolve_sends`) of the newest Build of the Unit whose Factonio rebase-only rows
-    the Change carries (`rebase_only.maintenance_scope`), rooted at that Build's own newest handoff (no head unless
-    it is done), else ``None`` when the Change has no confirmed rebase-only send or unsettled attempt. `StateUnknown`
-    when the board cannot be read."""
+    Change ``full_repo#change_id`` carries (`rebase_only.maintenance_scope`; the Trail may spell the repository as its
+    registered ``repo`` or ``slug``), rooted at that Build's own newest handoff (no head unless it is done), else
+    ``None`` when the Change has no confirmed rebase-only send or unsettled attempt. `StateUnknown` when the board
+    cannot be read."""
+    entry = get_repo(full_repo) or {}
+    repos = frozenset({full_repo.lower(), *(str(entry.get(k) or "").lower() for k in ("repo", "slug"))} - {""})
     scope = sends.maintenance_scope(rows, repos, change_id)
     if scope is None:
         return None
@@ -98,6 +102,22 @@ def governing_history(repos: frozenset[str], change_id: Any, live: Optional[str]
         if newest.get("status") == "done" else None
     identity = {"workstream": workstream, "change_id": change_id, "unit": unit, "build_card_id": card}
     return sends.resolve_sends(identity, head, rows, repos, live)
+
+
+def maintenance_round(full_repo: str, change_id: Any, round_id: Any, live: Optional[str]
+                      ) -> tuple[bool, Optional[str]]:
+    """``(maintained, refusal)`` landing decides from the Change's `governing_history` at the live head ``live``:
+    ``(False, None)`` keeps the legacy rules when its lineage has no confirmed rebase-only send (or none at all); an
+    unresolved history refuses (``reconcile_required``); else the Verify round whose ``spawn_verify`` row is
+    ``round_id`` must have started after the newest confirmed send (`rebase_only.round_refusal`). Read errors
+    propagate (`send_history_rows`, `StateUnknown`)."""
+    rows = send_history_rows()
+    history = governing_history(full_repo, change_id, live, rows)
+    if history is None or (history.reconcile is None and not history.maintained):
+        return False, None
+    seq = next((r["seq"] for r in rows if round_id is not None and r.get("decision") == sends.VERIFY_ROUND_DECISION
+                and r.get("id") == round_id), None)
+    return True, sends.round_refusal(history, seq)
 
 
 def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]], *, free_text: bool = True

@@ -151,7 +151,6 @@ def log_decision(
     only to an existing `trail.db` with the complete schema (only Workstream start's `bootstrap_store` creates one for
     a Workstream): a missing or damaged store is `TrailUnavailable` (``state_unknown``). A row with no Workstream (a
     Repository-level owner write such as the specialist policy) creates a missing store, as before pause existed.
-    ``row_id`` names the appended row (a system writer's receipt, `rebase_only.legacy_receipt_id`).
     """
     row, _ = _append_decision(
         decision, workstream=workstream, repo_slug=repo_slug, phase=phase, card_id=card_id, actor=actor, why=why,

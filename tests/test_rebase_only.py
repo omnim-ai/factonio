@@ -1011,7 +1011,7 @@ class TestVerification(Refusals, unittest.TestCase):
                 self.assertIn("rebase-only update replaced", str(gate(**kw)))
             with mock.patch.object(publish_verify, "_maintenance_refusal", return_value=(False, None)):
                 self.assertIsNone(gate(allow_patch_continuity=True))  # the patches really match: only the row refuses
-            with mock.patch.object(publish_verify, "send_history_rows", side_effect=sqlite3.OperationalError("x")):
+            with mock.patch("factonio.repos.build_records.send_history_rows", side_effect=sqlite3.OperationalError("x")):
                 self.assertIn("cannot be read", str(gate(allow_patch_continuity=True)))
             _recheck(cards, None)  # a legacy pass that records no head never vouches for a maintained Change
             self.assertIn("records no head", str(gate()))
