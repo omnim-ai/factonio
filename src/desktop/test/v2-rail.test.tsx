@@ -368,7 +368,7 @@ describe('session watch rail', () => {
     // Collapsed: one mark replaces the unit marks; the status and Units count stay.
     expect([marks(section(tree, 'beta')), normText(metaRow('beta'))]).toEqual([1, 'In progress Units 0/2'])
     expect(all.map(w => [w, marks(metaRow(w))])).toEqual([['alpha', 0], ['beta', 1], ['gamma', 1], ['theta', 1], ['iota', 1], ['delta', 0], ['eps', 0]])
-    expect(['delta', 'eps', 'zeta'].map(w => find(badge(w), n => n.type === 'svg')?.node.props['data-glyph'] ?? null)).toEqual(['x', 'dia', 'dot'])
+    expect(['delta', 'eps', 'zeta'].map(w => find(badge(w), n => n.type === 'svg')?.node.props['data-glyph'] ?? null)).toEqual(['x', 'dia', 'check'])
     const mark = get(badge('beta'), byAttr('data-glyph', 'running'))
     expect([badge('beta').props['data-tone'], mark.type, mark.props['className'], mark.props['role'], mark.props['aria-label'], mark.props['aria-hidden'], mark.props['style']])
       .toEqual(['info', 'svg', 'fc2-g', undefined, undefined, 'true', undefined])

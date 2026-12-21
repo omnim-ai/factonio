@@ -47,7 +47,7 @@ const QUIET: RetryView = { glyph: 'ring', glyphTone: 'muted', tone: 'idle' }
 const BY_STATE: Readonly<Record<string, RetryView>> = {
   verify: QUIET, not_started: QUIET,
   owner_decision: { glyph: 'dia', glyphTone: 'warn', tone: 'warn' },
-  build_allowed: { glyph: 'dot', glyphTone: 'ok', tone: 'said' },
+  build_allowed: { glyph: 'check', glyphTone: 'ok', tone: 'said' },
   amendment: { glyph: 'half', glyphTone: 'muted', tone: 'said' },
   stopped: { glyph: 'dash', glyphTone: 'muted', tone: 'said' },
 }

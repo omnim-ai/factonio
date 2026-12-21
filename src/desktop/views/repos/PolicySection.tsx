@@ -72,7 +72,7 @@ function Doctor({ doctor, onRecheck }: { doctor: DoctorSummaryV2; onRecheck: () 
   const aside = <button key="r" type="button" className="fc2-btn fc2-btn--sm" data-action="recheck-doctor" onClick={onRecheck}>{'Re-check'}</button>
   return <Section id="fc2-doctor-h" title="Doctor" aside={aside}>
     <p key="tally" className="fc2-doc-tally">
-      {doctor.ok ? <Badge key="s" tone="ok">{'Healthy'}</Badge> : <Badge key="s" tone="bad">{`${doctor.failing.length} failing`}</Badge>}
+      {doctor.ok ? <Badge key="s" tone="ok" glyph="dot">{'Healthy'}</Badge> : <Badge key="s" tone="bad">{`${doctor.failing.length} failing`}</Badge>}
       <span key="w" className="fc2-help">{plural(doctor.warnings_count, 'warning', 'warnings')}</span>
     </p>
     {doctor.failing.length === 0 ? null : <ul key="f" className="fc2-doc" aria-label="Failing checks">
@@ -124,7 +124,7 @@ function openAgentSettings(e: MouseEvent<HTMLAnchorElement>) {
 }
 
 function PolicyView({ ctx, data, onRecheck }: { ctx: PluginContext; data: PolicyResponse; onRecheck: () => void }) {
-  const panelBadge = data.verify_panel.valid ? <Badge key="b" tone="ok">{'Ready'}</Badge> : <Badge key="b" tone="warn">{'Needs attention'}</Badge>
+  const panelBadge = data.verify_panel.valid ? <Badge key="b" tone="ok" glyph="dot">{'Ready'}</Badge> : <Badge key="b" tone="warn">{'Needs attention'}</Badge>
   return [
     <div key="lead" className="fc2-policy-lead">
       <p key="p" className="fc2-sub">{`Read-only here. ${precedenceLine(data.precedence)}.`}</p>

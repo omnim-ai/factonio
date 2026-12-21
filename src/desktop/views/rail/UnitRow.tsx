@@ -22,7 +22,7 @@ import type { StageDisclosure } from './UnitSpine'
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
 
-/** Merged and done rows carry the completed dot the finished Define / Design rows carry. */
+/** Merged and done rows use the same checkmark as finished Define and Design rows. */
 const isComplete = (u: UnitSummaryV2) => u.state === 'merged' || u.state === 'done'
 
 const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')

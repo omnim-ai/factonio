@@ -5,8 +5,8 @@ import type { GlyphKind } from './Glyph'
 /** The five server-projected tones (`ok | bad | warn | info | muted`). */
 export type Tone = 'ok' | 'bad' | 'warn' | 'info' | 'muted'
 
-/** The shape of a served tone: ok dot, bad cross, warn diamond; the others carry no glyph. */
-export const TONE_GLYPH: Readonly<Partial<Record<Tone, GlyphKind>>> = { ok: 'dot', bad: 'x', warn: 'dia' }
+/** The shape of a served tone: ok checkmark, bad cross, warn diamond; the others carry no glyph. */
+export const TONE_GLYPH: Readonly<Partial<Record<Tone, GlyphKind>>> = { ok: 'check', bad: 'x', warn: 'dia' }
 
 /** A served `paused: true` workstream status carries the two-bar glyph; anything else keeps its tone's. */
 export const pausedGlyph = (paused: boolean | null | undefined): GlyphKind | undefined => (paused === true ? 'pause' : undefined)

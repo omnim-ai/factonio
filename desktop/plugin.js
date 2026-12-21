@@ -1324,7 +1324,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-urow-pr { flex: 0 1 auto; min-width: 0; color: var(--fc2-fg-1); overflow-wrap: anywhere; }
 .fc2-urow-meta > .fc2-link.fc2-urow-pr { justify-content: center; min-width: 24px; min-height: 24px; font-size: var(--fc2-t11); }
 .fc2-urow-date { flex: none; font-variant-numeric: tabular-nums; }
-/* A merged or done unit's completed dot leads its title (the finished Define / Design rows' dot). */
+/* A merged or done unit's checkmark leads its title. */
 .fc2-urow-title > .fc2-spine-step { margin-right: 6px; vertical-align: -1px; }
 .fc2-sp-row:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-u-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin: 3px 0 -2px; padding: 2px 5px; border-top: 1px solid var(--fc2-edge); border-radius: 0 0 5px 5px; background: var(--fc2-rail-bg); }
@@ -2072,6 +2072,11 @@ var SHAPES = {
     strokeLinejoin: "round",
     d: "M1.5 2.25 4.75 5.5 1.5 8.75M6 2.25 9.25 5.5 6 8.75"
   }),
+  check: /* @__PURE__ */ jsx("path", {
+    className: "fc2-g-s",
+    strokeLinejoin: "round",
+    d: "M1.5 5.75 4.25 8.5 9.5 2.5"
+  }),
   dot: /* @__PURE__ */ jsx("circle", {
     cx: 5.5,
     cy: 5.5,
@@ -2335,7 +2340,7 @@ import { jsx as jsx5 } from "react/jsx-runtime";
 var STATE_VIEW = {
   pending: { glyph: "ring", tone: "muted", word: "waiting" },
   running: { glyph: "running", tone: "info", word: "running" },
-  pass: { glyph: "dot", tone: "ok", word: "passed" },
+  pass: { glyph: "check", tone: "ok", word: "passed" },
   fail: { glyph: "x", tone: "bad", word: "rejected" },
   warn: { glyph: "dia", tone: "warn", word: "needs attention" },
   skipped: { glyph: "dash", tone: "muted", word: "skipped" }
@@ -2351,7 +2356,7 @@ function gateIdle(unit) {
 var FRAMING_VIEW = {
   pending: { glyph: "ring", tone: "muted", word: "queued" },
   running: { glyph: "running", tone: "info", word: "running" },
-  pass: { glyph: "dot", tone: "ok", word: "done" },
+  pass: { glyph: "check", tone: "ok", word: "done" },
   awaiting: { glyph: "half", tone: "warn", word: "awaiting your approval" },
   warn: { glyph: "dia", tone: "warn", word: "needs attention" },
   fail: { glyph: "x", tone: "bad", word: "blocked" },
@@ -3486,7 +3491,7 @@ function PriorBlock({ p, typeLabel, older }) {
             kind: "ring"
           }, "g") : /* @__PURE__ */ jsx10(Tone, {
             tone: "ok",
-            kind: "dot"
+            kind: "check"
           }, "g"),
           /* @__PURE__ */ jsx10("span", {
             children: p.closed === null ? "Still open" : marked([p.closed.how, createdAgo(p.closed.at_ms)].filter(Boolean).join(" "))
@@ -3760,7 +3765,7 @@ function checkView(check, c) {
   if (check === "present")
     return { tone: "warn", kind: "dia", words: `Still present. Checked${at(c.checked_ms)}.`, files: "Modified now" };
   if (check === "cleared")
-    return { tone: "ok", kind: "dot", words: `Cleared. Checked${at(c.checked_ms)}. This report is out of date.`, files: null };
+    return { tone: "ok", kind: "check", words: `Cleared. Checked${at(c.checked_ms)}. This report is out of date.`, files: null };
   if (check === "unavailable")
     return { tone: "muted", kind: "ring", words: `The checkout could not be read. Checked${at(c.checked_ms)}.`, files: "Last reported as modified" };
   return { tone: "warn", kind: "dia", words: `Reported${at(c.reported_ms)}. Not checked since.`, files: "Reported as modified" };
@@ -4954,7 +4959,7 @@ function Beacon({ ctx }) {
 
 // src/desktop/components/Badge.tsx
 import { jsx as jsx17, jsxs as jsxs11 } from "react/jsx-runtime";
-var TONE_GLYPH = { ok: "dot", bad: "x", warn: "dia" };
+var TONE_GLYPH = { ok: "check", bad: "x", warn: "dia" };
 var pausedGlyph = (paused) => paused === true ? "pause" : undefined;
 function Badge({ tone = "muted", size = "sm", glyph, children }) {
   const kind = glyph === undefined ? TONE_GLYPH[tone] : glyph;
@@ -9254,6 +9259,7 @@ function Doctor({ doctor, onRecheck }) {
         children: [
           doctor.ok ? /* @__PURE__ */ jsx31(Badge, {
             tone: "ok",
+            glyph: "dot",
             children: "Healthy"
           }, "s") : /* @__PURE__ */ jsx31(Badge, {
             tone: "bad",
@@ -9390,6 +9396,7 @@ function openAgentSettings(e) {
 function PolicyView({ ctx, data, onRecheck }) {
   const panelBadge = data.verify_panel.valid ? /* @__PURE__ */ jsx31(Badge, {
     tone: "ok",
+    glyph: "dot",
     children: "Ready"
   }, "b") : /* @__PURE__ */ jsx31(Badge, {
     tone: "warn",
@@ -13484,7 +13491,7 @@ var BY_STATE = {
   verify: QUIET,
   not_started: QUIET,
   owner_decision: { glyph: "dia", glyphTone: "warn", tone: "warn" },
-  build_allowed: { glyph: "dot", glyphTone: "ok", tone: "said" },
+  build_allowed: { glyph: "check", glyphTone: "ok", tone: "said" },
   amendment: { glyph: "half", glyphTone: "muted", tone: "said" },
   stopped: { glyph: "dash", glyphTone: "muted", tone: "said" }
 };
