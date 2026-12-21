@@ -894,7 +894,8 @@ def _global_items() -> list[dict[str, Any]]:
     return list(_load_inbox(None)["items"])
 
 
-_DECISION_WRITE = {code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}
+_DECISION_WRITE: dict[int | str, dict[str, Any]] = {
+    code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}
 
 
 @router.get("/v2/decision-requests/{request_id}", responses=_v2_openapi(_schemas.DecisionRequestResponse))
