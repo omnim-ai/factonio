@@ -62,6 +62,12 @@ const section = (tree: unknown, id = 'alpha') => get(tree, n => n.type === 'sect
 const card = (scope: unknown, key: string) => get(scope, n => n.type === 'li' && n.props['data-unit'] === key, `card ${key}`)
 const depsRow = (scope: unknown) => find(scope, byAttr('data-action', 'toggle-deps'))
 const lines = (scope: unknown, key: string) => find(card(scope, key), hasCls('fc2-dep'))
+/** Activates the first Unit link in `from`'s dependency lines, then expects focus and scroll on the card titled `title`. */
+const expectUnitJump = (m: Mounted, from: string, title: string) => {
+  fire(find(must(lines(section(m.render()), from)).node, byAttr('data-action', 'go-unit')))
+  m.render()
+  expect([m.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([title, title])
+}
 const linksIn = (n: unknown) => findAll(n, byAttr('data-action', 'go-unit')).map(h => [normText(h.node), h.node.props['data-unit']])
 /** Each card's reason control as `[card key, accessible name]`. */
 const whys = (scope: unknown) => findAll(scope, n => n.type === 'li' && typeof n.props['data-unit'] === 'string')
@@ -133,10 +139,7 @@ describe('rail Unit dependencies', () => {
     const m = mountRail(LIST(ws('alpha', units, { dependency_plan: PLAN })))
     fire(depsRow(section(m.render())))
     const before = [expanded(section(m.render())), m.rests.length, env.navigations.length]
-    fire(find(must(lines(section(m.render()), 'pr:571')).node, byAttr('data-action', 'go-unit')))
-    m.render()
-    expect(m.focusLog.at(-1)).toBe(T2)
-    expect(env.scrolls.at(-1)).toBe(T2)
+    expectUnitJump(m, 'pr:571', T2)
     expect([expanded(section(m.render())), m.rests.length, env.navigations.length]).toEqual(before)
     // A link to a merged card under the collapsed `Done · 2` opens it, then focuses that card.
     expect(find(section(m.render()), n => n.type === 'li' && n.props['data-unit'] === 'pr:556')).toBe(null)
@@ -248,9 +251,7 @@ describe('rail Unit dependencies', () => {
       expect([normText(get(why, hasCls('fc2-dep-why'))).replace('#568 ,', '#568,'), controls(why).slice(0, plan === null ? undefined : wanted.length)]).toEqual([STACKED, wanted]) // then plan parents
       await expectParentChange(why, opened, PR, 0)
       if (key !== null) {
-        fire(find(must(lines(section(m.render()), 'pr:570')).node, byAttr('data-action', 'go-unit')))
-        m.render()
-        expect([m.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([T2, T2])
+        expectUnitJump(m, 'pr:570', T2)
       }
     }
     // An old payload without parent data is the plain sentence; a refresh to the ordinary reason drops both links.
