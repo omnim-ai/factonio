@@ -167,7 +167,7 @@ class TestVerifyCardBodies(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             _seed([card("t_b1", "build", 0)], {})
-            with mock.patch("factonio.orchestrator.verify_prior.query_workstream_cards",
+            with mock.patch("factonio.orchestrator.guards.query_workstream_cards",
                             return_value=("unreadable", [], {})), \
                     self.assertRaisesRegex(ValueError, "kanban.db is unreadable"):
                 _spawn()

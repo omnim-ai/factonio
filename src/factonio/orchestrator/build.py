@@ -22,7 +22,6 @@ from ..foundation.store_kanban import (
     find_idempotent_task,
     open_board,
     preflight_card_creation,
-    query_workstream_cards,
     resolve_calling_session_id,
     resolve_kanban_db_path,
     state_unknown_boundary,
@@ -57,7 +56,7 @@ from ..verification.retry_assessment import ledger_open_code_ids, retry_decision
 from ..verification.rounds import build_handoff_conflict, build_report, full_sha, numbered_header
 from ..verification.review_correction import correction_section, mandatory_findings_stamp, parse_mandatory_findings
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
-from .guards import guard_closed_workstream, registered_scope, retry_findings_ledger, unit_label
+from .guards import guard_closed_workstream, read_workstream, registered_scope, retry_findings_ledger, unit_label
 from .retry_limit import guard_retry_limit
 from .verify_cards import ref_check_cwd, validate_local_branch
 
@@ -470,9 +469,8 @@ def refuse_build_target(board: Optional[str], build_id: Optional[str], *, workst
     for them); an unreadable board refuses."""
     if pr is None or not build_id:
         return
-    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
-    if status == "unreadable":
-        raise ValueError(f"kanban.db is unreadable; Build {build_id} cannot be checked against Change #{pr}.")
+    tasks, runs = read_workstream(board, workstream,
+                                  f"kanban.db is unreadable; Build {build_id} cannot be checked against Change #{pr}.")
     task = next((t for t in tasks if str(t.get("id")) == build_id), None)
     if task is None:
         return

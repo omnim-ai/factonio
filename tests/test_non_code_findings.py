@@ -136,7 +136,7 @@ class TestVerifyRefusal(unittest.TestCase):
             with mock.patch("factonio.orchestrator.verify_prior.query_decisions_in_append_order",
                             side_effect=OSError("gone")), self.assertRaisesRegex(ValueError, "trail.db is unreadable"):
                 spawn_verification_pair(REPO, WS, 7, unit="u1")
-            with mock.patch("factonio.orchestrator.verify_prior.query_workstream_cards",
+            with mock.patch("factonio.orchestrator.guards.query_workstream_cards",
                             return_value=("unreadable", [], {})), self.assertRaisesRegex(ValueError, "kanban.db"):
                 spawn_verification_pair(REPO, WS, 7, unit="u1")
 

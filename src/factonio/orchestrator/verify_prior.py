@@ -8,7 +8,6 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Callable, Mapping, Optional
 
-from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import (
     REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_card_count, build_findings_ledger, card_lane,
@@ -20,7 +19,7 @@ from ..verification.rounds import card_prior_stamps, prior_stamp_contract
 from ..verification.review_correction import (
     REVIEW_CONTRACT_STAMP, build_corrections, render_review_history, requires_review_contract,
 )
-from .guards import linked_cards, restricted_scenario_names, unit_eligibility, unit_label
+from .guards import linked_cards, read_workstream, restricted_scenario_names, unit_eligibility, unit_label
 
 
 def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[str],
@@ -34,10 +33,8 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
     for Code Check, the newest Build's corrections. An unreadable `kanban.db` or parent-link table refuses
     (``ValueError``) before any Verify Card or `spawn_verify` row exists.
     """
-    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
-    if status == "unreadable":
-        raise ValueError(f"{unit_label(unit)}: kanban.db is unreadable; the Verify Cards' Prior Findings cannot be "
-                         "assembled.")
+    tasks, runs = read_workstream(board, workstream, f"{unit_label(unit)}: kanban.db is unreadable; the Verify Cards' "
+                                  "Prior Findings cannot be assembled.")
     lanes = completed_verdict_lanes(tasks, runs, unit=unit) & set(VERIFY_LANES)
     out: dict[str, Any] = {"code": None, "behavior": None, "builds": build_card_count(tasks, unit), "history": {},
                            "specialists": specialist_priors(workstream, board, repo, unit, tasks, runs)}
@@ -109,9 +106,8 @@ def guard_recurrences(workstream: str, board: Optional[str], unit: Optional[str]
     """Refuse Verify (``ValueError``) while a non-code finding of ``unit`` recurred (`non_code_recurrences`) with no
     ``verification_fix`` row resolving that exact ``F@C`` token. Read-only, so it runs before Mechanical
     Verification: a refusal leaves no receipt, Card or trail row. Unreadable stores refuse too (fail closed)."""
-    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
-    if status == "unreadable":
-        raise ValueError(f"{unit_label(unit)}: kanban.db is unreadable; recurring findings cannot be checked.")
+    tasks, runs = read_workstream(board, workstream,
+                                  f"{unit_label(unit)}: kanban.db is unreadable; recurring findings cannot be checked.")
     tokens = non_code_recurrences(tasks, runs, unit=unit)
     if not tokens:
         return

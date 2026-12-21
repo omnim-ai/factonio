@@ -95,6 +95,15 @@ def report_file_exists(workstream: str, stamped_path: Optional[str]) -> bool:
         return False
 
 
+def read_workstream(board: Optional[str], workstream: str, unreadable: str) -> tuple[list[dict[str, Any]], Any]:
+    """``(the Workstream's Cards, runs by Card)``, read-only; an unreadable board refuses with ``ValueError(unreadable)``
+    (fail closed) before anything is written. The one board-read guard of the Verify and Build handoffs."""
+    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
+    if status == "unreadable":
+        raise ValueError(unreadable)
+    return tasks, runs
+
+
 def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[Path]
                      ) -> tuple[dict[str, Any], list[dict[str, Any]], Mapping[str, Any]]:
     """``(closure status, workstream tasks, runs_by_task)`` strictly read-only; ``ok: False`` on an unreadable DB."""

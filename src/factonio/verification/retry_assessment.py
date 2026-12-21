@@ -311,9 +311,17 @@ def unbound_only_retry(unbound_ids: Sequence[str], builds: Sequence[Mapping[str,
     unfinished Verify Card (refused by its own guard), or the owner's governing ``decision`` with no Build stamped with
     it yet. A round without a governing pass is none: it never makes an unbound finding a reason.
     """
-    if not unbound_ids or not builds or unfinished or owner_extension(builds, decision):
+    return _refusal_ids(unbound_ids, builds, unfinished, decision, extension_applies=True)
+
+
+def _refusal_ids(ids: Sequence[str], builds: Sequence[Mapping[str, Any]], unfinished: Sequence[str],
+                 decision: Optional[Mapping[str, Any]], *, extension_applies: bool) -> list[str]:
+    """``ids`` when they refuse a requested Retry, else ``[]``: nothing to refuse, a first Build, an unfinished Verify
+    Card (refused by its own guard) or, where ``extension_applies``, the owner's unspent extension (`owner_extension`).
+    The one refusal rule of `unbound_only_retry` and `non_code_refusal`."""
+    if not ids or not builds or unfinished or (extension_applies and owner_extension(builds, decision)):
         return []
-    return list(unbound_ids)
+    return list(ids)
 
 
 def owner_extension(builds: Sequence[Mapping[str, Any]], decision: Optional[Mapping[str, Any]]) -> bool:
@@ -329,9 +337,7 @@ def non_code_refusal(non_code_ids: Sequence[str], owed: Sequence[str], builds: S
     ``non_code_only``: no finding-based reason), else ``[]``: a Build cannot fix them. An owner's unspent extension
     (`owner_extension`) with code corrections ``owed`` authorizes the Build beside them (they stay separately routed,
     the corrections owed); without owed corrections they still refuse."""
-    if not non_code_ids or not builds or unfinished or (owed and owner_extension(builds, decision)):
-        return []
-    return list(non_code_ids)
+    return _refusal_ids(non_code_ids, builds, unfinished, decision, extension_applies=bool(owed))
 
 
 # --- Retry eligibility -------------------------------------------------------------------------------------------
