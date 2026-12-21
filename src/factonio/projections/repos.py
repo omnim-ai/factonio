@@ -732,10 +732,11 @@ def _live_rows() -> list[dict[str, Any]]:
         raise StoreUnavailableError(str(exc)) from None
 
 
-def resources_policy(settings: Mapping[str, Any], rows: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
-    """The `/v2/policy` ``resources`` block from one live `resources.db` snapshot (``rows`` when the caller already
-    read it): each owner-configured or still busy resource with its slot labels, live ``in_use`` / ``queued`` counts
-    and ``busy`` labels (removed ones still finishing included), whether the owner configures it (``configured``:
+def resources_policy(settings: Mapping[str, Any], rows: Optional[list[dict[str, Any]]] = None,
+                     roots: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """The `/v2/policy` ``resources`` block from one live `resources.db` snapshot (``rows``, and the registry's
+    `host_roots` as ``roots``, when the caller already read them): each owner-configured or still busy resource with
+    its slot labels, live ``in_use`` / ``queued`` counts and ``busy`` labels (removed ones still finishing included), whether the owner configures it (``configured``:
     only those form the editable capacity a write replaces; a removed resource still draining is shown, never
     resubmitted), the Resources tab switch and the name and slot rules in words. An invalid ``settings.resources``
     or an unreadable store serves no items and an ``error`` (never an idle reading)."""
@@ -750,7 +751,7 @@ def resources_policy(settings: Mapping[str, Any], rows: Optional[list[dict[str, 
              for name, view in resource_slots.board(rows or [], capacities).items() if view["labels"] or view["held"]]
     block = {"tab": settings.get("resources_tab") is True, "name_hint": RESOURCE_NAME_HINT,
              "slot_hint": RESOURCE_SLOT_HINT, "error": error, "items": items}
-    return _served_resources(block, host_roots(read_registry()))
+    return _served_resources(block, host_roots(read_registry()) if roots is None else roots)
 
 
 def resources_board(settings: Mapping[str, Any]) -> dict[str, Any]:
@@ -796,31 +797,38 @@ def _card_heads(card_ids: set[str]) -> dict[str, dict[str, str]]:
 
 
 def save_resources(body: Mapping[str, Any]) -> dict[str, Any]:
-    """The owner's ``PUT /v2/resources`` (``body`` already strictly typed), under the settings lock: ``config.yaml``
-    and `resources.db` must both be readable before anything is written, whatever the write. ``confirmed: false``
-    previews the busy labels the edit removes (they finish before they go: removing capacity always drains) and
+    """The owner's ``PUT /v2/resources`` (``body`` already strictly typed), under the settings lock: ``config.yaml``,
+    `resources.db` and the repository registry must all be readable before anything is written, whatever the write.
+    ``confirmed: false`` previews the busy labels the edit removes (they finish before they go: removing capacity always drains) and
     writes nothing; ``confirmed: true`` writes ``resources`` / ``tab`` in one atomic write. ``ValueError`` for an
     invalid value and `StoreUnavailableError` for an unreadable store or a failed settings write, both with
-    ``config.yaml`` unchanged. The served policy is built from the snapshot read before the write."""
-    with config.settings_lock():
-        settings = config.read_plugin_settings_strict()
-        if settings is None:
-            raise StoreUnavailableError("config.yaml is unreadable")
-        write = config.resource_settings_write(body)
-        rows = _live_rows()
-        if body["confirmed"] is not True:
-            old, _ = _capacities(settings)
-            new = validate_host_resources(body["resources"]) if "resources" in body else old
-            confirm = _served_resources(_confirm(rows, old, new), host_roots(read_registry()))
-            return {"ok": False, "resources": resources_policy(settings, rows), "confirm": confirm}
-        try:
-            config.save_settings(write)
-        except OSError:
-            raise StoreUnavailableError("config.yaml could not be written") from None
-        saved = config.read_plugin_settings_strict()
-    if saved is None:
-        raise StoreUnavailableError("config.yaml is unreadable after the write")
-    return {"ok": True, "resources": resources_policy(saved, rows), "confirm": None}
+    ``config.yaml`` unchanged. The served policy is complete before the write, which is the last step that can fail:
+    a saved edit is never answered as refused."""
+    saved: Optional[dict[str, Any]] = None
+    try:
+        with config.settings_lock():
+            settings = config.read_plugin_settings_strict()
+            if settings is None:
+                raise StoreUnavailableError("config.yaml is unreadable")
+            write = config.resource_settings_write(body)
+            rows = _live_rows()
+            roots = host_roots(read_registry())
+            if body["confirmed"] is not True:
+                old, _ = _capacities(settings)
+                new = validate_host_resources(body["resources"]) if "resources" in body else old
+                confirm = _served_resources(_confirm(rows, old, new), roots)
+                return {"ok": False, "resources": resources_policy(settings, rows, roots), "confirm": confirm}
+            response = {"ok": True, "resources": resources_policy({**settings, **write}, rows, roots), "confirm": None}
+            try:
+                config.save_settings(write)
+            except OSError:
+                raise StoreUnavailableError("config.yaml could not be written") from None
+            saved = response
+            return response
+    except OSError:  # taking the lock (nothing saved), or releasing it after the write (saved)
+        if saved is None:
+            raise
+        return saved
 
 
 def _confirm(rows: list[dict[str, Any]], old: resource_slots.Capacities, new: resource_slots.Capacities

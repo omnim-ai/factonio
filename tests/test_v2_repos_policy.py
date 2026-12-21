@@ -1058,6 +1058,48 @@ class TestSharedResources(unittest.TestCase):
                     self.assertNotIn(str(home), res.text)
                     self.assertEqual((home / "config.yaml").read_bytes(), before)
 
+    def test_an_unreadable_registry_refuses_before_the_write_and_a_saved_edit_is_never_called_unsaved(self):
+        def corrupt_registry() -> None:
+            config.repos_store_path().write_text("{not json", encoding="utf-8")
+
+        for corrupt in (corrupt_registry, lambda: _write_registry({**_registry(), "zz-svc": ["corrupt-record"]})):
+            with _home() as (home, client, _):
+                _write_settings(home, {"resources": {"browser": 1}})
+                good = _registry()
+                corrupt()
+                self._refuse_every_write(home, client, (home / "config.yaml").read_bytes(), "registry")
+                _write_registry(good)  # the same edit saves once the registry is readable
+                res = self._put(client, {"resources": {"browser": 2}, "confirmed": True})
+                self.assertEqual((res.status_code, config.load_settings(use_root=True)["resources"]), (200, {"browser": 2}))
+
+        real_save, real_lock, held = config.save_settings, config.settings_lock, []
+
+        def save_then_break(write: Any) -> Any:
+            saved = real_save(write)
+            corrupt_registry()
+            return saved
+
+        @contextlib.contextmanager
+        def lock_failing_on_release(path: Any = None) -> Any:
+            outer = not held
+            held.append(path)
+            with real_lock(path):
+                yield
+            if outer:  # the nested hold of the write itself releases nothing
+                raise OSError(5, "release failed")
+
+        for after in (mock.patch.object(config, "save_settings", side_effect=save_then_break),
+                      mock.patch.object(config, "settings_lock", lock_failing_on_release)):
+            with self.subTest(after=after), _home() as (home, client, _):
+                _write_settings(home, {"resources": {"browser": 1}})
+                with after:
+                    res = self._put(client, {"resources": {"browser": 2}, "tab": True, "confirmed": True})
+                self.assertEqual((res.status_code, res.json()["ok"]), (200, True), res.text)
+                served = res.json()["resources"]
+                self.assertEqual((served["tab"], [(i["name"], i["slots"]) for i in served["items"]]),
+                                 (True, [("browser", ["0", "1"])]))
+                self.assertEqual(config.read_plugin_settings_strict()["resources"], {"browser": 2})
+
     def test_a_failed_settings_write_is_a_safe_503_and_changes_nothing(self):
         with _home() as (home, client, _):
             _write_settings(home, {"resources": {"browser": 1}})
