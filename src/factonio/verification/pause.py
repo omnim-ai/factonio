@@ -15,7 +15,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 from urllib.parse import urlencode
 
 from ..foundation.validators import is_full_sha
-from .rebase_only import REBASE_DECISION, SENT_RESULT, has_own_sends, is_factonio_row, sent_lineage
+from .rebase_only import REBASE_DECISION, SENT_RESULT, has_own_sends, is_sent_row, sent_lineage
 from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
@@ -291,8 +291,8 @@ def resolve_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]
     every confirmed send of its Change, either kind, from its recorded head in Decision Trail append order
     (`rebase_only.sent_lineage`; ``restacks``: ``id``, ``workstream``, ``decision``, ``result``, ``repo``,
     ``evidence``); history that cannot be placed on that chain is ``(None, why)``: reconcile, never a guessed head.
-    Otherwise the legacy contract holds: the ``new_head_sha`` of the newest legacy restack of its Change recorded
-    after it finished (``pr_number``, ``head_sha``, ``ts``), else the full ``head_sha`` of its handoff."""
+    Otherwise the legacy contract holds: the ``new_head_sha`` of the newest successful legacy restack of its Change
+    recorded after it finished (``pr_number``, ``head_sha``, ``ts``), else the full ``head_sha`` of its handoff."""
     own, card = _head(build.get("recorded_head")), build.get("card_id")
     if build.get("pr_number") is None:
         return own, None
@@ -304,9 +304,15 @@ def resolve_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]
         return (None, f"build {card}: {ambiguity}; reconcile it, then resume again") if ambiguity else (heads[-1], None)
     finished = str(build.get("completed_at") or "")
     later = [r for r in restacks if r.get("decision") != REBASE_DECISION and _head(r.get("head_sha"))
-             and str(r.get("ts") or "") >= finished]
+             and _legacy_sent(r) and str(r.get("ts") or "") >= finished]
     newest = max((r for r in later if _same_change(r, build)), key=lambda r: str(r.get("ts")), default=None)
     return (own if newest is None else _head(newest["head_sha"])), None
+
+
+def _legacy_sent(fact: Mapping[str, Any]) -> bool:
+    """Whether a legacy restack fact is one the legacy contract follows: a successful send (a fact naming no result is
+    one; a push whose retarget then failed is followed only on a maintenance lineage, `rebase_only.sent_lineage`)."""
+    return "result" not in fact or fact["result"] in FORGE_DECISIONS["restack_change"]
 
 
 def recorded_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> Optional[str]:
@@ -469,7 +475,7 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
         sent = FORGE_DECISIONS.get(str(row.get("decision") or ""))
         if sent is None or row.get("result") not in sent or str(row.get("ts") or "") < since:
             continue
-        if row.get("decision") == REBASE_DECISION and not is_factonio_row(row):
+        if row.get("decision") == REBASE_DECISION and not is_sent_row(row):
             continue  # a same-named note is no Factonio send
         raw = row.get("evidence")
         evidence: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}

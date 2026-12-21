@@ -13,6 +13,7 @@ from typing import Any, Callable, Optional
 from ..config.config import get_repo, resolve_generated_rebuild_command
 from ..foundation.git_cli import git_err
 from ..foundation.validators import is_full_sha, normalize_repo, validate_default_branch, validate_full_sha, validate_pr_number
+from ..verification.rebase_only import open_change_refusal
 from .generated import (
     ConflictReport,
     amend_rebuilt_tip,
@@ -495,10 +496,10 @@ def _validate_restack_gate(
 ) -> tuple[Optional[str], Optional[Path], tuple[str, str, str]]:
     """Refusal message (or None), checkout, and validated ``(head_branch, old_head, target_base)``."""
     unset = ("", "", "")
-    if not gate.get("ok"):
-        return str(gate.get("error") or "PR gate inspection failed"), None, unset
-    if str(gate.get("state") or "").upper() != "OPEN":
-        return f"PR #{pr_number} is {gate.get('state')}; only OPEN PRs can be restacked", None, unset
+    closed = open_change_refusal(gate, unreadable="PR gate inspection failed",
+                                 closed=f"PR #{pr_number} is {{state}}; only OPEN PRs can be restacked")
+    if closed is not None:
+        return closed, None, unset
     if cwd is None:
         return "local checkout not registered or missing", None, unset
     try:

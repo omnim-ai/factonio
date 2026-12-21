@@ -5,12 +5,13 @@ Also owns the default `git` / `gh` seam implementations the package facade binds
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 
 from ..foundation.git_cli import (
     MANAGED_WORKTREES_DIR,
@@ -377,16 +378,35 @@ def isolated_attr_env(home: str, objects_dir: str) -> dict[str, str]:
     return env
 
 
+def checkout_objects_dir(cwd: Path) -> Optional[str]:
+    """The absolute, existing object directory of the repository at ``cwd`` (``None`` when it cannot be proven)."""
+    objs = run_git(["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-path", "objects"],
+                   cwd=cwd, capture_errors=True)
+    objects_dir = str(objs.stdout).rstrip("\n")
+    if objs.returncode != 0 or not os.path.isabs(objects_dir) or not os.path.isdir(objects_dir):
+        return None
+    return objects_dir
+
+
+@contextlib.contextmanager
+def temporary_git_dir(prefix: str) -> Iterator[tuple[str, str]]:
+    """``(tmp, git_dir)``: a throwaway ``GIT_DIR`` holding only ``refs/`` and an unborn ``HEAD`` (a bare repository
+    then reads no attributes from a HEAD tree), removed with ``tmp`` on exit. Callers add any config they need."""
+    with _facade.tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+        git_dir = os.path.join(tmp, "git")
+        os.makedirs(os.path.join(git_dir, "refs"))
+        with open(os.path.join(git_dir, "HEAD"), "w", encoding="ascii") as fh:
+            fh.write("ref: refs/heads/main\n")
+        yield tmp, git_dir
+
+
 def _resolve_attr_source(cwd: Path, ref: str) -> Optional[tuple[str, str]]:
     """``(commit_sha, absolute_objects_dir)`` for ``ref`` in the repo at ``cwd``, or ``None``."""
     sha = run_git(["--no-optional-locks", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
                   cwd=cwd, capture_errors=True)
-    objs = run_git(["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-path", "objects"],
-                   cwd=cwd, capture_errors=True)
-    if sha.returncode != 0 or objs.returncode != 0:
-        return None
-    commit, objects_dir = str(sha.stdout).strip(), str(objs.stdout).rstrip("\n")
-    if not FULL_SHA_RE.fullmatch(commit) or not os.path.isabs(objects_dir) or not os.path.isdir(objects_dir):
+    objects_dir = checkout_objects_dir(cwd)
+    commit = str(sha.stdout).strip()
+    if sha.returncode != 0 or objects_dir is None or not FULL_SHA_RE.fullmatch(commit):
         return None
     return commit, objects_dir
 
@@ -398,11 +418,7 @@ def _check_attr_isolated(commit: str, objects_dir: str, stdin: bytes) -> Optiona
     neither the registered checkout's ``.git/info/attributes`` nor its working tree, repo, global or system
     configuration can add or strip an attribute; the checkout itself is never touched.
     """
-    with _facade.tempfile.TemporaryDirectory(prefix="factonio-attr-") as tmp:
-        git_dir = os.path.join(tmp, "git")
-        os.makedirs(os.path.join(git_dir, "refs"))
-        with open(os.path.join(git_dir, "HEAD"), "w", encoding="ascii") as fh:
-            fh.write("ref: refs/heads/main\n")
+    with temporary_git_dir("factonio-attr-") as (tmp, git_dir):
         proc = run_git(
             [f"--git-dir={git_dir}", "--no-optional-locks", "-c", "core.bare=true",
              "-c", f"core.attributesFile={os.devnull}", "check-attr", f"--source={commit}", "--stdin", "-z",

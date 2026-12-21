@@ -24,6 +24,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Optional, TypeGuard
 
 from ..foundation.vocabulary import contains_holdout_reference
+from ..verification.rebase_only import proven_row
 from . import taxonomy
 from .served import RUNS_MARKER, ServedLines, path_bytes, path_markers, serve_path, served_lines, served_text
 
@@ -679,7 +680,8 @@ def _decisions(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optiona
     page = older[:DECISIONS_MAX]
     last = page[-1] if len(older) > DECISIONS_MAX else None
     return {"decisions": [{"id": str(r["id"]),
-                           "label": taxonomy.classify(str(r.get("decision") or ""), r.get("actor")).label,
+                           "label": taxonomy.classify(str(r.get("decision") or ""), r.get("actor"),
+                                                      proven=proven_row(r)).label,
                            "why": _line(r.get("why"), markers, 600), "result": served_text(r.get("result"), 80),
                            "ts_ms": r["ts_ms"]} for r in page],
             "decisions_total": len(later),

@@ -23,7 +23,7 @@ from typing import Any, Optional
 
 from ..config import config
 from ..foundation.registries import resolve_repo_forge_id
-from ..foundation.validators import is_local_only_entry, validate_opt_in
+from ..foundation.validators import is_local_only_entry, validate_opt_in, validate_positive_int
 from ..foundation.vocabulary import (
     DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS,
@@ -79,12 +79,6 @@ def _choice(allowed: Iterable[str]) -> Callable[[Any], str]:
     return parse
 
 
-def _positive_int(value: Any) -> int:
-    if type(value) is not int or value < 1:
-        raise ValueError("must be a positive integer")
-    return value
-
-
 def _rigor(value: Any) -> Optional[str]:
     """``None`` (inherit) for unset / ``inherit`` / ``default`` (`config.resolve_rigor`)."""
     if value is None or (isinstance(value, str) and value.strip().lower() in ("", "inherit", "default")):
@@ -122,7 +116,7 @@ POLICY_SPECS: tuple[PolicySpec, ...] = (
     PolicySpec("publish_policy", ("publish_policy",), ("default_publish_policy",), "ask", _choice(PUBLISH_POLICIES),
                "ask"),
     PolicySpec("max_retries", ("max_retries", "max_fix_rounds"), ("default_max_retries", "default_max_fix_rounds"),
-               3, _positive_int),
+               3, partial(validate_positive_int, field="max_retries")),
     PolicySpec("gate_verify_on_ci", ("gate_verify_on_ci",), ("default_gate_verify_on_ci",), "auto",
                _choice(GATE_VERIFY_ON_CI_POLICIES)),
     PolicySpec("overlap_rebase_policy", ("overlap_rebase_policy",), ("default_overlap_rebase_policy",), "strict",

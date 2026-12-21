@@ -315,6 +315,14 @@ def validate_full_sha(value: Any, field: str = "expected_head_sha") -> str:
     return sha
 
 
+def validate_positive_int(value: Any, field: str) -> int:
+    """Accept only a JSON positive integer: a bool, float, numeric string or value below one is refused, never
+    coerced."""
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{field} must be a positive integer")
+    return value
+
+
 def full_sha_or_none(value: Any) -> Optional[str]:
     """``value`` as one full commit id (`validate_full_sha`), else ``None`` (never coerced)."""
     try:

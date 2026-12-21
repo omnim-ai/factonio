@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence
@@ -21,10 +20,9 @@ from typing import Any, Callable, Iterator, Optional, Sequence
 from ..foundation.git_cli import run_git
 from ..foundation.validators import is_full_sha
 from ..verification import rebase_only as core
-from .git_ops import isolated_attr_env, stable_patch_id
+from .git_ops import checkout_objects_dir, isolated_attr_env, stable_patch_id, temporary_git_dir
 
 Runner = Callable[..., subprocess.CompletedProcess]
-_facade = sys.modules[__package__]  # seam: ``factonio.repos.tempfile`` resolves at call time
 
 
 class ReplayError(RuntimeError):
@@ -32,26 +30,12 @@ class ReplayError(RuntimeError):
 
 
 def _checkout_objects(cwd: Path) -> tuple[str, str]:
-    objs = run_git(["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-path", "objects"], cwd=cwd,
-                   capture_errors=True)
+    objects_dir = checkout_objects_dir(cwd)
     fmt = run_git(["--no-optional-locks", "rev-parse", "--show-object-format"], cwd=cwd, capture_errors=True)
-    objects_dir, object_format = str(objs.stdout).rstrip("\n"), str(fmt.stdout).strip()
-    if objs.returncode != 0 or fmt.returncode != 0 or not os.path.isdir(objects_dir) or object_format not in (
-            "sha1", "sha256"):
+    object_format = str(fmt.stdout).strip()
+    if objects_dir is None or fmt.returncode != 0 or object_format not in ("sha1", "sha256"):
         raise ReplayError("cannot locate the registered checkout's object store")
     return objects_dir, object_format
-
-
-def _write_git_dir(git_dir: str, object_format: str) -> None:
-    os.makedirs(os.path.join(git_dir, "refs"))
-    os.makedirs(os.path.join(git_dir, "objects", "info"))
-    with open(os.path.join(git_dir, "HEAD"), "w", encoding="ascii") as fh:
-        fh.write("ref: refs/heads/main\n")  # unborn: a bare repository reads no attributes from its HEAD tree
-    sha256 = object_format == "sha256"
-    with open(os.path.join(git_dir, "config"), "w", encoding="ascii") as fh:
-        fh.write(f"[core]\n\trepositoryformatversion = {1 if sha256 else 0}\n\tbare = true\n")
-        if sha256:
-            fh.write("[extensions]\n\tobjectformat = sha256\n")
 
 
 @contextmanager
@@ -59,10 +43,14 @@ def isolated_replay(cwd: Path) -> Iterator[tuple[Runner, str]]:
     """``(run, objects dir)``: ``run(args, input=None)`` runs ``git`` in the throwaway repository (bytes out); its
     new objects land only in ``objects dir`` (removed on exit), the checkout's objects are read as an alternate."""
     checkout_objects, object_format = _checkout_objects(cwd)
-    with _facade.tempfile.TemporaryDirectory(prefix="factonio-rebase-") as tmp:
-        git_dir = os.path.join(tmp, "git")
-        _write_git_dir(git_dir, object_format)
+    with temporary_git_dir("factonio-rebase-") as (tmp, git_dir):
         objects = os.path.join(git_dir, "objects")
+        os.makedirs(os.path.join(objects, "info"))
+        sha256 = object_format == "sha256"
+        with open(os.path.join(git_dir, "config"), "w", encoding="ascii") as fh:
+            fh.write(f"[core]\n\trepositoryformatversion = {1 if sha256 else 0}\n\tbare = true\n")
+            if sha256:
+                fh.write("[extensions]\n\tobjectformat = sha256\n")
         with open(os.path.join(objects, "info", "alternates"), "w", encoding="utf-8") as fh:
             fh.write(checkout_objects + "\n")  # so the replay repository can also send what it read from the checkout
         env = {**isolated_attr_env(tmp, objects), "GIT_ALTERNATE_OBJECT_DIRECTORIES": checkout_objects,

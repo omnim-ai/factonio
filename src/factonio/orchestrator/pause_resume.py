@@ -160,11 +160,11 @@ def _landed(repo: str) -> list[dict[str, Any]]:
 
 
 def _restacks(repo: str, workstream: str) -> list[dict[str, Any]]:
-    """Sent legacy restacks (any Workstream) and ``workstream``'s ``rebase_change`` rows, in Trail append order."""
+    """Sent or pushed legacy restacks (any Workstream) and ``workstream``'s ``rebase_change`` rows, in append order."""
     rows = query_decisions_in_append_order(("restack_change", "rebase_change"), workstream="")
     return [_change_fact(r, repo, _evidence(r).get("new_head_sha")) for r in rows if (r.get("workstream") == workstream
-            if r["decision"] == "rebase_change" else r.get("result") in FORGE_DECISIONS["restack_change"]
-            and not _evidence(r).get("dry_run"))]
+            if r["decision"] == "rebase_change" else not _evidence(r).get("dry_run")
+            and (r.get("result") in FORGE_DECISIONS["restack_change"] or _evidence(r).get("pushed") is True))]
 
 
 def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:

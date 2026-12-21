@@ -26,6 +26,7 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_host_paths, scrub_public
 from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
 from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
+from ..verification.rebase_only import proven_row
 from .. import trail
 from . import memo, taxonomy
 from .evidence import finding_resolution
@@ -227,11 +228,13 @@ def ts_ms(ts: Any) -> Optional[int]:
         return None
 
 
-def classify_row(code: str, actor: str, evidence: Mapping[str, Any]) -> tuple[str, taxonomy.Classification]:
+def classify_row(code: str, actor: str, evidence: Mapping[str, Any], *, proven: bool = True
+                 ) -> tuple[str, taxonomy.Classification]:
     """``(kind, taxonomy classification)`` of one stored row exactly as the ledger serves it (``category`` drives the
-    `human` preset)."""
+    `human` preset); ``proven``: `rebase_only.proven_row`."""
     kind = decision_kind(code, evidence)
-    return kind, taxonomy.classify(code, actor, {"decision_kind": kind} if kind in DECISION_KINDS else None)
+    return kind, taxonomy.classify(code, actor, {"decision_kind": kind} if kind in DECISION_KINDS else None,
+                                   proven=proven)
 
 
 def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], registered: Iterable[str],
@@ -240,7 +243,7 @@ def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], register
     code, actor = str(row.get("decision") or ""), str(row.get("actor") or "")
     raw_evidence = row.get("evidence")
     evidence: dict[str, Any] = dict(raw_evidence) if isinstance(raw_evidence, Mapping) else {}
-    kind, cls = classify_row(code, actor, evidence)
+    kind, cls = classify_row(code, actor, evidence, proven=proven_row({**row, "evidence": evidence}))
     result = _opt(row.get("result"))
     result_label, result_tone = taxonomy.classify_result(result)
     repo, kinds = _opt(row.get("repo_slug")), sorted(set(flags.get(str(row["id"]), ())))
@@ -494,13 +497,18 @@ def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) ->
         return out
     col = trail.workstream_column(conn, "decisions")
     plain: dict[tuple[str, str], bool] = {}  # ``(code, actor)`` -> human, for rows without ``decision_kind``
-    sql = (f"SELECT d.{col} AS workstream, d.decision, d.actor, d.evidence_json FROM decisions d "
+    sql = (f"SELECT d.{col} AS workstream, d.decision, d.actor, d.evidence_json, d.id, d.result FROM decisions d "
            f"WHERE d.{col} IN ({{placeholders}}) AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id)")
-    for workstream, decision, actor, evidence_json in chunked_in_query(conn, sql, list(out)):
+    for workstream, decision, actor, evidence_json, row_id, result in chunked_in_query(conn, sql, list(out)):
         # Only a top-level ``decision_kind`` evidence key affects `classify_row`: JSON text that cannot spell that
         # key (not even through a ``\u`` escape) is never decoded, and its row classifies by code and actor alone.
         code, who = str(decision or ""), str(actor or "")
-        if isinstance(evidence_json, str) and "decision_kind" not in evidence_json and "\\u" not in evidence_json:
+        if code.strip().lower() in taxonomy.PROVENANCE_CODES:
+            evidence = decode_evidence(evidence_json)
+            proven = proven_row({"decision": code, "id": row_id, "workstream": workstream, "result": result,
+                                 "evidence": evidence})
+            human = classify_row(code, who, evidence, proven=proven)[1].category == "human"
+        elif isinstance(evidence_json, str) and "decision_kind" not in evidence_json and "\\u" not in evidence_json:
             if (code, who) not in plain:
                 plain[(code, who)] = classify_row(code, who, {})[1].category == "human"
             human = plain[(code, who)]

@@ -86,6 +86,18 @@ class TestTaxonomy(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(TypeError):
                 taxonomy.classify(bad)  # type: ignore[arg-type]
 
+    def test_a_provenance_code_keeps_its_label_only_for_a_proven_row(self):
+        C = taxonomy.Classification
+        proven = C("rebase_change", "Rebase-only update (no Retry)", "gate", "routine")
+        self.assertEqual(taxonomy.classify(" Rebase_Change "), proven)  # proven by default: Factonio's own row
+        self.assertEqual(taxonomy.classify("rebase_change", proven=False),
+                         C("rebase_change", "Rebase change", "system", "routine"))
+        self.assertEqual(taxonomy.classify("rebase_change", "human", proven=False),
+                         C("rebase_change", "Rebase change", "human", "key"))
+        self.assertEqual(taxonomy.classify("change_gate", proven=False),  # only provenance codes need proof
+                         C("change_gate", "Merge Gate check", "gate", "routine"))
+        self.assertEqual(taxonomy.PROVENANCE_CODES, frozenset({"rebase_change"}))
+
     def test_unknown_codes_are_humanized_and_sorted_by_actor(self):
         C = taxonomy.Classification
         for actor in ("human", "cli", " Human "):

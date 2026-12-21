@@ -35,6 +35,15 @@ def tree(installer: tuple[str, ...] | list[str] = ("npm", "ci"), d: str = "node_
     return {"installer": list(installer), "dir": d, "lockfiles": ["package-lock.json"], **extra}
 
 
+class TestPositiveIntHardening(unittest.TestCase):
+    def test_only_a_json_positive_integer_passes_uncoerced(self) -> None:
+        for good in (1, 2, 10 ** 12):
+            self.assertIs(v.validate_positive_int(good, "change_id"), good)
+        for bad in (0, -1, True, False, 1.0, "1", None, [1]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^change_id must be a positive integer$"):
+                v.validate_positive_int(bad, "change_id")
+
+
 class TestValidateDepCache(unittest.TestCase):
     def test_argv_bounds_and_tokens(self) -> None:
         self.assertEqual(v.validate_dep_argv(["a"] * 8, "f"), ["a"] * 8)

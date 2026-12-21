@@ -45,7 +45,7 @@ from ..verification.panel import (
     verdict_bucket,
 )
 from ..verification.formal import validate_mechanical_verify_receipt
-from ..verification.rebase_only import REBASE_DECISION, replaced_heads
+from ..verification.rebase_only import REBASE_DECISION, maintained
 from ..harness.journey_receipt import (
     acceptance_receipt_errors, claims_acceptance, is_journey_receipt, journey_receipt_errors, receipt_base_ref,
 )
@@ -250,22 +250,28 @@ def _card_panel_ids(cards: CardRuns) -> list[str]:
 HeadBinding = Callable[[Any], Optional[str]]
 
 
-def rebase_replaced(full_repo: str, change_id: Any) -> Optional[frozenset[str]]:
-    """The heads of ``full_repo#change_id`` a confirmed rebase-only update replaced (`rebase_only.replaced_heads`),
-    ``None`` when the Decision Trail cannot be read."""
+MAINTAINED = ("a rebase-only update replaced this Change's head (it was sent or attempted, or the Decision Trail "
+              "cannot be read), and no Verdict carries across one: re-verify the exact live head")
+
+
+def rebase_maintained(full_repo: str, change_id: Any) -> bool:
+    """Whether ``full_repo#change_id`` had a rebase-only send or attempt (`rebase_only.maintained`); an unreadable
+    Decision Trail counts as one (fail closed)."""
     rows = query_decisions_by_name_safe(REBASE_DECISION)
-    return None if rows is None else replaced_heads(rows, frozenset({full_repo.lower()}), change_id)
+    return rows is None or maintained(rows, frozenset({full_repo.lower()}), change_id)
 
 
 def _verified_head_refusal(
     recorded: Any, *, live_head: Optional[str], allow_patch_continuity: bool, cwd: Optional[Path],
-    base_branch: Optional[str], pinned: bool = False, replaced: Optional[frozenset[str]] = frozenset(),
+    base_branch: Optional[str], pinned: bool = False, maintained_change: bool = False,
 ) -> Optional[str]:
     """Why a Verify verdict recorded for head ``recorded`` cannot vouch for the live PR head (``None`` when it can,
     or when nothing is recorded unless ``pinned``). A different head passes only with ``allow_patch_continuity`` and a
-    local `git patch-id --stable` proof that it carries the identical verified patch, and never when a rebase-only
-    update replaced the verdict's head (``replaced``, `rebase_replaced`; ``None``: unknown, refused)."""
+    local `git patch-id --stable` proof that it carries the identical verified patch. A ``maintained_change``
+    (`rebase_maintained`) needs the exact live head: no continuity, and a verdict without a head never vouches."""
     if not isinstance(recorded, str) or not recorded.strip() or not live_head:
+        if maintained_change:
+            return f"the verdict records no head; {MAINTAINED}"
         return "the verdict records no head; an exact-head proof needs one" if pinned else None
     verified, live = recorded.strip().lower(), str(live_head).lower()
     if not is_full_sha(verified) or not is_full_sha(live):
@@ -273,11 +279,10 @@ def _verified_head_refusal(
     if verified == live:
         return None
     mismatch = f"the verdict was recorded for head {verified} but the live PR head is {live}"
+    if maintained_change:
+        return f"{mismatch}; {MAINTAINED}"
     if not allow_patch_continuity:
         return f"{mismatch}; re-verify, or pass allow_patch_continuity=True for a mechanical rebase"
-    if replaced is None or verified in replaced:
-        return (f"{mismatch}; a rebase-only update replaced the verdict's head (or that cannot be read), and no "
-                "Verdict carries across one: re-verify the live head")
     if cwd is None:
         return f"{mismatch}; patch continuity needs a registered local checkout"
     base_ref = f"origin/{base_branch}" if base_branch else None
@@ -371,11 +376,12 @@ def _active_round_outcome(row: Mapping[str, Any], cards: CardRuns, bind: HeadBin
 
 def head_binding(
     live_head: Optional[str], *, allow_patch_continuity: bool, cwd: Optional[Path], base_branch: Optional[str],
-    pinned: bool = False, replaced: Optional[frozenset[str]] = frozenset(),
+    pinned: bool = False, maintained_change: bool = False,
 ) -> HeadBinding:
     def bind(recorded: Any) -> Optional[str]:
         return _verified_head_refusal(recorded, live_head=live_head, allow_patch_continuity=allow_patch_continuity,
-                                      cwd=cwd, base_branch=base_branch, pinned=pinned, replaced=replaced)
+                                      cwd=cwd, base_branch=base_branch, pinned=pinned,
+                                      maintained_change=maintained_change)
     return bind
 
 
@@ -404,7 +410,9 @@ def verify_state_outcome(
     state refuses. Strictly read-only. Only the newest active round's rejected / inconclusive verdict or consensus
     carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none. ``spawn`` is a
     `_latest_spawn_verify` result the caller already read (``None``: read it here). ``pinned`` also refuses a deciding
-    verdict or round that records no head (positive exact-head proof, `absorption.exact_verified_head`)."""
+    verdict or round that records no head (positive exact-head proof, `absorption.exact_verified_head`). A Change
+    with a rebase-only send or attempt (`rebase_maintained`) needs exactly that: only verdicts recording the exact live
+    head vouch for it, and no matching cards refuses instead of being ``untracked``."""
     cards = _read_verify_cards()
     readable, row = spawn if spawn is not None else _latest_spawn_verify(full_repo, pr_number)
     if cards is None or not readable:
@@ -414,9 +422,9 @@ def verify_state_outcome(
     active = sorted(str(t["id"]) for t, _ in mine if t.get("status") not in INACTIVE_CARD_STATUSES)
     if active:
         return VerifyOutcome(f"Verification is pending: card(s) {', '.join(active)} are still active")
+    rebased = rebase_maintained(full_repo, pr_number)
     bind = head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch,
-                        pinned=pinned, replaced=rebase_replaced(full_repo, pr_number) if allow_patch_continuity
-                        else frozenset())
+                        pinned=pinned, maintained_change=rebased)
     if row is not None:
         outcome = _active_round_outcome(row, mine, bind)
         refs = _receipt_refs(row["evidence"], [r for t, r in mine if str(t["id"]) in _round_card_ids(row["evidence"])])
@@ -429,7 +437,8 @@ def verify_state_outcome(
         return VerifyOutcome(f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this "
                              "PR; consensus cannot be proven")
     if not mine:
-        return VerifyOutcome(None, untracked=True)
+        return VerifyOutcome(f"no Verify at the live head: {MAINTAINED}") if rebased \
+            else VerifyOutcome(None, untracked=True)
     return VerifyOutcome(_newest_per_phase_refusal(mine) or _legacy_head_refusal(mine, bind))
 
 
@@ -610,7 +619,7 @@ def verify_gate(
     if journey is not None:
         return None, VerifyOutcome(journey)
     bind = head_binding(live_head, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch,
-                        replaced=rebase_replaced(full_repo, change_id) if allow_patch_continuity else frozenset())
+                        maintained_change=rebase_maintained(full_repo, change_id))
     outcome = verify_state_outcome(full_repo, change_id, head_sha=live_head, allow_patch_continuity=allow_patch_continuity,
                                    cwd=cwd, base_branch=base_branch, spawn=spawn)
     if outcome.refusal is None:

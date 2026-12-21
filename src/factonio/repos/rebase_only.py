@@ -3,8 +3,9 @@
 The shell of `verification.rebase_only`: it gathers the board's Build records, the Decision Trail's confirmed sends,
 the forge's live Change, the remote's push destination and Git's history, replays the Change cleanly in an isolated
 repository (`repos.rebase_replay`) and, only when every proof holds, pushes the proven tip once to the registered
-remote's same head branch with a lease on the expected head. It reports a send only after the registered Change reads
-back the exact new head, then records one system ``rebase_change`` decision. No Build Card, Retry, assessment, owner
+remote's same head branch with a lease on the expected head. Just before that push it records a pending
+``rebase_change`` attempt (so even an unconfirmed send requires exact-head Verify at landing); it reports a send only
+after the registered Change reads back the exact new head, then records the one confirmed ``rebase_change`` decision. No Build Card, Retry, assessment, owner
 decision, retarget, new Change or carried Verdict is ever created; a refusal sends nothing and grants nothing.
 """
 
@@ -80,7 +81,8 @@ def _recorded(req: core.RebaseRequest, entry: Mapping[str, Any], card: Mapping[s
         handoff, repos=_repos(entry), change_urls=frozenset({url.lower()} if url else ()),
         change_id=req.change_id, local_stamp=local_target_from_body(card.get("body")) is not None)
     if error is not None or head is None:
-        raise Refused(f"Build Card {req.impl_card_id} does not bind to Change #{req.change_id}: {error}")
+        unreadable = {"blocked_by": UNKNOWN} if handoff is None else {}  # recorded, but it cannot be decoded
+        raise Refused(f"Build Card {req.impl_card_id} does not bind to Change #{req.change_id}: {error}", **unreadable)
     return head, branch
 
 
@@ -120,6 +122,16 @@ def _paused(req: core.RebaseRequest, full_repo: str) -> None:
         raise Refused(paused["error"], refused=True, **extra)
 
 
+def _preflight(req: core.RebaseRequest, entry: Mapping[str, Any], result: dict[str, Any]
+               ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(facts, gate)``: pause, the Build binding (`_bind`, its Unit noted on ``result``) and the live Change
+    (`_gate`), read afresh. Checked before the replay and again immediately before the push: one eligibility rule."""
+    _paused(req, str(entry["repo"]))
+    facts = _bind(req, entry)
+    result["unit"] = facts["unit"]
+    return facts, _gate(req, facts)
+
+
 def _gate(req: core.RebaseRequest, facts: Mapping[str, Any]) -> dict[str, Any]:
     gate = inspect_pr_gate(req.repo, req.change_id, check_trunk_drift=False, record_trail=False, source=None)
     error = core.gate_refusal(gate, facts["branch"])
@@ -152,14 +164,20 @@ def _proof(run: Any, cwd: Path, result: dict[str, Any], *, base_sha: str, head: 
     refusal = core.outgoing_refusal(base_sha, out["planned"], outgoing(run, base_sha, tip))
     if refusal is not None:
         raise Refused(refusal)
-    if same_tree(run, tip, base_sha):
-        raise Refused("the replayed Change is empty on the new base (trunk already holds it)")
+    _nonempty(run, tip, base_sha)
     overlap, checked = classify_restack_overlap(cwd, base_sha, head, merge_base)
     if overlap or not checked:
         raise Refused("generated files changed on both the Change and its base (or that cannot be checked); they "
                       "need a rebuild, which only an ordinary Build Retry may supply; nothing was sent")
     result.update(new_head_sha=tip, before_patch_id=patch_id(run, merge_base, head),
                   after_patch_id=patch_id(run, base_sha, tip), commits=len(out["planned"]), proof="clean_replay")
+
+
+def _nonempty(run: Any, tip: str, base_sha: str) -> None:
+    """Refuse an empty overall Change (its commits cancel out, or trunk already holds them), replayed or not."""
+    if same_tree(run, tip, base_sha):
+        raise Refused("the Change is empty on its base (its commits cancel out or trunk already holds them); "
+                      "nothing was sent")
 
 
 def names_registered_repo(entry: Mapping[str, Any], url: str) -> bool:
@@ -231,21 +249,41 @@ def _evidence(result: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, 
     return {**{k: result.get(k) for k in keys}, "build_card_id": facts["identity"]["build_card_id"]}
 
 
+def _log(result: Mapping[str, Any], evidence: Mapping[str, Any], entry: Mapping[str, Any], outcome: str, why: str,
+         *, card_id: Optional[str], actor: Optional[str]) -> Optional[str]:
+    """Append (or find) the system ``rebase_change`` row of ``outcome`` under its provenance id: that id, or ``None``
+    when it could not be recorded."""
+    row_id = core.provenance_id(result["workstream"], evidence, outcome)
+
+    def existing(conn: sqlite3.Connection) -> Optional[str]:
+        return row_id if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() else None
+
+    try:
+        row: Optional[dict[str, Any]] = log_decision_once(
+            core.REBASE_DECISION, existing=existing, row_id=row_id, workstream=result["workstream"],
+            repo_slug=str(entry["slug"]), phase="gate", card_id=card_id or "", actor=actor, why=why,
+            evidence=evidence, result=outcome)[0]
+    except Exception:  # best effort like every system transition; each caller fails closed on None
+        row = None
+    return row_id if row is not None and row.get("id") == row_id else None
+
+
+def _attempt(result: Mapping[str, Any], facts: Mapping[str, Any], entry: Mapping[str, Any], *,
+             card_id: Optional[str], actor: Optional[str]) -> None:
+    """Record the pending attempt before the push: unrecordable refuses, so no send is ever unaccounted for."""
+    why = f"pushing {result['new_head_sha']} to Change #{result['change_id']}; landing needs exact-head Verify"
+    if _log(result, {**_evidence(result, facts), "pushed": None}, entry, core.PENDING_RESULT, why,
+            card_id=card_id, actor=actor) is None:
+        raise Refused("the Decision Trail cannot record the attempt; nothing was sent", blocked_by=UNKNOWN)
+
+
 def _record(result: dict[str, Any], facts: Mapping[str, Any], entry: Mapping[str, Any], *,
             card_id: Optional[str], actor: Optional[str]) -> None:
     """Record the one system ``rebase_change`` row of a confirmed send under its provenance id."""
-    evidence = _evidence(result, facts)
-    row_id = core.provenance_id(result["workstream"], evidence)
     why = (f"Change #{result['change_id']} cleanly rebased onto {result['base_branch']} {str(result['base_sha'])[:12]}; "
            "no Build or Retry spent; fresh Verify required at the new head")
-    try:
-        row: Optional[dict[str, Any]] = log_decision_once(
-            core.REBASE_DECISION, existing=lambda _conn: None, row_id=row_id, workstream=result["workstream"],
-            repo_slug=str(entry["slug"]), phase="gate", card_id=card_id or "", actor=actor, why=why,
-            evidence=evidence, result=core.SENT_RESULT)[0]
-    except Exception:  # best effort like every system transition: the confirmed send stands, reconciliation is owed
-        row = None
-    if row is None or row.get("id") != row_id:
+    row_id = _log(result, _evidence(result, facts), entry, core.SENT_RESULT, why, card_id=card_id, actor=actor)
+    if row_id is None:
         result.update(reconcile_required=True, error=(
             f"sent {result['new_head_sha']} to {result['head_branch']}, but the rebase_change decision could not be "
             "recorded; reconcile the Decision Trail before any further update of this Change"))
@@ -260,14 +298,13 @@ def _send(ctx: Mapping[str, Any], result: dict[str, Any], git_dir: str, *, card_
           actor: Optional[str]) -> None:
     """Recheck pause, eligibility, the live target, base and destination, then push once, confirm and record."""
     req, entry, cwd, remote = ctx["req"], ctx["entry"], ctx["cwd"], ctx["remote"]
-    _paused(req, str(entry["repo"]))
-    facts = _bind(req, entry)
-    gate = _gate(req, facts)
+    facts, gate = _preflight(req, entry, result)
     if gate.get("base_branch") != result["base_branch"] or \
             remote_branch_commit(cwd, remote, result["base_branch"]) != result["base_sha"]:
         raise Refused("the Change's base moved while it was being replayed; preview again")
     url = _destination(cwd, remote, entry, git_dir)
     new = result["new_head_sha"]
+    _attempt(result, facts, entry, card_id=card_id, actor=actor)
     push_ok = _push(cwd, git_dir, url, result["head_branch"], req.expected_head_sha, new)
     pushed = core.confirmed_send(push_ok, _readback(req, push_ok, new), new)
     result["pushed"] = pushed
@@ -293,6 +330,7 @@ def _replay_and_send(ctx: Mapping[str, Any], result: dict[str, Any], *, card_id:
         if error is not None:
             raise Refused(error)
         if merge_base == base_sha:
+            _nonempty(run, head, base_sha)
             result.update(ok=True, noop=True, new_head_sha=head, reverify_required=False, error=None)
             return result
         out = replay(run, base_sha, commits)
@@ -328,10 +366,7 @@ def rebase_only_change(args: Mapping[str, Any], *, card_id: Optional[str] = None
     if is_local_only_repo(entry):
         return {**result, "local_only": True, "error": local_only_error(entry, "rebase")}
     try:
-        _paused(req, str(entry["repo"]))
-        facts = _bind(req, entry)
-        result["unit"] = facts["unit"]
-        gate = _gate(req, facts)
+        gate = _preflight(req, entry, result)[1]
         cwd = entry_checkout(entry)
         if cwd is None:
             raise Refused("local checkout not registered or missing")

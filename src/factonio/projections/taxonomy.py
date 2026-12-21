@@ -40,7 +40,7 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("land_change", "Change landed", "gate", "key", ("merge_pr",)),
     DecisionType("publish_change", "Change published", "gate", "key", ("publish_pr",)),
     DecisionType("restack_change", "Change restacked", "gate", "routine", ("restack_pr",)),
-    DecisionType("rebase_change", "Change rebased (no Retry)", "gate", "routine"),
+    DecisionType("rebase_change", "Rebase-only update (no Retry)", "gate", "routine"),
     DecisionType("close_change", "Change closed", "gate", "key", ("close_pr",)),
     DecisionType("bootstrap_verify", "Bootstrap verify", "verification", "routine"),
     DecisionType("mechanical_verify", "Mechanical Verification", "verification", "key", ("deterministic_verify",)),
@@ -140,6 +140,9 @@ def _index(types: tuple[DecisionType, ...]) -> dict[str, DecisionType]:
 
 
 _BY_CODE = _index(DECISION_TYPES)
+# Codes whose label states what only Factonio's own row proves: a same-named row it did not record (a historical note,
+# ``proven=False`` in `classify`) classifies as an unknown code.
+PROVENANCE_CODES = frozenset({"rebase_change"})
 _RESULT_TONE = dict(RESULTS)
 
 
@@ -169,15 +172,19 @@ def canonical_code(code: str) -> str:
     return entry.code if entry is not None else key
 
 
-def classify(code: str, actor: Optional[str] = None, evidence: Optional[Mapping[str, Any]] = None) -> Classification:
+def classify(code: str, actor: Optional[str] = None, evidence: Optional[Mapping[str, Any]] = None, *,
+             proven: bool = True) -> Classification:
     """``(canonical_code, label, category, importance)`` of one trail row.
 
     Unknown ``override_*`` codes are human attention rows; other unknown codes are ``human`` / ``key`` when written by
     a human or the CLI, else ``system`` / ``routine``. ``evidence.decision_kind`` (written by `POST /v2/trail/decisions`)
-    makes an ``override`` a human attention row and keeps a ``note`` / ``correction`` below attention.
+    makes an ``override`` a human attention row and keeps a ``note`` / ``correction`` below attention. An unproven
+    row of a `PROVENANCE_CODES` code classifies as an unknown code.
     """
     key = _key(code)
     entry = _BY_CODE.get(key)
+    if entry is not None and not proven and entry.code in PROVENANCE_CODES:
+        entry = None
     if entry is not None:
         canonical, label, category, importance = entry.code, entry.label, entry.category, entry.importance
     elif key.startswith(OVERRIDE_PREFIX):
