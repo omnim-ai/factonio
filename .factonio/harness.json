@@ -501,16 +501,16 @@
         "src/factonio/verification/panel.py",
         "src/factonio/verification/panel_parts/**"
       ],
-      "sync_commit": "81e0f002d0c590e4e7e1ac90e12738653f6a2a08",
+      "sync_commit": "ae3b44c82295b6c530e21c3e1abce8ad0e54f6d6",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "81e0f002d0c590e4e7e1ac90e12738653f6a2a08",
-        "verified_at": "2026-12-22T20:04:39Z",
+        "verified_commit": "ae3b44c82295b6c530e21c3e1abce8ad0e54f6d6",
+        "verified_at": "2026-12-22T21:52:36Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json",
-      "covered_sha256": "2b83315aaa335c0291331ac506b97885885751121eb005f5dc07036e88052721"
+      "covered_sha256": "a861d1f12b2c0ad2dcbc6ebffacf8b99d02ee91889f87b3f327aaa69d79dc9e0"
     },
     {
       "name": "fast-path-formal",
@@ -544,16 +544,16 @@
       "covers": [
         "src/factonio/verification/land_gate.py"
       ],
-      "sync_commit": "001f4c5e5c5fbefe4296836ba3f50a42dcdb1d00",
+      "sync_commit": "ae3b44c82295b6c530e21c3e1abce8ad0e54f6d6",
       "bounds": "Merge Gate CI green/pending/failing/error x conflict; head exact/stale; Verify verdict pass/countersigned/untracked/missing/pending/reject/inconclusive/stale_head; rigor standard/high/bogus x Panel consensus pass/reject/inconclusive/pending/none; merge and publish policy auto/ask/bogus; land and publish approval none/exact_head/stale_head; local verification true/false; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/publish_merge_trace.json --spec .factonio/formal/publish_merge_broken.qnt --module publish_merge_broken --json",
-        "verified_commit": "001f4c5e5c5fbefe4296836ba3f50a42dcdb1d00",
-        "verified_at": "2026-12-14T15:42:56Z",
+        "verified_commit": "ae3b44c82295b6c530e21c3e1abce8ad0e54f6d6",
+        "verified_at": "2026-12-22T21:52:36Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/publish_merge_trace.json",
-      "covered_sha256": "d6419e83856423b8d3e178e128dc215fbcaca61e970331556212b31f93c353d2"
+      "covered_sha256": "0b81f90519b3a186a1212641a02342436e872fe0b16a764d4ae69526f91acadc"
     },
     {
       "name": "desktop-syntax",
