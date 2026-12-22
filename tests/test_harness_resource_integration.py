@@ -564,6 +564,53 @@ def printed(action: str, res: dict[str, Any]) -> list[str]:
     return buf.getvalue().splitlines()
 
 
+class TestResourceClaimRange(unittest.TestCase):
+    """A claim the store cannot record is refused with its whole plan; any other one above capacity waits."""
+
+    def setUp(self) -> None:
+        fast(self)
+
+    def test_an_unrepresentable_claim_refuses_the_plan_before_anything_runs_or_queues(self):
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home, approval_stub():
+            write_resources(home, "        resources:\n          browser: 1\n          db: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("lint", browser=False),
+                                  {**jobs.hook("pw"), "resources": {"browser": 1, "db": 2 ** 63}}])
+            res = check_harness(str(repo), run_hooks=True)
+            self.assertEqual((res["ok"], res["hook_results"]), (False, None), res)
+            self.assertIn("resources.db is too large: at most 9223372036854775807", " ".join(res["errors"]))
+            for names in (None, ["lint"]):  # a valid-looking subset cannot mask it
+                with self.assertRaisesRegex(ValueError, "resources.db is too large"):
+                    hr.run_harness_hooks(repo, names=names)
+            self.assertEqual((jobs.start("lint"), jobs.start("pw"), store.resources_db_path().exists()), (None, None, False))
+
+    def test_the_board_names_a_claim_as_the_runner_does(self):
+        from factonio.harness import harness_resources
+
+        with isolated_hermes_home() as home:
+            repo = v5_repo(home, [{"name": " pw ", "command": "true", "resources": {"browser": 1}}])
+            with mock.patch("factonio.harness.check.owned_worktree", return_value={"root": repo}), \
+                    mock.patch("factonio.harness.check.owned_label", return_value="svc"):
+                self.assertEqual(harness_resources(repo)["claims"], {"pw": {"browser": 1}})
+
+    def test_a_multi_resource_claim_above_capacity_waits_without_holding_the_slot_it_could_take(self):
+        with isolated_hermes_home():
+            capacity = lambda: {"browser": ("0",), "db": ("0",)}  # noqa: E731
+            for count in (4097, 2 ** 63 - 1):
+                with self.subTest(count=count):
+                    big = store.Reservation({"browser": 1, "db": count}, "big", "svc")
+                    [event] = big.poll(capacity)
+                    self.assertEqual((event["resource"], event["needed"], big.labels), ("db", count, {}))
+                    small = store.Reservation({"browser": 1}, "small", "svc")
+                    self.assertIsNone(small.poll(capacity))
+                    self.assertEqual(small.labels, {"browser": ("0",)})
+                    small.close()
+                    big.close()
+                    self.assertEqual(store.live_rows(), [])
+
+
 class TestResourceCliOutput(unittest.TestCase):
     """The human-readable `harness run-hooks` / `harness resources` output of real results."""
 

@@ -15,6 +15,7 @@ from ..loosening_parts.committed_state import committed_text
 from ..mechanical_verify import setup_index_listing, setup_mutation_error
 from ..runtime import run_setup_steps, private_clone_setup_error, private_clone_snapshot
 from ..runtime_parts.env_sessions import active_runtime, resolve_runtime_config, runtime_runner, session_command
+from ..runtime_parts.harness_files import committed_plan_errors
 from ..runtime_parts.setup_approval import execution_approval_kwargs
 from ..runtime_parts.fs_primitives import facade, is_real_file_under
 from ..runtime_parts.git_repo import is_git_repo_path, resolve_commit, resolve_repo
@@ -22,7 +23,8 @@ from ..runtime_parts.cache_env import snapshot_cache_env
 from ..schema import (
     DEFAULT_SETUP_TIMEOUT, ENV_EXIT_CODES, HARNESS_DIR_NAME, HARNESS_JSON_NAME, VERIFY_MD_NAME, is_str_list,
     normalize_setup_receipt, normalize_setup_steps, unnormalized_repo_glob, validate_ref, setup_command_errors,
-    schema_version_errors, version_key_errors,
+    schema_version_errors, version_key_errors, DuplicateHookKeyError, V5_SCHEMA_VERSION,
+    reject_duplicate_hook_keys,
 )
 
 
@@ -86,7 +88,9 @@ def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
     if text is None:
         return None
     try:
-        manifest = json.loads(text)
+        manifest = json.loads(text, object_pairs_hook=reject_duplicate_hook_keys)
+    except DuplicateHookKeyError as exc:
+        raise ValueError(f"prove-red refuses a base harness with an invalid hook plan: harness.json {exc}") from exc
     except (ValueError, RecursionError):
         manifest = None
     if not isinstance(manifest, dict):
@@ -101,6 +105,15 @@ def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
     return {"manifest": manifest, "snapshot": (manifest, md_text), "steps": steps,
             "timeout": manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
             **snapshot_cache_env(manifest), "legacy": "setup_steps" not in manifest}
+
+
+def red_plan_invalid(plan: Optional[dict[str, Any]]) -> Optional[str]:
+    """Why the base's schema-v5 ``plan`` may not run its setup, else None: its complete hook plan (verify.md hook lines
+    included) is invalid (`committed_plan_errors`). Older schema versions keep the permissive prove-red checks."""
+    if plan is None or plan["manifest"]["schema_version"] != V5_SCHEMA_VERSION:
+        return None
+    errors = committed_plan_errors(*plan["snapshot"])
+    return f"prove-red refuses a base harness with an invalid hook plan: {'; '.join(errors)}" if errors else None
 
 
 def red_setup_unapproved(repo_spec: str, root: Path, plan: Optional[dict[str, Any]]) -> Optional[str]:

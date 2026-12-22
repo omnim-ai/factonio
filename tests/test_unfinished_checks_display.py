@@ -57,7 +57,7 @@ class TestStoppedRunsNeverReadPassed(unittest.TestCase):
         write_resources(home, "        resources:\n          browser: 1\n")
         repo = _harnessed_repo(home)
         if formal is not None:
-            hooks = [*hooks, _formal("model", ["svc/cli.py"], _git(repo, "rev-parse", "HEAD"), **formal)]
+            hooks = [*hooks, {**_formal("model", ["svc/cli.py"], _git(repo, "rev-parse", "HEAD")), **formal}]
         path = repo / ".factonio" / "harness.json"
         path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "schema_version": 5,
                                     "hooks": hooks}, indent=2) + "\n", encoding="utf-8")
@@ -118,6 +118,36 @@ class TestStoppedRunsNeverReadPassed(unittest.TestCase):
             receipt, live = self.run_plan(home, [LINT], formal={"batch": 2, "command": "false"})
             self.assertEqual(self.shown(receipt)["cells"], ("fail", 1, 1, "fail"))
             self.assertEqual(live[-1]["formal_spec"], "fail")
+
+    def test_an_unfinished_required_hook_counts_whatever_spelling_declares_it(self):
+        browser = {k: v for k, v in BROWSER.items() if k != "kind"}  # runs as `custom`
+        for hook, optional in ((browser, False), ({**browser, "name": " browser "}, False), ({**browser, "optional": True}, True)):
+            with self.subTest(hook=hook), isolated_hermes_home() as home:
+                receipt, live = self.run_plan(home, [LINT, hook], broken=True)
+                required = [{"name": "lint", "kind": "static_check", "optional": False}]
+                required += [] if optional else [{"name": "browser", "kind": "custom", "optional": False}]
+                self.assertEqual((receipt["status"], receipt["required_hooks"], receipt["not_run_hooks"]),
+                                 ("fail", required, ["browser"]))
+                total = len(required)
+                self.assertEqual(self.shown(receipt), {
+                    "cells": ("fail", 1, total, "skipped"), "counts": (1, total),
+                    "rows": {"lint": "pass", "browser": "skipped", "Formal": "skipped"}})
+                self.assertEqual((live[-1]["counts"]["harness_passed"], live[-1]["counts"]["harness_total"]), (1, total))
+
+    def test_a_padded_formal_name_keeps_what_its_command_did(self):
+        padded = {"name": " model ", "batch": 2}
+        for lint, formal, stored, live_state in (
+                ("true", padded, "pass", "pass"), ("true", {**padded, "command": "false"}, "fail", "fail"),
+                ("false", padded, "skipped", None),
+                ("true", {**padded, "command": "false", "optional": True}, "pass", "fail")):
+            with self.subTest(lint=lint, formal=formal), isolated_hermes_home() as home:
+                receipt, live = self.run_plan(home, [{**LINT, "command": lint}], formal=formal)
+                self.assertEqual((receipt["formal_spec"]["status"], receipt["formal_spec"]["hook_count"]), (stored, 1))
+                self.assertEqual(self.shown(receipt)["cells"][3], stored)
+                if live_state is not None:
+                    self.assertEqual(live[-1]["formal_spec"], live_state)
+                self.assertEqual([h["name"] for h in receipt["required_hooks"]],
+                                 ["lint"] if formal.get("optional") else ["lint", "model"])
 
     def test_control_a_complete_run_still_shows_both_passed(self):
         with isolated_hermes_home() as home:

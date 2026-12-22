@@ -1504,8 +1504,15 @@ class TestResourceValidators(unittest.TestCase):
                          {"browser": 1, "db": 3, "port": ["10001", "10002"], "odd": ["1", "2"], "swapped": ["1", "0"]})
         self.assertEqual(compact_host_resources({}), {})
 
-    def test_claims_are_sorted_strict_and_uncapped(self):
+    def test_claims_are_sorted_strict_and_capped_only_at_what_the_slot_store_holds(self):
         from factonio.foundation.validators import validate_resource_claims
+
+        for count in (1, 4097, 2 ** 63 - 1):
+            self.assertEqual(validate_resource_claims({"cpu": count}, "h"), {"cpu": count})
+        for count in (2 ** 63, 10 ** 5000):  # the second is longer than Python prints
+            with self.assertRaises(ValueError) as ctx:
+                validate_resource_claims({"browser": 1, "cpu": count}, "h")
+            self.assertEqual(str(ctx.exception), "h.cpu is too large: at most 9223372036854775807")
 
         self.assertEqual(list(validate_resource_claims({"port": 1, "browser": 2}, "h")), ["browser", "port"])
         self.assertEqual(validate_resource_claims({"cpu": 512}, "h"), {"cpu": 512})

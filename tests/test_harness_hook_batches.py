@@ -742,6 +742,57 @@ class TestHookBatchMarkdownFallback(unittest.TestCase):
                         call(*args, **kw)
                 self.assertEqual(self._ran(home), [])
 
+    def test_a_verify_md_batch_or_claim_refuses_standalone_setup_though_the_approval_still_matches(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = self._repo(home, "flat")
+            steps = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))["setup_steps"]
+            path = repo / ".factonio" / "verify.md"
+            text = path.read_text(encoding="utf-8")
+            lint = f"`touch {home / 'lint-ran'}` "
+            for declared, key in (("[batch: `1`]", "batch"), ('[resources: `{"browser": 1}`]', "resources")):
+                with self.subTest(declared=declared):
+                    path.write_text(text.replace(lint, lint + declared), encoding="utf-8")
+                    self.assertIs(ha.require_harness_approved(repo, setup_steps=steps)["approved"], True)
+                    with mock.patch.object(hr, "runner_session_scope", side_effect=AssertionError("runner opened")):
+                        res = hr.run_setup_steps(repo, steps, 30)
+                    self.assertEqual((res["ok"], res["status"], self._ran(home)), (False, "fail", []), res)
+                    self.assertIn(f"setup did not run: verify.md hooks are invalid (verify.md hook 'lint' declares `{key}`",
+                                  res["error"])
+            path.write_text(text, encoding="utf-8")
+            res = hr.run_setup_steps(repo, steps, 30)
+            self.assertEqual((res["ok"], res["error"], self._ran(home)), (True, None, ["setup-ran"]), res)
+
+    def test_prove_red_never_runs_the_setup_of_a_base_with_an_invalid_plan(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        def prove(repo: Path) -> dict[str, Any]:
+            base = str(hr.head_commit(repo))
+            (repo / "fixed.txt").write_text("", encoding="utf-8")  # only the live checkout passes
+            return prove_red_before_green(str(repo), base_ref=base, command="test -f fixed.txt")
+
+        gapped = [_plain("lint", 1), _plain("suite", 3)]
+        repeated = json.dumps(_plain("lint", 1))[:-1] + ', "batch": 1}'
+        for label, plan, hooks, why in (("markdown", "valid", None, self.REFUSAL), ("gapped", "flat", gapped, "without gaps"),
+                                        ("repeated", "flat", repeated, "more than once")):
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo = self._repo(home, plan)
+                if hooks is not None:
+                    path = repo / ".factonio" / "harness.json"
+                    raw = f"[{hooks}]" if isinstance(hooks, str) else json.dumps(hooks)
+                    path.write_text(path.read_text(encoding="utf-8").rstrip()[:-1] + f', "hooks": {raw}}}', encoding="utf-8")
+                    _commit_all(repo, label)
+                with approval_stub():
+                    try:
+                        error = str(prove(repo)["errors"])
+                    except ValueError as exc:  # a repeated key leaves no plan to report on
+                        error = str(exc)
+                self.assertIn("prove-red refuses a base harness with an invalid hook plan: ", error)
+                self.assertIn(why, error)
+                self.assertEqual(self._ran(home), [])
+        with isolated_hermes_home() as home:
+            res = prove(self._repo(home, "flat"))
+            self.assertEqual((res["red_proven"], self._ran(home)), (True, ["setup-ran"]), res)
+
     def test_init_refuses_a_verify_md_batch_and_writes_nothing(self) -> None:
         from factonio.harness import bootstrap_verify_harness
 

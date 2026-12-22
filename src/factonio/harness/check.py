@@ -539,7 +539,8 @@ def harness_resources(path: str | Path) -> dict[str, Any]:
     live snapshot) and the claims of the owned checkout's hooks (`owned_worktree`). Read-only; an invalid
     ``settings.resources`` or an unreadable slot store is an ``error`` (``ok`` false), never an idle reading."""
     owned = owned_worktree(path)
-    claims = {h["name"]: h["resources"] for h in discover_harness(owned["root"])["hooks"] if h.get("resources")}
+    claims = {h["name"]: h["resources"] for h in validate_hooks(discover_harness(owned["root"])["hooks"])
+              if h.get("resources")}
     out: dict[str, Any] = {"repo": owned_label(owned), "claims": claims, "resources": {}}
     try:
         board = live_board()

@@ -473,8 +473,9 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
     """Run validated ``steps`` once, in order, with ``shell=False`` under one ``timeout`` wall budget, stopping at the
     first failure, in the caller's ``runner_session`` (whose opener already validated, gate-checked and approved
     them; a held ``approval`` verdict is re-checked against the live manifest's steps, raw ``cache_env`` and
-    ``runtime``, else nothing runs). Standalone (no ``runner_session``) runs nothing (`STANDALONE_SETUP_ERROR`) unless ``steps`` and
-    ``cache_env`` are the discovered valid manifest's own and the owner approved them with its active ``runtime``
+    ``runtime``, else nothing runs). Standalone (no ``runner_session``) runs nothing (`STANDALONE_SETUP_ERROR`) unless the
+    discovered complete plan is valid (`harness_plan_errors`), ``steps`` and ``cache_env`` are its manifest's own and
+    the owner approved them with its active ``runtime``
     (``approval_key`` / ``approval`` as in `run_doctor_default`); they then run in ONE session of that runtime
     (`runner_session_scope`) and fail closed when they changed the host-side `setup_state_snapshot`.
     ``cache_env`` resolves below the persistent per-repository `cache_root_scope` root (``warnings`` names a
@@ -504,9 +505,9 @@ def _run_standalone_setup(root: Path, steps: Sequence[Mapping[str, Any]], timeou
                           ) -> dict[str, Any]:
     started = time.monotonic()
     cache_env, legacy = env
-    manifest = discover_harness(root)["manifest"]
-    why = standalone_setup_refusal(root, manifest, steps, cache_env, approval)
-    res = why if why is not None else _guarded_standalone_setup(root, manifest, steps, timeout, (legacy, approval))
+    info = discover_harness(root)
+    why = standalone_setup_refusal(root, info, steps, cache_env, approval)
+    res = why if why is not None else _guarded_standalone_setup(root, info["manifest"], steps, timeout, (legacy, approval))
     return res if not isinstance(res, str) else refused_setup(res, legacy, started)
 
 

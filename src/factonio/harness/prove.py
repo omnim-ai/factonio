@@ -74,7 +74,7 @@ from .prove_parts.bootstrap_steps import (
     toolkit_for_stack as toolkit_for_stack, write_harness as write_harness,
 )
 from .prove_parts.red_green import (
-    red_head_unapproved, red_runtime_loosened, red_setup_plan, red_setup_unapproved, resolve_red_base,
+    red_head_unapproved, red_plan_invalid, red_runtime_loosened, red_setup_plan, red_setup_unapproved, resolve_red_base,
     run_base_in_clone, validate_test_files, overlay_test_files as overlay_test_files,
     red_failure_error as red_failure_error, run_red_setup as run_red_setup,
 )
@@ -350,6 +350,7 @@ def prove_red_before_green(
         "setup": normalize_setup_receipt(None),
     }
     unapproved = (red_manifest_invalid(root, base_sha, head_manifest, plan)
+                  or red_plan_invalid(plan)
                   or red_runtime_loosened(root, ref, base_sha, head_manifest, plan)
                   or red_setup_unapproved(repo_spec, root, plan)
                   or red_head_unapproved(repo_spec, root, head_manifest))

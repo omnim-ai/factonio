@@ -342,6 +342,14 @@ def hook_plan_errors(info: Mapping[str, Any]) -> list[str]:
     return errors
 
 
+def committed_plan_errors(manifest: dict[str, Any], md_text: Optional[str]) -> list[str]:
+    """`hook_plan_errors` of a harness read from a commit instead of the checkout: its parsed ``manifest`` and
+    ``verify.md`` text (``None`` when absent)."""
+    sections = None if md_text is None else split_sections(md_text)
+    return hook_plan_errors({"manifest": manifest, "hooks": effective_hooks_and_phases(manifest, sections)[0],
+                             "md_v5_key_errors": md_v5_key_errors((sections or {}).get("Hooks", ""))})
+
+
 def refuse_invalid_plan(info: Mapping[str, Any]) -> None:
     """``ValueError`` listing every `hook_plan_errors` of ``info``: no hook runs from an invalid plan, whatever subset
     a caller selects."""

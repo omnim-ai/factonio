@@ -66,6 +66,7 @@ TOOLKIT_TOOL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}", re.ASCII)
 RESOURCE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}", re.ASCII)
 RESOURCE_LABEL_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}", re.ASCII)
 MAX_RESOURCE_SLOTS = 4096  # configured slots of one resource, checked before any label is built
+MAX_RESOURCE_CLAIM = 2 ** 63 - 1  # slots one hook may claim of a resource: the slot store's largest integer
 # The same two rules in words, for the Desktop form to show next to its fields.
 RESOURCE_NAME_HINT = "Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case."
 RESOURCE_SLOT_HINT = "Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens."
@@ -845,7 +846,8 @@ def compact_host_resources(resources: Mapping[str, tuple[str, ...]]) -> dict[str
 
 
 def validate_resource_claims(raw: Any, label: str) -> dict[str, int]:
-    """A hook's ``resources`` claim ``{name: slots >= 1}``, key-sorted: the acquisition order that rules out deadlock
+    """A hook's ``resources`` claim ``{name: 1 <= slots <= MAX_RESOURCE_CLAIM}`` (a claim above the host's capacity is
+    valid and waits), key-sorted: the acquisition order that rules out deadlock
     between hooks claiming several resources."""
     if not isinstance(raw, Mapping) or not raw:
         raise ValueError(f"{label} must be a non-empty mapping of resource names to slot counts")
@@ -854,6 +856,8 @@ def validate_resource_claims(raw: Any, label: str) -> dict[str, int]:
         count = raw[name]
         if type(count) is not int or count < 1:
             raise ValueError(f"{label}.{_resource_name(name, label)} must be a positive integer; got {_safe_repr(count)}")
+        if count > MAX_RESOURCE_CLAIM:  # never echoed: it can be arbitrarily long
+            raise ValueError(f"{label}.{_resource_name(name, label)} is too large: at most {MAX_RESOURCE_CLAIM}")
         out[_resource_name(name, label)] = count
     _unique_env_names(out, label)
     return out

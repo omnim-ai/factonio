@@ -1220,6 +1220,30 @@ class TestWorktreeHydration(unittest.TestCase):
             self.assertNotIn("TURBO_CACHE_DIR", seen)
             self.assertFalse((repo / "setup-env.json").exists())
 
+    def test_env_and_setup_refuse_a_verify_md_batch_or_claim_the_approval_cannot_see(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo, wt = _worktree_harness(home)
+            approve_test_repo(repo)
+            path, md = wt / ".factonio" / "harness.json", wt / ".factonio" / "verify.md"
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "schema_version": 5}),
+                            encoding="utf-8")
+            text = md.read_text(encoding="utf-8")
+            line = next(ln for ln in text.splitlines() if ln.startswith("- **arch**"))
+            for declared, key in (("[batch: `1`]", "batch"), ('[resources: `{"browser": 1}`]', "resources")):
+                md.write_text(text.replace(line, f"{line} {declared}"), encoding="utf-8")
+                for action in ("env", "setup"):
+                    with self.subTest(key=key, action=action):
+                        code, out, _ = run("harness", action, str(wt), "--json")
+                        self.assertEqual(code, 1, out)
+                        self.assertIn(f"verify.md hook 'arch' declares `{key}`", json.loads(out)["error"])
+            self.assertFalse((wt / "setup-env.json").exists())
+            md.write_text(text, encoding="utf-8")
+            for action in ("env", "setup"):  # the same approval still serves the valid v5 plan
+                code, out, _ = run("harness", action, str(wt), "--json")
+                self.assertEqual((code, json.loads(out)["ok"]), (0, True), out)
+            self.assertTrue((wt / "setup-env.json").exists())
+
     def test_env_and_setup_fail_closed_off_the_registered_worktree_list_or_approval(self):
         from factonio.harness import HarnessApprovalError, approve_harness
 

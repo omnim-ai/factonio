@@ -26,6 +26,7 @@ from .schema import (
     optional_unit_slug,
     resolve_unit_scenario_scope,
     sanitize_public_excerpt,
+    validate_hooks,
     validate_timeout,
 )
 
@@ -195,10 +196,21 @@ def harness_flags(chk: dict[str, Any]) -> dict[str, bool]:
     }
 
 
+def declared_hooks(chk: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The checked plan's hooks under the identities the runner executes and reports them by (`validate_hooks`:
+    trimmed name, default ``custom`` kind), so no declared spelling loses a hook or its result; the entries as declared
+    when they do not validate (such a plan runs no hook)."""
+    hooks = chk.get("hooks") or []
+    try:
+        return validate_hooks(hooks)
+    except ValueError:
+        return [h for h in hooks if isinstance(h, dict)]
+
+
 def formal_run_status(chk: Mapping[str, Any], in_sync: bool) -> tuple[Optional[str], int]:
     """``(status, hook count)`` of a run's Formal Check: the specs' sync, never better than what their hooks did
     (`executed_formal_status`; a failed optional hook does not count against it)."""
-    hooks = [h for h in chk.get("hooks") or [] if isinstance(h, dict) and h.get("kind") == "formal_spec"]
+    hooks = [h for h in declared_hooks(chk) if h.get("kind") == "formal_spec"]
     done = {r.get("name"): r.get("ok") is True for r in (chk.get("hook_results") or {}).get("results") or []
             if isinstance(r, dict)}
     fresh = "fail" if not in_sync else "pass" if hooks else "skipped"
@@ -212,8 +224,8 @@ def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths:
     Mechanical Verification receipt) results also keep each hook's public ``kind`` and ``duration_s`` / ``timeout_s`` when known.
     A failing result also carries its barrier-safe `failing_hook_diagnostics` (sanitized with ``worktree_paths`` and
     ``hidden``), plus with ``timings`` its path-free ``host`` facts (`host_hook_lock`); a passing one is unchanged."""
-    required = [{"name": h["name"], "kind": h["kind"], "optional": False} for h in (chk.get("hooks") or [])
-                if isinstance(h, dict) and not h.get("optional", False) and h.get("name") and h.get("kind")]
+    required = [{"name": h["name"], "kind": h["kind"], "optional": False} for h in declared_hooks(chk)
+                if not h.get("optional", False) and h.get("name") and h.get("kind")]
     results = [{"name": r["name"], "ok": bool(r.get("ok")), **(_hook_timing(r) if timings else {}),
                 **({} if r.get("ok") else {**failing_hook_diagnostics(r, worktree_paths, hidden),
                                             **({"host": dict(r["host"])} if timings and isinstance(r.get("host"), dict)
