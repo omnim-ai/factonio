@@ -431,12 +431,13 @@ def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_
 
 
 def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapping[str, Any], *, trail_conn: Any,
-                       kanban_conn: Any) -> dict[str, dict[str, Any]]:
+                       kanban_conn: Any, scopes: Optional[Mapping[str, str]] = None) -> dict[str, dict[str, Any]]:
     """`specialist_review` (no built-in round binding) of each request ``{repo, target, live_head, target_base}``
     over an already read ``registry`` and lent `trail.db` / `kanban.db` connections inside the caller's read
     snapshots (``None``: that store is absent): one row read and index per Repository and family, and one Card read,
     however many requests, so every review of a read describes one store state. An unreadable store blocks the
-    reviews it feeds. A request with ``landed`` gets the read-only `landed_review` of its merged target instead."""
+    reviews it feeds; an unreadable Card only the requests of the ``scopes`` entry (a Workstream; default: one for
+    all) that rosters it. A request with ``landed`` gets the read-only `landed_review` of its merged target instead."""
     policies = {}
     for spec in {str(req["repo"]) for req in requests.values()}:
         entry = get_repo(spec, dict(registry)) or {"repo": spec, "slug": ""}
@@ -451,12 +452,11 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
               if (error is None or requests[key].get("landed")) and (index := indexes.get(_repo_key(entry))) is not None}
     for key in rounds.keys() & {k for k, req in requests.items() if req.get("landed")}:  # the landing before Cards
         rounds[key] = _pinned_rounds(rounds[key], _landing(requests[key]["target"], landings[_repo_key(plans[key][0])]))
-    tasks, runs, cards_error = _lent_cards(kanban_conn, sorted({i for r in rounds.values() for i in _card_ids(r)}))
-    by_id = {str(t["id"]): t for t in tasks}
+    cards = _lent_cards(kanban_conn, {key: _card_ids(r) for key, r in rounds.items()}, scopes or {})
     out = {}
     for key, (entry, error, reviewers, revision) in plans.items():
         req = requests[key]
-        lent = (indexes.get(_repo_key(entry)), rounds.get(key, []), by_id, runs, cards_error)
+        lent = (indexes.get(_repo_key(entry)), rounds.get(key, []), *cards.get(key, _NO_CARDS))
         if req.get("landed"):  # a landed review reads neither the current policy nor the newest round's roster
             recorded = _recorded_evidence(*lent, owners=round_owners(lent[1]))
             out[key] = landed_review(entry, req["target"], recorded, landings[_repo_key(entry)])
@@ -618,15 +618,35 @@ def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) 
     return out
 
 
-def _lent_cards(kanban_conn: Any, wanted: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any], Optional[str]]:
-    """The ``wanted`` Cards and their runs from the lent `kanban.db` (none when nothing is wanted or it is absent),
-    plus the read error, if any."""
-    if not wanted or kanban_conn is None:
-        return [], {}, None
+CardRead = tuple[Mapping[str, dict[str, Any]], Mapping[str, Any], Optional[str]]  # Cards by id, their runs, read error
+_NO_CARDS: CardRead = ({}, {}, None)
+
+
+def _lent_cards(kanban_conn: Any, wanted: Mapping[str, list[str]], scopes: Mapping[str, str]) -> dict[str, CardRead]:
+    """Each request's `CardRead` of the lent `kanban.db`, given the Card ids it ``wanted``: one read of them all. Only
+    when that fails is it repeated per ``scopes`` value, so the error stays with the scope whose own Cards fail."""
+    everything = _card_read(kanban_conn, wanted.values())
+    groups: dict[Optional[str], list[str]] = {}
+    for key in wanted:
+        groups.setdefault(scopes.get(key), []).append(key)
+    if everything[2] is None or len(groups) == 1:
+        return dict.fromkeys(wanted, everything)
+    out: dict[str, CardRead] = {}
+    for keys in groups.values():
+        out.update(dict.fromkeys(keys, _card_read(kanban_conn, [wanted[k] for k in keys])))
+    return out
+
+
+def _card_read(kanban_conn: Any, wanted: Iterable[list[str]]) -> CardRead:
+    """The ``wanted`` Cards in one read (none when nothing is wanted or `kanban.db` is absent)."""
+    ids = sorted({i for some in wanted for i in some})
+    if not ids or kanban_conn is None:
+        return _NO_CARDS
     try:
-        return (*_card_rows(kanban_conn, wanted), None)
+        tasks, runs = _card_rows(kanban_conn, ids)
     except (sqlite3.Error, OSError):
-        return [], {}, _KANBAN_UNREADABLE
+        return {}, {}, _KANBAN_UNREADABLE
+    return {str(t["id"]): t for t in tasks}, runs, None
 
 
 def _recorded_evidence(index: Optional[RepoRounds], rounds: list[tuple[dict[str, Any], Any]],

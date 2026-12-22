@@ -667,6 +667,71 @@ class TestColdBatch(_Home):
         twin = batch["t-many-1"]["units"][0]["specialist_review"]  # the same Change number in the other Repository
         self.assertNotEqual(twin["round"]["id"], landed["round"]["id"])
 
+    def _archived_round(self, pr: int) -> str:
+        """An archived Workstream's passed round of Change ``pr``: its ``sdk`` Card, on no listed Workstream."""
+        cards = lg._round(POLICY, pr=pr, workstream="t-gone")
+        lg._finish(cards["sdk"], "pass", "sdk")
+        with contextlib.closing(sqlite3.connect(self.home / "kanban.db")) as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'archived' WHERE id IN (?, ?)", (cards["sdk"], cards["maint"]))
+        return cards["sdk"]
+
+    @contextlib.contextmanager
+    def _undecodable(self, table: str, column: str, key: str, cards: list[str]) -> Iterator[None]:
+        """``column`` of the ``cards``' rows is not valid UTF-8 inside the block."""
+        marks = ", ".join("?" * len(cards))
+        with contextlib.closing(sqlite3.connect(self.home / "kanban.db")) as conn:
+            saved = conn.execute(f"SELECT {column}, {key} FROM {table} WHERE {key} IN ({marks})", cards).fetchall()
+            self.assertEqual(len(saved), len(cards))
+            with conn:
+                conn.execute(f"UPDATE {table} SET {column} = CAST(X'7BFF7D' AS TEXT) WHERE {key} IN ({marks})", cards)
+            yield
+            with conn:
+                conn.executemany(f"UPDATE {table} SET {column} = ? WHERE {key} = ?", saved)
+
+    def test_an_unreadable_card_blocks_only_the_workstreams_whose_rounds_roster_it(self):
+        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=[f"see {self.home}/notes", "removed Client.close"])
+        for name, pr in (("t-other", 22), ("t-landed", 23), ("t-landed-other", 24)):
+            self._cards(name, [{**_build(pr=pr), "id": f"t_own{pr}"}])
+        _snapshot(pr=22)
+        lg._finish(lg._round(POLICY, pr=23, workstream="t-landed")["sdk"], "pass", "sdk")
+        self._land("t-landed", 23, lg.REPO, "acme-sample")
+        live = self._archived_round(22)
+        landed = self._archived_round(24)
+        self._land("t-landed-other", 24, lg.REPO, "acme-sample")
+
+        def read(clear: bool = True) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+            if clear:
+                memo.clear()
+                sp._RECORDS.clear()
+            with self._work() as work:
+                views = fx._grain_read()[1]
+            return {name: view["units"][0]["specialist_review"] for name, view in views.items()}, work
+
+        healthy, work = read()
+        self.assertEqual({n: r["state"] for n, r in healthy.items()},
+                         {WS: "blocked", "t-other": "blocked", "t-landed": "pass", "t-landed-other": "pass"})
+        self.assertIn("sdk is crashed", healthy["t-other"]["reason"])  # an archived Card is readable, without a result
+        self.assertEqual(len(work["cards"]), 1)
+        self.assertEqual([a["kind"] for a in healthy[WS]["actions"]], ["countersign_specialists"])
+        self.assertEqual(healthy[WS]["reviewers"][0]["findings"], ["[redacted]", "removed Client.close"])
+        for cards, hit in (([live], {"t-other"}), ([landed], {"t-landed-other"}),
+                           ([live, landed], {"t-other", "t-landed-other"})):
+            for column in (("task_runs", "metadata", "task_id"), ("tasks", "body", "id")):
+                with self.subTest(hit=hit, column=column), self._undecodable(*column, cards):
+                    served, work = read()
+                    self.assertEqual({n for n in healthy if served[n] != healthy[n]}, hit)
+                    for name in hit:
+                        self.assertEqual((served[name]["state"], served[name]["actions"]), ("blocked", []))
+                        self.assertIn("kanban.db could not be read", served[name]["reason"])
+                    self.assertEqual((len(work["rounds"]), len(work["landings"]), len(work["builds"])), (1, 1, 1))
+                    self.assertEqual(len(work["cards"]), 1 + len(healthy))  # the batch, then each workstream's own
+                    self.assertEqual(read(clear=False)[0], served)
+                    self.assertEqual([i["workstream"] for i in self._inbox()], [WS])
+                    for name in healthy:
+                        [detail] = self._client().get(f"{API}/v2/workstreams/{name}").json()["units"]
+                        self.assertEqual(detail["specialist_review"], served[name], name)
+            self.assertEqual(read()[0], healthy)
+
     def test_spellings_share_one_read_only_when_they_name_the_same_rows(self):
         from contextlib import closing
 

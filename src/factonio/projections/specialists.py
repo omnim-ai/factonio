@@ -297,9 +297,11 @@ def _decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: M
             trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection]
             ) -> dict[str, dict[str, dict[str, Any]]]:
     """``{workstream: {Unit key: review}}`` of ``requests`` (same shape) in one `specialist_reviews` batch over the
-    lent snapshots; nothing is read without requests. The same Unit key in two workstreams stays two requests."""
+    lent snapshots; nothing is read without requests. The same Unit key in two workstreams stays two requests, and a
+    Card one workstream's rounds roster never blocks another's reviews when it is unreadable."""
     flat = {f"{n}\0{k}": req for n, reqs in requests.items() for k, req in reqs.items()}
-    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn) if flat else {}
+    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, scopes={
+        f"{n}\0{k}": n for n, reqs in requests.items() for k in reqs}) if flat else {}
     return {n: {k: decided[f"{n}\0{k}"] for k in reqs} for n, reqs in requests.items()}
 
 
