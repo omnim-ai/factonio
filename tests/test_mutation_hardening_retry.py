@@ -16,12 +16,12 @@ from tests._env import PLUGIN_ROOT
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.verification import recurrence as rec, retry_assessment as ra, rounds  # noqa: E402
+from factonio.verification import recurrence as rec, retry_assessment as ra, review_correction as rc, rounds  # noqa: E402
 from factonio.verification.findings_ledger import review_reports  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, WS, card, run  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
     D1, D2, DIAGNOSIS, F1, LINKED, REOPENED, SCOPE, SIBLING, authority, bound_row, item, prior_header, repeat_round, sealed,
-    BOUND, PANEL, WHOLE, target_stamp,
+    BOUND, PANEL, WHOLE, completed_row, target_stamp,
 )
 
 GHE = rounds.ChangeScope(REPO, "github", "github.example.com")
@@ -357,6 +357,13 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
         for gone in ("t_b2", "t_v2"):  # ``done`` says it completed, never with what
             self.assertEqual(authority((tasks, {**runs, gone: []}), max_retries=1).stop, rec.UNAVAILABLE_EPISODE)
 
+    def test_a_board_that_never_recorded_a_build_run_keeps_the_original_limit(self):
+        tasks, runs = repeat_round({"verdict": "reject", "findings": [dict(SIBLING)]}, header="")
+        bare = {**runs, "t_b1": [], "t_b2": []}
+        made = {"decision": rec.SPAWN_BUILD, "card_id": "t_b2", "repo_slug": "acme-svc", "evidence": {"unit": "u1"}}
+        self.assertIsNone(authority((tasks, bare), max_retries=1).stop)
+        self.assertEqual(authority((tasks, bare), max_retries=1, spawns=[made]).stop, rec.UNAVAILABLE_EPISODE)
+
     def test_a_panel_split_over_two_rounds_proves_neither(self):
         def board(parent: str, panel: str) -> rec.RepeatEvidence:
             tasks, runs = repeat_round(REOPENED)
@@ -528,6 +535,57 @@ KEY = ra.assessment_idempotency_key("ws", "u1", "t_b2")
 COUNTS = {"retries_used": 1, "max_retries": 3}
 REPEATED = {"trigger": ra.REPEATED_DEFECT, "repeats": [{"lane": "code"}]}
 RESULT = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_v1#1")], **DIAGNOSIS}
+
+
+class TestBoundCompletionCore(unittest.TestCase):
+    """What a completion record binds, and which Builds an answered assessment accounts for."""
+
+    OWN = [{"card_id": "t_as", "repo_slug": "acme-svc", "evidence": {"trigger": "retry_limit"}}]
+
+    def test_only_the_recorded_run_result_and_creation_are_proven(self):
+        row = completed_row("r1", self.OWN)
+        ok = ("t_as", 30, "r1", self.OWN, [row])
+        self.assertEqual(rounds.completion_problem(*ok), "")
+        self.assertEqual(rounds.completion_problem(*ok[:4], [completed_row("r0", self.OWN, run_id=29), row]), "")
+        for name, args in {"result": ("t_as", 30, "r2", self.OWN, [row]), "creation": ("t_as", 30, "r1", [], [row]),
+                           "seal": (*ok[:4], [{**row, "evidence": {**row["evidence"], "completion_sha256": "x"}}]),
+                           "a second one": (*ok[:4], [row, completed_row("r2", self.OWN)])}.items():
+            with self.subTest(changed=name):
+                self.assertIn("no longer holds", rounds.completion_problem(*args))
+        for name, rows in {"none": [], "another Card": [{**row, "card_id": "t_x"}],
+                           "another run": [completed_row("r1", self.OWN, run_id=29)]}.items():
+            with self.subTest(recorded=name):
+                self.assertIn("never recorded", rounds.completion_problem(*ok[:4], rows))
+
+    def test_every_build_after_the_assessed_one_is_accounted_for(self):
+        def build(cid: str, stamp: Optional[str], lost: bool = False) -> rounds.Charged:
+            return rounds.Charged(cid, "", stamp, lost)
+
+        def spawned_row(cid: str, unit: str = "u1") -> dict[str, Any]:
+            return {"decision": rounds.SPAWN_BUILD, "card_id": cid, "repo_slug": "acme-svc", "evidence": {"unit": unit}}
+        old, one, two = build("t_b1", None, True), build("t_b3", D1), build("t_b4", D1)
+        before, after = [spawned_row("t_b0"), *self.OWN], [spawned_row("t_b3"), spawned_row("t_x", "u2")]
+        cases: dict[str, tuple[list[rounds.Charged], list[Any], str]] = {
+            "none yet": ([old], before, ""), "all charged": ([old, one, two], before + after, ""),
+            "assessed gone": ([one], before, "t_b1, which the assessment"),
+            "unstamped": ([old, build("t_b3", None), two], before, "which decision Build t_b3"),
+            "another decision": ([old, one, build("t_b4", D2)], before, "which decision Build t_b4"),
+            "runs lost": ([old, build("t_b3", D1, True)], before, "the runs of Build t_b3"),
+            "recorded, gone": ([old, two], before + after, "Build t_b3, created after")}
+        for name, (builds, rows, want) in cases.items():
+            with self.subTest(case=name):
+                got = rounds.interval_problem(builds, rows, D1, assessed="t_b1", opened="t_as", repo_slug="acme-svc", unit="u1")
+                self.assertTrue(got.startswith(want) or want in got if want else got == "", got)
+
+    def test_unsafe_terms_name_the_field_never_the_value(self):
+        safe = {"recommendation": "close it with </b> or GET /v2/units", "inventory": [item("t_v1#1", fix="wrap in <b>x</b>")]}
+        self.assertEqual(rc.unsafe_term_failures(safe), [])
+        for key, value in {"location": "https://example.com", "fix": "see ../secret-notes", "finding_ids": ["../x"]}.items():
+            found = rc.unsafe_term_failures({"inventory": [item("t_v1#1"), {**item("t_v1#1"), key: value}]})
+            self.assertEqual([f.split(" ")[0] for f in found], [f"metadata.inventory[1].{key}"])
+            self.assertNotIn(str(value), found[0])
+        for text in ("</etc/passwd>", "copy </b/c>", "a\n/srv/x"):
+            self.assertEqual(len(rc.unsafe_term_failures({"recommendation": text})), 1, text)
 
 
 class TestCreationRecordPureCore(unittest.TestCase):

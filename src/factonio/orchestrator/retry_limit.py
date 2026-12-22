@@ -300,7 +300,6 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
                             why: Any, *, board: Optional[str] = None, expected_run_id: Optional[int] = None
                             ) -> dict[str, Any]:
     """The ``retry_limit_decision`` row the owner would record (``repo_slug``, ``why``, ``evidence``), read-only.
-
     ``ValueError`` unless it names the Unit's newest ``done`` assessment Card and binds exactly to the Repository,
     Workstream and Unit that Card is stamped for, with a choice its outcome backs (`decision_binding_failures`), and
     `RetryDecisionConflict` when that Card is already decided. The evidence pins the assessed run and the exact result
@@ -309,9 +308,8 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
     A choice whose why directs the next Build (`owner_reason_required` in the Workstream's resolved mode) needs a
     non-blank typed ``why`` on every surface. With ``expected_run_id`` (the dashboard) any other choice takes no
     ``why`` (``None``): the why is that run's recommendation, read with every other rule from one board read.
-    On every surface that run's result must be the one its trusted completion recorded (`RetryAuthority.unproven`;
-    `RetryDecisionConflict` otherwise): a confirmation that pins only the run approves nothing else, with or without a
-    dashboard read before it.
+    That run's result must be the one its trusted completion recorded (`RetryAuthority.unproven`; else a conflict): a
+    confirmation that pins only the run approves nothing else, with or without a dashboard read before it.
     ``effect`` is the choice's `decision_effect` (never recorded).
     """
     dashboard = expected_run_id is not None
@@ -325,8 +323,7 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
     auth, _ = read_retry_authority(workstream, board, repo, clean_unit, tasks, runs)
     require_open_episode(auth, clean_unit, card_id, str((card or {}).get("idempotency_key") or ""))
     if auth.unproven:
-        raise RetryDecisionConflict(f"{auth.unproven}, so it is not what was confirmed; restore that record or result, or "
-                                    "complete a new run of the assessment and decide on it")
+        raise RetryDecisionConflict(f"{auth.unproven}, so it is not what was confirmed; restore it or complete a new run")
     mode, result = resolved_mode(workstream, tasks, runs), completed_result(runs.get(card_id))
     body, effect = (card or {}).get("body"), decision_effect(mode, choice)
     opened = [r["evidence"].get("governing") for r in own_records(card_id, spawn_records(workstream))]

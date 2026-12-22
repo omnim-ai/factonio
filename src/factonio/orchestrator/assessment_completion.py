@@ -22,7 +22,7 @@ from ..verification.rounds import COMPLETE_ASSESSMENT, completion_terms
 from .common import facade
 from .guards import spawn_records
 
-logger = logging.getLogger("factonio.assessment_completion")
+_LOG = logging.getLogger("factonio.assessment_completion")
 
 
 def _completed(db_path: Path, card_id: str, run_id: int) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
@@ -73,5 +73,5 @@ def on_task_completed(kwargs: Mapping[str, Any]) -> Optional[str]:
         board, pinned = resolve_hook_board(kwargs.get("board"))
         return record_assessment_completion(card_id, run_id, pinned or resolve_kanban_db_path(board))
     except Exception as exc:  # a hook never breaks a Kanban transition
-        logger.warning("factonio assessment completion of %s was not recorded: %s", card_id, type(exc).__name__)
+        _LOG.warning("factonio assessment completion of %s was not recorded: %s", card_id, type(exc).__name__)
         return None

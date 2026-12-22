@@ -905,9 +905,11 @@ def retry_authority(s: RetrySnapshot, entry: Optional[Mapping[str, Any]]) -> Ret
         budget=check_unit_retry_budget(entry, s.max_retries), runs=s.runs, mode=mode,
         newest_rejected=directed and newest_build_rejected(rounds, s.tasks, s.unit, unfinished))
     asked = [current] if current is not None else [assessment_card(s.tasks, decision["assessment_card_id"])] if decision else []
-    reviewed = s.unit is not None or len(rounds.newest()) > 1  # else a board from before Units, that no Verify governs
+    kept = any(s.runs.get(b["id"]) or parse_retry_decision_stamp(b.get("body")) for b in builds) or any(
+        r.get("decision") == SPAWN_BUILD and (r.get("evidence") or {}).get("unit") == s.unit for r in s.spawns
+    )  # else no Build of the Unit ever recorded its run or creation: a board from before those records
     evidence = _unit_evidence(
-        rounds, s.tasks, s.unit, unfinished, required=reviewed and bool(verdict["limit"]) and current is None
+        rounds, s.tasks, s.unit, unfinished, required=kept and bool(verdict["limit"]) and current is None
         or any(card is not None and newer_contract(card, s.spawns) for card in asked))
     stop, lifetime = _stop(verdict, terms, current, known, evidence), int((entry or {}).get("retries") or 0)
     used, limit = active_allowance(builds, s.runs, s.max_retries, decision, verdict, mode, lifetime)
