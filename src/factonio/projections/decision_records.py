@@ -53,7 +53,8 @@ def _change_token(*paths: Path) -> str:
 def _harness_tokens(registry: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
     """Per slug: its manifest files' change token and its own approval revision, so only a change of this
     Repository's approval asks for a fresh review of its waiting grant. A store that cannot prove its revisions
-    falls back to its change token."""
+    falls back to its change token. Any program may write the manifest files and leaves no record, so even an equal
+    rewrite of one asks for a fresh review: it may have changed and returned."""
     try:
         approved = approval_revisions(f"repo:{slug}" for slug in registry)
     except (OSError, ValueError):

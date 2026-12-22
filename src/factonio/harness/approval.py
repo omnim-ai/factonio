@@ -52,6 +52,7 @@ APPROVALS_FILE = "harness_approvals.json"
 _HARNESS_JSON_REL = ".factonio/harness.json"
 _VERIFY_MD_REL = ".factonio/verify.md"
 _DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_REVISION_RE = re.compile(r"[0-9a-f]{16}")  # `secrets.token_hex(8)`
 _GRANT_TEXT_FIELDS = ("approved_at", "actor", "ref", "commit")
 _ACTORS = ("cli", "human")
 _ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
@@ -482,11 +483,13 @@ def _corrupt_store(exc: BaseException) -> ValueError:
     return ValueError(f"{APPROVALS_FILE} is unreadable or corrupt ({type(exc).__name__}); fix or remove it and re-approve")
 
 
-def _read_store(path: Path) -> dict[str, Any]:
-    """The validated store object: `OSError` when it is missing or inaccessible, ``ValueError`` when it is corrupt or
+def _read_store(path: Path) -> tuple[dict[str, Any], tuple[Any, ...]]:
+    """The validated ``approvals`` mapping, and the same store with every object as a tuple of its pairs, repeated
+    names included (`_revisions`): `OSError` when it is missing or inaccessible, ``ValueError`` when it is corrupt or
     unsupported."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        data, pairs = json.loads(text), json.loads(text, object_pairs_hook=tuple)
     except (ValueError, RecursionError) as exc:
         raise _corrupt_store(exc) from exc
     # An absent store_version is a v1 store; an explicit null is unsupported, never read as absent.
@@ -496,16 +499,19 @@ def _read_store(path: Path) -> dict[str, Any]:
     problem = _container_problem(data, data.get("approvals") if isinstance(data, dict) else None)
     if problem is not None:
         raise ValueError(f"{APPROVALS_FILE} {problem}")
-    return dict(data)
+    return dict(data["approvals"]), pairs
 
 
 def _load_store(*, strict: bool, raise_unreadable: bool = False) -> dict[str, Any]:
     """The raw ``approvals`` mapping; a missing store is empty. A corrupt or unsupported store reads as empty (nothing
-    approved), and ``strict`` (writers) refuses it instead of silently overwriting it; ``raise_unreadable`` re-raises
-    an access `OSError` (a projection reports the store unavailable)."""
+    approved), and ``strict`` (writers) refuses it, or a store with corrupt `_revisions`, instead of silently
+    overwriting it; ``raise_unreadable`` re-raises an access `OSError` (a projection reports the store unavailable)."""
     path = approvals_store_path()
     try:
-        return dict(_read_store(path)["approvals"])
+        approvals, store = _read_store(path)
+        if strict:
+            _revisions(store)
+        return approvals
     except FileNotFoundError:
         return {}
     except OSError as exc:
@@ -519,9 +525,19 @@ def _load_store(*, strict: bool, raise_unreadable: bool = False) -> dict[str, An
     return {}
 
 
-def _revisions(store: dict[str, Any]) -> dict[str, str]:
-    raw = store.get("revisions")
-    return {k: v for k, v in raw.items() if isinstance(v, str)} if isinstance(raw, dict) else {}
+def _revisions(store: tuple[Any, ...]) -> dict[str, str]:
+    """The recorded revision of each key in a store `_read_store` accepted; none in a store from before revisions.
+    ``ValueError`` when they are malformed or contradictory (a repeated name, or a v1 store, which never had any).
+    They decide only whether an earlier review still holds, never whether commands are approved."""
+    found = [value for name, value in store if name == "revisions"]
+    if not found:
+        return {}
+    entries = found[0] if len(found) == 1 and isinstance(found[0], tuple) else None
+    if entries is None or dict(store).get("store_version", 1) == 1 or len(dict(entries)) != len(entries) \
+            or not all(isinstance(value, str) and _REVISION_RE.fullmatch(value) for _, value in entries):
+        raise ValueError(f"{APPROVALS_FILE} has malformed or contradictory approval revisions; fix or remove it and "
+                         "re-approve (nothing was written)")
+    return dict(entries)
 
 
 def approval_revisions(keys: Iterable[str]) -> dict[str, str]:
@@ -529,14 +545,14 @@ def approval_revisions(keys: Iterable[str]) -> dict[str, str]:
     `_store_approval` left, so approving and revoking the same digest never returns to an earlier value, while a
     rewrite with the same content or another key's change leaves it alone. Read-only; a missing store has no grants
     and no revisions; `OSError` / ``ValueError`` when the store cannot prove its state.
-    shortcut: a grant edited in by hand, or written by a Factonio without revisions, and removed again between two
-    reads leaves no record; only `approve_harness` is a supported writer."""
+    shortcut: a grant edited in by hand or written by a Factonio without revisions and removed again, or a store
+    deleted or stripped of its revisions, between two reads leaves no record; only `approve_harness` is a supported writer."""
     try:
-        store = _read_store(approvals_store_path())
+        approvals, store = _read_store(approvals_store_path())
+        revisions = _revisions(store)
     except FileNotFoundError:
-        store = {"approvals": {}}
-    revisions = _revisions(store)
-    return {key: hashlib.sha256(_canonical([store["approvals"].get(key), revisions.get(key)]).encode("ascii")).hexdigest()
+        approvals, revisions = {}, {}
+    return {key: hashlib.sha256(_canonical([approvals.get(key), revisions.get(key)]).encode("ascii")).hexdigest()
             for key in keys}
 
 
@@ -554,7 +570,7 @@ def _write_store(approvals: dict[str, Any], changed: str) -> None:
     """Replace the store with ``approvals``, moving the revision of the ``changed`` key (`approval_revisions`)."""
     path = approvals_store_path()
     try:
-        revisions = _revisions(_read_store(path))
+        revisions = _revisions(_read_store(path)[1])
     except FileNotFoundError:
         revisions = {}
     revisions[changed] = secrets.token_hex(8)

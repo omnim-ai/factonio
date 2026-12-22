@@ -106,7 +106,9 @@ records which inbox items are questions, with their exact subject and a generati
 ([decision_records.py](../src/factonio/projections/decision_records.py) reads those records).
 [entrypoints/decision_reconcile.py](../src/factonio/entrypoints/decision_reconcile.py), run by the plugin's Kanban
 hooks and dispatch tick, is the only producer. It opens each obligation once and retires what the records no longer
-carry. Reads never write. [verification/decision_requests.py](../src/factonio/verification/decision_requests.py) folds
+carry. Reads never write. A deferred Harness grant stays deferred when the approval store is rewritten with the same
+approvals or another Repository's approval changes. A write to `harness.json` or `verify.md`, even with equal bytes, or
+unreadable approval history asks for a fresh review. [verification/decision_requests.py](../src/factonio/verification/decision_requests.py) folds
 one request's lifecycle, served actions and counts over the kinds registered in
 [decision_kinds.py](../src/factonio/verification/decision_kinds.py), whose whole contract is checked at import.
 [runtime/decision_requests.py](../src/factonio/runtime/decision_requests.py) records each owner choice in the reserved

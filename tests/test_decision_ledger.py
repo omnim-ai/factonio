@@ -1433,6 +1433,64 @@ class GenerationTests(_RealStores):
                 self.assertNotEqual(fresh["version"], deferred["version"])
                 self.assertEqual(self.refused(deferred["id"], deferred, "revisit", "late-key-0002"), "stale_snapshot")
 
+    def test_lifecycle_generation_unproven_approval_revisions_retire_the_deferral_and_are_never_overwritten(self) -> None:
+        def stored(revisions: str, version: int = 2) -> str:
+            return f'{{"store_version": {version}, "approvals": {{}}, {revisions}}}'
+
+        good = '"repo:acme-svc": "0123456789abcdef"'
+        cases = {name: stored(f'"revisions": {value}') for name, value in {
+            "number": '{"repo:acme-svc": 123}', "null": "null", "list": "[]", "null entry": '{"repo:acme-svc": null}',
+            "blank": '{"repo:acme-svc": ""}', "not a revision": '{"repo:acme-svc": "0123456789abcdef\\n"}',
+            "another repository": '{"repo:acme-other": 123}',
+            "repeated key": f'{{{good}, "repo:acme-svc": "fedcba9876543210"}}'}.items()}
+        cases["repeated object"] = stored(f'"revisions": {{{good}}}, "revisions": {{}}')
+        cases["v1 store"] = stored(f'"revisions": {{{good}}}', version=1)
+        for name, text in cases.items():
+            with self.subTest(name), sources.ti._home() as home:
+                _, store, deferred = self._deferred_grant(home)
+                store.write_text(text, encoding="utf-8")
+                memo.clear()
+                self.assertEqual(self.refused(deferred["id"], deferred, "revisit", "late-key-0001"), "stale_snapshot")
+                sources.trigger()
+                fresh = self.shown(deferred["id"])
+                self.assertEqual((fresh["state"], fresh["quiet"]), ("pending", False))
+                self.assertNotEqual(fresh["version"], deferred["version"])
+                self.assertEqual(self.refused(deferred["id"], deferred, "revisit", "late-key-0002"), "stale_snapshot")
+                for record, dry_run in ((_grant("svc"), False), (_grant("svc"), True), (None, False)):
+                    with self.assertRaisesRegex(ValueError, "malformed or contradictory approval revisions"):
+                        approval._store_approval("repo:acme-svc", record, dry_run=dry_run)
+                self.assertEqual(store.read_text(encoding="utf-8"), text)
+
+    def test_lifecycle_generation_approval_revisions_never_decide_what_is_approved(self) -> None:
+        with sources.ti._home() as home:
+            repo, store, _ = self._deferred_grant(home)
+            digest, commands = approval.compute_harness_command_digest(*approval.read_live_harness(repo))
+            grant = {**_grant("svc"), "digest": digest, "commands": commands}
+            for revisions in ({}, {"revisions": {"repo:acme-svc": 123}}):  # a store from before revisions, a corrupt one
+                store.write_text(json.dumps({"store_version": 2, "approvals": {"repo:acme-svc": {"grants": [grant]}},
+                                             **revisions}), encoding="utf-8")
+                self.assertTrue(approval.get_harness_approval_status("acme/svc")["approved"])
+
+    def test_lifecycle_generation_a_rewritten_harness_file_asks_for_a_fresh_review(self) -> None:
+        # Any program may write these files and leaves no record, so an equal file may have changed and returned.
+        for name in ("harness.json", "verify.md"):
+            for how, touch in {"touched": os.utime, "rewritten": lambda p: p.write_bytes(p.read_bytes())}.items():
+                with self.subTest(name, how=how), sources.ti._home() as home:
+                    repo = self._harness(home)
+                    path = repo / ".factonio" / name
+                    path.touch()
+                    sources.trigger()
+                    rid = self.one("harness_grant").id
+                    self.choose(rid, "defer", "defer-key-0001")
+                    deferred = self.shown(rid)
+                    touch(path)
+                    memo.clear()
+                    self.assertEqual(self.refused(rid, deferred, "revisit", "late-key-0001"), "stale_snapshot")
+                    sources.trigger()
+                    fresh = self.shown(rid)
+                    self.assertEqual((fresh["state"], fresh["quiet"]), ("pending", False))
+                    self.assertEqual(self.refused(rid, deferred, "revisit", "late-key-0002"), "stale_snapshot")
+
     def test_lifecycle_generation_a_dismissed_idle_notice_becomes_one_pending_grant_at_the_same_digest(self) -> None:
         with sources.ti._home() as home:
             self._harness(home)
