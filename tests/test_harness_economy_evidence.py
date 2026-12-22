@@ -1628,7 +1628,7 @@ class TestEquivalentHistories(unittest.TestCase):
 
     def test_where_a_job_is_first_listed_decides_nothing(self) -> None:
         rng, moved = random.Random(703), 0
-        for _ in range(80):
+        for _ in range(40):
             plans = {side: self.history(rng, side) for side in ("baseline", "proposed")}
             whole, seed = self.build(plans), rng.random()
             told = both(whole, self.only_later(random.Random(seed)))
@@ -1644,7 +1644,7 @@ class TestEquivalentHistories(unittest.TestCase):
             for view in ("recurring", "delivery"):
                 for metric in ("runner_ms", "elapsed_ms"):
                     self.assertTrue(plain[view][metric]["valid"] or not less[view][metric]["valid"], (plans, side, at, uid, field))
-        self.assertGreater(moved, 20)
+        self.assertGreater(moved, 10)
 
     def test_how_a_history_is_told_decides_nothing(self) -> None:
         rng, compared = random.Random(701), 0

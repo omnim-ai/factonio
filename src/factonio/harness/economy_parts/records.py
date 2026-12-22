@@ -11,7 +11,8 @@ import hashlib
 import itertools
 import json
 import re
-from typing import Any, Iterable, Mapping, NamedTuple, Optional, TypeVar
+from collections.abc import Mapping
+from typing import Any, Iterable, NamedTuple, Optional, TypeVar
 
 from ...foundation.ports import CaseReportParser, ReportParseError, is_finite_number
 from ...foundation.registries import REPORT_PARSER_REGISTRY
@@ -82,15 +83,21 @@ def require_shallow(document: Any) -> None:
     raise EconomyInputError(f"the input nests deeper than {MAX_DEPTH} levels")
 
 
+_ENCODE = json.JSONEncoder(sort_keys=True, separators=(",", ":"), default=str).encode  # built once: it is called for every comparison
+
+
 def canonical(value: Any) -> str:
     """One stable text per JSON value: the only sort and equality key, so input order never decides anything."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return _ENCODE(value)
 
 
 def one(values: Iterable[Optional[T]]) -> tuple[Optional[T], bool]:
     """``(the only known value, conflict)`` of a field several records state. A conflict yields no value, so every
     record of one thing is merged in a single step: a value already withdrawn would read as one never stated."""
-    known = {canonical(v): v for v in values if v is not None}
+    given = [v for v in values if v is not None]
+    if len(given) < 2:
+        return (given[0] if given else None), False
+    known = {canonical(v): v for v in given}
     return (next(iter(known.values())), False) if len(known) == 1 else (None, len(known) > 1)
 
 

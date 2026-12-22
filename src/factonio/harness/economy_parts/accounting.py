@@ -9,7 +9,8 @@ subtotal is only ever partial); child spans, waits and repeated references are n
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
+from collections.abc import Mapping
+from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
 from .evidence import SURE, UNPLACED, Attempt, Finding, answers, attempt_order, matches
 from .records import WAIT_KEYS, Instant, Interval, Job, Obligation, canonical, milliseconds, public_name, shown_ms

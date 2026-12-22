@@ -1598,7 +1598,8 @@ class TestReportOnly(unittest.TestCase):
         src = PLUGIN_ROOT / "src" / "factonio"
         users = set()
         for path in [*src.rglob("*.py"), *(PLUGIN_ROOT / "dashboard").rglob("*.py")]:
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            text = path.read_text(encoding="utf-8")
+            for node in ast.walk(ast.parse(text)) if "economy" in text else ():
                 if isinstance(node, ast.ImportFrom) and "economy" in f"{node.module} {[a.name for a in node.names]}":
                     users.add(path.name)
         self.assertEqual(users, {"economy.py", "commands_economy.py"})

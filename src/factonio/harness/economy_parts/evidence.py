@@ -5,7 +5,8 @@ completed execution, never from the best attempt or the latest listing. `reconci
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
+from collections.abc import Mapping
+from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
 from ...foundation.validators import full_sha_or_none
 from .records import (
@@ -220,16 +221,17 @@ def _bind(raw: Mapping[str, Any], side: Mapping[str, Any], scope: Optional[str])
     for name in DIMENSIONS:
         stated = [read_dimension_claim(holder, name, scope) for holder in holders]
         others = [] if name == "runner_profile" else [read_dimension_claim(job, name, scope) for job in asides]
+        wanted = dimension(side, name, scope)
         value, clash = one(v for v in stated if v != UNKNOWN)
         clash = clash or value is not None and one(v for v in (*stated, *others) if v != UNKNOWN)[1]
         silent = UNKNOWN in stated or ("inputs" if name in INPUT_KEYS else name) in raw
         explicit = explicit or UNKNOWN in stated
         value = None if clash or UNKNOWN in stated else value
         if value is None and not silent and not clash and raw.get("context") == "side":
-            value = dimension(side, name, scope)
+            value = wanted
         known_head = known_head or name == "head_sha" and (clash or value is not None)
         why = f"{name}_invalid" if value == INVALID else dimension_difference(
-            value, dimension(side, name, scope), f"{name}_unverified", f"{name}_mismatch")
+            value, wanted, f"{name}_unverified", f"{name}_mismatch")
         reasons += [code for code in ("mixed_executions" if clash else None, why) if code is not None]
         partly = partly or why == f"{name}_mismatch" and len({*stated[3:]}) > 1 and {*stated[:3]} == {None}
         if value is None and not clash:
