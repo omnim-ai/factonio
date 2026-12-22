@@ -150,7 +150,7 @@ class TestRetryLimitStates(unittest.TestCase):
             self.assertEqual(unit["live_anchors_ms"], [1_790_000_000_000])
             self.assertEqual(unit["active_seconds"], 0)
             self.assertEqual(unit["retry_limit"]["label"], "Running")
-            self.assertIn("reviews why 1 Retries did not pass", unit["retry_limit"]["sentence"])
+            self.assertIn("reviews why the Unit stopped at 1 of 1 Retry", unit["retry_limit"]["sentence"])
             self.assertEqual(api.inbox()[0]["lane_reason"], rl.LANE_REASONS["running"])
             _set(card_id, "blocked")
             unit = api.unit()
@@ -203,7 +203,7 @@ class TestOwnerDecision(unittest.TestCase):
             brief = item_["intervention"]
             self.assertEqual((brief["type"], brief["headline"], brief["options"], brief["recommendation"]),
                              ("decision", rl.HEADLINE, [], {"option_id": "complete_fix", "why": "do it"}))
-            self.assertEqual(brief["why"], "Round 2 was rejected after 1 Retries; the Retry limit is 1 Retries.")
+            self.assertEqual(brief["why"], "Round 2 was rejected after 1 Retry; the Retry limit is 1 Retry.")
             self.assertEqual(unit["need"], {"item_id": item_["id"], "kind": "retry_limit_decision"})
             self.assertEqual(unit["activity"], "needs_you")
             memo.clear()
@@ -403,7 +403,7 @@ class TestDecidedStates(unittest.TestCase):
             unit = api.unit()
             self.assertEqual((unit["retry_limit"]["state"], unit["retry_limit"]["label"], unit["retry_limit"]["sentence"]),
                              ("build_allowed", "You chose: a Specification change",
-                              "The amendment is done. Builds run again with a fresh limit of 1 Retries."))
+                              "The amendment is done. Builds run again with a fresh limit of 1 Retry."))
             self.assertNotEqual(unit["badge"], "Amending")
 
     def test_the_spent_complete_fix_build_reads_build_allowed_until_assessable_then_not_started(self):

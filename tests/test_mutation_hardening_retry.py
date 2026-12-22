@@ -21,7 +21,7 @@ from factonio.verification.findings_ledger import review_reports  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, WS, card, run  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
     D1, D2, DIAGNOSIS, F1, LINKED, REOPENED, SCOPE, SIBLING, authority, bound_row, item, prior_header, repeat_round, sealed,
-    BOUND, PANEL, target_stamp,
+    BOUND, PANEL, WHOLE, target_stamp,
 )
 
 GHE = rounds.ChangeScope(REPO, "github", "github.example.com")
@@ -354,7 +354,8 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
             if state == "truncated":
                 runs["t_b2"] = [{**runs["t_b2"][0], "metadata": "{"}]
             self.assertEqual(authority((tasks, runs), max_retries=1).stop, stop)
-        self.assertIsNone(authority((tasks, {**runs, "t_b2": []}), max_retries=1).stop)  # a legacy Card without any run
+        for gone in ("t_b2", "t_v2"):  # ``done`` says it completed, never with what
+            self.assertEqual(authority((tasks, {**runs, gone: []}), max_retries=1).stop, rec.UNAVAILABLE_EPISODE)
 
     def test_a_panel_split_over_two_rounds_proves_neither(self):
         def board(parent: str, panel: str) -> rec.RepeatEvidence:
@@ -515,7 +516,10 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
 
 
 def spawned(card_id: str = "t_as", slug: str = "acme-svc", **evidence: object) -> dict[str, object]:
-    """The creation record of assessment ``card_id`` of `u1`'s Build ``t_b2`` as written before early assessments."""
+    """The creation record of assessment ``card_id`` of `u1`'s Build ``t_b2`` as written before early assessments; with a
+    ``trigger``, a whole one of the newer contract."""
+    if "trigger" in evidence:
+        evidence = {**WHOLE, "governing": None, "mandatory": [], **evidence}
     return {"decision": ra.SPAWN_ASSESSMENT, "card_id": card_id, "repo_slug": slug,
             "evidence": {"idempotency_key": KEY, "newest_build_id": "t_b2", "unit": "u1", **evidence}}
 
@@ -534,7 +538,7 @@ class TestCreationRecordPureCore(unittest.TestCase):
         """``governing``: the header's evidence line (``None``: the one the newer of ``rows`` were created with)."""
         if governing is None:
             newer = any("trigger" in (r["evidence"] or {}) for r in rows if isinstance(r, dict) and "evidence" in r)
-            governing = f"{ra.GOVERNING_LABEL} `{ra.evidence_digest(None)}`\n" if newer else ""
+            governing = f"{ra.GOVERNING_LABEL} `{rounds.sealed_digest(None)}`\n" if newer else ""
         stamp += governing
         body = (f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `ws`\n- Unit: `u1`\n"
                 f"{stamp}- Retry assessment: retries 1 of 3\n\n## A\n{ra.TRIGGER_STAMP}\n")
@@ -582,7 +586,7 @@ class TestCreationRecordPureCore(unittest.TestCase):
 
     def test_the_header_and_the_record_state_the_same_unit_and_opening_runs(self):
         stamp, runs = ra.TRIGGER_STAMP + "\n", [{"card_id": "t_b1"}, {"card_id": "t_v1"}]
-        line = f"{ra.GOVERNING_LABEL} `{ra.evidence_digest(runs)}`\n"
+        line = f"{ra.GOVERNING_LABEL} `{rounds.sealed_digest(runs)}`\n"
         self.assertTrue(self.agrees(stamp, [spawned(**REPEATED, governing=runs)], governing=line))
         for name, (facts, governing) in {
                 "another Unit": ({"unit": "u2"}, line), "no Unit": ({"unit": None}, line), "shortened": ({"governing": runs[1:]}, line),
@@ -590,8 +594,8 @@ class TestCreationRecordPureCore(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertFalse(self.agrees(stamp, [spawned(**{**REPEATED, "governing": runs, **facts})], governing=governing))
         header = f"## Factonio Retry Assessment Card\n{line}\n## A\n"  # what a lost record is verified by
-        self.assertEqual([ra.opened_on(header, r) for r in (runs, runs[1:], [], None)], [True, False, False, False])
-        self.assertTrue(ra.opened_on("## Factonio Retry Assessment Card\n\n## A\n", runs))  # an original Card states none
+        self.assertEqual([rounds.opened_on(header, r) for r in (runs, runs[1:], [], None)], [True, False, False, False])
+        self.assertTrue(rounds.opened_on("## Factonio Retry Assessment Card\n\n## A\n", runs))  # an original Card states none
         self.assertTrue(self.agrees("", [spawned("t_older"), spawned()]))  # two Cards of one key, both recorded
 
     def test_an_answer_is_usable_only_while_its_own_card_agrees_with_its_creation(self):

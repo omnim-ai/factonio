@@ -56,13 +56,14 @@ def _early(lane: str = "code", prs: Any = (7, 7), *, answer: Optional[str] = Non
     return aid
 
 
-def _rejected(build: str, name: str, header: str = "", *, lane: str = "code", **meta: Any) -> None:
-    """Complete ``build`` on PR #7 at a new head and reject it with an independent Verify Card ``name``."""
-    _complete(build, {"pr_number": 7, "repo": REPO, "head_sha": SHA3})
+def _rejected(build: str, name: str, header: str = "", *, lane: str = "code", head: str = SHA3,
+              **meta: Any) -> None:
+    """Complete ``build`` on PR #7 at ``head`` and reject it with an independent Verify Card ``name``."""
+    _complete(build, {"pr_number": 7, "repo": REPO, "head_sha": head})
     report = meta or {"findings": [dict(trl.UNRELATED)], "prior_findings": []}
-    _seed([{**card(name, lane, 0, header=target_stamp(7, SHA3, 2) + (header or prior_header(linkable=None))),
+    _seed([{**card(name, lane, 0, header=target_stamp(7, head, 2) + (header or prior_header(linkable=None))),
             "created_at": 4_000_000_000, "parents": (build,)}],
-          {name: [run(verdict="reject", head_sha=SHA3, **report)]})
+          {name: [run(verdict="reject", head_sha=head, **report)]})
 
 
 @contextlib.contextmanager
@@ -448,7 +449,7 @@ class TestEarlyAssessmentServedChoices(_Case):
                         served = found.json().get("item", found.json())
                         self.assertEqual([a["pins"] for a in entry["actions"]], [a["pins"] for a in acts])
                         self.assertEqual([a["pins"] for a in served["actions"]], [a["pins"] for a in acts])
-                        self.assertIn("after 1 Retries", served["intervention"]["why"])
+                        self.assertIn("after 1 Retry;", served["intervention"]["why"])
                         self.assertIn("Retry limit of 9 Retries", served["intervention"]["why"])
                     self.assertEqual((_effects()["decisions"], _effects()["spawn_assessment"]), (0, 1))  # reads write nothing
 

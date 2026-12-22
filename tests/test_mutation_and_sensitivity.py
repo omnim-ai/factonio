@@ -1046,7 +1046,9 @@ class TestMutationManifestWiring(unittest.TestCase):
                           if p.endswith("/rounds.py") else
                           ["tests.review_correction_cases", "tests.test_findings_ledger"]
                           if p.endswith("/review_correction.py") else
-                          [_RETRY_FIRST, "tests.test_retry_limit"] if p.endswith(("/retry_assessment.py", "/recurrence.py")) else
+                          [_RETRY_FIRST, "tests.test_retry_limit", "tests.test_retry_limit_routing.TestAmendmentSpawning",
+                           "tests.test_retry_limit_routing.TestAdvisoryOnlyRouting"] if p.endswith("/retry_assessment.py") else
+                          [_RETRY_FIRST, "tests.test_retry_limit"] if p.endswith("/recurrence.py") else
                           ["tests.test_retry_limit"] if p.endswith("/retry_wake_notice.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening", *(["tests.test_findings_ledger"]

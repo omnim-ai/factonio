@@ -90,6 +90,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
     # `retry-decision` CLI (also `--approve-promise`) / approval-gated `factonio_record_retry_decision`; Card spawns.
     "update_specialist_policy", "retry_limit_decision", "promise_approval", "spawn_assessment", "spawn_amendment",
+    # Written only when Hermes reports an assessment Card completed (`orchestrator.assessment_completion`).
+    "complete_assessment",
     # Owner-only: written by `hermes factonio harness approve --accept-journey-loosening`, never by an agent tool.
     JOURNEY_ACCEPTANCE_DECISION,
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).

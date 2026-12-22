@@ -180,6 +180,7 @@ class TestEarlyAssessmentApprovedTerms(_Transitions):
             with self.subTest(case=name), isolated_hermes_home() as home, contextlib.ExitStack() as stack:
                 _register(home, max_retries=9)
                 aid, tools = _early(), _tools()
+                completed = _metadata(aid)[-1]
                 stack.enter_context(mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}))
                 stack.enter_context(mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []))
                 for attr in ("_approvals_off", "_yolo_active", "_interactive_human"):
@@ -199,11 +200,14 @@ class TestEarlyAssessmentApprovedTerms(_Transitions):
                     _summary(case="approval_window", changed=name, recorded=out.get("ok"), **_effects())
                     self.assertIs(out["ok"], False, out)
                     self.assertEqual((_effects()["decisions"], _effects()["spawn_build"]), (0, 0))
-                    approve()  # a fresh prompt over the result as it is now
+                    if change is edited:  # no run completed with it, so a fresh prompt is refused too
+                        self.assertEqual(hook(tool_name="factonio_record_retry_decision", args=args)["action"], "block")
+                        _metadata(aid, completed)
+                    approve()  # a fresh prompt over the completed result as it is now
                 out = _call_tool(tools, "factonio_record_retry_decision", **args)
                 self.assertIs(out["ok"], True, out)
                 build = self.step(builds=1, decisions=1, ok=True, case="approval_window", changed=name)["task_id"]
-                self.assertEqual("ANOTHER REPAIR" in _cards()[build]["body"], change is not None)
+                self.assertEqual("ANOTHER REPAIR" in _cards()[build]["body"], change is rerun)
 
     def test_early_assessment_an_incomplete_assessment_run_offers_records_and_spends_nothing(self):
         for lane, outcome in itertools.product(LANES, ("cancelled", "reclaimed", None)):

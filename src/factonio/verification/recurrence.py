@@ -27,10 +27,7 @@ of an earlier rejected blocking defect, and the ``## Recurring Defect`` section 
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
-import shlex
 from datetime import datetime
 from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
 
@@ -45,15 +42,16 @@ from .panel import (
 from .panel_parts.stamps import card_header_block
 from .retry_assessment import (
     DECISION_SCHEMA, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, active_allowance, amendment_done,
-    approval_digest, assessment_card, assessment_idempotency_key, assessment_stamps, assessment_trigger, counts_agree,
-    SPAWN_ASSESSMENT, creation_agrees, current_assessment, decided_result, decision_binding_failures, decision_effect, decision_mode,
-    decision_schema, decision_terms, keyed_card, newest_run_id, opened_on, own_records,
+    approval_digest, assessment_card, assessment_idempotency_key, completed_result, result_digest, assessment_stamps, assessment_trigger, counts_agree,
+    SPAWN_ASSESSMENT, assessment_problem, creation_agrees, current_assessment, decided_result, decision_binding_failures, decision_effect, decision_mode,
+    decision_schema, decision_terms, keyed_card, newer_contract, newest_run_id, own_records,
     parse_retry_decision_stamp, retry_allowance,
 )
 from .review_correction import CORRECTION_FIELDS, build_corrections, parse_linkable
 from .rounds import (
-    DEFAULT_HOSTS, ChangeScope, Pin, board_order, branch_claim, change_scope, full_sha, header_claims, pin_of, repo_claim, same_change,
-    settled_run, unit_rounds,
+    SPAWN_BUILD as SPAWN_BUILD, ChangeScope, Charged, Pin, board_order, branch_claim, change_diff_command as change_diff_command,
+    change_scope, charge_problem, full_sha, header_claims, interval_problem, named_identities, opened_on, pin_of, repo_claim,
+    same_change, scope_agrees, sealed_digest, settled_run, target_terms, unit_rounds,
 )
 
 REPEAT, ABSENT, UNAVAILABLE = "repeat", "absent", "unavailable"
@@ -180,13 +178,27 @@ def governing_members(in_round: Sequence[Mapping[str, Any]], lane: str) -> list[
     return [c for c in mine if panel and _panel_id(c) == panel] or mine[-1:]
 
 
+def _twice_filed(tasks: Any, unit: Optional[str]) -> list[Mapping[str, Any]]:
+    """The Verify Cards linked to a Build of ``unit`` whose header states a Unit more than once: filed under no Unit, but
+    a claim on this one that never disappears (`_Rounds.verified` then finds no one scope)."""
+    if not isinstance(tasks, (list, tuple)):
+        return []
+    twice = [t for t in tasks if isinstance(t, Mapping) and t.get("id") is not None and card_lane(t) is not None
+             and named_identities(card_header_block(t.get("body"))).count("unit") > 1]
+    builds = {str(b["id"]) for b in unit_builds(tasks, unit)} if twice else set()
+    return [{**t, "phase": classify_phase_from_card(t)} for t in twice
+            if builds & {str(p) for p in (*(t.get("build_parents") or ()), *(t.get("parents") or ()))}]
+
+
 class _Rounds:
     """One indexed read of a Unit's rounds: its governing members by ``(round, lane)`` and each Card's completing run,
     selected and decoded once whatever number of findings later name them."""
 
-    def __init__(self, tasks: Any, runs_by_task: Any, unit: Optional[str], scope: Optional[ChangeScope]) -> None:
+    def __init__(self, tasks: Any, runs_by_task: Any, unit: Optional[str], scope: Optional[ChangeScope],
+                 workstream: Optional[str] = None) -> None:
         self.runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
-        self.scope, cards = scope, board_order(unit_cards(tasks, unit))
+        self.scope, self.workstream, self.unit = scope, workstream, unit
+        cards = board_order([*unit_cards(tasks, unit), *_twice_filed(tasks, unit)])
         self.rounds = unit_rounds(cards)
         self.round_of = {str(c["id"]): n for n, rnd in enumerate(self.rounds, start=1) for c in rnd}
         self.lane_of = {str(c["id"]): card_lane(c) for c in cards}
@@ -259,9 +271,13 @@ class _Rounds:
         return pin if stamped else None
 
     def verified(self, n: int, lane: str) -> Optional[Pin]:
-        """The target round ``n``'s completed Build and governing ``lane`` members agree on, each member completed and
-        linked to that Build as its one Build parent; unlike `pin`, a member need not name the whole target."""
+        """The target round ``n``'s completed Build and governing ``lane`` members agree on, each member completed,
+        linked to that Build as its one Build parent and, like it, stamped for no other Workstream or Unit
+        (`scope_agrees`); unlike `pin`, a member need not name the whole target."""
         build = self.rounds[n - 1][0]
+        if not all(scope_agrees(card_header_block(c.get("body")), self.workstream, self.unit)
+                   for c in (build, *self.members[(n, lane)])):
+            return None
         pin, meta = build_pin(build, self.runs.get(build["id"]), scope=self.scope), self.final(build)[1]
         if pin is None or meta is None or (n, lane) in self.strays:
             return None
@@ -438,7 +454,7 @@ def record_of(card: Mapping[str, Any], run: Mapping[str, Any], parents: Collecti
     report, its Card's trusted header and the Card's Build ``parents``), never the report itself."""
     facts = [run.get("outcome"), _decoded(run), card_header_block(card.get("body")), sorted(parents)]
     return {"card_id": str(card["id"]), "run_id": str(run.get("id")),
-            "sha256": hashlib.sha256(json.dumps(facts, sort_keys=True).encode("utf-8")).hexdigest()}
+            "sha256": sealed_digest(facts)}
 
 
 def _records(rounds: _Rounds, cards: Sequence[Mapping[str, Any]]) -> tuple[dict[str, str], ...]:
@@ -470,12 +486,16 @@ def _evidence(rounds: _Rounds, tasks: Any, unit: Optional[str], unfinished: Sequ
     return RepeatEvidence(REPEAT if links else ABSENT, links, (), _link_records(rounds, links))
 
 
-def _unit_evidence(rounds: _Rounds, tasks: Any, unit: Optional[str], unfinished: Sequence[str]) -> RepeatEvidence:
+def _unit_evidence(rounds: _Rounds, tasks: Any, unit: Optional[str], unfinished: Sequence[str], *, required: bool
+                   ) -> RepeatEvidence:
     """`repeat_evidence` with the newest round itself, linked or not: every stop, answer and grant rests on its Build
-    and governing Verify runs, so one that does not decode is unavailable. (A Build or Verdict completed without any
-    run stays the legacy it was, unless a link claims it.)"""
+    and governing Verify runs, so one that does not decode is unavailable. ``required``: a stop of the newer contract
+    rests on it, so a ``done`` Card without its completing run is too; else that stays the legacy it was, unless a link
+    claims it."""
     evidence, newest = _evidence(rounds, tasks, unit, unfinished), rounds.newest() if unit_builds(tasks, unit) else []
-    bad = tuple(dict.fromkeys([*evidence.unreadable, *(str(c["id"]) for c in newest if rounds.final(c)[1] is None)]))
+    bad = tuple(dict.fromkeys([*evidence.unreadable, *(
+        str(c["id"]) for c in newest if rounds.final(c)[1] is None or required and rounds.final(c)[0] is None
+        and str(c.get("status") or "").strip().lower() == "done")]))
     if bad:
         return RepeatEvidence(UNAVAILABLE, [], bad)
     records = {r["card_id"]: r for r in (*evidence.records, *_records(rounds, newest))}
@@ -529,22 +549,6 @@ def completing_change(build: Mapping[str, Any], runs: Any, *, scope: Optional[Ch
         (None, {"branch": pin[0][1], "base_branch": pin[0][2], "head_sha": pin[1]})
 
 
-def change_diff_command(pr: Optional[Mapping[str, Any]], local: Optional[Mapping[str, Any]], *, forge: str,
-                        repo_path: str, default_branch: str,
-                        host: Optional[str] = None) -> str:
-    """The command printing the cumulative diff of a Build Card's Change (PR / MR, on a
-    non-default ``host`` named to its CLI; else ``git diff base...head``)."""
-    q = shlex.quote
-    if pr is not None:
-        env, tool = ("GITLAB_HOST", "glab mr diff") if forge == "gitlab" else ("GH_HOST", "gh pr diff")
-        at = f"{env}={q(host)} " if host and host != DEFAULT_HOSTS.get(forge) else ""
-        return f"{at}{tool} {int(pr['number'])} --repo {q(str(pr['repo']))}"
-    if local is not None:
-        base = str(local.get("base_branch") or default_branch)
-        return f"git -C {q(repo_path)} diff {q(base)}...{q(str(local['head_sha']))}"
-    return "(no Change is recorded on the newest Build Card)"
-
-
 # --- The one authorization decision -------------------------------------------------------------------------------
 
 
@@ -573,9 +577,6 @@ class Terms(NamedTuple):
     stale: bool = False
     charges: str = ""
     answered: frozenset[str] = frozenset()  # every Card this Unit's decisions name (`decision_cards`)
-
-
-SPAWN_BUILD = "spawn_build"  # the Decision Trail transition recording each Build Card and the decision it spends
 
 
 def decision_cards(row: Mapping[str, Any]) -> set[str]:
@@ -638,8 +639,7 @@ def _ours_card(cid: str, alone: bool, s: RetrySnapshot) -> bool:
 
 
 def _creation(card: Mapping[str, Any], s: RetrySnapshot) -> Mapping[str, Any]:
-    """The evidence assessment ``card``'s creation record states (``{}``: none). One with a ``trigger`` was written
-    under the contract that also records ``governing`` and ``mandatory``."""
+    """The evidence assessment ``card``'s creation record states (``{}``: none)."""
     own = own_records(str(card.get("id")), s.spawns)
     return own[-1]["evidence"] if own and isinstance(own[-1].get("evidence"), Mapping) else {}
 
@@ -647,13 +647,13 @@ def _creation(card: Mapping[str, Any], s: RetrySnapshot) -> Mapping[str, Any]:
 def _contract_failures(row: Mapping[str, Any], card: Mapping[str, Any], s: RetrySnapshot) -> list[str]:
     """Why ``row`` is not the whole decision the owner approved on ``card``: a changed or lost term, a list of
     governing runs other than the one the Card was opened on, or an original-contract label on a newer Card."""
-    ev, creation = row["evidence"], _creation(card, s)
+    ev, newer = row["evidence"], newer_contract(card, s.spawns)
     if decision_schema(ev) != DECISION_SCHEMA:
-        return ["it answers a newer assessment under the original contract"] if "trigger" in creation else []
+        return ["it answers a newer assessment under the original contract"] if newer else []
     if ev.get("approval_sha256") != approval_digest(row):
         return ["its recorded terms are not the ones the owner approved"]
     return ["it names other governing runs than its assessment was opened on"] \
-        if "trigger" in creation and creation.get("governing") != ev.get("governing") else []
+        if newer and _creation(card, s).get("governing") != ev.get("governing") else []
 
 
 def _terms_problem(row: Mapping[str, Any], s: RetrySnapshot, rounds: _Rounds) -> str:
@@ -671,45 +671,36 @@ def _terms_problem(row: Mapping[str, Any], s: RetrySnapshot, rounds: _Rounds) ->
         return f"the result the owner's decision {did} approved cannot be read as it was approved ({failures[0]})"
     if card is None or not creation_agrees(card, s.spawns, repo_slug=s.repo.get("slug"), key=s.keys.get(cid, "")):
         return f"the assessment Card {cid} the owner's decision {did} answers contradicts its creation record"
-    return _episode_problem(card, s, rounds, row["evidence"].get("governing"))
+    ev = row["evidence"]
+    return assessment_problem(card, ev.get("assessment_run_id"), ev.get("result_sha256"), s.spawns) \
+        or _episode_problem(card, s, rounds, ev.get("governing"))
 
 
-_CHARGE_RE = re.compile(r"^- Retry decision:.*$", re.MULTILINE)
-
-
-def _charge_problem(builds: Sequence[Mapping[str, Any]], s: RetrySnapshot, known: Collection[str], governing: Optional[str]
-                    ) -> str:
-    """Why the Builds charged to the ``governing`` decision cannot be counted (``""``: they can): a Build's
-    ``- Retry decision:`` stamp is lost, repeated or not the decision its append-only creation record charged, such a
-    Build is gone, or the newest one is stamped with a decision not ``known`` any more. A Build that concerns only
-    older decisions is no veto."""
-    charged = dict[str, set[str]]()
-    for r in s.spawns:
-        ev = r.get("evidence") if isinstance(r, Mapping) and r.get("decision") == SPAWN_BUILD else None
-        if isinstance(ev, Mapping) and ev.get("retry_decision_id") and ev.get("unit") == s.unit \
-                and r.get("repo_slug") == s.repo.get("slug"):
-            charged.setdefault(str(r.get("card_id")), set()).add(str(ev["retry_decision_id"]))
-    for b in builds:
-        stamp, lines = parse_retry_decision_stamp(b.get("body")), _CHARGE_RE.findall(card_header_block(b.get("body")))
-        named = charged.pop(str(b["id"]), set())
-        whole = len(lines) == (stamp is not None) and named <= {stamp}
-        concerns = b is builds[-1] or not named and stamp is None or governing in {stamp, *named}
-        if not whole and concerns:
-            return f"which decision Build {b['id']} was created under cannot be read"
-    gone = [cid for cid, named in charged.items() if governing in named]
-    if gone:
-        return f"Build {gone[0]}, created under decision {governing}, is gone"
-    last = parse_retry_decision_stamp(builds[-1].get("body")) if builds else None
-    return f"decision {last}, which the newest Build was created under, cannot be read" \
-        if last is not None and last not in known else ""
+def _charges(builds: Sequence[Mapping[str, Any]], s: RetrySnapshot, mine: Sequence[Mapping[str, Any]]) -> str:
+    """Why the Builds charged to the newest of this Unit's decisions ``mine`` cannot be counted (``""``: they can):
+    `rounds.charge_problem`; under the newer contract every Build since the assessed one (`rounds.interval_problem`),
+    and a Build that followed an assessment no decision answers any more."""
+    where = {"repo_slug": s.repo.get("slug"), "unit": s.unit}
+    charged = [Charged(str(b["id"]), card_header_block(b.get("body")), parse_retry_decision_stamp(b.get("body")),
+                       str(b.get("status") or "").strip().lower() == "done" and not s.runs.get(b["id"])) for b in builds]
+    did = str(mine[-1]["id"]) if mine else None
+    found = charge_problem(charged, s.spawns, {str(r["id"]) for r in mine}, did, **where)
+    answered, ids = {c for r in mine for c in decision_cards(r)}, [b.id for b in charged]
+    newer = {str(t["id"]): _creation(t, s).get("newest_build_id") for t in s.tasks if classify_phase_from_card(t) == ASSESS_PHASE
+             and assessment_stamps(t.get("body")) == (s.repo.get("repo"), s.workstream, s.unit) and newer_contract(t, s.spawns)}
+    opened = decision_terms(mine[-1])["assessment_card_id"] if mine else ""
+    if not found and did is not None and ids and newer.get(opened) is not None:
+        found = interval_problem(charged, s.spawns, did, assessed=newer[opened], opened=opened, **where)
+    lost = [c for c, build in newer.items() if c not in answered and build in ids[:-1]]
+    return found or (f"the owner's answer to assessment Card {lost[0]}, which a later Build followed, cannot be read" if lost else "")
 
 
 def governing_terms(s: RetrySnapshot, builds: Sequence[Mapping[str, Any]] = (), rounds: Optional[_Rounds] = None) -> Terms:
     """The newest decision of this Unit (`_ours`): a foreign row never counts, an identified one is never dropped for
     an older grant or the ordinary budget because its proof is damaged. Also a problem: a charge among ``builds`` that
-    cannot be counted (`_charge_problem`)."""
+    cannot be counted (`_charges`)."""
     mine = [r for r in s.decisions if _ours(r, s)]
-    charges = _charge_problem(builds, s, {str(r["id"]) for r in mine}, str(mine[-1]["id"]) if mine else None)
+    charges = _charges(builds, s, mine)
     if not mine:
         return Terms(None, charges, charges=charges)
     row, decision = mine[-1], decision_terms(mine[-1])
@@ -718,7 +709,7 @@ def governing_terms(s: RetrySnapshot, builds: Sequence[Mapping[str, Any]] = (), 
     decision.update(result=decided_result(ev, s.runs.get(cid)),
                     trigger=assessment_trigger(card.get("body")) if card is not None else RETRY_LIMIT)
     stale = decision_schema(ev) == DECISION_SCHEMA and newest_run_id(s.runs.get(cid)) != ev.get("assessment_run_id")
-    rounds = rounds or _Rounds(s.tasks, s.runs, s.unit, change_scope(s.repo))
+    rounds = rounds or _Rounds(s.tasks, s.runs, s.unit, change_scope(s.repo), s.workstream)
     return Terms(decision, charges or _terms_problem(row, s, rounds), stale, charges,
                  frozenset(c for r in mine for c in decision_cards(r)))
 
@@ -751,16 +742,19 @@ def _episode_problem(card: Mapping[str, Any], s: RetrySnapshot, rounds: _Rounds,
                      today: Sequence[Any] = ()) -> str:
     """Why assessment ``card``'s episode cannot be acted on (``""``: it can): a governing run it was opened on
     (``records``; ``None``: an older Card recorded none) is gone or changed, the assessed Build delivers something
-    else now (`_moved_build`), or its stop counts conflict. A newer Card that lost its record is verified by its header's
+    else now (`_moved_build`), the Repository is registered for another target, or its stop counts conflict. A newer Card that lost its record is verified by its header's
     digest: only when ``today``'s governing runs are still exactly the ones it was opened on (`opened_on`)."""
-    if not opened_on(card.get("body"), list(today) if records is None else records):
+    if not opened_on(card_header_block(card.get("body")), list(today) if records is None else records):
         return f"the runs assessment Card {card.get('id')} was opened on cannot be read as they were recorded"
-    bad = damaged_records(records, rounds) if records is not None or "trigger" in _creation(card, s) else []
+    newer = newer_contract(card, s.spawns)
+    bad = damaged_records(records, rounds) if records is not None or newer else []
     if bad:
         return f"the governing run record of {', '.join(dict.fromkeys(bad))} cannot be read as it was recorded"
     moved = _moved_build(records, rounds) if records is not None else ""
     if moved:
         return moved
+    if newer and _creation(card, s).get("target") != target_terms(rounds.scope):
+        return f"the registered Repository, forge or host is no longer the one assessment Card {card.get('id')} was opened for"
     if not counts_agree(card.get("body"), own_records(str(card.get("id")), s.spawns)):
         return f"the stop counts of assessment Card {card.get('id')} contradict its creation record"
     return ""
@@ -784,6 +778,7 @@ class RetryAuthority(NamedTuple):
     limit: Optional[int]
     lifetime: int  # the Unit's Retries over every Build
     unfinished: tuple[str, ...] = ()  # the Unit's unfinished Verify Cards: a grant stands, but no Build starts yet
+    unproven: str = ""  # why the pending episode's completed result is not the one its completion recorded
 
     @property
     def granted(self) -> bool:
@@ -810,6 +805,14 @@ def _stop(verdict: Mapping[str, Any], terms: Terms, current: Optional[Mapping[st
     if terms.problem or evidence.unreadable or terms.stale and not verdict["limit"]:
         return UNAVAILABLE_EPISODE
     return OPEN_EPISODE if evidence.links and verdict["allowed"] and not answered else None
+
+
+def _unproven(card: Mapping[str, Any], s: RetrySnapshot) -> str:
+    """Why the completed result of assessment ``card`` is not proven to be the one its newest run completed with
+    (``""``: it is, or the Card holds none yet): `assessment_problem`."""
+    listed = s.runs.get(str(card.get("id"))) or ()
+    result = completed_result(listed)
+    return assessment_problem(card, newest_run_id(listed), result_digest(result, card.get("body")), s.spawns) if result else ""
 
 
 def _stop_problem(stop: Optional[str], s: RetrySnapshot, terms: Terms, current: Optional[Mapping[str, Any]],
@@ -892,8 +895,8 @@ def retry_authority(s: RetrySnapshot, entry: Optional[Mapping[str, Any]]) -> Ret
     governing decision and its charges, usable or not), then whether it can be acted on. ``entry``: the Unit's
     `summarize_unit_retries` entry."""
     builds, unfinished = unit_builds(s.tasks, s.unit), unfinished_verify_cards(s.tasks, s.unit)
-    rounds = _Rounds(s.tasks, s.runs, s.unit, change_scope(s.repo))
-    evidence, terms = _unit_evidence(rounds, s.tasks, s.unit, unfinished), governing_terms(s, builds, rounds)
+    rounds = _Rounds(s.tasks, s.runs, s.unit, change_scope(s.repo), s.workstream)
+    terms = governing_terms(s, builds, rounds)
     decision, (current, known) = terms.decision, _current(s, builds, terms.answered)
     mode = decision_mode(s.mode, decision)
     directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
@@ -901,6 +904,11 @@ def retry_authority(s: RetrySnapshot, entry: Optional[Mapping[str, Any]]) -> Ret
         builds, s.max_retries, decision, amendment_done(s.tasks, decision, s.workstream, s.unit, s.runs, s.repo.get("repo")),
         budget=check_unit_retry_budget(entry, s.max_retries), runs=s.runs, mode=mode,
         newest_rejected=directed and newest_build_rejected(rounds, s.tasks, s.unit, unfinished))
+    asked = [current] if current is not None else [assessment_card(s.tasks, decision["assessment_card_id"])] if decision else []
+    reviewed = s.unit is not None or len(rounds.newest()) > 1  # else a board from before Units, that no Verify governs
+    evidence = _unit_evidence(
+        rounds, s.tasks, s.unit, unfinished, required=reviewed and bool(verdict["limit"]) and current is None
+        or any(card is not None and newer_contract(card, s.spawns) for card in asked))
     stop, lifetime = _stop(verdict, terms, current, known, evidence), int((entry or {}).get("retries") or 0)
     used, limit = active_allowance(builds, s.runs, s.max_retries, decision, verdict, mode, lifetime)
     own_wait = decision is not None and not verdict["allowed"] and not verdict["limit"]
@@ -908,7 +916,7 @@ def retry_authority(s: RetrySnapshot, entry: Optional[Mapping[str, Any]]) -> Ret
         REPEATED_DEFECT if stop == OPEN_EPISODE else decision["trigger"] if decision and own_wait else RETRY_LIMIT
     return RetryAuthority(verdict, decision, current, evidence, stop,
                           _stop_problem(stop, s, terms, current, evidence, rounds), trigger, used, limit, lifetime,
-                          tuple(unfinished))
+                          tuple(unfinished), _unproven(current, s) if stop == PENDING_EPISODE and current is not None else "")
 
 
 # --- The assessment's Recurring Defect section ---------------------------------------------------------------------

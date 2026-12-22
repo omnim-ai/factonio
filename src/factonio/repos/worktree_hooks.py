@@ -34,7 +34,7 @@ _TASK_COLUMNS = ("id", "title", "status", "assignee", "skills", "workspace_path"
 _DEFERRED: set[tuple[str, str, str]] = set()  # (task id, board, pinned db) whose `atexit` release is registered
 
 
-def _resolve_hook_board(board: Any) -> tuple[Optional[str], Optional[Path]]:
+def resolve_hook_board(board: Any) -> tuple[Optional[str], Optional[Path]]:
     """``(board, pinned kanban.db)`` for a hook payload. Hermes fires hooks with ``board=get_current_board()``, and
     outside a worker that explicit slug outranks a ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_WORKSPACES_ROOT`` pin in
     Hermes's resolvers; the current board *is* the pinned one, so it resolves to ``(None, pin)``."""
@@ -131,7 +131,7 @@ def _housekeep(event: str, kwargs: Mapping[str, Any]) -> Optional[WorktreeCleanu
     task_id = kwargs.get("task_id")
     if not isinstance(task_id, str) or not task_id or kwargs.get("assignee") != WORKER_PROFILE:
         return None
-    board, db_path = _resolve_hook_board(kwargs.get("board"))
+    board, db_path = resolve_hook_board(kwargs.get("board"))
     task = _load_task(task_id, board, db_path)
     if task is None or task.get("assignee") != WORKER_PROFILE:
         return None  # unknown or foreign card: fail closed

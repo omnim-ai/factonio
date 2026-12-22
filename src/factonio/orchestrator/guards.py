@@ -41,6 +41,7 @@ from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, REPEATED_DEFECT, RETRY_LIMIT, SPAWN_ASSESSMENT, AmendmentStamps,
     advisory_only_retry, assessment_idempotency_key, assessment_stamps, creation_agrees, promise_approved,
 )
+from ..verification.rounds import COMPLETE_ASSESSMENT, retries
 from .common import facade
 
 
@@ -279,7 +280,7 @@ def repeat_reason(auth: RetryAuthority, card_id: Any) -> str:
     links = auth.evidence.links
     pairs = ", ".join(f"{link['earlier']['id']} (round {link['earlier']['round']}) again in round "
                       f"{link['current']['round']} ({link['current']['id']})" for link in links)
-    left = f"{max(auth.limit - auth.used, 0)} of {auth.limit} Retries remain" if type(auth.limit) is int \
+    left = f"{max(auth.limit - auth.used, 0)} of {retries(auth.limit)} remain" if type(auth.limit) is int \
         else "Retry budget remains"
     if auth.decision:
         left += f" under the owner's {auth.decision['choice']} decision {auth.decision['id']}"
@@ -303,9 +304,11 @@ def refusal_reason(auth: RetryAuthority, payload: Mapping[str, Any]) -> str:
         reason = (f"{reason}; the newest Build's repeated-defect assessment Card {card_id}, "
                   "created before, answers it with its diagnosis (one assessment per Build)")
     if auth.used != auth.lifetime:
-        reason = f"{reason}; {auth.lifetime} Retries were used over the Unit's lifetime"
-    return f"{reason}; {auth.problem}, so no choice can be recorded or used until it reads again" if auth.problem \
-        else reason
+        reason = f"{reason}; {retries(auth.lifetime)} {'was' if auth.lifetime == 1 else 'were'} used over the Unit's lifetime"
+    if auth.problem:
+        return f"{reason}; {auth.problem}, so no choice can be recorded or used until it reads again"
+    return f"{reason}; {auth.unproven}, so no choice can be recorded until it reads as recorded or that Card completes a " \
+        "new run" if auth.unproven else reason
 
 
 def repair_builds(builds: list[dict[str, Any]], runs: Mapping[str, Any], links: list[dict[str, Any]]
@@ -344,10 +347,11 @@ def require_open_episode(auth: RetryAuthority, unit: Optional[str], card_id: str
 
 
 def spawn_records(workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's assessment and Build creation records (`SPAWN_ASSESSMENT`, `SPAWN_BUILD`) in Trail order;
+    """The Workstream's assessment and Build creation records (`SPAWN_ASSESSMENT`, `SPAWN_BUILD`) and the completion
+    records of its assessments (`COMPLETE_ASSESSMENT`) in Trail order;
     `RetryStoreUnavailable` when trail.db cannot be read: an unread record is never a proven absence."""
     try:
-        return query_decisions_in_append_order((SPAWN_ASSESSMENT, SPAWN_BUILD), workstream=workstream)
+        return query_decisions_in_append_order((SPAWN_ASSESSMENT, SPAWN_BUILD, COMPLETE_ASSESSMENT), workstream=workstream)
     except (sqlite3.Error, OSError, ValueError):
         raise RetryStoreUnavailable("trail.db is unreadable, so whether an assessment still awaits the owner is "
                                     "unknown. No Build Card or assessment Card was created.") from None

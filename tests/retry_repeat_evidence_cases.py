@@ -556,7 +556,7 @@ class TestEarlyAssessmentHoldState(unittest.TestCase):
             self.assertEqual(_owner_step()[0], "amendment")
 
     def test_early_assessment_a_genuine_limit_assessment_keeps_its_contract_with_or_without_a_recorded_trigger(self):
-        """Limit Cards from before early assessments record no trigger; they owe no diagnosis and stay decidable."""
+        """Limit Cards from before early assessments record no trigger or creation; they owe no diagnosis and stay decidable."""
         for (lane, prs), recorded in itertools.product(self.CASES, ("trigger", "legacy", "none")):
             facts = {"lane": lane, "local": prs[0] is None, "recorded": recorded, "max_retries": 1}
             with self.subTest(**facts), isolated_hermes_home() as home:
@@ -564,8 +564,7 @@ class TestEarlyAssessmentHoldState(unittest.TestCase):
                 repeat_board(REOPENED, lane=lane, prs=prs)
                 aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
                 if recorded == "legacy":
-                    _record_sql("UPDATE decisions SET evidence_json = json_remove(evidence_json, '$.trigger') "
-                                "WHERE card_id = ?", aid)
+                    trl.original_contract(aid)
                 elif recorded == "none":
                     trl.original_contract(aid)
                     _record_sql("DELETE FROM decisions WHERE card_id = ?", aid)

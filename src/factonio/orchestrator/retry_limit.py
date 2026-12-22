@@ -20,7 +20,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_idempotency_key, validate_workstream_slug
 from ..foundation.vocabulary import SPEC_MODES, WITHHELD_BARRIER, names_any, scrub_public
 from ..harness import resolve_holdout_scope
-from ..trail import log_decision_once, record_transition, retry_decided_id, served_result
+from ..trail import log_decision_once, record_transition, retry_decided_id
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence,
     render_findings_ledger, unfinished_verify_cards, unit_builds,
@@ -40,7 +40,7 @@ from ..verification.retry_assessment import (
     promise_approval_failures, promise_digest, render_amendment_card, render_assessment_card, render_fix_inventory,
     render_owner_direction, result_digest,
 )
-from ..verification.rounds import change_scope
+from ..verification.rounds import ASSESSMENT_CONTRACT, change_scope, target_terms
 from .common import facade, optional_unit, phase_model_kwargs, registered_now, require_unit_stamp, unit_field, unit_line
 from .guards import (
     RetryStoreUnavailable, decided_scope, guard_closed_workstream, ledger_snapshot, linked_cards, load_assessment_card,
@@ -72,7 +72,8 @@ def _decision_section(decision: Mapping[str, Any], mode: Optional[str], hidden: 
     of the ``hidden`` names (`withheld_names`) is withheld from it."""
     result, effect = decision["result"], decision_effect(decision_mode(mode, decision), decision["choice"])
     if effect == "one_build":
-        return render_fix_inventory(result.get("inventory") or [], decision["why"], hidden)
+        return render_fix_inventory(result.get("inventory") or [], decision["why"], hidden,
+                                    typed=decision.get("why_source") != "assessment")
     return render_owner_direction(decision, result.get("recommendation"), hidden) if effect == "directed_build" else ""
 
 
@@ -166,8 +167,9 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
                       builds: list[dict[str, Any]], runs: Mapping[str, Any], ledger: str, key: str,
                       payload: Mapping[str, Any], evidence: RepeatEvidence, mode: Optional[str]) -> str:
     """Spawn it: the cumulative diff is of the Change the newest Build's completing run delivered
-    (`completing_change`), and the creation record keeps the trigger, the active allowance's counts, the finding ids a
-    complete inventory owes and the governing records (``evidence``) its episode rests on."""
+    (`completing_change`), and the creation record keeps the contract's version, the trigger, the active allowance's
+    counts, the finding ids a complete inventory owes, the registered target and the governing records (``evidence``)
+    its episode rests on."""
     slug, newest, scope = str(repo["slug"]), builds[-1], change_scope(repo)
     links = evidence.links if payload["trigger"] == REPEATED_DEFECT else []
     default_branch = str(repo.get("default_branch") or "main")
@@ -191,6 +193,7 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
                            f"Retry limit reached at {payload['retries_used']} of {payload['max_retries']} retries"),
                       evidence={"idempotency_key": key, "newest_build_id": str(newest["id"]),
                                 "retries_used": payload["retries_used"], "max_retries": payload["max_retries"],
+                                "contract": ASSESSMENT_CONTRACT, "target": target_terms(scope),
                                 "trigger": payload["trigger"], **unit_field(unit),
                                 "governing": list(evidence.records), "mandatory": ledger_open_code_ids(body),
                                 **({"repeats": [{"earlier": link["earlier"]["id"], "current": link["current"]["id"],
@@ -306,8 +309,9 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
     A choice whose why directs the next Build (`owner_reason_required` in the Workstream's resolved mode) needs a
     non-blank typed ``why`` on every surface. With ``expected_run_id`` (the dashboard) any other choice takes no
     ``why`` (``None``): the why is that run's recommendation, read with every other rule from one board read.
-    There the confirmation pins only the run, so its result must still be the one that run was first served with, by any
-    dashboard process (`trail.served_result`; `RetryDecisionConflict` otherwise).
+    On every surface that run's result must be the one its trusted completion recorded (`RetryAuthority.unproven`;
+    `RetryDecisionConflict` otherwise): a confirmation that pins only the run approves nothing else, with or without a
+    dashboard read before it.
     ``effect`` is the choice's `decision_effect` (never recorded).
     """
     dashboard = expected_run_id is not None
@@ -320,6 +324,9 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
     run_id = _require_decidable(tasks, runs, clean_unit, card_id, choice, expected_run_id)
     auth, _ = read_retry_authority(workstream, board, repo, clean_unit, tasks, runs)
     require_open_episode(auth, clean_unit, card_id, str((card or {}).get("idempotency_key") or ""))
+    if auth.unproven:
+        raise RetryDecisionConflict(f"{auth.unproven}, so it is not what was confirmed; restore that record or result, or "
+                                    "complete a new run of the assessment and decide on it")
     mode, result = resolved_mode(workstream, tasks, runs), completed_result(runs.get(card_id))
     body, effect = (card or {}).get("body"), decision_effect(mode, choice)
     opened = [r["evidence"].get("governing") for r in own_records(card_id, spawn_records(workstream))]
@@ -331,16 +338,12 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
                         "assessment_card_id": card_id, "choice": choice, "retries_used": auth.used,
                         "max_retries": auth.limit, "assessment_run_id": run_id,
                         "result_sha256": result_digest(result, body), "trigger": assessment_trigger(body),
-                        "effect": effect, "why_source": "owner" if typed else "assessment",
+                        "effect": effect, "mode": mode, "why_source": "owner" if typed else "assessment",
                         "governing": next((g for g in opened if g is not None), list(auth.evidence.records))},
            "effect": effect}
     failures = decision_binding_failures(row, repo=repo, workstream=workstream, unit=clean_unit, tasks=tasks, runs=runs)
     if failures:
         raise ValueError(f"the decision does not bind to assessment Card {card_id}: {'; '.join(failures)}")
-    if dashboard and served_result(card_id, run_id) != row["evidence"]["result_sha256"]:  # also when none was served
-        raise RetryDecisionConflict(f"the result of run {run_id} of assessment Card {card_id} is not the one the "
-                                    "dashboard first served for it, so it is not what was confirmed; refresh and "
-                                    "decide on what is served, or restore the result or run the assessment again")
     return row
 
 

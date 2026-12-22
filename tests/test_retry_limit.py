@@ -18,6 +18,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import completed_hook
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -488,6 +489,9 @@ def _complete(card_id: str, meta: dict[str, Any], status: str = "done") -> None:
         conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card_id))
         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
                      "VALUES (?, 'factonio', 'done', 1, 2, 'completed', ?)", (card_id, json.dumps(meta)))
+        run_id = int(conn.execute("SELECT MAX(id) FROM task_runs").fetchone()[0])
+    if status == "done":
+        completed_hook(task_id=card_id, run_id=run_id, board=None, assignee="factonio", summary=None)
 
 
 def _rows(name: str) -> list[dict[str, Any]]:
@@ -497,12 +501,14 @@ def _rows(name: str) -> list[dict[str, Any]]:
 
 
 def original_contract(card_id: str) -> None:
-    """Make assessment ``card_id`` one from before early assessments: no trigger or proof terms recorded or stamped."""
+    """Make assessment ``card_id`` one from before early assessments: no trigger, proof term or completion recorded or
+    stamped."""
     from tests.retry_repeat_evidence_cases import _record_sql, _update
 
     _update(card_id, body=re.sub(r"(?m)^- Governing evidence: .*\n", "", str(_cards()[card_id]["body"]), count=1))
     _record_sql("UPDATE decisions SET evidence_json = json_remove(evidence_json, '$.trigger', '$.governing', "
-                "'$.mandatory') WHERE decision = 'spawn_assessment' AND card_id = ?", card_id)
+                "'$.mandatory', '$.contract', '$.target') WHERE decision = 'spawn_assessment' AND card_id = ?", card_id)
+    _record_sql("DELETE FROM decisions WHERE decision = 'complete_assessment' AND card_id = ?", card_id)
 
 
 def _spawn(tools: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -681,7 +687,7 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertEqual(row["evidence"], {
                 "schema": 2, "workstream": WS, "unit": "u1", "assessment_card_id": assess_id, "choice": "complete_fix",
                 "retries_used": 1, "max_retries": 1, "assessment_run_id": run_id, "trigger": "retry_limit",
-                "effect": "one_build", "why_source": "owner", "governing": opened,
+                "effect": "one_build", "mode": None, "why_source": "owner", "governing": opened,
                 "approval_sha256": ra.approval_digest(row),
                 "result_sha256": ra.result_digest(_full_fix(assess_id), _cards()[assess_id]["body"])})
             self.assertEqual((row["actor"], row["why"]), ("cli", "owner says"))
@@ -917,9 +923,6 @@ class TestQuickOwnerDirection(unittest.TestCase):
                                                       expected_run_id=run_id)
             self.assertEqual(_rows("retry_limit_decision"), [])
             self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "owner_decision")
-            from tests.test_v2_retry_limit import _Api
-
-            _Api().unit()  # the confirmed result is the one a dashboard read served
             row = retry_limit.record_dashboard_decision(REPO, WS, "u1", assess_id, "spec_conflict", why=" Stream. ",
                                                         expected_run_id=run_id)
             self.assertEqual((row["effect"], _rows("retry_limit_decision")[0]["why"]), ("directed_build", "Stream."))
@@ -1484,6 +1487,16 @@ def links_of(board: tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]
     return rec.recurrence_links(*board, unit="u1", scope=SCOPE)
 
 
+# The terms every creation record of the newer contract also states, for the registered `SCOPE`.
+WHOLE: dict[str, Any] = {"contract": vr.ASSESSMENT_CONTRACT, "target": vr.target_terms(SCOPE)}
+
+
+def completed_row(digest: str, creation: Any, *, run_id: Any = 30) -> dict[str, Any]:
+    """The record of ``t_as``'s trusted completion of run ``run_id`` with the result ``digest``."""
+    return {"decision": vr.COMPLETE_ASSESSMENT, "card_id": "t_as", "repo_slug": "acme-svc",
+            "evidence": vr.completion_terms("t_as", run_id, digest, creation)}
+
+
 def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Optional[str] = None, keyed: bool = True,
               decisions: Any = (), max_retries: int = 9, spawns: Any = (), **result: Any) -> rec.RetryAuthority:
     """`retry_authority` of ``board``'s `u1`; with a ``trigger`` also its done assessment ``t_as`` of the newest Build
@@ -1497,9 +1510,10 @@ def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Op
         if stamp and not own:
             own = [{"decision": ra.SPAWN_ASSESSMENT, "card_id": "t_as", "repo_slug": "acme-svc", "evidence": {
                 "idempotency_key": key, "newest_build_id": key.rsplit(":", 1)[-1], "unit": "u1", "trigger": trigger,
-                "retries_used": 1, "max_retries": 9, "governing": [], "mandatory": ["t_v1#1"]}}]
+                "retries_used": 1, "max_retries": 9, "governing": [], "mandatory": ["t_v1#1"], **WHOLE,
+                "repeats": [{"lane": "code"}]}}]
             spawns = [*spawns, *own]
-        stamp += "".join(f"{ra.GOVERNING_LABEL} `{ra.evidence_digest(r['evidence'].get('governing'))}`\n" for r in own[:1]
+        stamp += "".join(f"{ra.GOVERNING_LABEL} `{vr.sealed_digest(r['evidence'].get('governing'))}`\n" for r in own[:1]
                          if "trigger" in r["evidence"])
         body = (f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `{WS}`\n- Unit: `u1`\n"
                 f"{stamp}\n## Findings Ledger\n\n### {fl.GROUP_OPEN_CODE}\n- `t_v1#1` (lane `code`)\n")
@@ -1507,6 +1521,8 @@ def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Op
         meta = {**good, **result}  # an early answer pins the ``good`` result; an ordinary one keeps the original contract
         decisions = [sealed(d, body, good) if trigger == ra.REPEATED_DEFECT and d["evidence"]["schema"] == 1
                      and d["evidence"]["assessment_card_id"] == "t_as" else d for d in decisions]
+        if any("trigger" in r["evidence"] for r in own):  # what its trusted completion recorded: the result, else the answered one
+            spawns = [*spawns, completed_row(ra.result_digest(good if decisions else meta, body), own)]
         tasks = [*tasks, {"id": "t_as", "status": "done", "title": "[assess] u1", "skills": json.dumps([ra.ASSESS_SKILL]),
                           "body": body, "created_at": 300 if keyed else 101}]  # an older Build's predates the newest one
         runs = {**runs, "t_as": [{**run(**meta), "id": 30}]}
@@ -1952,21 +1968,6 @@ def supersede(lane: str, prs: tuple[Optional[int], Optional[int]], how: str, whe
     header = target_stamp(prs[1], SHA2, 1) + prior_header(linkable=None)
     _seed([{**card("t_v2n", lane, 4, header=header), "created_at": 4_000_000_000, "parents": ("t_b2",)}],
           {"t_v2n": [run(**meta)]})
-
-
-def _earlier_episode_decision(aid: str) -> str:
-    """A bound ``complete_fix`` decision on an earlier assessment Card of ``u1`` (a copy of ``aid``'s scope and
-    inventory, created before it): the governing decision, never an answer to ``aid``'s episode. Its id."""
-    from factonio import trail
-
-    old = {**card("t_as0", "build", 50), "title": "[assess] Retry limit: u1",
-           "skills": json.dumps([ra.ASSESS_SKILL]), "body": _cards()[aid]["body"].replace(ra.TRIGGER_STAMP + "\n", "")}
-    _seed([old], {"t_as0": [run(**_full_fix(aid), **DIAGNOSIS)]})  # an ordinary limit's, from before pins
-    row = trail.log_decision(ra.RETRY_LIMIT_DECISION, workstream=WS, repo_slug="acme-svc", phase="build",
-                             card_id="t_as0", actor="human", why="earlier", result="recorded",
-                             evidence={"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": "t_as0",
-                                       "choice": "complete_fix"})
-    return str(row["id"])
 
 
 PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestQuickDirectedCore, TestAssessmentOutcome,

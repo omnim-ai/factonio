@@ -752,14 +752,14 @@ def scrub_host_paths(value: Any) -> Any:
 # to a credential-named key, or a bearer value) with its value: one whitespace-free word, one quoted string without
 # escapes or line breaks, else (extent uncertain: escaped, unterminated, multiline or empty) everything after the key;
 # a known token shape; a URL; a host path (the `_HOST_PATH_TOKEN_RE` roots, `/etc`, any other rooted path unless it is
-# the route of an HTTP request line such as `GET /v2/cards`, a drive or UNC path); a Hermes path; a traversal. A path
+# the route of an HTTP request line such as `GET /v2/cards` or a closing markup tag such as `</b>`, a drive or UNC path); a Hermes path; a traversal. A path
 # inside quotes runs to its closing quote; an unquoted one may contain spaces, so where it ends is unknown: it runs to
 # the end of its line, or to the next HTTP request line (` GET /`), which stays. Each alternative starts only at a
 # token boundary and never backtracks across a word, so a long text costs linear time.
 _HTTP_METHODS = ("GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS")
 _HTTP_ROUTE = "".join(f"(?<!{method} )" for method in _HTTP_METHODS)
 _PATH_START = (r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:[/\\]"
-               rf"|{_HTTP_ROUTE}/(?=\S)|(?<![\w\\])\\\\[\w.$-]+[/\\])")
+               rf"|{_HTTP_ROUTE}(?!(?<=<)/[a-z][a-z0-9-]*>)/(?=\S)|(?<![\w\\])\\\\[\w.$-]+[/\\])")
 _LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
 SENSITIVE_TEXT_RE = re.compile("|".join((
     r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)",

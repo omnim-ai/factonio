@@ -6,14 +6,18 @@ later Card's header recorded when its prior findings were read (`prior_sources_s
 that stamp) `run_seen` from the board's run ids and timestamps. A round counts as completed only on its Card's newest
 completed run (`settled_run`), and `pin_of` reduces the target claims of a Build or a Verify report (`header_claims`
 and the run claims `recurrence` reads) to the one Change and revision they agree on in the registered scope (forge,
-host, Repository), failing closed on any conflict.
+host, Repository), failing closed on any conflict. The last sections hold what an assessment Card is checked against: its
+one-scope header, its append-only creation record and the record of its trusted completion (`completion_problem`).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+import shlex
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.registries import resolve_repo_forge_id
@@ -202,6 +206,22 @@ def change_scope(entry: Any) -> Optional[ChangeScope]:
     return ChangeScope(repo, forge, host)
 
 
+def change_diff_command(pr: Optional[Mapping[str, Any]], local: Optional[Mapping[str, Any]], *, forge: str,
+                        repo_path: str, default_branch: str,
+                        host: Optional[str] = None) -> str:
+    """The command printing the cumulative diff of a Build Card's Change (PR / MR, on a
+    non-default ``host`` named to its CLI; else ``git diff base...head``)."""
+    q = shlex.quote
+    if pr is not None:
+        env, tool = ("GITLAB_HOST", "glab mr diff") if forge == "gitlab" else ("GH_HOST", "gh pr diff")
+        at = f"{env}={q(host)} " if host and host != DEFAULT_HOSTS.get(forge) else ""
+        return f"{at}{tool} {int(pr['number'])} --repo {q(str(pr['repo']))}"
+    if local is not None:
+        base = str(local.get("base_branch") or default_branch)
+        return f"git -C {q(repo_path)} diff {q(base)}...{q(str(local['head_sha']))}"
+    return "(no Change is recorded on the newest Build Card)"
+
+
 Pin = tuple[tuple[Any, ...], str]  # ((``pr``, repo, number) | (``local``, branch, base), full head SHA)
 _PR_STAMP_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]{0,17})`$")
 _LOCAL_STAMP_RE = re.compile(r"^- Local branch target: `([^`\n]+)` \(base=`([^`\n]+)`, head=`([^`\n]+)`\)$")
@@ -301,6 +321,9 @@ _IDENTITY_RE = re.compile(r"^[^\S\n]*(?:[-*+][^\S\n]*)?(Repository|Workstream|Un
                           r"[^\S\n]*:", re.MULTILINE | re.IGNORECASE)
 
 
+_IDENTITY_LINE_RE = re.compile(_IDENTITY_RE.pattern + r"(.*)$", re.MULTILINE | re.IGNORECASE)
+
+
 def named_identities(header: str) -> list[str]:
     """The identities a trusted Card ``header`` names, lower-cased, one entry per line that names one."""
     return [m.lower() for m in _IDENTITY_RE.findall(header)]
@@ -312,12 +335,83 @@ def one_identity(header: str) -> bool:
     return len(named) == len(set(named))
 
 
-# The header line only an assessment created with a complete creation record carries (`evidence_digest` of its runs).
+# The header line only an assessment created with a complete creation record carries (`sealed_digest` of its runs).
 GOVERNING_LABEL = "- Governing evidence:"
 
 
 def governed(header: str) -> bool:
     return bool(header_lines(header, GOVERNING_LABEL))
+
+
+def opened_on(header: str, records: Any, *, required: bool = False) -> bool:
+    """Are ``records`` the governing runs the `GOVERNING_LABEL` line of an assessment Card ``header`` was stamped with? A
+    Card without that line is an original one, which stated none (``required``: ``records`` come from a newer record,
+    whose Card has one)."""
+    lines = header_lines(header, GOVERNING_LABEL)
+    return not lines and not required or lines == [f"{GOVERNING_LABEL} `{sealed_digest(records)}`"]
+
+
+def scope_agrees(header: str, workstream: Optional[str], unit: Optional[str]) -> bool:
+    """Does a Card ``header`` name no identity twice and no other Workstream or Unit than the ones it is read for
+    (``workstream`` ``None``: unknown)? A Card from before a stamp names none, which contradicts nothing."""
+    named = {name.lower(): rest.strip() for name, rest in _IDENTITY_LINE_RE.findall(header)}
+    return one_identity(header) and all(named.get(name) in (None, f"`{want}`") for name, want in (
+        ("workstream", workstream), ("unit", unit)) if name == "unit" or want is not None)
+
+
+def retries(count: Any) -> str:
+    """``1 Retry``, any other number ``Retries``."""
+    return f"{count} {'Retry' if count == 1 else 'Retries'}"
+
+
+# --- The proof an assessment Card's episode and completed result rest on ------------------------------------------
+
+
+# The contract of an assessment opened with a complete creation record, whose trusted completion is recorded too.
+ASSESSMENT_CONTRACT = 2
+COMPLETE_ASSESSMENT = "complete_assessment"  # the Decision Trail transition binding one completed run to its result
+# What only that contract's creation record states: any one left tells a damaged new record from an original one.
+CREATION_TERMS: tuple[str, ...] = ("contract", "trigger", "governing", "mandatory", "target")
+
+
+def sealed_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def target_terms(scope: Optional[ChangeScope]) -> Optional[list[Optional[str]]]:
+    """The registered target an episode is opened for, as its creation record keeps it: Repository, forge and host
+    with any port."""
+    return None if scope is None else [scope.repo.casefold(), scope.forge, scope.host]
+
+
+def completions_of(card_id: str, rows: Sequence[Any]) -> list[Mapping[str, Any]]:
+    """The `COMPLETE_ASSESSMENT` rows of assessment Card ``card_id`` among the Trail ``rows``."""
+    return [r for r in rows if isinstance(r, Mapping) and r.get("decision") == COMPLETE_ASSESSMENT
+            and str(r.get("card_id")) == card_id]
+
+
+def completion_terms(card_id: str, run_id: Any, result_sha256: Any, creation: Sequence[Mapping[str, Any]]
+                     ) -> dict[str, Any]:
+    """What the trusted completion of run ``run_id`` of assessment Card ``card_id`` binds, sealed: that run, the digest
+    of its exact result and the digest of the Card's own ``creation`` rows (its episode: scope, Build, trigger, counts,
+    governing runs, mandatory ids and registered target). Digests only: no report text."""
+    terms = {"contract": ASSESSMENT_CONTRACT, "assessment_run_id": run_id, "result_sha256": result_sha256,
+             "creation_sha256": sealed_digest([[r.get("repo_slug"), r.get("evidence")] for r in creation])}
+    return {**terms, "completion_sha256": sealed_digest([card_id, terms])}
+
+
+def completion_problem(card_id: str, run_id: Any, result_sha256: Any, creation: Sequence[Mapping[str, Any]],
+                       rows: Sequence[Any]) -> str:
+    """Why the result ``result_sha256`` of run ``run_id`` is not the one that run was recorded to complete with
+    (``""``: it is). Neither a missing nor a contradicting record is ever rebuilt from what the Card holds now; an
+    intact record of another run says nothing about this one."""
+    stated: list[Mapping[str, Any]] = [r["evidence"] if isinstance(r.get("evidence"), Mapping) else {} for r in completions_of(card_id, rows)]
+    mine = [e for e in stated if type(e.get("assessment_run_id")) is not int or e["assessment_run_id"] == run_id]
+    if not mine:
+        return f"the completion of run {run_id} of assessment Card {card_id} was never recorded, or that record is lost"
+    want = completion_terms(card_id, run_id, result_sha256, creation)
+    return "" if all(e == want for e in mine) else \
+        f"run {run_id} of assessment Card {card_id} no longer holds the result and episode recorded when it completed"
 
 
 _COUNTS_LABEL = "- Retry assessment:"
@@ -362,3 +456,71 @@ def stop_counts(header: str, records: Sequence[Mapping[str, Any]] = ()) -> tuple
     can be edited, only ever contradicts them: it is never the source, and today's settings never fill in."""
     recorded = _recorded_counts(records)
     return recorded[0] if recorded and counts_agree(header, records) else (None, None)
+
+
+# --- The Builds charged to an owner decision ----------------------------------------------------------------------
+
+
+SPAWN_BUILD = "spawn_build"  # the Decision Trail transition recording each Build Card and the decision it spends
+_CHARGE_LABEL = "- Retry decision:"
+
+
+class Charged(NamedTuple):
+    """One Build Card as its charge is read: its id, trusted header, the one decision that header is stamped with and
+    whether it completed without any recorded run."""
+
+    id: str
+    header: str
+    stamp: Optional[str]
+    runs_lost: bool = False
+
+
+def _spawned_builds(rows: Sequence[Any], repo_slug: Any, unit: Optional[str]) -> list[tuple[str, Any]]:
+    """``(Build Card id, the decision its creation record charged)`` of each of this Unit's `SPAWN_BUILD` ``rows``."""
+    found = [r for r in rows if isinstance(r, Mapping) and r.get("decision") == SPAWN_BUILD
+             and r.get("repo_slug") == repo_slug and isinstance(r.get("evidence"), Mapping)]
+    return [(str(r.get("card_id")), r["evidence"].get("retry_decision_id")) for r in found
+            if r["evidence"].get("unit") == unit]
+
+
+def charge_problem(builds: Sequence[Charged], rows: Sequence[Any], known: Collection[str], governing: Optional[str], *,
+                   repo_slug: Any, unit: Optional[str]) -> str:
+    """Why the Builds charged to the ``governing`` decision cannot be counted (``""``: they can): a Build's
+    ``- Retry decision:`` stamp is lost, repeated or not the decision its append-only creation record charged, such a
+    Build is gone, or the newest one is stamped with a decision not ``known`` any more. A Build that concerns only
+    older decisions is no veto."""
+    charged = dict[str, set[str]]()
+    for cid, decision in _spawned_builds(rows, repo_slug, unit):
+        if decision:
+            charged.setdefault(cid, set()).add(str(decision))
+    for b in builds:
+        named, lines = charged.pop(b.id, set()), header_lines(b.header, _CHARGE_LABEL)
+        whole = len(lines) == (b.stamp is not None) and named <= {b.stamp}
+        concerns = b is builds[-1] or not named and b.stamp is None or governing in {b.stamp, *named}
+        if not whole and concerns:
+            return f"which decision Build {b.id} was created under cannot be read"
+    gone = [cid for cid, named in charged.items() if governing in named]
+    if gone:
+        return f"Build {gone[0]}, created under decision {governing}, is gone"
+    last = builds[-1].stamp if builds else None
+    return f"decision {last}, which the newest Build was created under, cannot be read" \
+        if last is not None and last not in known else ""
+
+
+def interval_problem(builds: Sequence[Charged], rows: Sequence[Any], governing: str, *, assessed: Any, opened: str,
+                     repo_slug: Any, unit: Optional[str]) -> str:
+    """Why the Builds since the ``governing`` decision's assessment cannot be counted (``""``: they can). That
+    assessment (Card ``opened``) held every repair of Build ``assessed`` until the decision, so each later Build was
+    created under it: one that does not say so, that lost its runs or that ``rows`` record but the board lost is an
+    unexplained gap, never ordinary work, whatever is left of the record that charged it."""
+    ids = [b.id for b in builds]
+    if str(assessed) not in ids:
+        return f"Build {assessed}, which the assessment of decision {governing} was opened on, is gone"
+    for b in builds[ids.index(str(assessed)) + 1:]:
+        if b.stamp != governing:
+            return f"which decision Build {b.id} was created under cannot be read"
+        if b.runs_lost:
+            return f"the runs of Build {b.id}, created under decision {governing}, are gone"
+    since = next((n for n, r in enumerate(rows) if isinstance(r, Mapping) and str(r.get("card_id")) == opened), len(rows))
+    gone = [cid for cid, _ in _spawned_builds(rows[since:], repo_slug, unit) if cid not in ids]
+    return f"Build {gone[0]}, created after the assessment of decision {governing}, is gone" if gone else ""

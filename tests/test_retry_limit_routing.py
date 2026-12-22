@@ -87,6 +87,21 @@ def _handoff_directive(card_id: str) -> Optional[dict[str, Any]]:
         return agent_tools.completion_directive(None, "kanban_complete", {"summary": "amended"})
 
 
+def _earlier_episode_decision(aid: str) -> str:
+    """A bound ``complete_fix`` decision on an earlier assessment Card of ``u1`` (a copy of ``aid``'s scope and
+    inventory, created before it): the governing decision, never an answer to ``aid``'s episode. Its id."""
+    from factonio import trail
+
+    old = {**card("t_as0", "build", 50), "title": "[assess] Retry limit: u1",
+           "skills": json.dumps([ra.ASSESS_SKILL]), "body": _cards()[aid]["body"].replace(ra.TRIGGER_STAMP + "\n", "")}
+    _seed([old], {"t_as0": [run(**_full_fix(aid), **DIAGNOSIS)]})  # an ordinary limit's, from before pins
+    row = trail.log_decision(ra.RETRY_LIMIT_DECISION, workstream=WS, repo_slug="acme-svc", phase="build",
+                             card_id="t_as0", actor="human", why="earlier", result="recorded",
+                             evidence={"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": "t_as0",
+                                       "choice": "complete_fix"})
+    return str(row["id"])
+
+
 class TestAmendmentSpawning(unittest.TestCase):
     def setUp(self) -> None:
         stack = contextlib.ExitStack()
@@ -512,7 +527,7 @@ class TestUnknownEpisodeEvidence(unittest.TestCase):
             with self.subTest(lane=lane, local=prs[0] is None), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
                 aid = self._pending(tools, lane, prs, True)[0]["assessment_task_id"]
-                stale = trl._earlier_episode_decision(aid)  # governs, but answers another Card
+                stale = _earlier_episode_decision(aid)  # governs, but answers another Card
                 with key_read_fails():
                     _held(self, _spawn(tools), "cannot be read")
                 held = _spawn(tools)["retry_limit"]
@@ -794,7 +809,7 @@ class TestEarlyAssessmentFlow(unittest.TestCase):
             [item_] = api.inbox()
             brief = item_["intervention"]
             self.assertEqual(brief["headline"], rl.REPEAT_HEADLINE)
-            self.assertEqual(brief["why"], "Round 2 was rejected after 1 Retries; a repeated blocking defect stopped "
+            self.assertEqual(brief["why"], "Round 2 was rejected after 1 Retry; a repeated blocking defect stopped "
                                            "the next repair before the Retry limit of 3 Retries.")
 
 
@@ -841,7 +856,7 @@ class TestEarlyAssessmentFlow(unittest.TestCase):
                 self.assertEqual((capped["assessment_task_id"], capped["trigger"], capped["awaiting"]),
                                  (aid, ra.REPEATED_DEFECT, "owner_decision"))
                 update_repo(REPO, max_retries=3)
-                stale = trl._earlier_episode_decision(aid)  # governs, and would allow a Build, but answers another Card
+                stale = _earlier_episode_decision(aid)  # governs, and would allow a Build, but answers another Card
                 held = _spawn(tools)
                 self.assertEqual((held["retry_limit"]["awaiting"], held["retry_limit"]["decision_id"]),
                                  ("owner_decision", stale))

@@ -40,21 +40,23 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import (
-    AMENDMENT_REASONS, ASSESS_PHASE, RETRY_OUTCOMES as OUTCOMES, contains_holdout_reference, names_any,
+    AMENDMENT_REASONS, ASSESS_PHASE, RETRY_OUTCOMES as OUTCOMES, WITHHELD_BARRIER, barrier_text, names_any,
 )
-from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
+from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING
 from .panel import (
     check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
 )
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from . import rounds
-from .rounds import GOVERNING_LABEL, board_order, completed_round
+from .review_correction import (
+    FIX_INVENTORY_HEADING as FIX_INVENTORY_HEADING, owner_line, render_fix_inventory as render_fix_inventory, shown_line,
+    unsafe_term_failures,
+)
+from .rounds import GOVERNING_LABEL, board_order, completed_round, sealed_digest
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
@@ -68,7 +70,6 @@ OWNER_DIRECTED_MODES: tuple[str, ...] = ("quick",)
 EFFECTS: tuple[str, ...] = ("one_build", "directed_build", "amendment", "none")
 AWAITING: tuple[str, ...] = ("verify", "assessment", "owner_decision", "amendment", "none")
 INVENTORY_FIELDS: tuple[str, ...] = ("location", "violation", "fix")
-FIX_INVENTORY_HEADING = "## Fix Inventory"
 OWNER_DIRECTION_HEADING = "## Owner Direction"
 _DECISION_ID = r"d_[0-9a-f]{12}"
 _RETRY_DECISION_RE = re.compile(rf"^- Retry decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
@@ -160,6 +161,7 @@ def decision_schema(ev: Mapping[str, Any]) -> Optional[int]:
 def decision_terms(row: Mapping[str, Any]) -> dict[str, Any]:
     ev = row["evidence"] if isinstance(row.get("evidence"), Mapping) else {}
     return {"id": str(row["id"]), "choice": ev.get("choice"), "why": row.get("why") or "", "effect": ev.get("effect"),
+            "mode": ev.get("mode"), "why_source": ev.get("why_source"),
             "assessment_card_id": str(ev.get("assessment_card_id") or row.get("card_id"))}
 
 
@@ -193,7 +195,7 @@ def result_digest(metadata: Any, body: Any) -> str:
     and diagnosis with the ids that inventory owes. Any change to one of them is another result."""
     meta = metadata if isinstance(metadata, Mapping) else {}
     terms = [{k: meta.get(k) for k in _RESULT_FIELDS}, ledger_open_code_ids(body), requires_diagnosis(body)]
-    return hashlib.sha256(json.dumps(terms, sort_keys=True).encode("utf-8")).hexdigest()
+    return sealed_digest(terms)
 
 
 def decided_result(ev: Mapping[str, Any], runs: Any) -> dict[str, Any]:
@@ -215,7 +217,7 @@ def approval_digest(row: Mapping[str, Any]) -> str:
     """The sha256 of everything a `DECISION_SCHEMA` row states: scope, Card, owner, why and evidence (but itself)."""
     ev = {k: v for k, v in row["evidence"].items() if k != "approval_sha256"}
     terms = [ev, *(row.get(k) for k in ("decision", "repo_slug", "card_id", "actor", "why"))]
-    return hashlib.sha256(json.dumps(terms, sort_keys=True).encode("utf-8")).hexdigest()
+    return sealed_digest(terms)
 
 
 def _pin_failures(ev: Mapping[str, Any], result: Mapping[str, Any], body: Any) -> list[str]:
@@ -299,7 +301,7 @@ def decision_why(mode: Any, choice: str, typed: Optional[str], result: Mapping[s
     recommendation = result.get("recommendation")
     if not isinstance(recommendation, str) or not recommendation.strip():
         raise ValueError(f"assessment Card {card_id} holds no recommendation to record as the why")
-    return WITHHELD_BARRIER if hidden is None or names_any(recommendation, hidden) else recommendation.strip()
+    return WITHHELD_BARRIER if hidden is None or names_any(recommendation, hidden) else barrier_text(recommendation.strip())
 
 
 # --- Allowance ---------------------------------------------------------------------------------------------------
@@ -505,22 +507,6 @@ def retry_choice_failures(metadata: Any, open_code_ids: Sequence[str], choice: s
 # --- Rendering ---------------------------------------------------------------------------------------------------
 
 
-def _shown(value: Any, hidden: Optional[Collection[str]] = ()) -> str:
-    """One holdout-scrubbed line: newlines folded to spaces; text naming holdout or a ``hidden`` name
-    (`recurrence.report_names`; ``None``: the names could not be read) withheld."""
-    text = " ".join(str(value).split())
-    return WITHHELD_BARRIER if hidden is None or contains_holdout_reference(text) or names_any(text, hidden) else text
-
-
-def render_fix_inventory(inventory: Sequence[Mapping[str, Any]], why: str, hidden: Optional[Collection[str]] = ()) -> str:
-    """The ``## Fix Inventory`` of the one Build Card a ``complete_fix`` decision allows."""
-    items = [f"- `{', '.join(_shown(i, hidden) for i in item['finding_ids'])}` at {_shown(item['location'], hidden)}: "
-             f"{_shown(item['violation'], hidden)}\n  - fix: {_shown(item['fix'], hidden)}" for item in inventory]
-    return (f"\n{FIX_INVENTORY_HEADING}\n"
-            "The owner chose `complete_fix` after the Retry assessment. Fix every item below in this Change.\n"
-            f"Owner's why: {_shown(why, hidden)}\n\n" + ("\n".join(items) or "none") + "\n")
-
-
 def _opened(decision: Mapping[str, Any]) -> str:
     return "after a repeated defect, before the Retry limit" if decision.get("trigger") == REPEATED_DEFECT \
         else "at the Retry limit"
@@ -535,8 +521,8 @@ def render_owner_direction(decision: Mapping[str, Any], recommendation: Any, hid
             f"The owner chose `{decision['choice']}` (decision `{decision['id']}`) {_opened(decision)}. This Workstream "
             "has no Specification amendment: the owner's direction below binds this Build and wins over the "
             "assessment's recommendation wherever they differ.\n"
-            f"Owner's direction: {_shown(decision['why'], hidden)}\n"
-            f"Assessment recommendation (context only): {_shown(rec, hidden)}\n")
+            f"Owner's direction: {owner_line(decision['why'], hidden)}\n"
+            f"Assessment recommendation (context only): {shown_line(rec, hidden)}\n")
 
 
 def _choices_rule(mode: Any) -> str:
@@ -554,10 +540,10 @@ def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[
     ``max_retries``, ``spec_path``, ``diff_command`` and optionally the Workstream's ``mode``; ``builds`` every previous
     Build Card ``(id, title)``. ``repeated`` stamps an early assessment of a repeated defect (`TRIGGER_STAMP`), whose
     ``ledger`` ends with its ``## Recurring Defect`` section. ``governing`` are the runs its creation record lists
-    (`evidence_digest`).
+    (`rounds.opened_on`).
     """
     h = header
-    previous = "".join(f"- Previous Build Card: `{cid}` ({_shown(title)})\n" for cid, title in builds)
+    previous = "".join(f"- Previous Build Card: `{cid}` ({owner_line(title)})\n" for cid, title in builds)
     reached = ("A repeated blocking defect stopped the Unit's next repair before its Retry limit (`## Recurring "
                "Defect` below)." if repeated else "The Unit reached its Retry limit.")
     return (
@@ -566,7 +552,7 @@ def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[
         f"- Workstream: `{h['workstream']}`\n"
         f"{h['unit_line']}"
         f"{TRIGGER_STAMP + chr(10) if repeated else ''}"
-        f"{'' if governing is None else f'{GOVERNING_LABEL} `{evidence_digest(governing)}`' + chr(10)}"
+        f"{'' if governing is None else f'{GOVERNING_LABEL} `{sealed_digest(governing)}`' + chr(10)}"
         f"- Retry assessment: retries {h['retries_used']} of {h['max_retries']}\n"
         f"- Specification: `{h['spec_path']}`\n"
         f"- Cumulative diff of the newest Change: `{h['diff_command']}`\n"
@@ -595,19 +581,6 @@ _TRIGGER_LABEL = "- Assessment trigger:"
 TRIGGER_STAMP = f"{_TRIGGER_LABEL} `{REPEATED_DEFECT}`"
 REPEATED_TITLE = "[assess] Repeated defect:"  # how an early assessment Card's title starts
 WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
-
-
-def evidence_digest(records: Any) -> str:
-    """The sha256 of the governing runs an episode was opened on, as its Card's `GOVERNING_LABEL` line states it: a
-    shortened or lost record of them is told from the original."""
-    return hashlib.sha256(json.dumps(records, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def opened_on(body: Any, records: Any, *, required: bool = False) -> bool:
-    """Are ``records`` the governing runs the Card's `GOVERNING_LABEL` line was stamped with? A Card without that line
-    is an original one, which stated none (``required``: ``records`` come from a newer record, whose Card has one)."""
-    lines = rounds.header_lines(card_header_block(body), GOVERNING_LABEL)
-    return not lines and not required or lines == [f"{GOVERNING_LABEL} `{evidence_digest(records)}`"]
 
 
 def one_stamp(pattern: re.Pattern[str], body: Any) -> Optional[str]:
@@ -664,10 +637,31 @@ def _stamped_trigger(body: Any) -> Optional[str]:
     return RETRY_LIMIT if not lines else REPEATED_DEFECT if lines == [TRIGGER_STAMP] else None
 
 
-def _recorded_trigger(row: Mapping[str, Any], body: Any, repo_slug: Optional[str]) -> Optional[str]:
-    """The original trigger a `SPAWN_ASSESSMENT` ``row`` records; ``None`` when its evidence cannot be read or names
-    another Repository, Workstream, Unit or Build than its own key and the Card's header. A record from before early
-    assessments states no trigger (`RETRY_LIMIT`); one listing ``repeats`` was opened by a repeated defect."""
+def newer_contract(card: Mapping[str, Any], rows: Sequence[Any]) -> bool:
+    """Was assessment ``card`` opened under the contract that records its whole creation and its completion
+    (`rounds.ASSESSMENT_CONTRACT`)? Any trace of it left on the Card, in its creation records or its completion records
+    among the Trail ``rows`` says so: losing the others damages a newer Card and never makes it an original one."""
+    header, cid = card_header_block(card.get("body")), str(card.get("id"))
+    stated = [r["evidence"] for r in own_records(cid, rows) if isinstance(r.get("evidence"), Mapping)]
+    return rounds.governed(header) or bool(rounds.header_lines(header, _TRIGGER_LABEL)) \
+        or str(card.get("title") or "").startswith(REPEATED_TITLE) \
+        or any(key in e for e in stated for key in (*rounds.CREATION_TERMS, "repeats")) \
+        or bool(rounds.completions_of(cid, rows))
+
+
+def assessment_problem(card: Mapping[str, Any], run_id: Any, result_sha256: Any, rows: Sequence[Any]) -> str:
+    """`rounds.completion_problem` of run ``run_id`` of a `newer_contract` assessment ``card`` against the Trail
+    ``rows``; an original one, whose completion nothing recorded, stands on its own run (``""``)."""
+    cid = str(card.get("id"))
+    return rounds.completion_problem(cid, run_id, result_sha256, own_records(cid, rows), rows) \
+        if newer_contract(card, rows) else ""
+
+
+def _recorded_trigger(row: Mapping[str, Any], body: Any, repo_slug: Optional[str], newer: bool) -> Optional[str]:
+    """The original trigger a `SPAWN_ASSESSMENT` ``row`` records; ``None`` when its evidence cannot be read, names
+    another Repository, Workstream, Unit or Build than its own key and the Card's header or, on a `newer_contract` Card,
+    lacks one of the terms that contract always recorded. A record from before early assessments states no trigger
+    (`RETRY_LIMIT`)."""
     evidence = row.get("evidence")
     if not isinstance(evidence, Mapping) or row.get("repo_slug") != repo_slug:
         return None
@@ -675,12 +669,13 @@ def _recorded_trigger(row: Mapping[str, Any], body: Any, repo_slug: Optional[str
     if evidence.get("unit") != unit or evidence.get("idempotency_key") != assessment_idempotency_key(
             str(workstream), unit, str(evidence.get("newest_build_id"))):
         return None
-    if "trigger" in evidence and not opened_on(body, evidence.get("governing"), required=True):
-        return None  # the runs it records are not the ones its Card was created with
-    if "trigger" in evidence and evidence.get("mandatory", []) != ledger_open_code_ids(body):
-        return None  # the findings its inventory owes are lost or changed: unknown, never none
-    trigger = evidence.get("trigger", RETRY_LIMIT)
-    return None if "repeats" in evidence and trigger != REPEATED_DEFECT else trigger
+    if not newer:
+        return RETRY_LIMIT
+    if any(key not in evidence for key in rounds.CREATION_TERMS) or evidence["contract"] != rounds.ASSESSMENT_CONTRACT:
+        return None  # part of what it was opened on is lost: unknown, never an original record
+    if not rounds.opened_on(card_header_block(body), evidence["governing"], required=True) or evidence["mandatory"] != ledger_open_code_ids(body):
+        return None  # not the runs its Card was created with, or not the findings its inventory owes
+    return evidence["trigger"] if evidence["trigger"] == (REPEATED_DEFECT if evidence.get("repeats") else RETRY_LIMIT) else None
 
 
 def creation_agrees(card: Mapping[str, Any], spawns: Sequence[Any], *, repo_slug: Optional[str],
@@ -689,18 +684,16 @@ def creation_agrees(card: Mapping[str, Any], spawns: Sequence[Any], *, repo_slug
     Workstream's `SPAWN_ASSESSMENT` rows) state the same scope, Build and trigger, and, given the ``key`` the Card
     holds, that key? ``False``: which episode it answers is unknown, so it is neither a repeated-defect nor an ordinary
     assessment. A Card from before governing evidence was recorded stands on its own header without a record, unless
-    its title names a repeated defect or its key was recorded for another Card. An early or `rounds.governed`
-    one always had it: what it was opened on is lost, and today's evidence never replaces that. A header that names an
+    its key was recorded for another Card. A `newer_contract` one always had it: what it was opened on is lost, and
+    today's evidence never replaces that. A header that names an
     identity twice agrees with nothing."""
     body, cid, stamped = card.get("body"), str(card.get("id")), _stamped_trigger(card.get("body"))
-    own = own_records(cid, spawns)
+    own, newer = own_records(cid, spawns), newer_contract(card, spawns)
     if stamped is None or not rounds.one_identity(card_header_block(body)):
         return False
     if not own:
-        lost = stamped == REPEATED_DEFECT or rounds.governed(card_header_block(body)) \
-            or str(card.get("title") or "").startswith(REPEATED_TITLE)
-        return not lost and not (key and recorded_assessments(spawns, key))
-    return all(_recorded_trigger(r, body, repo_slug) == stamped and key in (None, r["evidence"]["idempotency_key"])
+        return not newer and not (key and recorded_assessments(spawns, key))
+    return all(_recorded_trigger(r, body, repo_slug, newer) == stamped and key in (None, r["evidence"]["idempotency_key"])
                for r in own)
 
 
@@ -754,11 +747,14 @@ def recurrence_handoff_failures(metadata: Any) -> list[str]:
 def assessment_result_failures(metadata: Any, body: Any, choice: Optional[str] = None) -> list[str]:
     """Why an assessment Card (``body``: its stamped contract) holds no usable result in ``metadata``, or none that
     backs the owner's ``choice`` (``[]``: it does): its outcome (`assessment_handoff_failures` or, given ``choice``,
-    `retry_choice_failures`) and, on a repeated-defect Card, its diagnosis. One check for the handoff, every read,
+    `retry_choice_failures`), on a `rounds.governed` Card no unsafe reference in the repair it proposes
+    (`unsafe_term_failures`) and, on a repeated-defect Card, its diagnosis. One check for the handoff, every read,
     the owner's decision and each later use of that decision."""
-    ids = ledger_open_code_ids(body)
+    ids, header = ledger_open_code_ids(body), card_header_block(body)
     out = retry_choice_failures(metadata, ids, choice) if choice is not None else assessment_handoff_failures(metadata,
                                                                                                              ids)
+    if isinstance(metadata, Mapping) and (rounds.governed(header) or requires_diagnosis(body)):
+        out += unsafe_term_failures(metadata)
     return out + (recurrence_handoff_failures(metadata) if requires_diagnosis(body) else [])
 
 
@@ -877,8 +873,7 @@ def promise_digest(spec_text: str) -> Optional[str]:
     goals = _promise_section(lines, headings, GOALS_TITLE)
     if not goals:
         return None
-    payload = json.dumps([goals, _promise_section(lines, headings, NON_GOALS_TITLE)])
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return sealed_digest([goals, _promise_section(lines, headings, NON_GOALS_TITLE)])
 
 
 def promise_approval_failures(card: Optional[Mapping[str, Any]], *, repo_full: str, workstream: str,
@@ -958,14 +953,15 @@ def _decision_section(decision: Optional[Mapping[str, Any]], assessment: Mapping
                       hidden: Optional[Collection[str]]) -> str:
     if decision is None:
         return "## Owner Decision\nnone: a `scenario_fix` amendment answers the open non-code findings below.\n\n"
+    why = (shown_line if decision.get("why_source") == "assessment" else owner_line)(decision.get("why") or "", hidden)
     return ("## Owner Decision\n"
             f"- Choice: `{decision['choice']}` (decision `{decision['id']}`)\n"
-            f"- Owner's why: {_shown(decision.get('why') or '', hidden)}\n- Decided: {_opened(decision)}\n\n"
+            f"- Owner's why: {why}\n- Decided: {_opened(decision)}\n\n"
             "## Retry-limit Assessment\n"
             f"- Assessment Card: `{decision['assessment_card_id']}`\n"
             f"- Outcome: `{_folded(assessment.get('outcome'))}`\n"
-            f"- Why: {_shown(assessment.get('why') or '', hidden)}\n"
-            f"- Recommendation: {_shown(assessment.get('recommendation') or '', hidden)}\n\n")
+            f"- Why: {shown_line(assessment.get('why') or '', hidden)}\n"
+            f"- Recommendation: {shown_line(assessment.get('recommendation') or '', hidden)}\n\n")
 
 
 def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mapping[str, Any]],

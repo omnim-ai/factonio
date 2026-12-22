@@ -409,12 +409,32 @@ def _get_task(task_id: str):
     return task
 
 
+def completed_hook(**kwargs: Any) -> None:
+    """What the plugin does when Hermes reports a Card completed, after the board commit (`kanban_task_completed`); nothing
+    on a revision that registers no such hook."""
+    import factonio
+
+    hooks: list[Any] = []
+    ctx = mock.Mock(register_hook=lambda name, fn: hooks.append((name, fn)))
+    getattr(factonio, "_register_assessment_hooks", lambda _ctx: None)(ctx)
+    for name, hook in hooks:
+        assert name == "kanban_task_completed", name
+        hook(**kwargs)
+
+
 def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
+    """Complete the Card through Hermes, which reports it to the plugin as in a worker (`completed_hook`)."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli import lifecycle
     from hermes_cli.kanban_db_connect import connect_closing
 
     metadata = dict(meta) if verdict is None else {"verdict": verdict, **meta}
-    with connect_closing() as conn:
+
+    def report(event: str, **kwargs: Any) -> list[Any]:
+        if event == "kanban_task_completed":
+            completed_hook(**kwargs)
+        return []
+    with connect_closing() as conn, mock.patch.object(lifecycle, "invoke_hook", report):
         assert kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata), task_id
 
 

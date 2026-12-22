@@ -1393,10 +1393,10 @@ class TestCardExitHooks(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": " /pin/k.db "}), \
                 mock.patch.object(worktree_hooks, "current_board", return_value="default"):
             for board in ("default", None, ""):
-                self.assertEqual(worktree_hooks._resolve_hook_board(board), (None, Path("/pin/k.db")))
-            self.assertEqual(worktree_hooks._resolve_hook_board("other"), ("other", None))
+                self.assertEqual(worktree_hooks.resolve_hook_board(board), (None, Path("/pin/k.db")))
+            self.assertEqual(worktree_hooks.resolve_hook_board("other"), ("other", None))
         with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": " "}):
-            self.assertEqual(worktree_hooks._resolve_hook_board("default"), ("default", None))
+            self.assertEqual(worktree_hooks.resolve_hook_board("default"), ("default", None))
 
     def test_real_cli_completion_honors_pinned_kanban_db_and_workspaces_root(self) -> None:
         with _pinned_cli() as (fx, run):

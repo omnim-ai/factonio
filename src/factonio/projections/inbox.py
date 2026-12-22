@@ -19,6 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..metrics.workstream_summary import dissent_lead, verdict_tone
+from ..verification.rounds import retries
 from . import actions, interventions, retry_limit, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
@@ -187,12 +188,11 @@ def _retry_why(facts: Mapping[str, Any], repeated: bool) -> str:
     settings), then the live budget when it has changed since."""
     used, limit = facts.get("stop_counts") or (None, None)
     why = f"Round {facts['round']} was rejected" if facts["round"] else "The newest round was rejected"
-    after = f"{used} Retries" if used is not None else "an unrecorded number of Retries"
-    cap = f"{limit} Retries" if limit is not None else "an unrecorded number of Retries"
+    after, cap = (retries(n) if n is not None else "an unrecorded number of Retries" for n in (used, limit))
     budget = f"the Retry limit is {cap}" if not repeated else \
         f"a repeated blocking defect stopped the next repair before the Retry limit of {cap}"
     now = "" if (used, limit) == (facts["used"], facts["limit"]) else \
-        f" Now {facts['used']} of {facts['limit']} Retries are used."
+        f" Now {facts['used']} of {retries(facts['limit'])} {'is' if facts['limit'] == 1 else 'are'} used."
     return f"{why} after {after}; {budget}.{now}"
 
 

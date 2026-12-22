@@ -21,6 +21,7 @@ from ..metrics.scenario_names import restricted_scenario_names
 from ..verification.panel import classify_phase_from_card
 from ..verification.recurrence import SPAWN_BUILD
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT
+from ..verification.rounds import COMPLETE_ASSESSMENT
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
@@ -59,13 +60,13 @@ def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict
 
 
 
-_RETRY_ROWS = (RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, *MECHANICAL_VERIFY_DECISIONS)
+_RETRY_ROWS = (RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, COMPLETE_ASSESSMENT, *MECHANICAL_VERIFY_DECISIONS)
 
 
 def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str], assessed: Mapping[str, str]
                  ) -> Optional[dict[str, list[dict[str, Any]]]]:
-    """Each workstream's `retry_limit_decision`, assessment spawn and Mechanical Verification rows, and the spawn of each
-    Build charged to a decision, in Decision Trail append order (what `guard_retry_limit` reads: also a decision on one
+    """Each workstream's `retry_limit_decision`, assessment spawn and completion and Mechanical Verification rows, and the
+    spawn of each Build charged to a decision or (once it had an assessment) of every Build, in Decision Trail append order (what `guard_retry_limit` reads: also a decision on one
     of the ``assessed`` Cards, Card id -> workstream, that states another workstream); ``None`` when a `trail.db` exists
     but could not be opened (unknown, never empty)."""
     if conn is None or not has_table(conn, "decisions"):
@@ -73,8 +74,9 @@ def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str], asses
     col = trail.workstream_column(conn, "decisions")
     found = chunked_in_query(conn, f"SELECT *, rowid AS position FROM decisions WHERE {col} IN ({{placeholders}}) AND "
                              f"(decision IN ({', '.join('?' for _ in _RETRY_ROWS)}) OR decision = ? AND "
-                             "instr(evidence_json, '\"retry_decision_id\"')) ORDER BY rowid", list(names),
-                             suffix_params=(*_RETRY_ROWS, SPAWN_BUILD))
+                             f"(instr(evidence_json, '\"retry_decision_id\"') OR {col} IN (SELECT {col} FROM decisions "
+                             "WHERE decision = ?))) ORDER BY rowid", list(names),
+                             suffix_params=(*_RETRY_ROWS, SPAWN_BUILD, SPAWN_ASSESSMENT))
     known = {r["position"] for r in found}
     found += [r for r in chunked_in_query(conn, "SELECT *, rowid AS position FROM decisions WHERE card_id IN "
                                           "({placeholders}) AND decision = ?", list(assessed),
@@ -103,14 +105,6 @@ def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> t
         elif phase == ASSESS_PHASE:
             assessed[str(row[4])] = str(row[0])
     return out, assessed
-
-
-def _serve(card_id: str, run_id: int, digest: str) -> bool:
-    """`trail.serve_result`; a store that cannot record what is served serves no choice, and the read still answers."""
-    try:
-        return trail.serve_result(card_id, run_id, digest)
-    except (sqlite3.Error, OSError):
-        return False
 
 
 RetryRepo = tuple[Optional[dict[str, Any]], Optional[int], Optional[str]]  # registry entry, max_retries, mode
@@ -160,7 +154,6 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
             receipts=[r for r in rows[name] if r["decision"] in MECHANICAL_VERIFY_DECISIONS],
-            spawns=[r for r in rows[name] if r["decision"] in (SPAWN_ASSESSMENT, SPAWN_BUILD)],
-            mode=repos.get(name, _NO_REPO)[2], restricted=restricted_scenario_names(name),
-            serve=_serve)
+            spawns=[r for r in rows[name] if r["decision"] in (SPAWN_ASSESSMENT, SPAWN_BUILD, COMPLETE_ASSESSMENT)],
+            mode=repos.get(name, _NO_REPO)[2], restricted=restricted_scenario_names(name))
     return out

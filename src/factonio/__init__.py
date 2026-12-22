@@ -20,7 +20,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     # Everything `register` publishes loads here, so a broken part fails the plugin load. What a callback needs only once
     # it runs (domain packages, adapters) is imported on that first use; a gate that cannot import its rules refuses.
     from .entrypoints.commands import register_cli
-    from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
+    from .config.config import AUX_TASK_SPECS, PLUGIN_ID, WORKER_PROFILE, is_worker_profile
     from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
     from .foundation.host_bindings import (
         ARENA_EVALUATE_LISTENERS,
@@ -288,6 +288,18 @@ def _register_otlp_hooks(ctx: Any) -> None:
     ctx.register_hook("on_kanban_worker_exited", on_otlp_worker_exited)
 
 
+def _register_assessment_hooks(ctx: Any) -> None:
+    """The trusted completion record of a Retry assessment (`orchestrator.assessment_completion`)."""
+    def _on_completed(**kwargs: Any) -> Optional[str]:
+        if kwargs.get("assignee") != WORKER_PROFILE:
+            return None
+        from .orchestrator.assessment_completion import on_task_completed as record_completion
+
+        return record_completion(kwargs)
+
+    ctx.register_hook("kanban_task_completed", _on_completed)
+
+
 def _register_worktree_hooks(ctx: Any) -> None:
     """Card-exit implicit worktree housekeeping (fail-closed; never breaks a Kanban transition)."""
     ctx.register_hook("kanban_task_completed", worktree_hooks.on_task_completed)
@@ -351,7 +363,7 @@ def _register_unsupported_platform(ctx: Any, message: str) -> None:
 
 def register(ctx: Any) -> None:
     """Register Factonio's auxiliary model slots, skills, tools, merge/publish policy gate, CLI, watchdog, summary hooks,
-    live OTLP export hooks, card-exit worktree housekeeping hooks, the worker model-call observer and blueprints."""
+    live OTLP export hooks, the Retry assessment completion record, card-exit worktree housekeeping hooks, the worker model-call observer and blueprints."""
     if UNSUPPORTED_PLATFORM_ERROR is not None:
         _register_unsupported_platform(ctx, UNSUPPORTED_PLATFORM_ERROR)
         return
@@ -367,6 +379,7 @@ def register(ctx: Any) -> None:
     _register_watchdog(ctx)
     _register_summary_hooks(ctx)
     _register_otlp_hooks(ctx)
+    _register_assessment_hooks(ctx)
     _register_worktree_hooks(ctx)
     _register_worker_observation(ctx)
     _register_blueprints(ctx)
