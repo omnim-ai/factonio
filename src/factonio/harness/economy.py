@@ -88,6 +88,7 @@ _TEXT = {
     "execution_unidentified": "it names neither a run nor a receipt",
     "mixed_executions": "its records belong to different runs, heads, contexts or subjects",
     "shared_job": "another execution claims one of its job ids, so it is evidence for neither",
+    "shared_receipt": "another run claims its receipt, so it is evidence for neither",
     "order_conflict": "attempt numbers contradict the run's own order or its times, so neither first nor last is known",
     "receipt_target_unverified": "its receipt does not say which Change it verified",
     "unattributed_failure": "the attempt failed although no listed job did",

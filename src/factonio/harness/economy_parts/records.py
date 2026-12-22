@@ -272,16 +272,21 @@ def _seconds(value: Any) -> Optional[float]:
 
 
 def _detail(raw: Mapping[str, Any], start: Instant) -> dict[str, Optional[float]]:
-    """Known explanatory durations and the batch, never added to a total; ``None`` for one supplied but unusable. The
-    v5 receipt fields are read when present."""
+    """Known explanatory durations and the batch, never added to a total; ``None`` for one supplied but
+    unusable, or stated twice with different values. The v5 receipt fields are read when present."""
     host = raw.get("host")
     aliases = {"slot_wait_ms": raw.get("resource_wait_s"), "execution_ms": raw.get("duration_s"),
                "lock_wait_ms": host.get("lock_wait_s") if isinstance(host, Mapping) else None}
     found = {key: _seconds(value) for key, value in aliases.items() if value is not None}
     queued = instant(raw, "queued_ms", "created_at")
-    if start.ms is not None and queued.ms is not None and queued.utc == start.utc and queued.ms <= start.ms:
-        found["queue_ms"] = start.ms - queued.ms
-    found.update({key: milliseconds(raw[key]) for key in WAIT_KEYS if raw.get(key) is not None})
+    if queued.bad:
+        found["queue_ms"] = None
+    elif start.ms is not None and queued.ms is not None and queued.utc == start.utc and queued.ms <= start.ms:
+        found["queue_ms"] = start.ms - queued.ms  # a job listed again may be created after it started: no queue then
+    for key in WAIT_KEYS:
+        if raw.get(key) is not None:
+            value = milliseconds(raw[key])
+            found[key] = value if found.get(key, value) == value else None
     batch = raw.get("batch")
     if batch is not None:
         found["batch"] = batch if type(batch) is int and batch > 0 else None

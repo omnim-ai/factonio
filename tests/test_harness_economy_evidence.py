@@ -171,6 +171,14 @@ class TestExclusiveEvidence(Refusing):
         self.refused(both(put("baseline.attempts.0.run_id", "run-200"), put(ATTEMPT + "run_attempt", 2)), "shared_execution")
 
 
+    def test_one_receipt_is_no_evidence_for_two_runs(self) -> None:
+        def other(**fields: Any) -> Callable[[Doc], None]:
+            return lambda d: d["proposed"]["attempts"].append({**rerun(), "run_id": "run-9", "run_attempt": 1, **fields})
+        self.refused(other(receipt_id="receipt-run-200-1"), "shared_receipt")
+        self.assertEqual(report(change=other())["protection"], "intact")
+        self.assertEqual(report(change=other(receipt_id="receipt-run-200-1", run_id="run-200", run_attempt=2))["protection"], "intact")
+
+
 class TestRelistedJobs(Refusing):
     """A later attempt that lists a job again neither runs it again nor lends it another context."""
 
@@ -302,6 +310,13 @@ class TestGoverningEvidence(Refusing):
             self.assertIn("conflicting_detail", codes(found))
         agreed = report(change=both(put(LINT + "batch", 1), again()))
         self.assertEqual(agreed["attempts"][-1]["jobs"][0]["batch"], 1)
+        for times, shown in (({"created_at": "soon"}, None), ({"queued_ms": 0, "start_ms": 5, "queue_ms": 9}, None), ({"queue_ms": 9}, 9),
+                             ({"queued_ms": 0, "start_ms": 5, "queue_ms": 5}, 5), ({"queued_ms": 7, "start_ms": 5}, None),
+                             ({"duration_s": 1, "execution_ms": 5}, None)):
+            found = report(change=lambda d, times=times: d["proposed"]["attempts"][0]["jobs"][1].update(times))
+            job = next(j for j in found["attempts"][-1]["jobs"] if j["job"] == "static-checks")
+            self.assertEqual((job.get("queue_ms"), "execution_ms" in job), (shown, False), times)
+            self.assertEqual("detail_unreadable" in codes(found), shown is None and times.get("queued_ms") != 7, times)
         unusable = report(change=both(put(LINT + "queue_ms", -1), again(job={"queue_ms": 5, "batch": "x"})))
         self.assertLessEqual({"detail_unreadable"}, codes(unusable))
         self.assertFalse({"queue_ms", "batch"} & {*unusable["attempts"][-1]["jobs"][0]})

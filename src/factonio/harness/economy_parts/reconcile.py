@@ -244,14 +244,14 @@ def _relisted(peers: Sequence[Attempt]) -> list[Attempt]:
             for attempt, jobs in zip(peers, listed, strict=True)]
 
 
-def _reused_jobs(attempts: Sequence[Attempt]) -> frozenset[str]:
-    """Job ids several distinct executions claim; the attempts of one run may list one again."""
-    seen: dict[str, set[str]] = {}
+def _reused(attempts: Sequence[Attempt]) -> frozenset[tuple[str, str]]:
+    """Job ids and receipts several distinct executions claim; the attempts of one run may name one again."""
+    seen: dict[tuple[str, str], set[str]] = {}
     for attempt in attempts:
         run = attempt.execution.run
-        for uid in attempt.uids:
-            seen.setdefault(uid, set()).add(canonical(["run", run[0]] if run is not None else ["record", attempt.order]))
-    return frozenset(uid for uid, owners in seen.items() if len(owners) > 1)
+        for link in _links([attempt]):
+            seen.setdefault(link, set()).add(canonical(["run", run[0]] if run is not None else ["record", attempt.order]))
+    return frozenset(link for link, owners in seen.items() if len(owners) > 1)
 
 
 class _Clock(NamedTuple):
@@ -314,12 +314,13 @@ def _reconciled(attempts: Sequence[Attempt]) -> tuple[Attempt, ...]:
         settled += _relisted(sorted(peers, key=lambda a: a.execution.run or ("", 0)))
     runs = _by_run((a for a in settled if _FOREIGN not in a.reasons), lambda run: run[0])
     sound = [a for a in settled if not {"mixed_executions", _FOREIGN} & {*a.reasons}]
-    reused, conflicts = _reused_jobs(sound), {run: _run_conflicts(peers) for run, peers in runs.items()}
+    reused, conflicts = _reused(sound), {run: _run_conflicts(peers) for run, peers in runs.items()}
     swapped = {scope for scope in SCOPES if disordered(a for a in sound if a.scope == scope and not a.history)}
     out = []
     for a in settled:
         run = a.execution.run[0] if a.execution.run is not None else ""
-        checks = ((reused & a.uids, "shared_job"), (a.scope in swapped and not a.history, "order_conflict"))
+        shared = {kind for kind, _ in reused & _links([a])}
+        checks = (("job" in shared, "shared_job"), ("receipt" in shared, "shared_receipt"), (a.scope in swapped and not a.history, "order_conflict"))
         found = [why for bad, why in checks if bad] if "mixed_executions" not in a.reasons else []
         out.append(a if _FOREIGN in a.reasons else _flagged(a, *conflicts.get(run, []), *found))
     return tuple(sorted(out, key=attempt_order))
