@@ -4,6 +4,7 @@ and only the owner's recorded `retry_limit_decision` lets Builds continue (pure 
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 import itertools
 import json
@@ -22,6 +23,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.verification import findings_ledger as fl, retry_assessment as ra, retry_wake_notice as wn  # noqa: E402
 from factonio.verification import recurrence as rec, review_correction as rc, rounds as vr  # noqa: E402
+from factonio.verification.panel import summarize_unit_retries  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, SHA4, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 
@@ -95,23 +97,22 @@ class TestStampsAndDecisions(unittest.TestCase):
         self.assertEqual(ra.assessment_idempotency_key("ws", None, "t_b2"), "retry-assessment:ws:-:t_b2")
         self.assertEqual(ra.assessment_idempotency_key("ws", "u1", "t_b2"), "retry-assessment:ws:u1:t_b2")
 
-    def test_the_newest_valid_decision_of_the_unit_governs(self):
-        rows = [decision(D1, "complete_fix"), decision(D2, "verification_problem"),
-                decision("d_" + "c" * 12, "complete_fix", unit="other"),
-                {**decision("d_" + "e" * 12, "complete_fix"), "evidence": {"schema": 2, "unit": "u1"}},
-                decision("d_" + "f" * 12, "bogus"), decision("d_" + "9" * 12, "complete_fix", card_id=" ")]
-        self.assertEqual(ra.governing_decision(rows, "u1"),
-                         {"id": D2, "choice": "verification_problem", "assessment_card_id": "t_as", "why": "owner why"})
-        self.assertIsNone(ra.governing_decision(rows, None))
-        self.assertEqual(ra.governing_decision([decision(D1, "spec_conflict", unit=None)], None)["id"], D1)
-        self.assertFalse(ra.valid_retry_decision({**decision(D1, "complete_fix"), "decision": "note"}, "u1"))
+    def test_a_retry_decision_row_needs_its_schema_unit_choice_and_card(self):
+        self.assertTrue(ra.valid_retry_decision(decision(D1, "complete_fix"), "u1"))
+        self.assertTrue(ra.valid_retry_decision(decision(D1, "spec_conflict", unit=None), None))
+        for bad in (decision(D1, "complete_fix", unit="other"), decision(D1, "bogus"),
+                    decision(D1, "complete_fix", card_id=" "), decision(D1, "complete_fix", schema=3),
+                    decision(D1, "complete_fix", schema=True), {**decision(D1, "complete_fix"), "decision": "note"},
+                    {**decision(D1, "complete_fix"), "evidence": {}}):
+            with self.subTest(bad=bad):
+                self.assertFalse(ra.valid_retry_decision(bad, "u1"))
 
 
 class TestRetryAllowance(unittest.TestCase):
     def allowance(self, builds: list[dict[str, Any]], dec: Optional[dict[str, Any]], amended: bool = False,
                   budget: tuple[bool, str] = (False, "Retry budget exhausted"),
                   runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        gov = ra.governing_decision([dec], "u1") if dec else None
+        gov = ra.decision_terms(dec) if dec else None
         return ra.retry_allowance(builds, 2, gov, amended, budget=budget, runs=runs or {})
 
     def test_without_a_decision_the_existing_budget_decides_and_its_refusal_is_the_limit(self):
@@ -139,7 +140,7 @@ class TestRetryAllowance(unittest.TestCase):
                 self.assertEqual((spent["allowed"], spent["limit"]), (False, True))
 
     def test_an_amended_approach_without_a_positive_limit_allows_nothing(self):
-        gov = ra.governing_decision([decision(D1, "different_approach")], "u1")
+        gov = ra.decision_terms(decision(D1, "different_approach"))
         self.assertFalse(ra.retry_allowance([], None, gov, True, budget=(True, ""), runs={})["allowed"])
         self.assertFalse(ra.retry_allowance([], 0, gov, True, budget=(True, ""), runs={})["allowed"])
 
@@ -185,7 +186,7 @@ class TestQuickDirectedCore(unittest.TestCase):
     def allowance(self, builds: list[dict[str, Any]], choice: str, *, mode: Optional[str] = "quick",
                   rejected: bool = False, why: str = "owner why", amended: bool = False,
                   runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        gov = {**ra.governing_decision([decision(D1, choice)], "u1"), "why": why}
+        gov = {**ra.decision_terms(decision(D1, choice)), "why": why}
         return ra.retry_allowance(builds, 1, gov, amended, budget=(False, "spent"), runs=runs or {}, mode=mode,
                                   newest_rejected=rejected)
 
@@ -399,10 +400,10 @@ class TestDecisionBinding(unittest.TestCase):
         self.assertEqual(self.failures(bound_row()), [])
         cases = ((bound_row(repo_slug="other-unrelated"), "Repository 'other-unrelated'"),
                  (bound_row(workstream="other-ws"), "Workstream 'other-ws'"),
-                 (bound_row(unit="u2"), "no schema-1 Retry-limit decision of u1"),
+                 (bound_row(unit="u2"), "no schema-1 or schema-2 Retry-limit decision of u1"),
                  (bound_row(card_id="t_b"), "t_b is no assessment Card"),
                  (bound_row(card_id="t_gone"), "t_gone is no assessment Card"),
-                 ({**bound_row(), "evidence": {**bound_row()["evidence"], "schema": 2}}, "no schema-1"))
+                 ({**bound_row(), "evidence": {**bound_row()["evidence"], "schema": 2}}, "does not record the assessed run"))
         for row, needle in cases:
             with self.subTest(needle=needle):
                 self.assertIn(needle, "; ".join(self.failures(row)))
@@ -414,14 +415,29 @@ class TestDecisionBinding(unittest.TestCase):
         self.assertEqual(self.failures(bound_row(choice="different_approach"), outcome="different_approach",
                                        inventory=[]), [])
 
-    def test_a_mismatched_row_authorizes_nothing_and_an_older_bound_row_still_governs(self):
+    def governing(self, *rows: Any) -> rec.Terms:
         tasks, runs = assessment()
-        mismatched = [bound_row(D2, repo_slug="other-unrelated"), bound_row(D2, workstream="w2"),
-                      bound_row(D2, card_id="t_b")]
-        for bad in mismatched:
+        return rec.governing_terms(rec.RetrySnapshot(
+            repo=BOUND["repo"], workstream="ws", unit="u1", max_retries=2, mode=None, tasks=tasks, runs=runs, keys={},
+            decisions=rows, spawns=()))
+
+    def test_a_foreign_row_never_counts_and_the_newest_of_this_unit_governs(self):
+        for bad in (bound_row(D2, repo_slug="other-unrelated"), bound_row(D2, workstream="w2"),
+                    bound_row(D2, card_id="t_b"), bound_row(D2, unit="u2"), "row"):
             with self.subTest(bad=bad):
-                self.assertIsNone(ra.bound_decision([bad], tasks=tasks, runs=runs, **BOUND))
-                self.assertEqual(ra.bound_decision([bound_row(), bad], tasks=tasks, runs=runs, **BOUND)["id"], D1)
+                self.assertEqual(self.governing(bad), rec.Terms(None))
+                terms = self.governing(bound_row(), bad)
+                self.assertEqual((terms.decision["id"], terms.problem, terms.stale), (D1, "", False))
+        self.assertEqual(self.governing(bound_row(), bound_row(D2)).decision["id"], D2)
+
+    def test_an_identified_decision_with_damaged_proof_is_never_dropped_for_an_older_grant(self):
+        for name, damaged in {"no pins": bound_row(D2, schema=2), "unknown choice": bound_row(D2, "bogus"),
+                              "downgraded": bound_row(D2, assessment_run_id=1), "lost Card": bound_row(D2, card_id="t_x"),
+                              "unknown schema": bound_row(D2, schema=9)}.items():
+            with self.subTest(damaged=name):
+                terms = self.governing(bound_row(), damaged)
+                self.assertEqual(terms.decision["id"], D2)
+                self.assertNotEqual(terms.problem, "")
 
 
 # --- Shells: spawn guard, assessment Card, owner decision -----------------------------------------------------------
@@ -644,8 +660,12 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertEqual(code, 0, out)
             decision_id = json.loads(out)["decision_id"]
             row = _rows("retry_limit_decision")[0]
-            self.assertEqual(row["evidence"], {"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": assess_id,
-                                               "choice": "complete_fix", "retries_used": 1, "max_retries": 1})
+            with contextlib.closing(_db()) as conn:
+                run_id = conn.execute("SELECT max(id) FROM task_runs WHERE task_id = ?", (assess_id,)).fetchone()[0]
+            self.assertEqual(row["evidence"], {
+                "schema": 2, "workstream": WS, "unit": "u1", "assessment_card_id": assess_id, "choice": "complete_fix",
+                "retries_used": 1, "max_retries": 1, "assessment_run_id": run_id, "trigger": "retry_limit",
+                "governing": [], "result_sha256": ra.result_digest(_full_fix(assess_id), _cards()[assess_id]["body"])})
             self.assertEqual((row["actor"], row["why"]), ("cli", "owner says"))
             self.assertIn("decided once", self._decide(assess_id, "verification_problem", "--confirm")[1])
             fixed = _spawn(tools)
@@ -1370,7 +1390,7 @@ class TestAdvisoryOnlyRetry(unittest.TestCase):
     def refused(self, ids: tuple[str, ...] = ("t_c1#1",), builds: Optional[list[dict[str, Any]]] = None, *,
                 passed: bool = True, unfinished: tuple[str, ...] = (), dec: Optional[dict[str, Any]] = None
                 ) -> list[str]:
-        gov = ra.governing_decision([dec], "u1") if dec else None
+        gov = ra.decision_terms(dec) if dec else None
         return ra.advisory_only_retry(list(ids), [build()] if builds is None else builds, round_passed=passed,
                                       unfinished=list(unfinished), decision=gov)
 
@@ -1436,6 +1456,27 @@ def repeat_round(second: dict[str, Any], *, header: Optional[str] = None, lane: 
 
 def links_of(board: tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]) -> list[dict[str, Any]]:
     return rec.recurrence_links(*board, unit="u1", scope=SCOPE)
+
+
+def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Optional[str] = None, keyed: bool = True,
+              decisions: Any = (), max_retries: int = 9, spawns: Any = (), **result: Any) -> rec.RetryAuthority:
+    """`retry_authority` of ``board``'s `u1`; with a ``trigger`` also its done assessment ``t_as`` of the newest Build
+    (``result`` overrides its complete_fix result; not ``keyed``: an older Build's)."""
+    tasks, runs = board
+    if trigger is not None:
+        stamp = ra.TRIGGER_STAMP + "\n" if trigger == ra.REPEATED_DEFECT else ""
+        body = (f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `{WS}`\n- Unit: `u1`\n"
+                f"{stamp}\n## Findings Ledger\n\n{fl.GROUP_OPEN_CODE}\n- `t_v1#1` (lane `code`)\n")
+        meta = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_v1#1")],
+                **DIAGNOSIS, **result}
+        tasks = [*tasks, {"id": "t_as", "status": "done", "title": "[assess] u1", "skills": json.dumps([ra.ASSESS_SKILL]),
+                          "body": body, "created_at": 300}]
+        runs = {**runs, "t_as": [{**run(**meta), "id": 30}]}
+    keys = {"t_as": ra.assessment_idempotency_key(WS, "u1", "t_b2" if keyed else "t_b1")} if trigger else {}
+    entry = summarize_unit_retries(tasks, runs, max_retries=max_retries, implicit_unit=True)["by_unit"].get("u1")
+    return rec.retry_authority(rec.RetrySnapshot(
+        repo=BOUND["repo"], workstream=WS, unit="u1", max_retries=max_retries, mode=None, tasks=tasks, runs=runs,
+        keys=keys, decisions=decisions, spawns=spawns), entry)
 
 
 SENTINEL = "SYNTHETIC_RESTRICTED_NAME"
@@ -1726,27 +1767,28 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
                 runs["t_v2b"] = [{**run(head_sha=SHA2, **second[1]), "id": 14}]
                 links = links_of((tasks, runs))
                 self.assertEqual(len(links), expected)
-                self.assertEqual(ra.early_stop(links, unfinished=[], decision=None, current=None),
-                                 ra.OPEN_EPISODE if expected else None)
+                self.assertEqual(authority((tasks, runs)).stop, rec.OPEN_EPISODE if expected else None)
 
     def test_early_assessment_opens_with_finished_verification_and_a_pending_one_holds_until_its_decision(self):
-        links, owner = [{"lane": "code"}], {"id": D1, "choice": "complete_fix", "assessment_card_id": "t_as"}
-        repeated = {"id": "t_as", "body": f"## Factonio Retry Assessment Card\n{ra.TRIGGER_STAMP}\n\n## A\n"}
-        at_cap = {"id": "t_as", "body": "## Factonio Retry Assessment Card\n\n## A\n"}
-        stop = ra.early_stop
-        self.assertEqual(stop(links, unfinished=[], decision=None, current=None), ra.OPEN_EPISODE)
-        self.assertIsNone(stop([], unfinished=[], decision=None, current=None))
-        self.assertIsNone(stop(links, unfinished=["t_v3"], decision=None, current=None))
-        self.assertEqual(stop(links, unfinished=[], decision=None, current=at_cap), ra.OPEN_EPISODE)  # reused Card
-        self.assertIsNone(stop([], unfinished=[], decision=None, current=at_cap))  # a cap assessment: the budget rules
-        for fresh, unfinished in itertools.product(([], links), ([], ["t_v3"])):  # newer reports never answer it
-            with self.subTest(links=fresh, unfinished=unfinished):
-                self.assertEqual(stop(fresh, unfinished=unfinished, decision=None, current=repeated), ra.PENDING_EPISODE)
-                self.assertEqual(stop(fresh, unfinished=unfinished, decision={**owner, "assessment_card_id": "t_old"},
-                                      current=repeated), ra.PENDING_EPISODE)  # a decision on another episode
-                self.assertIsNone(stop(fresh, unfinished=unfinished, decision=owner, current=repeated))
-        self.assertIsNone(stop(links, unfinished=[], decision=owner, current=at_cap))
-        self.assertEqual(stop(links, unfinished=[], decision=owner, current=None), ra.OPEN_EPISODE)
+        def board(second: dict[str, Any], *, unfinished: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            tasks, runs = repeat_round(second)
+            late = {**card("t_v3", "code", 6, status="running"), "parents": ("t_b2",)}
+            return tasks + [late] * unfinished, runs
+
+        dropped = {**REOPENED, "prior_findings": [FIXED_F1], "findings": [dict(SIBLING)]}  # readable, no link
+        self.assertEqual(authority(board(REOPENED)).stop, rec.OPEN_EPISODE)
+        self.assertIsNone(authority(board(dropped)).stop)
+        self.assertIsNone(authority(board(REOPENED, unfinished=True)).stop)
+        for trigger, second, unfinished in itertools.product((ra.REPEATED_DEFECT, ra.RETRY_LIMIT), (REOPENED, dropped), (False, True)):
+            with self.subTest(trigger=trigger, linked=second is REOPENED, unfinished=unfinished):
+                held = functools.partial(authority, board(second, unfinished=unfinished), trigger=trigger)
+                for rows in ([], [bound_row(card_id="t_old", workstream=WS)]):  # no answer, or another episode's
+                    got = held(decisions=rows)
+                    self.assertEqual((got.stop, got.trigger, got.allowed), (rec.PENDING_EPISODE, trigger, False))
+                answered = held(decisions=[bound_row(workstream=WS)])
+                self.assertEqual((answered.stop, answered.allowed), (None, True))
+        self.assertEqual(authority(board(REOPENED), trigger=ra.RETRY_LIMIT, keyed=False,
+                                   decisions=[bound_row(workstream=WS)]).stop, rec.OPEN_EPISODE)  # an older episode's
 
     def test_early_assessment_only_an_assessment_card_stamped_for_this_scope_is_the_current_episode(self):
         body = f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `{WS}`\n- Unit: `u1`\n"

@@ -16,6 +16,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
+from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import normalize_card_phase
 
@@ -187,6 +188,25 @@ class ChangeScope(NamedTuple):
     repo: str
     forge: str
     host: Optional[str]
+
+
+DEFAULT_HOSTS = {"github": "github.com", "gitlab": "gitlab.com"}
+
+
+def change_scope(entry: Any) -> Optional[ChangeScope]:
+    """The registered target every repeat claim must name (`ChangeScope`): a Repository entry's ``repo``,
+    forge and lower-cased ``host`` (else the forge's public host; ``None``: local). ``None`` for no entry or an
+    invalid forge, so nothing can match."""
+    repo = entry.get("repo") if isinstance(entry, Mapping) else None
+    if not isinstance(repo, str) or not repo:
+        return None
+    try:
+        forge = resolve_repo_forge_id(entry)
+    except ValueError:
+        return None
+    raw = entry.get("host")
+    host = raw.strip().lower() if isinstance(raw, str) and raw.strip() else DEFAULT_HOSTS.get(forge)
+    return ChangeScope(repo, forge, host)
 
 
 Pin = tuple[tuple[Any, ...], str]  # ((``pr``, repo, number) | (``local``, branch, base), full head SHA)

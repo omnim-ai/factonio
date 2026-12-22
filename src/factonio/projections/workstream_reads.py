@@ -15,6 +15,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import ASSESS_PHASE, MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
+from ..metrics.card_scope import build_parents
 from ..metrics.cards import load_card_parents
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT
@@ -125,12 +126,14 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         raise sqlite3.OperationalError(f"kanban.db is {status}")
     ids = [t["id"] for mine in tasks.values() for t in mine]
     parents = load_card_parents(kconn, ids, strict=True) if ids else {}
+    builds = build_parents(kconn, [t for mine in tasks.values() for t in mine], parents)
     keys = {str(r[0]): r[1] for r in chunked_in_query(
         kconn, "SELECT id, idempotency_key FROM tasks WHERE id IN ({placeholders}) AND idempotency_key IS NOT NULL",
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
     out = {}
     for name in wanted:
-        mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks.get(name, [])]
+        mine = [{**t, "parents": parents.get(str(t["id"]), []), "build_parents": builds.get(str(t["id"]), [])}
+                for t in tasks.get(name, [])]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},

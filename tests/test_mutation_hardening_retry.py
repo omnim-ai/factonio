@@ -17,9 +17,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.verification import recurrence as rec, retry_assessment as ra, rounds  # noqa: E402
 from factonio.verification.findings_ledger import review_reports  # noqa: E402
-from tests.test_findings_ledger import REPO, SHA1, SHA2, card, run  # noqa: E402
+from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, WS, card, run  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
-    DIAGNOSIS, LINKED, REOPENED, SCOPE, SIBLING, prior_header, repeat_round, target_stamp,
+    D1, DIAGNOSIS, LINKED, REOPENED, SCOPE, SIBLING, authority, bound_row, item, prior_header, repeat_round, target_stamp,
 )
 
 GHE = rounds.ChangeScope(REPO, "github", "github.example.com")
@@ -137,34 +137,89 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
                     out = rec.repeat_evidence(*repeat_round(second), unit="u1", scope=SCOPE)
                     self.assertEqual((out.status, len(out.links)), (rec.REPEAT, 1) if sibling else (rec.ABSENT, 0))
 
-    def test_one_decision_holds_refuses_unavailable_or_opens(self):
-        unavailable = rec.RepeatEvidence(rec.UNAVAILABLE, [], ("t_v2",))
-        repeat = rec.RepeatEvidence(rec.REPEAT, [{"lane": "code"}], ())
-        held = {"id": "t_as", "body": f"## Factonio Retry Assessment Card\n{ra.TRIGGER_STAMP}\n\n## A\n"}
-        decide = functools.partial(ra.repeat_decision, verdict=ALLOWED)
-        self.assertEqual(decide(unavailable, unfinished=[], decision=None, current=None), ra.UNAVAILABLE_EPISODE)
-        self.assertEqual(decide(unavailable, unfinished=[], decision=None, current=held), ra.PENDING_EPISODE)
-        self.assertIsNone(decide(unavailable, unfinished=["t_v3"], decision=None, current=None))
-        self.assertEqual(decide(repeat, unfinished=[], decision=None, current=None), ra.OPEN_EPISODE)
-        answer = {"id": "d_000000000001", "choice": "complete_fix", "assessment_card_id": "t_as"}
-        self.assertIsNone(decide(unavailable, unfinished=[], decision=answer, current=held))
+    def test_damage_freezes_every_state_and_restoration_returns_the_same_one(self):
+        """Unavailable evidence is never a grant: at the cap, while held, and after an answer."""
+        answer = [bound_row(workstream=WS)]
+        for card_id, (trigger, rows, cap) in itertools.product(
+                ("t_b1", "t_v1", "t_b2", "t_v2"),
+                ((None, [], 9), (None, [], 1), (ra.REPEATED_DEFECT, [], 9), (ra.REPEATED_DEFECT, answer, 9))):
+            with self.subTest(card=card_id, trigger=trigger, answered=bool(rows), cap=cap):
+                state = functools.partial(authority, trigger=trigger, decisions=rows, max_retries=cap)
+                intact, bad = state(repeat_round(REOPENED)), state(_damage(repeat_round(REOPENED), card_id))
+                held = trigger is not None and not rows
+                self.assertEqual((bad.stop, bad.allowed), (rec.PENDING_EPISODE if held else rec.UNAVAILABLE_EPISODE, False))
+                self.assertIn(card_id, bad.problem)
+                self.assertEqual(intact.problem, "")
+                self.assertEqual(intact.stop, None if rows or cap == 1 else
+                                 rec.PENDING_EPISODE if held else rec.OPEN_EPISODE)
+                self.assertEqual(intact.allowed, bool(rows))
 
-    def test_a_refusing_allowance_keeps_only_the_hold_and_an_unknown_assessment_is_never_absence(self):
-        held = {"id": "t_as", "body": f"## Factonio Retry Assessment Card\n{ra.TRIGGER_STAMP}\n\n## A\n"}
-        repeat = rec.RepeatEvidence(rec.REPEAT, [{"lane": "code"}], ())
-        unavailable = rec.RepeatEvidence(rec.UNAVAILABLE, [], ("t_v2",))
-        for evidence in (repeat, unavailable):
-            with self.subTest(evidence=evidence.status):
-                for (current, want), unfinished in itertools.product(((held, ra.PENDING_EPISODE), (None, None)),
-                                                                     ([], ["t_v3"])):
-                    self.assertEqual(ra.repeat_decision(evidence, verdict=LIMIT, unfinished=unfinished, decision=None,
-                                                        current=current), want)  # a fresh repeat yields to the limit
-                for verdict in (ALLOWED, LIMIT):
-                    self.assertEqual(ra.repeat_decision(evidence, verdict=verdict, unfinished=[], decision=None,
-                                                        current=None, known=False), ra.INCONSISTENT_EPISODE)
-                for awaiting in ("none", "amendment"):  # the owner's own wait governs alone
-                    self.assertIsNone(ra.repeat_decision(evidence, verdict={**LIMIT, "awaiting": awaiting},
-                                                         unfinished=[], decision=None, current=held, known=False))
+    def test_an_owners_wait_keeps_the_trigger_that_opened_its_episode(self):
+        for trigger, (choice, awaiting) in itertools.product(
+                (ra.REPEATED_DEFECT, ra.RETRY_LIMIT),
+                (("verification_problem", "none"), ("different_approach", "amendment"), ("spec_conflict", "amendment"))):
+            with self.subTest(trigger=trigger, choice=choice):
+                got = authority(repeat_round(REOPENED), trigger=trigger, decisions=[bound_row(choice=choice, workstream=WS)])
+                self.assertEqual((got.stop, got.trigger, got.verdict["awaiting"], got.allowed),
+                                 (None, trigger, awaiting, False))
+
+    def test_a_pinned_decision_grants_only_the_run_and_result_it_approved(self):
+        held = functools.partial(authority, repeat_round(REOPENED), trigger=ra.REPEATED_DEFECT)
+        tasks = held().current or {}
+        result = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_v1#1")], **DIAGNOSIS}
+        pinned = {"schema": 2, "workstream": WS, "assessment_run_id": 30,
+                  "result_sha256": ra.result_digest(result, tasks.get("body"))}
+        good = held(decisions=[bound_row(**pinned)])
+        self.assertEqual((good.stop, good.allowed, good.used, good.limit), (None, True, 0, 1))
+        self.assertEqual(good.decision["result"]["inventory"], result["inventory"])
+        for name, ev, changed in (("another run", {"assessment_run_id": 29}, {}), ("no run", {"assessment_run_id": None}, {}),
+                                  ("boolean run", {"assessment_run_id": True}, {}), ("no digest", {"result_sha256": " "}, {}),
+                                  ("edited", {}, {"inventory": [{**item("t_v1#1"), "change": "another repair"}]}),
+                                  ("diagnosis lost", {}, {"diagnosis": None}), ("edited why", {}, {"why": "x"})):
+            with self.subTest(case=name):
+                bad = held(decisions=[bound_row(**{**pinned, **ev})], **changed)
+                self.assertEqual((bad.stop, bad.allowed), (rec.UNAVAILABLE_EPISODE, False))
+                self.assertNotEqual(bad.problem, "")
+
+    def test_a_spent_early_repair_stops_at_the_limit_not_for_its_old_trigger(self):
+        tasks, runs = repeat_round(REOPENED)
+        tasks.append(card("t_b3", "build", 400, header=ra.retry_decision_stamp_line(D1)))
+        tasks.append({**card("t_v3", "code", 401, header=target_stamp(7, SHA3, 2)), "parents": ("t_b3",)})
+        runs = {**runs, "t_b3": [{**run(repo=REPO, pr_number=7, head_sha=SHA3), "id": 40}],
+                "t_v3": [{**run("reject", [SIBLING], head_sha=SHA3), "id": 41}]}
+        spent = authority((tasks, runs), trigger=ra.REPEATED_DEFECT, decisions=[bound_row(workstream=WS)])
+        self.assertEqual((spent.allowed, spent.verdict["limit"], spent.stop, spent.trigger, spent.used, spent.limit,
+                          spent.lifetime), (False, True, None, ra.RETRY_LIMIT, 1, 1, 2))
+        for name, changed in (("diagnosis", {"diagnosis": None}), ("inventory", {"inventory": []})):
+            with self.subTest(damaged=name):
+                bad = authority((tasks, runs), trigger=ra.REPEATED_DEFECT, decisions=[bound_row(workstream=WS)], **changed)
+                self.assertEqual((bad.allowed, bad.stop), (False, rec.UNAVAILABLE_EPISODE))
+        lost = authority((tasks, runs), decisions=[])  # the Trail no longer shows the decision its Build was stamped with
+        self.assertEqual((lost.allowed, lost.stop), (False, rec.UNAVAILABLE_EPISODE))
+
+    def test_an_answer_needs_the_governing_runs_its_episode_recorded(self):
+        gone, kept = [{"card_id": "t_v1", "run_id": "99"}], [{"card_id": "t_v1", "run_id": "11"}]
+        key = ra.assessment_idempotency_key(WS, "u1", "t_b2")
+        for where, (records, allowed) in itertools.product(("decision", "creation record"), ((gone, False), (kept, True))):
+            with self.subTest(where=where, allowed=allowed):
+                row = bound_row(workstream=WS, **({"governing": records} if where == "decision" else {}))
+                spawns = [spawned(**REPEATED, idempotency_key=key, governing=records)] if where != "decision" else []
+                got = authority(repeat_round(REOPENED), trigger=ra.REPEATED_DEFECT, decisions=[row], spawns=spawns)
+                self.assertEqual((got.allowed, got.stop), (allowed, None if allowed else rec.UNAVAILABLE_EPISODE))
+
+    def test_only_an_earlier_attempts_claims_are_reported_as_not_shown(self):
+        claim = [{"finding_ids": ["t_v1#1"], "scope": "OLD", "proof": "OLD"}]
+        old, final, new = run(corrections=claim), run(notes="done"), run(corrections=[{**claim[0], "scope": "NEW"}])
+        for name, runs, needle, hidden in (("superseded", [old, final], rec.SUPERSEDED_CLAIMS, "OLD"),
+                                           ("absent", [final], "no correction report recorded\n", "earlier attempt"),
+                                           ("current", [old, new], '"NEW"', "earlier attempt"),
+                                           ("unfinished", [new, {**new, "outcome": "reclaimed"}], rec.SUPERSEDED_CLAIMS, "NEW")):
+            with self.subTest(case=name):
+                text = rec.render_recurrence([], [("t_b2", runs)], [], known_ids={"t_v1#1"})
+                self.assertIn(needle, text)
+                self.assertNotIn(hidden, text)
+
+    def test_recorded_assessments_and_the_current_card_are_facts_never_a_search(self):
         key = ra.assessment_idempotency_key("ws", "u1", "t_b2")
         rows = [{"decision": ra.SPAWN_ASSESSMENT, "card_id": "t_as", "evidence": {"idempotency_key": key}},
                 {"decision": ra.SPAWN_ASSESSMENT, "card_id": "t_x", "evidence": {"idempotency_key": key + "0"}},
@@ -246,14 +301,15 @@ class TestCreationRecordPureCore(unittest.TestCase):
         self.assertTrue(self.agrees(stamp, [spawned("t_other", **REPEATED)], key=None))
         self.assertTrue(self.agrees("", [spawned("t_older"), spawned()]))  # two Cards of one key, both recorded
 
-    def test_a_decision_is_known_only_while_its_own_card_agrees(self):
-        card_ = {"id": "t_as", "title": "[assess] u1", "skills": f'["{ra.ASSESS_SKILL}"]',
-                 "body": f"## A\n- Repository: `{REPO}` (`/r`)\n- Workstream: `ws`\n- Unit: `u1`\n\n## B\n"}
-        for decision, row, want in ((None, spawned(**REPEATED), True), ("t_as", spawned(), True),
-                                    ("t_as", spawned(**REPEATED), False), ("t_gone", spawned(**REPEATED), True)):
-            with self.subTest(decision=decision, row=row):
-                chosen = None if decision is None else {"assessment_card_id": decision}
-                self.assertEqual(ra.decision_card_agrees(chosen, [card_], [row], repo_slug="acme-svc"), want)
+    def test_an_answer_is_usable_only_while_its_own_card_agrees_with_its_creation(self):
+        key = ra.assessment_idempotency_key(WS, "u1", "t_b2")
+        for trigger, recorded in itertools.product((ra.REPEATED_DEFECT, ra.RETRY_LIMIT), (ra.REPEATED_DEFECT, None)):
+            with self.subTest(trigger=trigger, recorded=recorded):
+                facts = dict(REPEATED) if recorded else {}
+                got = authority(repeat_round(REOPENED), trigger=trigger, decisions=[bound_row(workstream=WS)],
+                                spawns=[spawned(**facts, idempotency_key=key)])
+                agrees = (trigger == ra.REPEATED_DEFECT) == bool(recorded)
+                self.assertEqual((got.stop, got.allowed), (None, True) if agrees else (rec.INCONSISTENT_EPISODE, False))
 
 
 class TestTargetScopePureCore(unittest.TestCase):
@@ -311,14 +367,49 @@ class TestTargetScopePureCore(unittest.TestCase):
         self.assertIsNone(rec.build_pin(build, [run(branch="wt/a", base_branch="main", head_sha=SHA2),
                                                 {"metadata": "{", "outcome": "completed"}], scope=SCOPE))
 
+    def test_the_completing_change_comes_only_from_agreeing_well_formed_claims(self):
+        def change(*runs: dict[str, object], header: str = "", scope: Optional[rounds.ChangeScope] = SCOPE) -> object:
+            return rec.completing_change(card("t_b", "build", 0, header=header), list(runs), scope=scope,
+                                         default_branch="trunk")
+        url, stale = f"https://github.com/{REPO}/pull/7", run(repo=REPO, pr_number=6, head_sha=SHA1)
+        numbered = ({"repo": REPO, "number": 7}, None)
+        self.assertEqual(change(stale, run(published_pr=url)), numbered)  # a URL alone, no head needed
+        self.assertEqual(change(stale, run(branch="wt/a", head_sha=SHA2)),
+                         (None, {"branch": "wt/a", "base_branch": "trunk", "head_sha": SHA2}))
+        self.assertEqual(change(run(branch="wt/a", base_branch="dev", head_sha=SHA2)),
+                         (None, {"branch": "wt/a", "base_branch": "dev", "head_sha": SHA2}))
+        good = run(repo=REPO, pr_number=7, head_sha=SHA2)
+        self.assertEqual(change(good), numbered)
+        for name, got in {
+                "no run": change(), "unfinished": change(good, {**good, "outcome": "reclaimed"}),
+                "undecodable": change(good, {**good, "metadata": "{"}), "no scope": change(good, scope=None),
+                "nothing claimed": change(stale, run(notes=url)), "malformed claim": change(run(published_pr="#7")),
+                "conflict": change(run(repo=REPO, pr_number=8, published_pr=url)),
+                "foreign": change(run(published_pr=url.replace("github.com", "gitlab.example.com"))),
+                "malformed header": change(good, header=f"- Local branch target: `wt/a` (base=`ma in`, head=`{SHA2}`)\n"),
+                "header conflict": change(good, header=target_stamp(8, SHA2, 1))}.items():
+            with self.subTest(case=name):
+                self.assertEqual(got, (None, None))
+
+    def test_recorded_governing_runs_are_read_by_their_exact_run(self):
+        _, runs = repeat_round(REOPENED)
+        self.assertEqual(rec.unreadable_records([{"card_id": "t_v1", "run_id": "11"}], runs), [])
+        self.assertEqual(rec.unreadable_records([{"card_id": "t_v1", "run_id": "99"}, {"card_id": "t_x", "run_id": "1"}],
+                                                runs), ["t_v1", "t_x"])
+        runs["t_v1"].append({**run("pass", [], head_sha=SHA1), "id": 99})  # a readable newer report is no damage
+        self.assertEqual(rec.unreadable_records([{"card_id": "t_v1", "run_id": "11"}], runs), [])
+        for bad in ("x", {"card_id": "t_v1"}, ["t_v1"], [None]):
+            with self.subTest(records=bad):
+                self.assertEqual(len(rec.unreadable_records(bad, runs)), 1)
+
     def test_change_scope_reads_the_registered_forge_and_host(self):
-        self.assertEqual(ra.change_scope({"repo": REPO}), SCOPE)
-        self.assertEqual(ra.change_scope({"repo": REPO, "forge": "gitlab", "host": " GitLab.Example.com:8443 "}), LAB)
-        self.assertEqual(ra.change_scope({"repo": "local/x", "forge": "local"}),
+        self.assertEqual(rounds.change_scope({"repo": REPO}), SCOPE)
+        self.assertEqual(rounds.change_scope({"repo": REPO, "forge": "gitlab", "host": " GitLab.Example.com:8443 "}), LAB)
+        self.assertEqual(rounds.change_scope({"repo": "local/x", "forge": "local"}),
                          rounds.ChangeScope("local/x", "local", None))
         for bad in (None, {}, {"repo": ""}, {"repo": REPO, "forge": "svn"}):
             with self.subTest(entry=bad):
-                self.assertIsNone(ra.change_scope(bad))
+                self.assertIsNone(rounds.change_scope(bad))
 
 
 class TestAssessmentResultPureCore(unittest.TestCase):
@@ -340,6 +431,21 @@ class TestAssessmentResultPureCore(unittest.TestCase):
         self.assertEqual(ra.assessment_result_failures({"outcome": "spec_conflict", "why": "w",
                                                         "recommendation": "r"}, plain), [])
         self.assertTrue(ra.assessment_result_failures(self.RESULT, self.BODY, "complete_fix"))  # no inventory
+
+    def test_recorded_stop_counts_govern_and_a_contradiction_is_never_shown(self):
+        def record(*pair: object) -> dict[str, object]:
+            return spawned(**dict(zip(("retries_used", "max_retries"), pair, strict=False)))
+        lost = "## Factonio Retry Assessment Card\n\n## A\n"
+        for name, body, rows, want in (("agree", self.BODY, [record(1, 3)], (1, 3)), ("line lost", lost, [record(1, 3)], (1, 3)),
+                                       ("legacy record", self.BODY, [spawned()], (1, 3)), ("legacy", lost, [], (None, None)),
+                                       ("line edited", self.BODY, [record(1, 9)], (None, None)),
+                                       ("two records", lost, [record(1, 3), record(2, 3)], (None, None)),
+                                       ("half record", self.BODY, [record(1)], (None, None)),
+                                       ("no number", self.BODY, [record(True, 3)], (None, None)),
+                                       ("negative", lost, [record(-1, 3)], (None, None))):
+            with self.subTest(case=name):
+                self.assertEqual(ra.stop_counts(body, rows), want)
+                self.assertEqual(ra.counts_agree(body, rows), want != (None, None) or name == "legacy")
 
     def test_stop_counts_come_only_from_one_stamp(self):
         self.assertEqual(ra.stop_counts(self.BODY), (1, 3))

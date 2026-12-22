@@ -1913,12 +1913,13 @@ class TestBehaviorDeferralHandoff(unittest.TestCase):
 
 
 def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: Optional[str]) -> unittest.TestSuite:
-    """This module's cases and the persisted-board `early_assessment` cases (`tests.retry_repeat_evidence_cases`):
+    """This module's cases and the persisted-board `early_assessment` cases (`tests.retry_repeat_evidence_cases`,
+    `tests.retry_authorization_cases`):
     on the public ``-k early_assessment`` route, yet outside the `mutation-core` test commands, whose serial
     baselines they would slow."""
-    from tests import retry_repeat_evidence_cases as persisted
+    from tests import retry_authorization_cases as authorization, retry_repeat_evidence_cases as persisted
 
-    tests.addTests(loader.loadTestsFromTestCase(case) for case in persisted._cases())
+    tests.addTests(loader.loadTestsFromTestCase(case) for case in persisted._cases() + authorization._cases())
     return tests
 
 

@@ -13,9 +13,9 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Optional
 
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, WORKER_PROFILE
-from ..verification.panel import card_verdict, classify_phase
+from ..verification.panel import card_verdict, classify_phase, classify_phase_from_card
 
 # A named workstream's `GET /status` shares decided by one read of an exact store state (`thread_cards`
 # ``status_shares``): ``(unresolved_attention, rejected, inconclusive)`` over its live cards.
@@ -190,3 +190,15 @@ def verdict_counts(cards: Iterable[Mapping[str, Any]]) -> dict[str, tuple[int, i
             inconclusive += 1
         out[key] = (rejected, inconclusive)
     return out
+
+
+def build_parents(conn: sqlite3.Connection, tasks: Iterable[Mapping[str, Any]], parents: Mapping[str, list[str]]
+                  ) -> dict[str, list[str]]:
+    """``parents`` (`load_card_parents` of the snapshot ``tasks``) narrowed to Build Cards of any Unit or Workstream: a
+    parent outside the snapshot is classified from its own row, and one without a row counts (unknown, so it never
+    proves another parent is the only Build)."""
+    phases = {str(t["id"]): classify_phase_from_card(t) for t in tasks}
+    outside = sorted({p for found in parents.values() for p in found if p not in phases})
+    for row in chunked_in_query(conn, "SELECT id, title, skills FROM tasks WHERE id IN ({placeholders})", outside):
+        phases[str(row["id"])] = classify_phase({"title": row["title"], "skills": row["skills"]})
+    return {child: [p for p in found if phases.get(p, "build") == "build"] for child, found in parents.items()}

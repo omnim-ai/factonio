@@ -261,9 +261,12 @@ class TestEarlyAssessmentOwnerViews(unittest.TestCase):
                 self.assertNotEqual(code, 0, out)
                 self.assertEqual((effects["decisions"], effects["spawn_build"]), (0, 0))
                 _metadata(aid, json.dumps(full))  # restored: the same pending decision, now answerable once
-                self.assertEqual((_served() or {}).get("state"), "owner_decision")
+                step = _owner_step()
+                self.assertEqual((step[:2], len(step[2])), (("owner_decision", aid), 4))
                 code, out = trl.TestOwnerDecision()._decide(aid, "complete_fix", "--confirm")
-                self.assertEqual((code, _effects()["decisions"]), (0, 1), out)
+                effects = _effects()
+                _summary(case="restored_result", missing=missing, served=step, cli_code=code, **effects)
+                self.assertEqual((code, effects["decisions"], effects["spawn_build"]), (0, 1, 0), out)
 
     def test_early_assessment_an_archived_unanswered_assessment_holds_without_a_queued_claim(self):
         from tests.test_v2_retry_limit import _Api
