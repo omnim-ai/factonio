@@ -16,7 +16,7 @@ from typing import Any, Iterable, NamedTuple, Optional, Sequence
 from ..foundation.validators import full_sha_or_none
 from .economy_parts.accounting import (
     METRICS, UNAVAILABLE, VIEWS, Allocation, Cost, Plan, allocate, attempt_costs, compare, delivery, job_label, limit_row,
-    observed_scopes, public_contributors, public_receipt, public_waits, recurring, representative, retry_delays,
+    observed_scopes, public_contributors, public_receipt, public_waits, recurring, representative, retry_delays, unplaced,
 )
 from .economy_parts.evidence import (
     UNPLACED, Attempt, Finding, dimension, dimension_difference, dimension_differences, doubt, excusable, judge,
@@ -463,7 +463,7 @@ def _delivery(side: _Side) -> Cost:
     """Every distinct observed attempt of this Change, earlier heads and failed or cancelled work included."""
     mine = _local_attempts(side)
     covered = _COVERED.issuperset(_coverage(side).values())
-    whole = covered and not side.unreadable and not _attempts_missing(side) and all(a.attributed for a in mine)
+    whole = covered and not side.unreadable and not _attempts_missing(side) and not unplaced(side.allocation) and all(a.attributed for a in mine)
     return delivery([a for a in mine if a.attributed], side.allocation, complete=whole)
 
 

@@ -1300,6 +1300,14 @@ class TestOwnScope(Refusing):
         alone = self.beside(put("proposed.coverage.ci", "none"), lambda d: d["proposed"]["attempts"][0]["jobs"].pop())
         self.assertEqual((deltas(alone)[2:], alone["comparison"]["coverage"]["proposed"]["ci"]), ([-7000, -7000], "none"))
 
+    def test_a_local_session_holds_only_what_it_covers(self) -> None:
+        session = lambda d: d["proposed"]["attempts"][0].update(runner_id="local", start_ms=0, end_ms=2000)
+        for job, spent in (({"runner_id": "ci"}, [("handoff", 2000), ("pr", 1000)]), ({"start_ms": 1500, "end_ms": 2500}, [("handoff", 2000), ("pr", 1000)]),
+                           ({}, [("handoff", 2000)]), ({"runner_id": "local"}, [("handoff", 2000)])):
+            found = self.beside(session, **job)
+            self.assertEqual((self.spent(found), metrics(found, "delivery")[1]), (spent, sum(ms for _, ms in spent)), job)
+        self.assertIsNone(metrics(self.beside(session, put("proposed.attempts.0.jobs.0.runner_id", "ci")), "delivery")[1])
+
     def test_its_runner_must_match_too(self) -> None:
         for found in (self.beside(put("proposed.runner_profile", {"handoff": "linux-4cpu", "pr": "mac"})), self.beside(runner_profile="mac"),
                       self.beside(runner_profile=None), self.beside(runner_profile={"pr": "mac"})):
@@ -1345,6 +1353,37 @@ class TestReceiptClaims(Refusing):
             self.assertEqual(report("command-only", local(mode=mode))["protection"], "intact")
             self.refused(local("receipt", mode, repo=None), "repository_unverified", "command-only")
         self.refused(local("receipt", "pr", pr_number=None), "change_unverified", "command-only")
+
+
+class TestStatedTimes(Refusing):
+    def test_a_time_stated_twice_still_orders_the_rounds(self) -> None:
+        iso = "2026-01-01T00:00:0"
+
+        def pair(trigger: Any = None, **times: Any) -> Callable[[Doc], None]:
+            """Round 1 fails lint from 7000 to 8000; round 2 is another run with ``times``."""
+            def change(doc: Doc) -> None:
+                one = doc["proposed"]["attempts"][0]
+                two = {**copy.deepcopy(one), "attempt": 2, "run_id": "new", "receipt_id": "n", "triggered_ms": trigger}
+                one["triggered_ms"] = 7000
+                for job, later in zip(one["jobs"], two["jobs"], strict=True):
+                    job.update(start_ms=7000, end_ms=8000)
+                    later.update({"id": later["id"] + "-new", "start_ms": None, "end_ms": None, **times})
+                one["jobs"][1]["outcome"] = "failed"
+                doc["proposed"]["attempts"].append(two)
+            return change
+        start, end = {"start_ms": 0, "started_at": iso + "0Z"}, {"end_ms": 6000, "completed_at": iso + "6Z"}
+        for times in (start, end, {**start, **end}, {"end_ms": 6000}, {"start_ms": 0}):
+            self.refused(pair(**times), "order_conflict")
+        self.refused(both(pair(start_ms=8000, end_ms=9000, trigger=0), put("proposed.attempts.1.created_at", iso + "0Z")), "order_conflict")
+        for times in ({"start_ms": 8000, "end_ms": 9000}, {"start_ms": 8000, "started_at": iso + "8Z", "end_ms": 9000}):
+            self.assertEqual(report(change=pair(**times))["protection"], "intact")
+
+    def test_only_verified_work_ends_the_feedback(self) -> None:
+        extra = {"id": "x", "name": "extra", "outcome": "passed", "start_ms": 0, "end_ms": 20000}
+        for fields, shown in (({"head_sha": "unknown"}, None), ({"change": "unknown"}, None), ({}, 20000)):
+            found = report(change=lambda d, f=fields: d["baseline"]["attempts"].append({**d["baseline"]["attempts"][0], "jobs": [extra], **f}))
+            self.assertEqual([metrics(found, view)[3] for view in ("recurring", "delivery")], [shown, shown], fields)
+            self.assertEqual(found["delivery"]["elapsed_ms"]["valid"], shown is not None)
 
 
 class TestStages(Refusing):

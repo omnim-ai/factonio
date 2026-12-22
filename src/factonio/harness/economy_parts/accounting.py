@@ -85,11 +85,18 @@ def _inside(job: Job, span: Optional[Interval], runner: Optional[str]) -> bool:
     return all(p.ms is None or (p.utc == span.utc and span.start <= p.ms <= span.end) for p in (job.start, job.end))
 
 
+def _held(attempt: Attempt, job: Job) -> bool:
+    """Is ``job`` part of the session of the attempt that ran it? One made for another scope is only where the session
+    covers it: it may have had a runner of its own."""
+    return not job.scopes or attempt.scope in job.scopes or _inside(job, attempt.span, attempt.runner)
+
+
 def _session(attempt: Attempt) -> Optional[Work]:
     """The one runner an attempt held, when it names one: the jobs it ran are then child spans of it."""
     if attempt.runner is None:
         return None
-    sound = attempt.span is not None and not attempt.bad_time and all(_inside(j, attempt.span, attempt.runner) for j in attempt.own)
+    sound = attempt.span is not None and not attempt.bad_time and all(
+        _inside(j, attempt.span, attempt.runner) for j in attempt.own if _held(attempt, j))
     return Work(canonical(["session", attempt.order]), attempt, attempt.scope, None, attempt.place, attempt.number, "session", attempt.runner,
                 attempt.span if sound else None, attempt.claimed, None, None, False)
 
@@ -127,7 +134,7 @@ def _work(rows: Sequence[Listing], owners: Mapping[str, Attempt], names: Names) 
     sound = len(spans) == 1 and lead.attributed and all(j.allocated and not (j.bad_time or j.unconfirmed) for j in peers)
     parents = {j.parent for j in peers if j.parent is not None}
     free = all(j.span is None and not j.bad_time and j.status in _FREE for j in peers)
-    session = canonical(["session", owner.order]) if owner.runner is not None and job.ran_by else None
+    session = canonical(["session", owner.order]) if owner.runner is not None and job.ran_by and _held(owner, job) else None
     return Work(job.execution, owner, _made_for(owner, [j for _, j in rows]), job, job.place, job.number, job_label(teller, shown, names), next((j.runner for j in peers if j.runner), None),
                 next(iter(spans)) if sound else None, frozenset(s for j in peers if j.span is not None for s in j.scopes),
                 next(iter(sorted(parents)), None), session, free)
@@ -321,6 +328,11 @@ def _cost(found: Bill, known: bool, elapsed: tuple[Optional[float], Optional[str
     if not known or found.unknown:
         return Cost(None, elapsed[0], "runner_time_unknown", elapsed[1], total if contributors else None, contributors)
     return Cost(total, elapsed[0], None, elapsed[1], None, contributors)
+
+
+def unplaced(allocation: Allocation) -> bool:
+    """Is there work of an attempt that was not supplied? No attempt then answers for its cost."""
+    return any(work.job is not None and not work.job.ran_by and not work.free for work in allocation.works.values())
 
 
 def _billed(allocation: Allocation) -> Bill:

@@ -92,7 +92,7 @@ class Source(NamedTuple):
 
 
 class OwnTime(NamedTuple):
-    """Every start and end stated of one job; ``confirmed`` when a record that may supply facts states it."""
+    """Every start and end stated of one job, by the records that may supply facts (``confirmed``) or by the others."""
 
     starts: frozenset[Instant]
     ends: frozenset[Instant]

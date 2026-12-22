@@ -512,9 +512,9 @@ def coalesce(records: Iterable[Attempt]) -> Ledger:
         first = execution.seen[0].at
         ran = first if execution.ran_in is None else execution.origin
         if ran is not None and attempts[ran].foreign == attempts[first].foreign:
-            told = [s for s in execution.seen if s.at == first]
-            times.setdefault(ran, []).append(OwnTime(_union(told, lambda s: s.job.starts), _union(told, lambda s: s.job.ends),
-                                                     any(s.donor for s in told)))
+            for confirmed in (True, False):
+                told = [s for s in execution.seen if s.donor == confirmed and attempts[s.at].foreign == attempts[ran].foreign]
+                times.setdefault(ran, []).append(OwnTime(_union(told, lambda s: s.job.starts), _union(told, lambda s: s.job.ends), confirmed))
     attempts = _with_lanes([dataclasses.replace(a, own_times=tuple(times.get(at, ()))) for at, a in enumerate(attempts)])
     return Ledger(_reconciled(attempts), tuple(executions))
 
@@ -536,7 +536,7 @@ class _Clock(NamedTuple):
     trigger: Optional[float]  # the last one stated
     opened: Optional[float]  # its trigger, else its first known start
     first: Optional[float]  # its earliest known moment
-    finished: Optional[float]  # by the records that may supply a fact, where any does
+    finished: Optional[float]  # this and ``opened`` by the records that may supply a fact, where any does
 
 
 def _clock(attempt: Attempt, utc: bool) -> _Clock:
@@ -546,9 +546,10 @@ def _clock(attempt: Attempt, utc: bool) -> _Clock:
     trigger, own = known(attempt.triggers_at), attempt.own_times
     whole = (attempt.bounds[1], attempt.completed_at)
     starts, ends = known(attempt.bounds[0], *(t.starts for t in own)), known(*whole, *(t.ends for t in own))
-    sure = known(*whole, *(t.ends for t in own if t.confirmed))
-    return _Clock(max(trigger, default=None), min(trigger or starts, default=None),
-                  min([*trigger, *starts, *ends], default=None), max(sure or ends, default=None))
+    begun = known(attempt.bounds[0], *(t.starts for t in own if t.confirmed)) or starts
+    over = known(*whole, *(t.ends for t in own if t.confirmed)) or ends
+    return _Clock(max(trigger, default=None), min(trigger or begun, default=None),
+                  min([*trigger, *starts, *ends], default=None), max(over, default=None))
 
 
 def _came_first(later: _Clock, earlier: _Clock) -> bool:

@@ -1384,7 +1384,8 @@ class TestOriginRound(Refusing):
                     row_["run_attempt"] = job
             return change
         for before in (False, True):
-            self.refused(unnamed(2, 1, before), "carried_unbound")
+            found = self.refused(unnamed(2, 1, before), "carried_unbound")
+            self.assertEqual(metrics(found, "delivery")[1], None)  # no attempt that was supplied answers for that cost
             self.assertEqual(report(change=unnamed(2, 2, before))["protection"], "intact")
         for wrapper, job in ((1, 1), (None, None), (None, 1)):
             self.assertEqual(deltas(report(change=unnamed(wrapper, job))), [2000, -3000, 2000, -3000])
@@ -1494,27 +1495,19 @@ class TestLostResults(Refusing):
 
 
 class TestEveryClock(Refusing):
-    def test_a_time_stated_twice_still_orders_the_rounds(self) -> None:
-        iso = "2026-01-01T00:00:0"
-
-        def pair(trigger: Any = None, **times: Any) -> Callable[[Doc], None]:
-            """Round 1 fails lint from 7000 to 8000; round 2 is another run with ``times``."""
-            def change(doc: Doc) -> None:
-                one = doc["proposed"]["attempts"][0]
-                two = {**copy.deepcopy(one), "attempt": 2, "run_id": "new", "receipt_id": "n", "triggered_ms": trigger}
-                one["triggered_ms"] = 7000
-                for job, later in zip(one["jobs"], two["jobs"], strict=True):
-                    job.update(start_ms=7000, end_ms=8000)
-                    later.update({"id": later["id"] + "-new", "start_ms": None, "end_ms": None, **times})
-                one["jobs"][1]["outcome"] = "failed"
-                doc["proposed"]["attempts"].append(two)
-            return change
-        start, end = {"start_ms": 0, "started_at": iso + "0Z"}, {"end_ms": 6000, "completed_at": iso + "6Z"}
-        for times in (start, end, {**start, **end}, {"end_ms": 6000}, {"start_ms": 0}):
-            self.refused(pair(**times), "order_conflict")
-        self.refused(both(pair(start_ms=8000, end_ms=9000, trigger=0), put("proposed.attempts.1.created_at", iso + "0Z")), "order_conflict")
-        for times in ({"start_ms": 8000, "end_ms": 9000}, {"start_ms": 8000, "started_at": iso + "8Z", "end_ms": 9000}):
-            self.assertEqual(report(change=pair(**times))["protection"], "intact")
+    def test_a_time_only_a_later_listing_states_orders_the_rounds_too(self) -> None:
+        def change(start: int) -> Callable[[Doc], None]:
+            def apply(doc: Doc) -> None:
+                late(put("proposed.attempts.1.triggered_ms", None), first={"triggered_ms": None})(doc)
+                one, two = doc["proposed"]["attempts"]
+                lint = one["jobs"][0]
+                two["jobs"].append({**lint, "outcome": "failed", "run_attempt": 1, "start_ms": start, "end_ms": start + 1000})
+                lint.update(outcome="failed", start_ms=None, end_ms=None)
+                two["jobs"][1].update(run_attempt=2, start_ms=0 if start else 6000, end_ms=6000 if start else 7000)
+                two["jobs"].pop(0)
+            return apply
+        self.assertIn("order_conflict", codes(report(change=change(7000))))
+        self.assertNotIn("order_conflict", codes(report(change=change(0))))
 
     def test_an_unverified_copy_never_hides_an_impossible_order(self) -> None:
         def change(doc: Doc) -> None:
@@ -1528,13 +1521,6 @@ class TestEveryClock(Refusing):
             extra = {"id": "x", "name": "extra", "outcome": "passed", "start_ms": 8000, "end_ms": 9000}
             doc["proposed"]["attempts"] += [two, {**two, "head_sha": "unknown", "jobs": [extra]}]
         self.refused(change, "order_conflict")
-
-    def test_only_verified_work_ends_the_feedback(self) -> None:
-        extra = {"id": "x", "name": "extra", "outcome": "passed", "start_ms": 0, "end_ms": 20000}
-        for fields, shown in (({"head_sha": "unknown"}, None), ({"change": "unknown"}, None), ({}, 20000)):
-            found = report(change=lambda d, f=fields: d["baseline"]["attempts"].append({**d["baseline"]["attempts"][0], "jobs": [extra], **f}))
-            self.assertEqual([metrics(found, view)[3] for view in ("recurring", "delivery")], [shown, shown], fields)
-            self.assertEqual(found["delivery"]["elapsed_ms"]["valid"], shown is not None)
 
     def test_a_kept_session_is_charged_whole_or_not_at_all(self) -> None:
         def cost(start: int, end: int, lint: int, first: Optional[Doc] = None) -> list[Any]:
