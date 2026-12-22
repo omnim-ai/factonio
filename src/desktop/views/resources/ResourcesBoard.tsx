@@ -23,11 +23,16 @@ function User({ u }: { u: ResourceUserV2 }) {
   </span>
 }
 
+/** A resource's use: of its slots, or why it has none: `Removed` only while removed slots are still held, else it is not
+ * configured (never, or no longer) and listed only for its waiting requests. */
+const slotUse = (r: ResourceBoardItemV2) =>
+  r.slots.length > 0 ? `${r.in_use}/${r.slots.length} in use` : r.retiring.length > 0 ? `Removed · ${r.in_use} in use` : 'Not configured'
+
 function ResourceList({ items, selected, onSelect }: { items: readonly ResourceBoardItemV2[]; selected: string; onSelect: (name: string) => void }) {
   return <div className="fc2-res-list" role="listbox" aria-label="Shared resources">
     {items.map(r => <button key={r.name} type="button" role="option" aria-selected={r.name === selected ? 'true' : 'false'} className="fc2-res-li" data-resource={r.name} onClick={() => onSelect(r.name)}>
       <span key="t" className="fc2-res-li-top"><code key="n" className="fc2-mono">{r.name}</code>
-        <span key="c" className="fc2-help">{r.slots.length > 0 ? `${r.in_use}/${r.slots.length} in use` : `Removed · ${r.in_use} in use`}{r.queued > 0 ? <span key="q" className="fc2-tone" data-tone="warn">{`\u00a0· ${r.queued} waiting`}</span> : null}</span></span>
+        <span key="c" className="fc2-help">{slotUse(r)}{r.queued > 0 ? <span key="q" className="fc2-tone" data-tone="warn">{`\u00a0· ${r.queued} waiting`}</span> : null}</span></span>
       <span key="b" className="fc2-res-bar"><span key="f" style={{ width: `${Math.min(1, r.in_use / Math.max(1, r.slots.length)) * 100}%` }} /></span>
     </button>)}
   </div>

@@ -28,7 +28,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
-from ...config.config import PLUGIN_ID, get_root_hermes_home_path, resolve_host_resources
+from ...config.config import PLUGIN_ID, get_root_hermes_home_path, resolve_host_resources, settings_lock
 from ...foundation.git_cli import inherit_descriptors
 from ...foundation.sqlite_tx import immediate_transaction, read_snapshot
 from . import resource_slots as core
@@ -178,6 +178,22 @@ def _connect() -> sqlite3.Connection:
             raise
         raise ResourceStoreError(f"{DB_NAME} is unavailable: {type(exc).__name__}") from exc
     return conn
+
+
+@contextlib.contextmanager
+def _capacity_lock() -> Iterator[None]:
+    """Hold the lock every ``settings.resources`` save takes (`config.settings_lock`), so capacity can't change between
+    reading it and committing the grant decided on it. Taken before the store's own lock, the order a save uses.
+    `ResourceStoreError` when it can't be taken: capacity that may change underneath authorizes no grant.
+
+    shortcut: an edit of ``config.yaml`` by hand takes no lock, so one made while a poll runs may count only from the
+    next poll; upgrade if hand edits must be exact too."""
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(settings_lock())
+        except (OSError, RuntimeError) as exc:
+            raise ResourceStoreError(f"cannot lock the host settings: {type(exc).__name__}") from exc
+        yield
 
 
 @contextlib.contextmanager
@@ -350,11 +366,32 @@ class Reservation:
         (``[]`` otherwise). A hook whose slots are free but whose lock is not is marked ``lock_wait`` (holds behind
         it may pass it).
         `ResourceDeadlock` once the same cycle names this hold on `DEADLOCK_CONFIRM_POLLS` polls in a row;
-        `ResourceStoreError` when the store is unusable; `HostLockUnavailable` when the lock cannot be opened."""
-        try:
-            capacities: Optional[core.Capacities] = capacities_fn()
-        except ValueError:
-            capacities = None
+        `ResourceStoreError` when the store is unusable; `HostLockUnavailable` when the lock cannot be opened.
+        Capacity is read and the grant committed under one `_capacity_lock`."""
+        with _capacity_lock():
+            try:
+                capacities: Optional[core.Capacities] = capacities_fn()
+            except ValueError:
+                capacities = None
+            refused = self._try_take(capacities)
+        if refused is None:
+            return None
+        wait, victim = refused
+        self._cycles = self._cycles + 1 if victim is not None and victim[0] == self.hold else 0
+        if victim is not None and self._cycles >= DEADLOCK_CONFIRM_POLLS:
+            raise ResourceDeadlock(victim[1])
+        event = {"resource": self._first[0], "needed": self._first[1], "message": LOCK_WAIT_MESSAGE} if wait is None \
+            else {"resource": wait.resource, "needed": wait.needed, "message": core.wait_message(wait)}
+        now = time.monotonic()
+        if event["message"] == self._message and now - self._told < WAIT_REFRESH_S:
+            return []
+        self._message, self._told = str(event["message"]), now
+        return [event]
+
+    def _try_take(self, capacities: Optional[core.Capacities]
+                  ) -> Optional[tuple[Optional[core.Wait], Optional[tuple[str, str]]]]:
+        """`poll`'s one store transaction: commit the grant (``None``), else ``(what it waits for, deadlock victim)``;
+        it waits for the host hook lock when that is ``None``."""
         with _write() as conn:
             rows = _rows(conn)
             mine = [r for r in rows if r["hold"] == self.hold]
@@ -371,18 +408,9 @@ class Reservation:
                 return None
             if bool(mine[0]["lock_wait"]) != lock_wait:
                 conn.execute("UPDATE requests SET lock_wait = ? WHERE hold = ?", (int(lock_wait), self.hold))
-            victim = core.deadlock_victim(rows, capacities) if capacities is not None and not lock_wait else None
-        self._cycles = self._cycles + 1 if victim is not None and victim[0] == self.hold else 0
-        if victim is not None and self._cycles >= DEADLOCK_CONFIRM_POLLS:
-            raise ResourceDeadlock(victim[1])
-        wait = None if lock_wait else decision.waits[0]
-        event = {"resource": self._first[0], "needed": self._first[1], "message": LOCK_WAIT_MESSAGE} if wait is None \
-            else {"resource": wait.resource, "needed": wait.needed, "message": core.wait_message(wait)}
-        now = time.monotonic()
-        if event["message"] == self._message and now - self._told < WAIT_REFRESH_S:
-            return []
-        self._message, self._told = str(event["message"]), now
-        return [event]
+            if lock_wait:
+                return None, None
+            return decision.waits[0], core.deadlock_victim(rows, capacities) if capacities is not None else None
 
     def _lock_wait(self, slots_free: bool) -> bool:
         """With a ``gate``: take the host hook lock when the slots are free (whether that left the hook waiting for

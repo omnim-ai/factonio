@@ -130,56 +130,76 @@ def wait_message(wait: Wait) -> str:
     return prefix + f"{wait.free} of {_slots_word(len(wait.labels))} free, needs {wait.needed}"
 
 
-def _could_start(key: str, table: Mapping[str, _Hold], done: set[str], held: Counter[str],
-                 capacities: Capacities) -> bool:
+def _short_of(key: str, resource: str, table: Mapping[str, _Hold], left: set[str], capacities: Capacities) -> set[str]:
+    """The holders in ``left`` of ``resource`` when they leave too few slots for ``key``'s claim, else none."""
+    holders = {k for k in left if table[k].held[resource]}
+    free = len(capacities.get(resource, ())) - sum(table[k].held[resource] for k in holders)
+    return holders if free < table[key].wants[resource][1] else set()
+
+
+def _blockers(key: str, table: Mapping[str, _Hold], left: set[str], capacities: Capacities) -> set[str]:
+    """The holds of ``left`` (not finished yet) that ``key`` can't finish before: those running inside its hook and,
+    per resource it waits for, the holders when they leave too few slots (`_short_of`) and every feasible request
+    ahead of its own. A claim only the owner can meet waits for the owner, never for a hold."""
+    out = {k for k in left if key in table[k].within}
     wants = table[key].wants
-    if not wants or _infeasible(wants, capacities):
-        return True  # running, or waiting for the owner to raise capacity: a wait, not a cycle
-    for resource, (request_id, needed) in wants.items():
-        ahead = any(k not in done and k != key and resource in h.wants and h.wants[resource][0] < request_id
-                    and not h.lock_wait and not _infeasible(h.wants, capacities) for k, h in table.items())
-        if ahead or len(capacities[resource]) - held[resource] < needed:
-            return False
-    return True
+    if _infeasible(wants, capacities):
+        return out
+    for resource, (request_id, _) in wants.items():
+        out |= _short_of(key, resource, table, left, capacities)
+        out |= {k for k in left if k != key and resource in table[k].wants and table[k].wants[resource][0] < request_id
+                and not table[k].lock_wait and not _infeasible(table[k].wants, capacities)}
+    return out
 
 
 def _stuck(table: Mapping[str, _Hold], capacities: Capacities) -> set[str]:
-    """Holds that can never finish, replaying the queue as if every hold that can finish did: a hold finishes once
-    its wait can be met and every hold running inside its hook has finished."""
-    held: Counter[str] = sum((h.held for h in table.values()), Counter())
-    done: set[str] = set()
-    progress = True
-    while progress:
-        progress = False
-        for key, h in table.items():
-            if key in done or any(key in o.within and k not in done for k, o in table.items()):
-                continue
-            if _could_start(key, table, done, held, capacities):
-                done.add(key)
-                held.subtract(h.held)
-                progress = True
-    return set(table) - done
+    """Holds that can never finish, replaying the queue as if every hold without `_blockers` finished."""
+    left = set(table)
+    while done := {k for k in left if not _blockers(k, table, left, capacities)}:
+        left -= done
+    return left
+
+
+def _deadlock(table: Mapping[str, _Hold], capacities: Capacities) -> set[str]:
+    """One closed cycle of stuck holds (empty when none): each member waits, directly or through others, for every
+    other member and for nothing outside. A hold queued behind a cycle is stuck too, but never a member. The smallest
+    set of holds any stuck hold waits for is always such a cycle: its members can't wait for fewer."""
+    stuck = _stuck(table, capacities)
+    waits_for = {k: _blockers(k, table, stuck, capacities) for k in table if k in stuck}
+    reached: list[set[str]] = []
+    for key in waits_for:
+        seen: set[str] = set()
+        todo = {key}
+        while todo:
+            todo = {b for k in todo for b in waits_for[k]} - seen
+            seen |= todo
+        reached.append(seen)
+    return min(reached, key=len, default=set())
 
 
 def deadlock_victim(rows: Sequence[Row], capacities: Capacities) -> Optional[tuple[str, str]]:
-    """``(hold, message)`` of the newest waiting hold whose giving up breaks a cycle of nested holds (a hook whose
-    command runs a managed hook that waits for a slot the outer hook holds, directly or across runs), or ``None``
-    when every hold can still finish: ordinary contention is never a cycle."""
+    """``(hold, message)`` of the waiting hold that gives up to break a cycle of nested holds (a hook whose command
+    runs a managed hook that waits for a slot the outer hook holds, directly or across runs), or ``None`` when every
+    hold can still finish: ordinary contention is never a cycle. Always a member of the `_deadlock` itself: the newest
+    whose giving up lets another member finish, else (several members each block it) the newest one short of slots
+    that members hold."""
     table = holds(rows)
-    stuck = _stuck(table, capacities)
-    waiting = sorted(((min(i for i, _ in table[k].wants.values()), k) for k in stuck if table[k].wants), reverse=True)
-    for _, key in waiting:
-        if len(_stuck({k: h for k, h in table.items() if k != key}, capacities)) < len(stuck) - 1:
-            return key, _cycle_message(table, stuck)
-    return None
+    cycle = _deadlock(table, capacities)
+    waiting = sorted((k for k in cycle if table[k].wants), key=lambda k: min(i for i, _ in table[k].wants.values()),
+                     reverse=True)
+    frees = (k for k in waiting
+             if not cycle - {k} <= _stuck({o: h for o, h in table.items() if o != k}, capacities))
+    short = (k for k in waiting if any(_short_of(k, r, table, cycle, capacities) for r in table[k].wants))
+    victim = next(frees, None) or next(short, None)
+    return None if victim is None else (victim, _cycle_message(table, cycle))
 
 
-def _cycle_message(table: Mapping[str, _Hold], stuck: set[str]) -> str:
+def _cycle_message(table: Mapping[str, _Hold], cycle: set[str]) -> str:
     def part(h: _Hold) -> str:
         has = ", ".join(sorted(h.held)) or "nothing"
         wants = f" and waits for {', '.join(sorted(h.wants))}" if h.wants else " and runs a hook that waits"
         return f"{h.hook} ({h.repo}) holds {has}{wants}"
-    return ("Shared resources would deadlock: " + "; ".join(part(table[k]) for k in sorted(stuck, key=lambda k: table[k].first))
+    return ("Shared resources would deadlock: " + "; ".join(part(table[k]) for k in sorted(cycle, key=lambda k: table[k].first))
             + ". This hook gave up so the others can run.")
 
 

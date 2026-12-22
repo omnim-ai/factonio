@@ -33,7 +33,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.validators import SLUG_RE, is_full_sha
+from ..foundation.validators import RESOURCE_NAME_RE, SLUG_RE, is_full_sha
 from ..foundation.vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
     HOOK_KINDS,
@@ -44,6 +44,7 @@ from ..foundation.vocabulary import (
     canonical_or_legacy,
     contains_holdout_reference,
     duration_or_none,
+    executed_formal_status,
     is_public_hook_name,
     is_utf8_text,
     mechanical_check_failed_flags,
@@ -112,13 +113,17 @@ def _opt_clean_str(value: Any) -> bool:
     return value is None or _clean_str(value)
 
 
-WAITING_MESSAGE_MAX = 200
+# Longer than any `resource_slots.wait_message`: its fixed text, the resource name (up to 64 characters) twice and two
+# counts, which SQLite keeps within 19 digits.
+WAITING_MESSAGE_MAX = 320
+_WAITING_MESSAGE_RE = re.compile(rf"Waiting for (?:the host hook lock|{RESOURCE_NAME_RE.pattern} resource): \S.*",
+                                 re.ASCII)
 
 
 def waiting_message_or_none(value: Any) -> Optional[str]:
-    """A server-written resource wait message (`resource_slots.wait_message`), else None."""
-    ok = (_clean_str(value) and isinstance(value, str) and value.startswith("Waiting for ")
-          and len(value) <= WAITING_MESSAGE_MAX)
+    """A server-written wait message (`resource_slots.wait_message`, `resource_store.LOCK_WAIT_MESSAGE`), else None."""
+    ok = (_clean_str(value) and isinstance(value, str) and len(value) <= WAITING_MESSAGE_MAX
+          and _WAITING_MESSAGE_RE.fullmatch(value) is not None)
     return value if ok else None
 
 
@@ -716,7 +721,7 @@ def _gate_counts(ev: Mapping[str, Any]) -> dict[str, int]:
     formal, ci, gate = (_as_mapping(ev.get(k)) for k in ("formal_spec", "ci_gate", "gate_loosening"))
     return {
         "harness_passed": sum(1 for h in entries if isinstance(h, Mapping) and h.get("ok") is True),
-        "harness_total": len(entries),
+        "harness_total": len(entries) + sum(1 for h in _unfinished_hooks(ev) if not h["optional"]),
         "formal_hooks": _int_count(formal.get("hook_count")),
         "formal_stale": _int_count(formal.get("stale_count")),
         "ci_passed": _int_count(ci.get("checks_passed")),
@@ -757,13 +762,50 @@ def _public_hook(res: Any, required: Mapping[str, Any], *, optional: bool) -> Op
             "duration_s": duration_or_none(res.get("duration_s")), "timeout_s": timeout_or_none(res.get("timeout_s"))}
 
 
+def _list_of_mappings(value: Any) -> list[Mapping[str, Any]]:
+    return [v for v in value if isinstance(v, Mapping)] if isinstance(value, list) else []
+
+
+def _hook_outcomes(ev: Mapping[str, Any], *keys: str) -> dict[str, bool]:
+    """``{public hook name: passed}`` of every completed hook a receipt lists under ``keys``."""
+    return {h["name"]: h.get("ok") is True for key in keys for h in _list_of_mappings(ev.get(key))
+            if is_public_hook_name(h.get("name"))}
+
+
+def _unfinished_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The declared hooks of a receipt that never completed, as ``pending`` `_public_hooks` entries: each
+    ``required_hooks`` entry without a result, then every other ``not_run_hooks`` name (an optional hook). They are
+    listed so that a run stopped early never reads as all passed; none of them is a result."""
+    done = _hook_outcomes(ev, "hook_results", "optional_hook_results")
+    names = ev.get("not_run_hooks")
+    declared = [*_list_of_mappings(ev.get("required_hooks")),
+                *({"name": n, "optional": True} for n in (names if isinstance(names, list) else []))]
+    out: dict[str, dict[str, Any]] = {}
+    for hook in declared:
+        name, kind = hook.get("name"), hook.get("kind")
+        if isinstance(name, str) and is_public_hook_name(name) and name not in done and name not in out:
+            out[name] = {"name": name, "kind": kind if isinstance(kind, str) and kind in HOOK_KINDS else None,
+                         "optional": hook.get("optional") is True, "status": "pending", "duration_s": None,
+                         "timeout_s": None}
+    return list(out.values())
+
+
+def _formal_status(ev: Mapping[str, Any]) -> Optional[str]:
+    """The receipt's Formal status, never better than what its required `formal_spec` hooks did
+    (`executed_formal_status`), so a receipt stored with the specs' sync alone is read by its evidence."""
+    done = _hook_outcomes(ev, "hook_results")
+    names = (h.get("name") for h in _list_of_mappings(ev.get("required_hooks"))
+             if h.get("kind") == "formal_spec" and h.get("optional") is not True)
+    return executed_formal_status(_status_of(ev.get("formal_spec")),
+                                  (done.get(n) if isinstance(n, str) else None for n in names))
+
+
 def _public_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Per-hook ``{name, kind, optional, status, duration_s, timeout_s}`` of a receipt's ``hook_results`` then its
-    executed ``optional_hook_results`` (``optional: true``; a name already listed is not repeated); ``kind`` and
-    ``optional`` fall back to the matching ``required_hooks`` entry. Strictly typed: no commands, output or errors."""
-    required_raw = ev.get("required_hooks")
-    required = {h["name"]: h for h in (required_raw if isinstance(required_raw, list) else [])
-                if isinstance(h, Mapping) and is_public_hook_name(h.get("name"))}
+    executed ``optional_hook_results`` (``optional: true``; a name already listed is not repeated), then its
+    `_unfinished_hooks`; ``kind`` and ``optional`` fall back to the matching ``required_hooks`` entry. Strictly typed:
+    no commands, output or errors."""
+    required = {h["name"]: h for h in _list_of_mappings(ev.get("required_hooks")) if is_public_hook_name(h.get("name"))}
     out: list[dict[str, Any]] = []
     for key, optional in (("hook_results", False), ("optional_hook_results", True)):
         results = ev.get(key)
@@ -771,7 +813,7 @@ def _public_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
             hook = _public_hook(res, required, optional=optional)
             if hook is not None and all(h["name"] != hook["name"] for h in out):
                 out.append(hook)
-    return out
+    return out + _unfinished_hooks(ev)
 
 
 def _check_group_durations(ev: Mapping[str, Any]) -> dict[str, Optional[float]]:
@@ -813,7 +855,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "harness_present": ev.get("harness_present") is True,
         "mechanical_checks": mechanical_checks,
         "mechanical_checks_failed": _mechanical_checks_failed(ev),
-        "formal_spec": _status_of(ev.get("formal_spec")),
+        "formal_spec": _formal_status(ev),
         "ci_gate": {
             "policy": policy if isinstance(policy, str) and policy in GATE_VERIFY_ON_CI_POLICIES else None,
             "required": ci.get("required") is True,

@@ -26,6 +26,18 @@ SHA64 = "b" * 64
 
 
 class TestVocabulary(unittest.TestCase):
+    def test_a_formal_status_never_credits_a_command_that_did_not_pass(self):
+        from factonio.foundation.vocabulary import executed_formal_status
+
+        for results, status in (([], "pass"), ([True, True], "pass"), ([True, None], "skipped"), ([None], "skipped"),
+                                ([False], "fail"), ([None, False, True], "fail"), ([1], "fail")):
+            with self.subTest(results=results):
+                self.assertEqual(executed_formal_status("pass", results), status)
+        for fresh in ("fail", "pending", "skipped", None):  # only a pass is ever lowered
+            for results in ([True], [None], [False]):
+                with self.subTest(fresh=fresh, results=results):
+                    self.assertEqual(executed_formal_status(fresh, results), fresh)
+
     def test_trail_phases_are_the_13_recordable_phases(self):
         from factonio.foundation.vocabulary import TRAIL_PHASES
 

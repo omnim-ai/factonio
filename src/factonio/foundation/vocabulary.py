@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Optional
@@ -601,6 +601,16 @@ def mechanical_check_failed_flags(receipt: Mapping[Any, Any]) -> list[str]:
 def _is_mechanical_check_flag(key: Any) -> bool:
     return isinstance(key, str) and (
         key in MECHANICAL_CHECK_BOOL_FLAGS or key in LEGACY_MECHANICAL_CHECK_BOOL_FLAGS or key.endswith("_ok"))
+
+
+def executed_formal_status(fresh: Optional[str], results: Iterable[Optional[bool]]) -> Optional[str]:
+    """A Formal Check status that never credits a command which did not pass. ``fresh`` judges the specs' freshness
+    alone; ``results`` holds each counted `formal_spec` hook's outcome (``None``: it never completed). A ``pass``
+    becomes ``fail`` when one failed, else ``skipped`` when one never completed; any other status stays."""
+    outcomes = list(results)
+    if fresh != "pass" or all(ok is True for ok in outcomes):
+        return fresh
+    return "skipped" if all(ok is True or ok is None for ok in outcomes) else "fail"
 
 
 def duration_or_none(value: Any) -> Optional[float]:

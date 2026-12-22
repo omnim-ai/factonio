@@ -228,6 +228,45 @@ class TestDeadlocks(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.assertIsNone(core.deadlock_victim(rows, self.CAPS))
 
+    @staticmethod
+    def _give_up(rows: list[dict[str, Any]], capacities: dict[str, tuple[str, ...]]) -> list[str]:
+        """The victims in turn, each gone before the next is asked for, until every remaining hold can finish."""
+        out: list[str] = []
+        while (victim := core.deadlock_victim([r for r in rows if r["hold"] not in out], capacities)) is not None:
+            out.append(victim[0])
+        return out
+
+    def test_a_hold_queued_behind_a_cycle_is_never_its_victim_even_when_it_blocks_others(self):
+        rows = [row(1, "outer", "browser", label="0", hook="e2e"),
+                row(2, "inner", "browser", needed=2, waiting=True, within="outer", hook="nested"),
+                row(3, "both", "browser", waiting=True, hook="both"), row(4, "both", "port", waiting=True, hook="both"),
+                row(5, "portOnly", "port", waiting=True, hook="port-only")]
+        self.assertIsNone(core.deadlock_victim(rows, self.CAPS))  # one slot: the owner must raise it, no cycle yet
+        raised = {**self.CAPS, "browser": ("0", "1")}
+        victim = core.deadlock_victim(rows, raised)
+        self.assertEqual(victim[0], "inner")
+        self.assertIn("e2e (r) holds browser", victim[1])
+        for bystander in ("both", "port-only"):  # the message names the cycle only
+            self.assertNotIn(bystander, victim[1])
+        self.assertEqual(self._give_up(rows, raised), ["inner"])
+        without = [r for r in rows if r["hold"] != "inner"]  # control: plain contention once the cycle is gone
+        self.assertIsNone(core.deadlock_victim(without, raised))
+        self.assertEqual(core.admission(without, "both", raised).labels, {"browser": ("1",), "port": ("1",)})
+
+    def test_a_nested_hold_waiting_on_someone_elses_cycle_is_spared_though_giving_up_would_free_its_outer(self):
+        # `c` holds the port its nested `z` needs behind `y`: that cycle keeps `b` (and its browser slot) from ending.
+        # `x`, nested in `a`, only waits for a browser slot, which it gets once the cycle is broken.
+        rows = [row(1, "a", "browser", label="0"), row(2, "b", "browser", label="1"), row(3, "c", "port", label="1"),
+                row(4, "y", "port", waiting=True, within="b"), row(5, "z", "port", waiting=True, within="c"),
+                row(6, "x", "browser", waiting=True, within="a")]
+        self.assertEqual(self._give_up(rows, {**self.CAPS, "browser": ("0", "1")}), ["z"])
+
+    def test_two_nested_claims_that_each_block_the_outer_hook_give_up_in_turn_and_the_queued_one_is_spared(self):
+        rows = [row(1, "outer", "browser", label="0"),
+                *(row(i, f"n{i}", "browser", needed=2, waiting=True, within="outer") for i in (2, 3)),
+                row(4, "fits", "browser", waiting=True, within="outer")]
+        self.assertEqual(self._give_up(rows, {"browser": ("0", "1")}), ["n3", "n2"])
+
 
 class TestOwnerEdits(unittest.TestCase):
     def test_only_busy_labels_this_edit_removes_drain(self):

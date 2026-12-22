@@ -21,8 +21,8 @@ from .approval import HarnessApprovalError, require_harness_approved, resolve_ap
 from .failure_log import collect_hook_runs, failed_hook_runs, failure_log_fields, with_full_streams
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (
-    classify_scenarios, first_output_line, harness_flags, hook_evidence, host_suffix, not_run_fields, not_run_hooks,
-    optional_hook_evidence, public_error, public_gate as _gate, remove_temp_dir, resolve_holdout_scope,
+    classify_scenarios, first_output_line, formal_run_status, harness_flags, hook_evidence, host_suffix, not_run_fields,
+    not_run_hooks, optional_hook_evidence, public_error, public_gate as _gate, remove_temp_dir, resolve_holdout_scope,
     supported_kwargs,
 )
 from .loosening import accepted_head, committed_text, existed_at
@@ -496,8 +496,7 @@ def _formal_duration(chk: dict[str, Any]) -> dict[str, Any]:
 
 def _formal_spec(chk: dict[str, Any], in_sync: bool, hidden: tuple[str, ...]) -> dict[str, Any]:
     formal = chk.get("formal_invariants") or {}
-    count = sum(1 for h in chk.get("hooks") or [] if isinstance(h, dict) and h.get("kind") == "formal_spec")
-    status = "skipped" if not count and in_sync else "pass" if in_sync else "fail"
+    status, count = formal_run_status(chk, in_sync)
     return {"status": status, "in_sync": in_sync, "checked": bool(formal.get("checked")), "hook_count": count,
             "stale_count": len(formal.get("stale_formal_specs") or []),
             "errors": [public_error(str(e), hidden) for e in formal.get("errors") or []], **_formal_duration(chk)}

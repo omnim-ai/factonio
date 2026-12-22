@@ -249,7 +249,7 @@ describe('Shared resources (owner capacity)', () => {
     let tree = edit(m, 'port')
     type(tree, 'name', 'ports')
     tree = refresh({ ...RESOURCES, items: RESOURCES.items.filter(r => r.name !== 'port') })
-    expect([resInput(tree, 'name').props['value'], stale(tree), saveBtn(tree).props['disabled']]).toEqual(['ports', 'port is no longer configured; saving adds it back.', false])
+    expect([resInput(tree, 'name').props['value'], stale(tree), saveBtn(tree).props['disabled']]).toEqual(['ports', 'port is no longer configured; saving adds ports, not port.', false])
     expect(find(tree, byAttr('data-action', 'add-resource'))).not.toBeNull()
     tree = refresh({ ...RESOURCES, items: [], error: 'Live slot use is unavailable: resources.db is unreadable: DatabaseError' })
     expect([resInput(tree, 'name').props['value'], stale(tree)]).toEqual(['ports', "The resource list couldn't be read; your draft is kept."])
@@ -618,6 +618,25 @@ describe('Shared resources (owner capacity)', () => {
     expect(draftNote(edit(m, 'browser'))).toBeNull()
   })
 
+  test('a renamed draft of a removed resource warns that saving adds only the new name, and does exactly that', async () => {
+    const GONE = { name: 'port', slots: [], in_use: 1, queued: 0, busy: ['10001'], retiring: ['10001'], configured: false }
+    const draining = { ...WIDE, items: [WIDE.items[0]!, GONE] }
+    const m = openResources(server(NO_BUSY, saved, draining), WIDE)
+    type(edit(m, 'port'), 'name', 'ports')
+    let tree = show(m, draining)
+    expect([rowNames(tree), draftNote(tree)]).toEqual([['browser', 'port'], 'port is no longer configured; saving adds ports, not port.'])
+    expect(normText(get(resSection(tree), byAttr('data-resource', 'port')))).toBe('port 10001 Removed · 1 removed slot finishing')
+    const noteFor = (name: string) => { type(m.render(), 'name', name); return draftNote(m.render()) }
+    expect(['port', ' port ', '', 'browser', 'ports'].map(noteFor)).toEqual([
+      'port is no longer configured; saving adds it back.', 'port is no longer configured; saving adds it back.',
+      'port is no longer configured.', 'port is no longer configured.', 'port is no longer configured; saving adds ports, not port.',
+    ])
+    tree = m.render()
+    expect([resInput(tree, 'name').props['value'], restLog(m)]).toEqual(['ports', []])
+    await saveResources(m)
+    expect(committed(m)).toEqual([{ browser: WIDE.items[0]!.slots, ports: ['10001', '10002'] }])
+  })
+
   test('Cancel and Escape drop the form', () => {
     const m = openResources()
     let tree = edit(m, 'browser')
@@ -682,6 +701,15 @@ describe('Resources tab (GET /v2/resources)', () => {
     click(tree, get(tree, byAttr('data-resource', 'port')))
     tree = m.tree()
     expect(normText(get(get(tree, byAttr('data-resource-detail', 'port')), hasCls('fc2-res-slot')))).toBe('10001 Free')
+  })
+
+  test('only a resource whose removed slots are still held reads Removed; one that is only asked for is not configured', () => {
+    const asked = { name: 'gpu', slots: [], retiring: [], in_use: 0, queued: 1, queue: [{ ...BOARD.items[0]!.queue[0]!, needed: 1 }] }
+    const draining = BOARD.items.find(r => r.name === 'gpu')!
+    const said = (items: unknown[]) => findAll(openTab({ ...BOARD, items }).tree(), n => n.props['role'] === 'option').map(h => normText(h.node))
+    expect(said([asked])).toEqual(['gpu Not configured · 1 waiting'])
+    expect(said([{ ...draining, queued: 1 }])).toEqual(['gpu Removed · 2 in use · 1 waiting'])
+    expect(said([{ ...asked, slots: [{ label: '0', holder: null }] }])).toEqual(['gpu 0/1 in use · 1 waiting'])
   })
 
   test('reloads when the tab opens and polls every 3 s while it is open', () => {

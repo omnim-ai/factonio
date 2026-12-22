@@ -12,7 +12,7 @@ from typing import Any, Optional, Sequence
 
 from ..foundation.validators import FULL_SHA_RE, is_full_sha
 from ..foundation.vocabulary import HOLDOUT_REDACTED, canonical_or_legacy, duration_or_none
-from ..trail.live_progress import waiting_message_or_none
+from ..trail.live_progress import WAITING_MESSAGE_MAX, waiting_message_or_none
 from ..metrics.workstream_summary import (
     PANEL_SEVERITY,
     LandingIndex,
@@ -432,9 +432,10 @@ def _formal_rows(receipt: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 
 def _status_text(group: str, item: Mapping[str, Any], roots: Sequence[str]) -> Optional[str]:
-    """A harness hook's resource wait message (`waiting_message_or_none`): the only per-check status line served."""
+    """A harness hook's resource wait message (`waiting_message_or_none`), served whole: the only per-check status
+    line."""
     message = waiting_message_or_none(item.get("waiting_message")) if group == "harness" else None
-    return served_text(message, roots=roots) if message else None
+    return served_text(message, WAITING_MESSAGE_MAX, roots) if message else None
 
 
 def checks_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]] = None, roots: Sequence[str] = ()
@@ -442,20 +443,23 @@ def checks_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]] = Non
     """``harness`` rows (path-free hook names and statuses) of the one repo-scoped, retry-filtered Mechanical
     Verification receipt the unit's stage was decided from (`unit_checks` ``receipt``), its ``formal`` outcome row,
     then ``ci`` rows of the forge checks in the unit's Merge Gate snapshot when it is pinned to the unit's current
-    head (never a stale one). Each row carries its wall ``duration_seconds``; a CI row its forge ``https:`` link.
+    head (never a stale one). A hook that a finished run never completed reads ``skipped``: nothing will run it. Each
+    row carries its wall ``duration_seconds``; a CI row its forge ``https:`` link.
     shortcut: ``repro_command`` stays ``None`` because neither the public receipt nor a snapshot this projection
     reads carries hook commands; serve it once one does."""
     receipt = mv_receipt(unit)
+    finished = receipt.get("live") is not True and receipt.get("status") in ("pass", "fail")
     ci = _mapping(_mapping(gate["snapshot"]).get("ci")).get("checks") or () if gate and not gate["stale"] else ()
     rows = []
     for group, items in (("harness", receipt.get("hooks") or ()), ("formal", _formal_rows(receipt)), ("ci", ci)):
         for item in map(_mapping, items if isinstance(items, (list, tuple)) else ()):
             name = served_text(item.get("name"), 120, roots)
             if name:
+                state = CHECK_STAGE.get(str(item.get("status")), "pending")
                 rows.append({"group": group, "name": name, "repro_command": None,
                              "url": _https_url(item.get("url"), roots) if group == "ci" else None,
                              "duration_seconds": duration_or_none(item.get("duration_s")),
-                             "state": CHECK_STAGE.get(str(item.get("status")), "pending"),
+                             "state": "skipped" if finished and group == "harness" and state == "pending" else state,
                              "status_text": _status_text(group, item, roots)})
     return rows
 

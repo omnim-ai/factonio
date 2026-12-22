@@ -9121,6 +9121,7 @@ function User({ u }) {
     ]
   });
 }
+var slotUse = (r) => r.slots.length > 0 ? `${r.in_use}/${r.slots.length} in use` : r.retiring.length > 0 ? `Removed · ${r.in_use} in use` : "Not configured";
 function ResourceList({ items, selected, onSelect }) {
   return /* @__PURE__ */ jsx30("div", {
     className: "fc2-res-list",
@@ -9144,7 +9145,7 @@ function ResourceList({ items, selected, onSelect }) {
             /* @__PURE__ */ jsxs22("span", {
               className: "fc2-help",
               children: [
-                r.slots.length > 0 ? `${r.in_use}/${r.slots.length} in use` : `Removed · ${r.in_use} in use`,
+                slotUse(r),
                 r.queued > 0 ? /* @__PURE__ */ jsx30("span", {
                   className: "fc2-tone",
                   "data-tone": "warn",
@@ -10104,7 +10105,11 @@ function staleNote(resources, d) {
     return `The resource list couldn't be read; your draft is kept.`;
   if (d.original === null || editedOf(resources, d) !== undefined)
     return null;
-  return `${d.original} is no longer configured; saving adds it back.`;
+  const gone = `${d.original} is no longer configured`;
+  const name = d.name.trim();
+  if (name === d.original)
+    return `${gone}; saving adds it back.`;
+  return name === "" || Object.hasOwn(othersOf(resources, d), name) ? `${gone}.` : `${gone}; saving adds ${name}, not ${d.original}.`;
 }
 function placement(resources, draft) {
   if (draft === null)

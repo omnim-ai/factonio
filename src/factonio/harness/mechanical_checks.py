@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.ports import EnvSession
-from ..foundation.vocabulary import redact_holdout_text
+from ..foundation.vocabulary import executed_formal_status, redact_holdout_text
 from .approval import resolve_approval_key
 from .check import check_harness
 from .failure_log import collect_hook_runs, failed_hook_runs, with_full_streams
@@ -193,6 +193,17 @@ def harness_flags(chk: dict[str, Any]) -> dict[str, bool]:
         "read_only_probes_ok": bool((chk.get("read_only_probes_results") or {}).get("ok")),
         "formal_specs_in_sync": bool(in_sync),
     }
+
+
+def formal_run_status(chk: Mapping[str, Any], in_sync: bool) -> tuple[Optional[str], int]:
+    """``(status, hook count)`` of a run's Formal Check: the specs' sync, never better than what their hooks did
+    (`executed_formal_status`; a failed optional hook does not count against it)."""
+    hooks = [h for h in chk.get("hooks") or [] if isinstance(h, dict) and h.get("kind") == "formal_spec"]
+    done = {r.get("name"): r.get("ok") is True for r in (chk.get("hook_results") or {}).get("results") or []
+            if isinstance(r, dict)}
+    fresh = "fail" if not in_sync else "pass" if hooks else "skipped"
+    counted = (h for h in hooks if h.get("optional") is not True or h.get("name") not in done)
+    return executed_formal_status(fresh, (done.get(h.get("name")) for h in counted)), len(hooks)
 
 
 def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths: Sequence[str] = (),

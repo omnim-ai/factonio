@@ -159,11 +159,15 @@ const drainConfirm = (busy: Busy | null, saving: boolean, blocked: string | null
 const editedOf = (resources: ResourcesPolicyV2, d: ResourceDraft): SharedResourceV2 | undefined =>
   resources.items.find(r => r.configured && r.name === d.original)
 
-/** Why the open draft's resource is not configured in the latest list (removed elsewhere, or the list is unreadable), else null. */
+/** Why the open draft's resource is not configured in the latest list (removed elsewhere, or the list is unreadable) and
+ * what saving adds: the original only under its own name, else just the draft's name; null while it is configured. */
 function staleNote(resources: ResourcesPolicyV2, d: ResourceDraft): string | null {
   if (resources.error !== null) return `The resource list couldn't be read; your draft is kept.`
   if (d.original === null || editedOf(resources, d) !== undefined) return null
-  return `${d.original} is no longer configured; saving adds it back.`
+  const gone = `${d.original} is no longer configured`
+  const name = d.name.trim()
+  if (name === d.original) return `${gone}; saving adds it back.`
+  return name === '' || Object.hasOwn(othersOf(resources, d), name) ? `${gone}.` : `${gone}; saving adds ${name}, not ${d.original}.`
 }
 
 /** Where the open draft renders: in its resource's row while the shown list has it configured, else on its own (a new

@@ -214,6 +214,15 @@ describe('one row grammar for Build, Mechanical Verification and AI Verification
     }
   })
 
+  test('a run stopped before every required command ran never reads passed: current and history', () => {
+    const glyph = (n: HostNode, name: string) => get(get(n, x => x.props['data-name'] === name), byAttr('role', 'img')).props['aria-label']
+    const stopped = unit({ spine: ['pass', 'fail', 'pending', 'pending'], stage_flow: flow('pass', 'fail', 'pending'), rounds: [round(1, [build('done', 600)], mech(1, 3, 9, 'skipped')), round(2, [build('done', 300)], mech(1, 3, 9, 'skipped'))] })
+    const p = peek(mount(stopped), 'mechanical_verification')
+    expect([rows(p), glyph(p, 'Harness')]).toEqual([['Harness 1/3 9s', 'Formal Skipped'], 'Harness rejected'])
+    const hist = get(p, hasCls('fc2-hist'))
+    expect([table(hist), findAll(hist, hasCls('fc2-spine-step')).map(h => h.node.props['data-state'])]).toEqual([[['Round', 'Harness', 'Formal'], ['1', '1/3', 'Skipped']], ['fail', 'skipped']])
+  })
+
   test('Harness reads its own counts: a receipt failing only on Formal keeps Harness green and the failure on Formal', () => {
     const failing = (passed: number, total: number, formal: string | null) => ({ ...run(passed, total, 40, formal), state: 'fail' })
     const u = unit({ spine: ['pass', 'fail', 'pending', 'pending'], stage_flow: flow('pass', 'fail', 'pending'),
