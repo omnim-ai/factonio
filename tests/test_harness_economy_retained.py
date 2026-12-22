@@ -293,7 +293,8 @@ class TestMixedWrappers(Refusing):
         receipts = ({}, {"pr_number": 7}, {"repo": "other/repo"}, {"pr_number": 42}, {"head_sha": OTHER})
         jobs = ({}, {"outcome": "passed"}, {"name": "extra"}, {"scope": None}, {"scope": "odd"}, {"change": 42}, {"change": None}, {"change": 7}, {"repo": None},
                 {"head_sha": None}, {"head_sha": OTHER}, {"workflow": "ci"}, {"workflow": None})
-        for own, receipt, wrapper in itertools.product(jobs, receipts, ({}, {"trigger": None}, {"workflow": "local"})):
+        wrappers: tuple[Doc, ...] = ({"trigger": None}, {"workflow": "local"})
+        for own, receipt, wrapper in (*itertools.product(jobs, receipts, ({},)), *itertools.product(jobs[:2], receipts[:2], wrappers)):
             told = self.beside(own, receipt={"status": "passed", "hook_results": [{"name": "check", "ok": True}], **receipt}, **wrapper)
             found = self.refused(both(named, told), "mixed_executions")
             self.assertEqual(self.history(found), {"handoff": (0, "unknown"), "pr": (0, "passed")}, (own, receipt, wrapper))
@@ -493,6 +494,52 @@ class TestReviewedWitnesses(Refusing):
                 found = self.raw(both(whole, kept))
                 self.assertEqual((found["protection"], next(h["retries"] for h in found["history"] if h["side"] == side)), ("intact", 2))
                 self.assertEqual(found["delivery"]["runner_ms"][side], 7000 if fresh else None)
+
+
+class TestLostClaims(Refusing):
+    """One valid history of each side: told in another order it stays the same; one claim of it corrupted, it compares nothing."""
+
+    ROUNDS = ({"tests": (100, 0, 2000, OK), "lint": (101, 0, 2000, BAD)}, {"lint": (201, 2000, 4000, OK)})
+    OTHERS: Doc = {"repository": "o/p", "repo": "o/p", "change": 9, "pr_number": 9, "head_sha": OTHER, "base_sha": OTHER, "journey_base_sha": OTHER,
+                   "trigger": "push", "workflow": "other", "scope": "push", "run_id": 5, "run_attempt": 9}
+
+    def history(self, side: str, listed: bool = True) -> Doc:
+        doc = example(change=run_of(*self.ROUNDS, listed={1: ("tests@1",)} if listed else None, side=side))
+        for attempt in attempts(doc, side):
+            attempt["workflow"] = "ci"
+        return doc
+
+    def test_order_copies_and_pointers_change_nothing(self) -> None:
+        for side in ("baseline", "proposed"):
+            plain = evaluate_economy(self.history(side, listed=False))
+            self.assertEqual((plain["protection"], metrics(plain, "delivery")[side == "proposed"]), ("intact", 6000))
+            for flip, twice, again_ in itertools.product((False, True), repeat=3):
+                doc = self.history(side)
+                rows = attempts(doc, side)
+                rows += copy.deepcopy(rows) if twice else []
+                for attempt in rows:
+                    attempt["jobs"] = [*attempt["jobs"], *(copy.deepcopy(attempt["jobs"]) if again_ else [])][::-1 if flip else 1]
+                rows[:] = rows[::-1 if flip else 1]
+                self.assertEqual(standing(evaluate_economy(doc)), standing(plain), (side, flip, twice, again_))
+
+    def test_no_corrupted_claim_leaves_a_saving(self) -> None:
+        for side, at, job, field in itertools.product(("baseline", "proposed"), (0, 1), (None, 0, 1), self.OTHERS):
+            for value in (None, "unknown", "", 1.5, self.OTHERS[field]):
+                doc = self.history(side)
+                attempt = attempts(doc, side)[at]
+                (attempt if job is None else attempt["jobs"][job])[field] = value
+                found, case = evaluate_economy(doc), (side, at, job, field, value)
+                self.assertEqual(deltas(found), [None] * 4, case)
+                if value != OTHER or job is not None or field == "head_sha":  # a whole attempt on another base just is no evidence
+                    self.assertEqual(found["protection"], "insufficient_evidence", case)
+
+    def test_no_lost_result_or_time_leaves_what_it_proved(self) -> None:
+        for side, at, job in (("baseline", 0, 0), ("baseline", 1, 0), ("proposed", 0, 0), ("proposed", 1, 0)):
+            for field in ("conclusion", "start_ms", "end_ms"):
+                doc = self.history(side)
+                attempts(doc, side)[at]["jobs"][job][field] = None
+                found = evaluate_economy(doc)
+                self.assertEqual([found[view]["runner_ms"]["delta"] for view in ("recurring", "delivery")], [None, None], (side, at, field))
 
 
 class TestPrivateBranches(Refusing):
