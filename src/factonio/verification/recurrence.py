@@ -43,13 +43,14 @@ from .retry_assessment import (
     DECISION_SCHEMA, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, active_allowance, amendment_done,
     approval_digest, assessment_card, assessment_idempotency_key, completed_result, result_digest, assessment_stamps, assessment_trigger, counts_agree,
     SPAWN_ASSESSMENT, assessment_problem, creation_agrees, current_assessment, decided_result, decision_binding_failures, decision_effect, decision_mode,
-    decision_schema, decision_terms, keyed_card, newer_contract, newest_run_id, own_records,
+    decision_schema, decision_terms, keyed_card, ledger_open_code_ids, newer_contract, newest_run_id, own_records,
     parse_retry_decision_stamp, retry_allowance,
 )
-from .review_correction import CORRECTION_FIELDS, build_corrections, parse_linkable
+from .review_correction import CORRECTION_FIELDS, build_corrections, parse_linkable, undeliverable_terms
 from .rounds import (
     SPAWN_BUILD as SPAWN_BUILD, ChangeScope, Charged, Pin, board_order, change_diff_command as change_diff_command,
-    change_scope, charge_problem, header_claims, interval_problem, named_identities, opened_on, pin_of, run_claims, same_change, scope_agrees, sealed_digest, settled_run, target_terms, unit_rounds,
+    change_scope, charge_problem, header_claims, interval_problem, later_completion, named_identities, opened_on,
+    panel_lane_cards, parse_prior_sources, pin_of, reported, run_claims, same_change, scope_agrees, sealed_digest, settled_run, target_terms, unit_rounds,
 )
 
 REPEAT, ABSENT, UNAVAILABLE = "repeat", "absent", "unavailable"
@@ -143,7 +144,7 @@ class _Rounds:
     selected and decoded once whatever number of findings later name them."""
 
     def __init__(self, tasks: Any, runs_by_task: Any, unit: Optional[str], scope: Optional[ChangeScope],
-                 workstream: Optional[str] = None) -> None:
+                 workstream: Optional[str] = None, rows: Sequence[Any] = ()) -> None:
         self.runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
         self.scope, self.workstream, self.unit = scope, workstream, unit
         cards = board_order([*unit_cards(tasks, unit), *_twice_filed(tasks, unit)])
@@ -155,6 +156,7 @@ class _Rounds:
         self.members = {(n, lane): governing_members(rnd, lane) for n, rnd in enumerate(self.rounds, start=1)
                         for lane in dict.fromkeys(map(card_lane, rnd)) if lane is not None}
         self._add_strays(tasks)
+        self._add_lost_members(rows)
         self._final: dict[str, tuple[Optional[Mapping[str, Any]], Optional[dict[str, Any]]]] = {}
 
     def _add_strays(self, tasks: Any) -> None:
@@ -173,20 +175,31 @@ class _Rounds:
                     self.members[key] = [*self.members[key], t]
                     self.strays.setdefault(key, {})[str(t["id"])] = t
 
+    def _add_lost_members(self, rows: Sequence[Any]) -> None:
+        """A Card the Trail ``rows`` record for a governing panel stays its member when the board lost it, or its panel
+        line: a ``done`` Card without any run, so what it reported is unreadable (`unreadable`), never absent."""
+        recorded = panel_lane_cards(rows)
+        for key, found in self.members.items():
+            held = {str(c["id"]) for c in found}
+            lost = sorted(recorded.get((_panel_id(found[-1]) or "", key[1]), set()) - held) if found and recorded else []
+            self.members[key] = [*found, *({"id": cid, "status": "done", "phase": "verify", "lost": True} for cid in lost)]
+
     def final(self, card: Mapping[str, Any]) -> tuple[Optional[Mapping[str, Any]], Optional[dict[str, Any]]]:
         """``card``'s completing run (`settled_run`) and its decoded metadata (``None``: it does not decode)."""
         cid = str(card["id"])
         if cid not in self._final:
-            run = settled_run(card, self.runs.get(card["id"]))
+            run = None if card.get("lost") else settled_run(card, self.runs.get(card["id"]))
             self._final[cid] = run, _decoded(run)
         return self._final[cid]
 
     def unreadable(self, card: Mapping[str, Any]) -> bool:
         """A ``done`` Card without any run row lost its completing record (archived without a run never completed,
-        and a cancelled, reclaimed or rerun newest run settles nothing); else its completing run does not decode."""
-        if str(card.get("status") or "").strip().lower() == "done" and not self.runs.get(card["id"]):
+        and a cancelled, reclaimed or rerun newest run settles nothing); else its completing run does not decode or
+        reported nothing (`reported`): an empty report is no completion evidence and never revives an older one."""
+        if card.get("lost") or str(card.get("status") or "").strip().lower() == "done" and not self.runs.get(card["id"]):
             return True
-        return self.final(card)[1] is None
+        run, meta = self.final(card)
+        return meta is None or run is not None and not reported(meta)
 
     def records(self, n: int, lane: Optional[str]) -> list[Mapping[str, Any]]:
         """Round ``n``'s Build and, for ``lane``, its governing Verify Cards."""
@@ -251,10 +264,9 @@ class _Rounds:
 
 def governing_rejections(tasks: Any, runs_by_task: Any, reports: Sequence[Mapping[str, Any]], *,
                          unit: Optional[str]) -> dict[tuple[int, str], list[Mapping[str, Any]]]:
-    """``{(round, lane): the rejecting members of that round's governing Verdict}`` for each round whose governing
-    Verdict (`governing_members`) completed: each member a `settled_run` that is the very run its report
-    (``reports``: `review_reports`) was read from. A round whose governing Card was cancelled, interrupted or rerun is
-    absent: an older report never revives."""
+    """``{(round, lane): the rejecting members of its governing Verdict}`` for each round whose governing Verdict completed:
+    each member a `settled_run` that is the very run its report (``reports``: `review_reports`) was read from. A cancelled,
+    interrupted or rerun governing Card leaves its round out: an older report never revives."""
     return _Rounds(tasks, runs_by_task, unit, None).rejections(reports)
 
 
@@ -357,26 +369,42 @@ def _claimable(body: Any) -> set[str]:
     return {fid for fid, classified in prior.items() if classified == ("code", "blocking")} | set(linkable)
 
 
-def _claimed(meta: Mapping[str, Any], claimable: Collection[str]) -> set[str]:
-    """The ``claimable`` ids a readable report actually links: re-reported ``open`` with evidence, or named with
-    evidence by a new blocking ``code`` finding's ``related_prior``."""
+def _claimed(meta: Mapping[str, Any], claimable: Collection[str]) -> tuple[set[str], set[str]]:
+    """The ``claimable`` ids a readable report actually links: ``(re-reported ``open`` with evidence, named with
+    evidence by a new blocking ``code`` finding's ``related_prior``)``."""
     opened = [i.get("id") for i in _items(meta.get("prior_findings")) if isinstance(i, Mapping)
               and i.get("status") == "open" and not _blank(i.get("evidence"))]
     related = [i.get("related_prior") for i in _items(meta.get("findings")) if isinstance(i, Mapping)
                and i.get("kind") == "code" and i.get("severity") == "blocking"]
     linked = [r.get("id") for r in related if isinstance(r, Mapping) and not _blank(r.get("evidence"))]
-    return {fid for fid in opened + linked if isinstance(fid, str) and fid in claimable}  # stored ids: any JSON value
+    kept = [{fid for fid in ids if isinstance(fid, str) and fid in claimable} for ids in (opened, linked)]  # any JSON value
+    return kept[0], kept[1]
+
+
+def _pinned_runs(body: Any, opened: Collection[str], linked: Collection[str]) -> set[tuple[str, str]]:
+    """``(source Card, run)`` each claimed id was read from, as the stamp its claim rests on pinned it."""
+    try:
+        read, link = parse_prior_sources(card_header_block(body)) or {}, parse_linkable(body) or {}
+    except ValueError:
+        return set()
+    pins = [(fid, read[fid][0]) for fid in opened if fid in read] + [(fid, link[fid]) for fid in linked if fid in link]
+    return {(fid.split("#", 1)[0], run) for fid, run in pins if run is not None}
 
 
 def _newest_claims(rounds: _Rounds, lane: str) -> tuple[list[str], set[str]]:
-    """``(unreadable Card ids, claimed earlier ids)`` of the newest round's governing ``lane`` Verdict."""
+    """``(unreadable Card ids, claimed earlier ids)`` of the newest round's governing ``lane`` Verdict. A claim pinned to
+    a run its source Card no longer has makes that Card unreadable: another run of it never stands in."""
     members = rounds.members.get((len(rounds.rounds), lane), [])
     claimable = [_claimable(m.get("body")) for m in members]
     if not any(claimable):
         return [], set()
     bad = [str(m["id"]) for m in members if rounds.unreadable(m)]
-    return bad, set() if bad else {fid for m, ids in zip(members, claimable, strict=True)
-                                   for fid in _claimed(rounds.final(m)[1] or {}, ids)}
+    if bad:
+        return bad, set()
+    claims = [_claimed(rounds.final(m)[1] or {}, ids) for m, ids in zip(members, claimable, strict=True)]
+    pins = {pin for m, found in zip(members, claims, strict=True) for pin in _pinned_runs(m.get("body"), *found)}
+    held = {cid: {str(r.get("id")) for r in rounds.runs.get(cid) or ()} for cid, _ in pins}
+    return sorted({cid for cid, run in pins if held[cid] and run not in held[cid]}), {i for found in claims for i in found[0] | found[1]}
 
 
 def _unreadable_governing(rounds: _Rounds) -> list[str]:
@@ -437,13 +465,14 @@ def _evidence(rounds: _Rounds, tasks: Any, unit: Optional[str], unfinished: Sequ
 def _unit_evidence(rounds: _Rounds, tasks: Any, unit: Optional[str], unfinished: Sequence[str], *, required: bool
                    ) -> RepeatEvidence:
     """`repeat_evidence` with the newest round itself, linked or not: every stop, answer and grant rests on its Build
-    and governing Verify runs, so one that does not decode is unavailable. ``required``: a stop of the newer contract
+    and governing Verify runs, so one that does not decode, or a review that reported nothing, is unavailable. ``required``: a stop of the newer contract
     rests on it, so a ``done`` Card without its completing run is too; else that stays the legacy it was, unless a link
     claims it."""
     evidence, newest = _evidence(rounds, tasks, unit, unfinished), rounds.newest() if unit_builds(tasks, unit) else []
     bad = tuple(dict.fromkeys([*evidence.unreadable, *(
-        str(c["id"]) for c in newest if rounds.final(c)[1] is None or required and rounds.final(c)[0] is None
-        and str(c.get("status") or "").strip().lower() == "done")]))
+        str(c["id"]) for c in newest if rounds.final(c)[1] is None
+        or rounds.unreadable(c) and (required or c.get("phase") != "build" and bool(rounds.runs.get(c["id"])))
+        or required and rounds.final(c)[0] is None and str(c.get("status") or "").strip().lower() == "done")]))
     if bad:
         return RepeatEvidence(UNAVAILABLE, [], bad)
     records = {r["card_id"]: r for r in (*evidence.records, *_records(rounds, newest))}
@@ -512,7 +541,8 @@ class RetrySnapshot(NamedTuple):
     runs: Mapping[str, Any]
     keys: Mapping[str, str]  # Card id -> idempotency key
     decisions: Sequence[Any]
-    spawns: Sequence[Any]  # the creation records: `SPAWN_ASSESSMENT` and `SPAWN_BUILD` rows, append order
+    spawns: Sequence[Any]  # `SPAWN_ASSESSMENT`, `SPAWN_BUILD`, `SPAWN_VERIFY` and `COMPLETE_ASSESSMENT` rows, append order
+    restricted: Optional[Sequence[str]] = ()  # the hidden scenario files' names (``None``: they could not be listed)
 
 
 class Terms(NamedTuple):
@@ -598,7 +628,7 @@ def _contract_failures(row: Mapping[str, Any], card: Mapping[str, Any], s: Retry
     ev, newer = row["evidence"], newer_contract(card, s.spawns)
     if decision_schema(ev) != DECISION_SCHEMA:
         return ["it answers a newer assessment under the original contract"] if newer else []
-    if ev.get("approval_sha256") != approval_digest(row):
+    if ev.get("approval_sha256") != approval_digest(row) or row.get("result", "recorded") != "recorded":
         return ["its recorded terms are not the ones the owner approved"]
     return ["it names other governing runs than its assessment was opened on"] \
         if newer and _creation(card, s).get("governing") != ev.get("governing") else []
@@ -656,8 +686,10 @@ def governing_terms(s: RetrySnapshot, builds: Sequence[Mapping[str, Any]] = (), 
     card = assessment_card(s.tasks, cid)
     decision.update(result=decided_result(ev, s.runs.get(cid)),
                     trigger=assessment_trigger(card.get("body")) if card is not None else RETRY_LIMIT)
-    stale = decision_schema(ev) == DECISION_SCHEMA and newest_run_id(s.runs.get(cid)) != ev.get("assessment_run_id")
-    rounds = rounds or _Rounds(s.tasks, s.runs, s.unit, change_scope(s.repo), s.workstream)
+    run_id = ev.get("assessment_run_id")
+    stale = decision_schema(ev) == DECISION_SCHEMA and (
+        newest_run_id(s.runs.get(cid)) != run_id or later_completion(cid, run_id, s.spawns) is not None)
+    rounds = rounds or _Rounds(s.tasks, s.runs, s.unit, change_scope(s.repo), s.workstream, s.spawns)
     return Terms(decision, charges or _terms_problem(row, s, rounds), stale, charges,
                  frozenset(c for r in mine for c in decision_cards(r)))
 
@@ -727,6 +759,7 @@ class RetryAuthority(NamedTuple):
     lifetime: int  # the Unit's Retries over every Build
     unfinished: tuple[str, ...] = ()  # the Unit's unfinished Verify Cards: a grant stands, but no Build starts yet
     unproven: str = ""  # why the pending episode's completed result is not the one its completion recorded
+    hidden: Optional[frozenset[str]] = frozenset()  # `report_names` the granted Build's terms were checked against
 
     @property
     def granted(self) -> bool:
@@ -758,9 +791,24 @@ def _stop(verdict: Mapping[str, Any], terms: Terms, current: Optional[Mapping[st
 def _unproven(card: Mapping[str, Any], s: RetrySnapshot) -> str:
     """Why the completed result of assessment ``card`` is not proven to be the one its newest run completed with
     (``""``: it is, or the Card holds none yet): `assessment_problem`."""
-    listed = s.runs.get(str(card.get("id"))) or ()
-    result = completed_result(listed)
-    return assessment_problem(card, newest_run_id(listed), result_digest(result, card.get("body")), s.spawns) if result else ""
+    listed, cid = s.runs.get(str(card.get("id"))) or (), str(card.get("id"))
+    result, run_id = completed_result(listed), newest_run_id(listed)
+    later = later_completion(cid, run_id, s.spawns)
+    if later is not None:
+        return f"assessment Card {cid} completed run {later} after run {run_id}, but the board no longer holds that newer run"
+    return assessment_problem(card, run_id, result_digest(result, card.get("body")), s.spawns) if result else ""
+
+
+def _undelivered(decision: Mapping[str, Any], s: RetrySnapshot, hidden: Optional[Collection[str]]) -> str:
+    """Why the next Build cannot receive the terms ``decision`` approved (``""``: it can, or it is an original one, whose
+    contract withheld them in place): asked again at each use, since what must be withheld can change after the answer."""
+    if hidden is None:
+        return f"the restricted names cannot be listed, so what decision {decision['id']} approved cannot be delivered safely"
+    card = assessment_card(s.tasks, decision["assessment_card_id"])
+    if card is None or not newer_contract(card, s.spawns):
+        return ""
+    lost = undeliverable_terms(decision["choice"], decision["result"], decision["why"], ledger_open_code_ids(card.get("body")), hidden)
+    return f"the approved {', '.join(lost)} of decision {decision['id']} would be withheld from the Build it directs" if lost else ""
 
 
 def _stop_problem(stop: Optional[str], s: RetrySnapshot, terms: Terms, current: Optional[Mapping[str, Any]],
@@ -843,7 +891,7 @@ def retry_authority(s: RetrySnapshot, entry: Optional[Mapping[str, Any]]) -> Ret
     governing decision and its charges, usable or not), then whether it can be acted on. ``entry``: the Unit's
     `summarize_unit_retries` entry."""
     builds, unfinished = unit_builds(s.tasks, s.unit), unfinished_verify_cards(s.tasks, s.unit)
-    rounds = _Rounds(s.tasks, s.runs, s.unit, change_scope(s.repo), s.workstream)
+    rounds = _Rounds(s.tasks, s.runs, s.unit, change_scope(s.repo), s.workstream, s.spawns)
     terms = governing_terms(s, builds, rounds)
     decision, (current, known) = terms.decision, _current(s, builds, terms.answered)
     mode = decision_mode(s.mode, decision)
@@ -852,6 +900,10 @@ def retry_authority(s: RetrySnapshot, entry: Optional[Mapping[str, Any]]) -> Ret
         builds, s.max_retries, decision, amendment_done(s.tasks, decision, s.workstream, s.unit, s.runs, s.repo.get("repo")),
         budget=check_unit_retry_budget(entry, s.max_retries), runs=s.runs, mode=mode,
         newest_rejected=directed and newest_build_rejected(rounds, s.tasks, s.unit, unfinished))
+    hidden: Optional[frozenset[str]] = frozenset()  # a Build after an amendment carries none of the decision's terms
+    if decision is not None and verdict["allowed"] and decision_effect(mode, decision["choice"]) != "amendment":
+        hidden = report_names(s.tasks, s.runs, s.unit, s.restricted)
+        terms = terms._replace(problem=terms.problem or _undelivered(decision, s, hidden))
     asked = [current] if current is not None else [assessment_card(s.tasks, decision["assessment_card_id"])] if decision else []
     kept = any(s.runs.get(b["id"]) or parse_retry_decision_stamp(b.get("body")) for b in builds) or any(
         r.get("decision") == SPAWN_BUILD and (r.get("evidence") or {}).get("unit") == s.unit for r in s.spawns
@@ -866,7 +918,7 @@ def retry_authority(s: RetrySnapshot, entry: Optional[Mapping[str, Any]]) -> Ret
         REPEATED_DEFECT if stop == OPEN_EPISODE else decision["trigger"] if decision and own_wait else RETRY_LIMIT
     return RetryAuthority(verdict, decision, current, evidence, stop,
                           _stop_problem(stop, s, terms, current, evidence, rounds), trigger, used, limit, lifetime,
-                          tuple(unfinished), _unproven(current, s) if stop == PENDING_EPISODE and current is not None else "")
+                          tuple(unfinished), _unproven(current, s) if stop == PENDING_EPISODE and current is not None else "", hidden)
 
 
 # --- The assessment's Recurring Defect section ---------------------------------------------------------------------

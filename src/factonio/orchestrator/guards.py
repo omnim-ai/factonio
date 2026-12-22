@@ -39,9 +39,9 @@ from ..verification.recurrence import (
 )
 from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, REPEATED_DEFECT, RETRY_LIMIT, SPAWN_ASSESSMENT, AmendmentStamps,
-    advisory_only_retry, assessment_idempotency_key, assessment_stamps, creation_agrees, promise_approved,
+    advisory_only_retry, assessment_card, assessment_idempotency_key, assessment_stamps, creation_agrees, promise_approved, withheld_terms,
 )
-from ..verification.rounds import COMPLETE_ASSESSMENT, retries
+from ..verification.rounds import COMPLETE_ASSESSMENT, SPAWN_VERIFY, retries
 from .common import facade
 
 
@@ -346,12 +346,36 @@ def require_open_episode(auth: RetryAuthority, unit: Optional[str], card_id: str
         raise unavailable_proof(unit, auth.problem)
 
 
+def require_deliverable(card: Mapping[str, Any], choice: str, result: Mapping[str, Any], why: Optional[str],
+                        hidden: Optional[Collection[str]]) -> None:
+    """Refuse a decision whose terms the Trail or the worker it directs could not receive as they are worded
+    (`withheld_terms`): ``ValueError`` naming the fields; `RetryStoreUnavailable` while the ``hidden`` names are unknown."""
+    if hidden is None:
+        raise RetryStoreUnavailable("the restricted names of this Workstream cannot be listed, so whether this decision "
+                                    "can be delivered is unknown; nothing was recorded.")
+    lost = withheld_terms(card, spawn_records(str(card.get("workstream"))), choice, result, why, hidden)
+    if lost:
+        raise ValueError(f"{choice} cannot be recorded on assessment Card {card.get('id')}: {', '.join(lost)} names a "
+                         "restricted file or holds a URL, an absolute or parent path or a secret, which no Card may show; "
+                         "word it without that, or complete a new assessment run")
+
+
+def require_deliverable_answer(decision: Optional[Mapping[str, Any]], tasks: list[dict[str, Any]], workstream: str,
+                               hidden: Optional[Collection[str]]) -> None:
+    """`require_deliverable` of the recorded ``decision`` an amendment Card is about to carry (``None``: it carries none):
+    the owner's reason arrives as it was approved, or no Card starts."""
+    card = None if decision is None else assessment_card(tasks, decision["assessment_card_id"])
+    if decision is not None and card is not None:
+        require_deliverable({**card, "workstream": workstream}, decision["choice"], decision["result"], decision["why"], hidden)
+
+
 def spawn_records(workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's assessment and Build creation records (`SPAWN_ASSESSMENT`, `SPAWN_BUILD`) and the completion
-    records of its assessments (`COMPLETE_ASSESSMENT`) in Trail order;
+    """The Workstream's assessment, Build and Verify creation records (`SPAWN_ASSESSMENT`, `SPAWN_BUILD`, `SPAWN_VERIFY`)
+    and the completion records of its assessments (`COMPLETE_ASSESSMENT`) in Trail order;
     `RetryStoreUnavailable` when trail.db cannot be read: an unread record is never a proven absence."""
     try:
-        return query_decisions_in_append_order((SPAWN_ASSESSMENT, SPAWN_BUILD, COMPLETE_ASSESSMENT), workstream=workstream)
+        return query_decisions_in_append_order((SPAWN_ASSESSMENT, SPAWN_BUILD, SPAWN_VERIFY, COMPLETE_ASSESSMENT),
+                                               workstream=workstream)
     except (sqlite3.Error, OSError, ValueError):
         raise RetryStoreUnavailable("trail.db is unreadable, so whether an assessment still awaits the owner is "
                                     "unknown. No Build Card or assessment Card was created.") from None
@@ -383,7 +407,7 @@ def read_retry_authority(workstream: str, board: Optional[str], repo: Mapping[st
         repo=repo, workstream=workstream, unit=unit, max_retries=limit, mode=resolved_mode(workstream, tasks, runs),
         tasks=linked_cards(board, tasks), runs=runs,
         keys=assessment_keys(workstream, board, unit, tasks, unit_builds(tasks, unit)), decisions=decisions,
-        spawns=spawns)
+        spawns=spawns, restricted=restricted_scenario_names(workstream))
     return retry_authority(snapshot, entry), entry
 
 

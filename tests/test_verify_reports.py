@@ -1913,17 +1913,15 @@ class TestBehaviorDeferralHandoff(unittest.TestCase):
 
 
 def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: Optional[str]) -> unittest.TestSuite:
-    """This module's cases and the persisted-board `early_assessment` cases (`tests.retry_repeat_evidence_cases`,
-    `tests.retry_authorization_cases`, `tests.retry_transition_cases`; under a ``-k`` filter also
-    `tests.test_retry_episodes`, which the unfiltered suite runs as its own module):
-    on the public ``-k early_assessment`` route, yet outside the `mutation-core` test commands, whose serial
-    baselines they would slow."""
-    from tests import retry_authorization_cases as authorization, retry_repeat_evidence_cases as persisted
-    from tests import retry_transition_cases as transitions, test_retry_episodes as episodes
+    """This module's cases and, under a ``-k`` filter, the persisted-board `early_assessment` cases: on the public
+    ``-k early_assessment`` route, yet outside the `mutation-core` test commands, whose serial baselines they would slow. The
+    unfiltered suite runs them as modules of their own (`tests.test_retry_persisted_cases`, `tests.test_retry_episodes`)."""
+    if loader.testNamePatterns:
+        from tests import retry_authorization_cases as authorization, retry_repeat_evidence_cases as persisted
+        from tests import retry_transition_cases as transitions, test_retry_episodes as episodes
 
-    modules = (persisted, authorization, transitions, *((episodes,) if loader.testNamePatterns else ()))
-    tests.addTests(loader.loadTestsFromTestCase(case) for module in modules
-                   for case in module._cases())
+        tests.addTests(loader.loadTestsFromTestCase(case) for module in (persisted, authorization, transitions, episodes)
+                       for case in module._cases())
     return tests
 
 

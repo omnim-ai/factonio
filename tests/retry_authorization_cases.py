@@ -161,6 +161,9 @@ class TestEarlyAssessmentExactGrant(_Case):
                     with contextlib.closing(_db()) as conn, conn:
                         conn.execute("DELETE FROM task_runs WHERE id = (SELECT max(id) FROM task_runs WHERE task_id = ?)",
                                      (aid,))
+                    self.step(builds=0, decisions=1, phase="newer_run_lost", **facts)  # its completion is still recorded
+                    _record_sql("DELETE FROM decisions WHERE rowid = (SELECT max(rowid) FROM decisions WHERE decision = "
+                                "'complete_assessment')")  # as if that newer run had never completed
                 build = self.step(builds=1, decisions=1, ok=True, phase="restored", **facts)["task_id"]
                 body, [decision] = _cards()[build]["body"], _rows("retry_limit_decision")
                 approved = rec_inventory(result, decision["why"])

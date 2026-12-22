@@ -1493,12 +1493,12 @@ WHOLE: dict[str, Any] = {"contract": vr.ASSESSMENT_CONTRACT, "target": vr.target
 
 def completed_row(digest: str, creation: Any, *, run_id: Any = 30) -> dict[str, Any]:
     """The record of ``t_as``'s trusted completion of run ``run_id`` with the result ``digest``."""
-    return {"decision": vr.COMPLETE_ASSESSMENT, "card_id": "t_as", "repo_slug": "acme-svc",
-            "evidence": vr.completion_terms("t_as", run_id, digest, creation)}
+    return {"decision": vr.COMPLETE_ASSESSMENT, "card_id": "t_as", "repo_slug": "acme-svc", "actor": "factonio",
+            "result": "completed", "evidence": vr.completion_terms("t_as", run_id, digest, creation)}
 
 
 def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Optional[str] = None, keyed: bool = True,
-              decisions: Any = (), max_retries: int = 9, spawns: Any = (), **result: Any) -> rec.RetryAuthority:
+              decisions: Any = (), max_retries: int = 9, spawns: Any = (), restricted: Any = (), **result: Any) -> rec.RetryAuthority:
     """`retry_authority` of ``board``'s `u1`; with a ``trigger`` also its done assessment ``t_as`` of the newest Build
     (``result`` overrides its complete_fix result; not ``keyed``: an older Build's), stamped for the creation record
     among ``spawns``; a repeat always has one."""
@@ -1530,7 +1530,7 @@ def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Op
     entry = summarize_unit_retries(tasks, runs, max_retries=max_retries, implicit_unit=True)["by_unit"].get("u1")
     return rec.retry_authority(rec.RetrySnapshot(
         repo=BOUND["repo"], workstream=WS, unit="u1", max_retries=max_retries, mode=None, tasks=tasks, runs=runs,
-        keys=keys, decisions=decisions, spawns=spawns), entry)
+        keys=keys, decisions=decisions, spawns=spawns, restricted=restricted), entry)
 
 
 SENTINEL = "SYNTHETIC_RESTRICTED_NAME"

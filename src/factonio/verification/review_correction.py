@@ -430,6 +430,40 @@ def unsafe_term_failures(metadata: Mapping[str, Any]) -> list[str]:
     return out
 
 
+def _withheld(value: Any, hidden: Optional[Collection[str]]) -> bool:
+    """Would the barrier withhold the text whole, or is there none?"""
+    return shown_line(value if isinstance(value, str) else "", hidden) in ("", WITHHELD_BARRIER)
+
+
+def undeliverable_reason(why: Any, hidden: Optional[Collection[str]]) -> bool:
+    """Can ``why`` not reach the Trail and the next worker exactly as it is worded: it is blank, names holdout or a
+    ``hidden`` name, or holds an unsafe reference?"""
+    return _withheld(why, hidden) or _unsafe(why)
+
+
+def undeliverable_repair(inventory: Any, mandatory: Collection[str], hidden: Optional[Collection[str]]) -> list[str]:
+    """The fields of a repair ``inventory`` its worker could not receive (``[]``: the whole repair arrives). A place, a
+    violation or a fix withheld whole, an item left without any finding id, or a ``mandatory`` id no item still shows
+    makes it another repair; an extra id is context and may be withheld. Names fields, never values."""
+    out, shown = [], set[str]()
+    for n, item in enumerate(_items(inventory)):
+        ids = {i for i in _items(_mapping(item).get("finding_ids")) if isinstance(i, str) and shown_finding_id(i, hidden) == i}
+        shown |= ids
+        out += [f"inventory[{n}].{key}" for key in ("location", "violation", "fix") if _withheld(_mapping(item).get(key), hidden)
+                or key != "violation" and _unsafe(_mapping(item).get(key))]
+        out += [] if ids else [f"inventory[{n}].finding_ids"]
+    return out + (["inventory.finding_ids"] if set(mandatory) - shown else [])
+
+
+def undeliverable_terms(choice: Any, result: Mapping[str, Any], why: Any, mandatory: Collection[str],
+                        hidden: Optional[Collection[str]]) -> list[str]:
+    """Which terms of the owner's ``choice`` on the assessed ``result`` the barrier would withhold from the Trail or the
+    worker they direct (``[]``: each arrives as approved): the ``why`` always, for ``complete_fix`` the whole repair. The
+    rest of the result is context and may be withheld."""
+    repair = undeliverable_repair(result.get("inventory"), mandatory, hidden) if choice == "complete_fix" else []
+    return (["why"] if undeliverable_reason(why, hidden) else []) + repair
+
+
 def shown_line(value: Any, hidden: Optional[Collection[str]] = ()) -> str:
     """One barrier-checked line (`barrier_text`): newlines folded to spaces; text naming holdout or a ``hidden`` name
     (`recurrence.report_names`; ``None``: the names could not be read) withheld whole, an unsafe reference in place."""

@@ -1013,6 +1013,16 @@ class TestMutationCheckFixRound1(unittest.TestCase):
 
 
 _RETRY_FIRST = "tests.test_mutation_hardening_retry"  # zero-I/O cases first: a failfast mutant dies in milliseconds
+# The classes the suite split moved out of `tests.test_retry_limit`: every target that module covered keeps them.
+_ROUTING_SPLIT = [f"tests.test_retry_limit_routing.{name}" for name in ("TestAmendmentSpawning", "TestAdvisoryOnlyRouting")]
+
+
+def _discovered(names: list[str]) -> list[str]:
+    """The ids `mutation_check` runs for a target's ``names``, in their order: what `python -m unittest` loads."""
+    def ids(suite: Any) -> Iterator[str]:
+        for entry in suite:
+            yield from ids(entry) if isinstance(entry, unittest.TestSuite) else (entry.id(),)
+    return list(ids(unittest.TestLoader().loadTestsFromNames(names)))
 
 
 class TestMutationManifestWiring(unittest.TestCase):
@@ -1044,12 +1054,11 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_findings_ledger"] if p.endswith("/findings_ledger.py") else
                           [_RETRY_FIRST, "tests.test_retry_limit", "tests.test_findings_ledger"]
                           if p.endswith("/rounds.py") else
-                          ["tests.review_correction_cases", "tests.test_findings_ledger"]
+                          [_RETRY_FIRST, "tests.review_correction_cases", "tests.test_findings_ledger"]
                           if p.endswith("/review_correction.py") else
-                          [_RETRY_FIRST, "tests.test_retry_limit", "tests.test_retry_limit_routing.TestAmendmentSpawning",
-                           "tests.test_retry_limit_routing.TestAdvisoryOnlyRouting"] if p.endswith("/retry_assessment.py") else
+                          [_RETRY_FIRST, "tests.test_retry_limit", *_ROUTING_SPLIT] if p.endswith("/retry_assessment.py") else
                           [_RETRY_FIRST, "tests.test_retry_limit"] if p.endswith("/recurrence.py") else
-                          ["tests.test_retry_limit"] if p.endswith("/retry_wake_notice.py") else [
+                          ["tests.test_retry_limit", *_ROUTING_SPLIT] if p.endswith("/retry_wake_notice.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening", *(["tests.test_findings_ledger"]
                                                                        if p.endswith("/panel.py") else [])]
@@ -1059,6 +1068,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                              *(dep if p in _DEP_CACHE_TARGETS else []),
                              *([_ARCH_RULES] if "/harness/profiles" in p else [])]
                           for p in PURE_CORE_TARGETS})
+        self._assert_retry_selection({t["path"].rsplit("/", 1)[-1]: t["tests"] for t in mutants["targets"]})
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
         self.assertEqual([p["name"] for p in probes],
                          ["eval-skills-bloat-sensitivity", "panel-consensus-trace-sensitivity",
@@ -1070,6 +1080,24 @@ class TestMutationManifestWiring(unittest.TestCase):
         self.assertIn('@hermes/plugin-sdk', probes[-1]["negative_command"])
         self.assertIn('src/desktop/components/', probes[-1]["negative_command"])
         self.assertIn("mutation-core", (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8"))
+
+    def _assert_retry_selection(self, selected: dict[str, list[str]]) -> None:
+        """What discovery really loads for the Retry targets, one summary line each: every relocated case, beside the
+        selections that were there, in the order a failfast mutant meets them."""
+        for target, first in (("retry_assessment.py", _RETRY_FIRST), ("retry_wake_notice.py", "tests.test_retry_limit")):
+            found = _discovered(selected[target])
+            classes = [i.rsplit(".", 1)[0] for i in found]
+            counts = {name: classes.count(name) for name in dict.fromkeys(classes)}
+            broken = [i for i in found if "_FailedTest" in i]
+            sys.stderr.write("mutation_selection " + json.dumps({
+                "target": target, "loaded": len(found), "failed_imports": len(broken), "modules_in_order": list(dict.fromkeys(
+                    ".".join(c.split(".")[:2]) for c in classes)), "classes_in_order": list(counts.items()),
+                "relocated": {name.rsplit(".", 1)[-1]: [i.rsplit(".", 1)[-1] for i in found if i.startswith(f"{name}.")]
+                              for name in _ROUTING_SPLIT}}) + "\n")
+            self.assertEqual((broken, [counts.get(name) for name in _ROUTING_SPLIT], len(set(found))), ([], [11, 4], len(found)))
+            self.assertTrue(found[0].startswith(f"{first}."), found[0])
+            whole = _discovered(["tests.test_retry_limit", *([_RETRY_FIRST] if first == _RETRY_FIRST else [])])
+            self.assertEqual(sorted(whole), sorted(i for i in found if i.rsplit(".", 1)[0] not in _ROUTING_SPLIT))
 
     def test_all_sample_plans_mutants_in_every_pure_core_target(self):
         # Plan only (no test runs): CI's `harness` job runs the live `mutation-core` hook on every PR.

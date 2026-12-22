@@ -21,7 +21,7 @@ from ..metrics.scenario_names import restricted_scenario_names
 from ..verification.panel import classify_phase_from_card
 from ..verification.recurrence import SPAWN_BUILD
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT
-from ..verification.rounds import COMPLETE_ASSESSMENT
+from ..verification.rounds import COMPLETE_ASSESSMENT, SPAWN_VERIFY
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
@@ -66,17 +66,17 @@ _RETRY_ROWS = (RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, COMPLETE_ASSESSMENT, *MEC
 def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str], assessed: Mapping[str, str]
                  ) -> Optional[dict[str, list[dict[str, Any]]]]:
     """Each workstream's `retry_limit_decision`, assessment spawn and completion and Mechanical Verification rows, and the
-    spawn of each Build charged to a decision or (once it had an assessment) of every Build, in Decision Trail append order (what `guard_retry_limit` reads: also a decision on one
+    spawn of each Build charged to a decision or (once it had an assessment) of every Build and Verify round, in Decision Trail append order (what `guard_retry_limit` reads: also a decision on one
     of the ``assessed`` Cards, Card id -> workstream, that states another workstream); ``None`` when a `trail.db` exists
     but could not be opened (unknown, never empty)."""
     if conn is None or not has_table(conn, "decisions"):
         return None if conn is not None or trail_db_exists(trail.trail_db_path()) else {n: [] for n in names}
     col = trail.workstream_column(conn, "decisions")
     found = chunked_in_query(conn, f"SELECT *, rowid AS position FROM decisions WHERE {col} IN ({{placeholders}}) AND "
-                             f"(decision IN ({', '.join('?' for _ in _RETRY_ROWS)}) OR decision = ? AND "
+                             f"(decision IN ({', '.join('?' for _ in _RETRY_ROWS)}) OR decision IN (?, ?) AND "
                              f"(instr(evidence_json, '\"retry_decision_id\"') OR {col} IN (SELECT {col} FROM decisions "
                              "WHERE decision = ?))) ORDER BY rowid", list(names),
-                             suffix_params=(*_RETRY_ROWS, SPAWN_BUILD, SPAWN_ASSESSMENT))
+                             suffix_params=(*_RETRY_ROWS, SPAWN_BUILD, SPAWN_VERIFY, SPAWN_ASSESSMENT))
     known = {r["position"] for r in found}
     found += [r for r in chunked_in_query(conn, "SELECT *, rowid AS position FROM decisions WHERE card_id IN "
                                           "({placeholders}) AND decision = ?", list(assessed),
@@ -154,6 +154,6 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
             receipts=[r for r in rows[name] if r["decision"] in MECHANICAL_VERIFY_DECISIONS],
-            spawns=[r for r in rows[name] if r["decision"] in (SPAWN_ASSESSMENT, SPAWN_BUILD, COMPLETE_ASSESSMENT)],
+            spawns=[r for r in rows[name] if r["decision"] in (SPAWN_ASSESSMENT, SPAWN_BUILD, SPAWN_VERIFY, COMPLETE_ASSESSMENT)],
             mode=repos.get(name, _NO_REPO)[2], restricted=restricted_scenario_names(name))
     return out

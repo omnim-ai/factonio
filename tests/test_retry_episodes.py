@@ -11,6 +11,7 @@ fixtures and interfaces they ship. The completion record the later cases damage 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import itertools
 import json
 import os
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
@@ -391,6 +393,15 @@ class TestEarlyAssessmentServedRepair(_Transitions):
                     meta[field] = f"see {NAME}"
                 _complete(aid, meta)
                 before, inbox = json.dumps(_Api().unit()), json.dumps(_Api().inbox())
+                if field in ("fix", "recommendation"):  # the repair, or the recorded reason, would be withheld whole
+                    self.assertNotIn(NAME.lower(), (before + inbox).lower())
+                    self.assertNotIn("complete_fix", _owner_step()[2])
+                    refused = _post(aid)
+                    self.step(builds=0, decisions=0, phase="refused", status=refused, **facts)
+                    self.assertEqual(refused, 422)
+                    _complete(aid, {**_full_fix(aid), **DIAGNOSIS})
+                    self.answered_once(aid, **facts)
+                    continue
                 self.assertEqual(_post(aid), 201)
                 build = self.step(builds=1, decisions=1, ok=True, **facts)["task_id"]
                 body = str(_cards()[build]["body"])
@@ -399,7 +410,7 @@ class TestEarlyAssessmentServedRepair(_Transitions):
                 _summary(shown=shown, safe_inventory_shown=first["location"] in body, phase="rendered", **facts)
                 self.assertEqual(shown, [False] * 5)
                 self.assertIn(first["location"], body)  # the safe inventory stays
-                self.assertEqual(first["fix"] in body, field != "fix")
+                self.assertIn(first["fix"], body)
 
 
 class TestEarlyAssessmentSingleVariations(_Transitions):
@@ -923,21 +934,20 @@ def _cards_run(card_id: str) -> str:
 
 
 @contextlib.contextmanager
-def _charge_lost(build: str, how: str) -> Iterator[None]:
-    """``build`` without its decision stamp and (``row``) its creation record or (``field``) the decision that states."""
-    names = [r[1] for r in _record_sql("PRAGMA table_info(decisions)")]
-    [stored] = _record_sql("SELECT rowid, * FROM decisions WHERE decision = 'spawn_build' AND card_id = ?", build)
-    with _body(build, lambda b: re.sub(r"(?m)^- Retry decision: .*\n", "", b, count=1)):
-        if how == "row":
-            _record_sql("DELETE FROM decisions WHERE rowid = ?", stored[0])
-        else:
+def _charge_lost(build: str, how: Optional[str], stamp: bool = True) -> Iterator[None]:
+    """``build`` without its decision ``stamp`` and (``row``) its creation record or (``field``) the decision that states."""
+    [(rowid, evidence)] = _record_sql("SELECT rowid, evidence_json FROM decisions WHERE decision = 'spawn_build' AND card_id = ?", build)
+    with _body(build, lambda b: re.sub(r"(?m)^- Retry decision: .*\n", "", b, count=1)) if stamp else contextlib.nullcontext():
+        if how == "row":  # no reader finds it, and no later row takes its place
+            _record_sql("UPDATE decisions SET decision = 'lost', card_id = 'lost' WHERE rowid = ?", rowid)
+        elif how == "field":
             _record_sql("UPDATE decisions SET evidence_json = json_remove(evidence_json, '$.retry_decision_id') "
-                        "WHERE rowid = ?", stored[0])
+                        "WHERE rowid = ?", rowid)
         try:
             yield
         finally:
-            _record_sql("DELETE FROM decisions WHERE rowid = ?", stored[0])
-            _record_sql(f"INSERT INTO decisions (rowid, {', '.join(names)}) VALUES (?{', ?' * len(names)})", *stored)
+            _record_sql("UPDATE decisions SET decision = 'spawn_build', card_id = ?, evidence_json = ? WHERE rowid = ?",
+                        build, evidence, rowid)
 
 
 class TestEarlyAssessmentWholeInterval(_Transitions):
@@ -1096,10 +1106,702 @@ def _registered_host(host: str) -> Iterator[None]:
         save_settings({"repos": {old["slug"]: old}})
 
 
+OTHER = "NOT COMPLETED"
+ASSESSED = {"t_b1", "t_b2"}  # the repeat's own Builds
+
+
+def _with_fix(meta: dict[str, Any]) -> dict[str, Any]:
+    return {**meta, "inventory": [{**meta["inventory"][0], "fix": OTHER}]}
+
+
+def _with_recommendation(meta: dict[str, Any]) -> dict[str, Any]:
+    return {**meta, "recommendation": OTHER}
+
+
+TERMS: dict[str, Callable[[dict[str, Any]], Any]] = {"inventory": _with_fix, "recommendation": _with_recommendation}
+
+
+def _replay(aid: str, run_id: int) -> None:
+    """Hermes's completion notification of ``run_id`` delivered again."""
+    completed_hook(task_id=aid, run_id=run_id, board=None, assignee="factonio", summary=None)
+
+
+def _files(home: Path) -> dict[str, dict[str, str]]:
+    """``{kind: {relative path: digest}}`` of every file the fake user home holds: the stores and settings under the Hermes
+    home, SQLite's own sidecars beside them, and everything outside it (the rebuildable read-model cache)."""
+    out: dict[str, dict[str, str]] = {"stores": {}, "sidecars": {}, "outside": {}}
+    for path in sorted(p for p in home.parent.rglob("*") if p.is_file()):
+        kind = "outside" if home not in path.parents else "sidecars" if path.name.endswith(("-wal", "-shm")) else "stores"
+        out[kind][str(path.relative_to(home.parent))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return out
+
+
+def _settle(home: Path) -> None:
+    """Fold each fixture writer's WAL into its database, so a later difference is a read's own."""
+    for path in home.rglob("*.db"):
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+_KILLED = """
+import json, os, sys
+from unittest import mock
+from tests.test_v2_retry_limit import _Api
+os.environ.update(json.loads(sys.argv[1]))
+from factonio.projections import workstream_reads
+with mock.patch.object(workstream_reads, "restricted_scenario_names", side_effect=lambda _name: os._exit(9)):
+    _Api().unit()
+"""
+
+
+def _killed_reader() -> int:
+    """The exit code of a first dashboard read whose process dies after it read the stores."""
+    env = {k: v for k, v in os.environ.items() if k == "HOME" or k.startswith("HERMES_")}
+    return subprocess.run([sys.executable, "-c", _KILLED, json.dumps(env)], cwd=PLUGIN_ROOT, capture_output=True, timeout=120).returncode
+
+
+@contextlib.contextmanager
+def _runs_gone(card_id: str, *, newest_only: bool = False) -> Iterator[None]:
+    """``card_id`` without its runs (``newest_only``: its newest one) on the board, then with them."""
+    which = "id = (SELECT MAX(id) FROM task_runs WHERE task_id = ?)" if newest_only else "task_id = ?"
+    with contextlib.closing(_db()) as conn, conn:
+        ids = [r[0] for r in conn.execute(f"SELECT id FROM task_runs WHERE {which}", (card_id,))]
+        conn.executemany("UPDATE task_runs SET task_id = 'gone' WHERE id = ?", [(i,) for i in ids])
+    try:
+        yield
+    finally:
+        with contextlib.closing(_db()) as conn, conn:
+            conn.executemany("UPDATE task_runs SET task_id = ? WHERE id = ?", [(card_id, i) for i in ids])
+
+
+def _stop(aid: str) -> dict[str, Any]:
+    """Which stop opened ``aid``, and its numeric run now."""
+    from tests.test_v2_retry_limit import _run_id
+
+    [created] = [r["evidence"] for r in _rows("spawn_assessment") if r["card_id"] == aid]
+    return {"stop": created.get("trigger", "an original one, naming no trigger"), "stop_counts": [created["retries_used"], created["max_retries"]],
+            "run": _run_id(aid)}
+
+
+class TestEarlyAssessmentCompletionNotAVisit(_Transitions):
+    """The trusted completion makes a result decidable; no read, replay, restart or surviving older run does."""
+
+    def test_early_assessment_equal_confirmations_after_no_one_or_repeated_reads_record_once(self):
+        for cap, reads in itertools.product((9, 1), (0, 1, 3)):
+            facts = {"case": "equal_confirmations", "reads_before": reads, "reader": "separate process"}
+            with self.subTest(max_retries=cap, **facts), isolated_hermes_home() as home:
+                _register(home, max_retries=cap)
+                aid = _early()
+                facts |= _stop(aid)
+                served = [_served_by_another_process()["expected_run_id"] for _ in range(reads)]
+                pins, before = _pins(aid), _effects()
+                first, after = _answer(pins), _effects()
+                again, replayed = _answer(pins), _effects()
+                _summary(**facts, served_run_pins=served, confirmed_run_pin=pins["expected_run_id"], statuses=[first, again],
+                         decisions=[e["decisions"] for e in (before, after, replayed)],
+                         builds=[e["spawn_build"] for e in (before, after, replayed)])
+                self.assertEqual((served, first, again), ([pins["expected_run_id"]] * reads, 201, 409))
+                self.assertEqual([(e["decisions"], e["spawn_build"]) for e in (before, after, replayed)], [(0, 0), (1, 0), (1, 0)])
+                self.assertEqual(facts["stop"], "repeated_defect" if cap == 9 else "retry_limit")
+                self.step(builds=1, decisions=1, ok=True, phase="the one repair", **facts)
+                self.step(builds=1, decisions=1, phase="no second repair", **facts)
+
+    def test_early_assessment_no_get_changes_a_store_whatever_its_condition(self):
+        """Cold, repeated, concurrent and failed GETs, by file and by stored row. The read-model cache outside the Hermes home
+        and SQLite's sidecars hold no authority: they are counted apart, never as an unchanged store."""
+        from tests.test_v2_retry_limit import API, _Api, memo
+
+        def concurrent() -> list[int]:
+            with ThreadPoolExecutor(6) as pool:
+                return [r.status_code for r in pool.map(lambda path: _Api().client.get(API + path), paths * 3)]
+        paths = ("/v2/workstreams", f"/v2/workstreams/{WS}", "/v2/inbox?scope=global")
+        for cap in (9, 1):
+            with self.subTest(max_retries=cap), isolated_hermes_home() as home:
+                _register(home, max_retries=cap)
+                aid = _early()
+                _settle(home)
+                api, first, rows = _Api(), _files(home), _stored(home)
+
+                def get(*wanted: str, _api: Any = api) -> list[int]:
+                    memo.clear()
+                    return [_api.client.get(API + p).status_code for p in wanted]
+
+                def unavailable() -> list[int]:
+                    with mock.patch("factonio.orchestrator.guards.query_decisions_in_append_order",
+                                    side_effect=sqlite3.OperationalError("unavailable")):
+                        return get(*paths)
+                for name, read in {"cold": lambda: get(*paths), "repeated": lambda: get(*paths * 3), "concurrent": concurrent,
+                                   "failed: unknown Workstream or item": lambda: get("/v2/workstreams/none", "/v2/inbox/none"),
+                                   "failed: invalid scope": lambda: get("/v2/inbox?scope=none"),
+                                   "store unavailable": unavailable}.items():
+                    before, codes, after = _files(home), read(), _files(home)
+                    created = {k: len(set(after[k]) - set(before[k])) for k in after}
+                    updated = sorted(p for p in first["stores"] if after["stores"].get(p) != first["stores"][p])
+                    same_rows = _stored(home) == rows
+                    _summary(case="get_writes", read=name, statuses=sorted(set(codes)), store_files=len(first["stores"]),
+                             store_files_created=created["stores"], store_files_updated=len(updated), stored_rows_unchanged=same_rows,
+                             read_model_cache_files_created=created["outside"], sqlite_sidecars_created=created["sidecars"],
+                             **_stop(aid))
+                    self.assertEqual((set(after["stores"]), updated, same_rows), (set(first["stores"]), [], True), name)
+                    self.assertEqual({c // 100 for c in codes}, {4} if name.startswith("failed") else {2}, codes)
+                self.answered_once(aid, case="get_writes", read="after all of them")
+
+    def test_early_assessment_an_interrupted_first_view_neither_strands_nor_proves_a_completion(self):
+        for proven, (leftover, partial) in itertools.product((True, False), (("killed mid-read", None), (
+                "partial cache files", "{"), ("empty cache files", ""))):
+            facts = {"case": "interrupted_first_view", "first_view": leftover, "completion": "proven" if proven else "unproven"}
+            with self.subTest(**facts), isolated_hermes_home() as home, contextlib.ExitStack() as stack:
+                _register(home, max_retries=9)
+                aid = _early()
+                if not proven:
+                    stack.enter_context(_trail_row("complete_assessment", None))
+                _settle(home)
+                before, rows = _files(home)["stores"], _stored(home)
+                killed = _killed_reader()
+                if partial is not None:
+                    _owner_step()
+                    views = [p for p in (home.parent / ".cache").rglob("*.json")]
+                    self.assertGreater(len(views), 0)
+                    for view in views:
+                        view.write_text(partial, encoding="utf-8")
+                offered, same = bool(_served_by_another_process()), (_files(home)["stores"], _stored(home)) == (before, rows)
+                status = _answer(_pins(aid))
+                _summary(**facts, reader_exit=killed, stores_unchanged=same, offered_after_restart=offered, status=status,
+                         completion_records=len(_rows("complete_assessment")), **_stop(aid), **{k: _effects()[k] for k in ("decisions", "spawn_build")})
+                self.assertEqual((killed, same, offered, status), (9, True, proven, 201 if proven else 409))
+                stack.close()
+                if proven:
+                    self.step(builds=1, decisions=1, ok=True, **facts)
+                else:
+                    self.answered_once(aid, **facts)
+
+    def test_early_assessment_each_changed_term_or_lost_proof_before_the_answer_is_told_apart(self):
+        """One variation at a time on one run: never offered, 409, nobody woken, nothing written; the original evidence back
+        makes the original run answerable once."""
+        from factonio.orchestrator import retry_wake
+
+        def twice(row: dict[str, Any]) -> None:
+            row["evidence"]["result_sha256"] = "0" * 64
+        damage: dict[str, tuple[str, Optional[Callable[[dict[str, Any]], Any]], bool]] = {  # the proof, the terms, replayed
+            "none": ("intact", None, False), "inventory edited": ("intact", _with_fix, False),
+            "recommendation edited": ("intact", _with_recommendation, False), "proof lost": ("lost", None, False),
+            "proof lost, completion notified again": ("lost", None, True),
+            "proof lost, inventory edited, notified again": ("lost", _with_fix, True),
+            "proof lost, recommendation edited, notified again": ("lost", _with_recommendation, True),
+            "proof contradicts the result": ("contradictory", None, False), "intact, notified again": ("intact", None, True)}
+        for cap, (name, (proof, terms, notified)), refreshed in itertools.product((9, 1), damage.items(), (False, True)):
+            facts = {"case": "before_the_answer", "varied": name, "proof": proof, "read_before_the_answer": refreshed,
+                     "reader": None if not refreshed else "separate process" if cap == 9 else "the answering process"}
+            with self.subTest(max_retries=cap, **facts), isolated_hermes_home() as home, contextlib.ExitStack() as stack:
+                _register(home, max_retries=cap)
+                aid = _early()
+                pins, stop = _pins(aid), _stop(aid)
+                if proof != "intact":
+                    stack.enter_context(_trail_row("complete_assessment", None if proof == "lost" else twice))
+                if terms is not None:
+                    stack.enter_context(_changed(aid, terms))
+                if notified:
+                    _replay(aid, pins["expected_run_id"])
+                offered = bool(_served_by_another_process() if cap == 9 else _owner_step()[2]) if refreshed else None
+                sound = proof == "intact" and terms is None
+                with mock.patch.object(retry_wake, "wake_driving_session", return_value=True) as wake:
+                    status = _answer(pins)
+                out, effects = _spawn(_tools()), _effects()
+                _summary(**facts, **stop, offered=offered, status=status, wakes=wake.call_count, request_ok=out["ok"],
+                         completion_records=len(_rows("complete_assessment")), **effects)
+                self.assertEqual((offered, status, wake.call_count, out["ok"], effects["decisions"], effects["spawn_build"]),
+                                 (sound if refreshed else None, 201 if sound else 409, int(sound), sound, int(sound), int(sound)))
+                self.assertEqual(len(_rows("complete_assessment")), int(proof != "lost"))
+                stack.close()
+                if not sound:
+                    self.assertEqual(_pins(aid), pins)
+                    self.answered_once(aid, **facts, **stop)
+
+
+class TestEarlyAssessmentCompletionToUse(_Transitions):
+    """From the answer to the Build, only the newest run ever completed and its own confirmation authorize a repair."""
+
+    def test_early_assessment_lost_or_changed_proof_after_the_answer_spends_nothing_until_restored(self):
+        def column(**cols: Any) -> Edit:
+            return lambda row: row.update(cols)
+        damage: dict[str, tuple[str, Any]] = {
+            "inventory edited": ("run", _with_fix), "recommendation edited": ("run", _with_recommendation), "proof lost": ("proof", None),
+            "proof lost, notified again": ("replay", None), "proof of another result": ("proof", _evidence(result_sha256="0" * 64)),
+            "proof of another Repository": ("proof", column(repo_slug="other")), "proof by a worker": ("proof", column(actor="worker")),
+            "proof of a failed run": ("proof", column(result="failed"))}
+        for cap, (name, (where, edit)) in itertools.product((9, 1), damage.items()):
+            facts = {"case": "after_the_answer", "varied": name}
+            with self.subTest(max_retries=cap, **facts), isolated_hermes_home() as home, contextlib.ExitStack() as stack:
+                _register(home, max_retries=cap)
+                aid = _early()
+                facts |= _stop(aid)
+                if where == "proof":  # the same record is no proof for a first answer either
+                    with _trail_row("complete_assessment", edit):
+                        self.frozen(aid, 409, phase="before the answer", **facts)
+                self.assertEqual(_answer(_pins(aid)), 201)
+                [decision] = [r["id"] for r in _rows("retry_limit_decision")]
+                stack.enter_context(_changed(aid, edit) if where == "run" else _trail_row("complete_assessment", edit))
+                if where == "replay":
+                    _replay(aid, facts["run"])
+                self.assertEqual(_owner_step()[2], [])
+                self.step(builds=0, decisions=1, phase="damaged", **facts)
+                stack.close()
+                build = self.step(builds=1, decisions=1, ok=True, phase="restored", **facts)["task_id"]
+                body, same = str(_cards()[build]["body"]), [r["id"] for r in _rows("retry_limit_decision")] == [decision]
+                _summary(**facts, phase="restored grant", same_decision=same, stamped=f"- Retry decision: `{decision}`" in body,
+                         changed_terms_delivered=OTHER in body)
+                self.assertEqual((same, f"- Retry decision: `{decision}`" in body, OTHER in body), (True, True, False))
+
+    def test_early_assessment_changed_terms_need_a_new_completed_run_and_its_own_confirmation(self):
+        for cap, answered in itertools.product((9, 1), (False, True)):
+            facts = {"case": "new_run", "older_run_answered": answered}
+            with self.subTest(max_retries=cap, **facts), isolated_hermes_home() as home:
+                _register(home, max_retries=cap)
+                aid = _early()
+                old = _pins(aid)
+                if answered:
+                    self.assertEqual(_answer(old), 201)
+                _complete(aid, _with_fix(json.loads(_cards_run(aid))))
+                new = _pins(aid)
+                runs = {"old_run": old["expected_run_id"], "new_run": new["expected_run_id"]}
+                self.assertNotEqual(*runs.values())
+                late, effects = _answer(old), _effects()
+                _summary(**facts, **runs, max_retries=cap, answered_with="old run", status=late, **effects)
+                self.assertEqual((late, effects["decisions"]), (409, int(answered)))
+                if answered:  # its one answer is spent on terms that no longer stand: neither transfers nor is asked again
+                    self.step(builds=0, decisions=1, phase="new run completed", **facts, **runs)
+                    self.assertEqual(_answer(new), 409)
+                    continue
+                own = _answer(new)
+                build = self.step(builds=1, decisions=1, ok=True, phase="own confirmation", status=own, **facts, **runs)["task_id"]
+                pinned = _rows("retry_limit_decision")[0]["evidence"]["assessment_run_id"]
+                self.assertEqual((own, pinned, OTHER in str(_cards()[build]["body"])), (201, runs["new_run"], True))
+
+    def test_early_assessment_a_newer_completion_the_board_lost_revives_no_older_run(self):
+        for cap, when in itertools.product((9, 1), ("before the answer", "after the answer")):
+            facts = {"case": "newer_run_lost", "older_run_answered": when.startswith("after")}
+            with self.subTest(max_retries=cap, **facts), isolated_hermes_home() as home:
+                _register(home, max_retries=cap)
+                aid = _early()
+                old = _pins(aid)
+                if facts["older_run_answered"]:
+                    self.assertEqual(_answer(old), 201)
+                _complete(aid, _with_fix(json.loads(_cards_run(aid))))
+                newer = _pins(aid)["expected_run_id"]
+                with _runs_gone(aid, newest_only=True):
+                    facts |= {"max_retries": cap, "older_run": old["expected_run_id"], "lost_run": newer, "board_run": _stop(aid)["run"],
+                              "recorded_runs": sorted(r["evidence"]["assessment_run_id"] for r in _rows("complete_assessment"))}
+                    self.assertEqual(facts["board_run"], facts["older_run"])
+                    if facts["older_run_answered"]:
+                        self.assertEqual(_owner_step()[2], [])
+                        self.step(builds=0, decisions=1, phase="lost", **facts)
+                    else:
+                        self.frozen(aid, 409, phase="lost", **facts)
+                if not facts["older_run_answered"]:
+                    self.answered_once(aid, **facts)
+
+    def test_early_assessment_terms_changed_inside_either_window_authorize_nothing(self):
+        from factonio.orchestrator import build, retry_limit
+
+        for cap, (term, edit), window in itertools.product((9, 1), TERMS.items(), (
+                "between validation and recording", "between eligibility and Build admission")):
+            facts = {"case": "race", "window": window, "changed": term}
+            with self.subTest(max_retries=cap, **facts), isolated_hermes_home() as home, contextlib.ExitStack() as stack:
+                _register(home, max_retries=cap)
+                aid = _early()
+                facts |= _stop(aid)
+                target, name = (retry_limit, "log_decision_once") if window.endswith("recording") else (build, "kanban_spawn_lock")
+                real, changes = getattr(target, name), contextlib.ExitStack()
+
+                def raced(*args: Any, _real: Any = real, _changes: Any = changes, _aid: str = aid, _edit: Any = edit,
+                          **kwargs: Any) -> Any:
+                    _changes.enter_context(_changed(_aid, _edit))
+                    return _real(*args, **kwargs)
+                if target is build:
+                    self.assertEqual((_answer(_pins(aid)), _owner_step()[0]), (201, "build_allowed"))
+                stack.push(changes)
+                with mock.patch.object(target, name, raced):
+                    if target is build:
+                        self.step(builds=0, decisions=1, phase="raced", **facts)
+                    else:
+                        status, effects = _answer(_pins(aid)), _effects()
+                        _summary(phase="raced", status=status, **facts, **effects)
+                        self.assertEqual((status, effects["decisions"], effects["spawn_build"]), (409, 0, 0))
+                stack.close()
+                if target is build:
+                    self.step(builds=1, decisions=1, ok=True, phase="restored", **facts)
+                else:
+                    self.answered_once(aid, **facts)
+
+
+class TestEarlyAssessmentSpentHistory(_Transitions):
+    """What was charged stays charged while one source of it is left, and freezes the Unit once none is."""
+
+    LOST: dict[str, tuple[tuple[Optional[str], bool], tuple[str, ...]]] = {  # (creation record damage, stamp dropped), what is left
+        "creation row": (("row", False), ("Card stamp",)), "decision reference in the row": (("field", False), ("Card stamp",)),
+        "Card stamp": ((None, True), ("decision reference in the row",)), "creation row and Card stamp": (("row", True), ()),
+        "decision reference in the row and Card stamp": (("field", True), ())}
+
+    def _history(self, grant: str, history: str, /, **facts: Any) -> list[str]:
+        """The Builds charged to ``grant``, each finished as ``history`` says; the last one waits for the next request."""
+        if grant == "complete fix":
+            _early(answer="complete_fix")
+        else:
+            decision = _directed(mode="quick" if grant == "quick direction" else "feature")
+        if grant == "completed amendment":
+            _seed([amendment_card(decision, "approach", status="done")], {"t_am": [run()]})
+        spent: list[str] = []
+        rerun = history == "first Build rerun"  # spends that one Retry itself, as before; a proven interruption does not
+        for n in range(2 if grant == "completed amendment" and not rerun else 1):  # an amendment's Build and its one Retry
+            spent.append(self.step(builds=n + 1, decisions=1, ok=True, phase=f"charge {n + 1}", **facts)["task_id"])
+            head = (SHA3, "9" * 40)[n]
+            if history == "first Build interrupted once" and n == 0:
+                _complete(spent[0], {"notes": "interrupted"}, status="running")
+                with contextlib.closing(_db()) as conn, conn:
+                    conn.execute("UPDATE task_runs SET outcome = 'rate_limited' WHERE task_id = ?", (spent[0],))
+            if rerun and n == 0:
+                _complete(spent[0], {"pr_number": 7, "repo": REPO, "head_sha": SHA2})
+            if grant == "quick direction":  # completed, never verified
+                _complete(spent[n], {"pr_number": 7, "repo": REPO, "head_sha": head})
+            else:
+                _rejected(spent[n], f"t_v{3 + n}", head=head)
+        return spent
+
+    def test_early_assessment_each_charge_source_lost_alone_or_together_on_the_first_build(self):
+        waits = {"complete fix": "assessment", "quick direction": "verify", "completed amendment": "assessment"}
+        for (grant, wait), (lost, (_, left)) in itertools.product(waits.items(), self.LOST.items()):
+            facts = {"case": "charge_source", "grant": grant, "lost": lost, "surviving": left}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=1 if grant == "completed amendment" else 9)
+                spent = self._history(grant, "plain", **facts)
+                facts |= {"affected_build": spent[0], "later_intact_charge": spent[1] if len(spent) > 1 else None}
+                with _charge_lost(spent[0], *self.LOST[lost][0]):
+                    self.assertEqual(_owner_step()[2], [])
+                    out, effects = _spawn(_tools()), _effects()
+                    frozen = "cannot be read" in str(out.get("error"))
+                    _summary(**facts, phase="lost", ok=out["ok"], frozen=frozen, awaiting=(out.get("retry_limit") or {}).get("awaiting"),
+                             **effects)
+                    self.assertEqual((out["ok"], len(set(effects["builds"]) - ASSESSED)), (False, len(spent)), out)
+                    self.assertEqual(frozen, "Card stamp" not in left)  # without the stamp the Card contradicts its charge
+                    if not frozen:
+                        self.assertEqual(out["retry_limit"]["awaiting"], wait)
+                again = self.step(builds=len(spent), decisions=1, assessments=1 if wait == "verify" else 2, phase="restored", **facts)
+                self.assertEqual(again["retry_limit"]["awaiting"], wait)
+
+    def test_early_assessment_a_rerun_or_interrupted_build_refunds_no_charge(self):
+        waits = {"complete fix": "assessment", "quick direction": "verify", "completed amendment": "assessment"}
+        for (grant, wait), history in itertools.product(waits.items(), ("plain", "first Build rerun", "first Build interrupted once")):
+            facts = {"case": "charge_history", "grant": grant, "history": history}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=1 if grant == "completed amendment" else 9)
+                spent = self._history(grant, history, **facts)
+                with contextlib.closing(_db()) as conn:
+                    runs = [r[0] for r in conn.execute("SELECT outcome FROM task_runs WHERE task_id = ? ORDER BY id", (spent[0],))]
+                out = self.step(builds=len(spent), decisions=1, assessments=1 if wait == "verify" else 2, phase="next request",
+                                first_build_runs=runs, charged_builds=spent, **facts)
+                self.assertEqual((out["retry_limit"]["awaiting"], len(runs)), (wait, 1 if history == "plain" else 2))
+
+    def test_early_assessment_a_fresh_quick_rejection_with_allowance_left_funds_the_next_directed_build(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            [build] = self._history("quick direction", "plain", case="charge_history", grant="quick direction")
+            _rejected(build, "t_v3")
+            self.step(builds=2, decisions=1, ok=True, case="charge_history", grant="quick direction", history="freshly rejected")
+
+    def test_early_assessment_a_spent_repair_or_its_review_without_real_evidence_opens_and_answers_nothing(self):
+        """Each governing completion of the next normal stop: its run deleted, truncated or reporting nothing, first before
+        that stop opens, then before it is answered; as it was, one stop including both, answered once."""
+        damage: dict[str, Any] = {"deleted": None, "truncated": "{", "empty object": "{}", "SQL NULL": None}
+        for gone, (how, stored) in itertools.product(("the repair", "its rejection"), damage.items()):
+            facts = {"case": "spent_completion", "damaged": gone, "how": how}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                _early(answer="complete_fix")
+                build = self.step(builds=1, decisions=1, ok=True, phase="granted", **facts)["task_id"]
+                _rejected(build, "t_v3")
+                card_id = build if gone == "the repair" else "t_v3"
+
+                def damaged(_id: str = card_id, _how: str = how, _stored: Any = stored) -> Any:
+                    return _runs_gone(_id) if _how == "deleted" else _run_as(_id, metadata=_stored)
+                with damaged():
+                    self.step(builds=1, decisions=1, phase="before the new stop", **facts)
+                limit = self.step(builds=1, decisions=1, assessments=2, phase="new stop", **facts)["retry_limit"]
+                aid = str(limit["assessment_task_id"])
+                _complete(aid, _full_fix(aid))
+                included = sorted("the repair" if r["card_id"] == build else r["card_id"]
+                                  for r in _rows("spawn_assessment")[0]["evidence"]["governing"])
+                with damaged():
+                    self.frozen(aid, 503, phase="before its answer", governing=included, **facts)
+                self.assertEqual(included, ["t_v3", "the repair"])
+                self._second_answer(aid, governing=included, **facts)
+
+    def _second_answer(self, aid: str, **facts: Any) -> None:
+        status = _post(aid)
+        self.assertEqual(status, 201)
+        self.step(builds=2, decisions=2, assessments=2, ok=True, phase="answered once", status=status, **facts)
+
+    def test_early_assessment_only_full_coverage_of_the_new_stops_mandatory_ids_is_decidable(self):
+        """On one new normal stop: an unrelated id offered, then the full inventory; beside it a genuine original stop."""
+        for contract, ids in itertools.product(("newer", "original"), ("unrelated", "full")):
+            facts = {"case": "mandatory_coverage", "contract": contract, "offered_ids": ids}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                repeat_board(REOPENED)
+                aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+                full = _full_fix(aid)
+                offered = {**full, "inventory": [item("t_unknown#1")]} if ids == "unrelated" else full
+                gate = (_handoff(aid, offered) or {}).get("action", "allowed")
+                _complete(aid, offered)
+                if contract == "original":
+                    trl.original_contract(aid)
+                enabled, status, effects = _owner_step()[2], _post(aid), _effects()
+                _summary(**facts, handoff=gate, enabled=enabled, status=status, **_stop(aid), **effects)
+                self.assertEqual((gate, "complete_fix" in enabled, status, effects["decisions"]),
+                                 ("allowed", True, 201, 1) if ids == "full" else ("block", False, 422, 0))
+                if ids == "unrelated" and contract == "newer":
+                    _complete(aid, full)
+                    self.answered_once(aid, evidence="full inventory on the same stop", **facts)
+
+
+class TestEarlyAssessmentScopeAndDelivery(_Transitions):
+    """The registered target, every reviewer's scope and each term's words hold from the answer to the recipient."""
+
+    def test_early_assessment_a_registration_only_port_change_neither_records_nor_spends(self):
+        kept, moved = "github.example.com:8443", "github.example.com:9443"
+        for after in (False, True):
+            facts: dict[str, Any] = {"case": "registered_port", "changed": "registration only", "after_the_answer": after}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=9, forge="github", host=kept)
+                aid = _early(answer="complete_fix" if after else None)
+
+                def seen(_aid: str = aid) -> dict[str, Any]:
+                    from factonio.config.config import get_repo
+
+                    target = _rows("spawn_assessment")[0]["evidence"]["target"]
+                    return {"registered_port": str(get_repo(REPO)["host"]).rsplit(":", 1)[-1], "run": _stop(_aid)["run"],
+                            "published_target": hashlib.sha256(json.dumps([target, _cards_run("t_b2")]).encode()).hexdigest()[:12]}
+                first = seen()
+                with _registered_host(moved):
+                    now = seen()
+                    if after:
+                        self.step(builds=0, decisions=1, phase="moved", **facts, **now)
+                    else:
+                        self.frozen(aid, 503, phase="moved", **facts, **now)
+                self.assertEqual((now, seen()), ({**first, "registered_port": "9443"}, {**first, "registered_port": "8443"}))
+                if after:
+                    self.step(builds=1, decisions=1, ok=True, phase="restored", **facts, **first)
+                else:
+                    self.answered_once(aid, **facts, **first)
+
+    def test_early_assessment_a_scope_conflict_on_either_panel_member_proves_and_keeps_no_authority(self):
+        lines = {"agreement": "- Unit: `u1`\n", "a second, conflicting Unit": "- Unit: `u2`\n", "another Workstream": "- Workstream: `other-ws`\n"}
+        for member, (claim, line) in itertools.product(("rejecting", "passing"), lines.items()):
+            facts = {"case": "panel_scope", "member": member, "claim": claim}
+            agrees, vid = claim == "agreement", "t_v2" if member == "rejecting" else "t_vp"
+
+            def board(home: Path) -> None:
+                _register(home, max_retries=9)
+                repeat_board(REOPENED, header=prior_header() + trl.PANEL.format("r2", "openai"))
+                _seed([{**card("t_vp", "code", 3, header=target_stamp(7, SHA2, 1) + prior_header() + trl.PANEL.format("r2", "anthropic")),
+                        "parents": ("t_b2",)}], {"t_vp": [run("pass", [], prior_findings=[trl.FIXED_F1], head_sha=SHA2)]})
+
+            def claimed(_vid: str = vid, _line: str = line, _agrees: bool = agrees) -> Any:
+                return contextlib.nullcontext() if _agrees else _body(_vid, lambda b: b.replace("\n## ", f"\n{_line}\n## ", 1))
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                board(home)
+                with claimed():
+                    self.step(builds=int(not agrees), decisions=0, assessments=int(agrees), ok=not agrees, phase="establishing", **facts)
+            with self.subTest(phase="existing authority", **facts), isolated_hermes_home() as home:
+                board(home)
+                aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+                _complete(aid, {**_full_fix(aid), **DIAGNOSIS})
+                if not agrees:
+                    with claimed():
+                        self.frozen(aid, 503, phase="deciding", **facts)
+                self.assertEqual(_post(aid), 201)
+                if not agrees:
+                    with claimed():
+                        self.step(builds=0, decisions=1, phase="using", **facts)
+                self.step(builds=1, decisions=1, ok=True, phase="agreeing", **facts)
+
+    def test_early_assessment_a_recorded_panel_peer_gone_from_the_board_is_no_silent_agreement(self):
+        from factonio import trail
+
+        for peer in ("on the board", "gone"):
+            with self.subTest(peer=peer), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                repeat_board(REOPENED, header=prior_header() + trl.PANEL.format("r2", "openai"))
+                _seed([{**card("t_vp", "code", 3, header=target_stamp(7, SHA2, 1) + prior_header() + trl.PANEL.format("r2", "anthropic")),
+                        "parents": ("t_b2",)}], {"t_vp": [run("pass", [], prior_findings=[trl.FIXED_F1], head_sha=SHA2)]})
+                trail.record_transition("spawn_verify", workstream=WS, repo_slug="acme-svc", phase="verify", card_id="t_v2", why="w",
+                                        result="spawned", evidence={"unit": "u1", "panel_id": "vp_r2", "panel_lanes": [
+                                            {"verify_code_task_id": "t_v2"}, {"verify_code_task_id": "t_vp"}]})
+                with _card_as("t_vp") if peer == "gone" else contextlib.nullcontext():
+                    self.step(builds=0, decisions=0, assessments=int(peer != "gone"), case="panel_peer", peer=peer)
+                self.step(builds=0, decisions=0, case="panel_peer", peer=peer, phase="restored")
+
+    def test_early_assessment_each_unsafe_term_is_refused_and_its_safe_pair_delivered_as_worded(self):
+        safe_item, safe_why = item("t_v1#1", location="src/a.py:4", fix="Escape the join"), "Escape every joined path"
+        varied: dict[str, dict[str, Any]] = {  # safe labels only: the unsafe values are never printed
+            "none (safe pair)": {}, "extra traversal id beside every mandatory id": {"inventory": [{**safe_item, "finding_ids": ["t_v1#1", "../../private/notes"]}]},
+            "URL as the location": {"inventory": [{**safe_item, "location": "https://example.com/private"}]},
+            "absolute path as the fix": {"inventory": [{**safe_item, "fix": "copy /srv/private/notes.txt"}]},
+            "traversal in the recommendation used as the reason": {"recommendation": "follow ../../private/notes"}}
+        for name, terms in varied.items():
+            facts = {"case": "delivered_term", "varied": name}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                repeat_board(REOPENED)
+                aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+                good = {**_full_fix(aid), **DIAGNOSIS, "inventory": [safe_item], "recommendation": safe_why}
+                if terms:
+                    gate = (_handoff(aid, {**good, **terms}) or {}).get("action", "allowed")
+                    _complete(aid, {**good, **terms})  # past the handoff gate
+                    leaked = bool(re.search(r"private|example\.com", json.dumps([_unit_json(), _inbox()])))
+                    enabled, status = _owner_step()[2], _post(aid)
+                    out, effects = _spawn(_tools()), _effects()
+                    _summary(**facts, phase="unsafe", handoff=gate, enabled=enabled, status=status, shown_in_responses=leaked,
+                             recorded_reason=None, repair_delivered=None, request_ok=out["ok"], **effects)
+                    self.assertEqual((gate, enabled, status, leaked, out["ok"], effects["decisions"], effects["spawn_build"]),
+                                     ("block", [], 422, False, False, 0, 0))
+                self.assertIsNone(_handoff(aid, good))
+                _complete(aid, good)
+                self.answered_once(aid, **facts)
+                self._delivered(safe_why, safe_item, **facts)
+
+    def _delivered(self, why: str, entry: dict[str, Any], **facts: Any) -> None:
+        """The reason recorded and the repair the one Build received, each compared with the approved words."""
+        [build] = set(_effects()["builds"]) - ASSESSED
+        body, [decision] = str(_cards()[build]["body"]), _rows("retry_limit_decision")
+        got = {"recorded_reason_verbatim": decision["why"] == why, "reason_delivered": f"Owner's why: {why}" in body,
+               **{f"{key}_delivered": str(entry[key]) in body for key in ("location", "violation", "fix")},
+               "withheld_marker_in_repair": "[withheld" in body.split("## Fix Inventory", 1)[-1].split("\n## ", 1)[0]}
+        _summary(phase="recipient", **facts, **got)
+        self.assertEqual(got, {**dict.fromkeys(got, True), "withheld_marker_in_repair": False})
+
+    def test_early_assessment_a_typed_direction_is_recorded_and_delivered_as_worded_or_refused(self):
+        safe = "Use a queue"
+        for name, typed in {"safe": safe, "restricted name": f"see {NAME}", "only a restricted name": NAME,
+                            "traversal": "read ../../private/notes", "absolute path": "copy /srv/private/notes.txt",
+                            "URL": "follow https://example.com/private"}.items():
+            for surface in ("dashboard", "CLI"):
+                facts = {"case": "typed_direction", "typed": name, "surface": surface}
+                with self.subTest(**facts), isolated_hermes_home() as home:
+                    _register(home, max_retries=9)
+                    trl._mode("quick")
+                    repeat_board(REOPENED)
+                    trl._alter("t_b1", notes=f"holdout/u1/{NAME}")
+                    aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+                    _complete(aid, {**_full_fix(aid), **DIAGNOSIS})
+
+                    def answer(why: str, _aid: str = aid, _surface: str = surface) -> tuple[bool, Any]:
+                        if _surface == "dashboard":
+                            code = _post(_aid, "different_approach", why=why)
+                            return code == 201, code
+                        code, text = trl._run_cli("retry-decision", REPO, "--workstream", WS, "--unit", "u1", "--assessment", _aid,
+                                                  "--choice", "different_approach", "--why", why, "--confirm", "--json")
+                        self.assertNotRegex(text, r"private|example\.com")
+                        return code == 0, f"exit {code}"
+                    accepted, code = answer(typed)
+                    if name != "safe":
+                        out, effects = _spawn(_tools()), _effects()
+                        _summary(**facts, phase="unsafe", answer=code, recorded_reason=None, request_ok=out["ok"], **effects)
+                        self.assertEqual((accepted, out["ok"], effects["decisions"], effects["spawn_build"]), (False, False, 0, 0))
+                        accepted, code = answer(safe)
+                    self.assertTrue(accepted, code)
+                    build = self.step(builds=1, decisions=1, ok=True, phase="safe", answer=code, **facts)["task_id"]
+                    shown = f"Owner's direction: {safe}" in str(_cards()[build]["body"])
+                    _summary(**facts, phase="recipient", direction_delivered=shown,
+                             recorded_reason_verbatim=_rows("retry_limit_decision")[0]["why"] == safe)
+                    self.assertEqual((shown, _rows("retry_limit_decision")[0]["why"]), (True, safe))
+
+    def test_early_assessment_names_restricted_or_unlistable_after_the_answer_stop_its_use(self):
+        """What must be withheld is asked again at spend: a name the approved terms hold that is restricted by then, or no
+        complete list of the names, spends nothing; the same grant works once they can be delivered again."""
+        for when, (state, names) in itertools.product(("before the answer", "after the answer"), {
+                "not restricted": [], "a term now restricted": [NAME], "names cannot be listed": None}.items()):
+            facts = {"case": "restricted_names", "changed": when, "names": state}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                repeat_board(REOPENED)
+                aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+                entry = item("t_v1#1", fix=f"cover {NAME}")
+                _complete(aid, {**_full_fix(aid), **DIAGNOSIS, "inventory": [entry]})
+                answered, usable = when.startswith("after"), names == []
+                if answered:
+                    self.assertEqual(_post(aid), 201)
+                with mock.patch("factonio.orchestrator.guards.restricted_scenario_names", return_value=names), \
+                        mock.patch("factonio.projections.workstream_reads.restricted_scenario_names", return_value=names):
+                    if usable:
+                        self.answered_once(aid, **facts) if not answered else self.step(builds=1, decisions=1, ok=True, **facts)
+                    elif answered:
+                        self.step(builds=0, decisions=1, phase="withheld", **facts)
+                    else:
+                        served = _owner_step()[2]
+                        status, effects = _post(aid), _effects()
+                        _summary(**facts, phase="withheld", enabled=served, status=status, **effects)
+                        self.assertEqual(("complete_fix" in served, status, effects["decisions"]), (False, 422 if names else 503, 0))
+                if not usable:
+                    self.step(builds=1, decisions=1, ok=True, phase="listed again", **facts) if answered else \
+                        self.answered_once(aid, evidence="listed again", **facts)
+                self._delivered("do it", entry, **facts)
+
+    def test_early_assessment_running_and_completed_counts_agree_on_every_display(self):
+        from factonio.repos import update_repo
+        from tests.test_v2_retry_limit import _Api
+
+        for allowance, live in itertools.product(("completed amendment", "quick direction"), (1, 2)):
+            facts = {"case": "displayed_counts", "allowance": allowance, "limit_at_the_stop": 1, "limit_now": live, "lifetime": 2}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                decision = _directed(mode="quick" if allowance == "quick direction" else "feature")
+                if allowance == "completed amendment":
+                    _seed([amendment_card(decision, "approach", status="done")], {"t_am": [run()]})
+                build = self.step(builds=1, decisions=1, ok=True, **facts)["task_id"]
+                _rejected(build, "t_v3", prior_header(), findings=[], prior_findings=[trl.OPEN_F1])
+                aid = str(self.step(builds=1, decisions=1, assessments=2, **facts)["retry_limit"]["assessment_task_id"])
+                update_repo(REPO, max_retries=live)
+                for phase in ("running", "completed"):
+                    if phase == "running":
+                        _update(aid, status="running")
+                    else:
+                        _complete(aid, {**_full_fix(aid), **DIAGNOSIS})
+                    unit, listed = _unit_json(), _Api().summary_unit()
+                    shown = {name: re.findall(r"stopped at (\d+ of \d+ \w+)", read["retry_limit"]["sentence"])
+                             for name, read in (("Unit", unit), ("Workstream", listed))}
+                    why = [i["intervention"]["why"] for i in _inbox() if i["needs_you"]]
+                    _summary(**facts, assessment_state=phase, stop_shown=shown, inbox_why=why, lifetime_used=unit["retry_summary"]["used"])
+                    self.assertEqual((shown, unit["retry_summary"]["used"]), ({"Unit": ["0 of 1 Retry"], "Workstream": ["0 of 1 Retry"]}, 2))
+                    self.assertEqual(len(why), int(phase == "completed"))
+                    for text in why:  # the stop's own counts, then today's where they differ
+                        self.assertIn("after 0 Retries; a repeated blocking defect stopped the next repair before the Retry limit of 1 Retry.", text)
+                        self.assertEqual(re.findall(r"Now .* used\.", text), [] if live == 1 else [f"Now 0 of {live} Retries are used."])
+
+    def test_early_assessment_a_quick_recommendation_stays_about_the_request_after_the_owner_stops(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            trl._mode("quick")
+            repeat_board(REOPENED)
+            aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+            _complete(aid, {"outcome": "spec_conflict", "why": "w", "recommendation": "Ask for one format.", **DIAGNOSIS})
+            seen = []
+            for state in ("waiting for the owner", "the owner stopped"):
+                if state == "the owner stopped":
+                    self.assertEqual(_post(aid, "verification_problem"), 201)
+                step = _unit_json()["retry_limit"]
+                seen.append(step["assessment"]["outcome_label"])
+                _summary(case="quick_recommendation", state=state, step=step["state"], recommends=seen[-1], label=step["label"], **_effects())
+                self.assertNotIn("Specification", json.dumps(step))
+            self.assertEqual(seen, ["A change to the request"] * 2)
+            self.step(builds=0, decisions=1, case="quick_recommendation", state="the owner stopped, next request")
+
+
 def _cases() -> tuple[type, ...]:
     return (TestEarlyAssessmentOneScopedAnswer, TestEarlyAssessmentDurableEpisode, TestEarlyAssessmentServedRepair,
             TestEarlyAssessmentSingleVariations, TestEarlyAssessmentWithoutIndexes, TestEarlyAssessmentConfirmedAcrossProcesses,
-            TestEarlyAssessmentContradictions, TestEarlyAssessmentWholeInterval, TestEarlyAssessmentBoundEpisode)
+            TestEarlyAssessmentContradictions, TestEarlyAssessmentWholeInterval, TestEarlyAssessmentBoundEpisode,
+            TestEarlyAssessmentCompletionNotAVisit, TestEarlyAssessmentCompletionToUse, TestEarlyAssessmentSpentHistory,
+            TestEarlyAssessmentScopeAndDelivery)
 
 
 if __name__ == "__main__":

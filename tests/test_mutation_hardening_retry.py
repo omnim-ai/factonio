@@ -17,10 +17,11 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.verification import recurrence as rec, retry_assessment as ra, review_correction as rc, rounds  # noqa: E402
+from factonio.foundation.vocabulary import WITHHELD_BARRIER  # noqa: E402
 from factonio.verification.findings_ledger import review_reports  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, WS, card, run  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
-    D1, D2, DIAGNOSIS, F1, LINKED, REOPENED, SCOPE, SIBLING, authority, bound_row, item, prior_header, repeat_round, sealed,
+    D1, D2, DIAGNOSIS, F1, FIXED_F1, LINKED, REOPENED, SCOPE, SIBLING, authority, bound_row, item, prior_header, repeat_round, sealed,
     BOUND, PANEL, WHOLE, completed_row, target_stamp,
 )
 
@@ -102,8 +103,53 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
                                       unfinished=["t_v3"])
         self.assertEqual(pending.status, rec.ABSENT)  # unfinished verification proves nothing yet
         tasks, runs = repeat_round(REOPENED)
-        runs["t_b1"] = [{**runs["t_b1"][0], "metadata": None}]
-        self.assertEqual(rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE).status, rec.ABSENT)  # no record
+        runs["t_b1"] = [{**runs["t_b1"][0], "metadata": json.dumps({"notes": "nothing claimed"})}]
+        self.assertEqual(rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE).status, rec.ABSENT)  # readable
+
+    def test_a_governing_run_that_reported_nothing_is_lost_evidence_not_a_readable_absence(self):
+        for stored, card_id in itertools.product((None, {}, {"worker_session_id": "s"}, {"head_sha": None, "findings": []}),
+                                                 ("t_b1", "t_v1", "t_b2", "t_v2")):
+            with self.subTest(stored=stored, card=card_id):
+                tasks, runs = repeat_round(REOPENED)
+                runs[card_id] = [{**runs[card_id][-1], "metadata": None if stored is None else json.dumps(stored)}]
+                out = rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE)
+                self.assertEqual((out.status, out.unreadable), (rec.UNAVAILABLE, (card_id,)))
+        tasks, runs = repeat_round({"verdict": "reject", "findings": [dict(SIBLING)]}, header="")
+        for later, stop in (({}, rec.UNAVAILABLE_EPISODE), ({"verdict": "reject", "findings": []}, None)):
+            with self.subTest(newer_review=later):  # an empty newer review never revives the rejection before it
+                rerun = {**runs, "t_v2": [*runs["t_v2"], {**run(**later), "id": 14}]}
+                self.assertEqual(authority((tasks, rerun)).stop, stop)
+
+    def test_a_claim_pinned_to_a_run_its_source_no_longer_has_is_unavailable(self):
+        for second in (REOPENED, LINKED):
+            tasks, runs = repeat_round(second)
+            if second is REOPENED:
+                stamp = rounds.prior_sources_stamp({"t_v1#1": ("11", SHA1)})
+                tasks[3] = {**tasks[3], "body": tasks[3]["body"].replace("- Prior findings:", stamp + "- Prior findings:", 1)}
+            self.assertEqual(rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE).status, rec.REPEAT)
+            other = {**runs["t_v1"][0], "id": 21}
+            for held, want in (([other], (rec.UNAVAILABLE, ("t_v1",))), ([*runs["t_v1"], other], (rec.ABSENT, ()))):
+                with self.subTest(second=second is REOPENED, runs=[r["id"] for r in held]):
+                    out = rec.repeat_evidence(tasks, {**runs, "t_v1": held}, unit="u1", scope=SCOPE)
+                    self.assertEqual((out.status, out.unreadable), want)
+
+    def test_a_recorded_panel_member_the_board_lost_is_unreadable_not_absent(self):
+        tasks, runs = repeat_round(REOPENED, header=prior_header() + PANEL.format("r2", "openai"))
+        peer = {**card("t_v2b", "code", 3, header=target_stamp(7, SHA2, 1) + prior_header() + PANEL.format("r2", "anthropic")),
+                "parents": ("t_b2",)}
+        full = [*tasks, peer], {**runs, "t_v2b": [{**run("pass", [], prior_findings=[FIXED_F1], head_sha=SHA2), "id": 15}]}
+        row = {"decision": rounds.SPAWN_VERIFY, "evidence": {"panel_id": "vp_r2", "panel_lanes": [
+            {"verify_code_task_id": "t_v2"}, {"verify_code_task_id": "t_v2b", "verify_behavior_task_id": None}, "x"]}}
+        untagged = {**peer, "body": peer["body"].replace(PANEL.format("r2", "anthropic"), "")}
+        for name, board, rows, want in (
+                ("whole", full, [row], ()), ("gone", (tasks, runs), [row], ("t_v2b",)), ("gone, unrecorded", (tasks, runs), [], ()),
+                ("gone, runs kept", (tasks, full[1]), [row], ("t_v2b",)),
+                ("another panel", (tasks, runs), [{**row, "evidence": {**row["evidence"], "panel_id": "vp_r1"}}], ()),
+                ("panel line lost", ([*tasks[:3], untagged, tasks[3]], full[1]), [row, {**row, "evidence": None}], ("t_v2b",))):
+            with self.subTest(peer=name):
+                got = authority(board, spawns=rows)
+                self.assertEqual((got.stop, got.evidence.unreadable),
+                                 (rec.UNAVAILABLE_EPISODE if want else rec.OPEN_EPISODE, want))
 
     def test_a_claimed_card_missing_from_the_snapshot_is_unavailable(self):
         tasks, runs = repeat_round(REOPENED)
@@ -335,12 +381,35 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
         self.assertEqual(rec._moved_build([{"card_id": "t_b1", "run_id": "10"}],
                                           rec._Rounds(*repeat_round(REOPENED), "u1", SCOPE)), "")  # a later Build is the newest
 
-    def test_a_recommendation_recorded_as_the_why_withholds_a_restricted_name(self):
-        def why(hidden: Any, *, dashboard: bool = True, typed: Optional[str] = None) -> Optional[str]:
-            return ra.decision_why(None, "complete_fix", typed, {"recommendation": " fix X_NAME.md "}, "t_as", dashboard, hidden)
-        self.assertEqual([why(()), why(["OTHER.md"]), why(["x_name.md"]), why(None)],
-                         ["fix X_NAME.md", "fix X_NAME.md", ra.WITHHELD_BARRIER, ra.WITHHELD_BARRIER])
-        self.assertEqual(why(None, dashboard=False, typed="my own words"), "my own words")
+    def test_a_term_that_must_be_withheld_is_named_never_replaced(self):
+        """The recorded why and the whole repair arrive as they are worded, or the choice names what would not."""
+        self.assertEqual(ra.decision_why(None, "complete_fix", None, {"recommendation": " fix X_NAME.md "}, "t_as", True), "fix X_NAME.md")
+        good, ok = item("t_v1#1"), "do it"
+        cases: dict[str, tuple[Any, Any, Any, list[str]]] = {  # inventory item, why, hidden, what is withheld
+            "safe": (good, ok, ["other.md"], []), "why": (good, "see X_NAME.md", ["x_name.md"], ["why"]),
+            "blank why": (good, " ", (), ["why"]), "placeholder why": (good, WITHHELD_BARRIER, (), ["why"]),
+            "traversal why": (good, "read ../../private/notes", (), ["why"]), "names unknown": (
+                good, ok, None, ["why", *(f"inventory[0].{k}" for k in ("location", "violation", "fix", "finding_ids")), "inventory.finding_ids"]),
+            **{key: ({**good, key: "X_NAME.md"}, ok, ["x_name.md"], [f"inventory[0].{key}"]) for key in ("location", "violation", "fix")},
+            "partly masked violation": ({**good, "violation": "GET https://example.com fails"}, ok, (), []),
+            "unsafe fix": ({**good, "fix": "copy /srv/x"}, ok, (), ["inventory[0].fix"]),
+            "extra id": (item("t_v1#1", "X_NAME.md"), ok, ["x_name.md"], []),
+            "only id": (item("X_NAME.md"), ok, ["x_name.md"], ["inventory[0].finding_ids", "inventory.finding_ids"])}
+        for name, (entry, why, hidden, want) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(rc.undeliverable_terms("complete_fix", {"inventory": [entry]}, why, ["t_v1#1"], hidden), want)
+                self.assertEqual(rc.undeliverable_terms("different_approach", {"inventory": [entry]}, why, ["t_v1#1"], hidden),
+                                 ["why"] if "why" in want else [])
+        old = {"id": "t_as", "title": "[assess] Retry limit: u1", "body": "## Factonio Retry Assessment Card\n"}
+        for why, want in (("see X_NAME.md", ["why"]), ("read ../../private/notes", []), (ok, [])):  # its original validation
+            self.assertEqual(ra.withheld_terms(old, [], "complete_fix", {"inventory": []}, why, ["x_name.md"]), want)
+
+    def test_an_approved_term_that_can_no_longer_be_delivered_freezes_the_grant_not_a_spent_one(self):
+        board, facts = repeat_round(REOPENED), {"trigger": ra.REPEATED_DEFECT, "decisions": [{**bound_row(workstream=WS), "why": "see X_NAME.md"}]}
+        for restricted, stop in (((), None), (["x_name.md"], rec.UNAVAILABLE_EPISODE), (None, rec.UNAVAILABLE_EPISODE)):
+            with self.subTest(restricted=restricted):
+                got = authority(board, restricted=restricted, **facts)
+                self.assertEqual((got.stop, got.allowed), (stop, stop is None))
 
     def test_a_grant_waits_for_an_unfinished_verify_card_without_being_spent(self):
         tasks, runs = repeat_round(REOPENED)
@@ -482,9 +551,9 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
         stamped = card("t_b3", "build", 5, header=ra.retry_decision_stamp_line(D1))
         amend = {"id": D1, "choice": "different_approach"}
         first = ra.next_build_budget([card("t_b1", "build", 0)], {}, 1, amend, "feature", 2)
-        self.assertEqual(first, f"Build 1 under decision {D1}: 0 of 1 Retries used, 1 remaining (Retry 2 over the Unit's lifetime)")
+        self.assertEqual(first, f"Build 1 under decision {D1}: 0 of 1 Retry used, 1 remaining (Retry 2 over the Unit's lifetime)")
         self.assertIn("Build 2 under decision", ra.next_build_budget([stamped], {}, 1, amend, "quick", 3))
-        self.assertIn("1 of 1 Retries used, 0 remaining", ra.next_build_budget([stamped], {}, 1, amend, "quick", 3))
+        self.assertIn("1 of 1 Retry used, 0 remaining", ra.next_build_budget([stamped], {}, 1, amend, "quick", 3))
         self.assertEqual(ra.next_build_budget([], {}, 1, {**amend, "choice": "complete_fix"}, None, 2),
                          f"the one Build decision {D1} allows (Retry 2 over the Unit's lifetime)")
 
@@ -556,6 +625,21 @@ class TestBoundCompletionCore(unittest.TestCase):
                            "another run": [completed_row("r1", self.OWN, run_id=29)]}.items():
             with self.subTest(recorded=name):
                 self.assertIn("never recorded", rounds.completion_problem(*ok[:4], rows))
+
+    def test_a_completion_counts_only_as_this_repositorys_trusted_successful_one(self):
+        row, args = completed_row("r1", self.OWN), ("t_as", 30, "r1", self.OWN)
+        for changed in ({"repo_slug": "other"}, {"repo_slug": ""}, {"actor": "worker"}, {"actor": None}, {"result": "failed"},
+                        {"result": ""}, {"evidence": None}, {"evidence": {**row["evidence"], "assessment_run_id": "30"}}):
+            with self.subTest(changed=changed):
+                self.assertIn("no longer holds", rounds.completion_problem(*args, [{**row, **changed}]))
+                earlier = completed_row("r0", self.OWN, run_id=29)  # what the Card completed before must not contradict it
+                self.assertIn("no longer holds", rounds.completion_problem(*args, [{**earlier, **changed}, row]))
+
+    def test_a_recorded_newer_completion_supersedes_whatever_the_board_still_holds(self):
+        rows = [completed_row("r1", self.OWN), completed_row("r2", self.OWN, run_id=31), "row"]
+        self.assertEqual([rounds.later_completion("t_as", n, rows) for n in (29, 30, 31, 32, None)], [31, 31, None, None, None])
+        self.assertIsNone(rounds.later_completion("t_x", 30, rows))
+        self.assertIsNone(rounds.later_completion("t_as", 30, [{**rows[1], "evidence": None}]))  # type: ignore[dict-item]
 
     def test_every_build_after_the_assessed_one_is_accounted_for(self):
         def build(cid: str, stamp: Optional[str], lost: bool = False) -> rounds.Charged:

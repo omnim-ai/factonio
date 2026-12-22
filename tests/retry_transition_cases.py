@@ -468,7 +468,7 @@ class TestEarlyAssessmentAllowances(_Transitions):
                 update_repo(REPO, max_retries=1)
                 build = self.step(builds=1, decisions=1, ok=True, phase="first_build", **facts)["task_id"]
                 body = _cards()[build]["body"]
-                counted = (f"this is Build 1 under decision {decision}: 0 of 1 Retries used, 1 remaining "
+                counted = (f"this is Build 1 under decision {decision}: 0 of 1 Retry used, 1 remaining "
                            "(Retry 2 over the Unit's lifetime).")
                 _summary(**facts, phase="first_build_ledger", stamped=f"- Retry decision: `{decision}`" in body,
                          active=[0, 1], remaining=1, lifetime=2, shown=counted in body)

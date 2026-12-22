@@ -667,19 +667,34 @@ class TestEarlyAssessmentHoldState(unittest.TestCase):
                 restored = (_spawn(_tools()).get("retry_limit") or {}).get("trigger")
                 self.assertEqual((restored, _effects()["spawn_assessment"]), ("repeated_defect", 1))
 
-    def test_early_assessment_archival_without_completion_or_an_empty_present_run_keeps_ordinary_routing(self):
-        for (lane, prs), (damaged, how) in itertools.product(self.CASES, (("t_b1", "archived"), ("t_v1", "archived"),
-                                                                          ("t_b1", "no_metadata"))):
-            facts = {"lane": lane, "local": prs[0] is None, "card": damaged, "how": how}
+    def test_early_assessment_an_empty_governing_report_freezes_until_the_real_one_is_restored(self):
+        """A completed run that reported nothing is lost evidence of a claimed repeat, whichever governing Card it is."""
+        for (lane, prs), damaged, stored in itertools.product(self.CASES, GOVERNING, (None, "{}")):
+            facts = {"case": "empty_report", "lane": lane, "local": prs[0] is None, "card": damaged, "stored": stored}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                repeat_board(LINKED, lane=lane, prs=prs)
+                original = _metadata(damaged)
+                _restore(damaged, [stored])
+                out, effects = _spawn(_tools()), _effects()
+                _summary(**facts, ok=out.get("ok"), phase="damaged", **effects)
+                self.assertIn(f"{damaged} cannot be read", out.get("error", ""))
+                self.assertEqual((out["ok"], effects["spawn_build"], effects["spawn_assessment"]), (False, 0, 0))
+                _restore(damaged, original)
+                out, effects = _spawn(_tools()), _effects()
+                _summary(**facts, ok=out.get("ok"), phase="restored", **effects)
+                self.assertEqual((out["retry_limit"]["trigger"], effects["spawn_build"], effects["spawn_assessment"]),
+                                 ("repeated_defect", 0, 1))
+
+    def test_early_assessment_archival_without_completion_keeps_ordinary_routing(self):
+        for (lane, prs), damaged in itertools.product(self.CASES, ("t_b1", "t_v1")):
+            facts = {"lane": lane, "local": prs[0] is None, "card": damaged, "how": "archived"}
             with self.subTest(**facts), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
                 repeat_board(LINKED, lane=lane, prs=prs)
                 with contextlib.closing(_db()) as conn, conn:
-                    if how == "archived":
-                        conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (damaged,))
-                        conn.execute("DELETE FROM task_runs WHERE task_id = ?", (damaged,))
-                    else:
-                        conn.execute("UPDATE task_runs SET metadata = NULL WHERE task_id = ?", (damaged,))
+                    conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (damaged,))
+                    conn.execute("DELETE FROM task_runs WHERE task_id = ?", (damaged,))
                 out = _spawn(_tools())
                 effects = _effects()
                 _summary(**facts, ok=out.get("ok"), error=out.get("error", "")[:80], **effects)

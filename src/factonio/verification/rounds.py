@@ -452,18 +452,78 @@ def completion_terms(card_id: str, run_id: Any, result_sha256: Any, creation: Se
     return {**terms, "completion_sha256": sealed_digest([card_id, terms])}
 
 
+# Who writes a `COMPLETE_ASSESSMENT` row, and the one outcome it is written for.
+COMPLETION_ACTOR, COMPLETION_RESULT = "factonio", "completed"
+
+
+def _completed_run(row: Mapping[str, Any]) -> Optional[int]:
+    ev = row.get("evidence")
+    run = ev.get("assessment_run_id") if isinstance(ev, Mapping) else None
+    return run if type(run) is int else None
+
+
+def _intact_completion(card_id: str, row: Mapping[str, Any], creation: Sequence[Mapping[str, Any]]) -> bool:
+    """Is ``row`` a whole trusted completion of this very episode: written by Factonio, for the Repository of the
+    Card's ``creation``, of a run that completed, with the terms it was sealed with?"""
+    scope = {r.get("repo_slug") for r in creation}
+    ev = row.get("evidence")
+    return isinstance(ev, Mapping) and scope == {row.get("repo_slug")} and row.get("actor") == COMPLETION_ACTOR \
+        and row.get("result") == COMPLETION_RESULT \
+        and ev == completion_terms(card_id, _completed_run(row), ev.get("result_sha256"), creation)
+
+
 def completion_problem(card_id: str, run_id: Any, result_sha256: Any, creation: Sequence[Mapping[str, Any]],
                        rows: Sequence[Any]) -> str:
     """Why the result ``result_sha256`` of run ``run_id`` is not the one that run was recorded to complete with
-    (``""``: it is). Neither a missing nor a contradicting record is ever rebuilt from what the Card holds now; an
-    intact record of another run says nothing about this one."""
-    stated: list[Mapping[str, Any]] = [r["evidence"] if isinstance(r.get("evidence"), Mapping) else {} for r in completions_of(card_id, rows)]
-    mine = [e for e in stated if type(e.get("assessment_run_id")) is not int or e["assessment_run_id"] == run_id]
+    (``""``: it is). Neither a missing nor a contradicting record is ever rebuilt from what the Card holds now. An
+    intact record of an earlier run says nothing about this one; a damaged one (which run it was is then unproven)
+    contradicts the Card's whole history."""
+    stated = completions_of(card_id, rows)
+    broken = [r for r in stated if not _intact_completion(card_id, r, creation)]
+    if broken:
+        return (f"a completion record of assessment Card {card_id} no longer holds this Repository's trusted, successful "
+                "completion as it was recorded")
+    mine = [r["evidence"] for r in stated if _completed_run(r) == run_id]
     if not mine:
         return f"the completion of run {run_id} of assessment Card {card_id} was never recorded, or that record is lost"
-    want = completion_terms(card_id, run_id, result_sha256, creation)
-    return "" if all(e == want for e in mine) else \
+    return "" if all(e["result_sha256"] == result_sha256 for e in mine) else \
         f"run {run_id} of assessment Card {card_id} no longer holds the result and episode recorded when it completed"
+
+
+def later_completion(card_id: str, run_id: Any, rows: Sequence[Any]) -> Optional[int]:
+    """The newest run after ``run_id`` that assessment Card ``card_id`` was recorded to complete, whether or not the
+    board still holds it: losing that run never makes an older one the newest again."""
+    found = [run for r in completions_of(card_id, rows) if (run := _completed_run(r)) is not None]
+    return max(found) if found and type(run_id) is int and max(found) > run_id else None
+
+
+# --- What a completing run must have reported ----------------------------------------------------------------------
+
+
+_HOST_FIELDS = frozenset({"worker_session_id"})  # what Hermes itself adds to a completion that reported nothing
+
+
+def reported(meta: Mapping[str, Any]) -> bool:
+    """Did a completing run report anything? An empty object, or only empty values, is no completion evidence."""
+    return any(v not in (None, "", [], {}) for k, v in meta.items() if k not in _HOST_FIELDS)
+
+
+SPAWN_VERIFY = "spawn_verify"  # the Decision Trail transition recording a verification round and its panel's Cards
+
+
+def panel_lane_cards(rows: Sequence[Any]) -> dict[tuple[str, str], set[str]]:
+    """``{(panel id, lane): the Verify Cards recorded for it}`` from the `SPAWN_VERIFY` ``rows``: a member the board
+    lost is still a member."""
+    out = dict[tuple[str, str], set[str]]()
+    stated = [r["evidence"] for r in rows if isinstance(r, Mapping) and r.get("decision") == SPAWN_VERIFY
+              and isinstance(r.get("evidence"), Mapping)]
+    for ev in stated:
+        for member in ev["panel_lanes"] if isinstance(ev.get("panel_lanes"), list) else ():
+            for lane in ("code", "behavior"):
+                cid = member.get(f"verify_{lane}_task_id") if isinstance(member, Mapping) else None
+                if isinstance(cid, str) and cid:
+                    out.setdefault((str(ev.get("panel_id")), lane), set()).add(cid)
+    return out
 
 
 _COUNTS_LABEL = "- Retry assessment:"

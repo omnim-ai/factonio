@@ -122,12 +122,11 @@ class IdempotencyConflictError(ValueError):
 
 
 class DecisionNotFoundError(LookupError, ValueError):
-    """A ``supersedes_id`` that names no existing decision (a ``ValueError`` too, for older callers)."""
+    """A ``supersedes_id`` or a replayed key that names no existing decision (a ``ValueError`` too, for older callers)."""
 
 
 def _check_supersedes_target(conn: sqlite3.Connection, sup: str, *, reject_reserved: bool) -> None:
-    """``DecisionNotFoundError`` unless ``sup`` names an existing row; ``ValueError`` when (``reject_reserved``) it
-    is a reserved system decision."""
+    """``DecisionNotFoundError`` unless ``sup`` names a row; ``ValueError`` for a (``reject_reserved``) reserved one."""
     row = conn.execute("SELECT decision FROM decisions WHERE id = ?", (sup,)).fetchone()
     if row is None:
         raise DecisionNotFoundError(f"supersedes_id {sup!r} does not reference an existing decision")
@@ -187,8 +186,7 @@ def log_decision_once(
     and the key, if any, is bound to it; else the row is appended (``"written"``) with the ``repo_slug`` and
     ``evidence`` an optional ``late()`` returns then (what ``existing`` observed), else the given ones. The key's
     request fingerprint covers ``request_evidence`` (default: the evidence), so mutable observations can stay out of
-    it. An exception from ``existing`` or ``late`` writes nothing.
-    ``row_id`` (a fresh `new_decision_id`) is the id a written row gets.
+    it. An exception from ``existing`` or ``late`` writes nothing. ``row_id`` (a fresh `new_decision_id`): a written row's id.
     """
     return _append_decision(decision, existing=existing, request_evidence=request_evidence, **kwargs)
 
@@ -281,6 +279,8 @@ def _append_decision(
                 stored_id, status = _append_in_transaction(conn, row_values, idem, reject_reserved=reject_reserved,
                                                            existing=existing, late=late)
                 stored = conn.execute("SELECT * FROM decisions WHERE id = ?", (stored_id,)).fetchone()
+                if stored is None:
+                    raise DecisionNotFoundError("the decision this idempotency_key recorded is gone")
                 row = enrich(conn, [stored])[0]
                 # A replay wrote nothing: release the write lock without a commit.
                 if status == "replayed":

@@ -16,8 +16,7 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
   (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
-  ``complete_fix`` needs that inventory whatever the outcome
-  (`retry_choice_failures`).
+  ``complete_fix`` needs that inventory whatever the outcome (`retry_choice_failures`).
 - **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
   assessment Card is stamped for, and only a choice its outcome backs. A `DECISION_SCHEMA` decision also pins the
   assessed run and result (`result_digest`), its effect and every other term (`approval_digest`): only that completed
@@ -26,8 +25,8 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   search result: a keyed Card stamped for another scope or contradicting its append-only creation record, or a key no
   Card holds while the Trail records one, is unknown, never absence. A `TRIGGER_STAMP` Card also owes a diagnosis,
   checked at its handoff, at every read and when the owner's decision is recorded or used
-  (`assessment_result_failures`). Its stop counts are the recorded ones (`stop_counts`).
-  What an episode, a decision and the governing evidence allow together is `recurrence.retry_authority`.
+  (`assessment_result_failures`). Its stop counts are the recorded ones (`stop_counts`). `recurrence.retry_authority`
+  decides what an episode, a decision and the governing evidence allow together.
 - **Amendments** (`amendment_refusal`): an ``approach`` / ``spec_conflict`` Define amendment needs the Unit's
   governing ``different_approach`` / ``spec_conflict`` decision, a ``scenario_fix`` an open non-code ledger finding.
   ``approach`` and ``scenario_fix`` Cards carry the `promise_digest` of the Specification's promise (Goals and
@@ -44,7 +43,7 @@ import re
 from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import (
-    AMENDMENT_REASONS, ASSESS_PHASE, RETRY_OUTCOMES as OUTCOMES, WITHHELD_BARRIER, barrier_text, names_any,
+    AMENDMENT_REASONS, ASSESS_PHASE, RETRY_OUTCOMES as OUTCOMES, barrier_text, names_any,
 )
 from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING
 from .panel import (
@@ -53,7 +52,7 @@ from .panel import (
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from . import rounds
 from .review_correction import (
-    FIX_INVENTORY_HEADING as FIX_INVENTORY_HEADING, owner_line, render_fix_inventory as render_fix_inventory, shown_line,
+    FIX_INVENTORY_HEADING as FIX_INVENTORY_HEADING, owner_line, render_fix_inventory as render_fix_inventory, shown_line, undeliverable_terms,
     unsafe_term_failures,
 )
 from .rounds import GOVERNING_LABEL, board_order, completed_round, sealed_digest
@@ -267,14 +266,13 @@ def decision_effect(mode: Any, choice: Any) -> str:
 
 
 def decision_mode(mode: Any, decision: Optional[Mapping[str, Any]]) -> Any:
-    """The ``mode`` ``decision`` is read in: unknown (``None``) once it was approved for another effect than directing
-    Builds, so a later ``quick`` mode never turns its why into an owner direction."""
+    """The ``mode`` ``decision`` is read in: unknown once approved for another effect than directing Builds, so a later
+    ``quick`` mode never turns its why into an owner direction."""
     return mode if decision is None or decision.get("effect") in (None, "directed_build") else None
 
 
 def owner_reason_required(mode: Any, choice: Any) -> bool:
-    """Must the owner type the why of ``choice`` because it directs the next Build (``directed_build``)? Then no
-    surface may record it without one, nor substitute the assessment's recommendation for it."""
+    """Must the owner type the why of ``choice``, which directs the next Build? Then no recommendation stands in for it."""
     return decision_effect(mode, choice) == "directed_build"
 
 
@@ -287,9 +285,9 @@ def owner_reason_failures(mode: Any, choice: Any, why: Any) -> list[str]:
 
 
 def decision_why(mode: Any, choice: str, typed: Optional[str], result: Mapping[str, Any], card_id: str,
-                 dashboard: bool, hidden: Optional[Collection[str]] = ()) -> Optional[str]:
+                 dashboard: bool) -> Optional[str]:
     """The why to record: the owner's ``typed`` one, or on the ``dashboard`` the assessed ``result``'s recommendation
-    where the choice directs no Build (withheld when it names a ``hidden`` name: every Trail reader sees it); ``ValueError`` when the needed one is missing or an unneeded one is given."""
+    where the choice directs no Build; ``ValueError`` when the needed one is missing or an unneeded one is given."""
     missing = owner_reason_failures(mode, choice, typed)
     if missing:
         raise ValueError(f"{missing[0]}; nothing was recorded")
@@ -301,7 +299,7 @@ def decision_why(mode: Any, choice: str, typed: Optional[str], result: Mapping[s
     recommendation = result.get("recommendation")
     if not isinstance(recommendation, str) or not recommendation.strip():
         raise ValueError(f"assessment Card {card_id} holds no recommendation to record as the why")
-    return WITHHELD_BARRIER if hidden is None or names_any(recommendation, hidden) else barrier_text(recommendation.strip())
+    return barrier_text(recommendation.strip())
 
 
 # --- Allowance ---------------------------------------------------------------------------------------------------
@@ -348,13 +346,12 @@ def active_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any
 
 def next_build_budget(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], max_retries: Optional[int],
                       decision: Mapping[str, Any], mode: Any, lifetime: int) -> str:
-    """How a Build under ``decision`` counts in its ledger: in that decision's own allowance, with its Retry number
-    over the Unit's ``lifetime`` named apart."""
+    """How a Build under ``decision`` counts in its ledger: in that decision's own allowance, its ``lifetime`` Retry apart."""
     did, total = decision["id"], f"Retry {lifetime} over the Unit's lifetime"
     if decision_effect(mode, decision["choice"]) == "one_build":
         return f"the one Build decision {did} allows ({total})"
     used = int((_fresh_entry(builds, runs, max_retries, did) or {}).get("executions") or 0)
-    return (f"Build {used + 1} under decision {did}: {used} of {max_retries} Retries used, "
+    return (f"Build {used + 1} under decision {did}: {used} of {rounds.retries(max_retries)} used, "
             f"{max((max_retries or 0) - used, 0)} remaining ({total})")
 
 
@@ -472,8 +469,8 @@ def _inventory_failures(inventory: Any, open_code_ids: Sequence[str]) -> list[st
     out = [f for n, item in enumerate(inventory) for f in _item_failures(n, item)]
     covered = {i for item in inventory if isinstance(item, Mapping) and isinstance(item.get("finding_ids"), list)
                for i in item["finding_ids"] if isinstance(i, str)}
-    missing = [i for i in open_code_ids if i not in covered]
-    return out + ([f"inventory finding_ids miss open-code ledger ids: {', '.join(missing)}"] if missing else [])
+    missing = ", ".join(i for i in open_code_ids if i not in covered)
+    return out + ([f"inventory finding_ids miss open-code ledger ids: {missing}"] if missing else [])
 
 
 def assessment_handoff_failures(metadata: Any, open_code_ids: Sequence[str]) -> list[str]:
@@ -535,9 +532,7 @@ def _choices_rule(mode: Any) -> str:
 def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[str, str]], ledger: str,
                            repeated: bool = False, governing: Optional[Sequence[Any]] = None) -> str:
     """The assessment Card body: trusted header, read-only deliverable, Information Barrier, then the full ledger.
-
-    ``header`` carries ``full_repo``, ``repo_path``, ``workstream``, ``unit_line``, ``retries_used``,
-    ``max_retries``, ``spec_path``, ``diff_command`` and optionally the Workstream's ``mode``; ``builds`` every previous
+    ``header`` carries ``full_repo``, ``repo_path``, ``workstream``, ``unit_line``, ``retries_used``, ``max_retries``, ``spec_path``, ``diff_command`` and optionally the Workstream's ``mode``; ``builds`` every previous
     Build Card ``(id, title)``. ``repeated`` stamps an early assessment of a repeated defect (`TRIGGER_STAMP`), whose
     ``ledger`` ends with its ``## Recurring Defect`` section. ``governing`` are the runs its creation record lists
     (`rounds.opened_on`).
@@ -657,6 +652,15 @@ def assessment_problem(card: Mapping[str, Any], run_id: Any, result_sha256: Any,
         if newer_contract(card, rows) else ""
 
 
+def withheld_terms(card: Mapping[str, Any], rows: Sequence[Any], choice: Any, result: Mapping[str, Any], why: Any,
+                   hidden: Collection[str]) -> list[str]:
+    """`undeliverable_terms` of ``choice`` on assessment ``card``; an original one (not `newer_contract`) keeps the
+    validation it had, but no reason naming a ``hidden`` name is recorded for it either."""
+    if newer_contract(card, rows):
+        return undeliverable_terms(choice, result, why, ledger_open_code_ids(card.get("body")), hidden)
+    return ["why"] if names_any(str(why), hidden) else []
+
+
 def _recorded_trigger(row: Mapping[str, Any], body: Any, repo_slug: Optional[str], newer: bool) -> Optional[str]:
     """The original trigger a `SPAWN_ASSESSMENT` ``row`` records; ``None`` when its evidence cannot be read, names
     another Repository, Workstream, Unit or Build than its own key and the Card's header or, on a `newer_contract` Card,
@@ -671,7 +675,8 @@ def _recorded_trigger(row: Mapping[str, Any], body: Any, repo_slug: Optional[str
         return None
     if not newer:
         return RETRY_LIMIT
-    if any(key not in evidence for key in rounds.CREATION_TERMS) or evidence["contract"] != rounds.ASSESSMENT_CONTRACT:
+    if any(key not in evidence for key in rounds.CREATION_TERMS) or evidence["contract"] != rounds.ASSESSMENT_CONTRACT \
+            or row.get("result", "spawned") != "spawned":
         return None  # part of what it was opened on is lost: unknown, never an original record
     if not rounds.opened_on(card_header_block(body), evidence["governing"], required=True) or evidence["mandatory"] != ledger_open_code_ids(body):
         return None  # not the runs its Card was created with, or not the findings its inventory owes
@@ -969,7 +974,6 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
                           hidden: Optional[Collection[str]] = ()) -> str:
     """The amendment Define Card body: trusted header (outputs, stamps, current Change), the deliverable, the owner's
     decision with its assessment, the brief, then the full ledger.
-
     ``header`` carries ``full_repo``, ``repo_path``, ``workstream``, ``mode``, ``unit_line``, ``spec_path``,
     ``acceptance_path``, ``scenario_dir``, ``reason``, ``stamps`` (`amendment_stamp_lines`) and ``change``.
     """

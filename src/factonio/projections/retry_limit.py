@@ -29,7 +29,7 @@ from ..verification.recurrence import (
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_result_failures, bound_amendments, can_assess,
     completed_result, decision_effect, decision_mode, newest_assessment, newest_run_id, own_records, owner_reason_required,
-    parse_amendment_stamp, parse_retry_decision_stamp, requires_diagnosis, stop_counts,
+    parse_amendment_stamp, parse_retry_decision_stamp, requires_diagnosis, stop_counts, withheld_terms,
 )
 from ..verification.review_correction import shown_finding_id
 from ..verification.rounds import retries
@@ -76,6 +76,7 @@ ARCHIVED_SENTENCE = ("The Retry assessment was archived before you decided. It s
 UNAVAILABLE_LABEL = "Its proof cannot be read"
 UNAVAILABLE_SENTENCE = ("A record behind this assessment cannot be read or contradicts the Trail. It still holds the "
                         "next Build; no choice works until it is restored.")
+WITHHELD_SENTENCE = "a term it would record or hand over must be withheld from workers. It needs a new assessment run."
 _FINISH = "No Build starts until it finishes and you decide."
 LANE_REASONS: dict[str, str] = {
     status: f"The Retry assessment is {word}. You decide what happens next when it finishes."
@@ -182,6 +183,7 @@ class _Result(NamedTuple):
     violations: int  # the full inventory's size (0 without a complete one)
     recommendation: Optional[str]
     failures: dict[str, list[str]]  # choice -> `retry_choice_failures`
+    withheld: frozenset[str]  # the choices whose terms could not be recorded or delivered as they are worded
 
 
 def _assessed_mode(mode: Optional[str], decision: Optional[Mapping[str, Any]]) -> Optional[str]:
@@ -209,7 +211,15 @@ def _result(ctx: _Ctx, card: Card, builds: Sequence[Card], decision: Optional[Ma
     served = {"card": _card(ctx, card), "after_round": _after_round(ctx, card, builds), "outcome": outcome,
               "outcome_label": outcome_name(outcome, mode) if outcome else None, "why": why, "recommendation": rec,
               "inventory": inventory, "text_truncated": cut or why_cut or rec_cut}
-    return _Result(served, usable, outcome, len(full), rec, failures)
+    return _Result(served, usable, outcome, len(full), rec, failures, _withheld_choices(ctx, card, meta, hidden) if usable else frozenset())
+
+
+def _withheld_choices(ctx: _Ctx, card: Card, meta: Mapping[str, Any], hidden: Optional[Collection[str]]) -> frozenset[str]:
+    """The choices `guards.require_deliverable` refuses here, where the recommendation is the why of each one whose
+    reason the owner does not type: all of them while the restricted names cannot be listed."""
+    return frozenset(OUTCOMES) if hidden is None else frozenset(
+        c for c in OUTCOMES if not owner_reason_required(ctx.inp.mode, c)
+        and withheld_terms(card, ctx.inp.spawns, c, meta, meta.get("recommendation"), hidden))
 
 
 _QUIET: dict[str, tuple[str, str, str]] = {
@@ -219,18 +229,23 @@ _QUIET: dict[str, tuple[str, str, str]] = {
 }
 
 
-def _reviewed(stop: tuple[Optional[int], Optional[int]]) -> str:
-    """What the running assessment reviews: the counts recorded when it stopped the Unit, never today's or the Unit's
-    lifetime Retries."""
+UNCOUNTED_STOP = "the Unit's Builds did not pass"
+
+
+def _stopped_at(stop: tuple[Optional[int], Optional[int]]) -> Optional[str]:
+    """The counts recorded when the assessment stopped the Unit (``None``: none were), never today's or the Unit's
+    lifetime Retries; the same words while it runs and once it is done."""
     used, limit = stop
-    return "It reviews why the Unit's Builds did not pass" if used is None else \
-        f"It reviews why the Unit stopped at {used} of {retries(limit) if limit is not None else 'an unrecorded limit'}"
+    return None if used is None else \
+        f"the Unit stopped at {used} of {retries(limit) if limit is not None else 'an unrecorded limit'}"
 
 
 def _assessment_words(card: Optional[Card], result: Optional[_Result], stop: tuple[Optional[int], Optional[int]],
-                      mode: Optional[str]) -> tuple[str, str, str]:
+                      mode: Optional[str], lifetime: int) -> tuple[str, str, str]:
     """``(status, label, sentence)`` while the assessment Card is not done (``assessment``; archived unanswered: it
-    still holds, neither queued nor decidable) or once it is (``owner_decision``)."""
+    still holds, neither queued nor decidable) or once it is (``owner_decision``: with its stop counts when the Unit's
+    ``lifetime`` Retries, served beside it, are others)."""
+    stopped = _stopped_at(stop)
     if _status(card) == "archived":
         return "warn", ARCHIVED_LABEL, ARCHIVED_SENTENCE
     if card is not None and _status(card) == "done":
@@ -238,9 +253,10 @@ def _assessment_words(card: Optional[Card], result: Optional[_Result], stop: tup
             return "warn", UNUSABLE_LABEL, UNUSABLE_SENTENCE
         lead = f"It lists {result.violations} violations for that Build to fix. " \
             if result.outcome == "complete_fix" else ""
-        return "warn", f"Recommends {_lower(result.outcome, mode)}", f"{lead}No Build starts until you decide."
+        shown = "" if stopped is None or stop[0] == lifetime else f"T{stopped[1:]}. "
+        return "warn", f"Recommends {_lower(result.outcome, mode)}", f"{shown}{lead}No Build starts until you decide."
     if _status(card) == "running":
-        return "running", "Running", f"{_reviewed(stop)}. {_FINISH}"
+        return "running", "Running", f"It reviews why {stopped or UNCOUNTED_STOP}. {_FINISH}"
     if _status(card) in ("blocked", "triage"):
         return "warn", "Blocked", f"The assessment Card is blocked. {_FINISH}"
     return "pending", "Queued", f"It starts when a worker is free. {_FINISH}"
@@ -267,7 +283,7 @@ def _decided_words(state: str, choice: str, n: int, limit: Optional[int], amende
 
 
 def _words(state: str, *, card: Optional[Card], result: Optional[_Result], decision: Optional[Mapping[str, Any]],
-           stop: tuple[Optional[int], Optional[int]], limit: Optional[int], amended: bool, mode: Optional[str], directed: bool
+           stop: tuple[Optional[int], Optional[int]], limit: Optional[int], amended: bool, mode: Optional[str], directed: bool, lifetime: int
            ) -> tuple[str, str, str]:
     """``(status, label, sentence)`` of a state (Design §2); ``directed``: a ``verify`` wait under an owner-directed
     decision."""
@@ -276,7 +292,7 @@ def _words(state: str, *, card: Optional[Card], result: Optional[_Result], decis
     if state in _QUIET:
         return _QUIET[state]
     if state in ("assessment", "owner_decision"):
-        return _assessment_words(card, result, stop, mode)
+        return _assessment_words(card, result, stop, mode, lifetime)
     return _decided_words(state, str((decision or {}).get("choice")), result.violations if result else 0, limit,
                           amended, mode)
 
@@ -290,6 +306,8 @@ def _choice_reason(choice: str, result: _Result, newest: bool, mode: Optional[st
         return f"{outcome_name(choice, mode)} cannot be chosen: the assessment finished without a usable result."
     if result.failures[choice]:
         return f"{outcome_name(choice, mode)} cannot be chosen: the assessment lists no complete fix inventory."
+    if choice in result.withheld:
+        return f"{outcome_name(choice, mode)} cannot be chosen: {WITHHELD_SENTENCE}"
     return None
 
 
@@ -356,7 +374,7 @@ def _authority(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     inp = ctx.inp
     return retry_authority(RetrySnapshot(
         repo=inp.repo or {}, workstream=ctx.workstream, unit=unit, max_retries=inp.max_retries, mode=inp.mode,
-        tasks=inp.tasks, runs=inp.runs, keys=inp.keys, decisions=inp.decisions or (), spawns=inp.spawns), entry)
+        tasks=inp.tasks, runs=inp.runs, keys=inp.keys, decisions=inp.decisions or (), spawns=inp.spawns, restricted=inp.restricted), entry)
 
 
 def _state(ctx: _Ctx, unit: Optional[str], auth: RetryAuthority, builds: Sequence[Card]
@@ -399,7 +417,8 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
                                      stop=stop, limit=ctx.inp.max_retries,
                                      amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit, ctx.inp.runs,
                                                             (ctx.inp.repo or {}).get("repo")),
-                                     mode=decision_mode(ctx.inp.mode, decision), directed=directed)
+                                     mode=decision_mode(ctx.inp.mode, decision), directed=directed,
+                                     lifetime=int((entry or {}).get("retries") or 0))
     held = bool(auth.problem) or bool(auth.unproven) and result is not None and result.usable
     if state == "verify" and auth.granted and auth.decision is not None:
         label, sentence = GRANTED_VERIFY_LABEL, GRANTED_VERIFY

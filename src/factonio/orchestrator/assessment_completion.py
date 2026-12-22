@@ -18,7 +18,7 @@ from ..verification.retry_assessment import (
     assessment_result_failures, assessment_stamps, completed_result, creation_agrees, newer_contract, newest_run_id,
     own_records, result_digest,
 )
-from ..verification.rounds import COMPLETE_ASSESSMENT, completion_terms
+from ..verification.rounds import COMPLETE_ASSESSMENT, COMPLETION_ACTOR, COMPLETION_RESULT, completion_terms
 from .common import facade
 from .guards import spawn_records
 
@@ -40,7 +40,10 @@ def _completed(db_path: Path, card_id: str, run_id: int) -> Optional[tuple[dict[
 def record_assessment_completion(card_id: str, run_id: int, db_path: Path) -> Optional[str]:
     """Record what run ``run_id`` completed assessment Card ``card_id`` with; the Trail row's id. ``None``, and nothing
     written, for any other Card, an original one (`newer_contract`), a run that did not complete it, a result its Card's
-    contract refuses, or a Card its own creation record contradicts. A run already recorded keeps its first record."""
+    contract refuses, or a Card its own creation record contradicts. A run already recorded keeps its first record: the
+    record and its claim on that run (the Trail's append-only `decision_idempotency`) are one transaction, so a delivery
+    that finds the claim without the record knows it was lost and writes none (``DecisionNotFoundError``; with another
+    result ``IdempotencyConflictError``)."""
     found = _completed(db_path, card_id, run_id)
     if found is None:
         return None
@@ -56,7 +59,8 @@ def record_assessment_completion(card_id: str, run_id: int, db_path: Path) -> Op
         return completion_recorded_id(conn, COMPLETE_ASSESSMENT, card_id, run_id)
     row, _ = log_decision_once(
         COMPLETE_ASSESSMENT, existing=existing, workstream=workstream, repo_slug=str(repo["slug"]), phase="build",
-        card_id=card_id, actor="factonio", why=f"Retry assessment run {run_id} completed", result="completed",
+        card_id=card_id, actor=COMPLETION_ACTOR, why=f"Retry assessment run {run_id} completed", result=COMPLETION_RESULT,
+        idempotency_key=f"{COMPLETE_ASSESSMENT}:{card_id}:{run_id}",
         evidence=completion_terms(card_id, run_id, result_digest(result, body), own_records(card_id, rows)))
     return str(row["id"])
 
