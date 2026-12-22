@@ -697,18 +697,18 @@ class TestTargetScopePureCore(unittest.TestCase):
     """Forge, host with port, Repository, Change number and local base bind a round; nothing is preferred."""
 
     def test_url_claims_carry_their_forge_and_host(self):
-        self.assertEqual(rec._url_claims(f"https://github.example.com/{REPO}/pull/7"),
+        self.assertEqual(rounds._url_claims(f"https://github.example.com/{REPO}/pull/7"),
                          {("pr", REPO, 7), ("forge", "github", "github.example.com")})
-        self.assertEqual(rec._url_claims("https://gitlab.example.com:8443/g/sub/r/-/merge_requests/3"),
+        self.assertEqual(rounds._url_claims("https://gitlab.example.com:8443/g/sub/r/-/merge_requests/3"),
                          {("pr", "g/sub/r", 3), ("forge", "gitlab", "gitlab.example.com:8443")})
         for bad in ("https://github.com/g/sub/r/pull/7", f"http://github.com/{REPO}/pull/7", "#7", 7, None,
                     f"https://github.com/{REPO}/pull/0", f"https://GitHub.com/{REPO}/pull/7"):
             with self.subTest(url=bad):
-                self.assertIsNone(rec._url_claims(bad))
+                self.assertIsNone(rounds._url_claims(bad))
 
     def test_a_pin_needs_the_registered_forge_and_host(self):
         def pin(scope: rounds.ChangeScope, url: str) -> object:
-            return rounds.pin_of(rec._url_claims(url) | {("head", SHA1)}, scope)
+            return rounds.pin_of(rounds._url_claims(url) | {("head", SHA1)}, scope)
         self.assertEqual(pin(SCOPE, f"https://github.com/{REPO}/pull/7"), (("pr", REPO, 7), SHA1))
         self.assertEqual(pin(GHE, f"https://github.example.com/{REPO}/pull/7"), (("pr", REPO, 7), SHA1))
         self.assertEqual(pin(LAB, f"https://gitlab.example.com:8443/{REPO}/-/merge_requests/7"),
@@ -744,13 +744,13 @@ class TestTargetScopePureCore(unittest.TestCase):
                 self.assertIs(rounds.completed_round({"status": status}, runs), want)
 
     def test_run_claims_and_the_completing_run_alone_pin_a_build(self):
-        self.assertEqual(rec._run_claims({"branch": "wt/a", "base_branch": "main", "head_sha": SHA1}),
+        self.assertEqual(rounds.run_claims({"branch": "wt/a", "base_branch": "main", "head_sha": SHA1}),
                          {("branch", "wt/a"), ("base", "main"), ("head", SHA1)})
-        self.assertEqual(rec._run_claims({"branch": None, "base_branch": None}), set())
+        self.assertEqual(rounds.run_claims({"branch": None, "base_branch": None}), set())
         for bad in ({"head_sha": None}, {"base_branch": "a b"}, {"repo": " x"}, {"pr_number": 7},
                     {"repo": REPO, "pr_number": True}, {"published_pr": "#7"}):
             with self.subTest(meta=bad):
-                self.assertIsNone(rec._run_claims(bad))
+                self.assertIsNone(rounds.run_claims(bad))
         build = {**card("t_b", "build", 0)}
         stale_then_local = [run(repo=REPO, pr_number=7, head_sha=SHA1), run(branch="wt/a", base_branch="main",
                                                                              head_sha=SHA2)]

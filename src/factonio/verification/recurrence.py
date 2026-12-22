@@ -27,7 +27,6 @@ of an earlier rejected blocking defect, and the ``## Recurring Defect`` section 
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
 
@@ -49,15 +48,11 @@ from .retry_assessment import (
 )
 from .review_correction import CORRECTION_FIELDS, build_corrections, parse_linkable
 from .rounds import (
-    SPAWN_BUILD as SPAWN_BUILD, ChangeScope, Charged, Pin, board_order, branch_claim, change_diff_command as change_diff_command,
-    change_scope, charge_problem, full_sha, header_claims, interval_problem, named_identities, opened_on, pin_of, repo_claim,
-    same_change, scope_agrees, sealed_digest, settled_run, target_terms, unit_rounds,
+    SPAWN_BUILD as SPAWN_BUILD, ChangeScope, Charged, Pin, board_order, change_diff_command as change_diff_command,
+    change_scope, charge_problem, header_claims, interval_problem, named_identities, opened_on, pin_of, run_claims, same_change, scope_agrees, sealed_digest, settled_run, target_terms, unit_rounds,
 )
 
 REPEAT, ABSENT, UNAVAILABLE = "repeat", "absent", "unavailable"
-# One GitHub PR (``owner/repo``) or GitLab MR (``group/.../repo``) URL on any host, with an optional port.
-_CHANGE_URL_RE = re.compile(r"https://([a-z0-9.-]+(?::[0-9]{1,5})?)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)/"
-                            r"(pull|-/merge_requests)/([1-9][0-9]{0,17})")
 
 
 class RepeatEvidence(NamedTuple):
@@ -78,53 +73,6 @@ def _items(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
-def _url_claims(value: Any) -> Optional[set[tuple[Any, ...]]]:
-    """The ``pr`` and ``forge`` claims of one PR / MR URL; ``None`` when it is not exactly one (a GitHub PR path is
-    ``owner/repo``)."""
-    m = _CHANGE_URL_RE.fullmatch(value) if isinstance(value, str) else None
-    if m is None or m[3] == "pull" and m[2].count("/") != 1:
-        return None
-    forge = "github" if m[3] == "pull" else "gitlab"
-    return {("pr", m[2].casefold(), int(m[4])), ("forge", forge, m[1])}
-
-
-def _declared(meta: Mapping[str, Any]) -> Optional[set[tuple[Any, ...]]]:
-    """Every Change identity a run's ``meta`` supplies, each supported reference read on its own: ``published_pr``
-    and ``pr_url`` (one PR / MR URL each, with its forge and host), ``repo`` with ``pr_number``, and a bare ``repo``.
-    ``None`` when any supplied one is malformed: disagreeing references are never settled by preferring one."""
-    out: set[tuple[Any, ...]] = set()
-    for field in ("published_pr", "pr_url"):
-        if meta.get(field) is not None:
-            found = _url_claims(meta[field])
-            if found is None:
-                return None
-            out |= found
-    repo, number, name = meta.get("repo"), meta.get("pr_number"), repo_claim(meta.get("repo"))
-    if repo is not None and name is None or number is not None and (name is None or type(number) is not int
-                                                                       or number <= 0):
-        return None
-    if name is not None:
-        out.add(name)
-    if number is not None and name is not None:
-        out.add(("pr", name[1], number))
-    return out
-
-
-def _run_claims(meta: Mapping[str, Any]) -> Optional[set[tuple[Any, ...]]]:
-    """A completing run's target claims: its Change identities (`_declared`), ``branch``, ``base_branch`` and
-    ``head_sha``; ``None`` when any supplied one is malformed (a ``null`` head is; a ``null`` branch or base says
-    nothing)."""
-    out = _declared(meta)
-    for field, kind in (("branch", "branch"), ("base_branch", "base"), ("head_sha", "head")):
-        if out is None or field not in meta or meta[field] is None and kind != "head":
-            continue
-        value = meta[field]
-        claim = ("head", full_sha(value)) if kind == "head" and full_sha(value) else \
-            (kind, value) if kind != "head" and branch_claim(value) else None
-        out = None if claim is None else out | {claim}
-    return out
-
-
 def _decoded(run: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
     """A run's stored metadata: ``{}`` when none was stored, ``None`` when it cannot be decoded as a JSON object."""
     raw = run.get("metadata") if run is not None else None
@@ -140,7 +88,7 @@ def build_pin(build: Mapping[str, Any], runs: Any, *, scope: Optional[ChangeScop
     meta = _decoded(final)
     if meta is None or "head_sha" not in meta:
         return None
-    header, found = header_claims(card_header_block(build.get("body"))), _run_claims(meta)
+    header, found = header_claims(card_header_block(build.get("body"))), run_claims(meta)
     return pin_of(None if header is None or found is None else header | found, scope)
 
 
@@ -152,13 +100,13 @@ def verify_pin(body: Any, meta: Mapping[str, Any], *, scope: Optional[ChangeScop
     header = header_claims(card_header_block(body))
     if header is None or not any(c[0] in ("pr", "local") for c in header):
         return None
-    found = _run_claims(meta)
+    found = run_claims(meta)
     return pin_of(None if found is None else header | found, scope)
 
 
 def _claims(body: Any, meta: Mapping[str, Any]) -> set[Optional[tuple[Any, ...]]]:
     """Every target claim of a Card's trusted header and its completing run's ``meta``; a malformed one is ``None``."""
-    header, found = header_claims(card_header_block(body)), _run_claims(meta)
+    header, found = header_claims(card_header_block(body)), run_claims(meta)
     return {None} if header is None or found is None else {*header, *found}
 
 

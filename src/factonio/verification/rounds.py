@@ -275,6 +275,58 @@ def header_claims(header: str) -> Optional[set[tuple[Any, ...]]]:
     return None if None in out else {k for k in out if k is not None}
 
 
+# One GitHub PR (``owner/repo``) or GitLab MR (``group/.../repo``) URL on any host, with an optional port.
+_CHANGE_URL_RE = re.compile(r"https://([a-z0-9.-]+(?::[0-9]{1,5})?)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)/"
+                            r"(pull|-/merge_requests)/([1-9][0-9]{0,17})")
+
+
+def _url_claims(value: Any) -> Optional[set[tuple[Any, ...]]]:
+    """The ``pr`` and ``forge`` claims of one PR / MR URL; ``None`` when it is not exactly one (a GitHub PR path is
+    ``owner/repo``)."""
+    m = _CHANGE_URL_RE.fullmatch(value) if isinstance(value, str) else None
+    if m is None or m[3] == "pull" and m[2].count("/") != 1:
+        return None
+    forge = "github" if m[3] == "pull" else "gitlab"
+    return {("pr", m[2].casefold(), int(m[4])), ("forge", forge, m[1])}
+
+
+def _declared(meta: Mapping[str, Any]) -> Optional[set[tuple[Any, ...]]]:
+    """Every Change identity a run's ``meta`` supplies, each supported reference read on its own: ``published_pr``
+    and ``pr_url`` (one PR / MR URL each, with its forge and host), ``repo`` with ``pr_number``, and a bare ``repo``.
+    ``None`` when any supplied one is malformed: disagreeing references are never settled by preferring one."""
+    out: set[tuple[Any, ...]] = set()
+    for field in ("published_pr", "pr_url"):
+        if meta.get(field) is not None:
+            found = _url_claims(meta[field])
+            if found is None:
+                return None
+            out |= found
+    repo, number, name = meta.get("repo"), meta.get("pr_number"), repo_claim(meta.get("repo"))
+    if repo is not None and name is None or number is not None and (name is None or type(number) is not int
+                                                                       or number <= 0):
+        return None
+    if name is not None:
+        out.add(name)
+    if number is not None and name is not None:
+        out.add(("pr", name[1], number))
+    return out
+
+
+def run_claims(meta: Mapping[str, Any]) -> Optional[set[tuple[Any, ...]]]:
+    """A completing run's target claims: its Change identities (`_declared`), ``branch``, ``base_branch`` and
+    ``head_sha``; ``None`` when any supplied one is malformed (a ``null`` head is; a ``null`` branch or base says
+    nothing)."""
+    out = _declared(meta)
+    for field, kind in (("branch", "branch"), ("base_branch", "base"), ("head_sha", "head")):
+        if out is None or field not in meta or meta[field] is None and kind != "head":
+            continue
+        value = meta[field]
+        claim = ("head", full_sha(value)) if kind == "head" and full_sha(value) else \
+            (kind, value) if kind != "head" and branch_claim(value) else None
+        out = None if claim is None else out | {claim}
+    return out
+
+
 def _scope_conflicts(kinds: Mapping[str, set[tuple[Any, ...]]], scope: ChangeScope) -> bool:
     """Does any claim name another Repository, forge or host than ``scope``?"""
     repos = {c[1] for c in kinds.get("repo", set()) | kinds.get("pr", set())}
