@@ -30,26 +30,33 @@ fingerprint differences are left as they are, so it reports gaps instead of a co
    Use the policy as it stood at the proposal's base, never one edited to fit the result.
 3. Fill `baseline` and `proposed`. The baseline's `head_sha` must be the proposal's `base_sha`.
    Fingerprint `workload`, `fixtures`, `dependencies` and `plan` with any stable text, such as Git object ids.
-4. Add each attempt once with its `receipt_id`, its `trigger`, and `run_id` and `run_attempt` when it has them. Number
-   `attempt` in the order they ran. A pass without a trigger cannot answer an obligation that names one. Say
-   `"context": "side"` only when it really ran with that side's head, base, inputs, runner and policy; otherwise give the
-   attempt its own fields. A job or receipt that states another context than its attempt is a contradiction.
-   Leave out what you do not record: a Repository, Change, trigger, workflow, scope or context field that is `null` or
-   says `unknown`, on an attempt, job or hook, never falls back to another value. Only in a receipt does a `null` base
-   mean that it measured none, and a `null` `pr_number` (local) or `branch` (pull request) that it does not apply.
+4. Add each attempt with its `receipt_id` and `trigger`, and number `attempt` in the order they ran. One attempt is one
+   context: one Repository, Change, head, `scope`, `workflow` and `trigger`. Its receipt, hooks and jobs may repeat that
+   context but not contradict it: one part that does makes the whole attempt unusable, so give CI work an attempt of its
+   own. Say `"context": "side"` only when it really ran with that side's head, base, inputs, runner and policy; otherwise
+   state its own.
+   - **Several attempts on a side, or a job listed by more than one:** every attempt and every job, cancelled and not-run
+     ones too, needs an integer `run_id` (1 to 9223372036854775807) and `run_attempt` (1 to 999999999). Nothing missing is
+     worked out from order, times or other records. See [retry.json](retry.json).
+   - **One attempt, or one local receipt of hooks beside one CI run:** no run pair is needed. A label such as `run-100`
+     will do there, and only there.
+   - Leave out what you do not record. A context or run field, or an obligation's `trigger`, that is `null`, `unknown` or
+     malformed is refused, never replaced by another value. Only in a receipt may `base_sha` be `null` (none was measured)
+     and the name its target does not use (`pr_number` for a local branch, `branch` for a pull request).
+
+   An attempt that fails one of these checks is reported with its reasons, and that report compares nothing: protection is
+   `insufficient_evidence` and every `delta` is `null`, whatever ran later. Correct the record; do not drop it.
 5. Run `report`, and keep the input: the same file always gives the same report.
 
 Where results come from:
 
 - **CI job records.** Copy a GitHub job's `id`, `run_id`, `run_attempt`, `head_sha`, `conclusion`, `created_at`, `started_at`
-  and `completed_at` into `jobs`. An `id` stands for one physical job: two runs that claim it prove nothing. Set `name` to
-  the obligation's `job`, and `shard` to its `shard`. A run has one `workflow`, `trigger` and `scope`: records of it that
-  disagree prove nothing. A rerun may list the jobs it kept from an earlier attempt of the run: they count and cost once,
-  in the round that ran them, and earn credit only if that attempt does. Listing an old pass again never replaces newer
-  work, says nothing of the retry that lists it, and a listing from another context fills in nothing. A job that only a later attempt lists still belongs to the
-  round its `run_attempt` names, with or without a `run_id`: without that round, its context or its workflow, it earns no
-  credit, and what that round left open stays open. Without a `run_attempt`, a job that began before the attempt that
-  lists it belongs to the earlier round its times fit. One whose times cannot belong to the round it names proves nothing.
+  and `completed_at` into `jobs`. An `id` stands for one physical job. Set `name` to
+  the obligation's `job`, and `shard` to its `shard`. A job with the `run_attempt` of its attempt is that attempt's own work.
+  One with an earlier `run_attempt` only points to the job that round ran, which must be there too: it counts and costs
+  once, in that round, and the attempt that lists it gains no result, time or context from it. A pointer that disagrees
+  with its original, a later round or a missing original proves nothing, and nor does a job that does not fit the time of
+  its round.
 - **JUnit XML.** Put the literal XML text in the job's `junit_xml`. Cases match on `classname` and `name`, one by one.
   A `status` or `result` attribute that says a case failed or did not run counts. A case with parameters is shown as
   `case#1`, because a parameter may hold private data. Only a `testcase` directly in a `testsuite` is a result, and one
@@ -57,8 +64,7 @@ Where results come from:
   `failures`, `errors`, `skipped` or `disabled` totals say more than its rows show.
 - **Mechanical Verification receipts.** Put the receipt in the attempt's `receipt`. It is always `handoff` evidence, and
   its own Repository, Change, base and result count: for a `change` that is a branch name, a `local` receipt must name
-  that `branch`. Jobs beside it keep their own scope, event, workflow, runner and head, and are judged, charged and
-  compared as such; one whose `scope` is `null` or not known is never taken for local work. Hook durations explain time
+  that `branch`. Hook durations explain time
   without measuring a runner. If one runner held the whole session, give the attempt a `runner_id` with `start_ms` and
   `end_ms`.
 - **Commands.** Give a job an `exit_code`, with times if you have them.

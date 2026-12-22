@@ -108,7 +108,7 @@
         "attempt": 1,
         "scope": "pr",
         "receipt_id": "receipt-run-202-1",
-        "run_id": "run-202",
+        "run_id": 202,
         "run_attempt": 1,
         "context": "side",
         "trigger": "pull_request",
@@ -117,6 +117,8 @@
         "jobs": [
           {
             "id": "202-1-tests",
+            "run_id": 202,
+            "run_attempt": 1,
             "name": "tests",
             "outcome": "failed",
             "start_ms": 0,
@@ -125,6 +127,8 @@
           },
           {
             "id": "202-1-lint",
+            "run_id": 202,
+            "run_attempt": 1,
             "name": "lint",
             "outcome": "not_run"
           }
@@ -134,7 +138,7 @@
         "attempt": 2,
         "scope": "pr",
         "receipt_id": "receipt-run-202-2",
-        "run_id": "run-202",
+        "run_id": 202,
         "run_attempt": 2,
         "context": "side",
         "trigger": "pull_request",
@@ -144,6 +148,8 @@
         "jobs": [
           {
             "id": "202-2-tests",
+            "run_id": 202,
+            "run_attempt": 2,
             "name": "tests",
             "outcome": "cancelled",
             "start_ms": 2000,
@@ -151,6 +157,8 @@
           },
           {
             "id": "202-2-lint",
+            "run_id": 202,
+            "run_attempt": 2,
             "name": "lint",
             "outcome": "not_run"
           }
@@ -160,7 +168,7 @@
         "attempt": 3,
         "scope": "pr",
         "receipt_id": "receipt-run-202-3",
-        "run_id": "run-202",
+        "run_id": 202,
         "run_attempt": 3,
         "context": "side",
         "trigger": "pull_request",
@@ -169,6 +177,8 @@
         "jobs": [
           {
             "id": "202-3-tests",
+            "run_id": 202,
+            "run_attempt": 3,
             "name": "tests",
             "outcome": "passed",
             "start_ms": 3000,
@@ -177,6 +187,8 @@
           },
           {
             "id": "202-3-lint",
+            "run_id": 202,
+            "run_attempt": 3,
             "name": "lint",
             "outcome": "passed",
             "start_ms": 3000,

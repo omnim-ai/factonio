@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Optional
 from unittest import mock
@@ -44,8 +45,43 @@ def example(name: str = "normal", change: Optional[Callable[[Doc], Any]] = None)
     return doc
 
 
+def numbered(doc: Doc) -> Doc:
+    """``doc`` as a complete export states it: where a side has several attempts, each of them and each job it lists has a
+    numeric run and round, a job listed again that of the attempt that first listed it. A stated value is never replaced
+    by another one, only a label by its number."""
+    told: Doc = copy.deepcopy(doc)
+    for side in (told.get("baseline"), told.get("proposed")):
+        if not isinstance(side, dict) or not isinstance(side.get("attempts"), list):
+            continue
+        rows = [a for a in side["attempts"] if isinstance(a, dict)]
+        local = [isinstance(a.get("receipt"), dict) and not a.get("jobs") and a.get("scope") in ("handoff", None) for a in rows]
+        if len({json.dumps(a, sort_keys=True, default=str) for a in side["attempts"]}) < 2 or len(rows) == 2 and sorted(local) == [False, True]:
+            continue
+        first: dict[tuple[Any, str], int] = {}
+        for attempt in rows:
+            attempt.setdefault("run_id", f"receipt-{attempt.get('receipt_id')}")
+            attempt.setdefault("run_attempt", 1)
+            for holder in (attempt, *(job for job in attempt.get("jobs") or () if isinstance(job, dict))):
+                run = holder.get("run_id")
+                if isinstance(run, str) and run.strip() and run != "unknown":
+                    holder["run_id"] = int(run[4:]) if run[:4] == "run-" and run[4:].isdigit() else 10**6 + zlib.crc32(run.encode())
+        for attempt in sorted(rows, key=lambda a: a["run_attempt"] if isinstance(a["run_attempt"], int) else 0):
+            for job in (job for job in attempt.get("jobs") or () if isinstance(job, dict)):
+                home = first.setdefault((str(attempt["run_id"]), str(job.get("id", object()))), attempt["run_attempt"])
+                job.setdefault("run_id", attempt["run_id"])
+                job.setdefault("run_attempt", home)
+    return told
+
+
 def report(name: str = "normal", change: Optional[Callable[[Doc], Any]] = None) -> Doc:
-    return evaluate_economy(example(name, change))
+    """The report of a fully numbered history. The same one with any number left out must be refused."""
+    bare = example(name, change)
+    told = numbered(bare)
+    if told != bare:
+        refused = evaluate_economy(bare)
+        if (refused["protection"], deltas(refused)) != ("insufficient_evidence", [None] * 4):
+            raise AssertionError("an unnumbered history was compared")
+    return evaluate_economy(told)
 
 
 def put(path: str, value: Any) -> Callable[[Doc], None]:
@@ -242,8 +278,10 @@ class TestProtection(unittest.TestCase):
                 old = doc["proposed"]["attempts"][0]
                 new = copy.deepcopy(old)
                 new.update(attempt=2, run_attempt=2, receipt_id="second")
-                for attempt, outcome, uid in ((old, first, "x"), (new, last, "y")):
-                    attempt["outcome"] = None
+                for attempt, outcome, uid, start in ((old, first, "x", 0), (new, last, "y", 6000)):
+                    attempt.update(outcome=None, triggered_ms=start)
+                    for job in attempt["jobs"]:
+                        job.update(id=f"{uid}-{job['name']}", start_ms=start, end_ms=start + 6000)
                     attempt["jobs"][1].update(outcome=outcome, id=uid, **({"start_ms": None, "end_ms": None} if outcome == "not_run" else {}))
                 doc["proposed"]["attempts"] = [new, old]
             return row(report(change=change), "static-checks")["proposed"]
@@ -290,21 +328,26 @@ class TestProtection(unittest.TestCase):
         self.assertEqual(found["protection"], "insufficient_evidence")
 
     def test_one_local_pass_linked_twice_never_becomes_pr_evidence(self) -> None:
-        def change(doc: Doc) -> None:
-            handoff = {**doc["policy"]["obligations"][1], "id": "local-checks", "scope": "local", "trigger": "manual"}
-            doc["policy"]["obligations"].append(handoff)
-            local = {"attempt": 1, "scope": "local", "trigger": "manual", "receipt_id": "r-1", "context": "side", "triggered_ms": 0,
-                     "jobs": [{"name": "lint", "ok": True, "start_ms": 0, "end_ms": 700}]}
-            doc["proposed"]["attempts"] = [local, {**copy.deepcopy(local), "scope": "pr"}]
-            doc["proposed"]["coverage"] = {"local": "complete", "ci": "none"}
-        found = report(change=change)
+        def linked(scope: str) -> Callable[[Doc], None]:
+            def change(doc: Doc) -> None:
+                handoff = {**doc["policy"]["obligations"][1], "id": "local-checks", "scope": "local", "trigger": "manual"}
+                doc["policy"]["obligations"].append(handoff)
+                local = {"attempt": 1, "scope": "local", "trigger": "manual", "receipt_id": "r-1", "context": "side", "triggered_ms": 0,
+                         "jobs": [{"name": "lint", "ok": True, "start_ms": 0, "end_ms": 700}]}
+                doc["proposed"]["attempts"] = [local, {**copy.deepcopy(local), "scope": scope}]
+                doc["proposed"]["coverage"] = {"local": "complete", "ci": "none"}
+            return change
+        found = report(change=linked("local"))
         attempts = [a for a in found["attempts"] if a["side"] == "proposed"]
         self.assertEqual([(a["scope"], a["references"], a["runner_ms"]) for a in attempts], [("handoff", 2, 700)])
-        self.assertEqual((row(found, "local-checks")["proposed"], row(found, "static-checks")["proposed"]),
-                         ("passed", "unknown"))
+        self.assertEqual((row(found, "local-checks")["proposed"], row(found, "static-checks")["proposed"]), ("passed", "unknown"))
         self.assertEqual(found["delivery"]["runner_ms"]["proposed"], 700)
-        self.assertLessEqual({"scope_conflict", "no_evidence"}, codes(found))
-        self.assertEqual(found["protection"], "insufficient_evidence")
+        self.assertIn("no_evidence", codes(found))
+        renamed = report(change=linked("pr"))  # the same execution under a second scope is evidence for neither
+        self.assertEqual({row(renamed, name)["proposed"] for name in ("local-checks", "static-checks")}, {"unknown"})
+        self.assertIn("conflicting_records", codes(renamed))
+        for told in (found, renamed):
+            self.assertEqual((told["protection"], deltas(told)), ("insufficient_evidence", [None] * 4))
 
     def test_optional_work_is_shown_but_does_not_decide(self) -> None:
         def change(required: Any) -> Callable[[Doc], None]:
@@ -428,7 +471,7 @@ class TestBinding(unittest.TestCase):
             ({"context": None}, "head_sha_unverified"), ({"context": "SIDE"}, "base_sha_unverified"),
             ({"attempt": 0}, "attempt_unresolved"), ({"attempt": True}, "attempt_unresolved"),
             ({"attempt": "1"}, "attempt_unresolved"), ({"scope": "nightly"}, "unresolved_scope"),
-            ({"scope": None}, "unresolved_scope"), ({"run_id": None, "receipt_id": None}, "execution_unidentified"),
+            ({"scope": None}, "unresolved_scope"), ({"run_id": None}, "execution_invalid"),
             ({"change": 43}, "other_change"), ({"repository": "example/other"}, "other_change"),
         ):
             def change(doc: Doc, fields: Doc = fields) -> None:
@@ -436,6 +479,8 @@ class TestBinding(unittest.TestCase):
             found = report(change=change)
             self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), fields)
             self.assertIn(code, codes(found), fields)
+        unnamed = report(change=lambda d: [d["proposed"]["attempts"][0].pop(key) for key in ("run_id", "receipt_id")])
+        self.assertIn("execution_unidentified", codes(unnamed))
 
     def test_an_own_context_binds_without_the_side(self) -> None:
         def change(doc: Doc) -> None:
@@ -498,13 +543,17 @@ class TestBinding(unittest.TestCase):
                 other = copy.deepcopy(doc["proposed"]["attempts"][0])
                 other.update({"attempt": 2, "run_attempt": 2, "receipt_id": "o", "runner_profile": "mac", "outcome": None,
                               **fields})
-                other["jobs"][1].update(outcome=outcome, id="rerun-lint")
+                other["triggered_ms"] = 6000
+                for job in other["jobs"]:
+                    job.update(id="rerun-" + job["name"], start_ms=6000, end_ms=7000)
+                other["jobs"][1]["outcome"] = outcome
                 doc["proposed"]["attempts"].append(other)
             return change
         self.assertIn("unbound_failure", codes(report(change=extra("failed"))))
         self.assertEqual(report(change=extra("passed"))["protection"], "intact")
         self.assertEqual(report(change=extra("failed", head_sha="d" * 40))["protection"], "intact")
-        self.assertEqual(report(change=extra("failed", change=7))["protection"], "intact")
+        self.assertEqual(report(change=extra("failed", change=7, run_id="other"))["protection"], "intact")
+        self.assertIn("conflicting_records", codes(report(change=extra("failed", change=7))))  # one run is no work of two Changes
 
     def test_one_execution_cannot_serve_both_sides(self) -> None:
         def change(doc: Doc) -> None:
@@ -524,11 +573,14 @@ class TestCoalescing(unittest.TestCase):
         return report(change=change)
 
     def test_a_new_wrapper_id_is_the_same_execution(self) -> None:
-        for fields in ({"receipt_id": "other"}, {"receipt_id": "other", "attempt": 5}, {"run_id": None},
-                       {"run_id": None, "receipt_id": "other"}):
+        for fields in ({"receipt_id": "other"}, {"cancel_reason": "owner"}):
             found = self.wrapped(**fields)
             self.assertEqual(metrics(found, "delivery"), (10000, 12000, 2000, 9000, 6000, -3000), fields)
             self.assertEqual([a["references"] for a in found["attempts"]], [1, 2])
+        for fields, code in (({"attempt": 5}, "conflicting_records"), ({"run_id": None}, "run_unnumbered"), ({"run_attempt": None}, "run_unnumbered")):
+            found = self.wrapped(**fields)
+            self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4))
+            self.assertIn(code, codes(found))
 
     def test_contradicting_records_prove_nothing_and_never_win_by_order(self) -> None:
         found = self.wrapped(job={"outcome": "failed"})
@@ -554,7 +606,6 @@ class TestCoalescing(unittest.TestCase):
             first["jobs"][1]["outcome"] = "failed"
             second = copy.deepcopy(first)
             second.update(attempt=2, run_attempt=2, receipt_id="rerun", triggered_ms=7000)
-            second["jobs"][0]["id"] = "listed-again"
             second["jobs"][1].update(id="rerun-lint", outcome="passed", start_ms=7000, end_ms=8000)
             doc["proposed"]["attempts"].append(second)
         found = report(change=change)
@@ -619,12 +670,12 @@ class TestAccounting(unittest.TestCase):
                                              "job": "mypy"}, {"id": "late", "scope": "handoff", "job": "late", "required": True},
                                             {"id": "lost", "scope": "handoff", "job": "lost", "required": False}]
             doc["proposed"]["attempts"] = [{
-                "attempt": 1, "scope": "pr", "receipt_id": "mv", "context": "side", "triggered_ms": 0, "start_ms": 100,
+                "attempt": 1, "scope": "handoff", "receipt_id": "mv", "context": "side", "triggered_ms": 0, "start_ms": 100,
                 "end_ms": 4100, "runner_id": "host", "receipt": {
                     "head_sha": doc["proposed"]["head_sha"], "required_hooks": [{"name": "mypy"}, {"name": "lost"}],
                     "hook_results": [{"name": "mypy", "ok": True, "duration_s": 2.5, "batch": 1, "resource_wait_s": 0.25,
                                       "host": {"lock_wait_s": 1}}],
-                    "optional_hook_results": [{"name": "extra", "ok": False, "duration_s": 9}, 5],
+                    "optional_hook_results": [{"name": "extra", "ok": False, "duration_s": 9}],
                     "not_run_hooks": ["late"]}}]
             doc["proposed"]["coverage"] = {"local": "complete", "ci": "none"}
         found = report(change=change)
@@ -632,7 +683,9 @@ class TestAccounting(unittest.TestCase):
                          (4000, 4100))
         self.assertEqual([row(found, n)["proposed"] for n in ("hook", "late", "lost")], ["passed", "not_run", "unknown"])
         self.assertEqual(row(found, "lost")["evidence"]["proposed"]["reason"], "result_not_reported")
-        self.assertIn("local_evidence_only", codes(found))
+        pr = report(change=both(change, put(ATTEMPT + "scope", "pr")))  # a receipt is local, whatever its attempt says
+        self.assertEqual((pr["protection"], pr["attempts"][-1]["scope"], pr["attempts"][-1]["jobs"]), ("insufficient_evidence", "handoff", []))
+        self.assertIn("mixed_executions", codes(pr))
         attempt = found["attempts"][-1]
         self.assertEqual(attempt["scope"], "handoff")
         hook = next(j for j in attempt["jobs"] if j["job"] == "hook")
@@ -643,9 +696,10 @@ class TestAccounting(unittest.TestCase):
         def change(doc: Doc) -> None:
             doc["proposed"]["attempts"][0]["receipt"] = {"head_sha": "d" * 40}
             doc["proposed"]["attempts"][0]["head_sha"] = doc["proposed"]["head_sha"]
-        self.assertIn("head_sha_unverified", codes(report("command-only", change)))
-        found = report("command-only", put("proposed.attempts.0.receipt", {"head_sha": "d" * 40}))
-        self.assertIn("earlier_head", codes(found))
+        for told in (change, put("proposed.attempts.0.receipt", {"head_sha": "d" * 40})):  # its own head, or the side's by "context"
+            self.assertIn("mixed_executions", codes(report("command-only", told)))
+        past = both(put("proposed.attempts.0.receipt", {"head_sha": "d" * 40}), put("proposed.attempts.0.head_sha", "d" * 40))
+        self.assertEqual(codes(report("command-only", past)) - {"no_evidence"}, {"earlier_head"})
 
     def test_forge_timestamps_share_one_utc_timeline(self) -> None:
         def change(doc: Doc) -> None:
@@ -813,24 +867,24 @@ class TestContradictions(Refusing):
             self.assertEqual({c["proposed"] for o in found["obligations"] for c in o["cases"]}, {"unknown"})
         stated = report(change=owe(trigger="merge_group"))
         self.assertEqual((row(stated, "static-checks")["proposed"], row(stated, "extra")["proposed"]), ("passed", "unknown"))
-        self.refused(again(trigger="merge_group"), "trigger_conflict")
+        self.refused(again(trigger="merge_group"), "conflicting_records")
         self.refused(again(trigger="merge_group", run_attempt=2, attempt=2, receipt_id="b"), "trigger_conflict")
         self.refused(put("policy.obligations.1.trigger", [5]), "unresolved_trigger")
-        failed = report(change=both(put(ATTEMPT + "trigger", None), put(LINT + "outcome", "failed")))
+        failed = report(change=both(lambda d: d["proposed"]["attempts"][0].pop("trigger"), put(LINT + "outcome", "failed")))
         self.assertEqual(failed["protection"], "failed")
+        self.refused(both(put(ATTEMPT + "trigger", None), put(LINT + "outcome", "failed")), "trigger_unverified")
 
     def test_one_run_has_one_scope(self) -> None:
         for trigger in ("pull_request", "push"):
-            found = self.refused(again(scope="push", trigger=trigger), "scope_conflict")
-            self.assertIsNone(found["attempts"][-1]["scope"])
-        self.refused(again(scope="push", run_attempt=2, attempt=2, receipt_id="b"), "scope_conflict")
-        failed = self.refused(again(scope="push", job={"outcome": "failed"}, outcome="failed"), "scope_conflict")
-        self.assertEqual(row(failed, "static-checks")["proposed"], "unknown")
+            self.refused(again(scope="push", trigger=trigger), "conflicting_records")
+        self.refused(again(scope="push", run_attempt=2, attempt=2, receipt_id="b", jobs=(0,), job={"id": "b"}), "scope_conflict")
+        failed = self.refused(again(scope="push", job={"outcome": "failed"}, outcome="failed"), "conflicting_records")
+        self.assertEqual((row(failed, "static-checks")["proposed"], failed["history"][1]["failed"]), ("unknown", 0))
         self.assertEqual(report(change=again())["protection"], "intact")
 
     def test_a_job_id_proves_one_execution_whatever_wraps_it(self) -> None:
         part = again(scope="push", trigger="push", receipt_id="other", run_id=None, run_attempt=None, jobs=(1,))
-        self.refused(both(part, owe(scope="push", trigger="push")), "scope_conflict")
+        self.refused(both(part, owe(scope="push", trigger="push")), "shared_job")
         for scope, trigger in (("release", "release"), ("handoff", "manual")):
             def twice(doc: Doc, scope: str = scope, trigger: str = trigger, apart: bool = False) -> None:
                 for ob in doc["policy"]["obligations"][:2]:
@@ -849,11 +903,13 @@ class TestContradictions(Refusing):
         self.refused(lambda d: d["proposed"]["attempts"][0]["jobs"][1].update(id="100-lint"), "shared_execution")
 
     def test_a_partial_wrapper_never_adds_a_charge(self) -> None:
-        part: Doc = {"run_id": None, "run_attempt": None, "receipt_id": "other", "jobs": (1,)}
+        part: Doc = {"receipt_id": "other", "jobs": (1,)}
         same, clash = report(change=again(**part)), report(change=again(**part, job={"end_ms": 1000}))
         self.assertEqual(deltas(same), [2000, -3000, 2000, -3000])
         self.assertEqual(deltas(clash), [None] * 4)
         self.assertEqual(clash["delivery"]["runner_ms"]["partial"]["proposed"], 6000)
+        unnamed = self.refused(again(**part, run_id=None, run_attempt=None), "run_unnumbered")
+        self.assertIsNone(unnamed["attempts"][-1]["runner_ms"])
 
     def test_a_record_spanning_two_runs_joins_neither(self) -> None:
         def change(doc: Doc) -> None:
@@ -861,9 +917,7 @@ class TestContradictions(Refusing):
             attempts.append(rerun())
             attempts.append({"attempt": 1, "scope": "pr", "trigger": "pull_request", "context": "side", "receipt_id": "sum",
                              "outcome": "passed", "jobs": [attempts[0]["jobs"][1], attempts[1]["jobs"][1]]})
-        found = report(change=change)
-        self.assertEqual((found["protection"], found["recurring"]["runner_ms"]["proposed"]), ("intact", 12000))
-        self.assertIn("mixed_executions", codes(found))
+        found = self.refused(change, "shared_job")
         self.assertEqual([a["references"] for a in found["attempts"] if a["side"] == "proposed"], [1, 1, 1])
 
     def test_evidence_of_another_subject_or_context_is_not_adopted(self) -> None:
@@ -947,7 +1001,9 @@ class TestContradictions(Refusing):
         def untimed(doc: Doc) -> None:
             swap(doc)
             for index, attempt in enumerate(doc["proposed"]["attempts"]):
-                attempt.update(run_id=f"r{index}", run_attempt=1, triggered_ms=None)
+                for holder in (attempt, *attempt["jobs"]):
+                    holder.update(run_id=900 + index, run_attempt=1)
+                attempt["triggered_ms"] = None
         self.refused(untimed, "order_conflict", "retry")
         self.assertEqual(report(change=both(put(ATTEMPT + "attempt", 1), again(**{**failed, "attempt": 2})))["protection"], "failed")
 
@@ -967,7 +1023,7 @@ class TestContradictions(Refusing):
 
     def test_references_keep_every_contradiction_and_what_none_verifies(self) -> None:
         self.refused(both(put(ATTEMPT + "inputs", {}), again()), "plan_unverified")
-        self.refused(again(policy_version="v0"), "policy_version_mismatch")
+        self.refused(again(policy_version="v0"), "conflicting_records")
         self.assertEqual(report(change=again(inputs={}))["protection"], "intact")
         self.assertEqual(report(change=both(put(ATTEMPT + "completed_ms", 7000), again(completed_ms=9000)))["delivery"]["elapsed_ms"]["proposed"], None)
         added = both(put("proposed.inventory", [*DOCS["normal"]["policy"]["obligations"], {
@@ -1000,7 +1056,7 @@ class TestContradictions(Refusing):
 
     def test_unreadable_records_are_gaps(self) -> None:
         found = report(change=lambda d: d["proposed"]["attempts"][0]["jobs"].append(None))
-        self.assertEqual((found["protection"], deltas(found)), ("intact", [None] * 4))
+        self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4))
         self.assertEqual(found["delivery"]["runner_ms"]["partial"]["proposed"], 12000)
         self.assertIn("job_unreadable", codes(found))
         for value in ("x", {"required_hooks": [1]}, {"hook_results": {}}, {"not_run_hooks": [4]}, {"not_run_hooks": "x"}):
@@ -1275,21 +1331,39 @@ class TestPublicIdentity(unittest.TestCase):
 
 
 class TestOwnScope(Refusing):
-    """A pull request job beside a local receipt is work of its own: source, runner, head and charge are its own."""
+    """Pull request work is an attempt of its own beside a local one: inside it, neither of them is evidence of anything."""
 
-    def beside(self, *changes: Callable[[Doc], Any], **job: Any) -> Doc:
+    def beside(self, *changes: Callable[[Doc], Any], mixed: bool = False, job: Optional[Doc] = None, **own: Any) -> Doc:
+        """A local attempt of 2000 ms and a pull request one of 1000 ms with ``own`` context, or both in one wrapper."""
         def change(doc: Doc) -> None:
             for side, end in (("baseline", 9000), ("proposed", 2000)):
                 doc[side]["attempts"][0]["triggered_ms"] = 0
                 doc[side]["attempts"][0]["jobs"][0].update(start_ms=0, end_ms=end)
-            attempt = doc["proposed"]["attempts"][0]
-            attempt["receipt"] = {"status": "pass"}
-            attempt["jobs"].append({"id": "x", "scope": "pr", "name": "extra", "outcome": "passed", "start_ms": 0, "end_ms": 1000, **job})
+            local = doc["proposed"]["attempts"][0]
+            extra = {"id": "x", "name": "extra", "outcome": "passed", "start_ms": 0, "end_ms": 1000, **(job or {})}
+            if mixed:
+                local["receipt"] = {"status": "pass"}
+                local["jobs"].append({**extra, "scope": "pr", **own})
+            else:
+                doc["proposed"]["attempts"].append({"attempt": 1, "scope": "pr", "trigger": "pull_request", "receipt_id": "pr", "context": "side",
+                                                    "triggered_ms": 0, "jobs": [extra], **own})
             doc["proposed"]["coverage"]["ci"] = "complete"
         return report("command-only", both(change, *changes))
 
     def spent(self, found: Doc) -> list[Any]:
         return sorted((c["scope"], c["runner_ms"]) for c in found["contributors"] if (c["view"], c["side"]) == ("delivery", "proposed"))
+
+    def test_a_wrapper_of_two_scopes_is_refused_as_a_unit(self) -> None:
+        for outcome in ("passed", "failed"):
+            for own in ({}, {"scope": None}, {"scope": "odd"}, {"trigger": "pull_request"}, {"head_sha": "d" * 40}, {"change": 7}, {"change": None}):
+                found = self.beside(mixed=True, job={"outcome": outcome}, **own)
+                self.assertEqual((found["protection"], deltas(found), self.spent(found)), ("insufficient_evidence", [None] * 4, []), own)
+                history = {h["scope"]: (h["failed"], h["final_outcome"]) for h in found["history"] if h["side"] == "proposed"}
+                self.assertEqual(history, {"handoff": (0, "unknown")}, own)
+                last = found["attempts"][-1]
+                self.assertEqual((last["scope"], last["outcome"], last["credited"], last["runner_ms"]), ("handoff", "unknown", False, None))
+                if own.get("scope", "pr") == "pr":
+                    self.assertEqual((last["jobs"], last["findings"]), ([], []), own)
 
     def test_its_source_and_scope_are_its_own(self) -> None:
         found = self.beside()
@@ -1298,33 +1372,52 @@ class TestOwnScope(Refusing):
         hidden = self.beside(put("proposed.coverage.ci", "none"))
         self.assertIn("coverage_contradicted", codes(hidden))
         self.assertEqual((deltas(hidden)[2:], hidden["comparison"]["coverage"]["proposed"]["ci"]), ([None, None], "unknown"))
-        alone = self.beside(put("proposed.coverage.ci", "none"), lambda d: d["proposed"]["attempts"][0]["jobs"].pop())
+        alone = self.beside(put("proposed.coverage.ci", "none"), lambda d: d["proposed"]["attempts"].pop())
         self.assertEqual((deltas(alone)[2:], alone["comparison"]["coverage"]["proposed"]["ci"]), ([-7000, -7000], "none"))
 
-    def test_a_local_session_holds_only_what_it_covers(self) -> None:
-        session = lambda d: d["proposed"]["attempts"][0].update(runner_id="local", start_ms=0, end_ms=2000)
-        for job, spent in (({"runner_id": "ci"}, [("handoff", 2000), ("pr", 1000)]), ({"start_ms": 1500, "end_ms": 2500}, [("handoff", 2000), ("pr", 1000)]),
-                           ({}, [("handoff", 2000)]), ({"runner_id": "local"}, [("handoff", 2000)])):
-            found = self.beside(session, **job)
-            self.assertEqual((self.spent(found), metrics(found, "delivery")[1]), (spent, sum(ms for _, ms in spent)), job)
-        self.assertIsNone(metrics(self.beside(session, put("proposed.attempts.0.jobs.0.runner_id", "ci")), "delivery")[1])
+    def test_a_failed_scope_blocks_a_delivery_saving(self) -> None:
+        for own in ({}, {"outcome": "passed"}, {"outcome": "failed"}):  # a green parent hides no failed job
+            found = self.beside(job={"outcome": "failed"}, **own)
+            self.assertEqual((found["protection"], deltas(found), metrics(found, "delivery")[1]), ("intact", [-7000, -7000, None, None], 3000), own)
+            self.assertIn("proposed_run_not_passed", found["delivery"]["runner_ms"]["reason_codes"])
+            self.assertEqual({h["scope"]: h["final_outcome"] for h in found["history"] if h["side"] == "proposed"}, {"handoff": "passed", "pr": "failed"})
+        optional = owe(scope="pr", trigger="pull_request", required=False, job="extra")
+        base = lambda d: d["baseline"]["attempts"].append({**d["proposed"]["attempts"][1], "receipt_id": "b", "jobs": [
+            {**d["proposed"]["attempts"][1]["jobs"][0], "id": "b"}]})
+        told = [self.beside(lambda d: d["policy"]["obligations"].append(d["policy"]["obligations"][0]) or optional(d) or d["policy"]["obligations"].pop(1), base,
+                            put("baseline.coverage.ci", "complete"), job={"outcome": "failed"}, outcome="passed")]
+        self.assertEqual([deltas(found)[2:] for found in told], [[-7000, -7000]])  # the policy says that this one may fail
+
+    def test_other_work_never_moves_the_recurring_comparison(self) -> None:
+        slower = lambda d: [d[side]["attempts"][0]["jobs"][0].update(end_ms=end) for side, end in (("baseline", 1000), ("proposed", 2000))]
+        for scope in ("pr", "push"):
+            other = lambda d, scope=scope: d["baseline"]["attempts"].append({
+                "attempt": 1, "scope": scope, "trigger": "x", "receipt_id": "o", "context": "side", "triggered_ms": 0,
+                "jobs": [{"id": "o", "name": "extra", "outcome": "passed", "start_ms": 0, "end_ms": 8000}]})
+            self.assertEqual(deltas(self.beside(slower, other))[:2], [1000, 1000])
+        extra = {"id": "o", "name": "extra", "outcome": "passed", "start_ms": 0, "end_ms": 8000}
+        same = self.beside(slower, lambda d: d["baseline"]["attempts"][0]["jobs"].append(extra))
+        self.assertEqual((deltas(same)[:2], same["recurring"]["elapsed_ms"]["reason_codes"]), ([None, None], ["owed_work_changed"]))
+        open_ = self.beside(slower, put("baseline.attempts.0.completed_ms", 8000))  # nor does a parent that stays open longer
+        self.assertEqual(deltas(open_)[:2], [1000, 1000])
 
     def test_its_runner_must_match_too(self) -> None:
         for found in (self.beside(put("proposed.runner_profile", {"handoff": "linux-4cpu", "pr": "mac"})), self.beside(runner_profile="mac"),
-                      self.beside(runner_profile=None), self.beside(runner_profile={"pr": "mac"})):
+                      self.beside(runner_profile={"pr": "mac"})):
             self.assertEqual((found["protection"], deltas(found)), ("intact", [-7000, -7000, None, None]))
+        self.assertEqual((self.beside(runner_profile=None)["protection"]), "insufficient_evidence")
         self.assertEqual(deltas(self.beside(runner_profile="linux-4cpu"))[2:], [-6000, -7000])
 
     def test_its_head_decides_whether_it_is_charged(self) -> None:
         for value in ("unknown", None, "abc"):
             found = self.beside(head_sha=value)
-            self.assertEqual((deltas(found)[2:], metrics(found, "delivery")[1], self.spent(found)), ([None, None], None, [("handoff", 2000)]))
+            self.assertEqual((deltas(found), metrics(found, "delivery")[1], self.spent(found)), ([None] * 4, None, [("handoff", 2000)]))
             self.assertTrue({"head_sha_unverified", "head_sha_invalid"} & codes(found))
-        past = self.beside(head_sha="d" * 40, outcome="failed")
+        past = self.beside(head_sha="d" * 40, job={"outcome": "failed"})
         self.assertEqual((past["protection"], self.spent(past)), ("intact", [("handoff", 2000), ("pr", 1000)]))
         self.assertIn(("earlier_head", "pr"), {(gap["code"], gap.get("scope")) for gap in past["gaps"]})
         for field in ("base_sha", "policy_version", "inputs"):
-            self.assertEqual(deltas(self.beside(**{field: None}))[2:], [None, None], field)
+            self.assertEqual(deltas(self.beside(**{field: None})), [None] * 4, field)
         self.assertEqual(deltas(self.beside(head_sha="c" * 40, base_sha="b" * 40))[2:], [-6000, -7000])
 
 
@@ -1337,18 +1430,19 @@ class TestReceiptClaims(Refusing):
                 job = attempt.pop("jobs")[0]
                 hook: Doc = {"name": "check", "ok": True}
                 unused = {"pr_number": None} if mode == "local" else {"branch": None, "pr_number": 42}
-                attempt["receipt"] = {"status": "pass", "target_mode": mode, "branch": "feat", **unused, "base_sha": None,
-                                      "journey_base_sha": None, "hook_results": [hook]}
+                attempt["receipt"] = {"status": "pass", "target_mode": mode, "branch": "feat", **unused, "base_sha": None, "hook_results": [hook]}
                 if at == "job":
                     attempt["jobs"] = [{**job, "name": "extra"}]
                 {"hook": hook, "job": (attempt.get("jobs") or [{}])[0], "attempt": attempt, "receipt": attempt["receipt"]}[at].update(fields)
             return change
         for at in ("hook", "job", "attempt", "receipt"):
-            for value, code in (("d" * 40, "base_sha_mismatch"), ("main", "base_sha_invalid"), (None, "base_sha_unverified")):
-                if (at, value) != ("receipt", None):
-                    self.refused(local(at, journey_base_sha=value), code, "command-only")
+            for value, code in (("d" * 40, "mixed_executions" if at != "attempt" else "base_sha_mismatch"), ("main", "base_sha_invalid"), (None, "base_sha_unverified")):
+                self.refused(local(at, journey_base_sha=value), None if code == "base_sha_mismatch" else code, "command-only")
             for branch, code in (("other", None), ("unknown", "change_unverified"), (None, "change_unverified")):
                 self.refused(local(at, branch=branch), code, "command-only")
+            for field in ("base_sha", "pr_number"):
+                if at != "receipt":  # only the receipt itself may say that they do not apply
+                    self.refused(local(at, **{field: None}), None, "command-only")
             self.assertEqual(report("command-only", local(at, branch="feat", journey_base_sha="b" * 40))["protection"], "intact")
         for mode in ("local", "pr"):  # a receipt says with a null that the other name of a Change does not apply to it
             self.assertEqual(report("command-only", local(mode=mode))["protection"], "intact")
@@ -1416,8 +1510,8 @@ class TestBranchNames(unittest.TestCase):
         for value, stated in ((branch, put("change", branch)), (f"x-{branch}", put(ATTEMPT + "branch", branch)),
                               (f"{branch}2", put("proposed.facts", {"branch": branch})),
                               (branch.title(), put(ATTEMPT + "receipt", {"hook_results": [{"name": "h", "branch": branch}]}))):
-            for field in ("shard", "target", "workflow"):
-                found = self.hidden(branch, stated, put(f"policy.obligations.0.{field}", value), *(put(path + field, value) for path in jobs))
+            for field, at in (("shard", jobs), ("target", jobs), ("workflow", ["baseline.attempts.0.", ATTEMPT])):
+                found = self.hidden(branch, stated, put(f"policy.obligations.0.{field}", value), *(put(path + field, value) for path in at))
                 self.assertEqual(found["protection"] == "intact", "receipt" not in example(change=stated)["proposed"]["attempts"][0])
             self.hidden(branch, stated, put(jobs[1] + "shard", value))
             for path in ("policy.obligations.0.id", "policy.obligations.0.stage", "policy.obligations.0.trigger", "policy.version", "workstream",

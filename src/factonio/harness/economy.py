@@ -16,17 +16,15 @@ from typing import Any, Iterable, NamedTuple, Optional, Sequence
 from ..foundation.validators import full_sha_or_none
 from .economy_parts.accounting import (
     METRICS, UNAVAILABLE, VIEWS, Allocation, Cost, Plan, allocate, attempt_costs, compare, delivery, job_label, limit_row,
-    observed_scopes, public_contributors, public_receipt, public_waits, recurring, representative, retry_delays, unplaced,
+    observed_scopes, public_contributors, public_receipt, public_waits, recurring, representative, retry_delays, unowed_work,
 )
-from .economy_parts.evidence import (
-    UNPLACED, UNSCOPED, Attempt, Finding, derived_status, dimension, dimension_difference, dimension_differences, doubt,
-    excusable, headless, judge, reported_by,
-)
+from .economy_parts.evidence import SURE, UNPLACED, Attempt, Finding, answers, doubt, excusable, judge, reported_by
+from .economy_parts.intake import dimension
 from .economy_parts.reconcile import disordered, read_side, settle
 from .economy_parts.records import (
     INPUT_KEYS, LEVELS, SCHEMA_VERSION, SCOPES, SIDES, WITHHELD, EconomyInputError as EconomyInputError, Job, Names,
     Obligation, Private, canonical, group_obligations_by_job, is_placeholder, label_names, opaque, nested, public_name, public_shard,
-    read_obligations, require, require_shallow, shown_ms, shown_name, text_or_none, usable_rows,
+    read_obligations, require, require_shallow, shown_ms, shown_name, text_claim, text_or_none, usable, usable_rows,
 )
 
 _REPOSITORY_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){1,8}")
@@ -59,6 +57,10 @@ _TEXT = {
     "stage_unverified": "the run does not say which stage it ran for, so it cannot answer for the stage newly asked for",
     "unbound_result": "a result that is no pass was reported, although its place or context is not settled",
     "attempt_unresolved": "it has no usable attempt number",
+    "run_unnumbered": "with several attempts on a side, each of them and each job it lists must state a numeric run_id and run_attempt",
+    "origin_unresolved": "it lists a job of a later, unclear or unsupplied round, so whose work that is is not known",
+    "conflicting_records": "records of this one round state different contexts, so it is evidence for none of them",
+    "evidence_unsound": "an attempt mixes contexts, lacks a required identity or makes an unusable claim, so nothing here can be compared",
     "excluded_without_rule": "it was reported as not applicable without a verified prior rule",
     "exclusion_unverified": "an exclusion rule does not match the policy version, comparison base or recorded facts",
     "result_not_reported": "a record exists without a usable result",
@@ -66,10 +68,9 @@ _TEXT = {
     "result_unrecognized": "its outcome was supplied but is not understood",
     "execution_conflict": "it is reported as not executed although its jobs ran",
     "trigger_unverified": "the run does not say which event triggered it, so it cannot answer for this one",
-    "trigger_conflict": "its records claim different triggers",
-    "workflow_conflict": "its records claim different workflows, although one run has one",
+    "trigger_conflict": "the rounds of this one run claim different triggers",
+    "workflow_conflict": "the rounds of this one run claim different workflows",
     "obligation_repeated": "another obligation can be answered by the same execution, which cannot prove both",
-    "carried_unbound": "it rests on a job that an attempt which earns no credit, or cannot be relied on, also lists",
     "relisted_conflict": "attempts of one run state different facts about this one job",
     "partial_rerun": "its last clean run lists again work of an earlier attempt, so no feedback time covers the whole plan",
     "unresolved_scope": "its scope is not resolved",
@@ -95,8 +96,8 @@ _TEXT = {
     "conflicting_detail": "records of one job disagree on a wait or batch, which is not shown",
     "execution_invalid": "its run, run attempt or receipt id is not usable",
     "execution_unidentified": "it names neither a run nor a receipt",
-    "mixed_executions": "its records belong to different runs, heads, contexts or subjects",
-    "shared_job": "another execution claims one of its job ids, so it is evidence for neither",
+    "mixed_executions": "its parts belong to different runs, scopes, events, heads or subjects, so none of them is used",
+    "shared_job": "another round or run also claims to have run one of its job ids, so it is evidence for neither",
     "shared_receipt": "another run claims its receipt, so it is evidence for neither",
     "order_conflict": "attempt numbers contradict the run's own order or its times, so neither first nor last is known",
     "receipt_target_unverified": "its receipt does not say which Change it verified",
@@ -105,8 +106,7 @@ _TEXT = {
     "other_change": "it belongs to another Repository or Change and is ignored",
     "shared_execution": "both sides claim this execution, so it is evidence for neither",
     "repeated_reference": "several records reference this one execution; it counts once",
-    "scope_conflict": "its records claim different scopes; only local work is credited, and only as local",
-    "local_evidence_only": "a local receipt stays local whatever it was collected for",
+    "scope_conflict": "the rounds of this one run claim different scopes",
     "invalid_measurement": "a supplied time is not usable",
     "baseline_missing": "no baseline was supplied",
     "baseline_not_base": "the baseline did not test the proposal's effective base",
@@ -148,6 +148,21 @@ class _Policy(NamedTuple):
     problems: Sequence[str]
     head_problems: Sequence[str]
     private: Private  # every branch the input names
+
+
+def _difference(left: Optional[str], right: Optional[str], missing: str, mismatch: str) -> Optional[str]:
+    """Why two binding values are not shown to be the same: ``missing`` when either is unknown."""
+    if left is None or right is None:
+        return missing
+    return mismatch if left != right else None
+
+
+def _differences(left: Mapping[str, Any], right: Mapping[str, Any],
+                          pairs: Iterable[tuple[str, Optional[str]]], suffix: str) -> list[str]:
+    """A reason per ``(dimension, scope)`` the two contexts do not share: ``_unverified`` when either lacks it."""
+    found = (_difference(dimension(left, name, scope), dimension(right, name, scope), f"{name}_unverified",
+                                  f"{name}_{suffix}") for name, scope in pairs)
+    return [reason for reason in found if reason is not None]
 
 
 def _message(code: str) -> str:
@@ -270,7 +285,8 @@ def _read_policy(raw: Mapping[str, Any], proposed: Mapping[str, Any], private: P
     changes = _changes(prior, head, obligations)
     checks = ((version is None, "policy_version_unverified"),
               (raw.get("complete") is not None and raw["complete"] is not True or len(prior) != len(listed), "inventory_incomplete"),
-              (raw.get("fingerprint") not in (None, fingerprint), "policy_fingerprint_changed"))
+              (raw.get("fingerprint") not in (None, fingerprint), "policy_fingerprint_changed"),
+              (any("trigger" in row and usable(text_claim(row["trigger"])) is None for row in (*prior.values(), *head.values())), "unresolved_trigger"))
     return _Policy(version, fingerprint, obligations, raw["rules"], raw.get("limits") or [], changes,
                    [code for bad, code in checks if bad],
                    ["head_inventory_unreadable"] if declared is not None and len(head) != len(declared) else [], private)
@@ -349,7 +365,7 @@ def _read_sides(raw: Mapping[str, Mapping[str, Any]], subject: Mapping[str, str]
     base = dimension(raw["proposed"], "base_sha", None)
     out = {}
     for name, side in raw.items():
-        attempts = settle(read[name], read.get(next(s for s in SIDES if s != name)))
+        attempts = settle(read[name], read.get(next(s for s in SIDES if s != name), []))
         findings = _judge_side(policy, side, attempts, base, name == "proposed")
         found = _Side(side, attempts, unreadable[name], findings, allocate(attempts, names), None,
                       {a.order: _adverse(policy, name, findings, a) for a in attempts})
@@ -374,8 +390,16 @@ def _doubts(side: _Side, relied_on: Iterable[Obligation]) -> list[str]:
     return [why for why in (*map(doubt, _latest(side.attempts)), *(f.doubt for _, f in found), *map(doubt, after)) if why is not None]
 
 
+def _unsound(side: _Side) -> bool:
+    """Does any attempt fail the evidence contract itself? No other attempt makes up for that."""
+    return any(a.unsound for a in side.attempts)
+
+
 def _protection(policy: _Policy, side: _Side, added: bool) -> str:
-    """Failed work stays failed; anything owed and not shown is insufficient; an empty plan proves nothing."""
+    """Nothing is concluded from unsound evidence. Else failed work stays failed; anything owed and not shown is
+    insufficient; an empty plan proves nothing."""
+    if _unsound(side):
+        return "insufficient_evidence"
     found = [ob for ob in policy.obligations if ob.owed and (added or ob.change is None)]
     owed = [side.findings[ob.raw_id].status for ob in found]
     if "failed" in owed:
@@ -404,7 +428,15 @@ def _work_changed(policy: _Policy, before: _Side, after: _Side, view: str) -> bo
         measured = view == "delivery" or side.plan is not None and found.work <= side.plan.works
         return measured and found.status in ("passed", "failed")
 
+    if view == "recurring" and _beside(policy, before) != _beside(policy, after):
+        return True
     return any(ran(before, ob) != ran(after, ob) for ob in prior if not ob.owed)
+
+
+def _beside(policy: _Policy, side: _Side) -> frozenset[str]:
+    """The jobs measured with the owed plan that it does not ask for."""
+    owed = [side.findings[ob.raw_id].work for ob in policy.obligations if ob.change is None and _work(ob, side)]
+    return frozenset() if side.plan is None else unowed_work(side.plan, side.allocation, frozenset().union(*owed))
 
 
 def _drift(policy: _Policy, sides: Mapping[str, _Side], view: str) -> list[str]:
@@ -414,7 +446,7 @@ def _drift(policy: _Policy, sides: Mapping[str, _Side], view: str) -> list[str]:
         return ["baseline_missing", *codes]
     before, after = sides["baseline"], sides["proposed"]
     tested, base = dimension(before.raw, "head_sha", None), dimension(after.raw, "base_sha", None)
-    moved = dimension_difference(tested, base, "base_sha_unverified", "baseline_not_base")
+    moved = _difference(tested, base, "base_sha_unverified", "baseline_not_base")
     codes += [] if moved is None else [moved]
     if _work_changed(policy, before, after, view):
         codes.append("owed_work_changed")
@@ -429,14 +461,14 @@ def _runner_drift(policy: _Policy, sides: Mapping[str, _Side], view: str) -> lis
     if view == "delivery":
         billed |= {scope for side in sides.values() for scope in observed_scopes([a for a in _local_attempts(side) if a.attributed])}
     pairs = [("runner_profile", scope) for scope in SCOPES if scope in billed]
-    found = dimension_differences(sides["baseline"].raw, sides["proposed"].raw, pairs, "changed")
+    found = _differences(sides["baseline"].raw, sides["proposed"].raw, pairs, "changed")
     return list(dict.fromkeys(found))
 
 
 def _context_drift(sides: Mapping[str, _Side]) -> list[str]:
     """What the two sides state of the policy and inputs they ran with that is not the same, for both views alike."""
     pairs = [(name, None) for name in ("policy_version", *INPUT_KEYS)]
-    return dimension_differences(sides["baseline"].raw, sides["proposed"].raw, pairs, "changed") if "baseline" in sides else []
+    return _differences(sides["baseline"].raw, sides["proposed"].raw, pairs, "changed") if "baseline" in sides else []
 
 
 def _view_drift(policy: _Policy, sides: Mapping[str, _Side], view: str, context: Sequence[str]) -> list[str]:
@@ -444,7 +476,8 @@ def _view_drift(policy: _Policy, sides: Mapping[str, _Side], view: str, context:
     codes = [*_drift(policy, sides, view), *context, *_runner_drift(policy, sides, view)]
     if view == "recurring":
         return codes
-    unclean = [name for name in SIDES if name in sides and any(a.status != "passed" for a in _latest(sides[name].attempts))]
+    unclean = [name for name in SIDES if name in sides and (any(a.status != "passed" for a in _latest(sides[name].attempts)) or any(
+        _unexplained(policy, sides[name], scope) for scope in SCOPES))]
     return codes + _mixed_delivery(sides) + [f"{name}_run_not_passed" for name in unclean]
 
 
@@ -456,11 +489,10 @@ def _numbering(attempts: Iterable[Attempt]) -> dict[str, set[int]]:
     """The attempt numbers seen per scope and per run. A hole (2 without 1) shows work this evidence leaves out."""
     series: dict[str, set[int]] = {}
     for attempt in attempts:
-        if attempt.number is not None and attempt.lane is not None:
-            series.setdefault(f"scope:{attempt.lane}", set()).add(attempt.number)
-        run = attempt.source.run
-        if run is not None and attempt.source.named:
-            series.setdefault(f"run:{run[0]}", set()).add(run[1])
+        if attempt.number is not None and attempt.scope is not None:
+            series.setdefault(f"scope:{attempt.scope}", set()).add(attempt.number)
+        if attempt.source.run is not None and attempt.source.round is not None:
+            series.setdefault(f"run:{attempt.source.run}", set()).add(attempt.source.round)
     return series
 
 
@@ -472,13 +504,12 @@ def _delivery(side: _Side) -> Cost:
     """Every distinct observed attempt of this Change, earlier heads and failed or cancelled work included."""
     mine = _local_attempts(side)
     covered = _COVERED.issuperset(_coverage(side).values())
-    whole = covered and not side.unreadable and not _attempts_missing(side) and not unplaced(side.allocation) and all(a.attributed for a in mine)
+    whole = covered and not side.unreadable and not _attempts_missing(side) and all(a.attributed for a in mine)
     return delivery([a for a in mine if a.attributed], side.allocation, complete=whole)
 
 
 def _mixed_delivery(sides: Mapping[str, _Side]) -> list[str]:
-    odd = any(reason != "earlier_head" for side in sides.values() for a in _local_attempts(side)
-              for reasons in (a.reasons, *(job.context for job in a.answerable)) for reason in reasons)
+    odd = any(reason != "earlier_head" for side in sides.values() for a in _local_attempts(side) for reason in a.reasons)
     return ["delivery_context_mixed"] if odd else []
 
 
@@ -557,25 +588,23 @@ def _adverse(policy: _Policy, name: str, findings: Mapping[str, Finding], attemp
 def _outlived(policy: _Policy, name: str, side: _Side, attempt: Attempt) -> list[str]:
     """What the attempt left as it was: checks that work up to its round did not settle, whether it lists that again or
     not."""
-    standing = [side.findings[ob.raw_id] for ob in _due(policy, name) if ob.scope == attempt.lane]
+    standing = [side.findings[ob.raw_id] for ob in _due(policy, name) if ob.scope == attempt.scope]
     return [now.status for now in standing if (now.work or now.ran) and now.ran <= attempt.place and now.status not in _SETTLED]
 
 
 def _notes(side: _Side, attempt: Attempt) -> list[str]:
     why = doubt(attempt) if attempt.credited else None
     checks = ((why is not None, str(why)), (attempt.bad_time or attempt.triggered.bad or attempt.completed.bad
-               or any(job.bad_time for job in attempt.answerable), "invalid_measurement"),
-              (not all(job.allocated for job in attempt.answerable), "allocation_unresolved"),
-              (any(job.execution in side.allocation.loose for job in attempt.answerable), "child_unresolved"))
-    return [*attempt.reasons, *attempt.notes, *(note for job in attempt.answerable for note in job.notes),
+               or any(job.bad_time for job in attempt.own), "invalid_measurement"),
+              (not all(job.allocated for job in attempt.own), "allocation_unresolved"),
+              (any(job.execution in side.allocation.loose for job in attempt.own), "child_unresolved"))
+    return [*attempt.reasons, *attempt.notes, *(note for job in attempt.own for note in job.notes),
             *(code for found, code in checks if found)]
 
 
 def _attempt_gaps(policy: _Policy, name: str, side: _Side) -> Iterable[dict[str, Any]]:
     for attempt in side.attempts:
         yield from (_gap(code, name, attempt=attempt.number, scope=attempt.scope) for code in _notes(side, attempt))
-        yield from (_gap(code, name, attempt=attempt.number, scope=min(job.scopes, default=None))
-                    for job in attempt.answerable for code in job.context)
         for ob, *others in side.adverse[attempt.order] if attempt.status == "passed" else []:
             if not others and side.findings[ob[0].raw_id].ran > attempt.place:
                 yield _gap("superseded_result", name, obligation=ob[0].label, attempt=attempt.number)
@@ -644,22 +673,27 @@ def _attempt_rows(policy: _Policy, name: str, side: _Side, names: Names) -> list
     return rows
 
 
+def _unexplained(policy: _Policy, side: _Side, scope: str) -> bool:
+    """Is the last result of some job of ``scope`` a failure that the policy does not call optional? A green parent does
+    not hide it, and only a completed rerun of that job settles it."""
+    last: dict[str, tuple[Attempt, Job]] = {}
+    for a in side.attempts:
+        if a.credited and a.scope == scope:
+            last.update({canonical([a.values.get("workflow"), a.trigger, job.identity[1:]]): (a, job) for job in a.own if job.executed})
+    return any(job.status == "failed" and not any(ob.required is False and answers(ob, a, job) == SURE for ob in policy.obligations) for a, job in last.values())
+
+
 def _rounds(policy: _Policy, name: str, side: _Side, scope: str) -> dict[int, tuple[list[str], list[str]]]:
-    """What came first and what came last in each round of one scope: its attempts, and the jobs made for it that an
-    attempt of another scope lists. One that is not known to be this Change's stays a round of its own, but what it
-    reported is no result of this Change."""
+    """What came first and what came last in each round of one scope. An attempt that is not known to be this Change's
+    stays a round of its own, but what it reported is no result of this Change."""
     rounds: dict[int, tuple[list[str], list[str]]] = {}
-    for a in _local_attempts(side):
-        adverse = [found for result in side.adverse[a.order] for _, found in result]
-        beside = [job for job in a.answerable if job.apart and not job.reused]
-        told = [(a.attributed, a.status, [f for f in adverse if not f.work & {job.execution for job in beside}],
-                 _outlived(policy, name, side, a))] if a.lane == scope else []
-        told += [(not headless(job), derived_status([job]), [f for f in adverse if job.execution in f.work], [])
-                 for job in beside if scope in job.scopes]
-        for known, status, found, outlived in told:
-            early, late = rounds.setdefault(a.place, ([], []))
-            late += [status, *(f.status for f in found), *outlived] if known else ["unknown"]
-            early += [status, *("failed" if f.earlier_failure else f.status for f in found)] if known else ["unknown"]
+    for a in (a for a in _local_attempts(side) if a.scope == scope):
+        early, late = rounds.setdefault(a.place, ([], []))
+        found = [finding for result in side.adverse[a.order] for _, finding in result]
+        late += [a.status, *(f.status for f in found), *_outlived(policy, name, side, a)] if a.attributed else ["unknown"]
+        early += [a.status, *("failed" if f.earlier_failure else f.status for f in found)] if a.attributed else ["unknown"]
+    if rounds and _unexplained(policy, side, scope):
+        rounds[max(rounds)][1].append("failed")
     return rounds
 
 
@@ -669,7 +703,7 @@ def _history(policy: _Policy, name: str, side: _Side) -> list[dict[str, Any]]:
     counts what the numbering shows is missing, and a missing beginning leaves the first outcome unknown."""
     rows = []
     for scope in SCOPES:
-        mine = [a for a in _local_attempts(side) if a.lane == scope]
+        mine = [a for a in _local_attempts(side) if a.scope == scope]
         rounds = _rounds(policy, name, side, scope)
         if not rounds:
             continue
@@ -720,11 +754,12 @@ def _story(policy: _Policy, sides: Mapping[str, _Side], protection: str,
         return f"Owed checks failed: {labels}.", "Fix the failure and supply a new result for the same head and scope."
     if protection != "intact":
         labels = _listed(_open_checks(policy, side, False))
-        if labels:
+        if labels and not any(map(_unsound, sides.values())):
             return (f"Owed protection is not shown for: {labels}. No saving is claimed.",
                     "Supply a passing result for each of these at the owed scope and precision.")
         doubts = _doubts(side, (ob for ob in policy.obligations if ob.owed))
-        why = [*doubts, *policy.problems, *policy.head_problems, "no_evidence"][0]
+        unsound = [f"{name}_evidence_unsound" for name in SIDES if name in sides and _unsound(sides[name])]
+        why = [*unsound, *doubts, *policy.problems, *policy.head_problems, "no_evidence"][0]
         return (f"Owed protection is not shown: {_message(why)}. No saving is claimed.",
                 "Complete the prior inventory and its evidence, then replay.")
     moved = _movement(views)
@@ -758,8 +793,6 @@ def _coverage(side: _Side) -> dict[str, str]:
     """What the side states about each source, except that work of a source it says has none, or that may be of it, leaves
     it unknown."""
     seen = {"local" if scope == "handoff" else "ci" for scope in observed_scopes(_local_attempts(side))}
-    if any(UNSCOPED in job.context for a in _local_attempts(side) for job in a.answerable):
-        seen = {"local", "ci"}  # it may be the work of either
     return {key: "unknown" if value == "none" and key in seen else value
             for key, value in _stated_coverage(side.raw).items()}
 
@@ -777,6 +810,8 @@ def evaluate_economy(document: Any) -> dict[str, Any]:
     sides = _read_sides(raw, subject, policy)
     protection = _protection(policy, sides["proposed"], True)
     before = _protection(policy, sides["baseline"], False) if "baseline" in sides else "intact"
+    unsound = [name for name in SIDES if name in sides and _unsound(sides[name])]
+    protection = "insufficient_evidence" if unsound else protection
     context, names = _context_drift(sides), label_names(policy.obligations)
     drift = {view: _view_drift(policy, sides, view, context) for view in VIEWS}
     base_codes = [] if before == "intact" else [f"baseline_protection_{before}"]

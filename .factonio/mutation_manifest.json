@@ -42,6 +42,7 @@
     {"path": "src/factonio/harness/gaps.py", "tests": ["tests.test_harness_gap_report"]},
     {"path": "src/factonio/harness/economy.py", "tests": ["tests.test_harness_economy", "tests.test_harness_economy_evidence", "tests.test_harness_economy_retained"]},
     {"path": "src/factonio/harness/economy_parts/records.py", "tests": ["tests.test_harness_economy", "tests.test_harness_economy_evidence", "tests.test_harness_economy_retained"]},
+    {"path": "src/factonio/harness/economy_parts/intake.py", "tests": ["tests.test_harness_economy", "tests.test_harness_economy_evidence", "tests.test_harness_economy_retained"]},
     {"path": "src/factonio/harness/economy_parts/evidence.py", "tests": ["tests.test_harness_economy", "tests.test_harness_economy_evidence", "tests.test_harness_economy_retained"]},
     {"path": "src/factonio/harness/economy_parts/reconcile.py", "tests": ["tests.test_harness_economy", "tests.test_harness_economy_evidence", "tests.test_harness_economy_retained"]},
     {"path": "src/factonio/harness/economy_parts/accounting.py", "tests": ["tests.test_harness_economy", "tests.test_harness_economy_evidence", "tests.test_harness_economy_retained"]},

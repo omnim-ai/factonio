@@ -187,6 +187,11 @@ def claim_of(raw: Mapping[str, Any], key: str) -> Optional[str]:
     return None if key not in raw else UNKNOWN if raw[key] is None else claim(raw[key])
 
 
+def text_claim(value: Any) -> str:
+    """A supplied text identifier, `UNKNOWN` for a null or a placeholder, `INVALID` for anything else."""
+    return UNKNOWN if value is None or is_placeholder(value) else text_or_none(value) or INVALID
+
+
 def usable(value: Optional[str]) -> Optional[str]:
     return None if value in (INVALID, UNKNOWN) else value
 
@@ -315,34 +320,24 @@ class Job:
     case_reason: Optional[str]
     detail: Mapping[str, Optional[float]]
     names: frozenset[Identity]  # every identity its records state
-    scopes: frozenset[str]  # the scope it was made for; none while that is unresolved
     starts: frozenset[Instant]
     ends: frozenset[Instant]
     faults: frozenset[Fault]
-    round: Optional[str] = None  # the run attempt it says it ran in
-    context: frozenset[str] = frozenset()  # why it is not bound to its side, for one made for another scope than its attempt
-    rumours: frozenset[Fault] = frozenset()  # adverse results that only records which may not supply one state: open, not proven
+    worked: bool = False  # it reports a positive execution time, which shows that it ran but not when
+    rumours: frozenset[Fault] = frozenset()  # adverse results that only a reference to it states: open, not proven
     notes: tuple[str, ...] = ()
-    execution: str = ""  # the physical job, however often and under whatever id it is listed
-    ran_by: str = ""  # the attempt (by ``order``) that ran it, "" when that one was not supplied
-    place: int = 0  # where that attempt stands in its scope
-    number: Optional[int] = None
+    execution: str = ""  # the physical job, by its run, original round and id
+    number: Optional[int] = None  # the attempt that ran it
     reused: bool = False  # this attempt only lists it again
-    restated: bool = False  # and reports nothing of it that the first attempt to list it does not
-    unbound: bool = False  # an attempt it rests on proves nothing
-    unconfirmed: bool = False  # only records whose own context is unknown state it: no known charge
-    untriggered: bool = False  # the attempt that ran it does not say which event triggered it
-    halted: bool = False  # its attempt was cancelled
-    finished: bool = False  # its attempt went ahead with work
-    apart: bool = False  # made for another scope than its attempt, or for one it says is not known: independent of it
-    trigger: Optional[str] = None  # the event it states itself, which only one ``apart`` answers to
-    stray: frozenset[str] = frozenset()  # what a mere reference to earlier work states of it that is not its side's
-    at: tuple[int, int] = (-1, -1)  # the record that lists it and its position there
+
+    @property
+    def signalled(self) -> bool:
+        """Does anything it reports show that it ran, whatever it says?"""
+        return self.worked or bool(self.starts or self.ends or self.cases) or self.bad_time
 
     @property
     def executed(self) -> bool:
-        """Did it run, whatever it says? One that has a time or cases did, even if it is reported as never run."""
-        return self.status in ("passed", "failed") or self.status == "not_run" and bool(self.starts or self.ends or self.cases)
+        return self.status in ("passed", "failed") or self.status == "not_run" and self.signalled
 
     @property
     def span(self) -> Optional[Interval]:
@@ -430,17 +425,17 @@ def attempt_number(value: Any) -> Optional[int]:
     return value if type(value) is int and 0 < value < 10**9 else None
 
 
-def _round_claim(value: Any) -> Optional[str]:
-    """The run attempt a job states, bounded before it is ever text; `INVALID` for anything that is no such number."""
-    return None if value is None else INVALID if attempt_number(value) is None else str(value)
+def positive_time(raw: Mapping[str, Any]) -> bool:
+    """Does the record state a positive execution time, in either unit?"""
+    return any(bool(milliseconds(raw.get(key))) for key in ("execution_ms", "duration_s"))
 
 
-def read_job(raw: Mapping[str, Any], scope: Optional[str], at: tuple[int, int] = (-1, -1)) -> Job:
-    """One job record as stated, made for ``scope``: `reconcile` settles it with every other record of the same job."""
+def read_job(raw: Mapping[str, Any], workflow: Optional[str] = None) -> Job:
+    """One job record as stated, of an attempt of ``workflow``: `reconcile` settles it with every other record of it."""
     status, reason = status_of(raw)
     (start, end), (starts, ends) = ends_of(raw), bounds_of(raw)
     cases, case_reason = _read_cases(raw)
-    identity = (claim_of(raw, "workflow"), *(claim(raw.get(key)) for key in ("name", "shard", "target")))
+    identity = (workflow or claim_of(raw, "workflow"), *(claim(raw.get(key)) for key in ("name", "shard", "target")))
     named = [claim(raw.get(key)) for key in ("id", "parent", "runner_id")]
     uid, parent, runner = map(usable, named)
     quarantined, unreadable = _quarantined(raw)
@@ -448,9 +443,8 @@ def read_job(raw: Mapping[str, Any], scope: Optional[str], at: tuple[int, int] =
     checks = ((unreadable, "quarantine_unreadable"), (None in detail.values(), "detail_unreadable"))
     return Job(identity, uid, parent, runner, status, reason, start, end,
                not {INVALID, UNKNOWN} & {*named}, cases, quarantined, case_reason, detail,
-               frozenset([identity]), frozenset([] if scope is None else [scope]), starts, ends,
-               _faults(status, cases, quarantined), _round_claim(raw.get("run_attempt")),
-               notes=tuple(note for found, note in checks if found), trigger=claim_of(raw, "trigger"), at=at)
+               frozenset([identity]), starts, ends, _faults(status, cases, quarantined), positive_time(raw),
+               notes=tuple(note for found, note in checks if found))
 
 
 RECEIPT_ROWS: tuple[str, ...] = ("required_hooks", "hook_results", "optional_hook_results")
@@ -554,9 +548,9 @@ def read_obligation(raw: Mapping[str, Any], label: str, private: Private = NO_BR
     cases = _read_case_roster(raw.get("cases"), private)
     level = _member(raw.get("level", "case" if cases else "job"), LEVELS)
     scope = read_scope(raw.get("scope"))
-    required, trigger = raw.get("required"), claim(raw.get("trigger"))
+    required, trigger = raw.get("required"), text_claim(raw["trigger"]) if "trigger" in raw else None
     stage = raw.get("stage", raw.get("scope"))
-    identity = tuple(claim(raw.get(key)) for key in IDENTITY_KEYS)
+    identity = (text_claim(raw["workflow"]) if "workflow" in raw else None, *(claim(raw.get(key)) for key in IDENTITY_KEYS[1:]))
     return Obligation(raw["id"], raw["id"], label, _member(raw.get("source"), SOURCES), trigger,
                       read_scope(stage) or text_or_none(stage), scope,
                       required if isinstance(required, bool) else None, level, identity, cases or (),

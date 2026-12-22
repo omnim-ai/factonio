@@ -862,6 +862,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "harness.gaps": frozenset(),
     "harness.economy": frozenset(),
     "harness.economy_parts.records": frozenset(),
+    "harness.economy_parts.intake": frozenset(),
     "harness.economy_parts.evidence": frozenset(),
     "harness.economy_parts.reconcile": frozenset(),
     "harness.economy_parts.accounting": frozenset(),
