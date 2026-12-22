@@ -195,6 +195,19 @@ class TestRelistedJobs(Refusing):
             "attempts"].append({**rerun(), "attempt": 3, "run_attempt": 3, "triggered_ms": 6000})))
         self.assertEqual(later["protection"], "intact")
 
+    def test_a_disputed_failure_stays_in_history(self) -> None:
+        red = suite(("A", "failed"), ("B", "passed"))
+        for path, value in ((PROPOSED_XML, red), (LINT + "outcome", "failed")):
+            for copied in (relist(), again()):
+                found = self.refused(both(copied, put(path, value)))
+                self.assertEqual((found["history"][1]["first_outcome"], found["history"][1]["final_outcome"]), ("failed", "unknown"), path)
+            recovered = report(change=both(relist(), put(path, value), lambda d: d["proposed"]["attempts"].append(
+                {**rerun(), "attempt": 3, "run_attempt": 3, "triggered_ms": 6000})))
+            self.assertEqual((recovered["protection"], recovered["history"][1]["first_outcome"]), ("intact", "failed"))
+        stale = again(**SECOND, completed_ms=6500, base_sha=OTHER, jobs=(1, 0), job={"junit_xml": red})
+        self.refused(both(stale, put(PROPOSED_XML, None)), "unbound_failure")
+        self.assertEqual(report(change=both(stale, put(PROPOSED_XML, None)))["history"][1]["first_outcome"], "unknown")
+
     def test_a_listing_that_leaves_quarantine_out_does_not_clear_it(self) -> None:
         listed = put(ATTEMPT + "jobs.0.quarantined_cases", [{"classname": "Suite", "name": "A"}])
         self.refused(both(relist(), listed), "case_quarantined")
@@ -864,6 +877,16 @@ class TestInventoryNames(unittest.TestCase):
             self.assertFalse(conditional({"run": "check", "if": value}), value)
         self.assertFalse(conditional({"run": "check"}, "odd"))
         self.assertFalse(conditional(steps=None))
+
+    def test_a_step_whose_failure_is_ignored_is_a_gap(self) -> None:
+        def gaps(value: Any, **job: Any) -> set[str]:
+            doc = {"on": "push", "jobs": {"test": {"steps": [{"run": "check", "continue-on-error": value}], **job}}}
+            return {g["code"] for g in inventory.github_inventory("ci.yml", doc).gaps}
+        for value in (True, "${{ matrix.experimental }}", "true"):
+            self.assertEqual(gaps(value), {"required_unknown", "step_failure_ignored"})
+        for value in (False, None, "${{ false }}"):
+            self.assertEqual(gaps(value), {"required_unknown"})
+        self.assertEqual(gaps(None, **{"continue-on-error": True}), set())
 
     def test_free_text_job_and_stage_names_are_never_shown(self) -> None:
         for name in ("run python /home/zebra/x.py", "unit (zebra)", "zebra words", "a/zebra", "zebra@example.org"):

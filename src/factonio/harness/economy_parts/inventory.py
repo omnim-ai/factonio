@@ -30,6 +30,7 @@ _TEXT = {
     "required_unknown": "the CI file does not say whether this check is required",
     "scope_unresolved": "the scope of this trigger is not resolvable from the file",
     "condition_unresolved": "it runs under a condition that was not evaluated",
+    "step_failure_ignored": "one of its steps may fail without failing it, so its pass does not show that every step passed",
     "matrix_unresolved": "its matrix is not a bounded static list",
     "reusable_workflow": "it calls another workflow whose jobs are not listed here",
     "external_include": "the file includes configuration that was not followed",
@@ -124,17 +125,24 @@ def _matrix(matrix: Any) -> Optional[list[Optional[str]]]:
     return [",".join(f"{n}={v}" for n, v in zip(names, combo, strict=True)) for combo in combos]
 
 
-def _conditional_step(steps: Any) -> bool:
-    """Does any step run under a condition other than one that always holds? The job can then pass without it."""
+def _step_codes(steps: Any) -> list[str]:
+    """Why the job can pass without a pass of every step: one runs under a condition other than one that always holds, or
+    its failure is, or may be, ignored."""
     listed = [step for step in steps if isinstance(step, Mapping)] if isinstance(steps, list) else []
-    return any("if" in step and str(step["if"]).lower().strip("${} ") not in _ALWAYS for step in listed)
+    conditional = any("if" in step and _plain(step["if"]) not in _ALWAYS for step in listed)
+    ignored = any(step.get("continue-on-error") is not None and _plain(step["continue-on-error"]) != "false" for step in listed)
+    return [code for bad, code in ((conditional, "condition_unresolved"), (ignored, "step_failure_ignored")) if bad]
+
+
+def _plain(value: Any) -> str:
+    return str(value).lower().strip("${} ")
 
 
 def _github_codes(job: Mapping[Any, Any], filtered: bool, shards: Any, scope: Optional[str]) -> list[str]:
-    checks = ((scope is None, "scope_unresolved"), (filtered or "if" in job or _conditional_step(job.get("steps")), "condition_unresolved"),
+    checks = ((scope is None, "scope_unresolved"), (filtered or "if" in job, "condition_unresolved"),
               (shards is None, "matrix_unresolved"), ("uses" in job, "reusable_workflow"),
               (job.get("continue-on-error") is not True, "required_unknown"))
-    return [code for bad, code in checks if bad]
+    return list(dict.fromkeys([*(code for bad, code in checks if bad), *_step_codes(job.get("steps"))]))
 
 
 def _emit(out: Discovery, row: dict[str, Any], codes: Iterable[str]) -> None:

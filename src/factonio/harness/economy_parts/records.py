@@ -230,6 +230,7 @@ class Job:
     origin: Optional[int] = None
     unbound: bool = False
     marks: frozenset[str] = frozenset()  # every id this physical job is listed under
+    faults: frozenset[Optional[CaseKey]] = frozenset()  # what any record of it says failed: a case, or ``None`` for the job
 
     @property
     def span(self) -> Optional[Interval]:

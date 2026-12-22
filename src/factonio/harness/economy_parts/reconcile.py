@@ -12,7 +12,7 @@ from typing import Any, Callable, Hashable, Iterable, NamedTuple, Optional, Sequ
 from .evidence import (
     BRANCH_OWED, BRANCHED, NUMBERED, UNPLACED, Attempt, Execution, attempt_order, doubt, merged_result,
 )
-from .records import DISPUTED, INVALID, SCOPES, Identity, Instant, Job, canonical, one, ordered
+from .records import DISPUTED, FLAKY, INVALID, SCOPES, CaseKey, Identity, Instant, Job, canonical, one, ordered
 
 K = TypeVar("K", bound=Hashable)
 
@@ -55,6 +55,12 @@ def _same_detail(group: Sequence[Job]) -> tuple[dict[str, Optional[float]], bool
     return found, disputed
 
 
+def _faults(group: Sequence[Job]) -> frozenset[Optional[CaseKey]]:
+    """Every failure any record states. A contradiction withdraws the result, never the fact that a failure was reported."""
+    cases = {key for j in group for key, outcomes in (j.cases or {}).items() if {"failed", FLAKY} & {*outcomes}}
+    return frozenset().union(cases, *(j.faults for j in group), *([None] for j in group if j.status == "failed"))
+
+
 def _same_job(group: Sequence[Job]) -> Job:
     """One job from every record of it: a blank is filled in, a contradiction proves nothing about the result or cost."""
     names, renamed = _same_identity(group)
@@ -70,7 +76,7 @@ def _same_job(group: Sequence[Job]) -> Job:
         scopes=frozenset().union(*(j.scopes for j in group)), status=status, reason=reason, start=start, end=end,
         parent=parent, runner=runner, allocated=not (parent_clash or runner_clash) and all(j.allocated for j in group),
         cases=None if told is None else told.cases, case_reason=case_reason,
-        quarantined=frozenset().union(*(j.quarantined for j in group)), detail=detail,
+        quarantined=frozenset().union(*(j.quarantined for j in group)), detail=detail, faults=_faults(group),
         notes=tuple(sorted({n for j in group for n in j.notes} | ({"conflicting_detail"} if disputed else set()))))
 
 
@@ -439,6 +445,7 @@ def _limited(job: Job, known: Job) -> Job:
     blank = Instant(None)
     return dataclasses.replace(
         job, status="unknown" if silent else job.status, reason=known.reason if silent else job.reason,
+        faults=frozenset(fault for fault in job.faults if not (silent if fault is None else unlisted)),
         cases=None if unlisted else job.cases, case_reason=known.case_reason if unlisted else job.case_reason,
         start=blank if known.start == blank else job.start, end=blank if known.end == blank else job.end,
         runner=known.runner and job.runner, parent=known.parent and job.parent,

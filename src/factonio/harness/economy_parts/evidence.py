@@ -367,7 +367,7 @@ class Finding(NamedTuple):
     rule: Optional[str] = None
     cases: tuple[Result, ...] = ()
     doubt: Optional[str] = None  # why the attempt it comes from cannot be relied on
-    earlier_failure: bool = False  # the same report also records a failure of a required case
+    earlier_failure: bool = False  # some record of the job also states a failure of it or of a required case
     reported: bool = False  # its report lists some case, required or not
     ran: int = 0  # the round that did the work, which a later listing of it does not change
     work: frozenset[str] = frozenset()  # what identifies that work
@@ -395,10 +395,9 @@ def _case_results(ob: Obligation, job: Job) -> tuple[Result, ...]:
 
 def _with_cases(ob: Obligation, job: Job, number: Optional[int]) -> Finding:
     """A case roster is judged case by case: a green parent never discharges it, a red one never clears it."""
-    rows, listed = _case_results(ob, job), job.cases or {}
-    failed_before = any({FLAKY, "failed"} & {*listed.get(case.key, ())} and status != "failed"
-                        for case, (status, _) in zip(ob.cases, rows, strict=True))
-    return _by_case(job, number, rows)._replace(earlier_failure=failed_before, reported=bool(listed))
+    rows = _case_results(ob, job)
+    failed_before = any(case.key in job.faults and status != "failed" for case, (status, _) in zip(ob.cases, rows, strict=True))
+    return _by_case(job, number, rows)._replace(earlier_failure=failed_before, reported=bool(job.cases))
 
 
 def _told(rows: Iterable[Result]) -> bool:
@@ -455,6 +454,8 @@ def _observed_job(ob: Obligation, attempt: Attempt, job: Job) -> Finding:
     if job.unbound:
         return Finding("unknown", "carried_unbound", attempt.number)
     found = _with_cases(ob, job, attempt.number) if ob.cases else _plain(job, attempt.number, ob.level)
+    if None in job.faults and found.status != "failed":
+        found = found._replace(earlier_failure=True)
     unread = "quarantine_unreadable" in job.notes
     if unread and ob.cases and found.reason in _INCOMPLETE:
         return found._replace(status="unknown", reason="quarantine_unreadable")
