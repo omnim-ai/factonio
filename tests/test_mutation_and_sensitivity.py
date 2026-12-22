@@ -72,7 +72,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
-    "harness/economy.py", *(f"harness/economy_parts/{m}.py" for m in ("records", "evidence", "accounting", "inventory")),
+    "harness/economy.py", *(f"harness/economy_parts/{m}.py" for m in ("records", "evidence", "reconcile", "accounting", "inventory")),
     "harness/flags.py", "harness/o11y_starter.py", "harness/arch_starter.py",
     "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py",
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
@@ -1031,7 +1031,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                          {p: dep if p.endswith("dep_policy.py") else reports if "/reports" in p else
                           ["tests.test_v2_taxonomy"] if p.endswith("projections/taxonomy.py") else
                           ["tests.test_harness_gap_report"] if p.endswith("harness/gaps.py") else
-                          ["tests.test_harness_economy"] if "/harness/economy" in p else
+                          ["tests.test_harness_economy", "tests.test_harness_economy_evidence"] if "/harness/economy" in p else
                           ["tests.test_feature_flags"] if p.endswith("harness/flags.py") else
                           ["tests.test_o11y_starters"] if p.endswith("harness/o11y_starter.py") else
                           ["tests.test_python_architecture_rules"] if p.endswith("harness/arch_starter.py") else

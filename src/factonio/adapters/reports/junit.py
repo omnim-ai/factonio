@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import heapq
 import re
-from typing import Any, Callable, NoReturn, Optional
+from typing import Any, NoReturn, Optional
 from xml.parsers import expat
 
 from ...foundation.ports import MAX_REPORT_FINDINGS, ReportCase, ReportParseError, ReportSummary, ReportThreshold
@@ -22,6 +22,11 @@ _STATED: tuple[tuple[str, frozenset[str]], ...] = (
     ("skipped", frozenset({"skipped", "skip", "ignored", "disabled", "pending"})),
     ("not_run", frozenset({"notrun", "not_run", "not run", "suppressed"})),
 )
+_WORST = ("error", "failure", "flaky", "skipped", "not_run")
+# Children by which a runner that retries inside one report records a failure of the same case before its last result.
+RERUNS = frozenset({"flakyFailure", "flakyError", "rerunFailure", "rerunError", "rerun"})
+# The only nesting in which `cases` reads a result row: anything inside output, properties or a case is not one.
+_ROWS: dict[str, tuple[str, ...]] = {"testsuites": ("testsuite",), "testsuite": ("testsuite", "testcase")}
 _RAN = frozenset({"", "run", "completed", "passed", "pass", "success", "successful", "ok"})
 _LINE = re.compile(r"[0-9]+")
 
@@ -39,6 +44,11 @@ def _line(value: Optional[str]) -> Optional[int]:
     return int(value)
 
 
+def _local(name: str) -> str:
+    """The local part of a name expat expanded as ``namespace local`` (or of one without a namespace)."""
+    return name.rpartition(" ")[2]
+
+
 class _Testcase:
     __slots__ = ("attrs", "index", "line", "messages")
 
@@ -50,11 +60,12 @@ class _Testcase:
         return next((tag for tag in OUTCOMES if tag in self.messages), "passed")
 
     def stated_outcome(self) -> str:
-        """`outcome`, or worse when an attribute says the case failed or did not run; ``unknown`` for a status no
-        reader understands."""
-        words = {self.attrs.get(key, "").strip().lower() for key in ("status", "result")}
-        found = {self.outcome(), *(outcome for outcome, known in _STATED if words & known)}
-        worst = next((outcome for outcome, _ in _STATED if outcome in found), None)
+        """`outcome`, or worse when an attribute says the case failed or did not run or the report records an earlier
+        failure of it (``flaky``); ``unknown`` for a status no reader understands."""
+        words = {value.strip().lower() for key, value in self.attrs.items() if _local(key) in ("status", "result")}
+        found = {self.outcome(), *(outcome for outcome, known in _STATED if words & known),
+                 *("flaky" for tag in self.messages if tag in RERUNS)}
+        worst = next((outcome for outcome in _WORST if outcome in found), None)
         return worst or ("passed" if words <= _RAN else "unknown")
 
     def label(self, outcome: str) -> str:
@@ -69,8 +80,7 @@ class _Collector:
     `MAX_REPORT_FINDINGS` earliest in document order survive even when testcases nest, while ``digest`` hashes every
     failed or errored testcase's full identity (outcome, raw classname, name, message, file and line)."""
 
-    def __init__(self, observe: Optional[Callable[[_Testcase], None]] = None) -> None:
-        self.observe = observe
+    def __init__(self) -> None:
         self.stack: list[Optional[_Testcase]] = []
         self.counts = dict.fromkeys(("passed", *OUTCOMES), 0)
         self.started = self.finding_count = 0
@@ -95,8 +105,6 @@ class _Collector:
             return
         outcome = case.outcome()
         self.counts[outcome] += 1
-        if self.observe is not None:
-            self.observe(case)
         if outcome in OUTCOMES[:2]:
             self.finding_count += 1
             self.digest.add(outcome, case.attrs.get("classname"), case.attrs.get("name"), case.messages.get(outcome),
@@ -113,25 +121,53 @@ class _Collector:
         return findings
 
 
-def _collect(data: bytes, max_bytes: int, observe: Optional[Callable[[_Testcase], None]] = None) -> _Collector:
+class _CaseReader:
+    """expat element handlers for `JunitReportParser.cases`: a row is a testcase directly in a suite of the root's own
+    namespace. A child that takes a pass away counts under any prefix or namespace."""
+
+    def __init__(self) -> None:
+        self.path: list[str] = []  # the role of each open element, "" for one that holds no rows
+        self.space = ""
+        self.rows: list[_Testcase] = []
+
+    def start(self, name: str, attrs: dict[str, str]) -> None:
+        space, _, local = name.rpartition(" ")
+        if not self.path:
+            if local not in ROOTS:
+                raise ReportParseError(f"junit report root must be one of {', '.join(ROOTS)}")
+            self.space = space
+            self.path.append(local)
+            return
+        parent = self.path[-1]
+        if parent == "testcase" and (local in OUTCOMES or local in RERUNS):
+            self.rows[-1].messages.setdefault(local, attrs.get("message"))
+        self.path.append(local if space == self.space and local in _ROWS.get(parent, ()) else "")
+        if self.path[-1] == "testcase":
+            self.rows.append(_Testcase(len(self.rows) + 1, attrs))
+
+    def end(self, _name: str) -> None:
+        self.path.pop()
+
+
+def _walk(data: bytes, max_bytes: int, handlers: _Collector | _CaseReader, separator: Optional[str] = None) -> None:
+    """Feed ``data`` to ``handlers``; names are expanded by namespace only with a ``separator``."""
     if not isinstance(data, bytes):
         raise ReportParseError("junit report must be bytes")
     if len(data) > max_bytes:
         raise ReportParseError(f"junit report exceeds {max_bytes} bytes")
-    collector, parser = _Collector(observe), expat.ParserCreate()
+    parser = expat.ParserCreate(namespace_separator=separator)
     parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
     parser.StartDoctypeDeclHandler = _reject_dtd
     parser.EntityDeclHandler = _reject_dtd
     parser.ExternalEntityRefHandler = _reject_dtd
-    parser.StartElementHandler = collector.start
-    parser.EndElementHandler = collector.end
+    parser.StartElementHandler = handlers.start
+    parser.EndElementHandler = handlers.end
     try:
         parser.Parse(data, True)
     except ReportParseError:
         raise
     except (expat.ExpatError, LookupError, ValueError) as exc:  # malformed XML, unknown or multi-byte encoding
         raise ReportParseError(f"junit report is not valid XML: {type(exc).__name__}") from None
-    return collector
 
 
 class JunitReportParser:
@@ -150,7 +186,8 @@ class JunitReportParser:
     )
 
     def parse(self, data: bytes) -> ReportSummary:
-        collector = _collect(data, self.max_bytes)
+        collector = _Collector()
+        _walk(data, self.max_bytes, collector)
         counts = collector.counts
         metrics: dict[str, Optional[float]] = {
             "tests": sum(counts.values()), "passed": counts["passed"], "failures": counts["failure"],
@@ -159,8 +196,7 @@ class JunitReportParser:
         return collector.findings().summary(self.id, metrics)
 
     def cases(self, data: bytes) -> tuple[ReportCase, ...]:
-        """Every testcase in document order (`ports.CaseReportParser`), names raw and never joined for display."""
-        found: list[tuple[int, ReportCase]] = []
-        _collect(data, self.max_bytes, lambda case: found.append(
-            (case.index, (case.attrs.get("classname"), case.attrs.get("name"), case.stated_outcome()))))
-        return tuple(row for _, row in sorted(found, key=lambda item: item[0]))
+        """Every result row in document order (`ports.CaseReportParser`), names raw and never joined for display."""
+        reader = _CaseReader()
+        _walk(data, self.max_bytes, reader, " ")
+        return tuple((case.attrs.get("classname"), case.attrs.get("name"), case.stated_outcome()) for case in reader.rows)

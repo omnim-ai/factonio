@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
-from .evidence import Attempt, attempt_order, job_facts, judge, matches
-from .records import Interval, Job, Obligation, canonical, milliseconds, public_name, shown_ms
+from .evidence import Attempt, attempt_order, judge, matches
+from .records import WAIT_KEYS, Instant, Interval, Job, Obligation, canonical, milliseconds, public_name, shown_ms
 
 Names = Mapping[str, Sequence[Obligation]]  # the readable obligations of each (scope, job, shard, target)
 
@@ -63,20 +63,17 @@ def job_label(attempt: Attempt, job: Job, names: Names) -> str:
     return "+".join(sorted(known)) or f"job#{attempt.jobs.index(job) + 1}"
 
 
-def _marks(attempt: Attempt, job: Job, span: Interval) -> frozenset[str]:
-    """A rerun lists the jobs it carries over under new ids with their first interval; both forms are one charge."""
-    facts = [job.identity[1:], span]
-    keys = [canonical(["uid", job.uid, *facts])] if job.uid is not None else []
-    if attempt.execution.run is not None:
-        keys.append(canonical(["run", attempt.execution.run[0], *facts]))
-    return frozenset(keys or [canonical([attempt.order, *facts])])
+def _marks(attempt: Attempt, job: Job) -> frozenset[str]:
+    """Every form in which this one physical job is listed: all of them are one charge."""
+    return job.marks or frozenset([canonical(["job", job.uid] if job.uid is not None else [attempt.order, job.identity])])
 
 
 def _inside(job: Job, span: Optional[Interval], runner: Optional[str]) -> bool:
-    """Is ``job`` covered by an allocation of ``runner`` over ``span``? Only then is its own time already charged."""
+    """Is ``job`` covered by an allocation of ``runner`` over ``span``? Only then is its own time already charged; a
+    single known end of it outside is enough to say no."""
     if span is None or not job.allocated or job.bad_time or job.runner not in (None, runner):
         return False
-    return job.span is None or (job.span.utc == span.utc and span.start <= job.span.start and job.span.end <= span.end)
+    return all(p.ms is None or (p.utc == span.utc and span.start <= p.ms <= span.end) for p in (job.start, job.end))
 
 
 def included(attempt: Attempt, job: Job) -> bool:
@@ -99,17 +96,16 @@ def _job_charge(attempt: Attempt, job: Job, names: Names) -> tuple[Optional[_Cha
         return None, included(attempt, job)
     if job.span is None or not job.allocated or job.bad_time:
         return None, False
-    return _Charge(job.span, job.runner, _marks(attempt, job, job.span), job.uid, job_label(attempt, job, names),
+    return _Charge(job.span, job.runner, _marks(attempt, job), job.uid, job_label(attempt, job, names),
                    attempt), True
 
 
 def _charges(attempt: Attempt, names: Names) -> tuple[list[_Charge], bool]:
     """The runner allocations of one attempt: its one runner when it names one (its jobs are then child spans)."""
     if attempt.runner is not None:
-        disputed = "invalid_measurement" in attempt.notes
-        if attempt.span is None or disputed or not all(_inside(j, attempt.span, attempt.runner) for j in attempt.jobs):
+        if attempt.span is None or attempt.bad_time or not all(_inside(j, attempt.span, attempt.runner) for j in attempt.jobs):
             return [], False
-        mark = frozenset([canonical(["attempt", attempt.execution, attempt.span])])
+        mark = frozenset([canonical(["attempt", attempt.order, attempt.span])])
         return [_Charge(attempt.span, attempt.runner, mark, None, "session", attempt)], True
     rows = [_job_charge(attempt, job, names) for job in attempt.jobs]
     known = bool(rows) and not attempt.partial and "allocation_unresolved" not in attempt.notes
@@ -159,18 +155,28 @@ def _final(attempt: Attempt) -> tuple[Optional[float], Optional[bool]]:
     known = not attempt.partial and all(job.end.ms is not None or (job.status in _FREE and not job.end.bad)
                                         for job in attempt.jobs)
     if attempt.completed.ms is not None:
-        late = any(utc != attempt.completed.utc or end > attempt.completed.ms for end, utc in ends)
+        known_times = (p for job in attempt.jobs for p in (job.start, job.end) if p.ms is not None)
+        late = any(p.utc != attempt.completed.utc or (p.ms or 0) > attempt.completed.ms for p in known_times)
         return (None, None) if late else (attempt.completed.ms, attempt.completed.utc)
     if attempt.completed.bad or not ends or not known or len({utc for _, utc in ends}) > 1:
         return None, None
     return max(ends)
 
 
-def _unexplained(attempt: Attempt, job: Job, start: float) -> bool:
+def _before(start: Instant, end: Instant, trigger: Instant) -> bool:
+    """Is this work shown to have begun before ``trigger``, or on another timeline? Work of unknown start that was over
+    by then had begun."""
+    known = [p for p in (start, end) if p.ms is not None]
+    if any(p.utc != trigger.utc for p in known):
+        return True
+    moment = trigger.ms or 0
+    return any((p.ms or 0) < moment for p in known) or (start.ms is None and end.ms == moment)
+
+
+def _unexplained(attempt: Attempt, job: Job) -> bool:
     """Work before the trigger, unless this run is shown to have carried the whole job over from an earlier attempt."""
-    if job.end.ms is None or (job.end.ms > start if job.span is None else job.span.start >= start):
-        return False
-    return job.span is None or job.end.ms > start or job_facts(job) not in attempt.carried
+    whole = job.end.ms is not None and job.end.utc == attempt.triggered.utc and job.end.ms <= (attempt.triggered.ms or 0)
+    return _before(job.start, job.end, attempt.triggered) and not (job.earlier and whole)
 
 
 def window(attempt: Attempt) -> Optional[_Window]:
@@ -179,8 +185,10 @@ def window(attempt: Attempt) -> Optional[_Window]:
     start = attempt.triggered
     if start.ms is None or end is None or utc is None or start.utc != utc or start.ms > end:
         return None
-    if any(_unexplained(attempt, job, start.ms) for job in attempt.jobs):
+    if _before(attempt.start, attempt.end, start) or any(_unexplained(attempt, job) for job in attempt.jobs):
         return None
+    if start.ms == end and all(p.ms is None for p in (attempt.start, *(job.start for job in attempt.jobs))):
+        return None  # no work is known to have begun, so nothing shows that it took no time
     return _Window(start.ms, end, utc)
 
 
@@ -194,7 +202,10 @@ def _covered(windows: Sequence[_Window]) -> float:
 
 def _elapsed(attempts: Sequence[Attempt], whole: bool) -> tuple[Optional[float], Optional[str]]:
     """Feedback time: trigger to final result over ``whole`` deliveries (delays between attempts included), else the
-    time some run of the representative plan was pending (nothing between its scopes is suite time)."""
+    time some run of the representative plan was pending (nothing between its scopes is suite time). A run that only
+    lists part of the plan again was never triggered for the whole of it."""
+    if not whole and any(job.earlier and job.status not in _FREE for a in attempts for job in a.jobs):
+        return None, "partial_rerun"
     found = [window(a) for a in attempts]
     known = [w for w in found if w is not None]
     if len(known) != len(found) or not known:
@@ -290,9 +301,9 @@ def public_contributors(view: str, side: str, cost: Cost) -> list[dict[str, Any]
 
 def public_waits(job: Job) -> dict[str, Any]:
     """The explanatory breakdown of one job, and the batch a v5 receipt names."""
-    return {**{key: shown_ms(value) for key, value in job.waits.items()},
-            **({} if job.batch is None else {"batch": job.batch})}
+    return {key: shown_ms(job.detail[key]) for key in (*WAIT_KEYS, "batch") if job.detail.get(key) is not None}
 
 
 def public_receipt(attempt: Attempt, position: int) -> str:
-    return public_name(attempt.execution.receipt) or f"receipt#{position}"
+    shown = (public_name(receipt) for receipt in sorted(attempt.execution.receipts))
+    return next((name for name in shown if name is not None), None) or f"receipt#{position}"

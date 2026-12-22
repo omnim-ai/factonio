@@ -632,6 +632,16 @@ def parse_iso(value: str) -> datetime:
         raise ValueError(f"timestamp {value!r} is out of range in UTC") from None
 
 
+def iso_epoch_ms_or_none(value: Any) -> Optional[float]:
+    """An ISO-8601 timestamp as epoch milliseconds, ``None`` for anything that is not a representable one."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return parse_iso(value).timestamp() * 1000
+    except (ValueError, OverflowError):
+        return None
+
+
 def timeout_or_none(value: Any) -> Optional[int]:
     """A positive integer timeout in seconds, else ``None`` (booleans and floats are rejected, not coerced)."""
     return value if type(value) is int and value > 0 else None

@@ -17,7 +17,6 @@ MAX_SHARDS = 64
 _EVENT_SCOPES = {"pull_request": "pr", "pull_request_target": "pr", "merge_group": "pr", "push": "push",
                  "release": "release"}
 _EVENT_RE = re.compile(r"[a-z][a-z_]{0,39}")
-_JOB_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:()/+ -]{0,79}")
 _FILTERS = ("paths", "paths-ignore", "branches", "branches-ignore", "tags", "tags-ignore", "types")
 _GITLAB_WORK = ("script", "run", "trigger", "extends")
 _GITLAB_CONDITIONS = ("rules", "only", "except", "when", "extends")
@@ -47,13 +46,6 @@ def gap(code: str, obligation: Optional[str] = None) -> dict[str, Any]:
             "message": f"{obligation}: {_TEXT[code]}." if obligation else f"{_TEXT[code]}."}
 
 
-def _job_name(value: Any) -> Optional[str]:
-    """A checked-in job key as is when it reads as a plain name (GitLab keys may hold spaces)."""
-    if not isinstance(value, str) or _JOB_NAME_RE.fullmatch(value) is None:
-        return None
-    return value if public_name(re.sub(r"[ ()/]", "-", value)) is not None else None
-
-
 def _alias(kind: str, value: Any) -> str:
     """A stable opaque name for text that is not shown: the same text keeps it wherever it is listed."""
     return f"{kind}-{hashlib.sha256(canonical(value).encode('utf-8')).hexdigest()[:12]}"
@@ -68,7 +60,7 @@ def harness_inventory(hooks: Iterable[Any]) -> Discovery:
     """One handoff command per declared Harness hook; an optional hook is the owner's own exemption."""
     rows, gaps = [], []
     for hook in (h for h in hooks if isinstance(h, Mapping)):
-        name = _job_name(hook.get("name"))
+        name = public_name(hook.get("name"))
         row_id = f"harness:{name or _alias('hook', hook.get('name'))}"
         rows.append(_row(row_id, "harness", name or WITHHELD, trigger="mechanical_verification", scope="handoff",
                          required=hook.get("optional") is not True, level="command"))
@@ -112,12 +104,13 @@ def _axis(value: Any) -> Optional[list[str]]:
 
 
 def _matrix(matrix: Any) -> Optional[list[Optional[str]]]:
-    """Every static ``axis=value`` combination, ``[None]`` without a matrix, ``None`` when not statically bounded."""
+    """Every static ``axis=value`` combination, axes by name so their order in the file never renames a shard;
+    ``[None]`` without a matrix, ``None`` when not statically bounded."""
     if matrix is None:
         return [None]
     if not isinstance(matrix, Mapping) or not matrix or "include" in matrix or "exclude" in matrix:
         return None
-    axes = [(public_name(key), _axis(values)) for key, values in matrix.items()]
+    axes = [(public_name(key), _axis(values)) for key, values in sorted(matrix.items(), key=lambda axis: str(axis[0]))]
     size = 1
     for name, values in axes:
         if name is None or values is None:
@@ -164,7 +157,7 @@ def github_inventory(workflow: str, doc: Optional[Mapping[Any, Any]]) -> Discove
     for (key, job), (event, filtered) in itertools.product(jobs.items(), events):
         if not isinstance(job, Mapping):
             continue
-        name = _job_name(key)
+        name = public_name(key)
         strategy = job.get("strategy")
         shards = _matrix(strategy.get("matrix") if isinstance(strategy, Mapping) else strategy)
         scope = _EVENT_SCOPES.get(event or "")
@@ -189,13 +182,13 @@ def gitlab_inventory(doc: Optional[Mapping[Any, Any]]) -> Discovery:
     for key, job in doc.items():
         if not isinstance(job, Mapping) or str(key).startswith(".") or not any(k in job for k in _GITLAB_WORK):
             continue
-        name, shards = _job_name(key), _parallel(job.get("parallel"))
+        name, shards = public_name(key), _parallel(job.get("parallel"))
         advisory = job.get("allow_failure") is True
         checks = ((any(k in job for k in _GITLAB_CONDITIONS), "condition_unresolved"),
                   (shards is None, "matrix_unresolved"), ("trigger" in job, "reusable_workflow"),
                   (not advisory, "required_unknown"), (name is None, "name_withheld"))
         codes = ["scope_unresolved", *(code for bad, code in checks if bad)]
-        stage = None if job.get("stage") is None else _job_name(job["stage"]) or WITHHELD
+        stage = None if job.get("stage") is None else public_name(job["stage"]) or WITHHELD
         _emit_shards(out, shards, codes, source="gitlab", alias=name or _alias("job", key), event="pipeline",
                      job=name or WITHHELD, workflow="gitlab", stage=stage, required=False if advisory else None)
     return out

@@ -9,11 +9,13 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from typing import Any, Iterable, Mapping, NamedTuple, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional, TypeVar
 
 from ...foundation.ports import CaseReportParser, ReportParseError, is_finite_number
 from ...foundation.registries import REPORT_PARSER_REGISTRY
-from ...foundation.vocabulary import SENSITIVE_TEXT_RE, contains_holdout_reference, parse_iso
+from ...foundation.vocabulary import SENSITIVE_TEXT_RE, contains_holdout_reference, iso_epoch_ms_or_none
+
+T = TypeVar("T")
 
 SCHEMA_VERSION = 1
 SIDES: tuple[str, ...] = ("baseline", "proposed")
@@ -46,6 +48,8 @@ _CASE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 MAX_NAME = 120
 # An identity value that was supplied but is unusable: it equals no usable one and is never read as absent.
 INVALID = "\0"
+# A case that passed only after a failure recorded inside the same report.
+FLAKY = "flaky"
 _SHARD_RE = re.compile(r"[0-9]{1,4}/[0-9]{1,4}")
 _PRIVATE_WORD_RE = re.compile(r"scenario|fixture|secret|passw|credential", re.IGNORECASE)
 
@@ -64,8 +68,15 @@ def canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
+def one(values: Iterable[Optional[T]]) -> tuple[Optional[T], bool]:
+    """``(the only known value, conflict)`` of a field several records state. A conflict yields no value, so every
+    record of one thing is merged in a single step: a value already withdrawn would read as one never stated."""
+    known = {canonical(v): v for v in values if v is not None}
+    return (next(iter(known.values())), False) if len(known) == 1 else (None, len(known) > 1)
+
+
 def order_free(value: Any) -> Any:
-    """``value`` with every list in one stable order, for inputs whose list order carries no meaning."""
+    """``value`` with every list in one stable order: a tie-break between records, never an equality of policies."""
     if isinstance(value, Mapping):
         return {str(key): order_free(item) for key, item in value.items()}
     return sorted((order_free(item) for item in value), key=canonical) if isinstance(value, list) else value
@@ -122,11 +133,7 @@ class Instant(NamedTuple):
     bad: bool = False
 
 
-def _iso_ms(value: Any) -> Optional[float]:
-    try:
-        return milliseconds(parse_iso(value).timestamp() * 1000) if isinstance(value, str) else None
-    except (ValueError, OverflowError):
-        return None
+DISPUTED = Instant(None, False, True)
 
 
 def instant(raw: Mapping[str, Any], ms_key: str, iso_key: str) -> Instant:
@@ -135,8 +142,8 @@ def instant(raw: Mapping[str, Any], ms_key: str, iso_key: str) -> Instant:
     if not given:
         return Instant(None)
     utc = given[0] == iso_key
-    value = _iso_ms(raw[iso_key]) if utc else milliseconds(raw[ms_key])
-    return Instant(None, utc, True) if len(given) > 1 or value is None else Instant(value, utc)
+    value = milliseconds(iso_epoch_ms_or_none(raw[iso_key]) if utc else raw[ms_key])
+    return Instant(None, utc, True) if len(given) > 1 or value is None else Instant(float(value), utc)
 
 
 class Interval(NamedTuple):
@@ -145,21 +152,19 @@ class Interval(NamedTuple):
     utc: bool
 
 
-def interval(raw: Mapping[str, Any]) -> tuple[Optional[Interval], bool]:
-    """``(interval, bad)`` of a job or attempt: both ends on one timeline and in order, or no interval."""
-    start, end = instant(raw, "start_ms", "started_at"), instant(raw, "end_ms", "completed_at")
-    if start.ms is None or end.ms is None:
-        return None, start.bad or end.bad
-    if start.utc != end.utc or end.ms < start.ms:
-        return None, True
-    return Interval(start.ms, end.ms, start.utc), False
+def ends_of(raw: Mapping[str, Any]) -> tuple[Instant, Instant]:
+    """The start and end a job or attempt states, each known without the other."""
+    return instant(raw, "start_ms", "started_at"), instant(raw, "end_ms", "completed_at")
 
 
-def completion(raw: Mapping[str, Any], span: Optional[Interval]) -> Instant:
-    """When a job ended, known even without its start; an end its own start contradicts is not."""
-    end, start = instant(raw, "end_ms", "completed_at"), instant(raw, "start_ms", "started_at")
-    disputed = span is None and start.ms is not None and end.ms is not None
-    return Instant(None, False, True) if disputed else end
+def ordered(start: Instant, end: Instant) -> tuple[Instant, Instant]:
+    """Both ends of one interval as given, or both disputed when they contradict each other."""
+    apart = start.ms is not None and end.ms is not None and (start.utc != end.utc or end.ms < start.ms)
+    return (DISPUTED, DISPUTED) if apart else (start, end)
+
+
+def span_of(start: Instant, end: Instant) -> Optional[Interval]:
+    return None if start.ms is None or end.ms is None else Interval(start.ms, end.ms, start.utc)
 
 
 def _word_status(value: Any) -> str:
@@ -178,12 +183,15 @@ _OUTCOME_READERS = {"outcome": _word_status, "conclusion": _word_status, "ok": _
 
 
 def status_of(raw: Mapping[str, Any]) -> tuple[str, Optional[str]]:
-    """``(status, reason)`` from every outcome field present; fields that disagree prove nothing."""
+    """``(status, reason)`` from every outcome field present; fields that disagree prove nothing, and one that is not
+    understood is kept apart from none at all."""
     found = {read(raw[key]) for key, read in _OUTCOME_READERS.items() if raw.get(key) is not None}
     if len(found) > 1:
         return "unknown", "conflicting_evidence"
-    status = next(iter(found), "unknown")
-    return status, "result_not_reported" if status == "unknown" else None
+    if not found:
+        return "unknown", "result_not_reported"
+    status = next(iter(found))
+    return status, "result_unrecognized" if status == "unknown" else None
 
 
 CaseKey = tuple[str, str]
@@ -193,7 +201,9 @@ Identity = tuple[Optional[str], ...]
 
 @dataclasses.dataclass(frozen=True)
 class Job:
-    """One observed job. ``allocated`` is False when the runner, parent or id it names is unusable or disputed."""
+    """One observed job. ``allocated`` is False when the runner, parent or id it names is unusable or disputed.
+    ``detail`` explains its time and never adds to it; ``None`` there marks one that is not shown. ``earlier`` are
+    the run attempts that already listed this job, so this one did not run it; ``unbound`` when any of them proves nothing."""
 
     identity: Identity
     uid: Optional[str]
@@ -201,16 +211,25 @@ class Job:
     runner: Optional[str]
     status: str
     reason: Optional[str]
-    span: Optional[Interval]
+    start: Instant
     end: Instant
-    bad_time: bool
     allocated: bool
     cases: Optional[CaseResults]
     quarantined: frozenset[CaseKey]
     case_reason: Optional[str]
-    waits: Mapping[str, float]
-    batch: Optional[int]
+    detail: Mapping[str, Optional[float]]
     notes: tuple[str, ...] = ()
+    earlier: tuple[int, ...] = ()
+    unbound: bool = False
+    marks: frozenset[str] = frozenset()  # every id this physical job is listed under
+
+    @property
+    def span(self) -> Optional[Interval]:
+        return span_of(self.start, self.end)
+
+    @property
+    def bad_time(self) -> bool:
+        return self.start.bad or self.end.bad
 
 
 def case_key(raw: Any) -> Optional[CaseKey]:
@@ -243,42 +262,51 @@ def _read_cases(raw: Mapping[str, Any]) -> tuple[Optional[CaseResults], Optional
     for classname, name, outcome in rows:
         if name is not None:
             key = (classname or "", name)
-            found[key] = (*found.get(key, ()), _word_status(outcome))
+            found[key] = (*found.get(key, ()), FLAKY if outcome == FLAKY else _word_status(outcome))
     return found, None
 
 
 def _seconds(value: Any) -> Optional[float]:
     ms = milliseconds(value)
-    return None if ms is None else milliseconds(ms * 1000)
+    return None if ms is None else milliseconds(ms * 1000.0)
 
 
-def _waits(raw: Mapping[str, Any], span: Optional[Interval]) -> dict[str, float]:
-    """Known explanatory durations: never added to a total. The v5 receipt fields are read when present."""
+def _detail(raw: Mapping[str, Any], start: Instant) -> dict[str, Optional[float]]:
+    """Known explanatory durations and the batch, never added to a total; ``None`` for one supplied but unusable. The
+    v5 receipt fields are read when present."""
     host = raw.get("host")
-    aliases = {"slot_wait_ms": _seconds(raw.get("resource_wait_s")), "execution_ms": _seconds(raw.get("duration_s")),
-               "lock_wait_ms": _seconds(host.get("lock_wait_s")) if isinstance(host, Mapping) else None}
+    aliases = {"slot_wait_ms": raw.get("resource_wait_s"), "execution_ms": raw.get("duration_s"),
+               "lock_wait_ms": host.get("lock_wait_s") if isinstance(host, Mapping) else None}
+    found = {key: _seconds(value) for key, value in aliases.items() if value is not None}
     queued = instant(raw, "queued_ms", "created_at")
-    if span is not None and queued.ms is not None and queued.utc == span.utc and queued.ms <= span.start:
-        aliases["queue_ms"] = span.start - queued.ms
-    found = {key: milliseconds(raw[key]) if raw.get(key) is not None else aliases.get(key) for key in WAIT_KEYS}
-    return {key: value for key, value in found.items() if value is not None}
-
-
-def read_job(raw: Mapping[str, Any], workflow: Optional[str]) -> Job:
-    status, reason = status_of(raw)
-    span, bad = interval(raw)
-    cases, case_reason = _read_cases(raw)
+    if start.ms is not None and queued.ms is not None and queued.utc == start.utc and queued.ms <= start.ms:
+        found["queue_ms"] = start.ms - queued.ms
+    found.update({key: milliseconds(raw[key]) for key in WAIT_KEYS if raw.get(key) is not None})
     batch = raw.get("batch")
-    named, name, shard, target = (identifier(raw.get(key)) for key in ("workflow", "name", "shard", "target"))
+    if batch is not None:
+        found["batch"] = batch if type(batch) is int and batch > 0 else None
+    return found
+
+
+def read_job(raw: Mapping[str, Any]) -> Job:
+    """One job record as stated: `reconcile` settles it with every other record of the same job."""
+    status, reason = status_of(raw)
+    start, end = ends_of(raw)
+    cases, case_reason = _read_cases(raw)
+    identity = tuple(identifier(raw.get(key)) for key in ("workflow", "name", "shard", "target"))
     uid, parent, runner = (identifier(raw.get(key)) for key in ("id", "parent", "runner_id"))
     quarantined, unreadable = _quarantined(raw)
-    return Job((named or workflow, name, shard, target), usable(uid), usable(parent), usable(runner), status, reason,
-               span, completion(raw, span), bad, INVALID not in (uid, parent, runner), cases, quarantined, case_reason,
-               _waits(raw, span), batch if type(batch) is int and batch > 0 else None,
-               ("quarantine_unreadable",) if unreadable else ())
+    detail = _detail(raw, start)
+    checks = ((unreadable, "quarantine_unreadable"), (None in detail.values(), "detail_unreadable"))
+    return Job(identity, usable(uid), usable(parent), usable(runner), status, reason, start, end,
+               INVALID not in (uid, parent, runner), cases, quarantined, case_reason, detail,
+               tuple(note for found, note in checks if found))
 
 
 RECEIPT_ROWS: tuple[str, ...] = ("required_hooks", "hook_results", "optional_hook_results")
+# What a hook row may state besides its name: every outcome field, its binding context and its explanatory times.
+_HOOK_FACTS = (*_OUTCOME_READERS, "head_sha", "base_sha", "policy_version", "runner_profile", "inputs", "workflow",
+               "trigger", "repository", "repo", "change", "pr_number", "duration_s", "resource_wait_s", "host", "batch")
 
 
 def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -287,8 +315,7 @@ def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
         value = receipt.get(key)
         return value if isinstance(value, list) else []
 
-    timing = ("duration_s", "resource_wait_s", "host", "batch")
-    jobs = [{"name": r.get("name"), "ok": r.get("ok"), **{k: r[k] for k in timing if k in r}}
+    jobs = [{"name": r.get("name"), **{k: r[k] for k in _HOOK_FACTS if k in r}}
             for r in (*rows("hook_results"), *rows("optional_hook_results")) if isinstance(r, Mapping)]
     jobs += [{"name": name, "outcome": "not_run"} for name in rows("not_run_hooks")]
     seen = {canonical(job["name"]) for job in jobs}
@@ -304,7 +331,11 @@ class Case:
 
 @dataclasses.dataclass(frozen=True)
 class Obligation:
+    """One owed or optional check. ``origin`` is the declared id: what a head newly asks under a prior id is a row of
+    its own with that same origin."""
+
     raw_id: str
+    origin: str
     label: str
     source: Optional[str]
     trigger: Optional[str]
@@ -366,7 +397,7 @@ def read_obligation(raw: Mapping[str, Any], label: str, change: Optional[str] = 
     required, trigger = raw.get("required"), identifier(raw.get("trigger"))
     stage = raw.get("stage", raw.get("scope"))
     identity = tuple(identifier(raw.get(key)) for key in IDENTITY_KEYS)
-    return Obligation(raw["id"], label, _member(raw.get("source"), SOURCES), trigger,
+    return Obligation(raw["id"], raw["id"], label, _member(raw.get("source"), SOURCES), trigger,
                       read_scope(stage) or text_or_none(stage), scope,
                       required if isinstance(required, bool) else None, level, identity, cases or (),
                       _problem(scope, trigger, identity, level, cases), raw.get("condition") == "unresolved", change)
@@ -380,9 +411,27 @@ def usable_rows(rows: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
     return found
 
 
+def _newly_owed(prior: Obligation, head: Obligation) -> Optional[Obligation]:
+    """What the head asks for under a prior id beyond the prior row: its new cases, or all of it when it names other
+    work or cannot be read. ``None`` when nothing is added; what it drops stays owed by the prior row."""
+    def work(ob: Obligation) -> tuple[Any, ...]:
+        return ob.scope, ob.trigger, ob.identity, ob.owed, ob.problem
+
+    known = {case.key for case in prior.cases}
+    cases = tuple(case for case in head.cases if case.key not in known) if work(prior) == work(head) else head.cases
+    if not head.owed or (work(prior) == work(head) and not cases):
+        return None
+    return dataclasses.replace(head, raw_id=f"{prior.raw_id}\0added", label=f"{prior.label}:added", cases=cases,
+                               change="added")
+
+
 def read_obligations(prior: Mapping[str, Mapping[str, Any]],
                      head: Mapping[str, Mapping[str, Any]]) -> list[Obligation]:
-    """Every prior obligation plus the ones only ``head`` declares (``added``), in id order."""
-    merged = {**head, **prior}
-    return [read_obligation(merged[key], public_name(key) or f"obligation#{i}", None if key in prior else "added")
-            for i, key in enumerate(sorted(merged), 1)]
+    """Every prior obligation plus what only ``head`` asks for (``added``), in id order."""
+    merged, out = {**head, **prior}, []
+    for index, key in enumerate(sorted(merged), 1):
+        label = public_name(key) or f"obligation#{index}"
+        out.append(read_obligation(merged[key], label, None if key in prior else "added"))
+        added = _newly_owed(out[-1], read_obligation(head[key], label)) if key in prior and key in head else None
+        out += [] if added is None else [added]
+    return out

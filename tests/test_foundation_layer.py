@@ -1173,6 +1173,12 @@ class TestNamedRowId(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^non-finite number$"):
                 finite_json_float(text)
 
+    def test_a_timestamp_is_epoch_ms_or_nothing(self):
+        from factonio.foundation.vocabulary import iso_epoch_ms_or_none
+
+        self.assertEqual([iso_epoch_ms_or_none(t) for t in ("1970-01-01T00:00:01.5Z", "1970-01-01T01:00:00+01:00")], [1500.0, 0.0])
+        self.assertEqual([iso_epoch_ms_or_none(t) for t in ("soon", "", None, 5, "0001-01-01T00:00:00+14:00")], [None] * 5)
+
     def test_a_written_row_takes_the_named_id_and_a_malformed_id_writes_nothing(self):
         from factonio import trail
 

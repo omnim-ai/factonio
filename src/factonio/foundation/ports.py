@@ -851,7 +851,7 @@ ReportCase = tuple[Optional[str], Optional[str], str]  # raw, untrusted classnam
 
 @runtime_checkable
 class CaseReportParser(Protocol):
-    """A `ReportParser` that also lists every case, in document order, under the same bounds and rejections."""
+    """A `ReportParser` that also lists every result row, in document order, under the same bounds and rejections."""
 
     def cases(self, data: bytes) -> tuple[ReportCase, ...]: ...
 

@@ -294,6 +294,7 @@ class TestProtection(unittest.TestCase):
             local = {"attempt": 1, "scope": "local", "trigger": "manual", "receipt_id": "r-1", "context": "side", "triggered_ms": 0,
                      "jobs": [{"name": "lint", "ok": True, "start_ms": 0, "end_ms": 700}]}
             doc["proposed"]["attempts"] = [local, {**copy.deepcopy(local), "scope": "pr"}]
+            doc["proposed"]["coverage"] = {"local": "complete", "ci": "none"}
         found = report(change=change)
         attempts = [a for a in found["attempts"] if a["side"] == "proposed"]
         self.assertEqual([(a["scope"], a["references"], a["runner_ms"]) for a in attempts], [("handoff", 2, 700)])
@@ -557,7 +558,8 @@ class TestCoalescing(unittest.TestCase):
         self.assertEqual(found["delivery"]["runner_ms"]["proposed"], 13000)
         self.assertEqual(found["delivery"]["elapsed_ms"]["proposed"], 8000)
         self.assertEqual(found["recurring"]["runner_ms"]["proposed"], 7000)
-        self.assertEqual(found["recurring"]["elapsed_ms"]["proposed"], 1000)
+        self.assertIsNone(found["recurring"]["elapsed_ms"]["proposed"])  # 1000 ms was the lint rerun, not the plan
+        self.assertEqual(found["recurring"]["elapsed_ms"]["reason_codes"], ["proposed_partial_rerun"])
 
 
 class TestAccounting(unittest.TestCase):
@@ -620,6 +622,7 @@ class TestAccounting(unittest.TestCase):
                                       "host": {"lock_wait_s": 1}}],
                     "optional_hook_results": [{"name": "extra", "ok": False, "duration_s": 9}, 5],
                     "not_run_hooks": ["late"]}}]
+            doc["proposed"]["coverage"] = {"local": "complete", "ci": "none"}
         found = report(change=change)
         self.assertEqual((found["delivery"]["runner_ms"]["proposed"], found["delivery"]["elapsed_ms"]["proposed"]),
                          (4000, 4100))
@@ -736,6 +739,7 @@ class TestAccounting(unittest.TestCase):
                              jobs=[{"id": f"{name}-l", "name": "lint", "ok": True, "start_ms": 20000, "end_ms": 21000}])
                 side["attempts"][0]["jobs"].pop(1)
                 side["attempts"].append(local)
+                side["coverage"]["local"] = "complete"
         found = report(change=change)
         self.assertEqual(metrics(found, "recurring"), (6000, 7000, 1000, 6000, 7000, 1000))
         self.assertEqual(metrics(found, "delivery"), (6000, 7000, 1000, 21000, 21000, 0))
@@ -825,6 +829,7 @@ class TestContradictions(unittest.TestCase):
                     for job in other["jobs"] if name == "baseline" or apart else []:
                         job["id"] += "-2"
                     doc[name]["attempts"].append(other)
+                    doc[name]["coverage"]["local"] = "complete"
             found = self.refused(twice, "shared_job")
             self.assertEqual({o["proposed"] for o in found["obligations"]}, {"unknown"})
             apart = report(change=lambda d, twice=twice: twice(d, apart=True))
@@ -1338,7 +1343,8 @@ class TestCaseTraversal(unittest.TestCase):
     def test_cases_keep_structured_names_in_document_order(self) -> None:
         parser = REPORT_PARSER_REGISTRY.get("junit")
         assert isinstance(parser, CaseReportParser)
-        xml = b"<testsuites><testcase name='o'><testcase classname='a.b' name='c'/><error/></testcase><testcase/></testsuites>"
+        xml = (b"<testsuites><testsuite><testcase name='o'><error/></testcase><testsuite><testcase classname='a.b' name='c'/>"
+               b"</testsuite><testcase/></testsuite></testsuites>")
         self.assertEqual(parser.cases(xml), ((None, "o", "error"), ("a.b", "c", "passed"), (None, None, "passed")))
         for bad in (b"<!DOCTYPE x><testsuite/>", b"<x/>", b"<testsuite>", "<testsuite/>"):
             with self.assertRaises(ReportParseError):
@@ -1408,14 +1414,17 @@ class TestInventory(unittest.TestCase):
             self.assertEqual((part.rows, [g["code"] for g in part.gaps]), ([], ["workflow_unreadable"]))
 
     def test_gitlab_jobs(self) -> None:
+        hidden = inventory._alias("job", "unit tests")
         rows, gaps = self.found(inventory.gitlab_inventory({
             "include": "PRIVATE", "stages": ["x"], "default": {"image": "PRIVATE"}, ".hidden": {"script": "PRIVATE"},
             "unit tests": {"script": ["PRIVATE"], "parallel": 2}, "lint": {"script": "PRIVATE", "allow_failure": True},
             "child": {"trigger": "PRIVATE", "rules": []}, "wide": {"script": "x", "parallel": {"matrix": []}}}))
-        self.assertEqual(sorted(rows), ["ci:gitlab:child:pipeline", "ci:gitlab:lint:pipeline",
-                                        "ci:gitlab:unit tests[1/2]:pipeline", "ci:gitlab:unit tests[2/2]:pipeline",
-                                        "ci:gitlab:wide:pipeline"])
-        self.assertEqual(rows["ci:gitlab:unit tests[1/2]:pipeline"]["shard"], "1/2")
+        self.assertEqual(sorted(rows), sorted(["ci:gitlab:child:pipeline", "ci:gitlab:lint:pipeline",
+                                               f"ci:gitlab:{hidden}[1/2]:pipeline", f"ci:gitlab:{hidden}[2/2]:pipeline",
+                                               "ci:gitlab:wide:pipeline"]))
+        free_text = rows[f"ci:gitlab:{hidden}[1/2]:pipeline"]
+        self.assertEqual((free_text["shard"], free_text["job"]), ("1/2", "[withheld]"))
+        self.assertIn("name_withheld", gaps[free_text["id"]])
         self.assertIs(rows["ci:gitlab:lint:pipeline"]["required"], False)
         self.assertEqual(gaps["ci:gitlab:lint:pipeline"], {"scope_unresolved"})
         self.assertEqual(gaps["ci:gitlab:child:pipeline"],
@@ -1470,18 +1479,19 @@ class TestCli(unittest.TestCase):
 
     def test_measure_reads_the_input_again_for_every_sample(self) -> None:
         path = str(EXAMPLES / "normal.json")
-        with mock.patch.object(cli, "read_input", wraps=cli.read_input) as read:
-            code, found = self.run_cli("measure", path, "--samples", "3", "--json")
+        with mock.patch.object(cli, "read_input", wraps=cli.read_input) as read, mock.patch.object(cli, "SAMPLES", 3):
+            code, found = self.run_cli("measure", path, "--json")
         overhead = found["collection_overhead"]
         self.assertEqual((code, read.call_count, overhead["samples"]), (0, 4, 3))
         self.assertGreaterEqual(overhead["max_ms"], overhead["median_ms"])
         self.assertGreater(overhead["median_ms"], 0)
         self.assertEqual(overhead["workload"], {"input_bytes": Path(path).stat().st_size, "obligations": 2, "attempts": 2,
                                                 "jobs": 4})
-        self.assertIn("median", self.run_cli("measure", path, "--samples", "1")[1])
-        for samples in ("0", "1001", "x"):
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-                self.run_cli("measure", path, "--samples", samples)
+        text = self.run_cli("measure", path)[1]
+        self.assertIn("median", text)
+        self.assertIn("over 50 samples", text)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):  # not a public option
+            self.run_cli("measure", path, "--samples", "3")
 
     def checkout(self, files: dict[str, str]) -> Path:
         root = Path(tempfile.mkdtemp())

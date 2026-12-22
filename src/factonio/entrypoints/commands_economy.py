@@ -29,7 +29,7 @@ from .commands_common import add_json_flag
 
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 MAX_WORKFLOWS = 64
-MAX_SAMPLES = 1000
+SAMPLES = 50
 WORKFLOW_DIR = ".github/workflows"
 GITLAB_CI = ".gitlab-ci.yml"
 CHECK_KINDS = ("test", "lint", "build")
@@ -49,6 +49,7 @@ input (schema_version 1, JSON; unknown fields are ignored):
     attempts[]                attempt (in the order they ran), scope, trigger, receipt_id, run_id, run_attempt,
                               triggered_ms or created_at, outcome, cancel_reason, and
                               its own head_sha, base_sha, ... or context: "side" to state it ran in the side's context
+                              (what a job or receipt states itself must agree)
       jobs[]                  name (= obligation job), id (the provider's, unique), shard, outcome | conclusion | ok | exit_code, start_ms/end_ms
                               or started_at/completed_at, junit_xml (the literal XML text), parent, runner_id
       receipt                 an existing Mechanical Verification receipt, as is; it is always handoff evidence
@@ -142,13 +143,13 @@ def _collect(source: str) -> tuple[bytes, dict[str, Any], str]:
     return data, report, _dumps(report)
 
 
-def measure(source: str, samples: int) -> dict[str, Any]:
-    """Observed time of ``samples`` real collections of ``source`` on a monotonic clock; advisory, never a threshold."""
+def measure(source: str) -> dict[str, Any]:
+    """Observed time of `SAMPLES` real collections of ``source`` on a monotonic clock; advisory, never a threshold."""
     if source == "-":
         raise EconomyInputError("measure reads its input again for every sample; name a file")
     data, report, _ = _collect(source)
     times = []
-    for _ in range(samples):
+    for _ in range(SAMPLES):
         started = time.perf_counter_ns()
         _collect(source)
         times.append((time.perf_counter_ns() - started) / 1e6)
@@ -159,7 +160,7 @@ def measure(source: str, samples: int) -> dict[str, Any]:
         "excluded": ["interpreter start", "imports", "running any check", "producing the evidence"],
         "workload": {"input_bytes": len(data), "obligations": len(report["obligations"]),
                      "attempts": len(report["attempts"]), "jobs": len(jobs)},
-        "samples": samples, "median_ms": round(statistics.median(times), 3), "max_ms": round(max(times), 3)}}
+        "samples": SAMPLES, "median_ms": round(statistics.median(times), 3), "max_ms": round(max(times), 3)}}
 
 
 def _dumps(document: Any) -> str:
@@ -186,13 +187,6 @@ def _overhead_lines(measured: dict[str, Any]) -> list[str]:
     return [f"collection overhead: median {row['median_ms']} ms, max {row['max_ms']} ms over {row['samples']} samples"]
 
 
-def _samples(text: str) -> int:
-    value = int(text) if text.isascii() and text.isdigit() else 0
-    if not 1 <= value <= MAX_SAMPLES:
-        raise argparse.ArgumentTypeError(f"must be 1 to {MAX_SAMPLES}")
-    return value
-
-
 def build_economy_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.formatter_class, parser.epilog = argparse.RawDescriptionHelpFormatter, INPUT_HELP
     parser.add_argument("economy_action", choices=("discover", "report", "measure"), metavar="action", help=(
@@ -201,7 +195,6 @@ def build_economy_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     parser.add_argument("source", help="The checkout (discover) or a v1 input file (report also takes - for stdin).")
     parser.add_argument("--command", action="append", default=[], metavar="CMD", dest="checks",
                         help="discover: an existing check to list (repeatable); its text is never shown or run.")
-    parser.add_argument("--samples", type=_samples, default=50, help="measure: timed collections (default 50).")
     add_json_flag(parser)
     return parser
 
@@ -211,7 +204,7 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
         found = discover(args.source, args.checks)
         return found, _discovery_lines(found)
     if args.economy_action == "measure":
-        measured = measure(args.source, args.samples)
+        measured = measure(args.source)
         return measured, _overhead_lines(measured)
     report = evaluate_economy(parse_input(read_input(args.source)))
     return report, _report_lines(report)

@@ -27,7 +27,7 @@ from ..foundation.vocabulary import (
     contains_holdout_reference,
     duration_or_none,
     is_public_hook_name,
-    parse_iso,
+    iso_epoch_ms_or_none,
 )
 from ..metrics.observation import (
     MAX_EPOCH_S,
@@ -349,12 +349,8 @@ def receipt_fact(identity: str, ts_ms: Optional[int], result: Any, receipt: Any)
 
 
 def _ts_ms(value: Any) -> Optional[int]:
-    if not isinstance(value, str):
-        return None
-    try:
-        return int(parse_iso(value).timestamp() * 1000)
-    except (ValueError, OverflowError):
-        return None
+    ms = iso_epoch_ms_or_none(value)
+    return None if ms is None else int(ms)
 
 
 def receipt_row(row: Mapping[str, Any]) -> Optional[tuple[Any, Any, Receipt]]:
