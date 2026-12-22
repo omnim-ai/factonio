@@ -93,7 +93,7 @@ def _shows(value: Any, hidden: Collection[str]) -> bool:
 def _mask_fields(item: Mapping[str, Any], prose: Sequence[str], command: str, hidden: Collection[str]) -> dict[str, Any]:
     """``item`` with each ``hidden`` file name standing alone in a ``prose`` field masked, and a ``command`` naming one
     withheld whole: cutting a name out of a command could leave one that still runs."""
-    names = "|".join(re.escape(n) for n in sorted(hidden, key=len, reverse=True) if re.fullmatch(r"\S+\.\w+", n))
+    names = "|".join(re.escape(n) for n in hidden if re.fullmatch(r"\S+\.\w+", n))
     alone = re.compile(rf"(?<![\w./\\-])(?:{names})(?![\w/\\-]|\.\w)" if names else r"(?!)", re.IGNORECASE)
     out = {k: alone.sub(WITHHELD_NAME, v) if k in prose and isinstance(v, str) else v for k, v in item.items()}
     if isinstance(item.get(command), str) and names_any(item[command], hidden):
