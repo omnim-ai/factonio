@@ -1810,6 +1810,8 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
             units, badge = fx._units(client)
             return cards, badge, [(u["key"], u["badge"]) for u in units]
 
+        # The gate refresh `GET /cards` starts in the background reaches no forge here: its failure must not race the reads.
+        self.enterContext(mock.patch("factonio.repos.kick_gate_refresh_if_due", return_value=None))
         new = "e" * 40
         # Newest head published by a workstream-less row (the older publish superseded): old round stays local.
         with isolated_hermes_home(stores=True) as home:
