@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from ..foundation.store_kanban import current_board
 from ..foundation.vocabulary import DECISION_REQUEST_DECISIONS
-from ..harness.approval import approvals_store_path
+from ..harness.approval import approval_revisions, approvals_store_path
 from ..verification import decision_requests as core
 from . import memo, repos, watermark
 from .decision_obligations import Sources, obligations, unestablished
@@ -51,15 +51,20 @@ def _change_token(*paths: Path) -> str:
 
 
 def _harness_tokens(registry: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
-    """Per slug. The approval store is one file, so an approval change in any Repository also asks for a fresh review
-    of the others' waiting grants: it cannot prove which grant came and went."""
-    approvals = approvals_store_path()
+    """Per slug: its manifest files' change token and its own approval revision, so only a change of this
+    Repository's approval asks for a fresh review of its waiting grant. A store that cannot prove its revisions
+    falls back to its change token."""
+    try:
+        approved = approval_revisions(f"repo:{slug}" for slug in registry)
+    except (OSError, ValueError):
+        approved = {}
+    unproven = "" if approved else "unproven:" + _change_token(approvals_store_path())
     out = {}
     for slug, entry in registry.items():
         raw = entry.get("path")
         root = Path(raw).expanduser() / ".factonio" if isinstance(raw, str) and raw.strip() else None
         files = () if root is None else (root / "harness.json", root / "verify.md")
-        out[slug] = _change_token(*files, approvals)
+        out[slug] = f"{_change_token(*files)};{approved.get(f'repo:{slug}', unproven)}"
     return out
 
 

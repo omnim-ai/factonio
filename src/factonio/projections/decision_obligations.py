@@ -9,7 +9,7 @@ prove no question.
 
 A generation holds the untruncated governing facts plus their non-repeating source revisions (block event, run and
 round ids, completion times, the newest owner event that could reopen the same facts, the Harness files' change
-times), so facts that change and return are a new generation even when no reconciliation ran in between.
+times and the Repository's approval revision), so facts that change and return are a new generation even when no reconciliation ran in between.
 shortcut: a Change closed and reopened on the forge between two snapshots leaves no ordered record, so only an
 observed closure ends its question; use a forge event cursor once one is stored.
 
@@ -50,7 +50,7 @@ class Sources:
 
     board: str
     events: Mapping[tuple[str, str, str], int]  # (decision, lower-case Repository, Change or "") -> newest Trail rowid
-    harness: Mapping[str, str]  # slug -> the change identity of its Harness files and the approval store
+    harness: Mapping[str, str]  # slug -> the change identity of its Harness files and its approval revision
 
 
 NO_SOURCES = Sources("default", {}, {})

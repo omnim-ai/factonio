@@ -34,6 +34,7 @@ from tests._repo_fixtures import _register  # noqa: E402
 from tests import _decision_sources as sources  # noqa: E402
 from tests._decision_sources import PRINCIPAL, confirmation  # noqa: E402
 
+from factonio.harness import approval  # noqa: E402
 from factonio.projections import decision_records as records  # noqa: E402
 from factonio.projections import inbox, memo  # noqa: E402
 from factonio.projections.decision_obligations import obligations  # noqa: E402
@@ -1324,6 +1325,13 @@ class ObligationTests(_RealStores):
             self.assertEqual(self.refused(rid, shown, "defer", "late-key-0001"), "stale_snapshot")
 
 
+def _grant(name: str) -> dict[str, Any]:
+    """A valid stored approval of one command, as `approve_harness` records it (no approval is ever performed here)."""
+    commands = approval.extract_harness_commands({"hooks": [{"name": name, "command": name}]})
+    return {"digest": approval.commands_digest(commands), "commands": commands, "approved_at": "2026-12-22T00:00:00Z",
+            "actor": "cli", "ref": None, "commit": None}
+
+
 class GenerationTests(_RealStores):
     def _harness(self, home: Any) -> Any:
         repo = sources.harness_idle(home)
@@ -1357,6 +1365,73 @@ class GenerationTests(_RealStores):
                 self.assertEqual(fresh.evidence["facts"]["evidence"], digest)  # the very same digest
                 for stale, choice in ((old, "defer"), (deferred, "revisit")):
                     self.assertEqual(self.refused(rid, stale, choice, "late-key-0002"), "stale_snapshot")
+
+    def _deferred_grant(self, home: Any) -> tuple[Any, Any, dict[str, Any]]:
+        """``(checkout, approvals store, the deferred grant)`` of a waiting Harness beside an empty valid store."""
+        repo = self._harness(home)
+        store = approval.approvals_store_path()
+        self.assertTrue(store.resolve().is_relative_to(home.resolve()))
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps({"store_version": 2, "approvals": {}}), encoding="utf-8")
+        sources.harness_link(home, "ws-h1")
+        sources.trigger()
+        rid = self.one("harness_grant").id
+        self.choose(rid, "defer", "defer-key-0001")
+        sources.trigger()
+        shown = self.shown(rid)
+        self.assertEqual((shown["state"], shown["quiet"]), ("deferred", True))
+        return repo, store, shown
+
+    def test_lifecycle_generation_an_unchanged_approval_keeps_the_deferred_grant(self) -> None:
+        def another_repository(_store: Path) -> None:
+            approval._store_approval("repo:acme-other", _grant("other"))
+            approval._store_approval("repo:acme-other", None)
+
+        def replaced(store: Path) -> None:
+            copy = store.with_name("copy")
+            copy.write_bytes(store.read_bytes())
+            os.replace(copy, store)
+
+        for name, touch in {"touched": os.utime, "mode": lambda s: os.chmod(s, 0o600),
+                            "rewritten": lambda s: s.write_bytes(s.read_bytes()), "replaced": replaced,
+                            "reformatted": lambda s: s.write_text(json.dumps(json.loads(s.read_text()), indent=4)),
+                            "another repository": another_repository,
+                            "nothing granted": lambda _s: approval._store_approval("repo:acme-svc", None)}.items():
+            with self.subTest(name), sources.ti._home() as home:
+                _, store, deferred = self._deferred_grant(home)
+                rows = self.rows(home)
+                touch(store)
+                memo.clear()  # and a restart
+                sources.trigger()
+                sources.harness_link(home, "ws-h2")  # another Unit waits on the same grant
+                sources.trigger()
+                self.assertEqual((self.rows(home), self.shown(deferred["id"])), (rows, deferred))
+                live = self.live()
+                self.assertEqual([core.counts(core.govern(s, live), live) for s in self.states()], [True])
+                self.assertEqual(self.choose(deferred["id"], "revisit", "revisit-key-01")["state"], "pending")
+
+    def test_lifecycle_generation_a_changed_or_unproven_approval_retires_the_deferral(self) -> None:
+        def granted_and_revoked(repo: Path, _store: Path) -> None:
+            digest, commands = approval.compute_harness_command_digest(*approval.read_live_harness(repo))
+            approval._store_approval("repo:acme-svc", {**_grant("svc"), "digest": digest, "commands": commands})
+            self.assertTrue(approval.get_harness_approval_status("acme/svc")["approved"])
+            approval._store_approval("repo:acme-svc", None)
+
+        def another_digest(_repo: Path, _store: Path) -> None:
+            approval._store_approval("repo:acme-svc", _grant("older"))
+
+        for name, change in {"granted and revoked": granted_and_revoked, "another digest": another_digest,
+                             "corrupt": lambda _r, s: s.write_text("{")}.items():
+            with self.subTest(name), sources.ti._home() as home:
+                repo, store, deferred = self._deferred_grant(home)
+                change(repo, store)
+                memo.clear()
+                self.assertEqual(self.refused(deferred["id"], deferred, "revisit", "late-key-0001"), "stale_snapshot")
+                sources.trigger()
+                fresh = self.shown(deferred["id"])
+                self.assertEqual((fresh["state"], fresh["quiet"]), ("pending", False))
+                self.assertNotEqual(fresh["version"], deferred["version"])
+                self.assertEqual(self.refused(deferred["id"], deferred, "revisit", "late-key-0002"), "stale_snapshot")
 
     def test_lifecycle_generation_a_dismissed_idle_notice_becomes_one_pending_grant_at_the_same_digest(self) -> None:
         with sources.ti._home() as home:

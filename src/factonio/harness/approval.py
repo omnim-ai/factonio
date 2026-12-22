@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import stat
 import tempfile
@@ -477,35 +478,66 @@ def approval_store_lock() -> Iterator[None]:
             os.close(fd)  # closing the only descriptor releases the flock
 
 
+def _corrupt_store(exc: BaseException) -> ValueError:
+    return ValueError(f"{APPROVALS_FILE} is unreadable or corrupt ({type(exc).__name__}); fix or remove it and re-approve")
+
+
+def _read_store(path: Path) -> dict[str, Any]:
+    """The validated store object: `OSError` when it is missing or inaccessible, ``ValueError`` when it is corrupt or
+    unsupported."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise _corrupt_store(exc) from exc
+    # An absent store_version is a v1 store; an explicit null is unsupported, never read as absent.
+    version = data.get("store_version", 1) if isinstance(data, dict) else 1
+    if not (type(version) is int and 1 <= version <= STORE_VERSION):
+        raise ValueError(f"{APPROVALS_FILE} has an unsupported store_version; nothing was written")
+    problem = _container_problem(data, data.get("approvals") if isinstance(data, dict) else None)
+    if problem is not None:
+        raise ValueError(f"{APPROVALS_FILE} {problem}")
+    return dict(data)
+
+
 def _load_store(*, strict: bool, raise_unreadable: bool = False) -> dict[str, Any]:
     """The raw ``approvals`` mapping; a missing store is empty. A corrupt or unsupported store reads as empty (nothing
     approved), and ``strict`` (writers) refuses it instead of silently overwriting it; ``raise_unreadable`` re-raises
     an access `OSError` (a projection reports the store unavailable)."""
     path = approvals_store_path()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return dict(_read_store(path)["approvals"])
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, RecursionError) as exc:
-        if raise_unreadable and isinstance(exc, OSError):
+    except OSError as exc:
+        if raise_unreadable:
             raise
         if strict:
-            raise ValueError(f"{APPROVALS_FILE} is unreadable or corrupt ({type(exc).__name__}); fix or remove it "
-                             "and re-approve") from exc
-        return {}
-    # An absent store_version is a v1 store; an explicit null is unsupported, never read as absent.
-    version = data.get("store_version", 1) if isinstance(data, dict) else 1
-    if not (type(version) is int and 1 <= version <= STORE_VERSION):
+            raise _corrupt_store(exc) from exc
+    except ValueError:
         if strict:
-            raise ValueError(f"{APPROVALS_FILE} has an unsupported store_version; nothing was written")
-        return {}
-    approvals: Any = data.get("approvals") if isinstance(data, dict) else None
-    problem = _container_problem(data, approvals)
-    if problem is None:
-        return dict(approvals)
-    if strict:
-        raise ValueError(f"{APPROVALS_FILE} {problem}")
+            raise
     return {}
+
+
+def _revisions(store: dict[str, Any]) -> dict[str, str]:
+    raw = store.get("revisions")
+    return {k: v for k, v in raw.items() if isinstance(v, str)} if isinstance(raw, dict) else {}
+
+
+def approval_revisions(keys: Iterable[str]) -> dict[str, str]:
+    """Each key's approval state as of its last recorded change: its grants plus the non-repeating revision
+    `_store_approval` left, so approving and revoking the same digest never returns to an earlier value, while a
+    rewrite with the same content or another key's change leaves it alone. Read-only; a missing store has no grants
+    and no revisions; `OSError` / ``ValueError`` when the store cannot prove its state.
+    shortcut: a grant edited in by hand, or written by a Factonio without revisions, and removed again between two
+    reads leaves no record; only `approve_harness` is a supported writer."""
+    try:
+        store = _read_store(approvals_store_path())
+    except FileNotFoundError:
+        store = {"approvals": {}}
+    revisions = _revisions(store)
+    return {key: hashlib.sha256(_canonical([store["approvals"].get(key), revisions.get(key)]).encode("ascii")).hexdigest()
+            for key in keys}
 
 
 def _container_problem(data: Any, approvals: Any) -> Optional[str]:
@@ -518,10 +550,16 @@ def _container_problem(data: Any, approvals: Any) -> Optional[str]:
     return None
 
 
-def _write_store(approvals: dict[str, Any]) -> None:
+def _write_store(approvals: dict[str, Any], changed: str) -> None:
+    """Replace the store with ``approvals``, moving the revision of the ``changed`` key (`approval_revisions`)."""
     path = approvals_store_path()
+    try:
+        revisions = _revisions(_read_store(path))
+    except FileNotFoundError:
+        revisions = {}
+    revisions[changed] = secrets.token_hex(8)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"store_version": STORE_VERSION, "approvals": approvals}, indent=2,
+    payload = json.dumps({"store_version": STORE_VERSION, "approvals": approvals, "revisions": revisions}, indent=2,
                          sort_keys=True) + "\n"
     fd, tmp = tempfile.mkstemp(prefix=f".{APPROVALS_FILE}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -757,7 +795,7 @@ def _store_approval(approval_key: str, record: Optional[dict[str, Any]], *, dry_
             approvals[approval_key] = {"grants": result}
             provenance = {"approved_at": persisted.get("approved_at")}
         if change != "unchanged" and not dry_run:
-            _write_store(approvals)
+            _write_store(approvals, approval_key)
     return {"approval_change": change, "previous_digest": grants[-1]["digest"] if grants else None,
             "approved_digests": grant_digests(result),
             "revoked_digests": grant_digests(grants) if record is None else [], **provenance}
