@@ -50,6 +50,8 @@
   "tests.test_handoff_rediscovery": 6.3,
   "tests.test_harness_approval": 21.8,
   "tests.test_harness_cache_env": 24.9,
+  "tests.test_harness_economy": 39.7,
+  "tests.test_harness_economy_evidence": 16.5,
   "tests.test_harness_exclusive_hooks": 14.5,
   "tests.test_harness_gap_report": 2.7,
   "tests.test_harness_gates_and_baselines.TestCheckFormalSpecsAtCommit": 4.1,
