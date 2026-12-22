@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from .. import trail
 from ..foundation.store_kanban import (
@@ -17,6 +17,7 @@ from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import ASSESS_PHASE, MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
 from ..metrics.card_scope import build_parents
 from ..metrics.cards import load_card_parents
+from ..metrics.scenario_names import restricted_scenario_names
 from ..verification.panel import classify_phase_from_card
 from ..verification.recurrence import SPAWN_BUILD
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT
@@ -61,37 +62,46 @@ def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict
 _RETRY_ROWS = (RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, *MECHANICAL_VERIFY_DECISIONS)
 
 
-def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Optional[dict[str, list[dict[str, Any]]]]:
+def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str], assessed: Mapping[str, str]
+                 ) -> Optional[dict[str, list[dict[str, Any]]]]:
     """Each workstream's `retry_limit_decision`, assessment spawn and Mechanical Verification rows, and the spawn of each
-    Build charged to a decision, in Decision Trail append order (what `guard_retry_limit` reads); ``None`` when a `trail.db` exists but could not be opened (unknown,
-    never empty)."""
+    Build charged to a decision, in Decision Trail append order (what `guard_retry_limit` reads: also a decision on one
+    of the ``assessed`` Cards, Card id -> workstream, that states another workstream); ``None`` when a `trail.db` exists
+    but could not be opened (unknown, never empty)."""
     if conn is None or not has_table(conn, "decisions"):
         return None if conn is not None or trail_db_exists(trail.trail_db_path()) else {n: [] for n in names}
     col = trail.workstream_column(conn, "decisions")
-    rows = enrich(conn, chunked_in_query(conn, f"SELECT * FROM decisions WHERE {col} IN ({{placeholders}}) AND (decision "
-                                         f"IN ({', '.join('?' for _ in _RETRY_ROWS)}) OR decision = ? AND "
-                                         "instr(evidence_json, '\"retry_decision_id\"')) ORDER BY rowid", list(names),
-                                         suffix_params=(*_RETRY_ROWS, SPAWN_BUILD)))
+    found = chunked_in_query(conn, f"SELECT *, rowid AS position FROM decisions WHERE {col} IN ({{placeholders}}) AND "
+                             f"(decision IN ({', '.join('?' for _ in _RETRY_ROWS)}) OR decision = ? AND "
+                             "instr(evidence_json, '\"retry_decision_id\"')) ORDER BY rowid", list(names),
+                             suffix_params=(*_RETRY_ROWS, SPAWN_BUILD))
+    known = {r["position"] for r in found}
+    found += [r for r in chunked_in_query(conn, "SELECT *, rowid AS position FROM decisions WHERE card_id IN "
+                                          "({placeholders}) AND decision = ?", list(assessed),
+                                          suffix_params=(RETRY_LIMIT_DECISION,)) if r["position"] not in known]
+    found.sort(key=lambda r: r["position"])
     out: dict[str, list[dict[str, Any]]] = {n: [] for n in names}
-    for row in rows:
-        out.setdefault(str(row.get("workstream")), []).append(row)
+    for row in enrich(conn, found):
+        name = str(row.get("workstream"))
+        for ws in {name, assessed.get(str(row.get("card_id")), name)} if row["decision"] == RETRY_LIMIT_DECISION else {name}:
+            out.setdefault(ws, []).append(row)
     return out
 
 
-def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, int], set[str]]:
+def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, int], dict[str, str]]:
     """Each workstream's upper bound on the Build executions `guard_retry_limit` budgets: every worker Build Card
     (archived too) counts its raw run count, at least one (a Card without a run reserves one, `task_budgeted_runs`);
-    and the workstreams holding an assessment Card (a repeated defect spawns one before the limit)."""
-    col, out, assessed = KANBAN_WORKSTREAM_COLUMN, dict[str, int](), set[str]()
+    and the workstream of each assessment Card (a repeated defect spawns one before the limit)."""
+    col, out, assessed = KANBAN_WORKSTREAM_COLUMN, dict[str, int](), dict[str, str]()
     for row in chunked_in_query(
-            conn, f"SELECT t.{col}, t.title, t.skills, COUNT(r.id) FROM tasks t LEFT JOIN task_runs r ON "
+            conn, f"SELECT t.{col}, t.title, t.skills, COUNT(r.id), t.id FROM tasks t LEFT JOIN task_runs r ON "
                   f"r.task_id = t.id WHERE t.{col} IN ({{placeholders}}) AND t.assignee = ? GROUP BY t.id",
             list(names), suffix_params=(WORKER_PROFILE,)):
         phase = classify_phase_from_card({"title": row[1], "skills": row[2]})
         if phase == "build":
             out[str(row[0])] = out.get(str(row[0]), 0) + max(1, int(row[3]))
         elif phase == ASSESS_PHASE:
-            assessed.add(str(row[0]))
+            assessed[str(row[4])] = str(row[0])
     return out, assessed
 
 
@@ -113,12 +123,12 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
 
     shortcut: a workstream at its limit re-parses its Card headers here (the Thread Card read already cut them once);
     share that read's header memo if limit-reaching workstreams ever dominate a scope."""
-    rows = _retry_trail(tconn, names)
-    bound, assessed = _build_executions_bound(kconn, names) if names else ({}, set())
+    bound, assessed = _build_executions_bound(kconn, names) if names else ({}, {})
+    rows = _retry_trail(tconn, names, assessed)
 
     def over(name: str) -> bool:
         limit = repos.get(name, _NO_REPO)[1]
-        return limit is None or bound.get(name, 0) > limit or name in assessed
+        return limit is None or bound.get(name, 0) > limit or name in assessed.values()
 
     wanted = [n for n in names if rows is not None and (bool(rows[n]) or over(n))]
     if not wanted:
@@ -143,5 +153,6 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
             receipts=[r for r in rows[name] if r["decision"] in MECHANICAL_VERIFY_DECISIONS],
             spawns=[r for r in rows[name] if r["decision"] in (SPAWN_ASSESSMENT, SPAWN_BUILD)],
-            mode=repos.get(name, _NO_REPO)[2])
+            mode=repos.get(name, _NO_REPO)[2], restricted=restricted_scenario_names(name),
+            changed=trail.served_result_changed)
     return out

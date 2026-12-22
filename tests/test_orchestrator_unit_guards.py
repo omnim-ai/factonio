@@ -616,8 +616,11 @@ class TestSpawnSerialization(unittest.TestCase):
             barrier = threading.Barrier(2, timeout=10)
             real_get_repo, real_snapshot = orchestrator.get_repo, orchestrator._closure_snapshot
 
+            entered = threading.local()
+
             def get_repo(spec: str) -> Any:
-                barrier.wait()  # both callers enter the spawn together
+                if not hasattr(entered, "spawn"):  # a caller reads the registration again under the lock
+                    entered.spawn = barrier.wait()  # both callers enter the spawn together
                 return real_get_repo(spec)
 
             def slow_snapshot(*a: Any, **kw: Any) -> Any:

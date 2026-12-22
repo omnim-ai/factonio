@@ -26,7 +26,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification import recurrence as rec  # noqa: E402
 from tests import test_retry_limit as trl  # noqa: E402
 from tests.retry_repeat_evidence_cases import (  # noqa: E402
-    GHE, GOVERNING, LANES, MODES, _effects, _metadata, _owner_step, _record_sql, _restore, _summary, _update,
+    GHE, GOVERNING, LANES, MODES, VIAS, _effects, _metadata, _owner_step, _record_sql, _restore, _summary, _update, _via,
 )
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _tools  # noqa: E402
@@ -44,9 +44,10 @@ def _decide(aid: str, choice: str) -> tuple[int, str]:
     return trl.TestOwnerDecision()._decide(aid, choice, "--confirm")
 
 
-def _early(lane: str = "code", prs: Any = (7, 7), *, answer: Optional[str] = None) -> str:
-    """The done assessment of a repeat with budget left, answered with ``answer`` when given. Its Card id."""
-    repeat_board(REOPENED, lane=lane, prs=prs)
+def _early(lane: str = "code", prs: Any = (7, 7), *, answer: Optional[str] = None, second: Any = REOPENED) -> str:
+    """The done assessment of a repeat (``second``: how round 2 links it) with budget left, answered with ``answer`` when
+    given. Its Card id."""
+    repeat_board(second, lane=lane, prs=prs)
     aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
     _complete(aid, {**_full_fix(aid), **DIAGNOSIS})
     if answer is not None:
@@ -111,11 +112,13 @@ class TestEarlyAssessmentExactGrant(_Case):
     """An answer grants exactly the run and result it approved, once, and only while that proof can be read."""
 
     def test_early_assessment_governing_damage_after_the_answer_spends_nothing_until_restored(self):
-        for lane, prs, damaged in itertools.product(LANES, MODES, GOVERNING):
-            facts = {"lane": lane, "local": prs[0] is None, "damaged": damaged}
+        for lane, second, prs, damaged in itertools.product(LANES, VIAS, MODES, GOVERNING):
+            facts = {"lane": lane, "via": _via(second), "local": prs[0] is None, "damaged": damaged}
             with self.subTest(**facts), isolated_hermes_home() as home:
                 _register(home, max_retries=9)
-                _early(lane, prs, answer="complete_fix")
+                _early(lane, prs, answer="complete_fix", second=second)
+                self.assertEqual({r["via"] for r in _rows("spawn_assessment")[0]["evidence"]["repeats"]},
+                                 {"related_prior" if second is LINKED else "reported_open"})
                 with _changed(damaged, lambda _meta: "{"):
                     self.step(builds=0, decisions=1, phase="answered_damaged", **facts)
                     self.assertEqual(_owner_step()[2], [])

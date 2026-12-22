@@ -40,6 +40,7 @@ from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
     facade,
+    registered_now,
     forge_publication_section,
     has_design_artifacts,
     local_only_delivery_section,
@@ -251,6 +252,9 @@ def spawn_build_card(
     if seed_branch is not None:
         seed_branch = validate_seed_branch(repo, seed_branch, base_branch=base_branch, stack_parent_pr=stack_parent_pr)
     with state_unknown_boundary(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)):
+        repo, before = registered_now(repo_spec), repo
+        if seed_branch is not None and repo != before:  # its publish policy or checkout may have changed too
+            seed_branch = validate_seed_branch(repo, seed_branch, base_branch=base_branch, stack_parent_pr=stack_parent_pr)
         return spawn_build_locked(
             repo, workstream, unit_title, unit_body, parents=parents, session_id=session_id, board=board,
             idempotency_key=idempotency_key, base_branch=base_branch, stack_parent_pr=stack_parent_pr,

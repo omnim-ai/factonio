@@ -205,7 +205,7 @@ def _settle_store_failure(args: Mapping[str, Any], attempt: int, error: Callable
     card_id = args["assessment_card_id"]
     try:
         decided = _trail.retry_decided_locked(
-            card_id, _retry_limit.decided_scope(args["repo"], args["workstream"], args["unit"]))
+            card_id, _retry_limit.decided_scope(args["repo"], args["workstream"], args["unit"], card_id))
     except (sqlite3.Error, OSError):  # TrailUnavailable is an sqlite3.OperationalError
         raise error(503, "store_unavailable", STORE_DOWN) from None
     if decided is not None:

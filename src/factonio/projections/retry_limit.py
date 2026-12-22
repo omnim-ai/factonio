@@ -5,7 +5,7 @@ Every rule is `verification.retry_assessment`'s and the existing budget's: this 
 inputs `orchestrator.retry_limit.guard_retry_limit` reads (`workstream_reads.load_retry_inputs`) and never calls it,
 because that guard spawns the assessment Card. First match (after a merged or closed Unit, which serves nothing):
 no decision and a Build allowed -> none; ``verification_problem`` -> ``stopped``; awaiting the amendment ->
-``amendment``; an owner-directed decision (`decision_effect` ``directed_build``) whose newest Build has no new
+``amendment``; an allowed Build with an unfinished Verify Card -> ``verify`` (the grant stays unspent); an owner-directed decision (`decision_effect` ``directed_build``) whose newest Build has no new
 rejection -> ``verify``; a Build allowed under the decision, or its one stamped ``complete_fix`` Build not yet
 assessable -> ``build_allowed``; the newest round not assessable -> ``verify``; no current assessment Card ->
 ``not_started``; that Card not done -> ``assessment``; done -> ``owner_decision``. Choices whose owner reason directs
@@ -15,20 +15,21 @@ capped (``text_truncated`` says so); counts and choice eligibility always use th
 
 from __future__ import annotations
 
-from typing import Any, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Collection, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import HOLDOUT_REDACTED
+from ..foundation.vocabulary import HOLDOUT_REDACTED, names_any
 from ..verification.findings_ledger import (
     newest_round_has_evidence, unfinished_verify_cards, unit_builds,
 )
 from ..verification.panel import classify_phase_from_card, parse_unit_slug, summarize_unit_retries
 from ..verification.recurrence import (
-    INCONSISTENT_EPISODE, PENDING_EPISODE, UNAVAILABLE_EPISODE, RetryAuthority, RetrySnapshot, retry_authority,
+    INCONSISTENT_EPISODE, PENDING_EPISODE, UNAVAILABLE_EPISODE, RetryAuthority, RetrySnapshot, report_names,
+    retry_authority,
 )
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_result_failures, bound_amendments, can_assess,
     completed_result, decision_effect, decision_mode, newest_assessment, newest_run_id, own_records, owner_reason_required,
-    parse_amendment_stamp, parse_retry_decision_stamp, requires_diagnosis, stop_counts,
+    parse_amendment_stamp, parse_retry_decision_stamp, requires_diagnosis, result_digest, stop_counts,
 )
 from . import actions
 from .served import served_text
@@ -63,6 +64,8 @@ DIRECTED_CONSEQUENCES: dict[str, str] = {
 }
 DIRECTED_VERIFY = ("The Build your decision directed is being verified. Only a new rejection lets another Build "
                    "follow it.")
+GRANTED_VERIFY_LABEL = "Waiting for verification"
+GRANTED_VERIFY = "Your decision still allows the next Build. It starts only when the running verification has finished."
 UNUSABLE_LABEL = "Finished without a usable result"
 UNUSABLE_SENTENCE = "No choice can be recorded from it."
 ARCHIVED_LABEL = "Archived without an answer"
@@ -97,6 +100,9 @@ class RetryInputs(NamedTuple):
     receipts: Optional[Sequence[Mapping[str, Any]]]  # Mechanical Verification rows, append order
     spawns: Sequence[Mapping[str, Any]]  # ``spawn_assessment`` rows (each assessment Card's key), append order
     mode: Optional[str] = None  # the Workstream's resolved mode (start evidence first), as the Build guard reads it
+    restricted: Optional[Sequence[str]] = ()  # the hidden scenario files' names (``None``: they could not be listed)
+    # (Card, run, result digest) -> does that run no longer hold the result first served for it?
+    changed: Callable[[str, int, str], bool] = lambda _card, _run, _digest: False
 
 
 def outcome_name(code: str, mode: Optional[str]) -> str:
@@ -113,11 +119,14 @@ def _status(card: Optional[Card]) -> str:
     return str((card or {}).get("status") or "").strip().lower()
 
 
-def _text(value: Any, cap: int, roots: Sequence[str]) -> tuple[Optional[str], bool]:
-    """``(served text, cut)``: whitespace folded, withheld whole when it names holdout or a host path, capped."""
+def _text(value: Any, cap: int, roots: Sequence[str], hidden: Optional[Collection[str]]) -> tuple[Optional[str], bool]:
+    """``(served text, cut)``: whitespace folded, withheld whole when it names holdout, a host path or a ``hidden``
+    name (`report_names`; ``None``: unknown), capped."""
     if not isinstance(value, str) or not value.strip():
         return None, False
     folded = " ".join(value.split())
+    if hidden is None or names_any(folded, hidden):
+        return HOLDOUT_REDACTED, False
     return served_text(folded, cap, roots) or HOLDOUT_REDACTED, len(folded) > cap
 
 
@@ -145,16 +154,17 @@ def _after_round(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> Optional[int]
     return next((n for n, b in enumerate(builds, start=1) if str(b["id"]) == build_id), None)
 
 
-def _inventory(items: Sequence[Any], roots: Sequence[str]) -> tuple[list[dict[str, Any]], bool]:
+def _inventory(items: Sequence[Any], roots: Sequence[str], hidden: Optional[Collection[str]]
+               ) -> tuple[list[dict[str, Any]], bool]:
     rows, cut = [], len(items) > ROWS_MAX
     for item in items[:ROWS_MAX]:
         row: dict[str, Any] = {"finding_ids": []}
         for fid in item["finding_ids"]:
-            text, clipped = _text(fid, FIELD_MAX, roots)
+            text, clipped = _text(fid, FIELD_MAX, roots, hidden)
             row["finding_ids"].append(text or HOLDOUT_REDACTED)
             cut = cut or clipped
         for key in ("location", "violation", "fix"):
-            row[key], clipped = _text(item[key], FIELD_MAX, roots)
+            row[key], clipped = _text(item[key], FIELD_MAX, roots, hidden)
             row[key] = row[key] or HOLDOUT_REDACTED
             cut = cut or clipped
         rows.append(row)
@@ -170,7 +180,8 @@ class _Result(NamedTuple):
     failures: dict[str, list[str]]  # choice -> `retry_choice_failures`
 
 
-def _result(ctx: _Ctx, card: Card, builds: Sequence[Card], decision: Optional[Mapping[str, Any]]) -> _Result:
+def _result(ctx: _Ctx, card: Card, builds: Sequence[Card], decision: Optional[Mapping[str, Any]],
+            hidden: Optional[Collection[str]]) -> _Result:
     """The assessment Card's `RetryAssessmentV2`: outcome, why, recommendation and inventory only from a valid
     result, a repeated-defect one with its diagnosis (`assessment_result_failures`), the inventory only when
     complete. Under a recorded ``decision`` the result it approved, never a later completion's."""
@@ -179,9 +190,9 @@ def _result(ctx: _Ctx, card: Card, builds: Sequence[Card], decision: Optional[Ma
     usable = not assessment_result_failures(meta, body)
     failures = {c: assessment_result_failures(meta, body, c) for c in OUTCOMES}
     full = list(meta["inventory"]) if not failures["complete_fix"] else []
-    inventory, cut = _inventory(full, ctx.roots)
-    why, why_cut = _text(meta.get("why"), TEXT_MAX, ctx.roots) if usable else (None, False)
-    rec, rec_cut = _text(meta.get("recommendation"), TEXT_MAX, ctx.roots) if usable else (None, False)
+    inventory, cut = _inventory(full, ctx.roots, hidden)
+    why, why_cut = _text(meta.get("why"), TEXT_MAX, ctx.roots, hidden) if usable else (None, False)
+    rec, rec_cut = _text(meta.get("recommendation"), TEXT_MAX, ctx.roots, hidden) if usable else (None, False)
     outcome = meta["outcome"] if usable else None
     served = {"card": _card(ctx, card), "after_round": _after_round(ctx, card, builds), "outcome": outcome,
               "outcome_label": outcome_name(outcome, mode) if outcome else None, "why": why, "recommendation": rec,
@@ -288,9 +299,9 @@ def decision_actions(ctx: _Ctx, unit: Optional[str], card: Card, result: _Result
         owner_why=owner_reason_required(mode, choice)) for choice in OUTCOMES]
 
 
-def _decision(ctx: _Ctx, decision: Mapping[str, Any]) -> dict[str, Any]:
+def _decision(ctx: _Ctx, decision: Mapping[str, Any], hidden: Optional[Collection[str]]) -> dict[str, Any]:
     row = next((r for r in ctx.inp.decisions or () if r.get("id") == decision["id"]), {})
-    why, _ = _text(decision.get("why"), OWNER_WHY_MAX, ctx.roots)
+    why, _ = _text(decision.get("why"), OWNER_WHY_MAX, ctx.roots, hidden)
     return {"id": str(decision["id"]), "choice": decision["choice"],
             "choice_label": outcome_name(decision["choice"], decision_mode(ctx.inp.mode, decision)),
             "why": why or "", "decided_ms": epoch_ms(row.get("ts"))}
@@ -299,7 +310,7 @@ def _decision(ctx: _Ctx, decision: Mapping[str, Any]) -> dict[str, Any]:
 def _amendment(ctx: _Ctx, decision: Optional[Mapping[str, Any]], unit: Optional[str]) -> Optional[Card]:
     if decision is None:
         return None
-    stamped = bound_amendments(ctx.inp.tasks, decision, ctx.workstream, unit)
+    stamped = bound_amendments(ctx.inp.tasks, decision, ctx.workstream, unit, (ctx.inp.repo or {}).get("repo"))
     return stamped[-1] if stamped else None
 
 
@@ -340,9 +351,20 @@ def _state(ctx: _Ctx, unit: Optional[str], auth: RetryAuthority, builds: Sequenc
             return ("stopped" if verdict["awaiting"] == "none" else "amendment"), decision, None
         if verdict["awaiting"] == "verify":  # an owner-directed Build not rejected yet
             return "verify", decision, None
-        if verdict["allowed"]:
+        if auth.granted and decision is not None and auth.unfinished:  # the grant stands, unspent
+            return "verify", None, None
+        if auth.granted:
             return ("build_allowed" if decision is not None else None), decision, None
     return _waiting(ctx, unit, builds, decision, auth.current, auth.stop == PENDING_EPISODE)
+
+
+def _result_changed(ctx: _Ctx, card: Card, result: Optional[_Result]) -> bool:
+    """Is the usable result about to be served for a choice another one than this run was first served with? Its
+    confirmation pins only the run id, so no choice on a changed one works."""
+    listed = ctx.inp.runs.get(str(card["id"])) or ()
+    run_id = newest_run_id(listed)
+    return result is not None and result.usable and run_id is not None and ctx.inp.changed(
+        str(card["id"]), run_id, result_digest(completed_result(listed), card.get("body")))
 
 
 def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -359,27 +381,32 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     else:
         decision = None
     amendment = _amendment(ctx, decision, unit)
-    result = _result(ctx, card, builds, decision) if card is not None else None
+    hidden = report_names(ctx.inp.tasks, ctx.inp.runs, unit, ctx.inp.restricted) if card is not None else ()
+    result = _result(ctx, card, builds, decision, hidden) if card is not None else None
     used, limit = auth.used, auth.limit
     status, label, sentence = _words(state, card=card, result=result, decision=decision,
                                      used=auth.lifetime, limit=ctx.inp.max_retries,
-                                     amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit, ctx.inp.runs),
+                                     amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit, ctx.inp.runs,
+                                                            (ctx.inp.repo or {}).get("repo")),
                                      mode=decision_mode(ctx.inp.mode, decision), directed=directed)
-    if auth.problem and card is not None:  # held, but nothing can be decided: the served choices say so too
+    held = bool(auth.problem) or card is not None and state == "owner_decision" and _result_changed(ctx, card, result)
+    if state == "verify" and auth.granted and auth.decision is not None:
+        label, sentence = GRANTED_VERIFY_LABEL, GRANTED_VERIFY
+    if held and card is not None:  # held, but nothing can be decided: the served choices say so too
         status, label, sentence = "warn", UNAVAILABLE_LABEL, UNAVAILABLE_SENTENCE
     detail = {"state": state, "status": status, "label": label, "sentence": sentence, "featured": state in FEATURED,
               "assessment": result.served if result is not None else None,
-              "decision": _decision(ctx, decision) if decision is not None else None,
+              "decision": _decision(ctx, decision, hidden) if decision is not None else None,
               "amendment": _card(ctx, amendment) if amendment is not None else None}
     live = card if state == "assessment" and _status(card) == "running" else \
         amendment if state == "amendment" and _status(amendment) == "running" else None
-    acts = decision_actions(ctx, unit, card, result, held=bool(auth.problem)) \
+    acts = decision_actions(ctx, unit, card, result, held=held) \
         if state == "owner_decision" and card and result else []
     item = {"state": state, "status": status, "card_id": safe_card_id(card.get("id")),
             "created_ms": epoch_ms(card.get("created_at")), "round": result.served["after_round"] if result else None,
             "used": used, "limit": limit, "outcome": result.outcome if result else None,
             "repeated": requires_diagnosis(card.get("body")), "archived": _status(card) == "archived",
-            "unavailable": bool(auth.problem),
+            "unavailable": held,
             "stop_counts": stop_counts(card.get("body"), own_records(str(card.get("id")), ctx.inp.spawns)),
             "recommendation": result.served["recommendation"] if result else None} \
         if card is not None and state in ("assessment", "owner_decision") else None

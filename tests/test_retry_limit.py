@@ -9,6 +9,7 @@ import inspect
 import itertools
 import json
 import os
+import re
 import sqlite3
 import sys
 import unittest
@@ -496,9 +497,10 @@ def _rows(name: str) -> list[dict[str, Any]]:
 
 
 def original_contract(card_id: str) -> None:
-    """Make assessment ``card_id``'s creation record one from before early assessments: no trigger or proof terms."""
-    from tests.retry_repeat_evidence_cases import _record_sql
+    """Make assessment ``card_id`` one from before early assessments: no trigger or proof terms recorded or stamped."""
+    from tests.retry_repeat_evidence_cases import _record_sql, _update
 
+    _update(card_id, body=re.sub(r"(?m)^- Governing evidence: .*\n", "", str(_cards()[card_id]["body"]), count=1))
     _record_sql("UPDATE decisions SET evidence_json = json_remove(evidence_json, '$.trigger', '$.governing', "
                 "'$.mandatory') WHERE decision = 'spawn_assessment' AND card_id = ?", card_id)
 
@@ -1482,10 +1484,20 @@ def links_of(board: tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]
 def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Optional[str] = None, keyed: bool = True,
               decisions: Any = (), max_retries: int = 9, spawns: Any = (), **result: Any) -> rec.RetryAuthority:
     """`retry_authority` of ``board``'s `u1`; with a ``trigger`` also its done assessment ``t_as`` of the newest Build
-    (``result`` overrides its complete_fix result; not ``keyed``: an older Build's)."""
+    (``result`` overrides its complete_fix result; not ``keyed``: an older Build's), stamped for the creation record
+    among ``spawns``; a repeat always has one."""
     tasks, runs = board
     if trigger is not None:
         stamp = ra.TRIGGER_STAMP + "\n" if trigger == ra.REPEATED_DEFECT else ""
+        key = ra.assessment_idempotency_key(WS, "u1", "t_b2" if keyed else "t_b1")
+        own = ra.own_records("t_as", spawns)
+        if stamp and not own:
+            own = [{"decision": ra.SPAWN_ASSESSMENT, "card_id": "t_as", "repo_slug": "acme-svc", "evidence": {
+                "idempotency_key": key, "newest_build_id": key.rsplit(":", 1)[-1], "unit": "u1", "trigger": trigger,
+                "retries_used": 1, "max_retries": 9, "governing": [], "mandatory": ["t_v1#1"]}}]
+            spawns = [*spawns, *own]
+        stamp += "".join(f"{ra.GOVERNING_LABEL} `{ra.evidence_digest(r['evidence'].get('governing'))}`\n" for r in own[:1]
+                         if "trigger" in r["evidence"])
         body = (f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `{WS}`\n- Unit: `u1`\n"
                 f"{stamp}\n## Findings Ledger\n\n### {fl.GROUP_OPEN_CODE}\n- `t_v1#1` (lane `code`)\n")
         good = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_v1#1")], **DIAGNOSIS}
@@ -1495,7 +1507,7 @@ def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Op
         tasks = [*tasks, {"id": "t_as", "status": "done", "title": "[assess] u1", "skills": json.dumps([ra.ASSESS_SKILL]),
                           "body": body, "created_at": 300}]
         runs = {**runs, "t_as": [{**run(**meta), "id": 30}]}
-    keys = {"t_as": ra.assessment_idempotency_key(WS, "u1", "t_b2" if keyed else "t_b1")} if trigger else {}
+    keys = {"t_as": key} if trigger else {}
     entry = summarize_unit_retries(tasks, runs, max_retries=max_retries, implicit_unit=True)["by_unit"].get("u1")
     return rec.retry_authority(rec.RetrySnapshot(
         repo=BOUND["repo"], workstream=WS, unit="u1", max_retries=max_retries, mode=None, tasks=tasks, runs=runs,
@@ -1809,7 +1821,7 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
                     got = held(decisions=rows)
                     self.assertEqual((got.stop, got.trigger, got.allowed), (rec.PENDING_EPISODE, trigger, False))
                 answered = held(decisions=[bound_row(workstream=WS)])
-                self.assertEqual((answered.stop, answered.allowed), (None, True))
+                self.assertEqual((answered.stop, answered.granted, answered.allowed), (None, True, not unfinished))
         self.assertEqual(authority(board(REOPENED), trigger=ra.RETRY_LIMIT, keyed=False,
                                    decisions=[bound_row(workstream=WS)]).stop, rec.OPEN_EPISODE)  # an older episode's
 

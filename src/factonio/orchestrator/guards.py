@@ -3,15 +3,13 @@ advisory-only and repeated-defect reads of the Retry-limit guard."""
 
 from __future__ import annotations
 
-import functools
-import os
 import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Collection, Mapping, Optional
 
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
+from ..config.config import list_repos, resolve_repo_max_retries
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
 from ..metrics.card_scope import build_parents
 from ..foundation.store_kanban import (
@@ -19,10 +17,11 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import ASSESS_PHASE, MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
-    contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
+    contains_holdout_reference, query_decisions_in_append_order, query_retry_decisions, workstream_closure_marks_from_trail,
 )
-from ..foundation.validators import safe_workstream_dirname
-from ..harness import resolve_holdout_scope, walk_scenarios
+from ..metrics.scenario_names import (
+    restricted_scenario_names as restricted_scenario_names, workstream_run_dir as _run_dir,
+)
 from ..metrics.workstream_closure import workstream_closure
 from ..verification.panel import (
     card_targets,
@@ -36,10 +35,10 @@ from ..verification.findings_ledger import (
 )
 from ..verification.recurrence import (
     INCONSISTENT_EPISODE, PENDING_EPISODE, SPAWN_BUILD, UNAVAILABLE_EPISODE, RetryAuthority, RetrySnapshot, decides_for,
-    retry_authority,
+    decision_cards, retry_authority,
 )
 from ..verification.retry_assessment import (
-    PROMISE_APPROVAL_DECISION, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, AmendmentStamps,
+    PROMISE_APPROVAL_DECISION, REPEATED_DEFECT, RETRY_LIMIT, SPAWN_ASSESSMENT, AmendmentStamps,
     advisory_only_retry, assessment_idempotency_key, assessment_stamps, creation_agrees, promise_approved,
 )
 from .common import facade
@@ -91,11 +90,6 @@ def workstream_mode(workstream: str, cards: list[dict[str, Any]], runs_by_task: 
 def resolved_mode(workstream: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> Optional[str]:
     """The Workstream's resolved mode, as its closure reads it (`workstream_mode`: start evidence first)."""
     return workstream_mode(workstream, closure_cards(tasks, runs), runs, None)[0]
-
-
-def _run_dir(workstream: str) -> Path:
-    """The Workstream's run directory, never created (unlike `run_data_dir`)."""
-    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs" / safe_workstream_dirname(workstream)
 
 
 def report_file_exists(workstream: str, stamped_path: Optional[str]) -> bool:
@@ -193,20 +187,6 @@ def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict
         raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
     return [{**t, "parents": parents.get(str(t["id"]), []), "build_parents": builds.get(str(t["id"]), [])}
             for t in tasks]
-
-
-def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
-    """Basenames of the Workstream's hidden scenario files, from a read-only listing (`walk_scenarios`; no scenario
-    is read or executed): ``[]`` without the directory, ``None`` when it cannot be listed completely."""
-    root = _run_dir(workstream) / "holdout"
-    if not os.path.lexists(root):
-        return []
-    try:
-        top = resolve_holdout_scope(root)["scoped_dir"]
-        files, errors = walk_scenarios(top) if top is not None else ([], ["unlisted"])
-    except (OSError, ValueError):
-        return None
-    return None if errors else sorted({f.rsplit("/", 1)[-1] for f in files})
 
 
 def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit: Optional[str]) -> dict[str, Any]:
@@ -326,18 +306,20 @@ def repair_builds(builds: list[dict[str, Any]], runs: Mapping[str, Any], links: 
     return [(str(b["id"]), runs.get(b["id"])) for b in builds[first:]]
 
 
-def retry_decision_rows(workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's ``retry_limit_decision`` rows in Decision Trail append order; ``ValueError`` if unreadable."""
+def retry_decision_rows(workstream: str, card_ids: Collection[str]) -> list[dict[str, Any]]:
+    """The ``retry_limit_decision`` rows of the Workstream or on its assessment Cards ``card_ids`` in Decision Trail
+    append order (`query_retry_decisions`); ``ValueError`` if unreadable."""
     try:
-        return query_decisions_in_append_order((RETRY_LIMIT_DECISION,), workstream=workstream)
+        return query_retry_decisions(workstream, card_ids)
     except (sqlite3.Error, OSError, ValueError):
         raise ValueError("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
 
 
-def decided_scope(repo_spec: Any, workstream: Any, unit: Optional[str]) -> Callable[[Any], bool]:
-    """Which Trail rows on an assessment Card answer it for this Repository, Workstream and Unit (`decides_for`)."""
+def decided_scope(repo_spec: Any, workstream: Any, unit: Optional[str], card_id: str) -> Callable[[Any], bool]:
+    """Which Trail rows answer assessment Card ``card_id`` for this Repository, Workstream and Unit: those naming it
+    (`decision_cards`) that may be this scope's (`decides_for`)."""
     slug = (facade().get_repo(repo_spec) or {}).get("slug")
-    return functools.partial(decides_for, repo_slug=slug, workstream=workstream, unit=unit)
+    return lambda row: card_id in decision_cards(row) and decides_for(row, repo_slug=slug, workstream=workstream, unit=unit)
 
 
 def require_open_episode(auth: RetryAuthority, unit: Optional[str], card_id: str, key: str) -> None:
@@ -367,9 +349,10 @@ def unknown_assessment(unit: Optional[str], card_id: str = "") -> "RetryStoreUna
     (`retry_assessment.current_assessment`, `retry_assessment.creation_agrees`)."""
     named = f"Card {card_id}" if _CARD_ID_RE.fullmatch(card_id) else "its Card"
     return RetryStoreUnavailable(
-        f"{unit_label(unit)}: the governing assessment Card cannot be read consistently: {named} is lost, or is no "
+        f"{unit_label(unit)}: the governing assessment Card cannot be read consistently: {named} or the Build it "
+        "assessed is lost or no longer reads as this Unit's, or it is no "
         "assessment Card whose header states this Repository, Workstream and Unit and the key, Build and trigger the "
-        "Decision Trail recorded when it was created, so whether an assessment still holds this repair is unknown. No "
+        "Decision Trail recorded when it was created (or that record is lost), so whether an assessment still holds this repair is unknown. No "
         "Build Card or assessment Card was created, nothing was decided and no Retry was spent; retry once that Card "
         "reads consistently again.")
 
@@ -381,8 +364,8 @@ def read_retry_authority(workstream: str, board: Optional[str], repo: Mapping[st
     keys, links and Trail rows read now. `RetryStoreUnavailable` when a key or a Trail row cannot be read."""
     limit = resolve_repo_max_retries(repo)
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
-    spawns, decisions = (spawn_records(workstream), retry_decision_rows(workstream)) \
-        if has_build_card(tasks, unit) else ([], [])
+    assessments = [str(t["id"]) for t in tasks if classify_phase_from_card(t) == ASSESS_PHASE]
+    spawns, decisions = spawn_records(workstream), retry_decision_rows(workstream, assessments)
     snapshot = RetrySnapshot(
         repo=repo, workstream=workstream, unit=unit, max_retries=limit, mode=resolved_mode(workstream, tasks, runs),
         tasks=linked_cards(board, tasks), runs=runs,
@@ -434,9 +417,7 @@ def assessment_keys(workstream: str, board: Optional[str], unit: Optional[str], 
     """``{Card id: its assessment key}`` for the guard's snapshot ``tasks``, read strictly. `RetryStoreUnavailable`
     when the keys cannot be read or the newest Build's names a Card outside the snapshot: an unknown episode
     authorizes no Build and no second assessment."""
-    if not builds:
-        return {}
-    key = assessment_idempotency_key(workstream, unit, str(builds[-1]["id"]))
+    key = assessment_idempotency_key(workstream, unit, str(builds[-1]["id"]) if builds else "")
     try:
         conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
         if conn is None:

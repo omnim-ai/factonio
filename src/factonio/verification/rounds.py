@@ -159,11 +159,9 @@ def stamped_run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, 
 
 
 def completed_round(build: Mapping[str, Any], runs: Any) -> bool:
-    """Did the Build Card complete its round: ``done``, or ``archived`` after its newest run ``completed`` (archiving
-    keeps that history)? A ``cancelled``, unfinished, or mid-run archived Build did not."""
-    status = str(build.get("status") or "").strip().lower()
-    listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
-    return status == "done" or status == "archived" and bool(listed) and listed[-1].get("outcome") == "completed"
+    """Did the Card complete its round: `settled_run`, or ``done`` without any recorded run (a legacy Card)? A
+    ``cancelled``, unfinished, or mid-run archived Card did not, nor one whose newest run says it did not complete."""
+    return settled_run(build, runs) is not None or not runs and str(build.get("status") or "").strip().lower() == "done"
 
 
 def settled_run(card: Mapping[str, Any], runs: Any) -> Optional[Mapping[str, Any]]:
@@ -205,11 +203,12 @@ def change_scope(entry: Any) -> Optional[ChangeScope]:
 
 
 Pin = tuple[tuple[Any, ...], str]  # ((``pr``, repo, number) | (``local``, branch, base), full head SHA)
-_PR_STAMP_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$")
+_PR_STAMP_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]{0,17})`$")
 _LOCAL_STAMP_RE = re.compile(r"^- Local branch target: `([^`\n]+)` \(base=`([^`\n]+)`, head=`([^`\n]+)`\)$")
 _HEAD_STAMP_RE = re.compile(r"^- Expected HEAD SHA: `([^`\n]+)`$")
 _REPO_STAMP_RE = re.compile(r"^- Repository: `([^`\n]+)`")
-_STAMP_LABELS = ("- Pull Request:", "- Local branch target:", "- Expected HEAD SHA:", "- Repository:")
+_BASE_STAMP_RE = re.compile(r"^- Target base branch: `([^`\n]+)`$")
+_STAMP_LABELS = ("- Pull Request:", "- Local branch target:", "- Expected HEAD SHA:", "- Repository:", "- Target base branch:")
 
 
 def full_sha(value: Any) -> Optional[str]:
@@ -234,20 +233,23 @@ def _local_claims(branch: str, base: str, head: str) -> set[Optional[tuple[Any, 
 
 def header_claims(header: str) -> Optional[set[tuple[Any, ...]]]:
     """Every target claim of a Card's trusted ``header`` (`card_header_block`): each ``- Pull Request:``, ``- Local
-    branch target:`` (branch, base and head), ``- Expected HEAD SHA:`` and ``- Repository:`` stamp, as ``pr`` /
-    ``local`` / ``branch`` / ``base`` / ``head`` / ``repo`` claims; ``None`` when any of them is malformed."""
+    branch target:`` (branch, base and head), ``- Expected HEAD SHA:``, ``- Repository:`` and (a stacked Build)
+    ``- Target base branch:`` stamp, as ``pr`` / ``local`` / ``branch`` / ``base`` / ``head`` / ``repo`` claims; ``None``
+    when any of them is malformed."""
     out: set[Optional[tuple[Any, ...]]] = set()
     for line in (raw.strip() for raw in header.splitlines()):
         if not line.startswith(_STAMP_LABELS):
             continue
         pr, local = _PR_STAMP_RE.fullmatch(line), _LOCAL_STAMP_RE.fullmatch(line)
-        head, repo = _HEAD_STAMP_RE.fullmatch(line), _REPO_STAMP_RE.match(line)
+        head, repo, base = _HEAD_STAMP_RE.fullmatch(line), _REPO_STAMP_RE.match(line), _BASE_STAMP_RE.fullmatch(line)
         if pr:
             out |= {("pr", pr[1].casefold(), int(pr[2])), repo_claim(pr[1])}
         elif local:
             out |= _local_claims(local[1], local[2], local[3])
         elif head:
             out.add(("head", full_sha(head[1])) if full_sha(head[1]) else None)
+        elif base:
+            out.add(("base", base[1]) if branch_claim(base[1]) else None)
         else:
             out.add(repo_claim(repo[1]) if repo else None)
     return None if None in out else {k for k in out if k is not None}
@@ -284,3 +286,53 @@ def same_change(a: Pin, b: Pin) -> bool:
     """Do two Build rounds' pins name one Change: the same PR, or local continuation (two local branches on one
     base)?"""
     return a[0] == b[0] if a[0][0] == "pr" else b[0][0] == "local" and a[0][2] == b[0][2]
+
+
+# --- The stop counts of an assessment Card's header against its creation record -----------------------------------
+
+
+def header_lines(header: str, label: str) -> list[str]:
+    """Every line of a trusted Card ``header`` that states ``label``, stripped: also an indented or malformed one."""
+    return [s for s in (line.strip() for line in header.splitlines()) if s.startswith(label)]
+
+
+_COUNTS_LABEL = "- Retry assessment:"
+_COUNTS_RE = re.compile(rf"{_COUNTS_LABEL} retries ([0-9]{{1,9}}) of ([0-9]{{1,9}}|None)")
+
+
+def _count(value: Any) -> bool:
+    return value is None or type(value) is int and value >= 0
+
+
+def _recorded_counts(records: Sequence[Mapping[str, Any]]) -> list[tuple[Any, Any]]:
+    evidence = [r["evidence"] for r in records if isinstance(r.get("evidence"), Mapping)]
+    return [(e.get("retries_used"), e.get("max_retries")) for e in evidence if "retries_used" in e or "max_retries" in e]
+
+
+def _stamped_counts(header: str) -> Optional[list[tuple[Any, Any]]]:
+    """The stop counts each display line of the header states; ``None`` when one is there but malformed or oversized."""
+    found = [_COUNTS_RE.fullmatch(line) for line in header_lines(header, _COUNTS_LABEL)]
+    pairs = [(int(m[1]), None if m[2] == "None" else int(m[2])) for m in found if m is not None]
+    return pairs if len(pairs) == len(found) else None
+
+
+def counts_agree(header: str, records: Sequence[Mapping[str, Any]]) -> bool:
+    """Do the stop counts an assessment Card's creation ``records`` state agree with each other and with every
+    display line of its header, each one readable? A lost line, or a legacy record without counts, contradicts
+    nothing; a record that states its trigger always stated both counts, so a line it no longer backs is unproven."""
+    recorded, stamped = _recorded_counts(records), _stamped_counts(header)
+    if stamped is None:
+        return False
+    for ev in (e for r in records if isinstance(e := r.get("evidence"), Mapping) and "trigger" in e):
+        kept = {"retries_used", "max_retries"} & set(ev)
+        if len(kept) == 1 or not kept and stamped:
+            return False
+    return len({*recorded, *stamped}) <= 1 and all(_count(v) for pair in recorded for v in pair)
+
+
+def stop_counts(header: str, records: Sequence[Mapping[str, Any]] = ()) -> tuple[Optional[int], Optional[int]]:
+    """``(Retries used, Retry limit)`` when an assessment Card's episode stopped the Unit: its append-only creation
+    ``records``'; ``(None, None)`` when they state none or conflict with the header (`counts_agree`). The header, which
+    can be edited, only ever contradicts them: it is never the source, and today's settings never fill in."""
+    recorded = _recorded_counts(records)
+    return recorded[0] if recorded and counts_agree(header, records) else (None, None)

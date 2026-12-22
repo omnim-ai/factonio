@@ -22,6 +22,15 @@ def facade() -> ModuleType:
     return sys.modules[__name__.rpartition(".")[0]]
 
 
+def registered_now(repo_spec: Any) -> dict[str, Any]:
+    """The Repository's registration as it is now; ``ValueError`` without one. A caller holding `kanban_spawn_lock`
+    reads it again there: the Retry limit and forge it decides with are the ones in force at its write."""
+    repo = facade().get_repo(repo_spec)
+    if repo is None:
+        raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
+    return dict(repo)
+
+
 logger = logging.getLogger("factonio.orchestrator")
 
 
