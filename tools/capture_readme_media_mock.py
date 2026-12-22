@@ -418,7 +418,7 @@ export const V2_POLICY = {
     file_sink: 'default', sinks: ['file', 'http'], auth_header_env: ['OTEL_EXPORTER_OTLP_TRACES_HEADERS', 'OTEL_EXPORTER_OTLP_HEADERS'],
     auth_headers_configured: 1, warnings: [],
   },
-  resources: { tab: true, name_hint: 'Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case.', slot_hint: 'Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens.', error: null, items: [{ name: 'browser', slots: ['0'], in_use: 1, queued: 1, busy: ['0'], retiring: [], configured: true }, { name: 'port', slots: ['10001', '10002'], in_use: 1, queued: 0, busy: ['10001'], retiring: [], configured: true }] },
+  resources: { tab: true, name_hint: 'Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case.', slot_hint: 'Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens.', max_slots: 4096, error: null, items: [{ name: 'browser', slots: ['0'], in_use: 1, queued: 1, busy: ['0'], retiring: [], configured: true }, { name: 'port', slots: ['10001', '10002'], in_use: 1, queued: 0, busy: ['10001'], retiring: [], configured: true }] },
   doctor: {
     ok: false, failing: ['GitLab CLI signed in'], warnings_count: 1,
     checks: [{ name: 'Kanban database', ok: true }, { name: 'GitHub CLI signed in', ok: true }, { name: 'GitLab CLI signed in', ok: false }, { name: 'Decision trail', ok: true }, { name: 'Worker profile', ok: true }],

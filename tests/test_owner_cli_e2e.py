@@ -737,7 +737,8 @@ class TestOwnerContextSharedSlots(unittest.TestCase):
             self.assertEqual((preview[0], preview[1]["ok"]), (200, False), preview)
             self.assertIn('"1"', json.dumps(preview[1]["confirm"]["affected"]))
             self.assertEqual((bad[0], config.read_bytes()), (422, before), bad)  # nothing written
-            ((code, saved),) = self._owner_put(s.h, {"resources": {"browser": 1}, "confirmed": True})
+            ((code, saved),) = self._owner_put(s.h, {"resources": {"browser": 1}, "revision": preview[1]["confirm"]["revision"],
+                                                       "confirmed": True})
             self.assertEqual((code, saved["ok"]), (200, True), saved)
             board = s.board()
             self.assertEqual((board["labels"], board["retiring"], len(board["queued"])),
@@ -757,7 +758,7 @@ class TestOwnerContextSharedSlots(unittest.TestCase):
             store, before = s.h.data / "resources.db", config.read_bytes()
             store.chmod(0)
             try:
-                ((code, body),) = self._owner_put(s.h, {"resources": {"browser": 3}, "confirmed": True})
+                ((code, body),) = self._owner_put(s.h, {"resources": {"browser": 3}, "revision": "0" * 64, "confirmed": True})
             finally:
                 store.chmod(0o600)
             self.assertEqual((code, config.read_bytes()), (503, before), body)

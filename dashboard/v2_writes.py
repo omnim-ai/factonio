@@ -215,7 +215,7 @@ def _settle_store_failure(card_id: str, attempt: int, error: Callable[[int, str,
         raise error(503, "store_unavailable", STORE_DOWN) from None
 
 
-RESOURCES_FIELDS = ("resources", "tab", "confirmed")
+RESOURCES_FIELDS = ("resources", "tab", "confirmed", "revision")
 RESOURCES_OWNER_ONLY = "Shared resource capacity is owner-only: it cannot be changed from a Factonio worker."
 
 
@@ -235,9 +235,10 @@ def resources_board() -> dict[str, Any]:
 
 
 def resources_write(payload: Any) -> dict[str, Any]:
-    """`PUT /v2/resources` (`repos.save_resources`) of a strictly typed body ``{resources?, tab?, confirmed}`` with
-    ``resources`` or ``tab`` (no nulls, coercions or other keys): ``403`` from a worker, ``422`` on any other body or
-    a refused value, ``503`` on an unreadable store or a failed settings write; refusals write nothing."""
+    """`PUT /v2/resources` (`repos.save_resources`) of a strictly typed body ``{resources?, tab?, confirmed,
+    revision?}`` with ``resources`` or ``tab`` (no nulls, coercions or other keys): ``403`` from a worker, ``422`` on
+    any other body or a refused value, ``409`` when a confirmed ``resources`` was previewed over another list, ``503`` on an
+    unreadable store or a failed settings write; refusals write nothing."""
     if _config.in_worker_context():
         raise validation.forbidden(RESOURCES_OWNER_ONLY)
     body = validation.require_json_object(payload)
@@ -250,6 +251,8 @@ def resources_write(payload: Any) -> dict[str, Any]:
         raise validation.unprocessable("resources must be an object of resource names to slot counts or slot names.")
     try:
         return _projection_repos.save_resources(body)
+    except _projection_repos.ResourcesConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
     except _watermark.StoreUnavailableError as exc:
         raise HTTPException(503, f"Nothing was saved: {exc}.") from None
     except OSError:

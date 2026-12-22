@@ -646,7 +646,7 @@ def v2_resources(request: Request):
 
 @router.put("/v2/resources")
 def v2_put_resources(request: Request, payload: Any = Depends(_v2_json_body)):
-    """Owner preview or edit of the shared resources (`v2_writes.resources_write`): ``403`` / ``422`` / ``503``."""
+    """Owner preview or edit of the shared resources (`v2_writes.resources_write`): ``403`` / ``409`` / ``422`` / ``503``."""
     _v2_query(request, ())
     with _as_v2_error():
         return _v2_public(_schemas.ResourcesWriteResponseV2, _v2_writes.resources_write(payload))

@@ -10,13 +10,14 @@ import { Glyph } from '../../components/Glyph'
 import type { ResourcesConfirmV2, ResourcesPolicyV2, ResourcesWriteResponseV2, SharedResourceV2 } from '../../types/api.generated'
 import { Section } from './policyFields'
 import type { ErrorField, ResourceDraft } from './ResourceForm'
-import { DrainConfirm, ResourceForm, SlotChips, draftOf, draftSlots, isNumbered, newDraft } from './ResourceForm'
+import { DrainConfirm, ResourceForm, SlotChips, draftOf, draftSlots, isNumbered, missingPart, newDraft } from './ResourceForm'
 
 const LOCK = 'host'
 const RESOURCES_HREF = pageHref({ tab: 'resources' })
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 const UNREADABLE = 'Saving is off until the resource list loads: a save replaces the whole list.'
+const OUTDATED = "Saving is off: this host's Factonio is too old to check an edit against the current list. Update it."
 const CHANGED = { field: 'form', message: 'The resource list changed since this edit was checked. Review it, then save again.' } as const
 
 /** The policy read behind the shown resources: `current` when they are its own answer (false once a refresh failed, or
@@ -77,8 +78,14 @@ function useReading(resources: ResourcesPolicyV2 | undefined) {
   return { reading, fresh, readable: () => latestRef.current.config !== null }
 }
 
-/** One owner `PUT` at a time; a failure shows its error only for the draft generation it belongs to. */
-function useResourcesPut(ctx: PluginContext, current: (gen: number) => boolean) {
+/** The most slots the server allows one resource, and the list a preview was made over. An older server sends neither
+ * and checks neither: no slot name is built and no replacement is sent. */
+const slotMax = (resources: { readonly max_slots?: number }): number => resources.max_slots ?? 0
+const revisionOf = (confirm: { readonly revision?: string } | null): string | null => confirm?.revision ?? null
+
+/** One owner `PUT` at a time; a failure shows its error only for the draft generation it belongs to, and one the server
+ * refused because another list is in force also goes to `onConflict`. */
+function useResourcesPut(ctx: PluginContext, current: (gen: number) => boolean, onConflict: (gen: number) => void) {
   const locks = usePendingLocks(ctx, 'resources')
   const [error, setError] = useState<{ field: ErrorField; message: string } | null>(null)
   const send = async (body: ResourcesWrite, confirmed: boolean, gen: number): Promise<ResourcesWriteResponseV2 | null> => {
@@ -87,7 +94,9 @@ function useResourcesPut(ctx: PluginContext, current: (gen: number) => boolean) 
     try {
       return await putResources(ctx, body, confirmed)
     } catch (err) {
-      if (current(gen)) setError({ field: 'form', message: parseV2Error(err).message })
+      const failed = parseV2Error(err)
+      if (current(gen)) setError(failed.code === 'conflict' ? CHANGED : { field: 'form', message: failed.message })
+      if (failed.code === 'conflict') onConflict(gen)
       return null
     } finally {
       locks.release(LOCK)
@@ -105,7 +114,9 @@ function useResourcesPut(ctx: PluginContext, current: (gen: number) => boolean) 
  *
  * A replacement also belongs to the `reading` it was built from: it is previewed and committed only while that is
  * still the latest readable one (and the server previewed the same configuration), so a preview outlived by a changed
- * or unreadable list is dropped and the kept draft must be saved, and previewed, again.
+ * or unreadable list is dropped and the kept draft must be saved, and previewed, again. The server makes the same check
+ * under its write lock against the previewed `revision`: an edit made elsewhere that this page has not read yet is a
+ * conflict, which drops the confirmation, keeps the draft and reloads the list.
  */
 function useResourcesWrite(ctx: PluginContext, latest: ResourcesPolicyV2 | undefined) {
   const client = useQueryClient()
@@ -113,7 +124,9 @@ function useResourcesWrite(ctx: PluginContext, latest: ResourcesPolicyV2 | undef
   const [flight, setFlight] = useState(false)
   const generationRef = useRef(0)
   const current = (gen: number) => gen === generationRef.current
-  const { send, error, setError, locked } = useResourcesPut(ctx, current)
+  const refresh = () => { for (const key of ['policy', 'resources']) client.invalidateQueries({ queryKey: v2Key(key) }).catch(() => undefined) }
+  const conflicted = (gen: number) => { if (current(gen)) { generationRef.current += 1; setBusy(null) } refresh() }
+  const { send, error, setError, locked } = useResourcesPut(ctx, current, conflicted)
   const { reading, fresh, readable } = useReading(latest)
   const bump = () => { generationRef.current += 1; setBusy(null); setError(null) }
   // A confirmation over a list that changed, or was unreadable since (shown disabled), goes with the next readable one.
@@ -123,10 +136,11 @@ function useResourcesWrite(ctx: PluginContext, latest: ResourcesPolicyV2 | undef
     setBusy(null)
     setError(CHANGED)
   }, [outlived, setError])
-  const refresh = () => { for (const key of ['policy', 'resources']) client.invalidateQueries({ queryKey: v2Key(key) }).catch(() => undefined) }
-  const commit = async (edit: Edit, gen: number): Promise<boolean> => {
+  const commit = async (edit: Edit, gen: number, confirm: ResourcesConfirmV2 | null): Promise<boolean> => {
     if (!fresh(edit)) return false
-    const res = await send(edit.body, true, gen)
+    const revision = revisionOf(confirm)
+    if (edit.reading !== null && revision === null) { setError({ field: 'form', message: OUTDATED }); return false }
+    const res = await send(revision === null ? edit.body : { ...edit.body, revision }, true, gen)
     if (res === null) return false
     refresh()
     host.notify({ kind: 'success', message: edit.done })
@@ -135,20 +149,20 @@ function useResourcesWrite(ctx: PluginContext, latest: ResourcesPolicyV2 | undef
     return true
   }
   const preview = async (edit: Edit, gen: number): Promise<boolean> => {
-    if (edit.reading === null) return commit(edit, gen)
+    if (edit.reading === null) return commit(edit, gen, null)
     if (!fresh(edit)) return false
     const previewed = await send(edit.body, false, gen)
     if (previewed === null || !current(gen) || !readable()) return false
     if (!fresh(edit) || configOf(previewed.resources) !== edit.reading.config) { setError(CHANGED); refresh(); return false }
     if (previewed.confirm !== null && previewed.confirm.affected.length > 0) { setBusy({ edit, confirm: previewed.confirm, gen }); return false }
-    return commit(edit, gen)
+    return commit(edit, gen, previewed.confirm)
   }
   const flow = async (run: Promise<boolean>): Promise<boolean> => {
     setFlight(true)
     try { return await run } finally { setFlight(false) }
   }
   const write = (body: ResourcesWrite, done: string) => flow(preview({ body, done, reading: body.resources === undefined ? null : reading }, generationRef.current))
-  const confirmDrain = () => busy === null || !current(busy.gen) ? Promise.resolve(false) : flow(commit(busy.edit, busy.gen))
+  const confirmDrain = () => busy === null || !current(busy.gen) ? Promise.resolve(false) : flow(commit(busy.edit, busy.gen, busy.confirm))
   return { write, confirmDrain, busy, bump, error, setError, saving: flight || locked }
 }
 
@@ -195,7 +209,8 @@ function viewOf(served: ResourcesPolicyV2, good: ResourcesPolicyV2 | null, read:
   const resources = read.failure === null ? served : { ...served, error: `Couldn't refresh: ${read.failure}` }
   const shown = resources.error !== null && good !== null ? good : resources
   const loading = !read.current && read.failure === null
-  return { resources, shown, loading, stale: loading || shown !== resources, blocked: read.current && resources.error === null ? null : UNREADABLE }
+  const blocked = !read.current || resources.error !== null ? UNREADABLE : slotMax(resources) === 0 ? OUTDATED : null
+  return { resources, shown, loading, stale: loading || shown !== resources, blocked }
 }
 
 interface BodyProps {
@@ -234,7 +249,7 @@ export function ResourcesSection({ ctx, resources: served, read }: { ctx: Plugin
   const finish = (pending: Promise<boolean>) => { void pending.then(ok => { if (ok) open(null) }) }
   const save = (e: FormEvent<HTMLFormElement>, d: ResourceDraft) => {
     e.preventDefault()
-    if (saving || blocked !== null) return
+    if (saving || blocked !== null || missingPart(d, slotMax(resources)) !== null) return
     const name = d.name.trim()
     const others = othersOf(resources, d)
     if (Object.hasOwn(others, name)) setError({ field: 'name', message: `Another resource is named ${name}.` })
@@ -242,7 +257,7 @@ export function ResourcesSection({ ctx, resources: served, read }: { ctx: Plugin
   }
   const remove = (d: ResourceDraft) => { if (blocked === null) finish(write({ resources: othersOf(resources, d) }, `Removed ${d.original ?? ''}`)) }
   const choice = drainConfirm(busy, saving, blocked, () => finish(confirmDrain()), bump)
-  const form = (d: ResourceDraft): ReactNode => <ResourceForm key="form" d={d} usage={editedOf(shown, d)} hints={resources} onChange={next => { bump(); setDraft(next) }} error={error} saving={saving}
+  const form = (d: ResourceDraft): ReactNode => <ResourceForm key="form" d={d} usage={editedOf(shown, d)} hints={resources} max={slotMax(resources)} onChange={next => { bump(); setDraft(next) }} error={error} saving={saving}
     busy={choice} note={staleNote(resources, d)} blocked={blocked} onSubmit={e => save(e, d)} onCancel={() => open(null)} onRemove={() => remove(d)} />
   const where = placement(shown, draft)
   const toggle = () => { void write({ tab: !resources.tab }, resources.tab ? 'Resources tab hidden' : 'Resources tab shown') }

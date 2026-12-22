@@ -10,6 +10,8 @@ carries a checkout path, an approval key or a host path.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -45,6 +47,7 @@ from ..foundation.store_kanban import (
     WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro, resolve_kanban_db_path, task_workstream,
 )
 from ..foundation.validators import (
+    MAX_RESOURCE_SLOTS,
     RESOURCE_NAME_HINT,
     RESOURCE_SLOT_HINT,
     is_resource_name,
@@ -704,6 +707,32 @@ def _capacities(settings: Mapping[str, Any]) -> tuple[dict[str, tuple[str, ...]]
         return {}, str(exc)
 
 
+_REVISION_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+class ResourcesConflictError(RuntimeError):
+    """``settings.resources`` is no longer the configuration a confirmed replacement was previewed over."""
+
+
+def _resources_revision(settings: Mapping[str, Any]) -> str:
+    """What a replacement is previewed over: a digest of the configured resources and their slots in order, never of
+    live use. Equal capacity spelled another way (``1`` or ``["0"]``) is the same revision; an invalid setting has
+    its own."""
+    capacities, error = _capacities(settings)
+    state = sorted(capacities.items()) if error is None else repr(settings.get("resources"))
+    return hashlib.sha256(json.dumps(state).encode()).hexdigest()
+
+
+def _check_revision_field(body: Mapping[str, Any]) -> None:
+    """``ValueError`` unless ``revision`` comes with a confirmed ``resources`` replacement, always and only."""
+    replaces = body["confirmed"] is True and "resources" in body
+    revision = body.get("revision")
+    if replaces and not (isinstance(revision, str) and _REVISION_RE.fullmatch(revision)):
+        raise ValueError("A confirmed resources write needs the revision its preview answered.")
+    if not replaces and "revision" in body:
+        raise ValueError("revision goes only with a confirmed resources write.")
+
+
 _NAME_KEYS = frozenset({"name"})
 _LABEL_KEYS = frozenset({"slots", "busy", "retiring", "label", "labels"})
 
@@ -750,7 +779,7 @@ def resources_policy(settings: Mapping[str, Any], rows: Optional[list[dict[str, 
               "busy": [label for label, _ in view["held"]], "retiring": view["retiring"], "configured": name in capacities}
              for name, view in resource_slots.board(rows or [], capacities).items() if view["labels"] or view["held"]]
     block = {"tab": settings.get("resources_tab") is True, "name_hint": RESOURCE_NAME_HINT,
-             "slot_hint": RESOURCE_SLOT_HINT, "error": error, "items": items}
+             "slot_hint": RESOURCE_SLOT_HINT, "max_slots": MAX_RESOURCE_SLOTS, "error": error, "items": items}
     return _served_resources(block, host_roots(read_registry()) if roots is None else roots)
 
 
@@ -800,10 +829,14 @@ def save_resources(body: Mapping[str, Any]) -> dict[str, Any]:
     """The owner's ``PUT /v2/resources`` (``body`` already strictly typed), under the settings lock: ``config.yaml``,
     `resources.db` and the repository registry must all be readable before anything is written, whatever the write.
     ``confirmed: false`` previews the busy labels the edit removes (they finish before they go: removing capacity always drains) and
-    writes nothing; ``confirmed: true`` writes ``resources`` / ``tab`` in one atomic write. ``ValueError`` for an
+    writes nothing; ``confirmed: true`` writes ``resources`` / ``tab`` in one atomic write. A preview answers the
+    ``revision`` it was made over and a confirmed ``resources`` must bring it: when another configuration is in force
+    under the lock, `ResourcesConflictError` and nothing is written, ``tab`` included (repeating an edit already in
+    force still succeeds: it replaces nothing). ``ValueError`` for an
     invalid value and `StoreUnavailableError` for an unreadable store or a failed settings write, both with
     ``config.yaml`` unchanged. The served policy is complete before the write, which is the last step that can fail:
     a saved edit is never answered as refused."""
+    _check_revision_field(body)
     saved: Optional[dict[str, Any]] = None
     try:
         with config.settings_lock():
@@ -816,8 +849,11 @@ def save_resources(body: Mapping[str, Any]) -> dict[str, Any]:
             if body["confirmed"] is not True:
                 old, _ = _capacities(settings)
                 new = validate_host_resources(body["resources"]) if "resources" in body else old
-                confirm = _served_resources(_confirm(rows, old, new), roots)
+                confirm = {**_served_resources(_confirm(rows, old, new), roots), "revision": _resources_revision(settings)}
                 return {"ok": False, "resources": resources_policy(settings, rows, roots), "confirm": confirm}
+            if "resources" in write and _resources_revision(settings) not in (
+                    body["revision"], _resources_revision({**settings, **write})):
+                raise ResourcesConflictError("Nothing was saved: the resource list changed since this edit was checked.")
             response = {"ok": True, "resources": resources_policy({**settings, **write}, rows, roots), "confirm": None}
             try:
                 config.save_settings(write)

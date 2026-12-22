@@ -879,6 +879,7 @@ def break_resource_store(kind: str) -> None:
             path.chmod(0)
 
 
+ANY_REVISION = "0" * 64  # well formed, of no configuration
 STORE_BREAKS = ("corrupt", "directory", "unreadable", "symlink", "no_slots_table", "newer_version")
 
 
@@ -896,6 +897,16 @@ class TestSharedResources(unittest.TestCase):
     def _put(client: Any, body: Any) -> Any:
         return client.put(f"{API}/v2/resources", json=body)
 
+    def _save(self, client: Any, resources: Any, **more: Any) -> Any:
+        """A confirmed replacement with the revision of its own fresh preview."""
+        return self._put(client, {"resources": resources, **more, "confirmed": True,
+                                  "revision": self._revision(client, resources)})
+
+    def _revision(self, client: Any, resources: Any) -> str:
+        preview = self._put(client, {"resources": resources, "confirmed": False})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        return preview.json()["confirm"]["revision"]
+
     @staticmethod
     def _hold(claims: dict[str, int], caps: dict[str, tuple[str, ...]], hook: str = "e2e") -> Any:
         from factonio.harness.runtime_parts.resource_store import Reservation
@@ -908,7 +919,8 @@ class TestSharedResources(unittest.TestCase):
     def test_policy_serves_configured_resources_with_live_use(self):
         with _home() as (home, client, _):
             policy = client.get(f"{API}/v2/policy").json()["resources"]
-            self.assertEqual(policy, {"tab": False, "name_hint": HINTS[0], "slot_hint": HINTS[1], "items": [], "error": None})
+            self.assertEqual(policy, {"tab": False, "name_hint": HINTS[0], "slot_hint": HINTS[1], "max_slots": 4096,
+                                      "items": [], "error": None})
             _write_settings(home, {"resources": {"browser": 1, "port": ["10001", "10002"]}})
             client.get(f"{API}/v2/policy")  # warm any lazily created state before the snapshot
             held = self._hold({"port": 1}, {"port": ("10001", "10002")})
@@ -932,7 +944,7 @@ class TestSharedResources(unittest.TestCase):
 
         with _home() as (home, client, _):
             _write_settings(home, {"stale_heartbeat_minutes": 30})
-            res = self._put(client, {"resources": {"browser": ["0"], "port": ["10001", "10002"]}, "confirmed": True})
+            res = self._save(client, {"browser": ["0"], "port": ["10001", "10002"]})
             self.assertEqual(res.status_code, 200, res.text)
             body = res.json()
             self.assertEqual((body["ok"], body["confirm"], "stopping" in body), (True, None, False))
@@ -942,7 +954,7 @@ class TestSharedResources(unittest.TestCase):
             settings = config.load_settings(use_root=True)
             self.assertEqual((settings["resources"], settings["stale_heartbeat_minutes"]),
                              ({"browser": 1, "port": ["10001", "10002"]}, 30))
-            self.assertEqual(self._put(client, {"resources": {}, "confirmed": True}).json()["resources"]["items"], [])
+            self.assertEqual(self._save(client, {}).json()["resources"]["items"], [])
 
     def test_put_refuses_bad_or_worker_requests_without_writing(self):
         with _home() as (home, client, _):
@@ -956,13 +968,15 @@ class TestSharedResources(unittest.TestCase):
                          {"confirmed": True}, [1], {"tab": "yes", "confirmed": True}, {"tab": True, "stop": True, "confirmed": True},
                          {"resources": {"b": ["0"]}, "tab": 1, "confirmed": True}, {"resources": {"b": 1}, "stop": True,
                                                                                      "confirmed": True}):
+                if isinstance(body, dict) and body.get("confirmed") is True and "resources" in body:
+                    body = {**body, "revision": ANY_REVISION}  # refused for its own fault, not a missing revision
                 with self.subTest(body=body):
                     res = self._put(client, body)
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
             res = client.put(f"{API}/v2/resources?x=1", json={"tab": True, "confirmed": True})
             self.assertEqual(res.status_code, 422)
             with mock.patch.object(config, "is_worker_profile", return_value=True):
-                res = self._put(client, {"resources": {"browser": ["0", "1"]}, "confirmed": True})
+                res = self._put(client, {"resources": {"browser": ["0", "1"]}, "revision": ANY_REVISION, "confirmed": True})
             self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"))
             self.assertEqual((home / "config.yaml").read_bytes(), before)
 
@@ -973,10 +987,11 @@ class TestSharedResources(unittest.TestCase):
             for kind in WORKER_ORIGINS:
                 with self.subTest(origin=kind), worker_origin(kind), \
                         mock.patch.object(config, "read_plugin_settings_strict", side_effect=AssertionError("read")):
-                    res = self._put(client, {"resources": {"browser": ["0", "1"]}, "tab": True, "confirmed": True})
+                    res = self._put(client, {"resources": {"browser": ["0", "1"]}, "tab": True, "revision": ANY_REVISION,
+                                             "confirmed": True})
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"), res.text)
             self.assertEqual((home / "config.yaml").read_bytes(), before)
-            res = self._put(client, {"resources": {"browser": ["0", "1"]}, "confirmed": True})
+            res = self._save(client, {"browser": ["0", "1"]})
             self.assertEqual(res.status_code, 200, res.text)
             self.assertEqual(config.load_settings(use_root=True)["resources"], {"browser": 2})
 
@@ -987,7 +1002,7 @@ class TestSharedResources(unittest.TestCase):
             self.assertEqual(res.status_code, 200, res.text)
             self.assertTrue(res.json()["resources"]["tab"])
             self.assertEqual(config.load_settings(use_root=True)["resources"], {"browser": 1})
-            res = self._put(client, {"resources": {"gpu": 2}, "tab": False, "confirmed": True})
+            res = self._save(client, {"gpu": 2}, tab=False)
             self.assertEqual((res.json()["resources"]["tab"], [i["name"] for i in res.json()["resources"]["items"]]),
                              (False, ["gpu"]))
             self.assertIs(config.load_settings(use_root=True)["resources_tab"], False)
@@ -1002,13 +1017,13 @@ class TestSharedResources(unittest.TestCase):
                 before = (home / "config.yaml").read_bytes()
                 rows = resource_store_rows()
                 preview = self._put(client, {"resources": {"browser": 1}, "confirmed": False}).json()
-                self.assertEqual((preview["ok"], preview["confirm"]),
-                                 (False, {"affected": [{"name": "browser", "labels": ["1"]}]}))
+                self.assertEqual((preview["ok"], preview["confirm"]["affected"]),
+                                 (False, [{"name": "browser", "labels": ["1"]}]))
                 self.assertEqual((home / "config.yaml").read_bytes(), before)
                 res = self._put(client, {"resources": {"browser": 1}, "stop": True, "confirmed": True})
                 self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
                 self.assertEqual((home / "config.yaml").read_bytes(), before)  # Stop now is not part of this API
-                res = self._put(client, {"resources": {"browser": 1}, "confirmed": True})
+                res = self._save(client, {"browser": 1})
                 self.assertEqual((res.status_code, sorted(res.json())), (200, ["confirm", "ok", "resources"]), res.text)
                 self.assertEqual(resource_store_rows(), rows)  # every holder keeps running: removal always drains
                 browser = res.json()["resources"]["items"][0]
@@ -1026,18 +1041,124 @@ class TestSharedResources(unittest.TestCase):
             _write_settings(home, {"resources": {"browser": 1, "port": ["4107"]}})
             draining = self._hold({"port": 1}, {"port": ("4107",)})
             try:
-                res = self._put(client, {"resources": {"browser": 1}, "confirmed": True})
+                res = self._save(client, {"browser": 1})
                 items = {i["name"]: i for i in res.json()["resources"]["items"]}
                 self.assertEqual((items["port"]["configured"], items["port"]["slots"], items["port"]["busy"]),
                                  (False, [], ["4107"]))
                 self.assertTrue(items["browser"]["configured"])
                 # the editable capacity (configured items only) round-trips; the draining port is never resubmitted
                 capacity = {i["name"]: i["slots"] for i in items.values() if i["configured"]}
-                res = self._put(client, {"resources": {**capacity, "gpu": 1}, "confirmed": True})
+                res = self._save(client, {**capacity, "gpu": 1})
                 self.assertEqual(res.status_code, 200, res.text)
                 self.assertEqual(config.load_settings(use_root=True)["resources"], {"browser": 1, "gpu": 1})
             finally:
                 draining.close()
+
+    def test_a_confirmed_replacement_previewed_over_another_list_conflicts_and_writes_nothing(self):
+        start = {"browser": 2, "port": ["10001", "10002"]}
+        reduce, grow = {**start, "browser": 1}, {**start, "browser": 3}
+        for edited in ({**start, "gpu": 1}, {"browser": 2}, {**start, "browser": 4}, {**start, "port": ["10002", "10001"]}, {}):
+            for wanted, more in ((reduce, {}), (grow, {}), (grow, {"tab": True})):
+                with self.subTest(edited=edited, wanted=wanted, more=more), _home() as (home, client, _):
+                    _write_settings(home, {"resources": start})
+                    caps = {"browser": ("0", "1")}
+                    held = [self._hold({"browser": 1}, caps, hook) for hook in ("a", "b")]
+                    try:
+                        preview = self._put(client, {"resources": wanted, "confirmed": False}).json()["confirm"]
+                        self.assertEqual(preview["affected"], [{"name": "browser", "labels": ["1"]}] if wanted is reduce else [])
+                        self.assertEqual(self._save(client, edited).status_code, 200)  # another session, unseen by this one
+                        before = (home / "config.yaml").read_bytes()
+                        res = self._put(client, {"resources": wanted, **more, "revision": preview["revision"], "confirmed": True})
+                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"), res.text)
+                        self.assertIn("Nothing was saved", res.json()["detail"]["message"])
+                        self.assertEqual((home / "config.yaml").read_bytes(), before)  # the newer list, and the tab, survive
+                        self.assertEqual(self._save(client, wanted, **more).status_code, 200)  # after a fresh preview
+                    finally:
+                        for hold in held:
+                            hold.close()
+
+    def test_live_use_other_settings_and_equal_spellings_keep_a_preview_valid_and_a_repeat_adds_nothing(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 2}})
+            wanted = {"browser": 2, "gpu": 1}
+            revision = self._revision(client, wanted)
+            held = self._hold({"browser": 1}, {"browser": ("0", "1")})  # only its use changed since the preview
+            try:
+                self.assertEqual(self._put(client, {"tab": True, "confirmed": True}).status_code, 200)  # the tab saves alone
+                _write_settings(home, {"resources": {"browser": ["0", "1"]}, "resources_tab": True, "stale_heartbeat_minutes": 30})
+                body = {"resources": wanted, "revision": revision, "confirmed": True}
+                for _ in range(2):  # the repeat asks for the list already in force: it replaces nothing
+                    res = self._put(client, body)
+                    self.assertEqual(res.status_code, 200, res.text)
+                    settings = config.load_settings(use_root=True)
+                    self.assertEqual((settings["resources"], settings["resources_tab"], settings["stale_heartbeat_minutes"]),
+                                     (wanted, True, 30))
+                self.assertEqual(self._save(client, {"browser": 2}).status_code, 200)
+                before = (home / "config.yaml").read_bytes()
+                revision = self._revision(client, {})
+                self.assertEqual(self._save(client, wanted).status_code, 200)
+                self.assertEqual(self._put(client, {"resources": {}, "revision": revision, "confirmed": True}).status_code, 409)
+                self.assertEqual(self._save(client, {"browser": 2}).status_code, 200)
+                self.assertEqual((home / "config.yaml").read_bytes(), before)
+            finally:
+                held.close()
+
+    def test_a_confirmed_replacement_never_goes_without_its_previews_revision(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1}})
+            revision = self._revision(client, {"browser": 2})
+            before = (home / "config.yaml").read_bytes()
+            bodies: list[dict[str, Any]] = [{"resources": {"browser": 2}, "confirmed": True},
+                                            {"resources": {"browser": 1}, "confirmed": True},  # even one that changes nothing
+                                            {"resources": {"browser": 2}, "tab": True, "confirmed": True},
+                                            {"resources": {"browser": 2}, "revision": revision, "confirmed": False},
+                                            {"tab": True, "revision": revision, "confirmed": True}]
+            bodies += [{"resources": {"browser": 2}, "revision": bad, "confirmed": True}
+                       for bad in (None, "", " ", True, 1, [revision], {}, revision[:-1], revision.upper() + "A", revision + "\n")]
+            for body in bodies:
+                with self.subTest(body=body):
+                    res = self._put(client, body)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
+                    self.assertEqual((home / "config.yaml").read_bytes(), before)
+            res = self._put(client, {"resources": {"browser": 2}, "revision": ANY_REVISION, "confirmed": True})
+            self.assertEqual((res.status_code, (home / "config.yaml").read_bytes()), (409, before))
+            res = self._put(client, {"resources": {"browser": 2}, "revision": revision, "confirmed": True})
+            self.assertEqual(res.status_code, 200, res.text)
+
+    def test_an_invalid_setting_is_replaced_only_over_the_value_previewed(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 0}})
+            for wanted in ({"browser": 1}, {}):  # an invalid setting is not the empty list
+                revision = self._revision(client, wanted)
+                _write_settings(home, {"resources": {"browser": -1}})
+                res = self._put(client, {"resources": wanted, "revision": revision, "confirmed": True})
+                self.assertEqual((res.status_code, config.load_settings(use_root=True)["resources"]), (409, {"browser": -1}))
+                self.assertEqual(self._save(client, wanted).status_code, 200)
+                _write_settings(home, {"resources": {"browser": 0}})
+
+    def test_at_most_4096_slots_per_resource_numbered_or_named_and_more_is_refused_whole(self):
+        names = [f"n{i}" for i in range(4097)]
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1}, "stale_heartbeat_minutes": 30})
+            before = (home / "config.yaml").read_bytes()
+            for bad in (4097, 1_000_000_000, 10 ** 30, names):
+                for confirmed in (False, True):
+                    with self.subTest(bad=str(bad)[:12], confirmed=confirmed):
+                        bound = {"revision": ANY_REVISION} if confirmed else {}
+                        res = self._put(client, {"resources": {"browser": 1, "pool": bad}, **bound, "confirmed": confirmed})
+                        self.assertEqual((res.status_code, res.json()["detail"]["message"]),
+                                         (422, "settings.resources.pool has too many slots: at most 4096 per resource"))
+                        self.assertEqual((home / "config.yaml").read_bytes(), before)
+            for wanted in (4096, names[:4096]):
+                res = self._save(client, {"browser": 1, "pool": wanted})
+                self.assertEqual(res.status_code, 200, res.text[:200])
+                pool = res.json()["resources"]["items"][1]["slots"]
+                self.assertEqual(pool, names[:4096] if isinstance(wanted, list) else [str(i) for i in range(4096)])
+                self.assertEqual(config.load_settings(use_root=True)["resources"], {"browser": 1, "pool": wanted})
+            _write_settings(home, {"resources": {"browser": 1, "pool": 10 ** 30}})  # by hand: an error on every read
+            for path in ("policy", "resources"):
+                body = client.get(f"{API}/v2/{path}").json()
+                self.assertIn("at most 4096", (body["resources"] if path == "policy" else body)["error"])
 
     def test_every_write_checks_the_slot_store_first_and_a_refused_write_changes_nothing(self):
         for kind in STORE_BREAKS:
@@ -1052,7 +1173,8 @@ class TestSharedResources(unittest.TestCase):
                      {"resources": {"browser": 2}, "tab": True}):
             for confirmed in (True, False):
                 with self.subTest(kind=kind, body=body, confirmed=confirmed):
-                    res = self._put(client, {**body, "confirmed": confirmed})
+                    bound = {"revision": ANY_REVISION} if confirmed and "resources" in body else {}
+                    res = self._put(client, {**body, **bound, "confirmed": confirmed})
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"),
                                      res.text)
                     self.assertNotIn(str(home), res.text)
@@ -1069,7 +1191,7 @@ class TestSharedResources(unittest.TestCase):
                 corrupt()
                 self._refuse_every_write(home, client, (home / "config.yaml").read_bytes(), "registry")
                 _write_registry(good)  # the same edit saves once the registry is readable
-                res = self._put(client, {"resources": {"browser": 2}, "confirmed": True})
+                res = self._save(client, {"browser": 2})
                 self.assertEqual((res.status_code, config.load_settings(use_root=True)["resources"]), (200, {"browser": 2}))
 
         real_save, real_lock, held = config.save_settings, config.settings_lock, []
@@ -1092,8 +1214,9 @@ class TestSharedResources(unittest.TestCase):
                       mock.patch.object(config, "settings_lock", lock_failing_on_release)):
             with self.subTest(after=after), _home() as (home, client, _):
                 _write_settings(home, {"resources": {"browser": 1}})
+                revision = self._revision(client, {"browser": 2})
                 with after:
-                    res = self._put(client, {"resources": {"browser": 2}, "tab": True, "confirmed": True})
+                    res = self._put(client, {"resources": {"browser": 2}, "tab": True, "revision": revision, "confirmed": True})
                 self.assertEqual((res.status_code, res.json()["ok"]), (200, True), res.text)
                 served = res.json()["resources"]
                 self.assertEqual((served["tab"], [(i["name"], i["slots"]) for i in served["items"]]),
@@ -1103,11 +1226,12 @@ class TestSharedResources(unittest.TestCase):
     def test_a_failed_settings_write_is_a_safe_503_and_changes_nothing(self):
         with _home() as (home, client, _):
             _write_settings(home, {"resources": {"browser": 1}})
+            revision = self._revision(client, {"browser": 2})
             before = (home / "config.yaml").read_bytes()
             failures = (mock.patch.object(config, "write_settings", side_effect=OSError(28, "No space left", str(home))),
                         mock.patch.object(config, "settings_lock", side_effect=PermissionError(13, "denied", str(home))))
             for failure in failures:
-                for body in ({"resources": {"browser": 2}, "confirmed": True}, {"tab": True, "confirmed": True}):
+                for body in ({"resources": {"browser": 2}, "revision": revision, "confirmed": True}, {"tab": True, "confirmed": True}):
                     with self.subTest(failure=failure, body=body), failure:
                         res = self._put(client, body)
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"),
@@ -1115,7 +1239,7 @@ class TestSharedResources(unittest.TestCase):
                     self.assertTrue(res.json()["detail"]["message"].startswith("Nothing was saved"))
                     self.assertNotIn(str(home), res.text)
                     self.assertEqual((home / "config.yaml").read_bytes(), before)
-            res = self._put(client, {"resources": {"browser": 2}, "confirmed": True})  # a retry once it works
+            res = self._save(client, {"browser": 2})  # a retry once it works
             self.assertEqual((res.status_code, config.load_settings(use_root=True)["resources"]), (200, {"browser": 2}))
 
     def test_display_text_passes_the_public_redaction_and_identities_are_exact(self):
@@ -1234,7 +1358,7 @@ class TestSharedResources(unittest.TestCase):
                 with self.assertRaises(ResourceStoreError):  # no second grant of the held label
                     Reservation({"browser": 1}, "other", "web")
                 before = (home / "config.yaml").read_bytes()
-                res = self._put(client, {"resources": {"browser": 2}, "confirmed": True})
+                res = self._put(client, {"resources": {"browser": 2}, "revision": ANY_REVISION, "confirmed": True})
                 self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                 self.assertEqual((home / "config.yaml").read_bytes(), before)
             finally:
@@ -1246,9 +1370,9 @@ class TestSharedResources(unittest.TestCase):
             _write_settings(home, {"resources": {"browser": 1, name: [longest, "4103", "x.y_z:9-1"]}})
             original = (home / "config.yaml").read_bytes()
             for label in ("a/b", "a" * 65):
-                res = self._put(client, {"resources": {name: [label]}, "confirmed": True})
+                res = self._put(client, {"resources": {name: [label]}, "revision": ANY_REVISION, "confirmed": True})
                 self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
-            res = self._put(client, {"resources": {"P" + "p" * 64: 1}, "confirmed": True})  # a 65-character name
+            res = self._put(client, {"resources": {"P" + "p" * 64: 1}, "revision": ANY_REVISION, "confirmed": True})  # 65 characters
             self.assertEqual(res.status_code, 422, res.text)
             self.assertEqual((home / "config.yaml").read_bytes(), original)
             held = self._hold({name: 1}, {name: (longest,)})
@@ -1259,14 +1383,14 @@ class TestSharedResources(unittest.TestCase):
                 self.assertEqual(others, {name: [longest, "4103", "x.y_z:9-1"]})
                 board = {i["name"]: i for i in client.get(f"{API}/v2/resources").json()["items"]}
                 self.assertEqual([s["label"] for s in board[name]["slots"]], [longest, "4103", "x.y_z:9-1"])
-                res = self._put(client, {"resources": {**others, "browser": 2}, "confirmed": True})
+                res = self._save(client, {**others, "browser": 2})
                 self.assertEqual(res.status_code, 200, res.text)
                 self.assertEqual(config.load_settings(use_root=True)["resources"],
                                  {"browser": 2, name: [longest, "4103", "x.y_z:9-1"]})
                 served = {i["name"]: (i["slots"], i["busy"]) for i in res.json()["resources"]["items"]}
                 self.assertEqual(served[name], ([longest, "4103", "x.y_z:9-1"], [longest]))
                 preview = self._put(client, {"resources": {"browser": 2}, "confirmed": False}).json()
-                self.assertEqual(preview["confirm"], {"affected": [{"name": name, "labels": [longest]}]})
+                self.assertEqual(preview["confirm"]["affected"], [{"name": name, "labels": [longest]}])
             finally:
                 held.close()
 

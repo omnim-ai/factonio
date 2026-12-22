@@ -183,10 +183,11 @@ export const getRepo = (ctx: Rest, slug: string) => ctx.rest<RepoDetailV2>(`/v2/
 export const getRepoHarness = (ctx: Rest, slug: string) => ctx.rest<RepoHarnessV2>(`/v2/repos/${seg(slug)}/harness`)
 export const getPolicy = (ctx: Rest) => ctx.rest<PolicyResponse>('/v2/policy')
 export const getResources = (ctx: Rest) => ctx.rest<ResourcesBoardV2>('/v2/resources')
-/** The `PUT /v2/resources` body: the owner's whole set of shared resources (name -> slot names) and/or the Resources tab. */
-export interface ResourcesWrite { readonly resources?: Readonly<Record<string, readonly string[]>>; readonly tab?: boolean }
+/** The `PUT /v2/resources` body: the owner's whole set of shared resources (name -> slot names) and/or the Resources tab.
+ * A confirmed `resources` carries the `revision` its preview answered. */
+export interface ResourcesWrite { readonly resources?: Readonly<Record<string, readonly string[]>>; readonly tab?: boolean; readonly revision?: string }
 /** `PUT /v2/resources`: `confirmed: false` previews which busy slots the edit removes (they drain; nothing is
- * written); `confirmed: true` writes `resources` and `tab` together. */
+ * written); `confirmed: true` writes `resources` and `tab` together, or is a 409 once another list is in force. */
 export const putResources = (ctx: Rest, write: ResourcesWrite, confirmed: boolean) =>
   ctx.rest<ResourcesWriteResponseV2>('/v2/resources', { method: 'PUT', body: { ...write, confirmed } })
 export const getInsights = (ctx: Rest, query?: InsightsQuery) => ctx.rest<InsightsResponse | InsightsPerformanceResponse>(withQuery('/v2/insights', QUERY_PARAMS.insights, query))

@@ -58,22 +58,28 @@ export function draftOf(name: string, slots: readonly string[]): ResourceDraft {
   return { original: name, name, count: slots.length, naming: numbered ? 'numbered' : 'named', start: numbered ? first : '0', named: numbered ? [] : slots }
 }
 
+/** Whether the draft asks for more slots than the server allows: then no slot name is ever built from it. */
+const tooMany = (d: ResourceDraft, max: number) => d.count > max
+const slotLimit = (max: number) => `A resource can have at most ${max.toLocaleString('en-US')} slots.`
+
 /** Why Create or Save is off, or null when the draft can be sent. */
-export function missingPart(d: ResourceDraft): string | null {
+export function missingPart(d: ResourceDraft, max: number): string | null {
   if (d.name.trim() === '') return 'Name the resource to continue.'
+  if (tooMany(d, max)) return 'Lower the number of slots to continue.'
   return d.naming === 'numbered' && !WHOLE.test(d.start.trim()) ? 'Numbering starts from a whole number.' : null
 }
 
 const text = (e: ChangeEvent<HTMLInputElement>) => String(e.target.value)
 type Edit = (d: ResourceDraft) => void
 
-function SlotCount({ d, onChange }: { d: ResourceDraft; onChange: Edit }) {
+/** A count past `max` stays as typed (never clamped), so the form says so and is not finished. */
+function SlotCount({ d, max, onChange }: { d: ResourceDraft; max: number; onChange: Edit }) {
   const set = (n: number) => onChange({ ...d, count: Math.max(1, n) })
   return <span className="fc2-res-step" role="group" aria-label="Number of slots">
     <button key="d" type="button" className="fc2-btn fc2-btn--sm" data-action="fewer-slots" aria-label="Fewer slots" disabled={d.count <= 1} onClick={() => set(d.count - 1)}><Glyph kind="dash" /></button>
-    <input key="n" name="count" className="fc2-in" type="number" min={1} step={1} aria-label="Number of slots" value={String(d.count)}
-      onChange={(e: ChangeEvent<HTMLInputElement>) => { const n = Number.parseInt(text(e), 10); if (Number.isInteger(n)) set(n) }} />
-    <button key="u" type="button" className="fc2-btn fc2-btn--sm" data-action="more-slots" aria-label="More slots" onClick={() => set(d.count + 1)}><Glyph kind="plus" /></button>
+    <input key="n" name="count" className="fc2-in" type="number" min={1} step={1} max={max} aria-label="Number of slots" aria-invalid={tooMany(d, max) ? 'true' : undefined} value={String(d.count)}
+      onChange={(e: ChangeEvent<HTMLInputElement>) => { const n = Number(text(e) || Number.NaN); if (Number.isInteger(n)) set(n) }} />
+    <button key="u" type="button" className="fc2-btn fc2-btn--sm" data-action="more-slots" aria-label="More slots" disabled={d.count >= max} onClick={() => set(d.count + 1)}><Glyph kind="plus" /></button>
   </span>
 }
 
@@ -101,11 +107,12 @@ function NamedSlots({ d, onChange }: { d: ResourceDraft; onChange: Edit }) {
   </div>
 }
 
-function Slots({ d, onChange, hint }: { d: ResourceDraft; onChange: Edit; hint: string }) {
+function Slots({ d, max, onChange, hint }: { d: ResourceDraft; max: number; onChange: Edit; hint: string }) {
+  const names = d.naming === 'numbered' ? () => <SlotChips key="p" slots={draftSlots(d)} numbered /> : () => <NamedSlots key="p" d={d} onChange={onChange} />
   return <div className="fc2-field">
     <span key="l" className="fc2-label">{'Slots'}</span>
     <div key="c" className="fc2-res-actions">
-      <SlotCount key="n" d={d} onChange={onChange} />
+      <SlotCount key="n" d={d} max={max} onChange={onChange} />
       <Seg key="m" label="Slot naming" options={NAMINGS} value={d.naming} onChange={v => onChange({ ...d, naming: v as Naming })} />
       {d.naming === 'numbered' ? <label key="s" className="fc2-res-actions">
         <span key="t" className="fc2-help">{'from'}</span>
@@ -113,14 +120,14 @@ function Slots({ d, onChange, hint }: { d: ResourceDraft; onChange: Edit; hint: 
           onChange={(e: ChangeEvent<HTMLInputElement>) => onChange({ ...d, start: text(e) })} />
       </label> : null}
     </div>
-    {d.naming === 'numbered' ? <SlotChips key="p" slots={draftSlots(d)} numbered /> : <NamedSlots key="p" d={d} onChange={onChange} />}
+    {tooMany(d, max) ? <p key="max" className="fc2-err" role="alert" data-slot-limit="true">{slotLimit(max)}</p> : names()}
     {d.naming === 'named' ? <p key="h" className="fc2-help">{`A blank slot takes the number shown in it. ${hint}`}</p> : null}
   </div>
 }
 
 function EnvLine({ d }: { d: ResourceDraft }) {
   const name = d.name.trim()
-  const first = draftSlots(d)[0]
+  const first = draftSlots({ ...d, count: 1 })[0]
   if (name === '' || !first) return null
   return <p className="fc2-help">{'Each hook that claims '}<code className="fc2-mono">{name}</code>{' gets '}
     <code className="fc2-mono">{`FACTONIO_RESOURCE_${name.toUpperCase()}`}</code>{' set to the slot it holds, for example '}<code className="fc2-mono">{first}</code>{'.'}</p>
@@ -152,11 +159,11 @@ const SaveButton = ({ d, saving, disabled }: { d: ResourceDraft; saving: boolean
   <button type="submit" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="save-resources" disabled={disabled} aria-busy={saving ? 'true' : 'false'}>{saving ? 'Saving…' : d.original === null ? 'Create' : 'Save'}</button>
 
 /** Remove…, why saving is off (`blocked`, else what the draft misses), Cancel and Save or Create. */
-function FormBar({ d, saving, blocked, onCancel, onRemove }: { d: ResourceDraft; saving: boolean; blocked: string | null; onCancel: () => void; onRemove: () => void }) {
+function FormBar({ d, max, saving, blocked, onCancel, onRemove }: { d: ResourceDraft; max: number; saving: boolean; blocked: string | null; onCancel: () => void; onRemove: () => void }) {
   const [confirming, setConfirming] = useState(false)
   // An unreadable list withdraws the question: once it is back, removing has to be asked for again.
   useEffect(() => { if (blocked !== null) setConfirming(false) }, [blocked])
-  const missing = blocked ?? missingPart(d)
+  const missing = blocked ?? missingPart(d, max)
   const locked = saving || blocked !== null
   if (confirming) return <ConfirmRemove name={d.original ?? ''} saving={locked} onKeep={() => setConfirming(false)} onRemove={onRemove} />
   return <div className="fc2-res-actions fc2-res-formbar">
@@ -190,8 +197,8 @@ function NameField({ d, hint, error, onChange }: { d: ResourceDraft; hint: strin
 /** The create/edit form: name, how many slots and how they are named, disabled while a save is in flight. The
  * server validates the name on save and decides which slots in use it removes (`busy`, its drain confirmation).
  * `note` says the draft's resource is no longer configured; `blocked` says why saving is off (an unreadable list). */
-export function ResourceForm({ d, usage, hints, onChange, error, saving, busy, note, blocked, onSubmit, onCancel, onRemove }: {
-  d: ResourceDraft; usage: SharedResourceV2 | undefined; hints: Pick<ResourcesPolicyV2, 'name_hint' | 'slot_hint'>; onChange: Edit
+export function ResourceForm({ d, usage, hints, max, onChange, error, saving, busy, note, blocked, onSubmit, onCancel, onRemove }: {
+  d: ResourceDraft; usage: SharedResourceV2 | undefined; hints: Pick<ResourcesPolicyV2, 'name_hint' | 'slot_hint'>; max: number; onChange: Edit
   error: { field: ErrorField; message: string } | null; saving: boolean; busy: ReactNode; note: string | null; blocked: string | null
   onSubmit: (e: FormEvent<HTMLFormElement>) => void; onCancel: () => void; onRemove: () => void
 }) {
@@ -200,11 +207,11 @@ export function ResourceForm({ d, usage, hints, onChange, error, saving, busy, n
     <FormHead key="h" d={d} usage={usage} />
     <fieldset key="f" className="fc2-res-fields" disabled={saving}>
       <NameField key="n" d={d} hint={hints.name_hint} error={error?.field === 'name' ? error.message : null} onChange={onChange} />
-      <Slots key="s" d={d} onChange={onChange} hint={hints.slot_hint} />
+      <Slots key="s" d={d} max={max} onChange={onChange} hint={hints.slot_hint} />
     </fieldset>
     <EnvLine key="env" d={d} />
     {note === null ? null : <p key="stale" className="fc2-note" data-tone="warn" data-draft-stale="true"><Glyph kind="dia" />{` ${note}`}</p>}
     {error?.field === 'form' ? <p key="e" className="fc2-err" role="alert">{error.message}</p> : null}
-    {busy ?? <FormBar key="bar" d={d} saving={saving} blocked={blocked} onCancel={onCancel} onRemove={onRemove} />}
+    {busy ?? <FormBar key="bar" d={d} max={max} saving={saving} blocked={blocked} onCancel={onCancel} onRemove={onRemove} />}
   </form>
 }

@@ -36,7 +36,7 @@ const restLog = (m: Mounted) => m.rests.map(r => ({ path: r.path, method: r.opts
 
 const NAME_HINT = 'Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case.'
 const SLOT_HINT = 'Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens.'
-const RESOURCES: PolicyResponse['resources'] = { tab: false, name_hint: NAME_HINT, slot_hint: SLOT_HINT, error: null, items: [
+const RESOURCES: PolicyResponse['resources'] = { tab: false, name_hint: NAME_HINT, slot_hint: SLOT_HINT, max_slots: 4096, error: null, items: [
   { name: 'browser', slots: ['0'], in_use: 1, queued: 2, busy: ['0'], retiring: [], configured: true },
   { name: 'port', slots: ['10001', '10002'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true },
   { name: 'display', slots: [':1', ':2'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true },
@@ -82,7 +82,9 @@ async function saveResources(m: { render: () => unknown }): Promise<unknown> {
   return settle(m)
 }
 const saved = { ok: true, resources: RESOURCES, confirm: null }
-const NO_BUSY: ResourcesConfirmV2 = { affected: [] }
+/** The list a preview was made over; the confirmed write must send it back. */
+const REV = 'a'.repeat(64)
+const NO_BUSY: ResourcesConfirmV2 = { affected: [], revision: REV }
 /** The server: a `confirmed: false` preview answers `confirm` (no busy slots by default) over its unchanged list
  * (`listed`), a write answers `written`. */
 const server = (confirm: ResourcesConfirmV2 = NO_BUSY, written: unknown = saved, listed = RESOURCES): RestHandler => (_path, opts) =>
@@ -130,7 +132,7 @@ describe('Shared resources (owner capacity)', () => {
     expect(normText(findAll(resForm(tree), hasCls('fc2-help')).map(h => h.node).find(n => normText(n).startsWith('Each hook')))).toBe('Each hook that claims db gets FACTONIO_RESOURCE_DB set to the slot it holds, for example 10001 .')
     tree = await saveResources(m)
     const body = { resources: { browser: ['0'], port: ['10001', '10002'], display: [':1', ':2'], db: ['10001', '10002', '10003'] } }
-    expect(restLog(m)).toEqual([{ path: '/v2/resources', method: 'PUT', body: { ...body, confirmed: false } }, { path: '/v2/resources', method: 'PUT', body: { ...body, confirmed: true } }])
+    expect(restLog(m)).toEqual([{ path: '/v2/resources', method: 'PUT', body: { ...body, confirmed: false } }, { path: '/v2/resources', method: 'PUT', body: { ...body, revision: REV, confirmed: true } }])
     expect(m.client.invalidated).toEqual(['factonio/v2/policy', 'factonio/v2/resources'])
     expect(env.notifications).toEqual([{ kind: 'success', message: 'Saved db' }])
     expect(find(tree, byAttr('data-resources-editor', 'true'))).toBeNull()
@@ -155,8 +157,8 @@ describe('Shared resources (owner capacity)', () => {
     press(m, 'confirm-remove')
     await settle(m)
     expect(writes(m).map(r => r.body)).toEqual([
-      { resources: { browser: ['0'], display: [':1', ':2'], port: ['10001'] }, confirmed: true },
-      { resources: { port: ['10001', '10002'], display: [':1', ':2'] }, confirmed: true },
+      { resources: { browser: ['0'], display: [':1', ':2'], port: ['10001'] }, revision: REV, confirmed: true },
+      { resources: { port: ['10001', '10002'], display: [':1', ':2'] }, revision: REV, confirmed: true },
     ])
     expect(env.notifications).toEqual([{ kind: 'success', message: 'Saved port' }, { kind: 'success', message: 'Removed browser' }])
   })
@@ -184,7 +186,7 @@ describe('Shared resources (owner capacity)', () => {
     expect(named(tree)).toEqual(['9007199254740993', '', 'keep'])
     type(tree, 'slot-0', 'a')
     tree = await saveResources(m)
-    expect(writes(m).map(r => r.body)).toEqual([{ resources: { browser: ['0'], port: ['10001', '10002'], display: [':1', ':2'], gpu: ['a', '10002', 'keep'] }, confirmed: true }])
+    expect(writes(m).map(r => r.body)).toEqual([{ resources: { browser: ['0'], port: ['10001', '10002'], display: [':1', ':2'], gpu: ['a', '10002', 'keep'] }, revision: REV, confirmed: true }])
   })
 
   test('a taken name errors under Name and clears on the next edit; a server reason shows at the foot of the form', async () => {
@@ -205,7 +207,7 @@ describe('Shared resources (owner capacity)', () => {
 
   test('a save the server finds removing slots in use confirms they drain, and only the server decides which', async () => {
     const busy = { ...RESOURCES, items: [{ name: 'port', slots: ['10001', '10002', '10003'], in_use: 2, queued: 0, busy: ['10001', '10003'], retiring: [], configured: true }] }
-    const confirm: ResourcesConfirmV2 = { affected: [{ name: 'port', labels: ['10003'] }] }
+    const confirm: ResourcesConfirmV2 = { affected: [{ name: 'port', labels: ['10003'] }], revision: REV }
     const m = openResources(server(confirm, { ok: true, resources: busy, confirm: null }, busy), busy)
     edit(m, 'port')
     let tree = press(m, 'fewer-slots')
@@ -216,14 +218,14 @@ describe('Shared resources (owner capacity)', () => {
     expect(find(resForm(tree), byAttr('data-action', 'busy-stop'))).toBeNull()  // no Stop now: removal always drains
     tree = press(m, 'busy-finish')
     await settle(m)
-    expect(writes(m).map(r => r.body)).toEqual([{ resources: { port: ['10001', '10002'] }, confirmed: true }])
+    expect(writes(m).map(r => r.body)).toEqual([{ resources: { port: ['10001', '10002'] }, revision: REV, confirmed: true }])
     expect(env.notifications).toEqual([{ kind: 'success', message: 'Saved port' }])
     tree = openResources(undefined, { ...busy, items: [{ name: 'port', slots: ['10001'], in_use: 2, queued: 0, busy: ['10001', '10003'], retiring: ['10003'], configured: true }] }).tree()
     expect(normText(get(resSection(tree), byAttr('data-resource', 'port')))).toContain('2 of 1 in use · 1 removed slot finishing')
   })
 
   test('removing a busy resource lists its slots that drain; Back keeps the form', async () => {
-    const confirm: ResourcesConfirmV2 = { affected: [{ name: 'browser', labels: ['0'] }] }
+    const confirm: ResourcesConfirmV2 = { affected: [{ name: 'browser', labels: ['0'] }], revision: REV }
     const m = openResources(server(confirm))
     edit(m, 'browser')
     press(m, 'remove-resource')
@@ -237,7 +239,7 @@ describe('Shared resources (owner capacity)', () => {
     await settle(m)
     press(m, 'busy-finish')
     await settle(m)
-    expect(writes(m).map(r => r.body)).toEqual([{ resources: { port: ['10001', '10002'], display: [':1', ':2'] }, confirmed: true }])
+    expect(writes(m).map(r => r.body)).toEqual([{ resources: { port: ['10001', '10002'], display: [':1', ':2'] }, revision: REV, confirmed: true }])
     edit(m, 'port')
     expect(normText(get(resForm(press(m, 'remove-resource')), byAttr('aria-label', 'Confirm removal')))).toBe('Remove port? Hooks that claim it will wait until it is added back. Keep Remove')
   })
@@ -314,8 +316,8 @@ describe('Shared resources (owner capacity)', () => {
     type(tree, 'name', 'gpu')
     await saveResources(m)
     expect(writes(m).map(r => r.body)).toEqual([
-      { resources: { browser: ['0', '1'] }, confirmed: true },
-      { resources: { browser: ['0'], gpu: ['0'] }, confirmed: true },
+      { resources: { browser: ['0', '1'] }, revision: REV, confirmed: true },
+      { resources: { browser: ['0'], gpu: ['0'] }, revision: REV, confirmed: true },
     ])
   })
 
@@ -326,7 +328,7 @@ describe('Shared resources (owner capacity)', () => {
     edit(m, 'browser')
     press(m, 'more-slots')
     await saveResources(m)
-    expect(writes(m).map(r => r.body)).toEqual([{ resources: { Port_9: [longest, 'x.y_z:9-1', '0'], browser: ['0', '1'] }, confirmed: true }])
+    expect(writes(m).map(r => r.body)).toEqual([{ resources: { Port_9: [longest, 'x.y_z:9-1', '0'], browser: ['0', '1'] }, revision: REV, confirmed: true }])
   })
 
   test('a late save never replaces or closes a newer draft, and edits wait while a save is in flight', async () => {
@@ -343,7 +345,7 @@ describe('Shared resources (owner capacity)', () => {
     press(m, 'cancel-resources')  // Cancel stays available: it drops the draft this save belonged to
     tree = edit(m, 'port')
     type(tree, 'name', 'ports')
-    release({ ok: false, resources: RESOURCES, confirm: { affected: [{ name: 'browser', labels: ['0'] }] } })
+    release({ ok: false, resources: RESOURCES, confirm: { affected: [{ name: 'browser', labels: ['0'] }], revision: REV } })
     tree = await settle(m)
     expect([resInput(tree, 'name').props['value'], find(resForm(tree), byAttr('data-removed-busy', 'browser 0'))]).toEqual(['ports', null])
     expect(writes(m)).toEqual([])  // the superseded preview is never committed
@@ -354,7 +356,7 @@ describe('Shared resources (owner capacity)', () => {
   const STORE_DOWN = { ...RESOURCES, items: [], error: 'Live slot use is unavailable: resources.db is unreadable: DatabaseError' }
   const WIDE = { ...RESOURCES, items: [{ ...RESOURCES.items[0]!, slots: ['0', '1'], in_use: 2, busy: ['0', '1'] }, RESOURCES.items[1]!] }
   const OTHER_TAB = { ...WIDE, items: [...WIDE.items, { name: 'gpu', slots: ['0'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true }] }
-  const DRAINS: ResourcesConfirmV2 = { affected: [{ name: 'browser', labels: ['1'] }] }
+  const DRAINS: ResourcesConfirmV2 = { affected: [{ name: 'browser', labels: ['1'] }], revision: REV }
   const EDITS = {
     reduction: { start: (m: Mounted) => { edit(m, 'browser'); press(m, 'fewer-slots'); void (resForm(m.render()).props['onSubmit'] as (e: unknown) => void)(makeEvent()) }, kept: { browser: ['0'] } },
     removal: { start: (m: Mounted) => { edit(m, 'browser'); press(m, 'remove-resource'); press(m, 'confirm-remove') }, kept: {} },
@@ -481,7 +483,7 @@ describe('Shared resources (owner capacity)', () => {
       serve(m, ok({ ...POLICY, resources: { ...WIDE, items: WIDE.items.map(r => ({ ...r, queued: r.queued + 1 })) } }))  // live use only
       press(m, 'busy-finish')
       await settle(m)
-      expect(restLog(m).map(r => r.body)).toEqual([false, false, true].map(confirmed => ({ resources: { ...PORT, browser: ['0'] }, confirmed })))
+      expect(restLog(m).map(r => r.body)).toEqual([false, false, true].map(confirmed => ({ resources: { ...PORT, browser: ['0'] }, confirmed, ...(confirmed ? { revision: REV } : {}) })))
     })
 
     for (const [kind, { start, kept }] of Object.entries(EDITS)) {
@@ -512,6 +514,92 @@ describe('Shared resources (owner capacity)', () => {
       })
     }
   }
+
+  // The server's own check: a list another session saved after the preview, which this page has not read yet.
+  for (const [kind, { start, kept }] of Object.entries(EDITS)) {
+    for (const [how, affected] of Object.entries({ 'busy, confirmed': DRAINS.affected, 'not busy, saved automatically': [] })) {
+      test(`a ${kind} (${how}) the server finds stale keeps the draft, reloads the list and saves only after a new preview`, async () => {
+        const NEWER = 'b'.repeat(64)
+        let listed = WIDE
+        let current = REV
+        let elsewhere: () => void = () => { listed = OTHER_TAB; current = NEWER }
+        const m = openResources((_path, opts) => {
+          const body = opts?.body as { confirmed: boolean; revision?: string }
+          if (!body.confirmed) {
+            const answered = { ok: false, resources: listed, confirm: { affected, revision: current } }
+            elsewhere()  // right after this preview
+            return answered
+          }
+          return body.revision === current ? saved : Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'Nothing was saved.' } } })
+        }, WIDE)
+        const confirmBusy = async () => { if (affected.length > 0) { press(m, 'busy-finish'); await settle(m) } }
+        start(m)
+        await settle(m)
+        const old = affected.length > 0 ? must(finishBtn(m.render())).node : null
+        await confirmBusy()
+        let tree = m.render()
+        const alert = (t: unknown) => normText(must(find(resForm(t), byAttr('role', 'alert'))).node)
+        expect([alert(tree), finishBtn(tree), resInput(tree, 'name').props['value']]).toEqual(['The resource list changed since this edit was checked. Review it, then save again.', null, 'browser'])
+        expect([m.client.invalidated, env.notifications]).toEqual([['factonio/v2/policy', 'factonio/v2/resources'], []])
+        if (old !== null) invoke(old)
+        await settle(m)
+        tree = show(m, OTHER_TAB)
+        await settle(m)
+        expect(restLog(m).map(r => (r.body as { confirmed: boolean }).confirmed)).toEqual([false, true])  // never sent again on its own
+        elsewhere = () => undefined
+        if (kind === 'removal') { if (affected.length > 0) press(m, 'remove-resource'); press(m, 'confirm-remove') } else await saveResources(m)
+        await settle(m)
+        await confirmBusy()
+        expect(writes(m).slice(1).map(r => r.body)).toEqual([{ resources: { ...PORT, gpu: ['0'], ...kept }, revision: NEWER, confirmed: true }])
+        expect(env.notifications.length).toBe(1)
+      })
+    }
+  }
+
+  test('a server too old to check a save gets none: no slot name is built and no replacement is sent', async () => {
+    const { max_slots: _m, ...older } = RESOURCES
+    const m = openResources(server(), older as typeof RESOURCES)
+    let tree = edit(m, 'port')
+    expect([saveBtn(tree).props['disabled'], barHint(tree)]).toEqual([true, "Saving is off: this host's Factonio is too old to check an edit against the current list. Update it."])
+    await saveResources(m)
+    expect(restLog(m)).toEqual([])
+    const unchecked = openResources(server({ affected: [] } as unknown as ResourcesConfirmV2))
+    edit(unchecked, 'port')
+    tree = await saveResources(unchecked)
+    expect([writes(unchecked), normText(must(find(resForm(tree), byAttr('role', 'alert'))).node).startsWith('Saving is off')]).toEqual([[], true])
+  })
+
+  test('a resource takes up to the served number of slots, numbered or named; more is kept as typed, never expanded, clamped or sent', async () => {
+    const m = openResources(server())
+    const count = (t: unknown) => resInput(t, 'count').props['value']
+    const limit = (t: unknown) => { const hit = find(resForm(t), byAttr('data-slot-limit', 'true')); return hit === null ? null : normText(hit.node) }
+    const more = (t: unknown) => get(resForm(t), byAttr('data-action', 'more-slots')).props['disabled']
+    const setCount = (value: string) => { type(m.render(), 'count', value); return m.render() }
+    press(m, 'add-resource')
+    type(m.render(), 'name', 'pool')
+    let tree = setCount('4095')
+    expect([more(tree), limit(tree)]).toEqual([false, null])
+    tree = press(m, 'more-slots')
+    expect([count(tree), more(tree), chips(tree), saveBtn(tree).props['disabled']]).toEqual(['4096', true, ['0', '1', '2', '… 4092 more …', '4095'], false])
+    tree = naming(m, 'named')
+    expect([named(tree).length, saveBtn(tree).props['disabled']]).toEqual([4096, false])
+    type(tree, 'slot-0', 'first')
+    for (const [typed, shown] of [['4097', '4097'], ['1000000000', '1000000000'], ['1e9', '1000000000'], ['9007199254740991', '9007199254740991']] as const) {
+      tree = setCount(typed)
+      expect([count(tree), limit(tree), named(tree), saveBtn(tree).props['disabled'], barHint(tree)]).toEqual([shown, 'A resource can have at most 4,096 slots.', [], true, 'Lower the number of slots to continue.'])
+      naming(m, 'numbered')
+      expect(find(resForm(m.render()), hasCls('fc2-res-chips'))).toBeNull()
+      naming(m, 'named')
+      await saveResources(m)
+    }
+    expect(setCount('1e400') && count(m.render())).toBe('9007199254740991')  // not a number of slots: the draft is unchanged
+    expect(restLog(m)).toEqual([])
+    tree = setCount('4096')
+    expect([limit(tree), named(tree)[0]]).toEqual([null, 'first'])
+    await saveResources(m)
+    const { pool } = committed(m)[0] as { pool: string[] }
+    expect([pool.length, pool[0], pool[1], pool[4095]]).toEqual([4096, 'first', '1', '4095'])
+  })
 
   test('an unreadable list withdraws an open removal question: once it is back, removing is asked for again', () => {
     const m = openResources(undefined, WIDE)

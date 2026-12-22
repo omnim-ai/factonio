@@ -74,7 +74,7 @@ def owner_only_writes(ws: str) -> tuple[tuple[str, str, dict[str, Any]], ...]:
     return (
         ("POST", f"/workstreams/{ws}/pause", {"confirmed": True}),
         ("POST", f"/workstreams/{ws}/resume", {"confirmed": True}),
-        ("PUT", "/v2/resources", {"resources": {"browser": 1}, "confirmed": True}),
+        ("PUT", "/v2/resources", {"resources": {"browser": 1}, "revision": "0" * 64, "confirmed": True}),
         ("POST", "/countersign", {"repo": ws, "confirmed": True}),
         ("POST", f"/repos/{ws}/harness/approve", {"revoke": True, "confirmed": True}),
         ("POST", "/v2/trail/decisions", {"kind": "override", "workstream": ws, "why": "verify fixture"}),

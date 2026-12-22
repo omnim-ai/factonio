@@ -65,6 +65,7 @@ TOOLKIT_TOOL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}", re.ASCII)
 # `is_slot_label`): nothing a public projection would redact or clip.
 RESOURCE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}", re.ASCII)
 RESOURCE_LABEL_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}", re.ASCII)
+MAX_RESOURCE_SLOTS = 4096  # configured slots of one resource, checked before any label is built
 # The same two rules in words, for the Desktop form to show next to its fields.
 RESOURCE_NAME_HINT = "Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case."
 RESOURCE_SLOT_HINT = "Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens."
@@ -814,7 +815,8 @@ def _unique_env_names(names: Iterable[str], label: str) -> None:
 
 def validate_host_resources(raw: Any) -> dict[str, tuple[str, ...]]:
     """The owner's ``settings.resources`` as ``{name: slot labels}``: an int ``n >= 1`` is labels ``"0".."n-1"``, a
-    list is unique `is_slot_label` labels. ``None`` (absent) is ``{}``; anything else raises."""
+    list is unique `is_slot_label` labels, either at most `MAX_RESOURCE_SLOTS`. ``None`` (absent) is ``{}``; anything
+    else raises."""
     if raw is None:
         return {}
     if not isinstance(raw, Mapping):
@@ -822,6 +824,8 @@ def validate_host_resources(raw: Any) -> dict[str, tuple[str, ...]]:
     out: dict[str, tuple[str, ...]] = {}
     for name, spec in raw.items():
         _resource_name(name, "settings.resources")
+        if (spec if type(spec) is int else len(spec) if isinstance(spec, list) else 0) > MAX_RESOURCE_SLOTS:
+            raise ValueError(f"settings.resources.{name} has too many slots: at most {MAX_RESOURCE_SLOTS} per resource")
         if type(spec) is int and spec >= 1:
             out[name] = tuple(str(i) for i in range(spec))
         elif (isinstance(spec, list) and spec and len(set(map(str, spec))) == len(spec)

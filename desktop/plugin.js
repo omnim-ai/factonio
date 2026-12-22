@@ -9473,13 +9473,17 @@ function draftOf(name, slots) {
   const numbered = isNumbered(slots);
   return { original: name, name, count: slots.length, naming: numbered ? "numbered" : "named", start: numbered ? first : "0", named: numbered ? [] : slots };
 }
-function missingPart(d) {
+var tooMany = (d, max) => d.count > max;
+var slotLimit = (max) => `A resource can have at most ${max.toLocaleString("en-US")} slots.`;
+function missingPart(d, max) {
   if (d.name.trim() === "")
     return "Name the resource to continue.";
+  if (tooMany(d, max))
+    return "Lower the number of slots to continue.";
   return d.naming === "numbered" && !WHOLE.test(d.start.trim()) ? "Numbering starts from a whole number." : null;
 }
 var text = (e) => String(e.target.value);
-function SlotCount({ d, onChange }) {
+function SlotCount({ d, max, onChange }) {
   const set = (n) => onChange({ ...d, count: Math.max(1, n) });
   return /* @__PURE__ */ jsxs24("span", {
     className: "fc2-res-step",
@@ -9503,10 +9507,12 @@ function SlotCount({ d, onChange }) {
         type: "number",
         min: 1,
         step: 1,
+        max,
         "aria-label": "Number of slots",
+        "aria-invalid": tooMany(d, max) ? "true" : undefined,
         value: String(d.count),
         onChange: (e) => {
-          const n = Number.parseInt(text(e), 10);
+          const n = Number(text(e) || Number.NaN);
           if (Number.isInteger(n))
             set(n);
         }
@@ -9516,6 +9522,7 @@ function SlotCount({ d, onChange }) {
         className: "fc2-btn fc2-btn--sm",
         "data-action": "more-slots",
         "aria-label": "More slots",
+        disabled: d.count >= max,
         onClick: () => set(d.count + 1),
         children: /* @__PURE__ */ jsx33(Glyph, {
           kind: "plus"
@@ -9568,7 +9575,14 @@ function NamedSlots({ d, onChange }) {
     }, `s${j}`))
   });
 }
-function Slots({ d, onChange, hint }) {
+function Slots({ d, max, onChange, hint }) {
+  const names = d.naming === "numbered" ? () => /* @__PURE__ */ jsx33(SlotChips, {
+    slots: draftSlots(d),
+    numbered: true
+  }, "p") : () => /* @__PURE__ */ jsx33(NamedSlots, {
+    d,
+    onChange
+  }, "p");
   return /* @__PURE__ */ jsxs24("div", {
     className: "fc2-field",
     children: [
@@ -9581,6 +9595,7 @@ function Slots({ d, onChange, hint }) {
         children: [
           /* @__PURE__ */ jsx33(SlotCount, {
             d,
+            max,
             onChange
           }, "n"),
           /* @__PURE__ */ jsx33(Seg, {
@@ -9609,13 +9624,12 @@ function Slots({ d, onChange, hint }) {
           }, "s") : null
         ]
       }, "c"),
-      d.naming === "numbered" ? /* @__PURE__ */ jsx33(SlotChips, {
-        slots: draftSlots(d),
-        numbered: true
-      }, "p") : /* @__PURE__ */ jsx33(NamedSlots, {
-        d,
-        onChange
-      }, "p"),
+      tooMany(d, max) ? /* @__PURE__ */ jsx33("p", {
+        className: "fc2-err",
+        role: "alert",
+        "data-slot-limit": "true",
+        children: slotLimit(max)
+      }, "max") : names(),
       d.naming === "named" ? /* @__PURE__ */ jsx33("p", {
         className: "fc2-help",
         children: `A blank slot takes the number shown in it. ${hint}`
@@ -9625,7 +9639,7 @@ function Slots({ d, onChange, hint }) {
 }
 function EnvLine({ d }) {
   const name = d.name.trim();
-  const first = draftSlots(d)[0];
+  const first = draftSlots({ ...d, count: 1 })[0];
   if (name === "" || !first)
     return null;
   return /* @__PURE__ */ jsxs24("p", {
@@ -9727,13 +9741,13 @@ var SaveButton = ({ d, saving, disabled }) => /* @__PURE__ */ jsx33("button", {
   "aria-busy": saving ? "true" : "false",
   children: saving ? "Saving…" : d.original === null ? "Create" : "Save"
 });
-function FormBar({ d, saving, blocked, onCancel, onRemove }) {
+function FormBar({ d, max, saving, blocked, onCancel, onRemove }) {
   const [confirming, setConfirming] = useState(false);
   useEffect(() => {
     if (blocked !== null)
       setConfirming(false);
   }, [blocked]);
-  const missing = blocked ?? missingPart(d);
+  const missing = blocked ?? missingPart(d, max);
   const locked = saving || blocked !== null;
   if (confirming)
     return /* @__PURE__ */ jsx33(ConfirmRemove, {
@@ -9842,7 +9856,7 @@ function NameField({ d, hint, error, onChange }) {
     ]
   });
 }
-function ResourceForm({ d, usage, hints, onChange, error, saving, busy, note, blocked, onSubmit, onCancel, onRemove }) {
+function ResourceForm({ d, usage, hints, max, onChange, error, saving, busy, note, blocked, onSubmit, onCancel, onRemove }) {
   const onKeyDown = (e) => {
     if (e.key === "Escape" && !saving) {
       e.preventDefault();
@@ -9874,6 +9888,7 @@ function ResourceForm({ d, usage, hints, onChange, error, saving, busy, note, bl
           }, "n"),
           /* @__PURE__ */ jsx33(Slots, {
             d,
+            max,
             onChange,
             hint: hints.slot_hint
           }, "s")
@@ -9900,6 +9915,7 @@ function ResourceForm({ d, usage, hints, onChange, error, saving, busy, note, bl
       }, "e") : null,
       busy ?? /* @__PURE__ */ jsx33(FormBar, {
         d,
+        max,
         saving,
         blocked,
         onCancel,
@@ -9915,6 +9931,7 @@ var LOCK = "host";
 var RESOURCES_HREF = pageHref({ tab: "resources" });
 var plural2 = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 var UNREADABLE2 = "Saving is off until the resource list loads: a save replaces the whole list.";
+var OUTDATED = "Saving is off: this host's Factonio is too old to check an edit against the current list. Update it.";
 var CHANGED = { field: "form", message: "The resource list changed since this edit was checked. Review it, then save again." };
 function ResourceRow({ r, saving, onEdit }) {
   const retiring = r.retiring.length;
@@ -10003,7 +10020,9 @@ function useReading(resources) {
   const fresh = (edit) => edit.reading === null || edit.reading.config !== null && edit.reading === latestRef.current;
   return { reading, fresh, readable: () => latestRef.current.config !== null };
 }
-function useResourcesPut(ctx, current) {
+var slotMax = (resources) => resources.max_slots ?? 0;
+var revisionOf = (confirm) => confirm?.revision ?? null;
+function useResourcesPut(ctx, current, onConflict) {
   const locks = usePendingLocks(ctx, "resources");
   const [error, setError] = useState(null);
   const send = async (body, confirmed, gen) => {
@@ -10013,8 +10032,11 @@ function useResourcesPut(ctx, current) {
     try {
       return await putResources(ctx, body, confirmed);
     } catch (err) {
+      const failed = parseV2Error(err);
       if (current(gen))
-        setError({ field: "form", message: parseV2Error(err).message });
+        setError(failed.code === "conflict" ? CHANGED : { field: "form", message: failed.message });
+      if (failed.code === "conflict")
+        onConflict(gen);
       return null;
     } finally {
       locks.release(LOCK);
@@ -10028,7 +10050,20 @@ function useResourcesWrite(ctx, latest) {
   const [flight, setFlight] = useState(false);
   const generationRef = useRef(0);
   const current = (gen) => gen === generationRef.current;
-  const { send, error, setError, locked } = useResourcesPut(ctx, current);
+  const refresh = () => {
+    for (const key of ["policy", "resources"])
+      client.invalidateQueries({ queryKey: v2Key(key) }).catch(() => {
+        return;
+      });
+  };
+  const conflicted = (gen) => {
+    if (current(gen)) {
+      generationRef.current += 1;
+      setBusy(null);
+    }
+    refresh();
+  };
+  const { send, error, setError, locked } = useResourcesPut(ctx, current, conflicted);
   const { reading, fresh, readable } = useReading(latest);
   const bump = () => {
     generationRef.current += 1;
@@ -10042,16 +10077,15 @@ function useResourcesWrite(ctx, latest) {
     setBusy(null);
     setError(CHANGED);
   }, [outlived, setError]);
-  const refresh = () => {
-    for (const key of ["policy", "resources"])
-      client.invalidateQueries({ queryKey: v2Key(key) }).catch(() => {
-        return;
-      });
-  };
-  const commit = async (edit, gen) => {
+  const commit = async (edit, gen, confirm) => {
     if (!fresh(edit))
       return false;
-    const res = await send(edit.body, true, gen);
+    const revision = revisionOf(confirm);
+    if (edit.reading !== null && revision === null) {
+      setError({ field: "form", message: OUTDATED });
+      return false;
+    }
+    const res = await send(revision === null ? edit.body : { ...edit.body, revision }, true, gen);
     if (res === null)
       return false;
     refresh();
@@ -10063,7 +10097,7 @@ function useResourcesWrite(ctx, latest) {
   };
   const preview = async (edit, gen) => {
     if (edit.reading === null)
-      return commit(edit, gen);
+      return commit(edit, gen, null);
     if (!fresh(edit))
       return false;
     const previewed = await send(edit.body, false, gen);
@@ -10078,7 +10112,7 @@ function useResourcesWrite(ctx, latest) {
       setBusy({ edit, confirm: previewed.confirm, gen });
       return false;
     }
-    return commit(edit, gen);
+    return commit(edit, gen, previewed.confirm);
   };
   const flow = async (run) => {
     setFlight(true);
@@ -10089,7 +10123,7 @@ function useResourcesWrite(ctx, latest) {
     }
   };
   const write = (body, done) => flow(preview({ body, done, reading: body.resources === undefined ? null : reading }, generationRef.current));
-  const confirmDrain = () => busy === null || !current(busy.gen) ? Promise.resolve(false) : flow(commit(busy.edit, busy.gen));
+  const confirmDrain = () => busy === null || !current(busy.gen) ? Promise.resolve(false) : flow(commit(busy.edit, busy.gen, busy.confirm));
   return { write, confirmDrain, busy, bump, error, setError, saving: flight || locked };
 }
 var drainConfirm = (busy, saving, blocked, onSave, onBack) => busy === null ? null : /* @__PURE__ */ jsx34(DrainConfirm, {
@@ -10152,7 +10186,8 @@ function viewOf(served, good, read) {
   const resources = read.failure === null ? served : { ...served, error: `Couldn't refresh: ${read.failure}` };
   const shown = resources.error !== null && good !== null ? good : resources;
   const loading = !read.current && read.failure === null;
-  return { resources, shown, loading, stale: loading || shown !== resources, blocked: read.current && resources.error === null ? null : UNREADABLE2 };
+  const blocked = !read.current || resources.error !== null ? UNREADABLE2 : slotMax(resources) === 0 ? OUTDATED : null;
+  return { resources, shown, loading, stale: loading || shown !== resources, blocked };
 }
 function SectionBody({ shown, stale, draft, alone, saving, form, onEdit }) {
   return /* @__PURE__ */ jsxs25("div", {
@@ -10206,7 +10241,7 @@ function ResourcesSection({ ctx, resources: served, read }) {
   };
   const save = (e, d) => {
     e.preventDefault();
-    if (saving || blocked !== null)
+    if (saving || blocked !== null || missingPart(d, slotMax(resources)) !== null)
       return;
     const name = d.name.trim();
     const others = othersOf(resources, d);
@@ -10224,6 +10259,7 @@ function ResourcesSection({ ctx, resources: served, read }) {
     d,
     usage: editedOf(shown, d),
     hints: resources,
+    max: slotMax(resources),
     onChange: (next) => {
       bump();
       setDraft(next);

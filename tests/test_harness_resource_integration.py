@@ -201,6 +201,43 @@ class TestResourceContention(unittest.TestCase):
                 self.assertLessEqual(end, start)  # one slot: never overlapping
             self.assertEqual(jobs.start("pw1")[0], spans[0][0])  # FIFO in declaration order
 
+    def test_a_claim_queued_behind_a_full_local_pool_keeps_its_place_without_a_slot_and_starts_when_a_worker_frees(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n          port: 1\n")
+            caps = {"browser": ("0",), "port": ("0",)}
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("lint1", browser=False, gated=True), jobs.hook("lint2", browser=False, gated=True),
+                                  jobs.hook("pw", gated=True)])
+            with mock.patch.object(hr, "MAX_PARALLEL_HOOKS", 2), mock.patch.object(hr.os, "cpu_count", return_value=8):
+                thread, out = in_thread(lambda: hr.run_harness_hooks(repo, parallel_hooks=True))
+                jobs.wait_started("lint1")
+                jobs.wait_started("lint2")  # both workers busy: the wave's claim is queued but cannot start
+                later = store.Reservation({"browser": 1}, "later", "other")
+                unrelated = store.Reservation({"port": 1}, "unrelated", "other")
+                try:
+                    # the documented cost: a later claim waits behind it while the slot is idle
+                    self.assertEqual(later.poll(lambda: caps)[0]["message"], "Waiting for browser resource: 1 ahead in the queue")
+                    for _ in range(5):
+                        self.assertEqual(later.poll(lambda: caps), [])  # still the same wait
+                        self.assertEqual([(r["hook"], r["label"]) for r in store.live_rows() if r["resource"] == "browser"],
+                                         [("pw", None), ("later", None)])  # queued, holding nothing
+                    self.assertIsNone(unrelated.poll(lambda: caps))  # another resource is not held up
+                    self.assertIsNone(jobs.start("pw"))
+                    jobs.go("lint1")  # one local worker frees: the head of the queue starts, and only it
+                    jobs.wait_started("pw")
+                    self.assertEqual((jobs.start("pw")[1], jobs.end("lint2")), ("0", None))
+                    self.assertIsNotNone(later.poll(lambda: caps))
+                    jobs.go("pw")
+                    until(lambda: later.poll(lambda: caps) is None)  # then the next in line, while lint2 still runs
+                    self.assertEqual((later.labels, jobs.end("lint2")), ({"browser": ("0",)}, None))
+                finally:
+                    for name in ("lint1", "lint2", "pw"):
+                        jobs.go(name)
+                    thread.join(60)
+                    later.close()
+                    unrelated.close()
+            self.assertTrue(out[0]["ok"], out)
+
     def test_a_long_slot_wait_keeps_the_live_run_over_the_earlier_pass_until_it_completes(self):
         from datetime import timedelta
 
@@ -336,9 +373,9 @@ class TestResourceRecovery(unittest.TestCase):
             self.assertEqual(jobs.start("pw")[1], "1")
             edit = {"resources": {"browser": ["0"]}}
             preview = save_resources({**edit, "confirmed": False})
-            self.assertEqual((preview["ok"], preview["confirm"]), (False, {"affected": [{"name": "browser", "labels": ["1"]}]}))
+            self.assertEqual((preview["ok"], preview["confirm"]["affected"]), (False, [{"name": "browser", "labels": ["1"]}]))
             self.assertIn("'1'", (home / "config.yaml").read_text())  # a preview writes nothing
-            saved = save_resources({**edit, "confirmed": True})
+            saved = save_resources({**edit, "revision": preview["confirm"]["revision"], "confirmed": True})
             browser = next(i for i in saved["resources"]["items"] if i["name"] == "browser")
             self.assertEqual((saved["ok"], browser["slots"], browser["in_use"], browser["retiring"]), (True, ["0"], 2, ["1"]))
             keep.close()  # label 0 is free, but the draining label 1 still fills the new limit of one

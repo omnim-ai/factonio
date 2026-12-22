@@ -34,6 +34,7 @@ class ResourcesPolicyV2(_Wire):
     tab: bool
     name_hint: str
     slot_hint: str
+    max_slots: int = Field(ge=1, description="The most slots one resource may have, numbered or named.")
     items: list[SharedResourceV2]
     error: Optional[str]
 
@@ -83,6 +84,8 @@ class ResourcesConfirmV2(_Wire):
     first, and the labels count toward the new limit until released)."""
 
     affected: list[ResourceAffectedV2]
+    revision: str = Field(min_length=1, description="The configured list this preview was made over. The confirmed write "
+                                                    "sends it back: a 409 conflict once another list is in force.")
 
 
 class ResourcesWriteResponseV2(_Wire):

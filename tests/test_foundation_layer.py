@@ -1423,7 +1423,7 @@ class TestReportAndFormalPorts(unittest.TestCase):
 
 
 class TestResourceValidators(unittest.TestCase):
-    def test_host_resources_accept_counts_and_named_slots_without_caps(self):
+    def test_host_resources_accept_counts_and_named_slots(self):
         from factonio.foundation.validators import validate_host_resources
 
         self.assertEqual(validate_host_resources(None), {})
@@ -1433,6 +1433,16 @@ class TestResourceValidators(unittest.TestCase):
         self.assertEqual(len(validate_host_resources({"cpu": 512})["cpu"]), 512)
         self.assertEqual(len(validate_host_resources({f"r{i}": 1 for i in range(100)})), 100)
         self.assertEqual(validate_host_resources({"GPU": 1, "Port_2": ["a"]}), {"GPU": ("0",), "Port_2": ("a",)})
+        names = [f"n{i}" for i in range(4096)]
+        self.assertEqual([len(v) for v in validate_host_resources({"cpu": 4096, "port": names}).values()], [4096, 4096])
+
+    def test_host_resources_refuse_more_than_4096_slots_before_building_any(self):
+        from factonio.foundation import validators as v
+
+        for bad in (4097, 10 ** 9, 10 ** 5000, [f"n{i}" for i in range(4097)], ["a"] * 4097):
+            with mock.patch.object(v, "is_slot_label", side_effect=AssertionError("label read")), \
+                    self.assertRaisesRegex(ValueError, r"^settings\.resources\.cpu has too many slots: at most 4096 per resource$"):
+                v.validate_host_resources({"cpu": bad})
 
     def test_host_resources_reject_bad_values(self):
         from factonio.foundation.validators import validate_host_resources
