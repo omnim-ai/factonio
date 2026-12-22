@@ -220,3 +220,12 @@ def worker_origin(kind: str) -> Iterator[None]:
     with mock.patch.dict(os.environ, env), mock.patch("factonio.config.config._ancestor_environs",
                                                       return_value=ancestors):
         yield
+
+
+def drop_evidence_column(conn: Any) -> None:
+    """Damage a Trail: remove ``evidence_json`` (first the schema v6 indexes over it, which SQLite would protect)."""
+    from factonio.trail.decision_claims import CLAIM_INDEXES
+
+    for name in CLAIM_INDEXES:
+        conn.execute(f"DROP INDEX IF EXISTS {name}")
+    conn.execute("ALTER TABLE decisions DROP COLUMN evidence_json")

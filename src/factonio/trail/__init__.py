@@ -53,6 +53,7 @@ from ..config.config import (
 from ..foundation.validators import normalize_repo as normalize_repo
 from ..foundation.vocabulary import (  # re-exports: barrier helpers and trail vocabularies live in `vocabulary`
     AUDIT_FINDING_KINDS as AUDIT_FINDING_KINDS,
+    DECISION_REQUEST_DECISIONS as DECISION_REQUEST_DECISIONS,
     GATE_LOOSENING_TOKENS as GATE_LOOSENING_TOKENS,
     HOLDOUT_RE as HOLDOUT_RE,
     HOLDOUT_REDACTED as HOLDOUT_REDACTED,
@@ -156,6 +157,7 @@ from .store import (
     read_trail_snapshot as read_trail_snapshot,
     resolve_db_path as resolve_db_path,
     trail_db_exists as trail_db_exists,
+    decision_claims_enforced as decision_claims_enforced,
     trail_db_path as trail_db_path,
     trail_writable as trail_writable,
     workstream_column as workstream_column,

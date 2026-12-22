@@ -195,6 +195,17 @@ def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], ro
             "actions": [] if read_only else review_actions(review, decided, slug=slug, retry_reason=retry_reason)}
 
 
+GOVERNING_KEYS: tuple[str, ...] = ("state", "reason", "policy_revision", "head_sha", "base_branch", "round",
+                                   "failing_reviewer_ids", "reviewers")
+
+
+def governing_facts(review: Mapping[str, Any]) -> dict[str, Any]:
+    """What a countersign of the served ``review`` would accept: the deciding round (its id and reviewing Workstream),
+    the required policy, target pins and every rostered reviewer's Card, verdict and findings. Earlier rounds are
+    history, and a replacement round differs even at the same Change, head, base and policy."""
+    return {key: review.get(key) for key in GOVERNING_KEYS}
+
+
 def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retirements = NO_RETIREMENTS
                 ) -> Optional[dict[str, Any]]:
     """The served ``specialist_review`` of one Unit row of `workstreams.project_view` (``None`` when nothing applies),

@@ -19,6 +19,7 @@ UNSUPPORTED_PLATFORM_ERROR = posix_support_error(os.name, sys.platform)
 if UNSUPPORTED_PLATFORM_ERROR is None:
     from .entrypoints.commands import register_cli
     from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
+    from .entrypoints.decision_reconcile import observer
     from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
     from .arena.arena import add_evaluate_listener, add_spawn_listener
     from .summaries import set_plugin_host, set_plugin_llm
@@ -38,6 +39,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     )
     from .runtime.watchdog import run_watchdog_tick
     from .metrics.worker_observation import ObservationHooks
+    from .projections.workstreams import load_scope
     from .repos import worktree_hooks
     from .orchestrator import pause as workstream_pause
     from .trail import add_written_listener
@@ -252,6 +254,16 @@ def _register_summary_hooks(ctx: Any) -> None:
     add_evaluate_listener(on_arena_evaluated)
 
 
+def _register_decision_requests(ctx: Any) -> None:
+    """Keep owner questions in step with the work: each Kanban transition the host announces, and every tick (any other
+    change, and what already waited at a start)."""
+    reconcile = observer(load_scope)
+    ctx.register_hook("kanban_task_blocked", reconcile)
+    ctx.register_hook("kanban_task_completed", reconcile)
+    ctx.register_hook("on_kanban_worker_exited", reconcile)
+    ctx.register_hook("on_kanban_dispatch_tick", reconcile)
+
+
 def _register_otlp_hooks(ctx: Any) -> None:
     """Best-effort live OTLP trace export (no-op while `otlp_export` is `off`)."""
     add_written_listener(on_decision_written)
@@ -323,7 +335,7 @@ def _register_unsupported_platform(ctx: Any, message: str) -> None:
 
 def register(ctx: Any) -> None:
     """Register Factonio's auxiliary model slots, skills, tools, merge/publish policy gate, CLI, watchdog, summary hooks,
-    live OTLP export hooks, card-exit worktree housekeeping hooks, the worker model-call observer and blueprints."""
+    live OTLP export hooks, card-exit worktree housekeeping hooks, decision request reconciliation, the worker model-call observer and blueprints."""
     if UNSUPPORTED_PLATFORM_ERROR is not None:
         _register_unsupported_platform(ctx, UNSUPPORTED_PLATFORM_ERROR)
         return
@@ -340,5 +352,6 @@ def register(ctx: Any) -> None:
     _register_summary_hooks(ctx)
     _register_otlp_hooks(ctx)
     _register_worktree_hooks(ctx)
+    _register_decision_requests(ctx)
     _register_worker_observation(ctx)
     _register_blueprints(ctx)

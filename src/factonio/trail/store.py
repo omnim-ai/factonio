@@ -1,4 +1,4 @@
-"""`trail.db` storage layer: schema + v1 -> v5 migration, bounded lock/retry budget, connections, row shape.
+"""`trail.db` storage layer: schema + v1 -> v6 migration, bounded lock/retry budget, connections, row shape.
 
 Patchable seams (`_connect`, `_open`, `_open_trail_ro`, `trail_db_path`, `_BUSY_TIMEOUT_MS`,
 `_DURABLE_DEADLINE_S`, `_RETRY_ATTEMPTS`, ...) are read from the `trail` package facade at call time
@@ -40,8 +40,10 @@ from ..config.config import (
 )
 from ..foundation.vocabulary import StateUnknown, contains_holdout_reference, trail_phase_filter_values
 from ..foundation.vocabulary import parse_iso as parse_iso  # re-export for trail callers
+from .decision_claims import create_decision_claims
+from .decision_claims import decision_claims_enforced as decision_claims_enforced  # re-export
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 1000
 
@@ -509,11 +511,12 @@ def _rename_legacy_workstream_columns(conn: sqlite3.Connection) -> None:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Bring the store up to `SCHEMA_VERSION` (v1 -> v2 -> v3 -> v4 -> v5) atomically; never downgrade a newer store.
+    """Bring the store up to `SCHEMA_VERSION` (v1 -> v2 -> v3 -> v4 -> v5 -> v6) atomically; never downgrade a newer store.
 
     v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names and v4 renames the pre-v4
     `tenant` column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only
-    triggers are preserved); v5 adds the append-only `decision_idempotency` table."""
+    triggers are preserved); v5 adds the append-only `decision_idempotency` table;
+    v6 adds the Decision Request ledger's unique claims (`decision_claims`)."""
     target = int(SCHEMA_VERSION)
     if _schema_version(conn) >= target:
         return
@@ -527,6 +530,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             _rename_legacy_workstream_columns(conn)
             for stmt in MIGRATION_V5_STATEMENTS:
                 conn.execute(stmt)
+            create_decision_claims(conn)
             conn.execute(
                 """
                 INSERT INTO schema_meta(key, value, updated_at) VALUES ('schema_version', ?, ?)

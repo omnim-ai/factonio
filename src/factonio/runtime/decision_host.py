@@ -23,7 +23,7 @@ import sqlite3
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Protocol
 
 from ..config.config import ancestor_environs, in_worker_context
 from ..summaries import get_plugin_host, inject_session_notice
@@ -45,6 +45,7 @@ from ..verification.decision_host import (
     support_report,
     terms_digest,
 )
+from ..verification.decision_proof import Interaction, Principal, readiness
 
 PROBE_TTL = timedelta(minutes=30)
 PROBE_CHOICES: tuple[str, ...] = ("confirm", "decline")
@@ -132,6 +133,43 @@ def http_caller(surface: str, *, user_agent: Optional[str], fetch_site: Optional
     markers = http_markers(user_agent, fetch_site) + _chain_markers(serving, serving)
     return Caller(surface=surface if surface in HTTP_SURFACES else "unknown", worker=in_worker_context(),
                   automation=markers, interactive=True)
+
+
+class OwnerInteractions(Protocol):
+    """What a host must offer before a Decision Request can be answered over HTTP: who it signed in on which surface,
+    and the confirmation of the final inputs it holds for that request. ``request`` is the host's own request object."""
+
+    def principal(self, request: Any) -> Optional[Principal]: ...
+
+    def interaction(self, request: Any) -> Optional[Interaction]: ...
+
+
+def owner_interactions() -> Optional[OwnerInteractions]:
+    """The host's protected confirmation facility, ``None`` when it has none. Hermes authenticates the session of a
+    plugin route but neither attests its surface nor holds a confirmation of what the owner chose, so there is none
+    yet and every request choice stays disabled with that reason; this is the one place to connect a host that does."""
+    return None
+
+
+@dataclass(frozen=True)
+class RequestAccess:
+    """One HTTP request's standing for Decision Requests: ``unready`` is why it can record no choice."""
+
+    caller: Caller
+    principal: Optional[Principal]
+    proof: Optional[Interaction]
+    unready: Optional[str]
+
+
+def request_access(request: Any, *, user_agent: Optional[str], fetch_site: Optional[str]) -> RequestAccess:
+    """`http_caller` on the surface the host attests (an unattested one is ``unknown``, never a stronger default)
+    with the host's confirmation, if any."""
+    host = owner_interactions()
+    principal = host.principal(request) if host is not None else None
+    caller = http_caller(principal.surface if principal is not None else "unknown", user_agent=user_agent,
+                         fetch_site=fetch_site)
+    return RequestAccess(caller, principal, host.interaction(request) if host is not None else None,
+                         readiness(host is not None, principal, support()))
 
 
 def _refuse(verdict: Verdict, status: int) -> None:

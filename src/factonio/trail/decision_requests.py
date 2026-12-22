@@ -3,10 +3,10 @@
 The four names (`DECISION_REQUEST_DECISIONS`) are reserved system decisions, so no note, agent tool or
 ``POST /trail/decisions`` can forge or supersede one; reads count only rows under the ledger's phase and actors
 (`verification.decision_requests.genuine`, applied by the domain fold). Every write goes through
-`log_decision_once`: inside one ``BEGIN IMMEDIATE`` transaction the caller's ``existing`` check re-reads this
-request's rows (`rows_in`) and either names an existing row, refuses (writes nothing) or lets the row append, so
-concurrent writers from any process serialize and at most one claim wins. A replayed idempotency key returns the
-original receipt and writes nothing.
+`log_decision_once`: inside one ``BEGIN IMMEDIATE`` transaction the caller's ``existing`` check re-reads the ledger
+(`rows_in`) and either names an existing row, refuses (writes nothing) or lets the row append, so concurrent writers
+from any process serialize and at most one claim wins; `decision_claims` enforces the same uniqueness in the schema.
+A replayed idempotency key returns the original receipt and writes nothing.
 """
 
 from __future__ import annotations
@@ -17,25 +17,21 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..foundation.store_kanban import StoreChangedError, guarded_ro
-from ..foundation.vocabulary import DECISION_REQUEST_DECISIONS
 from . import IdempotencyConflictError as IdempotencyConflictError
-from . import log_decision_once, new_decision_id, query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
+from . import DECISION_REQUEST_DECISIONS, decision_claims_enforced, log_decision_once, new_decision_id
+from . import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 
 Existing = Callable[[sqlite3.Connection], Optional[str]]
 
 
-def rows_in(conn: sqlite3.Connection, request_id: Optional[str] = None) -> list[dict[str, Any]]:
-    """Every ledger row (of ``request_id`` when given) in append order as ``{id, ts, actor, phase, decision,
-    evidence}``, read on ``conn`` (inside the writer's transaction, so the check and the append see the same
-    history); unparseable evidence is ``None`` (never `genuine`)."""
+def rows_in(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every ledger row in append order as ``{id, ts, actor, phase, decision, evidence}``, read on ``conn`` (inside the
+    writer's transaction, so the check and the append see the same history). Unreadable evidence is ``None``, kept in
+    place: the fold refuses it on one of the ledger's own rows and ignores it on an unrelated note."""
     names = ", ".join("?" * len(DECISION_REQUEST_DECISIONS))
-    sql = f"SELECT id, ts, actor, phase, decision, evidence_json FROM decisions WHERE decision IN ({names})"
-    params: list[Any] = list(DECISION_REQUEST_DECISIONS)
-    if request_id is not None:
-        sql += " AND json_extract(evidence_json, '$.request_id') = ?"
-        params.append(request_id)
+    sql = f"SELECT id, ts, actor, phase, decision, evidence_json FROM decisions WHERE decision IN ({names}) ORDER BY rowid"
     return [{"id": r[0], "ts": r[1], "actor": r[2], "phase": r[3], "decision": r[4], "evidence": _object(r[5])}
-            for r in conn.execute(sql + " ORDER BY rowid", params).fetchall()]
+            for r in conn.execute(sql, DECISION_REQUEST_DECISIONS).fetchall()]
 
 
 def _object(text: Any) -> Any:
@@ -85,6 +81,12 @@ def append(decision: str, evidence: Mapping[str, Any], *, existing: Existing, ac
     ``existing`` observed."""
     if decision not in DECISION_REQUEST_DECISIONS:
         raise ValueError("not a decision request ledger row")
-    return log_decision_once(decision, existing=existing, actor=actor, phase=phase, why=why, evidence=evidence,
+
+    def checked(conn: sqlite3.Connection) -> Optional[str]:
+        if not decision_claims_enforced(conn):
+            raise sqlite3.DatabaseError("stored decision requests break a uniqueness rule, so none can be claimed")
+        return existing(conn)
+
+    return log_decision_once(decision, existing=checked, actor=actor, phase=phase, why=why, evidence=evidence,
                              idempotency_key=idempotency_key, request_evidence=request_evidence, result=result, late=late,
                              row_id=new_decision_id(), db_path=db_path)

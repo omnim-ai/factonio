@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, Optional
 
 from ..metrics.workstream_summary import dissent_lead, verdict_tone
@@ -291,8 +292,8 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
             "framing_items": [{"item_id": i["id"], "kind": i["kind"], "card_id": i["card_id"]} for i in loose]}
 
 
-def _repo_names(repo: Mapping[str, Any]) -> set[str]:
-    return {_lower(repo.get("slug")), _lower(repo.get("repo"))} - {""}
+def repo_names(repo: Mapping[str, Any]) -> set[str]:
+    return {lower(repo.get("slug")), lower(repo.get("repo"))} - {""}
 
 
 def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]], bool],
@@ -305,7 +306,7 @@ def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]]
         approve = _of_kind(repo["harness"], "approve_harness")
         if approve and keep(repo):
             slug = repo["slug"]
-            waiting = bool(_repo_names(repo) & set(active))
+            waiting = bool(repo_names(repo) & set(active))
             out.append(make_item("approve_harness", (slug, repo["harness"]["live_digest"]),
                                  lane="needs_you" if waiting else "maintenance",
                                  lane_reason=None if waiting else IDLE_HARNESS_REASON, reason=HARNESS_REASON,
@@ -317,36 +318,33 @@ def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]]
 # --- decision requests (pure) -----------------------------------------------------------------------------------
 
 
-def governing(items: Iterable[Item]) -> dict[str, requests_core.Governing]:
-    """Each served item's id -> what governs a decision request about it: its request key (a new block/run, round,
-    revision or digest changes it), lane and kind."""
-    return {str(i["id"]): requests_core.Governing((i.get("intervention") or {}).get("request_key"), i["lane"],
-                                                  i["kind"]) for i in items}
-
-
-def with_requests(items: Sequence[Item], states: Iterable[requests_core.RequestState]) -> list[Item]:
-    """``items`` each with its optional ``request``: the compact summary of the decision request asking about that
-    item at its current generation, as the live items govern it (`decision_requests.govern`): the open one, else the
-    latest completed one (``states`` come in the order of their last lifecycle move, `decision_requests.ledger`);
-    ``counted`` is whether it is an owner count (open, on a needs-you item). A request about a gone or changed item
-    is retired (``stale``) and attached to none, so every count comes from served items."""
-    live = governing(items)
+def with_requests(items: Sequence[Item], states: Iterable[requests_core.RequestState],
+                  live: Mapping[str, requests_core.Governing]) -> list[Item]:
+    """``items`` each with its optional ``request``: the compact summary of the decision request its obligation in
+    ``live`` (`decision_obligations.obligations`) currently governs: the open one, else the latest completed one
+    (``states`` come in the order of their last lifecycle move, `decision_requests.states_of`); ``counted`` is whether
+    it is an owner count (open, on a needs-you item). A retired request, or one about a gone, changed or unproven
+    subject, is attached to none, so every count comes from served items."""
     found: dict[str, requests_core.RequestState] = {}
     for state in states:
-        facts = state.evidence["facts"]
-        governed = live.get(str(facts.get("item_id")))
-        if governed is None or governed.generation != facts.get("generation"):
+        item_id_ = str(state.asks_about[0])
+        if not requests_core.governs(live.get(item_id_), state):
             continue
         ruled = requests_core.govern(state, live)
-        held = found.get(str(facts["item_id"]))
+        held = found.get(item_id_)
         if held is None or ruled.open or not held.open:
-            found[str(facts["item_id"])] = ruled
+            found[item_id_] = ruled
     out = []
     for item in items:
         ruled_state = found.get(str(item["id"]))
         out.append({**item, "request": None if ruled_state is None else {
             **requests_core.public_summary(ruled_state), "counted": requests_core.counts(ruled_state, live)}})
     return out
+
+
+def active_repos(views: Iterable[WorkstreamView]) -> set[str]:
+    """The Repository spellings an active in-scope Workstream is on (what a Harness item waits for)."""
+    return {lower(d["repo"]) for d, _ in views if d["active"]} - {""}
 
 
 # --- scope, order, summary (pure) --------------------------------------------------------------------------------
@@ -376,7 +374,8 @@ def summarize(items: Sequence[Item], running_count: int, audit_count: int,
             "decision_count": len(asks), "decision_deferred_count": sum(1 for r in asks if r["state"] == "deferred")}
 
 
-def _lower(value: Any) -> str:
+def lower(value: Any) -> str:
+    """A trimmed lower-case Repository spelling (``""`` for anything but text)."""
     return value.strip().lower() if isinstance(value, str) else ""
 
 
@@ -384,7 +383,8 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
                 flagged: Iterable[Mapping[str, Any]], running_count: int, roots: Sequence[str] = (),
                 loose: Iterable[Mapping[str, Any]] = (), *, global_need_you: Optional[int] = None,
                 focus_ids: Optional[Collection[str]] = None,
-                requests: Sequence[requests_core.RequestState] = ()) -> dict[str, Any]:
+                requests: Sequence[requests_core.RequestState] = (),
+                live: Mapping[str, requests_core.Governing] = MappingProxyType({})) -> dict[str, Any]:
     """The `GET /v2/inbox` body over in-scope ``views`` and the in-scope workstream-less reply facts ``loose``
     (`workstreams.loose_replies`); in ``session`` scope harness items are kept only for the session's repositories,
     and a harness item needs you only while an ``active`` in-scope workstream is on its repository.
@@ -392,32 +392,34 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
     ``flagged`` row in ``global`` scope. ``running_count`` is the scope's live running card count
     (`metrics.scope_running_count`), ``global_need_you`` sets ``summary.outside_need_you_count`` (`summarize`),
     ``focus_ids`` (the item ids of a focused session's inbox) each item's ``in_session`` (else ``None``),
-    ``requests`` (every folded decision request) each item's ``request`` (`with_requests`), and ``version``
+    ``requests`` and ``live`` (every folded decision request, the global obligations) each item's ``request`` (`with_requests`), and ``version``
     digests the whole body."""
-    repo_names = {_lower(d["repo"]) for d, _ in views} - {""}
+    names = {lower(d["repo"]) for d, _ in views} - {""}
     session = scope == "session"
     items = [i for view in views for i in workstream_items(view, roots)]
     items += reply_items(loose, roots, workstream=None, repo=None, deep_link=LOOSE_LINK)
-    active = {_lower(d["repo"]) for d, _ in views if d["active"]} - {""}
-    items += harness_items(repos_payload, lambda r: not session or bool(_repo_names(r) & repo_names), roots, active)
+    items += harness_items(repos_payload, lambda r: not session or bool(repo_names(r) & names), roots,
+                           active_repos(views))
     audits = sum(len(f["audit"]) for _, f in views) if session else sum(1 for _ in flagged)
     if focus_ids is not None:
         items = [{**i, "in_session": i["id"] in focus_ids} for i in items]
-    ordered = order_items(with_requests(items, requests))
+    ordered = order_items(with_requests(items, requests, live))
     summary = summarize(ordered, running_count, audits, global_need_you)
     digest = hashlib.sha256(json.dumps([summary, ordered], sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {"scope": scope, "summary": summary, "items": ordered, "version": f"i{digest}"}
 
 
 def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], roots: Sequence[str] = (),
-                requests: Sequence[requests_core.RequestState] = ()) -> dict[str, Any]:
-    """The `GET /v2/inbox` body of one `workstreams.load_scope` global read and one decision ``requests`` read: its
+                requests: Sequence[requests_core.RequestState] = (),
+                live: Mapping[str, requests_core.Governing] = MappingProxyType({})) -> dict[str, Any]:
+    """The `GET /v2/inbox` body of one `workstreams.load_scope` global read and one decision ``requests`` read with the ``live``
+    obligations of that read: its
     ``focus`` session's inbox with ``outside_need_you_count`` (global minus session needs-you) when ``session``; else
     the global inbox, each item ``in_session`` iff the focused session's inbox serves it (``None`` without a
     focus)."""
     def body(scope: str, part: Any, **kw: Any) -> dict[str, Any]:
         return build_inbox(scope, part.views, repos_payload, read.flagged, part.running_count, roots,
-                           part.loose_replies, requests=requests, **kw)
+                           part.loose_replies, requests=requests, live=live, **kw)
 
     if session and read.focus is None:
         raise ValueError("a session inbox needs the read's focus scope")
@@ -434,8 +436,8 @@ def countersign_refresh_targets(views: Iterable[WorkstreamView]) -> list[Mapping
     (dropping settled and fresh snapshots), so a still-open Change is re-confirmed and a merged / closed one demoted."""
     out: list[Mapping[str, Any]] = []
     for view in views:
-        pins = {(_lower(a["pins"]["repo"]), a["pins"]["change_id"]) for i in workstream_items(view)
+        pins = {(lower(a["pins"]["repo"]), a["pins"]["change_id"]) for i in workstream_items(view)
                 if i["kind"] in ("review_rejection", "specialist_rejection") for a in i["actions"]
                 if a["kind"] in ("countersign", "countersign_specialists")}
-        out += [t for t in view[1]["gate_targets"] if (_lower(t["repo_slug"]), t["change_id"]) in pins]
+        out += [t for t in view[1]["gate_targets"] if (lower(t["repo_slug"]), t["change_id"]) in pins]
     return out

@@ -161,7 +161,7 @@ def _status_attention() -> tuple[Optional[dict[str, Any]], Any]:
     scrubbed the same way) and the watermark of that read, or ``(None, None)`` while a store it reads is unreadable:
     ``/status`` itself stays up, and never reports a false zero."""
     try:
-        read, body = _inbox_read(None)
+        read, body, _ = _inbox_read(None)
     except _projection_watermark.StoreUnavailableError:
         return None, None
     return _v2_public(_schemas.AttentionSummaryV2, body["summary"]), read.mark
@@ -799,28 +799,31 @@ def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) 
     return _inbox_read(session_id, focus_session)[1]
 
 
-def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) -> tuple[Any, dict[str, Any]]:
-    """``(read, inbox)``: the global (``session_id`` ``None``, optionally marking ``focus_session``'s items) or
-    chat-session inbox from one global `workstreams.load_scope` read (memoized views, running counts, workstream-less
-    replies and every audit finding, all from one `trail.db` snapshot; a session is its focus) and the harness snapshot.
+def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) -> tuple[Any, dict[str, Any], Any]:
+    """``(read, inbox, decision snapshot)``: the global (``session_id`` ``None``, optionally marking
+    ``focus_session``'s items) or chat-session inbox from one global read (memoized views, running counts,
+    workstream-less replies and every audit finding, all from one `trail.db` snapshot; a session is its focus), the
+    harness snapshot and the decision ledger, unchanged while they were read (`decision_requests.read_inputs`).
     `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`, `config.yaml` or
     `repos.json` is unreadable or corrupt."""
-    read = _projection_workstreams.load_scope(None, focus_session=session_id or focus_session)
-    roots = _projection_workstreams.host_roots(_projection_repos.read_registry())
-    repos_version, repos = _projection_repos.load_repos_versioned()
-    asks_version, asks = _decision_requests.ledger()  # every decision request, from one whole-ledger read
+    reading, asks_version, asks = _decision_requests.read_inputs(_projection_workstreams.load_scope,
+                                                               session_id or focus_session)
+    read, repos, roots = reading.scope, reading.repos, reading.roots
+
+    def build() -> tuple[dict[str, Any], Any]:
+        live = reading.live()
+        return _projection_inbox.scope_inbox(read, session_id is not None, repos, roots, asks, live), live
+
     try:
         rest = None if session_id is not None or read.focus is not None else \
             json.dumps([read.flagged, read.running_count, read.loose_replies], sort_keys=True)
     except (TypeError, ValueError):
         rest = None
-    if rest is None:
-        return read, _projection_inbox.scope_inbox(read, session_id is not None, repos, roots, asks)
-    # Equal view versions, open audit rows, running count, loose replies, repos and ledger versions are every input of
-    # the pure `scope_inbox`: one global build serves them all (callers never mutate the shared body).
-    key = (read.versions, rest, repos_version, asks_version)
-    return read, _projection_memo.get_or_compute(("v2_inbox_global", roots), key,
-                                                 lambda: _projection_inbox.scope_inbox(read, False, repos, roots, asks))
+    # Equal view versions, open audit rows, running count, loose replies, repos, source revisions and ledger versions
+    # are every input of the pure build: one global build serves them all (callers never mutate the shared body).
+    body, live = build() if rest is None else _projection_memo.get_or_compute(
+        ("v2_inbox_global", roots), (read.versions, rest, reading.repos_version, repr(reading.sources), asks_version), build)
+    return read, body, _decision_requests.snapshot(reading, asks_version, asks, live)
 
 
 @router.get("/v2/inbox/{item_id}")
@@ -844,8 +847,9 @@ def v2_inbox_item(item_id: str, request: Request):
             _projection_interventions.decode_decisions_cursor(before)
         if after is not None:
             _projection_interventions.decode_prior_cursor(after)
-        body = _v2_store(lambda: _decision_requests.item_detail(_projection_intervention_reads.load_detail(
-            item_id, _global_items, registry, roots, before, after), _global_items, _v2_error))
+        body = _v2_store(lambda: _decision_requests.item_detail(
+            lambda items: _projection_intervention_reads.load_detail(item_id, items, registry, roots, before, after),
+            _global_items, request, _v2_error))
     except _projection_interventions.CursorError as exc:
         raise _v2_error(422, "invalid_request", f"{exc}.") from None
     if body is None:
@@ -890,8 +894,14 @@ def _refuse_decision_caller(request: Request) -> None:
     _decision_host.refuse_caller(request, _v2_query(request, ("surface",)), _v2_error)
 
 
-def _global_items() -> list[dict[str, Any]]:
-    return list(_load_inbox(None)["items"])
+def _global_items() -> tuple[list[dict[str, Any]], Any]:
+    _, body, snapshot = _inbox_read(None)
+    return list(body["items"]), snapshot
+
+
+def _refuse_unproven_choice(request: Request) -> None:
+    _decision_requests.refuse_unproven(request, _v2_error)
+    _v2_query(request, ())
 
 
 _DECISION_WRITE: dict[int | str, dict[str, Any]] = {
@@ -900,32 +910,25 @@ _DECISION_WRITE: dict[int | str, dict[str, Any]] = {
 
 @router.get("/v2/decision-requests/{request_id}", responses=_v2_openapi(_schemas.DecisionRequestResponse))
 def v2_decision_request(request_id: str, request: Request):
-    """``{request}``: one decision request as the live inbox governs it, closed or retired ones with their safe
-    explanation, and each enabled choice's binding ``intent`` for ``?surface=``. Read-only; ``404``, ``422``, ``503``."""
-    body = _decision_requests.read(request_id, _v2_query(request, ("surface",)), _global_items, _v2_error)
+    """``{request}``: one decision request as the current records govern it, closed or retired ones with their safe
+    explanation; a choice this request's surface cannot record is disabled with the reason. Read-only; ``404``,
+    ``422``, ``503``."""
+    _v2_query(request, ())
+    body = _v2_store(lambda: _decision_requests.read(
+        request_id, request, _projection_workstreams.load_scope, _v2_error))
     return _v2_public(_schemas.DecisionRequestResponse, body)
-
-
-@router.post("/v2/decision-requests/{request_id}/intents", responses={200: {"model": _schemas.DecisionIntentResponse},
-             **_DECISION_WRITE}, dependencies=[Depends(_refuse_decision_caller)])  # 403 before any read
-def v2_decision_request_intent(request_id: str, request: Request, payload: Any = Depends(_v2_json_body)):
-    """The binding ``intent`` of one served choice with exactly its final ``inputs`` (``{version, choice, inputs}``),
-    checked as a choice would be; records nothing and authorizes nothing."""
-    query = _v2_query(request, ("surface",))
-    body = _decision_requests.prepare(request_id, request, query, payload, _global_items, _v2_error)
-    return _v2_public(_schemas.DecisionIntentResponse, body)
 
 
 @router.post("/v2/decision-requests/{request_id}/choices", status_code=201, responses={
     201: {"model": _schemas.DecisionRequestChoiceResponse}, **_DECISION_WRITE},
-    dependencies=[Depends(_refuse_decision_caller)])  # 403 before the body or the request is read
+    dependencies=[Depends(_refuse_unproven_choice)])  # 403 before the body or the request is read
 def v2_decision_request_choice(request_id: str, request: Request, response: Response,
                                payload: Any = Depends(_v2_json_body)):
-    """The owner's one choice: exactly ``{version, choice, inputs, idempotency_key, intent}``. ``201`` new, ``200``
-    identical replay (same receipt, ``replayed``), ``403``, ``404``, ``409`` ``stale_snapshot`` / ``conflict``, ``422``,
-    ``503``; refusals write nothing."""
-    query = _v2_query(request, ("surface",))
-    status, body = _decision_requests.choose(request_id, request, query, payload, _global_items, _v2_error)
+    """The owner's one choice: exactly ``{version, choice, inputs, idempotency_key}``, with the host's own confirmation
+    of these final inputs beside it. ``201`` new, ``200`` identical replay (same receipt, ``replayed``), ``403``,
+    ``404``, ``409`` ``stale_snapshot`` / ``conflict``, ``422``, ``503``; refusals write nothing."""
+    status, body = _v2_store(lambda: _decision_requests.choose(
+        request_id, request, payload, _projection_workstreams.load_scope, _v2_error))
     response.status_code = status
     return _v2_public(_schemas.DecisionRequestChoiceResponse, body)
 

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, drop_evidence_column, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -206,10 +206,10 @@ class TestStoreBoundary(unittest.TestCase):
     def test_an_incomplete_trail_schema_is_refused_and_never_repaired(self):
         from factonio import trail
 
-        for damage in ("DROP TABLE schema_meta", "ALTER TABLE decisions DROP COLUMN evidence_json"):
+        for damage in (lambda conn: conn.execute("DROP TABLE schema_meta"), drop_evidence_column):
             with self.subTest(damage=damage), _workstream() as ctx:
                 with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
-                    conn.execute(damage)
+                    damage(conn)
                     conn.commit()
                 self._assert_refused_everywhere(ctx, "Decision Trail trail.db is incomplete")
 

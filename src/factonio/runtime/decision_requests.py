@@ -1,24 +1,32 @@
-"""Decision Requests (Domain Operations): propose and reconcile asks, record owner choices once, retire stale or
-resolved asks, run each effect step at most once, and read safe snapshots and details.
+"""Decision Requests (Domain Operations): reconcile asks with the current records, record owner choices once, run each
+authorized effect step at most once, and read coherent snapshots and details.
 
-Every write runs its check inside the Trail's ``BEGIN IMMEDIATE`` transaction (`trail.decision_requests.append`), so
-a CLI, a Dashboard tab and a Desktop window racing on one request serialize: exactly one choice wins each version,
-a different key never wins an already claimed version, and an identical authorized retry returns its original receipt
-(``replayed``) without a second effect. Callers are authorized first (`verification.decision_host.caller_verdict`,
-before any target is read) and the explicit owner intent must bind the exact request, revision, terms, version,
-choice and inputs. Store failures fail closed (``store_unavailable``); public text is redacted.
+`reconcile` is the only producer: from one complete read of the governing records it retires, durably, every request
+those records no longer carry and opens each proven obligation once. Reads never write. Every write runs its check
+inside the Trail's ``BEGIN IMMEDIATE`` transaction. A choice re-reads the governing records there and once more right
+before its row is appended, so it commits only on facts that held while it owned the write lock: a later writer of
+Kanban, policy or a Harness is ordered after it, and the next reconciliation retires what that writer changed. A
+refused, stale or unavailable submission consumes neither its key nor the host's confirmation.
 """
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import sqlite3
+import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional, Sequence
+from datetime import datetime, timezone
+from typing import Any, Callable, Mapping, Optional
 
 from ..foundation.vocabulary import barrier_text
 from ..trail import decision_requests as store
 from ..verification import decision_requests as core
-from ..verification.decision_host import Caller, caller_verdict, intent_verdict
+from ..verification.decision_host import Caller, caller_verdict
+from ..verification.decision_proof import Interaction, Principal, fingerprint, interaction_verdict
+
+logger = logging.getLogger("factonio.decision_requests")
 
 _STATUS = {"forbidden": 403, "invalid_request": 422, "not_found": 404, "stale_snapshot": 409, "conflict": 409,
            "store_unavailable": 503}
@@ -26,7 +34,8 @@ UNAVAILABLE = "Decision requests are unavailable because their store could not b
 _UNCHECKED = ("The decision store is unavailable, so this choice could not be checked or recorded now; an earlier "
               "submission of it may already be recorded. Read the request again before choosing.")
 _NOT_FOUND = "No such decision request."
-Governing = Mapping[str, core.Governing]  # `projections.inbox.governing` of one global inbox read
+Live = Mapping[str, core.Governing]
+_STORE_ERRORS = (sqlite3.Error, OSError, core.Corrupt)
 
 
 class RequestRefused(Exception):
@@ -36,266 +45,295 @@ class RequestRefused(Exception):
         super().__init__(message)
         self.status, self.code, self.message = _STATUS[code], code, message
 
-    def detail(self) -> dict[str, Any]:
-        return {"detail": {"code": self.code, "message": self.message}}
 
-
-def _refused(exc: core.Invalid) -> RequestRefused:
-    return RequestRefused(exc.code, exc.message)
-
-
-def _fold_or_404(rows: Sequence[Mapping[str, Any]], request_id: str) -> core.RequestState:
-    state = core.fold(rows, request_id)
-    if state is None:
-        raise core.Invalid("not_found", _NOT_FOUND)
-    return state
-
-
-def _ruled(rows: Sequence[Mapping[str, Any]], request_id: str, live: Governing) -> core.RequestState:
-    """The request folded from the whole ledger ``rows`` as the live inbox and its other questions govern it."""
-    return core.govern(_fold_or_404(rows, request_id), live, _states(rows))
-
-
-def propose(slot: Any, facts: Any, proposal: Any) -> tuple[dict[str, Any], bool]:
-    """Reconcile one ask from its trusted ``slot`` and ``facts`` and a proposal (data only): ``(summary, created)``.
-    An identical proposal (same generation and terms) is the existing ask; changed evidence, policy, scope,
-    revision, round or consequences append a new revision that retires the old controls everywhere."""
+@contextlib.contextmanager
+def _refusals(unavailable: str = UNAVAILABLE) -> Iterator[None]:
     try:
-        canonical = core.validate_slot(slot)
-        kind = core.KINDS[canonical["kind"]]
-        trusted, data = core.validate_facts(kind, facts), core.validate_proposal(kind, proposal)
+        yield
     except core.Invalid as exc:
-        raise _refused(exc) from None
-    rid = core.request_id(canonical)
-    digest = core.proposal_terms_digest(canonical, trusted, data)
-    seen: list[dict[str, Any]] = []
-
-    def existing(conn: sqlite3.Connection) -> Optional[str]:
-        everything = store.rows_in(conn)
-        seen[:] = [r for r in everything if isinstance(r["evidence"], dict) and r["evidence"].get("request_id") == rid]
-        if core.occupied(_states(everything), rid, (trusted["item_id"], trusted["generation"])):
-            raise core.Invalid("conflict", core.TAKEN)  # one served item generation, one open question
-        state = core.fold(seen, rid)
-        return str(state.proposal["id"]) if state is not None and core.same_terms(
-            state, trusted["generation"], digest) else None
-
-    evidence = {"request_id": rid, "slot": canonical, "generation": trusted["generation"], "terms_digest": digest,
-                "facts": core.redacted(trusted), "proposal": core.redacted(data)}
-    try:
-        row, status = store.append(core.PROPOSAL_DECISION, evidence, existing=existing, actor=core.SYSTEM_ACTOR,
-                                   phase=core.PHASE, why="Decision request proposed.")
-    except core.Invalid as exc:
-        raise _refused(exc) from None
-    except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
-    rows = seen if status == "existing" else [*seen, row]
-    return core.public_summary(_fold_or_404(rows, rid)), status == "written"
-
-
-def retire(request_id: str, reason: str) -> Optional[dict[str, Any]]:
-    """Retire the open current revision as ``resolved`` or ``stale`` (it leaves every count and action, keeping a
-    safe explanation); ``None`` when it is not open. Idempotent."""
-    if reason not in core.RETIREMENTS:
-        raise RequestRefused("invalid_request", "reason must be resolved or stale.")
-    target: dict[str, Any] = {}
-
-    def existing(conn: sqlite3.Connection) -> Optional[str]:
-        state = core.fold(store.rows_in(conn, request_id), request_id)
-        if state is None or not state.open:
-            raise core.Invalid("not_found", "No open revision to retire.")
-        target["proposal_id"] = str(state.proposal["id"])
-        return None
-
-    try:
-        row, _ = store.append(core.RETIRED_DECISION, {"request_id": request_id, "reason": reason},
-                              existing=existing, actor=core.SYSTEM_ACTOR, phase=core.PHASE,
-                              why=core.RETIREMENTS[reason], late=lambda: {"evidence": {
-                                  "request_id": request_id, "reason": reason, **target}})
-    except core.Invalid:
-        return None
-    except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
-    return row
-
-
-def _authorized(caller: Caller, support: Mapping[str, Mapping[str, Any]]) -> None:
-    verdict = caller_verdict(caller, support)
-    if not verdict.allowed:
-        raise RequestRefused("forbidden", verdict.reason)
-
-
-def _governing(read: Callable[[], Governing]) -> Governing:
-    """The live inbox the request is checked against: unreadable is ``store_unavailable``, never an empty inbox."""
-    try:
-        return read()
-    except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
-
-
-def prepare_intent(request_id: str, body: Any, caller: Caller, support: Mapping[str, Mapping[str, Any]],
-                   governing: Callable[[], Governing]) -> dict[str, Any]:
-    """``POST /v2/decision-requests/{id}/intents``: ``{request_id, version, choice, intent}``, the binding intent of
-    one served choice with exactly the final ``inputs`` the owner typed (``{version, choice, inputs}``). It checks
-    the caller first and the choice as `submit_choice` would, and records nothing: the intent binds, it never
-    authorizes."""
-    _authorized(caller, support)
-    try:
-        parsed = core.parse_choice(body, keyed=False)
-        live = _governing(governing)
-        state = _ruled(store.read_rows(), request_id, live)
-        intent = core.prepared_intent(state, parsed, caller.surface)
-    except core.Invalid as exc:
-        raise _refused(exc) from None
-    except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
-    return {"request_id": request_id, "version": parsed.version, "choice": parsed.choice, "intent": intent}
-
-
-def submit_choice(request_id: str, body: Any, caller: Caller, support: Mapping[str, Mapping[str, Any]], *,
-                  intent: Optional[str], governing: Callable[[], Governing]) -> tuple[dict[str, Any], int]:
-    """``POST /v2/decision-requests/{id}/choices``: ``({request, receipt, replayed}, status)`` with 201 for a new
-    choice and 200 for an identical authorized replay. An unauthorized caller is refused before the target is read.
-    ``governing`` reads the live inbox just before the claim; the claim re-reads the ledger inside the write.
-    shortcut: the inbox is not part of the Trail transaction; dispositions have no effect, and a later Unit's
-    effects revalidate at their own gate."""
-    _authorized(caller, support)
-    try:
-        parsed = core.parse_choice(body)
-    except core.Invalid as exc:
-        raise _refused(exc) from None
-    live = _governing(governing)
-    seen: list[dict[str, Any]] = []
-    bound: dict[str, str] = {}
-
-    def claim(conn: sqlite3.Connection) -> Optional[str]:
-        seen[:] = store.rows_in(conn)  # the whole ledger: a Revisit must not reopen beside another open question
-        state = _ruled(seen, request_id, live)
-        core.admit(state, parsed)
-        check = intent_verdict(intent, core.intent_terms(state, parsed.choice, parsed.inputs, caller.surface))
-        if not check.allowed:
-            raise core.Invalid("forbidden" if check.code == "intent_missing" else "stale_snapshot", check.reason)
-        bound["proposal_id"] = str(state.proposal["id"])
-        return None
-
-    request = {"request_id": request_id, "version": parsed.version, "choice": parsed.choice,
-               "inputs": dict(parsed.inputs)}
-    stored = {"request_id": request_id, "version": parsed.version, "choice": parsed.choice, "surface": caller.surface}
-    try:
-        row, status = store.append(
-            core.CHOICE_DECISION, stored, existing=claim, actor="cli" if caller.surface == "cli" else "human",
-            phase=core.PHASE, why="Owner choice on a decision request.", idempotency_key=parsed.idempotency_key,
-            request_evidence=request, late=lambda: {"evidence": {**stored, **bound, "inputs": {
-                k: barrier_text(v) for k, v in parsed.inputs.items()}}})  # admitted: every input is a string
-    except core.Invalid as exc:
-        raise _refused(exc) from None
+        raise RequestRefused(exc.code, exc.message) from None
     except store.IdempotencyConflictError:
         raise RequestRefused("conflict", "This idempotency key was already used for a different choice.") from None
-    except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", _UNCHECKED) from None
-    replayed = status == "replayed"
-    try:
-        state = _ruled(store.read_rows() if replayed else [*seen, row], request_id, live)
-    except (sqlite3.Error, OSError, core.Invalid):
-        state = None  # committed: the receipt stands even when the request cannot be read back now
-    return ({"request": None if state is None else core.public_detail(state, caller.surface),
-             "receipt": core.public_receipt(row), "replayed": replayed}, 200 if replayed else 201)
+    except _STORE_ERRORS:
+        raise RequestRefused("store_unavailable", unavailable) from None
 
 
-def read_request(request_id: str, governing: Callable[[], Governing], audience: Optional[str] = None
-                 ) -> dict[str, Any]:
-    """``GET /v2/decision-requests/{id}``: ``{request}`` with its full safe detail as the live inbox governs it (for
-    an ``audience`` surface, the served intents), including a closed or retired request's explanation and receipts.
-    Read-only."""
-    live = _governing(governing)
-    try:
-        return {"request": core.public_detail(_ruled(store.read_rows(), request_id, live), audience)}
-    except core.Invalid as exc:
-        raise _refused(exc) from None
-    except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
+@dataclass(frozen=True)
+class Snapshot:
+    """One coherent read: the ledger's ``version`` and folded ``states`` with the records governing them."""
 
-
-def _states(rows: Sequence[Mapping[str, Any]]) -> list[core.RequestState]:
-    """Every request folded from the whole ledger ``rows``, in the order of their last lifecycle moves."""
-    groups: dict[str, list[Mapping[str, Any]]] = {}
-    for row in rows:
-        if core.genuine(row):
-            groups.setdefault(str(row["evidence"].get("request_id")), []).append(row)
-    order = {str(row["id"]): n for n, row in enumerate(rows)}
-    folded = (core.fold(group, rid) for rid, group in groups.items())
-    return sorted((s for s in folded if s is not None), key=lambda s: order[s.moved_id])
+    version: str
+    states: list[core.RequestState]
+    live: Live
+    mark: Any = None  # the governing records' own watermark, compared by whoever assembles a larger read
 
 
 def ledger() -> tuple[str, list[core.RequestState]]:
-    """``(watermark, states)``: every request folded from one read of the whole ledger (never a window), for the
-    inbox to govern and count. Read-only; an unreadable store is ``store_unavailable``, never an empty ledger."""
-    try:
+    """``(watermark, states)`` from one read of the whole ledger (never a window). Read-only; an unreadable store or
+    contradictory history is ``store_unavailable``, never an empty or earlier ledger."""
+    with _refusals():
         rows = store.read_rows()
-    except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
-    return core.snapshot_version(rows), _states(rows)
+        return core.snapshot_version(rows), core.states_of(rows)
+
+
+def _ruled(states: list[core.RequestState], request_id: str, live: Live) -> core.RequestState:
+    """The request as the current records and the ledger's other questions govern it."""
+    state = next((s for s in states if s.id == request_id), None)
+    if state is None:
+        raise core.Invalid("not_found", _NOT_FOUND)
+    return core.govern(state, live, states)
+
+
+def read_request(request_id: str, snapshot: Snapshot, unready: Optional[str]) -> dict[str, Any]:
+    """The full safe detail of one request in ``snapshot``, a closed or retired one with its explanation and receipts.
+    ``unready``: why the requesting surface cannot record a choice (``None``: it can). Read-only."""
+    with _refusals():
+        return core.public_detail(_ruled(snapshot.states, request_id, snapshot.live), unready, _running())
+
+
+# --- reconciliation (the only producer) ---------------------------------------------------------------------------
+
+
+def propose(slot: Any, facts: Any, proposal: Any, *, current: Callable[[], None] = lambda: None
+            ) -> tuple[dict[str, Any], bool]:
+    """Reconcile one ask from its trusted ``slot`` and ``facts`` and a proposal (data only): ``(summary, created)``.
+    An identical proposal (same generation and terms) is the existing ask unless that one was retired; changed
+    evidence, policy, scope, revision, round or consequences append a new revision that ends the old controls
+    everywhere. ``current`` raises, inside the write, when the facts were read before a newer change."""
+    with _refusals():
+        canonical = core.validate_slot(slot)
+        kind = core.KINDS[canonical["kind"]]
+        trusted, data = core.validate_facts(kind, facts), core.validate_proposal(kind, proposal)
+        rid, digest = core.request_id(canonical), core.proposal_terms_digest(canonical, trusted, data)
+        seen: list[dict[str, Any]] = []
+
+        def existing(conn: sqlite3.Connection) -> Optional[str]:
+            current()
+            seen[:] = store.rows_in(conn)
+            states = core.states_of(seen)
+            if core.occupied(states, rid, (trusted["item_id"], trusted["generation"])):
+                raise core.Invalid("conflict", core.TAKEN)  # one served item generation, one open question
+            state = next((s for s in states if s.id == rid), None)
+            return str(state.proposal["id"]) if state is not None and core.same_terms(
+                state, trusted["generation"], digest) else None
+
+        evidence = {"request_id": rid, "slot": canonical, "generation": trusted["generation"], "terms_digest": digest,
+                    "facts": core.redacted(trusted), "proposal": core.redacted(data)}
+        row, status = store.append(core.PROPOSAL_DECISION, evidence, existing=existing, actor=core.SYSTEM_ACTOR,
+                                   phase=core.PHASE, why="Decision request proposed.")
+        state = core.fold(seen if status == "existing" else [*seen, row], rid)
+        assert state is not None
+        return core.public_summary(state), status == "written"
+
+
+def retire(request_id: str, reason: str, *, current: Callable[[], None] = lambda: None) -> bool:
+    """End the current revision for good (``resolved`` or ``stale``): an open one leaves every count and action with
+    a safe explanation, a closed one keeps its outcome, and neither can act again whatever its facts return to.
+    ``False`` when it was already retired. ``current``: `propose`."""
+    target: dict[str, Any] = {}
+
+    def existing(conn: sqlite3.Connection) -> Optional[str]:
+        current()
+        state = core.fold(store.rows_in(conn), request_id)
+        if state is None or state.retired is not None:
+            raise core.Invalid("not_found", "No current revision to retire.")
+        target.update(request_id=request_id, reason=reason, proposal_id=str(state.proposal["id"]))
+        return None
+
+    with _refusals():
+        try:
+            store.append(core.RETIRED_DECISION, {"request_id": request_id, "reason": reason}, existing=existing,
+                         actor=core.SYSTEM_ACTOR, phase=core.PHASE, why=core.RETIREMENTS[reason],
+                         late=lambda: {"evidence": target})
+        except core.Invalid:
+            return False
+    return True
+
+
+def reconcile(live: Live, *, board: str, current: Callable[[], None],
+              unknown: frozenset[tuple[str, str]] = frozenset()) -> int:
+    """Bring the ledger to one complete read of the governing records of ``board``: retire what they no longer carry,
+    then open every obligation that asks. Returns how many rows it wrote; repeating it, or running it concurrently
+    or after a crash, writes none and resets no disposition. ``current`` raises when the read went stale (rows
+    already written stay valid: each was checked in its own transaction); ``unknown``: `core.lapsed`."""
+    _, states = ledger()
+    written = sum(retire(s.id, "stale", current=current) for s in core.lapsed(states, live, board=board, unknown=unknown))
+    for item in live.values():
+        if item.asks:
+            try:
+                written += propose(item.slot, item.facts, item.proposal, current=current)[1]
+            except RequestRefused as exc:
+                if exc.code not in ("conflict", "invalid_request"):
+                    raise
+                # conflict: another open question already holds this obligation; an unusable one stays an ordinary item
+                logger.warning("factonio decision request for %s not opened: %s", item.kind, exc.message)
+    return written
+
+
+# --- the owner's choice -------------------------------------------------------------------------------------------
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def refuse_unproven(caller: Caller, support: Mapping[str, Mapping[str, Any]], proof: Optional[Interaction]) -> None:
+    """``403`` before any body or target is read: a worker, agent, automated or unsupported caller, or a request
+    without the host's own confirmation."""
+    verdict = caller_verdict(caller, support)
+    if not verdict.allowed:
+        raise RequestRefused("forbidden", verdict.reason)
+    if proof is None:
+        raise RequestRefused("forbidden", "The host holds no confirmation of this choice.")
+
+
+def submit_choice(request_id: str, body: Any, caller: Caller, support: Mapping[str, Mapping[str, Any]], *,
+                  principal: Optional[Principal], proof: Optional[Interaction], governing: Callable[[], Live],
+                  now: Callable[[], datetime] = _utc_now) -> tuple[dict[str, Any], int]:
+    """``POST /v2/decision-requests/{id}/choices``: ``({request, receipt, replayed}, status)`` with 201 for a new
+    choice and 200 for an identical authorized replay. ``proof`` must be ``principal``'s own confirmation of exactly
+    this submission, checked for a replay too; a new choice consumes it in the transaction that writes the receipt.
+    ``governing`` reads the current records."""
+    refuse_unproven(caller, support, proof)
+    with _refusals(_UNCHECKED):
+        parsed = core.parse_choice(body)
+        check = interaction_verdict(proof, principal, request_id=request_id, version=parsed.version,
+                                    choice=parsed.choice, inputs=parsed.inputs, now=now())
+        if proof is None or principal is None or not check.allowed or principal.surface != caller.surface:
+            raise core.Invalid("forbidden", check.reason or "The confirmation was given on another surface.")
+        used = fingerprint(proof.proof_id)
+        governing()  # warms the read models, so the read inside the write lock is short
+        seen: list[dict[str, Any]] = []
+        live: dict[str, core.Governing] = {}
+        bound: dict[str, Any] = {}
+
+        def claim(conn: sqlite3.Connection) -> Optional[str]:
+            seen[:] = store.rows_in(conn)  # the whole ledger: a Revisit must not reopen beside another open question
+            live.clear()
+            live.update(governing())
+            states = core.states_of(seen)
+            state = _ruled(states, request_id, live)
+            core.admit(state, parsed)
+            if any(r["evidence"].get("proof") == used for s in states for r in s.receipts):
+                raise core.Invalid("forbidden", "This confirmation was already used.")
+            bound.update(proposal_id=str(state.proposal["id"]), item=str(state.asks_about[0]))
+            return None
+
+        def last_check() -> Mapping[str, Any]:
+            item = bound["item"]
+            if governing().get(item) != live.get(item):
+                raise core.Invalid("stale_snapshot", core.RETIREMENTS["stale"])
+            return {"evidence": {**stored, "proposal_id": bound["proposal_id"], "proof": used, "inputs": {
+                k: barrier_text(v) for k, v in parsed.inputs.items()}}}
+
+        stored = {"request_id": request_id, "version": parsed.version, "choice": parsed.choice,
+                  "surface": caller.surface}
+        row, status = store.append(
+            core.CHOICE_DECISION, stored, existing=claim, actor="cli" if caller.surface == "cli" else "human",
+            phase=core.PHASE, why="Owner choice on a decision request.", idempotency_key=parsed.idempotency_key,
+            request_evidence={**stored, "inputs": dict(parsed.inputs), "owner": fingerprint(principal.owner)},
+            late=last_check)
+    replayed = status == "replayed"
+    shown = _after_choice(request_id, [*seen, row] if not replayed else None, governing if replayed else lambda: live)
+    return ({"request": shown, "receipt": core.public_receipt(row), "replayed": replayed}, 200 if replayed else 201)
+
+
+def _after_choice(request_id: str, rows: Optional[list[dict[str, Any]]], governing: Callable[[], Live]
+                  ) -> Optional[dict[str, Any]]:
+    """The request after a committed choice, ``None`` when it cannot be read back now: the receipt stands anyway."""
+    try:
+        states = core.states_of(store.read_rows() if rows is None else rows)
+        return core.public_detail(_ruled(states, request_id, governing()), None, _running())
+    except (*_STORE_ERRORS, core.Invalid, RequestRefused):
+        return None
+
+
+# --- effect steps ------------------------------------------------------------------------------------------------
+
+_ACTIVE: set[tuple[str, str]] = set()  # steps this process is performing right now: the only proof of ongoing work
+_ACTIVE_LOCK = threading.Lock()
+
+
+def _running() -> frozenset[tuple[str, str]]:
+    with _ACTIVE_LOCK:
+        return frozenset(_ACTIVE)
 
 
 @dataclass(frozen=True)
 class EffectOutcome:
-    outcome: str  # confirmed | refused | failed | uncertain
+    outcome: str  # confirmed | refused | failed | uncertain: always what the ledger holds
     performed: bool  # this call ran the step (never more than once per receipt and step)
 
 
-def run_effect_once(receipt_id: str, step: str, perform: Callable[[], str],
-                    readback: Callable[[], Optional[str]]) -> EffectOutcome:
-    """Run one durable effect step of a receipt at most once. A settled step returns its recorded outcome; a step
-    whose intent committed without a result (an interruption) is reconciled from ``readback`` only, never
-    performed again, and stays ``uncertain`` when readback cannot tell."""
-    begun, request_id, settled = _claim_step(receipt_id, step)
+def run_effect_once(receipt_id: str, step: str, perform: Callable[[], str], readback: Callable[[], Optional[str]],
+                    governing: Callable[[], Live]) -> EffectOutcome:
+    """Run one authorized effect step of a receipt at most once. The first caller claims it durably and performs it;
+    every other caller, and a retry after an interruption, only reconciles through ``readback``. All of them return
+    the first terminal result the ledger stored, whoever observed it; until one exists the step is ``uncertain``."""
+    begun, settled = _claim_step(receipt_id, step, governing)
     if settled is not None:
         return EffectOutcome(settled, False)
-    outcome = _attempt(perform) if begun else readback()
-    if outcome not in core.EFFECT_OUTCOMES or outcome == "uncertain":
-        return EffectOutcome("uncertain", begun)
-    _settle(receipt_id, step, request_id, outcome)
-    return EffectOutcome(outcome, begun)
+    return EffectOutcome(_settle(receipt_id, step, _perform(receipt_id, step, perform) if begun else readback()), begun)
 
 
-def _claim_step(receipt_id: str, step: str) -> tuple[bool, str, Optional[str]]:
-    """``(begun, request_id, settled outcome)``: ``begun`` only for the one caller whose intent row was written."""
+def _receipt_state(rows: list[dict[str, Any]], receipt_id: str) -> core.RequestState:
+    state = next((s for s in core.states_of(rows) if any(r["id"] == receipt_id for r in s.receipts)), None)
+    if state is None:
+        raise core.Invalid("not_found", "No such receipt.")
+    return state
+
+
+def _claim_step(receipt_id: str, step: str, governing: Callable[[], Live]) -> tuple[bool, Optional[str]]:
+    """``(begun, settled outcome)``: ``begun`` only for the one caller whose intent row was written. A new claim needs
+    `core.authorize_step`; an already begun step can always be reconciled, on its own receipt and revision."""
     seen: dict[str, Any] = {}
 
     def claim(conn: sqlite3.Connection) -> Optional[str]:
-        rows = store.rows_in(conn)
-        receipt = next((r for r in rows if r["id"] == receipt_id and r["decision"] == core.CHOICE_DECISION
-                        and core.genuine(r)), None)
-        if receipt is None:
-            raise core.Invalid("not_found", "No such receipt.")
-        seen["request_id"] = receipt["evidence"].get("request_id")
-        seen["settled"] = core.effect_result(rows, receipt_id, step)
-        return core.effect_intent_id(rows, receipt_id, step)
+        state = _receipt_state(store.rows_in(conn), receipt_id)
+        result, intent = (core.effect_row(state, receipt_id, step, p) for p in ("result", "intent"))
+        seen.update(request_id=state.id, settled=None if result is None else str(result["evidence"]["outcome"]))
+        if intent is None:
+            core.authorize_step(state, receipt_id, step, governing().get(str(state.asks_about[0])))
+        return None if intent is None else str(intent["id"])
 
-    intent = {"receipt_id": receipt_id, "step": step, "phase": "intent"}
-    try:
-        _, status = store.append(core.EFFECT_DECISION, intent, existing=claim, actor=core.SYSTEM_ACTOR,
-                                 phase=core.PHASE, why="Decision request effect step started.",
-                                 late=lambda: {"evidence": {**intent, "request_id": seen["request_id"]}})
-    except core.Invalid as exc:
-        raise _refused(exc) from None
-    except (sqlite3.Error, OSError):
-        raise RequestRefused("store_unavailable", UNAVAILABLE) from None
-    return status == "written", str(seen["request_id"]), seen["settled"]
+    row = {"receipt_id": receipt_id, "step": step, "phase": "intent"}
+    with _refusals():
+        _, status = store.append(core.EFFECT_DECISION, row, existing=claim, actor=core.SYSTEM_ACTOR, phase=core.PHASE,
+                                 why="Decision request effect step started.",
+                                 late=lambda: {"evidence": {**row, "request_id": seen["request_id"]}})
+    return status == "written", seen["settled"]
 
 
-def _attempt(perform: Callable[[], str]) -> str:
+def _perform(receipt_id: str, step: str, perform: Callable[[], str]) -> Optional[str]:
+    with _ACTIVE_LOCK:
+        _ACTIVE.add((receipt_id, step))
     try:
         return perform()
     except Exception:
-        return "uncertain"  # it may have happened: no result row, so later calls reconcile by readback only
+        return None  # it may have happened: later calls reconcile by readback only
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE.discard((receipt_id, step))
 
 
-def _settle(receipt_id: str, step: str, request_id: str, outcome: str) -> None:
+def _settle(receipt_id: str, step: str, observed: Optional[str]) -> str:
+    """Record what was ``observed`` and return what the ledger holds: the first terminal result, else ``uncertain``
+    (recorded once, so a refresh keeps the warning). An observation that could not be stored proves nothing."""
+    phase = "result" if observed in core.SETTLED else "uncertain"
+    outcome = str(observed) if phase == "result" else "uncertain"
+    seen: dict[str, str] = {}
+
     def existing(conn: sqlite3.Connection) -> Optional[str]:
-        rows = store.rows_in(conn)
-        return core.effect_result_id(rows, receipt_id, step)
+        state = _receipt_state(store.rows_in(conn), receipt_id)
+        seen["request_id"] = state.id
+        found = core.effect_row(state, receipt_id, step, "result") or core.effect_row(state, receipt_id, step, phase)
+        return None if found is None else str(found["id"])
 
-    store.append(core.EFFECT_DECISION, {"request_id": request_id, "receipt_id": receipt_id, "step": step,
-                                        "phase": "result", "outcome": outcome},
-                 existing=existing, actor=core.SYSTEM_ACTOR, phase=core.PHASE,
-                 why="Decision request effect step settled.", result=outcome)
+    row = {"receipt_id": receipt_id, "step": step, "phase": phase, "outcome": outcome}
+    try:
+        stored, _ = store.append(core.EFFECT_DECISION, row, existing=existing, actor=core.SYSTEM_ACTOR,
+                                 phase=core.PHASE, why="Decision request effect step observed.", result=outcome,
+                                 late=lambda: {"evidence": {**row, "request_id": seen["request_id"]}})
+    except _STORE_ERRORS:
+        return "uncertain"
+    return str(stored["evidence"]["outcome"])

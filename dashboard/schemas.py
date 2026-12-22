@@ -41,7 +41,7 @@ __all__ = [
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "DecisionScopeRefV1", "DecisionScopeV1", "DecisionRequestSummaryV1",
     "DecisionInputV1", "DecisionActionV1", "DecisionRecommendationV1", "DecisionEvidenceV1", "DecisionReceiptV1", "DecisionHistoryV1", "DecisionProgressV1",
-    "DecisionRequestDetailV1", "DecisionRequestResponse", "DecisionRequestChoiceResponse", "DecisionIntentResponse"]
+    "DecisionRequestDetailV1", "DecisionRequestResponse", "DecisionRequestChoiceResponse"]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
 API_VERSION: Final = 1
@@ -115,7 +115,7 @@ class AttentionSummaryV2(_Wire):
 if TYPE_CHECKING:
     from dashboard.schemas_status import (DecisionHostChoiceResponse, DecisionHostChoiceV1, DecisionHostProbeResponse, DecisionHostProbeV1,
                                           DecisionHostReceiptV1, DecisionSupportReportV1, DecisionSupportV1, StatusResponse, DecisionScopeRefV1, DecisionScopeV1,
-                                          DecisionRequestSummaryV1, DecisionInputV1, DecisionActionV1, DecisionRecommendationV1, DecisionEvidenceV1, DecisionReceiptV1, DecisionHistoryV1, DecisionProgressV1, DecisionRequestDetailV1, DecisionRequestResponse, DecisionRequestChoiceResponse, DecisionIntentResponse)
+                                          DecisionRequestSummaryV1, DecisionInputV1, DecisionActionV1, DecisionRecommendationV1, DecisionEvidenceV1, DecisionReceiptV1, DecisionHistoryV1, DecisionProgressV1, DecisionRequestDetailV1, DecisionRequestResponse, DecisionRequestChoiceResponse)
 with open(__file__.removesuffix("schemas.py") + "schemas_status.py", encoding="utf-8") as _status: exec(compile(_status.read(), _status.name, "exec"))  # by path, like schemas_history.py below
 
 

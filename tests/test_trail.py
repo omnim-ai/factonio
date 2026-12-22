@@ -98,7 +98,7 @@ class TestTrailStore(unittest.TestCase):
                 self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
                 self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                 meta = dict(conn.execute("SELECT key, value FROM schema_meta").fetchall())
-                self.assertEqual(meta["schema_version"], "5")
+                self.assertEqual(meta["schema_version"], "6")
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(decisions)").fetchall()]
                 self.assertEqual(
                     cols,

@@ -1,15 +1,15 @@
 """Decision Requests (Pure Core): one server-owned owner question per obligation, its versioned terms, lifecycle,
 served choices and safe public views.
 
-A request's identity is its logical slot (board, profile, Repository, kind and exact subject). Trusted facts
-(generation, why, evidence) come from the domain operation that derived the ask; a proposal (possibly from an agent)
-may only pick registered options, suggest one with a rationale and word the question. Neither grants authority or
-alters a gate. Every proposal row is a new terms revision; every lifecycle row moves the opaque ``version``, so a
-choice made against older terms or an older lifecycle never applies, even after a change and its reversion.
+A request's identity is its logical slot (board, profile, Repository, kind and exact subject). `Governing` is the
+proven obligation behind a served inbox item: its slot, its opening generation and the trusted facts it asks with. A
+request is current only while its item carries the same slot scope and generation (`governs`). Every proposal row is a
+new terms revision and every lifecycle row moves the opaque ``version``; a durable retirement ends a revision for
+good, so a change and its reversion open a fresh review and never restore the old one.
 
-Consequential (effect) choices are registered but disabled (`ENABLED_EFFECTS` is empty) until a later Unit proves
-the kind end to end; only the dispositions (Decide later, Revisit, Decline, Request changes, Dismiss) can be chosen,
-and none authorizes the proposed effect.
+Consequential (effect) choices are registered (`decision_kinds`) but disabled (`ENABLED_EFFECTS` is empty) until a
+later Unit proves the kind end to end; only the dispositions can be chosen, and none authorizes the proposed effect.
+History that contradicts itself is `Corrupt`: it is refused, never folded into an earlier answer.
 """
 
 from __future__ import annotations
@@ -20,7 +20,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import barrier_text
-from .decision_host import Terms, intent_digest, terms_digest
+from .decision_host import terms_digest
+from .decision_kinds import DISPOSITIONS, KINDS, MAX_TEXT, Choice, Kind
 
 PROPOSAL_DECISION = "decision_request_proposal"
 CHOICE_DECISION = "decision_request_choice"
@@ -29,8 +30,9 @@ EFFECT_DECISION = "decision_request_effect"
 PHASE = "decision_request"
 SYSTEM_ACTOR = "factonio"  # proposals, retirements and effect steps; no generic writer of any version stores it
 OWNER_ACTORS: tuple[str, ...] = ("cli", "human")
+# Effect choices enabled per kind. Empty: a later Unit enables a kind once its gated execution is proven.
+ENABLED_EFFECTS: frozenset[tuple[str, str]] = frozenset()
 MAX_LABEL = 200
-MAX_TEXT = 2000
 MAX_EVIDENCE = 50
 CHOICE_BODY_KEYS = frozenset({"version", "choice", "inputs", "idempotency_key"})
 
@@ -43,85 +45,6 @@ class Invalid(ValueError):
         self.code, self.message = code, message
 
 
-@dataclass(frozen=True)
-class Input:
-    name: str
-    label: str
-    required: bool = True
-    max_chars: int = MAX_TEXT
-
-
-@dataclass(frozen=True)
-class Choice:
-    id: str
-    label: str
-    consequence: str
-    inputs: tuple[Input, ...] = ()
-    confirmation: str = "single"  # "single" activation or the one-second "hold" (with typed fallback)
-
-
-@dataclass(frozen=True)
-class Kind:
-    """One registered request kind: its subject levels, effect choices, required evidence, refusal and recovery."""
-
-    name: str
-    levels: tuple[str, ...]
-    effects: tuple[Choice, ...]
-    evidence: tuple[str, ...]
-    refusal: str
-    recovery: str
-    revision: bool = False  # Request changes is served (it authorizes only the corresponding revision)
-
-
-_FEEDBACK = (Input("feedback", "What needs to change"),)
-_REASON = (Input("reason", "Reason"),)
-_LATER = "Enabled by a later Decision Requests Unit; nothing can be authorized here yet."
-_RECOVERY = "Resume work retries only the missing continuation of the recorded choice; it never repeats an effect."
-
-KINDS: Mapping[str, Kind] = {k.name: k for k in (
-    Kind("blocker_answer", ("workstream", "unit", "card"),
-         (Choice("answer", "Answer", "Sends your answer to this blocked run only.", (Input("answer", "Answer"),)),),
-         ("block",), _LATER, _RECOVERY),
-    Kind("plan_review", ("workstream", "stage"),
-         (Choice("approve", "Approve Plan", "Approves only this Plan revision and releases its next stage."),),
-         ("plan",), _LATER, _RECOVERY, revision=True),
-    Kind("design_review", ("workstream", "unit", "stage"),
-         (Choice("approve", "Approve Design", "Approves only this Design revision and releases eligible work."),),
-         ("design", "previews"), _LATER, _RECOVERY, revision=True),
-    Kind("retry_limit", ("workstream", "unit"),
-         tuple(Choice(c, label, effect) for c, label, effect in (
-             ("complete_fix", "Allow one complete fix", "Permits exactly one more Build attempt."),
-             ("different_approach", "Change approach", "Requires the matching amendment before any Build."),
-             ("spec_conflict", "Change the promise", "Requires the matching amendment before any Build."),
-             ("verification_problem", "Fix verification", "Repairs verification only; grants no Build."))),
-         ("assessment",), _LATER, _RECOVERY),
-    Kind("countersign", ("workstream", "unit"),
-         (Choice("countersign", "Countersign", "Accepts exactly the shown findings for this round.", _REASON,
-                 "hold"),),
-         ("findings",), _LATER, _RECOVERY),
-    Kind("harness_grant", ("repository",),
-         (Choice("approve", "Approve Harness", "Grants exactly the shown command digest.", (), "hold"),),
-         ("grant",), _LATER, _RECOVERY),
-    Kind("publish", ("workstream", "unit"),
-         (Choice("publish", "Publish", "Pushes the shown branch and opens the shown Change.", (), "hold"),),
-         ("change",), _LATER, _RECOVERY),
-    Kind("land", ("workstream", "unit"),
-         (Choice("land", "Land", "Lands the shown Change by the shown method if every gate passes.", (), "hold"),),
-         ("change", "gates"), _LATER, _RECOVERY),
-)}
-# Effect choices enabled per kind. Empty: a later Unit enables a kind once its gated execution is proven.
-ENABLED_EFFECTS: frozenset[tuple[str, str]] = frozenset()
-
-DISPOSITIONS: Mapping[str, Choice] = {c.id: c for c in (
-    Choice("defer", "Decide later", "Keeps this question visible, counted once and blocked, without alerts. "
-           "Nothing is authorized."),
-    Choice("revisit", "Revisit", "Brings this question back for review without a new alert. Nothing is authorized."),
-    Choice("decline", "Decline", "Records a no for these terms. The gate stays closed; nothing is authorized."),
-    Choice("request_changes", "Request changes", "Sends your feedback for a revision. This is not an approval.",
-           _FEEDBACK),
-    Choice("dismiss", "Dismiss", "Retires this notice only. Any outstanding obligation stays open; nothing is "
-           "authorized."),
-)}
 # Lifecycle: status -> {disposition: next status}. Effect choices move pending/deferred to ``decided``.
 TRANSITIONS: Mapping[str, Mapping[str, str]] = {
     "pending": {"defer": "deferred", "decline": "declined", "request_changes": "changes_requested",
@@ -153,6 +76,10 @@ CLOSED_EXPLANATIONS: Mapping[str, str] = {
 }
 
 
+class Corrupt(ValueError):
+    """The ledger's own rows are malformed or contradict each other, so no state can be derived from them."""
+
+
 def _text(value: Any, name: str, *, limit: int = MAX_TEXT, required: bool = True) -> Optional[str]:
     """A clean string: wrong types, NUL/control bytes, whitespace-only and over-long values are refused, never
     coerced (the value is never echoed)."""
@@ -160,8 +87,8 @@ def _text(value: Any, name: str, *, limit: int = MAX_TEXT, required: bool = True
         return None
     if not isinstance(value, str):
         raise Invalid("invalid_request", f"{name} must be a string.")
-    if "\x00" in value or any(ord(ch) < 32 and ch not in "\n\t" for ch in value):
-        raise Invalid("invalid_request", f"{name} must not contain control characters.")
+    if any(ord(ch) < 32 and ch not in "\n\t" or 0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        raise Invalid("invalid_request", f"{name} must not contain control characters or lone surrogates.")
     if not value.strip():
         raise Invalid("invalid_request", f"{name} must not be blank.")
     if len(value) > limit:
@@ -174,8 +101,9 @@ def _exact(raw: Any, name: str, required: Iterable[str], optional: Iterable[str]
         raise Invalid("invalid_request", f"{name} must be a JSON object.")
     allowed, need = set(required) | set(optional), set(required)
     unknown, missing = sorted(set(map(str, raw)) - allowed), sorted(need - set(raw))
-    if unknown or missing:
-        raise Invalid("invalid_request", f"{name} has unknown fields {unknown} or lacks {missing}.")
+    if unknown or missing:  # an unknown name is the sender's own text: counted, never echoed
+        lacks = f" and lacks {', '.join(missing)}" if missing else ""
+        raise Invalid("invalid_request", f"{name} has {len(unknown)} unknown fields{lacks}.")
     return raw
 
 
@@ -190,7 +118,7 @@ def validate_slot(raw: Any) -> dict[str, Any]:
     levels (plus an optional ``question`` discriminator for several questions of one kind on one subject)."""
     slot = _exact(raw, "slot", ("board", "profile", "repo", "kind", "subject"))
     kind = kind_of(slot["kind"])
-    subject = _exact(slot["subject"], "subject", kind.levels, ("question",))
+    subject = _exact(slot["subject"], "subject", kind.levels, (*kind.optional, "question"))
     return {"board": _text(slot["board"], "board", limit=MAX_LABEL),
             "profile": _text(slot["profile"], "profile", limit=MAX_LABEL),
             "repo": _text(slot["repo"], "repo", limit=MAX_LABEL), "kind": kind.name,
@@ -214,7 +142,7 @@ def validate_facts(kind: Kind, raw: Any) -> dict[str, Any]:
         raise Invalid("invalid_request", f"evidence must be a list of at most {MAX_EVIDENCE} items.")
     items = [{"label": _text(item["label"], "evidence label", limit=MAX_LABEL), "text": _text(item["text"],
               "evidence text")} for item in (_exact(e, "evidence item", ("label", "text")) for e in evidence)]
-    labels = _exact(facts.get("scope_labels", {}), "scope_labels", (), kind.levels)
+    labels = _exact(facts.get("scope_labels", {}), "scope_labels", (), (*kind.levels, *kind.optional))
     return {"item_id": _text(facts["item_id"], "item_id", limit=MAX_LABEL),
             "generation": _text(facts["generation"], "generation", limit=MAX_LABEL),
             "why": _text(facts["why"], "why"), "evidence": items,
@@ -251,8 +179,9 @@ def _version(proposal_id: str, lifecycle_id: Optional[str]) -> str:
 
 
 def genuine(row: Mapping[str, Any]) -> bool:
-    """A row the ledger wrote: its phase, a system row under `SYSTEM_ACTOR` or a choice under an owner actor."""
-    if row.get("phase") != PHASE or not isinstance(row.get("evidence"), Mapping):
+    """A row under the ledger's own phase and actor: a system row of `SYSTEM_ACTOR` or a choice of an owner actor. Any
+    other row with a ledger name is an unrelated note."""
+    if row.get("phase") != PHASE:
         return False
     return row.get("actor") in (OWNER_ACTORS if row.get("decision") == CHOICE_DECISION else (SYSTEM_ACTOR,))
 
@@ -269,6 +198,7 @@ class RequestState:
     version: str = ""
     versions: list[str] = field(default_factory=list)  # every version of the current proposal, oldest first
     receipts: list[Mapping[str, Any]] = field(default_factory=list)  # choice rows applied, every revision
+    effects: list[Mapping[str, Any]] = field(default_factory=list)  # effect rows of every revision's receipts
     history: list[dict[str, Any]] = field(default_factory=list)
     retired: Optional[str] = None
     moved_id: str = ""  # the row of its last lifecycle move (a proposal, applied choice or retirement)
@@ -291,7 +221,7 @@ class RequestState:
     def asks_about(self) -> tuple[Any, Any]:
         """The served item and its generation this question is about: at most one open question holds each."""
         facts = self.evidence["facts"]
-        return facts.get("item_id"), facts.get("generation")
+        return facts.get("item_id"), self.evidence["generation"]
 
     def move(self, row: Mapping[str, Any], lifecycle_id: Optional[str]) -> None:
         """Take the new opaque version of the lifecycle move ``row`` records."""
@@ -305,66 +235,148 @@ def _entry(row: Mapping[str, Any], kind: str, **extra: Any) -> dict[str, Any]:
     return {"id": str(row["id"]), "kind": kind, "at": row.get("ts"), "actor": actor, **extra}
 
 
-def _apply_choice(state: RequestState, row: Mapping[str, Any]) -> None:
+def _sound(ok: bool, what: str) -> None:
+    if not ok:
+        raise Corrupt(f"decision request history is contradictory: {what}")
+
+
+_PROPOSAL_SHAPE: Mapping[str, type] = {"slot": dict, "facts": dict, "proposal": dict, "generation": str,
+                                       "terms_digest": str}
+
+
+def _apply_proposal(state: Optional[RequestState], row: Mapping[str, Any], rid: str) -> RequestState:
     e = row["evidence"]
-    if e.get("proposal_id") != state.proposal["id"] or e.get("version") != state.version:
-        return  # never applies: another revision, or a lifecycle the claim did not see (first successor wins)
-    choice = e.get("choice")
-    nxt = TRANSITIONS.get(state.status, {}).get(choice) if choice in DISPOSITIONS else (
+    _sound(all(isinstance(e.get(k), t) for k, t in _PROPOSAL_SHAPE.items()), "an unreadable proposal")
+    if state is not None and state.open:
+        state.history.append({"id": str(state.proposal["id"]), "kind": "superseded", "at": row.get("ts"),
+                              "actor": "factonio"})
+    new = RequestState(rid, row, 1) if state is None else RequestState(
+        rid, row, state.revision + 1, receipts=state.receipts, effects=state.effects, history=state.history)
+    new.move(row, None)
+    new.history.append(_entry(row, "proposal", revision=new.revision))
+    return new
+
+
+def _apply_choice(state: RequestState, row: Mapping[str, Any]) -> None:
+    """Every choice was claimed on the then current version, so one that does not apply is a contradiction (two
+    winners of one version, or a choice after a retirement), never a row to skip."""
+    e, choice = row["evidence"], row["evidence"].get("choice")
+    _sound(e.get("proposal_id") == state.proposal["id"] and e.get("version") == state.version
+           and state.retired is None, "a choice on a version that was not current")
+    nxt = TRANSITIONS.get(state.status, {}).get(str(choice)) if choice in DISPOSITIONS else (
         "decided" if state.open and choice in {c.id for c in state.kind.effects} else None)
-    if nxt is None:
-        return
-    state.status, state.quiet = nxt, nxt == "deferred"
+    _sound(nxt is not None, "a choice its state never offered")
+    state.status, state.quiet = str(nxt), nxt == "deferred"
     state.move(row, str(row["id"]))
     state.receipts.append(row)
     state.history.append(_entry(row, "choice", choice=choice))
 
 
+def _apply_retirement(state: RequestState, row: Mapping[str, Any]) -> None:
+    """End the current revision for good: an open one takes the reason as its state, a closed one keeps its recorded
+    outcome; neither can act again, whatever the facts return to."""
+    e = row["evidence"]
+    _sound(e.get("proposal_id") == state.proposal["id"] and e.get("reason") in RETIREMENTS and state.retired is None,
+           "a retirement of a revision that was not current")
+    reason = str(e["reason"])
+    if state.open:
+        state.status = reason
+    state.quiet, state.retired = False, reason
+    state.move(row, str(row["id"]))
+    state.history.append(_entry(row, "retired", reason=reason))
+
+
+SETTLED = frozenset({"confirmed", "refused", "failed"})
+
+
+def _apply_effect(state: RequestState, row: Mapping[str, Any]) -> None:
+    e = row["evidence"]
+    phase, step = e.get("phase"), (e.get("receipt_id"), e.get("step"))
+    seen = {r["evidence"]["phase"] for r in state.effects if (r["evidence"]["receipt_id"], r["evidence"]["step"]) == step}
+    _sound(any(r["id"] == step[0] for r in state.receipts) and isinstance(step[1], str), "an effect of no receipt")
+    _sound(phase == "intent" and not seen or "intent" in seen and "result" not in seen and (
+        phase == "uncertain" or phase == "result" and e.get("outcome") in SETTLED), "an effect step out of order")
+    state.effects.append(row)
+    state.history.append(_entry(row, "effect", step=step[1], phase=phase, outcome=e.get("outcome")))
+
+
 def fold(rows: Sequence[Mapping[str, Any]], rid: str) -> Optional[RequestState]:
-    """The state of request ``rid`` from its `genuine` rows in append order (others are ignored), else ``None``."""
+    """The state of request ``rid`` from its `genuine` rows in append order (others are ignored), else ``None``;
+    `Corrupt` when they contradict each other."""
     state: Optional[RequestState] = None
-    revision = 0
     for row in rows:
-        if not genuine(row) or row["evidence"].get("request_id") != rid:
+        if not genuine(row):
+            continue
+        _sound(isinstance(row.get("evidence"), Mapping), "an unreadable row")
+        if row["evidence"].get("request_id") != rid:
             continue
         name = row.get("decision")
         if name == PROPOSAL_DECISION:
-            revision += 1
-            if state is not None and state.open:
-                state.history.append({"id": str(state.proposal["id"]), "kind": "superseded", "at": row.get("ts"),
-                                      "actor": "factonio"})
-            history, receipts = (state.history, state.receipts) if state else ([], [])
-            state = RequestState(rid, row, revision, receipts=receipts, history=history)
-            state.move(row, None)
-            state.history.append(_entry(row, "proposal", revision=revision))
-        elif state is None:
+            state = _apply_proposal(state, row, rid)
             continue
-        elif name == CHOICE_DECISION:
-            _apply_choice(state, row)
-        elif name == RETIRED_DECISION and state.open and row["evidence"].get("proposal_id") == state.proposal["id"]:
-            reason = row["evidence"].get("reason")
-            if reason in RETIREMENTS:
-                state.status, state.quiet, state.retired = reason, False, reason
-                state.move(row, str(row["id"]))
-                state.history.append(_entry(row, "retired", reason=reason))
-        elif name == EFFECT_DECISION:
-            e = row["evidence"]
-            state.history.append(_entry(row, "effect", step=e.get("step"), phase=e.get("phase"),
-                                        outcome=e.get("outcome")))
+        _sound(state is not None, "a row before its proposal")
+        assert state is not None
+        apply = {CHOICE_DECISION: _apply_choice, RETIRED_DECISION: _apply_retirement}.get(str(name), _apply_effect)
+        apply(state, row)
     return state
+
+
+def states_of(rows: Sequence[Mapping[str, Any]]) -> list[RequestState]:
+    """Every request folded from the whole ledger ``rows``, in the order of their last lifecycle moves. A kind this
+    version does not register (a newer Factonio wrote it) is left out: nothing here could validate or refuse it."""
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        if genuine(row):
+            _sound(isinstance(row.get("evidence"), Mapping) and isinstance(row["evidence"].get("request_id"), str),
+                   "an unreadable row")
+            groups.setdefault(row["evidence"]["request_id"], []).append(row)
+    order = {str(row["id"]): n for n, row in enumerate(rows)}
+    known = {rid: group for rid, group in groups.items() if _known_kind(group[0])}
+    folded = (fold(group, rid) for rid, group in known.items())
+    return sorted((s for s in folded if s is not None), key=lambda s: order[s.moved_id])
+
+
+def _known_kind(row: Mapping[str, Any]) -> bool:
+    slot = row["evidence"].get("slot")
+    _sound(row.get("decision") == PROPOSAL_DECISION and isinstance(slot, Mapping) and isinstance(slot.get("kind"), str),
+           "a request that does not begin with a proposal")
+    return slot["kind"] in KINDS
 
 
 @dataclass(frozen=True)
 class Governing:
-    """The live served inbox item a request asks about, from one inbox read (`projections.inbox.governing`)."""
+    """What the current records say about one served inbox item, from one read (`projections.decision_obligations`)."""
 
-    generation: Optional[str]  # the item's request key (``None``: no stable identity, so nothing can act)
+    generation: Optional[str]  # its opening generation (``None``: no stable identity, so nothing can act)
     lane: str  # needs_you | handled | maintenance
     kind: str  # the inbox item kind
+    slot: Optional[Mapping[str, Any]] = None  # the proven subject (``None``: a message or notice, never a question)
+    facts: Optional[Mapping[str, Any]] = None  # the trusted `validate_facts` input it asks with
+    proposal: Optional[Mapping[str, Any]] = None  # the `validate_proposal` input it asks with
+
+    @property
+    def asks(self) -> bool:
+        """Whether this obligation opens a question: proven work that needs the owner, or an idle Harness notice."""
+        return self.slot is not None and self.generation is not None and self.facts is not None and (
+            self.lane == "needs_you" or (self.lane == "maintenance" and self.kind == HARNESS_ITEM))
 
 
+HARNESS_ITEM = "approve_harness"
 # A rejected round is never a dismissible notice while it is current: it stays visible until a newer round retires it.
 REJECTION_ITEMS = frozenset({"review_rejection", "specialist_rejection"})
+
+
+def _subject_scope(slot: Mapping[str, Any]) -> dict[str, Any]:
+    """``slot`` without its ``question`` discriminator: what two questions about one obligation share."""
+    return {**slot, "subject": {k: v for k, v in slot["subject"].items() if k != "question"}}
+
+
+def governs(item: Optional[Governing], state: RequestState) -> bool:
+    """The one currentness rule: the item still carries this request's proven scope (board, profile, Repository, kind
+    and exact subject) at its opening generation, and no newer work is handling it."""
+    return (item is not None and item.slot is not None and item.generation is not None and item.lane != "handled"
+            and item.generation == state.evidence["generation"]
+            and _subject_scope(item.slot) == _subject_scope(state.evidence["slot"]))
 
 
 def occupied(states: Iterable[RequestState], rid: str, asks_about: tuple[Any, Any]) -> bool:
@@ -374,16 +386,14 @@ def occupied(states: Iterable[RequestState], rid: str, asks_about: tuple[Any, An
 
 def govern(state: RequestState, governing: Mapping[str, Governing],
            states: Iterable[RequestState] = ()) -> RequestState:
-    """``state`` as the live inbox serves it now: a request that is open or can reopen (one with transitions) whose
-    item is gone, has another generation or is being handled automatically (a newer round retired it) is retired as
-    stale: an open one reads ``stale``, a declined one keeps its recorded no, and both keep a safe explanation and
-    leave every count and action. Otherwise Dismiss is eligible only on a ``maintenance`` notice that is not a
-    rejected round, and a closed request cannot reopen while another of the ledger's ``states`` holds its item."""
-    if state.status not in TRANSITIONS:
+    """``state`` as the current records serve it: an unretired request its item no longer `governs` reads retired
+    (an open one ``stale``, a closed one keeps its outcome) without any action until `reconcile` records it. Dismiss
+    is eligible only on a ``maintenance`` notice that is not a rejected round, and a closed request cannot reopen
+    while another of the ledger's ``states`` holds its item."""
+    if state.retired is not None or state.status == "decided":
         return state
-    item_id, generation = state.asks_about
-    item = governing.get(str(item_id))
-    if item is None or item.generation is None or item.generation != generation or item.lane == "handled":
+    item = governing.get(str(state.asks_about[0]))
+    if item is None or not governs(item, state):
         return replace(state, status="stale" if state.open else state.status, quiet=False, retired="stale")
     return replace(state, dismissible=item.lane == "maintenance" and item.kind not in REJECTION_ITEMS,
                    occupied=not state.open and occupied(states, state.id, state.asks_about))
@@ -392,13 +402,25 @@ def govern(state: RequestState, governing: Mapping[str, Governing],
 def counts(state: RequestState, governing: Mapping[str, Governing]) -> bool:
     """Whether the governed ``state`` is an owner count: open and asking about a needs-you item (maintenance notices,
     closed and handled work never count)."""
-    item = governing.get(str(state.evidence["facts"].get("item_id")))
+    item = governing.get(str(state.asks_about[0]))
     return state.open and item is not None and item.lane == "needs_you"
 
 
 def same_terms(state: RequestState, generation: str, digest: str) -> bool:
-    """An identical proposal (same generation and terms) reconciles to the current revision: no new ask."""
-    return state.evidence.get("generation") == generation and state.evidence.get("terms_digest") == digest
+    """An identical proposal (same generation and terms) reconciles to the current revision unless that one was
+    retired: a return to retired terms is a new ask."""
+    return (state.retired is None and state.evidence["generation"] == generation
+            and state.evidence["terms_digest"] == digest)
+
+
+def lapsed(states: Iterable[RequestState], governing: Mapping[str, Governing], *, board: str,
+           unknown: frozenset[tuple[str, str]] = frozenset()) -> list[RequestState]:
+    """The unretired requests of ``board`` whose obligation a complete read no longer finds. ``unknown`` names each
+    (kind, Repository) that read could not establish: absence there proves nothing. A decided one keeps its receipt's
+    authority for the steps that settle it."""
+    return [s for s in states if s.retired is None and s.status != "decided" and s.evidence["slot"]["board"] == board
+            and (s.kind.name, str(s.evidence["slot"]["repo"])) not in unknown
+            and not governs(governing.get(str(s.asks_about[0])), s)]
 
 
 def _effect_reason(state: RequestState, choice: Choice) -> Optional[str]:
@@ -429,19 +451,13 @@ def _served(state: RequestState) -> list[tuple[Choice, Optional[str]]]:
     return served
 
 
-def actions(state: RequestState, audience: Optional[str] = None) -> list[dict[str, Any]]:
-    """The served action descriptors: stable choice id, typed inputs, confirmation, consequence, disabled reason and,
-    for an ``audience`` surface, the binding ``intent`` of an enabled choice without inputs (a choice with inputs
-    binds its final inputs, so its intent cannot be served before they are typed)."""
-    def intent(c: Choice, reason: Optional[str]) -> Optional[str]:
-        if audience is None or reason is not None or c.inputs:
-            return None
-        return intent_digest(intent_terms(state, c.id, {}, audience))
-
+def actions(state: RequestState, unready: Optional[str]) -> list[dict[str, Any]]:
+    """The served action descriptors: stable choice id, typed inputs, confirmation, consequence and disabled reason.
+    ``unready`` is why the requesting surface cannot record any choice (``None``: it can)."""
     return [{"choice": c.id, "label": c.label, "consequence": c.consequence, "confirmation": c.confirmation,
              "inputs": [{"name": i.name, "label": i.label, "type": "text", "required": i.required,
                          "max_length": i.max_chars} for i in c.inputs],
-             "enabled": reason is None, "disabled_reason": reason, "intent": intent(c, reason)}
+             "enabled": reason is None and unready is None, "disabled_reason": reason or unready}
             for c, reason in _served(state)]
 
 
@@ -449,30 +465,31 @@ def actions(state: RequestState, audience: Optional[str] = None) -> list[dict[st
 class ParsedChoice:
     version: str
     choice: str
-    inputs: Mapping[str, Any]
+    inputs: Mapping[str, str]
     idempotency_key: str
 
 
-def parse_choice(body: Any, *, keyed: bool = True) -> ParsedChoice:
-    """Exactly one JSON object with ``version``, ``choice``, ``inputs`` and (``keyed``) ``idempotency_key``: arrays,
-    unknown fields and wrong types are refused without coercion (input values are checked against the served choice).
-    Unkeyed, it is the body of an intent preparation, which records nothing."""
-    raw = _exact(body, "body", CHOICE_BODY_KEYS if keyed else CHOICE_BODY_KEYS - {"idempotency_key"})
+def parse_choice(body: Any) -> ParsedChoice:
+    """Exactly one JSON object with ``version``, ``choice``, ``inputs`` and ``idempotency_key``. Every registered input
+    is text, so any other value (a number, ``1e999``, a nested object) is refused here, before anything is looked up,
+    fingerprinted or stored; `admit` checks the names and limits of the served choice."""
+    raw = _exact(body, "body", CHOICE_BODY_KEYS)
     if not isinstance(raw["inputs"], Mapping):
         raise Invalid("invalid_request", "inputs must be a JSON object.")
-    key = raw.get("idempotency_key", "") if keyed else ""
-    if keyed and (not isinstance(key, str) or not 8 <= len(key) <= 128 or not key.isascii() or not key.isprintable()
-                  or any(ch.isspace() for ch in key)):
+    inputs = {str(_text(k, "an input name", limit=MAX_LABEL)): str(_text(v, "an input")) for k, v in raw["inputs"].items()}
+    key = raw["idempotency_key"]
+    if (not isinstance(key, str) or not 8 <= len(key) <= 128 or not key.isascii() or not key.isprintable()
+            or any(ch.isspace() for ch in key)):
         raise Invalid("invalid_request", "idempotency_key must be 8-128 printable ASCII characters, no spaces.")
     return ParsedChoice(str(_text(raw["version"], "version", limit=MAX_LABEL)),
-                        str(_text(raw["choice"], "choice", limit=MAX_LABEL)), dict(raw["inputs"]), key)
+                        str(_text(raw["choice"], "choice", limit=MAX_LABEL)), inputs, key)
 
 
 def admit(state: RequestState, parsed: ParsedChoice) -> Choice:
     """The served, enabled choice ``parsed`` names on exactly the current version, with exactly its inputs.
     A version of this revision that moved on is a competing choice (``conflict``); any other is ``stale_snapshot``."""
     if state.retired is not None:
-        raise Invalid("stale_snapshot", CLOSED_EXPLANATIONS[state.retired])
+        raise Invalid("stale_snapshot", RETIREMENTS[state.retired])
     if parsed.version != state.version:
         if parsed.version in state.versions:
             raise Invalid("conflict", "Another choice was recorded first; review the current outcome.")
@@ -490,19 +507,6 @@ def admit(state: RequestState, parsed: ParsedChoice) -> Choice:
     for name, value in parsed.inputs.items():
         _text(value, name, limit=fields[name].max_chars, required=fields[name].required)
     return choice
-
-
-def prepared_intent(state: RequestState, parsed: ParsedChoice, audience: str) -> str:
-    """The binding intent of an admitted choice with exactly its final ``inputs`` (a choice with inputs is served
-    without one: its intent can only be prepared once the owner has typed them). Pure: nothing is recorded."""
-    admit(state, parsed)
-    return intent_digest(intent_terms(state, parsed.choice, parsed.inputs, audience))
-
-
-def intent_terms(state: RequestState, choice: str, inputs: Mapping[str, Any], audience: str) -> Terms:
-    """The Unit 1 binding terms of a choice: request, revision, the digest of the terms and current version."""
-    digest = terms_digest({"terms": state.evidence["terms_digest"], "version": state.version})
-    return Terms(state.id, state.revision, digest, choice, dict(inputs), audience)
 
 
 def redacted(value: Any) -> Any:
@@ -552,9 +556,10 @@ def _explanation(state: RequestState) -> Optional[str]:
     return CLOSED_EXPLANATIONS.get(state.status)
 
 
-def public_detail(state: RequestState, audience: Optional[str] = None) -> dict[str, Any]:
+def public_detail(state: RequestState, unready: Optional[str],
+                  running: frozenset[tuple[str, str]] = frozenset()) -> dict[str, Any]:
     """The full safe detail, including a closed request's safe explanation; recommendations are labelled as the
-    proposer's suggestion, distinct from the trusted facts."""
+    proposer's suggestion, distinct from the trusted facts. ``unready``: `actions`; ``running``: `_execution`."""
     facts, proposal = state.evidence["facts"], state.evidence["proposal"]
     recommendation = None if proposal["recommendation"] is None else {
         "choice": proposal["recommendation"], "rationale": _safe(proposal["rationale"]), "source": "proposal"}
@@ -563,45 +568,46 @@ def public_detail(state: RequestState, audience: Optional[str] = None) -> dict[s
             "alternatives": [o for o in proposal["options"] if o != proposal["recommendation"]],
             "evidence": [{"label": _safe(i["label"]), "text": _safe(i["text"]), "source": "fact"}
                          for i in facts["evidence"]],
-            "actions": actions(state, audience), "explanation": _explanation(state),
+            "actions": actions(state, unready), "explanation": _explanation(state),
             "receipts": [public_receipt(r) for r in state.receipts], "history": list(state.history),
-            "execution": _execution(state), "continuation": {"state": "not_requested"}}
+            "execution": _execution(state, running), "continuation": {"state": "not_requested"}}
 
 
-def _execution(state: RequestState) -> dict[str, Any]:
-    """``{state}``: ``not_started`` until an effect step begins, ``executing`` while its latest step has no result,
-    else that step's settled outcome. No effect choice is enabled yet, so no step is begun by a choice here."""
-    steps = [e for e in state.history if e["kind"] == "effect"]
+def _execution(state: RequestState, running: frozenset[tuple[str, str]]) -> dict[str, Any]:
+    """``{state}`` of the current revision's latest step: ``not_started`` without one (an earlier revision's result
+    stays in its history), its settled outcome, ``executing`` only while it is known to be ``running`` now, else
+    ``uncertain``: an unsettled step may have happened."""
+    mine = {str(r["id"]) for r in state.receipts if r["evidence"].get("proposal_id") == state.proposal["id"]}
+    steps = [r["evidence"] for r in state.effects if r["evidence"]["receipt_id"] in mine]
     if not steps:
         return {"state": "not_started"}
     last = steps[-1]
-    return {"state": "executing" if last.get("phase") == "intent" else str(last.get("outcome"))}
+    if last["phase"] == "result":
+        return {"state": str(last["outcome"])}
+    return {"state": "executing" if (last["receipt_id"], last["step"]) in running else "uncertain"}
 
 
-EFFECT_OUTCOMES = frozenset({"confirmed", "refused", "failed", "uncertain"})
+def effect_row(state: RequestState, receipt_id: str, step: str, phase: str) -> Optional[Mapping[str, Any]]:
+    """The newest ``phase`` row (``intent``, ``uncertain`` or ``result``) of a receipt's effect step, else ``None``."""
+    return next((r for r in reversed(state.effects) if r["evidence"]["phase"] == phase
+                 and (r["evidence"]["receipt_id"], r["evidence"]["step"]) == (receipt_id, step)), None)
 
 
-def _effect_rows(rows: Iterable[Mapping[str, Any]], receipt_id: str, step: str, phase: str) -> list[Mapping[str, Any]]:
-    return [r for r in rows if r.get("decision") == EFFECT_DECISION and genuine(r)
-            and r["evidence"].get("receipt_id") == receipt_id and r["evidence"].get("step") == step
-            and r["evidence"].get("phase") == phase]
-
-
-def effect_intent_id(rows: Iterable[Mapping[str, Any]], receipt_id: str, step: str) -> Optional[str]:
-    """The id of the one intent row of a receipt's effect step (its durable per-step claim), else ``None``."""
-    found = _effect_rows(rows, receipt_id, step, "intent")
-    return str(found[0]["id"]) if found else None
-
-
-def effect_result_id(rows: Iterable[Mapping[str, Any]], receipt_id: str, step: str) -> Optional[str]:
-    found = _effect_rows(rows, receipt_id, step, "result")
-    return str(found[0]["id"]) if found else None
-
-
-def effect_result(rows: Iterable[Mapping[str, Any]], receipt_id: str, step: str) -> Optional[str]:
-    """The settled outcome of a receipt's effect step (the first result wins), else ``None`` (not settled)."""
-    found = _effect_rows(rows, receipt_id, step, "result")
-    return str(found[0]["evidence"].get("outcome")) if found else None
+def authorize_step(state: RequestState, receipt_id: str, step: str, item: Optional[Governing]) -> None:
+    """`Invalid` unless the receipt is the applied effect choice of the current revision, still enabled, its choice
+    registers ``step`` and the current records still carry the obligation. A disposition authorizes no step."""
+    receipt = next((r for r in state.receipts if r["id"] == receipt_id), None)
+    if receipt is None:
+        raise Invalid("not_found", "No such receipt.")
+    e = receipt["evidence"]
+    if e.get("proposal_id") != state.proposal["id"] or state.retired is not None or state.status != "decided":
+        if e.get("choice") not in DISPOSITIONS:
+            raise Invalid("stale_snapshot", "This receipt belongs to terms that are no longer current.")
+    choice = next((c for c in state.kind.effects if c.id == e.get("choice")), None)
+    if choice is None or step not in choice.steps or _effect_reason(state, choice) is not None:
+        raise Invalid("forbidden", "This receipt does not authorize that step.")
+    if not governs(item, state):
+        raise Invalid("stale_snapshot", RETIREMENTS["stale"])
 
 
 def snapshot_version(rows: Sequence[Mapping[str, Any]]) -> str:

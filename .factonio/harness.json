@@ -109,6 +109,8 @@
         "src/factonio/verification/panel.py",
         "src/factonio/verification/panel_parts/**",
         "src/factonio/verification/decision_host.py",
+        "src/factonio/verification/decision_kinds.py",
+        "src/factonio/verification/decision_proof.py",
         "src/factonio/verification/decision_requests.py",
         "src/factonio/verification/deferred_criteria.py",
         "src/factonio/verification/findings_ledger.py",
@@ -332,7 +334,8 @@
         "dashboard/**",
         "src/factonio/projections/**",
         "src/factonio/runtime/decision_host.py",
-        "src/factonio/runtime/decision_requests.py"
+        "src/factonio/runtime/decision_requests.py",
+        "src/factonio/entrypoints/decision_reconcile.py"
       ],
       "commands": [
         "PYTHONPATH=src python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v"
@@ -771,7 +774,6 @@
       "POST /trail/decisions",
       "POST /v2/decision-host/probes/{probe_id}/choices",
       "POST /v2/decision-requests/{request_id}/choices",
-      "POST /v2/decision-requests/{request_id}/intents",
       "POST /v2/inbox/{item_id}/recheck",
       "POST /v2/refresh",
       "POST /v2/trail/decisions",

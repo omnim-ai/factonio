@@ -107,16 +107,15 @@ class DecisionInputV1(_Wire): name: str; label: str; type: Literal["text"]; requ
 
 
 class DecisionActionV1(_Wire):
-    """One served choice: stable id, typed inputs, confirmation, consequence and (disabled) reason. ``intent`` is the
-    binding of an enabled choice without inputs; a choice with inputs is prepared once they are typed."""
+    """One served choice: stable id, typed inputs, confirmation, consequence and (disabled) reason."""
 
     choice: str; label: str; consequence: str; confirmation: Literal["single", "hold"]
-    inputs: list[DecisionInputV1]; enabled: bool; disabled_reason: Optional[str]; intent: Optional[str]
+    inputs: list[DecisionInputV1]; enabled: bool; disabled_reason: Optional[str]
 
     @model_validator(mode="after")
     def _reasoned(self) -> "DecisionActionV1":
-        if self.enabled == (self.disabled_reason is not None) or (self.intent is not None and not self.enabled):
-            raise ValueError("a disabled choice has a reason and no intent; an enabled one has no reason")
+        if self.enabled == (self.disabled_reason is not None):
+            raise ValueError("exactly a disabled choice has a reason")
         return self
 
 
@@ -159,5 +158,3 @@ class DecisionRequestResponse(_Wire): request: DecisionRequestDetailV1
 class DecisionRequestChoiceResponse(_Wire):
     request: Optional[DecisionRequestDetailV1]; receipt: DecisionReceiptV1; replayed: bool
 
-
-class DecisionIntentResponse(_Wire): request_id: str; version: str; choice: str; intent: str

@@ -22,7 +22,7 @@ import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
+from tests._env import PLUGIN_ROOT, drop_evidence_column, init_trail_store, isolated_hermes_home, leaked_threads
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -1719,7 +1719,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             enrichment = _seed(home)
             trail.log_decision("start_workstream", workstream=enrichment.WORKSTREAM, why="Plan")
             with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
-                conn.execute("ALTER TABLE decisions DROP COLUMN evidence_json")
+                drop_evidence_column(conn)
                 conn.commit()
             _, client = _client()
             for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}"):

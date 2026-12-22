@@ -99,17 +99,23 @@ that started the server, not the gateway's own environment, which gains agent se
 committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
 
-Decision requests build on that boundary.
-[verification/decision_requests.py](../src/factonio/verification/decision_requests.py) derives one request per served
-inbox item from trusted facts and a data-only proposal: identity, versioned terms, lifecycle, served choices and
-counts. [runtime/decision_requests.py](../src/factonio/runtime/decision_requests.py) records each owner choice in the
-reserved `decision_request_*` rows ([trail/decision_requests.py](../src/factonio/trail/decision_requests.py)) inside
-one write transaction. One choice wins each version, and an identical retry returns its receipt. The live inbox
-governs every read and write: a gone, changed or handled item retires its request as stale, and a declined one can no
-longer be revisited. One item generation has at most one open question. With none open, the inbox shows the latest
-completed one. Dismiss is served only on
-a maintenance notice that is not a rejected round. Every consequential choice stays disabled until a later Unit
-proves it.
+Decision requests build on that boundary as one durable chain: proven obligation, opening generation, reviewed
+revision, owner receipt, permitted step, recorded result.
+[projections/decision_obligations.py](../src/factonio/projections/decision_obligations.py) proves from the current
+records which inbox items are questions, with their exact subject and a generation that never repeats
+([decision_records.py](../src/factonio/projections/decision_records.py) reads those records).
+[entrypoints/decision_reconcile.py](../src/factonio/entrypoints/decision_reconcile.py), run by the plugin's Kanban
+hooks and dispatch tick, is the only producer. It opens each obligation once and retires what the records no longer
+carry. Reads never write. [verification/decision_requests.py](../src/factonio/verification/decision_requests.py) folds
+one request's lifecycle, served actions and counts over the kinds registered in
+[decision_kinds.py](../src/factonio/verification/decision_kinds.py), whose whole contract is checked at import.
+[runtime/decision_requests.py](../src/factonio/runtime/decision_requests.py) records each owner choice in the reserved
+`decision_request_*` rows ([trail/decision_requests.py](../src/factonio/trail/decision_requests.py)). One Trail write
+transaction holds each choice and re-reads the governing records before it commits. Unique indexes
+([decision_claims.py](../src/factonio/trail/decision_claims.py), schema v6) hold one winner per reviewed version and
+one intent and one result per step. A choice needs the host's own confirmation of its final inputs
+([decision_proof.py](../src/factonio/verification/decision_proof.py)). Hermes offers none, so choices are served
+disabled. Effect choices are registered but disabled until a later Unit proves them end to end.
 
 ### Storage write ownership
 
