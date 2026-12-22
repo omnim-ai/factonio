@@ -19,9 +19,10 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Iterable, Optional
 
 from ...config.config import PLUGIN_ID, WORKER_PROFILE, get_repo, kanban_spawn_lock, single_line, spec_file_path
+from ...foundation.host_bindings import ARENA_EVALUATE_LISTENERS, ARENA_SPAWN_LISTENERS, Listener, add_listener
 from ...foundation.store_kanban import (
     auto_subscribe_task,
     create_workstream_task,
@@ -226,14 +227,13 @@ def _commit_arena_spawn(
 # Observers of newly created Arena cards (e.g. the opt-in `factonio_summary` hooks). Each receives
 # ``{"repo_slug", "workstream", "new_workstream", "target", "title", "request", "cards": [(task_id, role), ...]}``
 # after the cards are committed; an observer failure never affects the Arena.
-SpawnListener = Callable[[dict[str, Any]], None]  # also the `add_evaluate_listener` observer type
-_SPAWN_LISTENERS: list[SpawnListener] = []
+SpawnListener = Listener  # also the `add_evaluate_listener` observer type
+_SPAWN_LISTENERS = ARENA_SPAWN_LISTENERS
 
 
 def add_spawn_listener(listener: SpawnListener) -> None:
     """Register ``listener`` once for every committed Arena candidate / judge card spawn."""
-    if listener not in _SPAWN_LISTENERS:
-        _SPAWN_LISTENERS.append(listener)
+    add_listener(_SPAWN_LISTENERS, listener)
 
 
 def _notify_spawned(event: dict[str, Any]) -> None:
@@ -251,13 +251,12 @@ def _notify(listeners: list[SpawnListener], event: dict[str, Any]) -> None:
 # Observers of every `evaluate_arena` outcome (e.g. the opt-in `factonio_summary` hooks). Each receives the
 # path-free, holdout-scrubbed Dashboard projection (`public_summary`) plus ``repo_slug``; read-only
 # Dashboard polling (`evaluate_arena_public`) never notifies, and an observer failure never affects the Arena.
-_EVALUATE_LISTENERS: list[SpawnListener] = []
+_EVALUATE_LISTENERS = ARENA_EVALUATE_LISTENERS
 
 
 def add_evaluate_listener(listener: SpawnListener) -> None:
     """Register ``listener`` once for every `evaluate_arena` result."""
-    if listener not in _EVALUATE_LISTENERS:
-        _EVALUATE_LISTENERS.append(listener)
+    add_listener(_EVALUATE_LISTENERS, listener)
 
 
 def _notify_evaluated(

@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from collections.abc import Mapping
-from typing import Any, Callable, Iterator, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, cast
 
 from ..config.config import (
     PLUGIN_ID,
@@ -17,27 +17,10 @@ from ..config.config import (
     resolve_merge_policy,
     resolve_publish_policy,
 )
-from ..harness import (
-    DEFAULT_HOOK_TIMEOUT,
-    audit_harness,
-    bootstrap_verify_harness,
-    migrate_harness,
-    check_harness,
-    run_mechanical_checks,
-    show_harness,
-    verify_formal_trace,
-)
-from ..repos.issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
-from ..metrics import capture_metrics_snapshot
-from ..orchestrator import define_guardrails, spawn_build_card
-from ..orchestrator.design_decision import design_choice, record_design_decision
-from ..orchestrator.retry_limit import OWNER_SURFACES, RetryLimitReached
-from ..repos import inspect_change_gate, inspect_stack_gate, land_change, publish_pr, restack_pr, restack_stack
 from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
 from ..foundation.vocabulary import contains_holdout_reference, scrub_public
+from ..projections.interventions import parse_run_id
 from ..trail import log_decision
-from ..evals.barrier_argv import FORGE_CLI_READ_ONLY
-from ..verification.pause import forge_write_intent
 from .agent_tools_common import json_err, json_ok, passthrough, present, strict_int, ToolSpec
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
@@ -45,7 +28,6 @@ from .agent_tools_retry import (
     RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate, SPAWN_AMENDMENT_TOOL,
 )
 from .agent_tools_verify_handoff import verify_handoff_gate
-from ..projections.interventions import parse_run_id
 from .agent_tools_policy import (
     approval_message,
     approve_directive,
@@ -102,6 +84,9 @@ from .agent_tools_workflow import (
     UPDATE_REPO_TOOL,
 )
 
+if TYPE_CHECKING:
+    from ..orchestrator import define_guardrails
+
 logger = logging.getLogger("factonio.agent_tools")
 
 
@@ -131,6 +116,9 @@ def _domain_trail_kwargs(args: dict[str, Any], plugin_ctx: Any = None) -> dict[s
 
 
 def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator import spawn_build_card
+    from ..orchestrator.retry_limit import OWNER_SURFACES, RetryLimitReached
+
     if "allow_retry_overflow" in args:
         raise ValueError("allow_retry_overflow is no longer accepted: past the Retry limit the owner records a "
                          f"Retry-limit decision with {OWNER_SURFACES}; nothing was created.")
@@ -163,6 +151,8 @@ _SPAWN_BUILD_TOOL = ToolSpec(
 
 
 def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..repos import inspect_change_gate, inspect_stack_gate
+
     fetch = strict_flag(args, "fetch", False)
     stack_ids = args.get("stack_change_ids")
     if stack_ids:
@@ -373,6 +363,8 @@ def define_handoff_directive() -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own factory Define Card (non-Arena, carrying
     the Define skill): block until every declared output passes `define_guardrails.define_handoff_failures` (``None``
     for any other Card, a title-only Define Card included, or none)."""
+    from ..orchestrator import define_guardrails
+
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if not card_id:
         return None
@@ -394,6 +386,7 @@ _ROLE_DRIFT_LOCK = threading.Lock()
 
 def _log_role_drift_once(card: define_guardrails.DefineCard, drift: define_guardrails.RoleDrift) -> None:
     """Append the Card's one ``role_drift`` row for this process; the Card is marked only after the append succeeds."""
+    from ..orchestrator import define_guardrails
     if card.card_id in _ROLE_DRIFT_LOGGED:
         return
     with _ROLE_DRIFT_LOCK:
@@ -414,6 +407,8 @@ def role_drift_directive(card_id: str) -> Optional[dict[str, Any]]:
     its checkouts reports a modified tracked file or it can see a copy of a registered Repository (``None`` for any
     other Card). The first detection per process appends one ``role_drift`` Decision Trail row; a failed write is
     retried on the next call and never unblocks."""
+    from ..orchestrator import define_guardrails
+
     card = define_guardrails.load_define_card(card_id)
     if card is None:
         return None
@@ -498,6 +493,9 @@ def paused_push_directive(args: Any) -> Optional[dict[str, Any]]:
     if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
         return None
     try:
+        from ..evals.barrier_argv import FORGE_CLI_READ_ONLY
+        from ..verification.pause import forge_write_intent
+
         workstream = resolve_env_workstream()
         if workstream is None or not forge_write_intent("\n".join(_texts(args)), FORGE_CLI_READ_ONLY):
             return None
@@ -559,6 +557,8 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[E
 
 def _tool_land_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     cleared_key = require_policy_clearance("factonio_land_change", args)
+    from ..repos import land_change
+
     flags: dict[str, Any] = {name: strict_flag(args, name, default) for name, default in MERGE_FLAGS}
     change_id = args.get("change_id")
     if isinstance(change_id, bool):
@@ -592,6 +592,8 @@ def _tool_publish_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "body_file" in args:
         raise ValueError("factonio_publish_change refused: body_file is not accepted; pass the body inline as body")
     cleared_key = require_policy_clearance("factonio_publish_change", args)
+    from ..repos import publish_pr
+
     ctx_args = _trail_context(args)
     # An approved call publishes onto the base resolved at approval time, even if default_branch changed since.
     base_branch = cleared_key[4] if cleared_key is not None else args.get("base_branch")
@@ -622,6 +624,8 @@ _PUBLISH_CHANGE_TOOL = ToolSpec(
 
 
 def _harness_init(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    from ..harness import bootstrap_verify_harness
+
     if args.get("prove") and args.get("dry_run"):
         raise ValueError("action=init refuses prove=true with dry_run=true (nothing was written or run): the proof "
                          "runs the approved hooks in the checkout; preview with dry_run=true alone")
@@ -644,6 +648,8 @@ def _harness_init(repo: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _harness_check(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    from ..harness import check_harness
+
     if "run_cqs" in args:
         raise ValueError("run_cqs was renamed to run_read_only_probes; pass run_read_only_probes instead")
     return check_harness(
@@ -657,6 +663,8 @@ def _harness_check(repo: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _harness_verify_trace(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    from ..harness import DEFAULT_HOOK_TIMEOUT, verify_formal_trace
+
     if not args.get("config_path") or not args.get("trace_path"):
         raise ValueError("action=verify-trace requires config_path and trace_path")
     return verify_formal_trace(repo, config_path=str(args["config_path"]), trace_path=str(args["trace_path"]),
@@ -665,6 +673,8 @@ def _harness_verify_trace(repo: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _harness_run_mechanical_checks(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    from ..harness import DEFAULT_HOOK_TIMEOUT, run_mechanical_checks
+
     return run_mechanical_checks(repo, holdout_dir=args.get("holdout_dir"), base_ref=args.get("base_ref") or None,
                                 timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT), **_unit_arg(args))
 
@@ -677,14 +687,20 @@ def _unit_arg(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _harness_show(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    from ..harness import show_harness
+
     return show_harness(repo)
 
 
 def _harness_audit(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    from ..harness import audit_harness
+
     return audit_harness(repo, base_ref=args.get("base_ref") or None, **_domain_trail_kwargs(args))
 
 
 def _harness_migrate(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    from ..harness import migrate_harness
+
     dry_run = args.get("dry_run", False)
     if not isinstance(dry_run, bool):
         raise ValueError("dry_run must be a boolean")
@@ -737,6 +753,8 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
 
 
 def _tool_restack(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..repos import restack_pr, restack_stack
+
     trail = _trail_context(args)
     common = {
         "new_base": args.get("new_base") or None,
@@ -769,6 +787,8 @@ _RESTACK_CHANGE_TOOL = ToolSpec(
 
 
 def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..metrics import capture_metrics_snapshot
+    from ..orchestrator.design_decision import design_choice, record_design_decision
     if "actor" in args:
         raise ValueError("actor is derived from the runtime context ('worker' or 'orchestrator') and must not be "
                          "supplied")
@@ -820,6 +840,8 @@ _LOG_DECISION_TOOL = ToolSpec(
 
 
 def _verify_existing_fix(args: dict[str, Any], trail: dict[str, Any], issue_number: Optional[int]) -> dict[str, Any]:
+    from ..repos.issues import verify_existing_fix
+
     pr_number = strict_int(args.get("change_id"), "change_id")
     if pr_number is None or not args.get("head_sha"):
         raise ValueError("verify_existing_fix requires change_id and the Change's exact head_sha")
@@ -838,6 +860,8 @@ def _verify_existing_fix(args: dict[str, Any], trail: dict[str, Any], issue_numb
 
 
 def _tool_triage_issues(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..repos.issues import TRIAGE_ACTIONS, triage_repo_issues
+
     action = str(args.get("action") or "triage")
     if action not in TRIAGE_ACTIONS:
         raise ValueError(f"action must be one of {', '.join(TRIAGE_ACTIONS)}")

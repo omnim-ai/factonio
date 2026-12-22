@@ -12,13 +12,6 @@ from ..config.config.specialists import (
     ROLES, remove_reviewer, specialist_policy_view, stored_policy, upsert_reviewer,
 )
 from ..foundation.vocabulary import REASONING_EFFORT_LEVELS
-from ..projections.specialists import redacted_review
-from ..projections.watermark import host_roots
-from ..repos.registry import (
-    SPECIALIST_POLICY_OWNER_ONLY_ERROR, RepoNotFoundError, SpecialistPolicyConflictError,
-    SpecialistPolicyOwnerOnlyError, SpecialistPolicyUnavailableError, write_specialist_policy,
-)
-from ..repos.specialist_gate import specialist_status
 from .commands_common import emit_error_and_exit, emit_json, exit_unless
 
 SPECIALISTS_ACTIONS: tuple[str, ...] = ("list", "status", "set", "remove")
@@ -121,6 +114,8 @@ def _valid_current(current: Any) -> Any:
 
 
 def _write(args: Any) -> dict[str, Any]:
+    from ..repos.registry import write_specialist_policy
+
     if args.change is not None or args.branch is not None or args.head_sha or args.base_branch:
         raise ValueError(f"{args.action} takes no target flags")
     if not args.reviewer:
@@ -154,6 +149,11 @@ def _print_write(res: dict[str, Any]) -> None:
 
 def handle_specialists_write(args: Any, as_json: bool) -> None:
     """``set`` / ``remove``: the worker origin is refused before any flag is read or validated."""
+    from ..repos.registry import (
+        RepoNotFoundError, SPECIALIST_POLICY_OWNER_ONLY_ERROR, SpecialistPolicyConflictError,
+        SpecialistPolicyOwnerOnlyError, SpecialistPolicyUnavailableError,
+    )
+
     if in_worker_context():
         emit_error_and_exit(SPECIALIST_POLICY_OWNER_ONLY_ERROR, as_json)
     try:
@@ -169,6 +169,10 @@ def handle_specialists_write(args: Any, as_json: bool) -> None:
 
 
 def handle_specialists(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..projections.specialists import redacted_review
+    from ..projections.watermark import host_roots
+    from ..repos.specialist_gate import specialist_status
+
     if args.action in _WRITE_ACTIONS:
         handle_specialists_write(args, as_json)
         return

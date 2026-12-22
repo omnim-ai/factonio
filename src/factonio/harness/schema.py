@@ -23,7 +23,8 @@ from ..foundation.validators import (
     validate_unit_slug,
 )
 from ..foundation.vocabulary import (
-    DEPRECATED_HOOK_KINDS, GAP_IDS, HOLDOUT_REDACTED, HOOK_KINDS as HOOK_KINDS, V4_ONLY_HOOK_KINDS, is_utf8_text,
+    DEFAULT_HOOK_TIMEOUT as DEFAULT_HOOK_TIMEOUT, DEPRECATED_HOOK_KINDS, GAP_IDS, HOLDOUT_REDACTED,
+    HOOK_KINDS as HOOK_KINDS, V4_ONLY_HOOK_KINDS, is_utf8_text,
     is_v3_plus_manifest as is_v3_plus_manifest, redact_holdout_text, scrub_public,
 )
 from .dep_policy import normalize_dep_cache_receipt, unpruned_trees
@@ -33,7 +34,7 @@ from .schema_parts.constants import (
     SCHEMA_V2_RETIRED_ERROR, SUPPORTED_HARNESS_SCHEMA_VERSIONS, V1_MIGRATION_HINT, V3_MANIFEST_KEYS,
     V3_ONLY_HOOK_KEYS, V3_ONLY_MANIFEST_KEYS, V4_MANIFEST_KEYS, V4_ONLY_MANIFEST_KEYS, V4_SCHEMA_VERSION, as_dict,
     deprecated_kind_error, reject_unknown_hook_keys, schema_version_errors, str_list, validate_flake_runs_meta,
-    validate_timeout, CODE_HEALTH_META_KEYS as CODE_HEALTH_META_KEYS, DEFAULT_HOOK_TIMEOUT as DEFAULT_HOOK_TIMEOUT,
+    validate_timeout, CODE_HEALTH_META_KEYS as CODE_HEALTH_META_KEYS,
     EXTRA_SECTIONS as EXTRA_SECTIONS, FLAKE_RUN_KINDS as FLAKE_RUN_KINDS,
     FORMAL_SPEC_DIGEST_META_KEYS as FORMAL_SPEC_DIGEST_META_KEYS,
     FORMAL_SPEC_OPTIONAL_META_KEYS as FORMAL_SPEC_OPTIONAL_META_KEYS, HARNESS_JSON_NAME as HARNESS_JSON_NAME,

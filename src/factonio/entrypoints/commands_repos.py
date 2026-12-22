@@ -22,8 +22,6 @@ from ..config.config import (
     resolve_verify_panel,
     strict_generated_rebuild_command,
 )
-from ..orchestrator import evaluate_verification_panel
-from ..repos import remove_repo
 from ..foundation.validators import MODEL_PHASE_SELECTORS, effective_opt_ins, resolve_model_phase_selector
 from ..foundation.vocabulary import FORGE_IDS, OPT_IN_STATES, REPO_OPT_IN_FIELDS, canonical_glossary_phase
 from .commands_common import (
@@ -245,6 +243,8 @@ def build_remove_parser(p: Any) -> Any:
 
 
 def handle_remove(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos import remove_repo
+
     res = remove_repo(args.repo)
     if as_json:
         emit_json(res)
@@ -385,6 +385,8 @@ def build_panel_parser(p: Any) -> Any:
 
 
 def handle_panel(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..orchestrator import evaluate_verification_panel
+
     try:
         res = evaluate_verification_panel(
             panel_id=args.panel_id,
