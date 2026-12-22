@@ -434,17 +434,19 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
                        kanban_conn: Any) -> dict[str, dict[str, Any]]:
     """`specialist_review` (no built-in round binding) of each request ``{repo, target, live_head, target_base}``
     over an already read ``registry`` and lent `trail.db` / `kanban.db` connections inside the caller's read
-    snapshots (``None``: that store is absent): one row read per Repository and one Card read for every request,
-    so every review of a read describes one store state. An unreadable store blocks the reviews it feeds. A request
-    with ``landed`` gets the read-only `landed_review` of its merged target instead."""
-    plans = {}
-    for key, req in requests.items():
-        entry = get_repo(str(req["repo"]), dict(registry)) or {"repo": str(req["repo"]), "slug": ""}
-        plans[key] = (entry, *_policy(entry))
+    snapshots (``None``: that store is absent): one row read and index per Repository and family, and one Card read,
+    however many requests, so every review of a read describes one store state. An unreadable store blocks the
+    reviews it feeds. A request with ``landed`` gets the read-only `landed_review` of its merged target instead."""
+    policies = {}
+    for spec in {str(req["repo"]) for req in requests.values()}:
+        entry = get_repo(spec, dict(registry)) or {"repo": spec, "slug": ""}
+        policies[spec] = (entry, *_policy(entry))
+    plans = {key: policies[str(req["repo"])] for key, req in requests.items()}
     landed = [plans[k][0] for k, req in requests.items() if req.get("landed")]
-    rows_by_repo = _repo_trail_rows([p[0] for p in plans.values() if p[1] is None or p[0] in landed], trail_conn)
+    rows_by_repo = _repo_trail_rows([*(p[0] for p in plans.values() if p[1] is None), *landed], trail_conn)
     indexes = {repo: RepoRounds(rows) for repo, rows in rows_by_repo.items() if rows is not None}
-    landings = _repo_trail_rows(landed, trail_conn, read=_landing_rows)
+    landings = {repo: None if rows is None else _landing_index(rows)
+                for repo, rows in _repo_trail_rows(landed, trail_conn, read=_landing_rows).items()}
     rounds = {key: index.rounds_of(requests[key]["target"]) for key, (entry, error, _, _) in plans.items()
               if (error is None or requests[key].get("landed")) and (index := indexes.get(_repo_key(entry))) is not None}
     for key in rounds.keys() & {k for k, req in requests.items() if req.get("landed")}:  # the landing before Cards
@@ -473,15 +475,17 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
     return out
 
 
-def _repo_key(entry: Mapping[str, Any]) -> str:
-    return str(entry.get("repo") or "").lower()
+def _repo_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+    """The rows a Repository's read selects: one key per registered Repository, while two unregistered spellings that
+    read different rows never share them."""
+    return repo_spellings(entry)
 
 
 def _repo_trail_rows(entries: Sequence[Mapping[str, Any]], trail_conn: Any,
                      read: Optional[Callable[..., list[dict[str, Any]]]] = None,
-                     ) -> dict[str, Optional[list[dict[str, Any]]]]:
+                     ) -> dict[tuple[str, str, str], Optional[list[dict[str, Any]]]]:
     """One ``read`` (default `_trail_rows`) per Repository of ``entries`` (``None``: that read failed)."""
-    rows_by_repo: dict[str, Optional[list[dict[str, Any]]]] = {}
+    rows_by_repo: dict[tuple[str, str, str], Optional[list[dict[str, Any]]]] = {}
     for entry in entries:
         if _repo_key(entry) not in rows_by_repo:
             try:
@@ -516,11 +520,22 @@ def _landed_round(rounds: list[tuple[dict[str, Any], Any]], recorded: Mapping[st
     return next((i for i, (row, _) in enumerate(rounds) if str(row["id"]) == recorded.get("round_id")), None)
 
 
-def _landing(target: Target, landings: Optional[list[dict[str, Any]]]) -> Mapping[str, Any]:
+Landings = dict[tuple[type, Any], Mapping[str, Any]]  # (type, change_id) -> its newest merged row's evidence
+
+
+def _landing_index(rows: Iterable[Mapping[str, Any]]) -> Landings:
+    """`_landing_rows` (newest first) by exact Change: a number never equals a boolean, a float or a branch."""
+    out: Landings = {}
+    for ev in (row["evidence"] for row in rows):
+        if isinstance(cid := ev.get("change_id"), (int, str)):
+            out.setdefault((type(cid), cid), ev)
+    return out
+
+
+def _landing(target: Target, landings: Optional[Landings]) -> Mapping[str, Any]:
     """The evidence of ``target``'s newest merged ``land_change`` row among ``landings`` (``{}``: none)."""
     key = target.get("pr_number", target.get("branch"))
-    return next((r["evidence"] for r in landings or () if r["evidence"].get("change_id") == key
-                 and type(r["evidence"].get("change_id")) is type(key)), {})
+    return (landings or {}).get((type(key), key), {})
 
 
 def _pinned_rounds(rounds: list[tuple[dict[str, Any], Any]], landing: Mapping[str, Any]
@@ -533,7 +548,7 @@ def _pinned_rounds(rounds: list[tuple[dict[str, Any], Any]], landing: Mapping[st
 
 
 def landed_review(entry: Mapping[str, Any], target: Target, gathered: Gathered,
-                  landings: Optional[list[dict[str, Any]]]) -> dict[str, Any]:
+                  landings: Optional[Landings]) -> dict[str, Any]:
     """The read-only review of a merged ``target`` from its newest merged ``land_change`` row among ``landings``
     (``None``: unreadable): the round, revision, state and countersign that row recorded, that round's reviewers as
     reviewed (a result arriving after landing included; its Cards bound only by the rounds `_pinned_rounds` keeps)

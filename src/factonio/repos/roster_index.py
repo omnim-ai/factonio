@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 
@@ -24,21 +25,26 @@ class RosterIndex:
     rostered: frozenset[tuple[str, tuple[str, Any]]] = frozenset()
     links: frozenset[tuple[str, Any, str]] = frozenset()
 
-    def of(self, spellings: Sequence[str]) -> tuple[frozenset[Any], frozenset[Any]]:
-        """The entries of the Repository spelled ``spellings`` (`repo_spellings`): empty when it has no roster."""
-        keys = set(spellings) - {""}
-        rostered = frozenset(r for r in self.rostered if r[0] in keys)
-        return rostered, frozenset(link for link in self.links if link[0] in keys) if rostered else frozenset()
+    @cached_property
+    def slugs(self) -> frozenset[str]:
+        """Every ``repo_slug`` holding a roster."""
+        return frozenset(slug for slug, _ in self.rostered)
+
+    @cached_property
+    def _linked(self) -> dict[tuple[str, Any], list[str]]:
+        out: dict[tuple[str, Any], list[str]] = {}
+        for slug, number, branch in self.links:
+            out.setdefault((slug, number), []).append(branch)
+        return out
 
     def covers(self, spellings: Sequence[str], target: Mapping[str, Any]) -> bool:
         """Whether the Repository spelled ``spellings`` may hold a roster of ``target``: its own rounds or, for a
-        Change, a rostered branch a published link names (`specialist_gate._round_matches`)."""
-        rostered, links = self.of(spellings)
-        own = {t for _, t in rostered}
-        if "branch" in target:
-            return ("branch", target["branch"]) in own
-        number = target["pr_number"]
-        return ("pr", number) in own or any(n == number and ("branch", b) in own for _, n, b in links)
+        Change, a rostered branch a published link names (`specialist_gate._round_matches`). Keyed lookups, never a
+        pass over the index: a read asks once per target."""
+        keys = set(spellings) - {""}
+        own = ("branch", target["branch"]) if "branch" in target else ("pr", target["pr_number"])
+        linked = () if "branch" in target else [b for k in keys for b in self._linked.get((k, own[1]), ())]
+        return any((k, t) in self.rostered for t in (own, *(("branch", b) for b in linked)) for k in keys)
 
     def merged(self, newer: RosterIndex) -> RosterIndex:
         return RosterIndex(self.rostered | newer.rostered, self.links | newer.links)
