@@ -80,7 +80,7 @@ class TestSnapshot(unittest.TestCase):
                         self.assertEqual(_rows(conn), [0, 1, 2, 3])
                     self.assertEqual(os.listdir(self.dir), ["store.db"])
 
-    def test_an_active_wal_is_joined_not_copied_and_never_blocks_its_writer(self) -> None:
+    def test_an_active_wal_is_captured_without_joining_it_and_never_blocks_its_writer(self) -> None:
         self._create("WAL")
         with self._writer() as writer, mock.patch.object(ss, "_copy", side_effect=AssertionError("copied")):
             with ss.snapshot_ro(self.db, _open) as conn:
@@ -90,6 +90,181 @@ class TestSnapshot(unittest.TestCase):
                 self.assertEqual(_rows(conn), [0, 1])
             with ss.snapshot_ro(self.db, _open) as conn:
                 self.assertEqual(_rows(conn), [0, 1, 2, 3])
+                writer.close()  # the last one: SQLite cleans up only when no reader is connected
+                self.assertEqual(os.listdir(self.dir), ["store.db"])
+                self.assertEqual(_rows(conn), [0, 1, 2, 3])
+
+    @contextlib.contextmanager
+    def _after_main_copy(self, act: Any, times: int = 1) -> Iterator[Any]:
+        """``act()`` runs once the main file of a WAL store was copied and before its WAL is, for ``times`` captures."""
+        real, left = ss._back_up, [times]
+
+        def back_up(source: sqlite3.Connection, copy: sqlite3.Connection) -> None:
+            real(source, copy)
+            if left[0]:
+                left[0] -= 1
+                act()
+
+        with mock.patch.object(ss, "_back_up", side_effect=back_up) as copies:
+            yield copies
+
+    def test_a_wal_store_is_one_committed_state_whatever_a_checkpoint_does_during_the_copy(self) -> None:
+        n = [10]
+
+        def commit_and(*checkpoints: str) -> None:
+            for mode in checkpoints:
+                n[0] += 1
+                writer.execute("UPDATE marks SET n = n + 0, filler = ?", (f"{n[0]}" * 4500,))
+                writer.execute("INSERT INTO marks VALUES (?, '')", (n[0],))
+                writer.commit()
+                if mode:
+                    writer.execute(f"PRAGMA wal_checkpoint({mode})").fetchall()
+
+        self._create("WAL")
+        with self._writer() as writer:
+            for checkpoints, copies in (((), 1), (("",), 1), (("PASSIVE",), 1), (("RESTART",), 1), (("TRUNCATE",), 2),
+                                        (("RESTART", ""), 2), (("TRUNCATE", ""), 2), (("RESTART", "PASSIVE", "RESTART", ""), 2)):
+                with self.subTest(checkpoints=checkpoints):
+                    commit_and("")
+                    with self._after_main_copy(lambda c=checkpoints: commit_and(*c)) as taken, \
+                            ss.snapshot_ro(self.db, _open) as conn:
+                        assert conn is not None
+                        self.assertEqual(_rows(conn), _rows(writer_view := _open(self.db, False)))
+                        writer_view.close()  # type: ignore[union-attr]
+                        self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                        self.assertEqual({r[0] for r in conn.execute("SELECT DISTINCT filler FROM marks WHERE filler != ''")},
+                                         {f"{n[0]}" * 4500})
+                        self.assertEqual(taken.call_count, copies)
+
+    def test_a_wal_that_is_reused_or_replaced_during_every_copy_is_never_served(self) -> None:
+        self._create("WAL")
+        with self._writer() as writer:
+            def reuse() -> None:
+                writer.execute("PRAGMA wal_checkpoint(RESTART)").fetchall()
+                writer.execute("INSERT INTO marks VALUES (5, '')")
+                writer.commit()
+
+            with self._after_main_copy(reuse, 99) as copies, self.assertRaises(StoreChangedError), \
+                    ss.snapshot_ro(self.db, _open):
+                self.fail("served")
+            self.assertEqual(copies.call_count, ss.COPY_TRIES)
+
+        writers = [contextlib.ExitStack()]
+        writers[0].enter_context(self._writer())
+
+        def replace() -> None:
+            writers.pop().close()  # the last writer leaves with its WAL and another one starts a new WAL
+            writers.append(contextlib.ExitStack())
+            writers[0].enter_context(self._writer())
+
+        with self._after_main_copy(replace, 99), self.assertRaises(StoreChangedError), ss.snapshot_ro(self.db, _open):
+            self.fail("served")
+        writers.pop().close()
+
+    def test_a_rolled_back_transaction_in_the_wal_is_not_served(self) -> None:
+        self._create("WAL")
+        with self._writer() as writer:
+            writer.execute("PRAGMA cache_size = 1")
+            writer.executemany("INSERT INTO marks VALUES (?, ?)", [(n, "w" * 4000) for n in range(2, 60)])
+            self.assertGreater(os.path.getsize(f"{self.db}-wal"), 100_000)  # spilled before any commit
+            for _ in range(2):
+                with ss.snapshot_ro(self.db, _open) as conn:
+                    self.assertEqual(_rows(conn), [0, 1])
+                writer.rollback()
+
+    def test_a_store_held_exclusively_is_refused_at_once_and_read_after_its_release(self) -> None:
+        self._create("WAL")
+        for listed in (True, False):  # whether the kernel lists its locks
+            locks = ss._LOCKS if listed else self.dir / "none"
+            with self.subTest(listed=listed), mock.patch.object(ss, "_HELD_S", 0.01), mock.patch.object(ss, "_LOCKS", locks):
+                with contextlib.closing(sqlite3.connect(self.db)) as holder:
+                    holder.execute("PRAGMA locking_mode = EXCLUSIVE")
+                    holder.execute("INSERT INTO marks VALUES (0, '')")
+                    holder.commit()
+                    with self.assertRaises(ss.StoreHeldError), ss.snapshot_ro(self.db, _open):
+                        self.fail("served")
+                    with ss.snapshot_ro(self.db, _open, unreadable_absent=True) as conn:
+                        self.assertIsNone(conn)
+                with ss.snapshot_ro(self.db, _open) as conn:
+                    self.assertEqual(set(_rows(conn)), {0})
+
+    def test_one_listing_that_misses_a_held_lock_does_not_free_it(self) -> None:
+        row = f"1: POSIX  ADVISORY  WRITE 7 00:1c:{os.stat(self.dir).st_ino} 100 200\n"
+        for listings, held in ((["", "", row], True), ([row], True), (["", "", ""], False),
+                               ([row.replace("WRITE", "READ ")] * 3, False), ([row.replace("1: ", "1: -> ")] * 3, False)):
+            with self.subTest(listings=listings), mock.patch.object(ss, "_LOCKS") as locks:
+                locks.read_text.side_effect = listings
+                self.assertIs(ss._write_locked(self.dir, 120), held)
+        with mock.patch.object(ss, "_LOCKS", self.dir / "none"):
+            self.assertIsNone(ss._write_locked(self.dir, 120))
+
+    def test_health_of_a_wal_store_is_read_from_its_snapshot_and_a_stuck_writer_fails_it(self) -> None:
+        self._create("WAL")
+        checked: list[Any] = []
+
+        def read(busy_s: float = 0.01) -> list[int]:
+            with ss.healthy_ro(self.db, _open, ss.Tries(), checked.append, busy_s) as conn:
+                return _rows(conn)
+
+        self.assertEqual(read(), [0])
+        with self._writer() as writer:
+            self.assertEqual(read(), [0, 1])
+            writer.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                read()
+            with mock.patch.object(ss, "_write_held", side_effect=[True, True, False]):
+                self.assertEqual(read(5.0), [0, 1])  # one that lets go in time does not
+            writer.rollback()
+        self.assertNotIn(None, checked)
+        self.db.unlink()
+        self._create("DELETE")
+        self.assertEqual((read(), checked[-1]), ([0], None))
+
+    def test_a_capture_names_its_state_only_while_that_is_provable(self) -> None:
+        for mode in ("WAL", "DELETE"):
+            with self.subTest(mode=mode):
+                self.db.unlink(missing_ok=True)
+                self._create(mode)
+                tries = ss.Tries()
+                for _ in range(2):
+                    with ss.snapshot_ro(self.db, _open, tries):
+                        capture = tries.captured[self.db.resolve()]
+                        self.assertEqual(capture.token, ss.stat_token(self.db))
+                    self.assertLess(capture.at, ss.ticket())
+                    self._commit(1)
+                    self.assertNotEqual(capture.token, ss.stat_token(self.db))
+        self.db.unlink()
+        self._create("WAL")
+        with self._writer(), self._after_main_copy(lambda: self._commit(2)), ss.snapshot_ro(self.db, _open, tries) as conn:
+            self.assertEqual(_rows(conn), [0, 1, 2])
+            self.assertIsNone(tries.captured[self.db.resolve()].token)  # the WAL grew while it was copied
+
+    def test_a_failure_to_write_the_copy_is_neither_retried_nor_an_absent_store(self) -> None:
+        self._create("WAL")
+
+        def full(*_args: Any) -> None:
+            self._commit(1)
+            raise sqlite3.OperationalError("database or disk is full")
+
+        with self._writer(), mock.patch.object(ss, "_back_up", side_effect=full) as copies:
+            for absent in (False, True):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "full"), \
+                        ss.snapshot_ro(self.db, _open, unreadable_absent=absent):
+                    self.fail("served")
+            self.assertEqual(copies.call_count, 2)
+
+    def test_every_lost_capture_is_charged_once(self) -> None:
+        tries, reads = ss.Tries(), []
+
+        def read() -> None:
+            reads.append(tries.left)
+            if len(reads) == 1:
+                tries.lost(self.db)  # one lost while capturing, then the pair turns out not to match
+            raise StoreChangedError("replaced")
+
+        with self.assertRaises(StoreChangedError):
+            tries.run(read)
+        self.assertEqual(reads, [3, 1])
 
     def test_an_open_rollback_transaction_is_never_read_nor_blocked_after_the_copy(self) -> None:
         self._create("DELETE")
@@ -132,7 +307,7 @@ class TestSnapshot(unittest.TestCase):
 
     def test_a_copy_that_lost_to_a_commit_is_taken_again(self) -> None:
         for fail in (False, True):
-            with self.subTest(fail=fail), mock.patch.object(ss, "_WATCH_S", 0.01):
+            with self.subTest(fail=fail):
                 self.db.unlink(missing_ok=True)
                 self._create("WAL")
                 with self._racing(2, fail=fail) as copies, ss.snapshot_ro(self.db, _open) as conn:
@@ -141,19 +316,19 @@ class TestSnapshot(unittest.TestCase):
                         ss.snapshot_ro(self.db, _open):
                     self.fail("served")
 
-    def test_a_writer_that_keeps_winning_is_joined_once_it_is_back(self) -> None:
+    def test_a_writer_that_won_and_stays_is_captured_from_its_wal(self) -> None:
         self._create("WAL")
         back = contextlib.ExitStack()
         self.addCleanup(back.close)
-        real = ss._writer_present
+        real = ss._copy
 
-        def present(path: Path) -> bool:
-            if copies.called and not real(path):
-                back.enter_context(self._writer())
-            return real(path)
+        def copy(conn: sqlite3.Connection) -> sqlite3.Connection:
+            found = real(conn)
+            self._commit(1)
+            back.enter_context(self._writer())
+            return found
 
-        with self._racing(ss.COPY_TRIES) as copies, mock.patch.object(ss, "_writer_present", side_effect=present), \
-                ss.snapshot_ro(self.db, _open) as conn:
+        with mock.patch.object(ss, "_copy", side_effect=copy) as copies, ss.snapshot_ro(self.db, _open) as conn:
             self.assertEqual((_rows(conn), copies.call_count), ([0, 1, 1], 1))
 
     def test_a_write_inside_the_last_writes_clock_tick_is_waited_out(self) -> None:
@@ -191,7 +366,7 @@ class TestSnapshot(unittest.TestCase):
                 return answers.pop()
             return _open(path, immutable)
 
-        with mock.patch.object(ss, "_WATCH_S", 0.01), ss.snapshot_ro(self.db, unsure) as conn:
+        with ss.snapshot_ro(self.db, unsure) as conn:
             self.assertEqual(_rows(conn), [0, 1])
 
     def test_a_failed_copy_closes_both_databases(self) -> None:

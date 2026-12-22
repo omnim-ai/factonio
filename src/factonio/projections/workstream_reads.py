@@ -5,6 +5,7 @@ workstream's ``start_workstream`` reason and the Retry-limit inputs (`load_retry
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -19,7 +20,7 @@ from ..metrics.cards import load_card_parents
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION
 from .retry_limit import RetryInputs
-from .watermark import enrich, has_table, trail_db_exists
+from .watermark import enrich, has_table
 
 _RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha")
 
@@ -59,11 +60,12 @@ def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict
 _RETRY_ROWS = (RETRY_LIMIT_DECISION, *MECHANICAL_VERIFY_DECISIONS)
 
 
-def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Optional[dict[str, list[dict[str, Any]]]]:
+def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str], trail_db: Optional[Path] = None
+                 ) -> Optional[dict[str, list[dict[str, Any]]]]:
     """Each workstream's `retry_limit_decision` and Mechanical Verification rows in Decision Trail append order (what
     `guard_retry_limit` reads); ``None`` when a `trail.db` exists but could not be opened (unknown, never empty)."""
     if conn is None or not has_table(conn, "decisions"):
-        return None if conn is not None or trail_db_exists(trail.trail_db_path()) else {n: [] for n in names}
+        return None if conn is not None or os.path.lexists(trail_db or trail.trail_db_path()) else {n: [] for n in names}
     col = trail.workstream_column(conn, "decisions")
     rows = enrich(conn, chunked_in_query(conn, f"SELECT * FROM decisions WHERE {col} IN ({{placeholders}}) AND decision "
                                          f"IN ({', '.join('?' for _ in _RETRY_ROWS)}) ORDER BY rowid", list(names),
@@ -92,7 +94,7 @@ _NO_REPO: RetryRepo = (None, None, None)
 
 
 def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
-                      repos: dict[str, RetryRepo]) -> dict[str, RetryInputs]:
+                      repos: dict[str, RetryRepo], trail_db: Optional[Path] = None) -> dict[str, RetryInputs]:
     """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, or more Build
     executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more): the very rows
     `guard_retry_limit` reads (every Card, archived too,
@@ -100,11 +102,11 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
     connections. ``repos``: each workstream's registered Repository entry, resolved ``max_retries`` and resolved mode
     (the snapshot's, start evidence first; ``None``: unknown).
     ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503). A `trail.db` these reads take as absent
-    (`watermark.open_trail`) serves no step and no choice: unknown evidence authorizes nothing.
+    (`watermark.open_trail`; ``trail_db``: `watermark.unlent_trail_db`) serves no step and no choice: unknown evidence authorizes nothing.
 
     shortcut: a workstream at its limit re-parses its Card headers here (the Thread Card read already cut them once);
     share that read's header memo if limit-reaching workstreams ever dominate a scope."""
-    rows, bound = _retry_trail(tconn, names), _build_executions_bound(kconn, names) if names else {}
+    rows, bound = _retry_trail(tconn, names, trail_db), _build_executions_bound(kconn, names) if names else {}
 
     def over(name: str) -> bool:
         limit = repos.get(name, _NO_REPO)[1]

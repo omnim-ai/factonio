@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -26,6 +27,7 @@ from factonio.foundation import store_snapshot
 from factonio.orchestrator import pause_owner
 from factonio.projections import memo
 from factonio.projections import specialists as sp
+from factonio.projections import status_shares
 from factonio.projections import workstreams as ws
 
 ROUTES = ("/v2/inbox?scope=global&focus_session=sess_repro", "/v2/workstreams?scope=global&focus_session=sess_repro")
@@ -208,8 +210,7 @@ class TestReadsDuringCommits(_Stores):
         real, n = store_snapshot._copy, itertools.count(100)
         for at in (0, 1):
             for spoiled, status, copies in ((0, 200, 2), (2, 200, 4), (99, 503, 3 + at)):
-                with self.subTest(store=("board", "Trail")[at], spoiled=spoiled), self._mode("idle WAL"), \
-                        mock.patch.object(store_snapshot, "_WATCH_S", 0.01):
+                with self.subTest(store=("board", "Trail")[at], spoiled=spoiled), self._mode("idle WAL"):
                     self._forget()
                     taken, lost = [], []
 
@@ -304,7 +305,7 @@ class TestReadsDuringCommits(_Stores):
         good = path.read_bytes()
         tokens = iter(range(10**6))
         unprovable = mock.patch.object(store_snapshot, "file_token", side_effect=lambda _path: next(tokens))
-        with unprovable, mock.patch.object(store_snapshot, "_WATCH_S", 0.01), self._projections() as batches:
+        with unprovable, self._projections() as batches:
             for route in ROUTES:
                 detail = self._get(route, 503)["detail"]
                 self.assertEqual(detail["code"], "store_unavailable")
@@ -344,6 +345,7 @@ class TestReadsDuringCommits(_Stores):
     def _held_trail(self, mode: str) -> Iterator[Callable[[], None]]:
         """The Trail under another connection's exclusive lock mid-write; the call inside releases it."""
         with self._mode(mode), mock.patch.object(trail, "_BUSY_TIMEOUT_MS", 20), \
+                mock.patch.object(store_snapshot, "_HELD_S", 0.02), \
                 contextlib.closing(sqlite3.connect(trail.trail_db_path(), isolation_level=None,
                                                    check_same_thread=False)) as writer:
             writer.execute(f"PRAGMA locking_mode={'EXCLUSIVE' if mode == 'idle WAL' else 'NORMAL'}")
@@ -391,16 +393,17 @@ class TestReadsDuringCommits(_Stores):
             self.assertEqual(self._bodies(), self._control())
 
     def test_a_trail_lost_after_it_was_found_readable_fails_every_read(self) -> None:
-        real = store_snapshot._live
         healthy = self._bodies()
 
-        def lost(conn: Any) -> Any:
-            if conn is not None and conn.execute("PRAGMA database_list").fetchone()[2] == self._stores()[1]:
+        def lost(conn: Any, real: Any) -> Any:
+            if conn is not None and conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'decisions'").fetchone():
                 conn.close()
                 raise sqlite3.OperationalError("database is locked")
             return real(conn)
 
-        with self._mode("active WAL"), mock.patch.object(store_snapshot, "_live", side_effect=lost):
+        live, copied = (partial(lost, real=read) for read in (store_snapshot._live, store_snapshot._copy))
+        with self._mode("active WAL"), mock.patch.object(store_snapshot, "_live", side_effect=live), \
+                mock.patch.object(store_snapshot, "_copy", side_effect=copied):
             for route in (*ROUTES, f"/v2/workstreams/{fx.WS}"):
                 self.assertEqual(self._get(route, 503)["detail"]["code"], "store_unavailable")
         self.assertEqual(self._bodies(), healthy)
@@ -467,3 +470,333 @@ class TestLateReadsWithoutReviews(_Stores):
                     self._forget()
                     self.assertEqual(self._bodies(), after)  # restarted: every persisted entry is the newest one
                 self.assertEqual(batches, [])
+
+
+class _Exit:
+    """A writer of ``path`` that commits (at ``begin``, else at the reads' ``at``-th touch of a store) and closes at that
+    touch (else at the next one). A touch: ``stores`` opened, a statement on that connection run or its pages copied."""
+
+    def __init__(self, path: str, stores: tuple[str, ...], at: int) -> None:
+        self.path, self.stores, self.at = path, stores, at
+        self.connect, self.touches, self.closed = sqlite3.connect, 0, False
+        self.writer: Any = None
+
+    def begin(self) -> None:
+        self.writer = self.connect(self.path, timeout=2, check_same_thread=False)
+        self.writer.execute("INSERT INTO exits VALUES (?)", (self.at,))
+        self.writer.commit()
+
+    def close(self) -> None:
+        self.writer.close()
+        self.closed = True
+
+    def touch(self) -> None:
+        self.touches += 1
+        if self.writer is None and self.touches == self.at:
+            self.begin()
+        elif self.writer is not None and self.touches >= self.at and not self.closed:
+            self.close()
+
+    def watched(self, database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        if not any(store in str(database) for store in self.stores):
+            return self.connect(database, *args, **kwargs)
+        touch = self.touch
+
+        class Watched(sqlite3.Connection):
+            def execute(self, *args: Any) -> sqlite3.Cursor:
+                done = super().execute(*args)
+                touch()
+                return done
+
+            def backup(self, *args: Any, **kwargs: Any) -> None:
+                super().backup(*args, **kwargs)
+                touch()
+
+        conn = self.connect(database, *args, **kwargs, factory=Watched)
+        touch()
+        return conn
+
+
+class TestLastWriterExits(_Stores):
+    """The last writer of a WAL store closes at every point a read touches that store: SQLite removes its sidecars and
+    checkpoints it exactly as with no reader, so a read never outlives it on the source."""
+
+    def _left(self, path: str) -> tuple[bytes, list[str]]:
+        """The main file without its header (whose change counter follows each writer) and the sidecars beside it."""
+        return Path(path).read_bytes()[100:], sorted(p.name for p in Path(path).parent.glob(f"{Path(path).name}-*"))
+
+    def _alone(self, path: str, at: int) -> tuple[bytes, list[str]]:
+        alone = _Exit(path, (), at)
+        alone.begin()
+        self.assertTrue(os.path.exists(f"{path}-wal"))
+        alone.close()
+        return self._left(path)
+
+    def _every_exit(self, routes: tuple[str, ...]) -> None:
+        with self._mode("idle WAL"):
+            for path in self._stores():
+                with contextlib.closing(sqlite3.connect(path)) as conn:
+                    conn.execute("CREATE TABLE exits (n INTEGER)")
+                    conn.commit()
+            seeds = {path: Path(path).read_bytes() for path in self._stores()}
+            for route, path, before in itertools.product(routes, self._stores(), (True, False)):
+                with self.subTest(route=route, store=Path(path).name, writer_open_before=before):
+                    self._restore(seeds)
+                    expected, at = self._get(route), 1
+                    while self._exit_at(at, path, before, route, expected, seeds):
+                        at += 1
+                    self.assertGreater(at, 3)
+
+    def _exit_at(self, at: int, path: str, before: bool, route: str, expected: Any, seeds: dict[str, bytes]) -> bool:
+        """Whether the read still had an ``at``-th touch for the writer to leave at."""
+        self._restore(seeds)
+        alone = self._alone(path, at)
+        self._restore(seeds)
+        self._forget()
+        leaving = _Exit(path, self._stores(), at)
+        if before:
+            leaving.begin()
+        with mock.patch.object(sqlite3, "connect", side_effect=leaving.watched):
+            self.assertEqual(self._get(route), expected)
+        if leaving.closed:
+            self.assertEqual(self._left(path), alone, f"the writer left at touch {at}")
+            return True
+        if leaving.writer is not None:
+            leaving.close()
+        return False
+
+    def _restore(self, seeds: dict[str, bytes]) -> None:
+        for path, seed in seeds.items():
+            for end in ("", "-wal", "-shm"):
+                Path(f"{path}{end}").unlink(missing_ok=True)
+            Path(path).write_bytes(seed)
+
+    def test_at_any_point_of_a_read_it_leaves_what_it_leaves_alone(self) -> None:
+        self._every_exit((*ROUTES, f"/v2/workstreams/{fx.WS}"))
+
+    def test_at_any_point_of_a_paused_detail_it_leaves_what_it_leaves_alone(self) -> None:
+        from factonio import orchestrator
+
+        self.assertTrue(orchestrator.pause_workstream(fx.WS)["ok"])
+        detail = f"/v2/workstreams/{fx.WS}"
+        self.assertTrue(self._get(detail)["pause"]["decision_id"])
+        self._every_exit((detail,))
+
+
+class TestLateReads(_Stores):
+    """Overlapping reads of an older and a newer state, whichever captures or finishes first: what the newer one kept
+    stays, and the next read, warm or restarted, projects nothing. Event ids that fall or repeat change nothing."""
+
+    REVIEWED = False
+    CHANGES = ("append", "delete", "replace")
+
+    def _change(self, change: str) -> None:
+        if change == "replace":
+            copied = self.home / "replacement.db"
+            with contextlib.closing(sqlite3.connect(self.board)) as source, contextlib.closing(sqlite3.connect(copied)) as copy:
+                source.backup(copy)
+                copy.execute("UPDATE tasks SET title = title || '!' WHERE id = 't_b21'")
+                copy.commit()
+            os.replace(copied, self.board)
+            return
+        with contextlib.closing(sqlite3.connect(self.board, timeout=2)) as conn:
+            conn.execute("DELETE FROM task_events WHERE id = (SELECT MAX(id) FROM task_events)" if change == "delete" else
+                         "INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_b21', 'claimed', 9)")
+            conn.execute("UPDATE tasks SET title = title || '!' WHERE id = 't_b21'")
+            conn.commit()
+
+    def _seed_event(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.board, timeout=2)) as conn:
+            conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_b21', 'created', 8)")
+            conn.commit()
+
+    def _cases(self) -> Iterator[str]:
+        for mode, change in itertools.product(MODES, self.CHANGES):
+            if (mode, change) != ("active WAL", "replace"):  # its writer would keep the replaced file open
+                with self.subTest(mode=mode, change=change):
+                    self._seed_event()
+                    with self._mode(mode):
+                        self._cold()
+                        yield change
+
+    def _reuses_everything(self) -> None:
+        after = self._control()
+        with self._projections() as batches:
+            self.assertEqual(self._bodies(), after)
+            self._forget()
+            self.assertEqual(self._bodies(), after)  # restarted: the persisted entries are the newer ones too
+        self.assertEqual(batches, [])
+
+    @contextlib.contextmanager
+    def _paused_at(self, owner: Any, name: str, during: Callable[[], None]) -> Iterator[None]:
+        """``during`` runs once, right after the first call of ``owner.name`` returned."""
+        real, once = getattr(owner, name), [during]
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            found = real(*args, **kwargs)
+            if once:
+                once.pop()()
+            return found
+
+        with mock.patch.object(owner, name, side_effect=call):
+            yield
+
+    def test_an_older_read_that_finishes_last_displaces_nothing(self) -> None:
+        for owner, name in ((store_snapshot, "_capture"), (memo, "turn_of"), (ws, "watermark_on"), (ws, "restore")):
+            for change in self._cases():
+                with self.subTest(older_read_waits_after=name):
+                    def newer(change: str = change) -> None:
+                        self._change(change)
+                        reader = threading.Thread(target=self._bodies)
+                        reader.start()
+                        reader.join(20)
+                        self.assertFalse(reader.is_alive())
+
+                    with self._paused_at(owner, name, newer):
+                        self._get(ROUTES[1])
+                    self._reuses_everything()
+
+    def test_a_newer_read_that_began_first_and_finishes_last_is_kept(self) -> None:
+        for change in self._cases():
+            older_projected, committed = threading.Event(), threading.Event()
+            real, first = ws._project_batch, threading.get_ident()
+
+            def project(*args: Any, real: Any = real, first: int = first, projected: threading.Event = older_projected,
+                        committed: threading.Event = committed) -> Any:
+                if threading.get_ident() != first and not committed.is_set():
+                    projected.set()
+                    self.assertTrue(committed.wait(20))
+                return real(*args)
+
+            older = threading.Thread(target=self._bodies)
+
+            def overtaken(older: threading.Thread = older, projected: threading.Event = older_projected,
+                          committed: threading.Event = committed, change: str = change) -> None:
+                older.start()  # begins after this read, and captures before it
+                self.assertTrue(projected.wait(20))
+                self._change(change)
+                committed.set()
+                older.join(20)
+
+            with mock.patch.object(ws, "_project_batch", side_effect=project), self._paused_at(ws, "store_identities", overtaken):
+                self._get(ROUTES[1])
+            self._reuses_everything()
+
+    def test_a_state_found_again_by_a_later_read_outlives_a_slow_read_of_the_one_between(self) -> None:
+        def title(value: str) -> None:
+            with contextlib.closing(sqlite3.connect(self.board, timeout=2)) as conn:
+                conn.execute("UPDATE tasks SET title = ? WHERE id = 't_b21'", (value,))
+                conn.execute("INSERT INTO task_events (id, task_id, kind, created_at) VALUES (900, 't_b21', 'edited', 9)" if value
+                             == "[build] Between" else "DELETE FROM task_events WHERE id = 900")
+                conn.commit()
+
+        for restarted in (False, True):
+            for mode in MODES:
+                with self.subTest(mode=mode, restarted=restarted), self._mode(mode):
+                    title("[build] Kept")
+                    self._cold()
+                    self._bodies()
+                    if restarted:
+                        self._forget()  # the later read finds that state in the persisted entries
+                    title("[build] Between")
+
+                    def later() -> None:
+                        title("[build] Kept")
+                        reader = threading.Thread(target=self._bodies)
+                        reader.start()
+                        reader.join(20)
+
+                    with self._projections(later):
+                        self._get(ROUTES[1])
+                    self._reuses_everything()
+                    with mock.patch.object(ws, "persist"):
+                        self._forget()
+                        self.assertIsNotNone(status_shares.status_shares(ws.load_scope().mark))  # `GET /status` reuses them
+
+
+class TestDetailUnderCommits(_Stores):
+    """The detail's one refresh of an idle store that moved, when writers also spoil that second capture."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.commits = itertools.count(300)
+
+    def _read(self, spoiled: int, read: Callable[[], Any]) -> Any:
+        real, n, left = store_snapshot._copy, self.commits, [0]
+
+        def begin() -> None:
+            self._commit(next(n))
+            left[0] = spoiled
+
+        def copy(conn: sqlite3.Connection) -> sqlite3.Connection:
+            found = real(conn)
+            if left[0]:
+                left[0] -= 1
+                self._commit(next(n))
+            return found
+
+        with mock.patch.object(store_snapshot, "_copy", side_effect=copy), self._projections(begin) as batches:
+            return read(), batches
+
+    def test_it_serves_the_commit_when_it_can_and_its_first_whole_read_when_it_cannot(self) -> None:
+        route = f"/v2/workstreams/{fx.WS}"
+        for spoiled, reads in ((0, 2), (2, 2), (3, 1)):
+            with self.subTest(spoiled=spoiled), self._mode("idle WAL"):
+                self._cold()
+                before = self._get(route)
+                self._cold()
+                body, batches = self._read(spoiled, lambda: self._get(route))
+                self.assertEqual(len(batches), reads)
+                self.assertEqual(body == before, reads == 1)
+                after = self._get(route)
+                self._cold()
+                self.assertEqual(after, self._get(route))
+
+    def test_a_fault_of_the_second_read_and_an_owner_actions_count_still_fail(self) -> None:
+        from factonio.orchestrator.pause_owner import pending_decisions
+        from factonio.foundation.vocabulary import StateUnknown
+
+        route = f"/v2/workstreams/{fx.WS}"
+        with self._mode("idle WAL"):
+            self._cold()
+            with self.assertRaises(StateUnknown):
+                self._read(3, lambda: pending_decisions(fx.WS, None))
+            self.assertIsInstance(pending_decisions(fx.WS, None), int)
+            self._cold()
+
+            def damaged(*_args: Any) -> None:
+                raise sqlite3.DatabaseError("disk I/O error")
+
+            def fail_next() -> None:
+                self._commit(400)
+                stack.enter_context(mock.patch.object(store_snapshot, "_copy", side_effect=damaged))
+
+            with contextlib.ExitStack() as stack, self._projections(fail_next):
+                self.assertEqual(self._get(route, 503)["detail"]["code"], "store_unavailable")
+
+    def test_a_store_whose_state_cannot_be_asked_is_unavailable_not_an_error(self) -> None:
+        with mock.patch.object(ws, "_stat_token", side_effect=PermissionError(13, "denied", str(self.board))):
+            error = self._get(f"/v2/workstreams/{fx.WS}", 503)["detail"]
+        self.assertEqual(error["code"], "store_unavailable")
+        self.assertNotIn(str(self.home), json.dumps(error))
+
+
+class TestMissingTrail(_Stores):
+    def test_a_trail_that_appears_during_a_read_that_captured_none_is_not_mixed_into_it(self) -> None:
+        for decision, evidence in (("start_workstream", {"spec": "spec.md", "mode": "quick"}), ("close_workstream", {})):
+            trail.log_decision(decision, workstream=fx.WS, why="w", evidence=evidence)
+        path = trail.trail_db_path()
+        content = path.read_bytes()
+        for route in (*ROUTES, f"/v2/workstreams/{fx.WS}"):
+            with self.subTest(route=route), mock.patch("factonio.orchestrator.listed_paused", return_value={}), \
+                    mock.patch("factonio.orchestrator.detail_pause_fields", return_value={}):  # a later read of its own
+                path.unlink()
+                self._cold()
+                missing = self._get(route)
+                self._cold()
+                with self._projections(lambda: path.write_bytes(content) and None):
+                    body = self._get(route)
+                after = self._get(route)
+                self.assertNotEqual(after, missing)
+                self.assertEqual(body, missing if route in ROUTES else after)  # a detail is read again
+                self.assertEqual(self._bodies(), self._control())

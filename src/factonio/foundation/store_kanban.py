@@ -418,8 +418,8 @@ def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Seq
     directory and sidecars are readable and writable and which takes a write lock within ``busy_s``. The one store
     health check of the board and the Decision Trail: it never creates, initializes, migrates, writes or changes the
     permissions of anything (``mode=rw`` open, a rolled-back ``BEGIN IMMEDIATE``). ``write_probe=False`` skips the lock
-    probe (the caller's open transaction holds the lock). ``pinned``, a snapshot of a store no connection has in use
-    (`store_snapshot.healthy_ro`: no lock to probe), is checked instead of that open, which would create sidecars."""
+    probe (the caller's open transaction holds the lock). ``pinned``, a WAL store's private snapshot
+    (`store_snapshot.healthy_ro`, which asks for the lock itself), is checked instead of that open, which could leave sidecars."""
     if (problem := _file_problem(path)) is not None:
         return problem
     try:
@@ -481,7 +481,7 @@ def board_health(path: Path, pinned: Optional[sqlite3.Connection] = None) -> Non
     real = os.path.realpath(path)
     in_txn = any(c.in_transaction and board_file(c) == real for c in _thread_list(_OPEN_BOARDS))
     problem = store_health(path, tables=_BOARD_TABLES, columns={"tasks": _BOARD_TASK_COLUMNS},
-                           busy_s=_board_busy_s(), write_probe=not in_txn, pinned=pinned)
+                           busy_s=board_busy_s(), write_probe=not in_txn, pinned=pinned)
     if problem == "missing":
         raise BoardUnavailable(f"the board {path.name} is missing; Factonio never creates it "
                                "(run `hermes kanban init` once on a new install)")
@@ -489,7 +489,7 @@ def board_health(path: Path, pinned: Optional[sqlite3.Connection] = None) -> Non
         raise BoardUnavailable(f"the board {path.name} is {problem}")
 
 
-def _board_busy_s() -> float:
+def board_busy_s() -> float:
     """Hermes's board busy timeout (``HERMES_KANBAN_BUSY_TIMEOUT_MS``, default 120 s): a lock held longer makes the
     board unreadable."""
     raw = os.environ.get("HERMES_KANBAN_BUSY_TIMEOUT_MS", "").strip()

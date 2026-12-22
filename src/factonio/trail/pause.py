@@ -26,6 +26,7 @@ from .store import (
     row_to_dict,
     store_errors,
     trail_health,
+    trail_reads,
     workstream_column,
 )
 
@@ -107,14 +108,16 @@ def rows_by_id_on(conn: sqlite3.Connection, ids: Iterable[str]) -> dict[str, dic
     return out
 
 
-def pause_row(workstream: str, *, db_path: Optional[Path] = None
+def pause_row(workstream: str, *, db_path: Optional[Path] = None, trail_conn: Optional[sqlite3.Connection] = None
               ) -> tuple[Optional[dict[str, Any]], bool, Optional[str], bool]:
     """``(newest pause / resume row or None, whether the Trail has any row of workstream, the board its newest origin
-    row (`ORIGIN_DECISIONS`) recorded or None, whether it has an origin row at all)`` from one snapshot."""
+    row (`ORIGIN_DECISIONS`) recorded or None, whether it has an origin row at all)`` from one snapshot (``trail_conn``:
+    the caller's, of a store it already checked)."""
     path = resolve_db_path(db_path)
     with store_errors(workstream):
-        _require_store(path)
-        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        if trail_conn is None:
+            _require_store(path)
+        with trail_reads(path, trail_conn) as conn:
             col = workstream_column(conn, "decisions")
             known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
             board, has_origin = origin_board_on(conn, workstream)
@@ -136,12 +139,15 @@ def origin_on(conn: sqlite3.Connection, workstream: str) -> Optional[sqlite3.Row
                         "LIMIT 1", (*ORIGIN_DECISIONS, workstream)).fetchone()
 
 
-def decision_row(decision_id: str, workstream: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    """One row by id (shaped like `latest_on`'s), ``None`` when absent; read-only, never creates the store."""
+def decision_row(decision_id: str, workstream: str, *, db_path: Optional[Path] = None,
+                 trail_conn: Optional[sqlite3.Connection] = None) -> Optional[dict[str, Any]]:
+    """One row by id (shaped like `latest_on`'s), ``None`` when absent; read-only, never creates the store
+    (``trail_conn`` as in `pause_row`)."""
     path = resolve_db_path(db_path)
     with store_errors(workstream):
-        _require_store(path)
-        with closing(query_trail_ro(path)) as conn:
+        if trail_conn is None:
+            _require_store(path)
+        with trail_reads(path, trail_conn) as conn:
             row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
             return row_to_dict(row) if row is not None else None
 

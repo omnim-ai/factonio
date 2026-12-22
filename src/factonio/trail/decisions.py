@@ -63,6 +63,7 @@ from .store import (
     resolve_db_path,
     resolve_repo_slug,
     trail_db_exists,
+    trail_reads,
     row_to_dict,
     row_workstream,
     with_retry,
@@ -582,22 +583,22 @@ def query_decisions_by_name(
     phase: Optional[str] = None,
     since: Optional[str] = None,
     include_superseded: Optional[bool] = None,
-    db_path: Optional[Path] = None,
+    db_path: Optional[Path] = None, trail_conn: Optional[sqlite3.Connection] = None,
 ) -> list[dict[str, Any]]:
     """Every ``decision``-named row (exact name), newest first and never windowed: no ``LIMIT``, so a governing
     lookup cannot lose its row behind newer unrelated rows. ``workstream`` / ``phase`` / ``since`` /
     ``include_superseded`` filter like `query_decisions`.
 
-    Read-only (``mode=ro``) over one connection and one read snapshot; an absent `trail.db` yields ``[]`` and is
+    Read-only over one snapshot (``trail_conn``: the caller's, `trail_reads`); an absent `trail.db` yields ``[]`` and is
     never created. Raises ``ValueError`` for a blank / non-string ``decision`` or a non-bool ``include_superseded``.
     """
     if not isinstance(decision, str) or not decision.strip():
         raise ValueError("decision must be a non-empty string")
     _validate_trail_filters(None, None, None, include_superseded)
     path = resolve_db_path(db_path)
-    if not trail_db_exists(path):
+    if trail_conn is None and not trail_db_exists(path):
         return []
-    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+    with trail_reads(path, trail_conn) as conn:
         where_sql, params = filter_sql(
             workstream=workstream, repo=None, phase=phase, card_id=None, since=since,
             include_superseded=include_superseded, workstream_col=workstream_column(conn, "decisions"),

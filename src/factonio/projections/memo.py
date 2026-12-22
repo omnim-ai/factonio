@@ -6,43 +6,40 @@ for its value or its exception; an exception is never stored."""
 
 from __future__ import annotations
 
-import itertools
 import threading
 from collections import OrderedDict
 from collections.abc import Hashable, Iterable, Mapping
+from pathlib import Path
 from types import TracebackType
-from typing import Any, Callable, Generic, NamedTuple, Optional, TypeVar
+from typing import Any, Callable, Generic, Optional, TypeVar
+
+from ..foundation.store_snapshot import Capture, ticket
 
 MAX_ENTRIES = 512
 _T = TypeVar("_T")
 _N = TypeVar("_N", bound=Hashable)
 _LOCK = threading.Lock()
 _ABSENT = object()  # a claimed name the computation left out: neither stored nor served
-_TICKETS = itertools.count(1)
 
 
-class Turn(NamedTuple):
-    """When one read captured its stores (`ticket` before and after) and the newest event / decision ids it then saw. A
-    long read may finish after a later one: what it computed is still served to its callers, never kept over the other's."""
-
-    begun: int
-    captured: int
-    k: int
-    t: int
+# When one read's stores were the newest: the last `ticket` at which both still were as it captured them or, when a commit
+# came first, one from before it captured the earlier of them. A long read may finish after a later one: what it computed
+# is still served to its callers, never kept over the other's. Ids and timestamps decide nothing: deleted rows lower
+# them, a replaced store repeats them.
+Turn = int
 
 
-def ticket() -> int:
-    return next(_TICKETS)
+def turn_of(captured: Mapping[Path, Capture], token: Callable[[Path], str]) -> tuple[Turn, bool]:
+    """The `Turn` of a read that captured ``captured``, and whether both stores were still as captured then: ``token``
+    (`stat_token`) says so after the ticket is drawn, so no later state can have had an earlier one."""
+    now = ticket()
+    current = all(c.token is not None and token(path) == c.token for path, c in captured.items())
+    return (now if current else min(c.at for c in captured.values())), current
 
 
 def superseded(turn: Optional[Turn], by: Optional[Turn]) -> bool:
-    """Whether ``turn`` saw an older state than ``by``: captured before ``by`` began or, when they captured at the same
-    time, with maxima behind. Maxima alone never decide (deleted rows lower them); without both turns, ``False``."""
-    if turn is None or by is None:
-        return False
-    if turn.captured < by.begun:
-        return True
-    return turn.begun < by.captured and turn[2:] != by[2:] and turn.k <= by.k and turn.t <= by.t
+    """Whether ``by`` is later than ``turn``; without both, ``False``."""
+    return turn is not None and by is not None and turn < by
 
 
 def newest(turn: Optional[Turn], other: Optional[Turn]) -> Optional[Turn]:
@@ -138,6 +135,13 @@ class Batch(Generic[_N]):
                 if self.turn is not None:  # current for this read too, which may be later than the one that computed it
                     with _LOCK:
                         _store(*self._keys[name], flight.value, self.turn)
+
+
+def displaced(key: Hashable, version: Hashable, turn: Optional[Turn]) -> bool:
+    """Whether a later read than ``turn`` stored or used another version of ``key`` than ``version``."""
+    with _LOCK:
+        held = _ENTRIES.get(key)
+    return held is not None and held[0] != version and superseded(turn, held[2])
 
 
 def _store(key: Hashable, version: Hashable, value: Any, turn: Optional[Turn]) -> None:

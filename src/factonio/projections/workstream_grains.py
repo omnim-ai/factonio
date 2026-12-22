@@ -5,10 +5,8 @@ their persistence (`store`): a restarted process seeds both under the exact vers
 from __future__ import annotations
 
 import hashlib
-import os
 import sqlite3
 import threading
-from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Hashable, Mapping, NamedTuple, Optional, Sequence
 
@@ -16,25 +14,12 @@ from .. import summaries, trail
 from ..arena.arena.manifests import runs_root, safe_workstream
 from ..foundation.confined_fs import read_confined
 from ..foundation.store_kanban import get_root_hermes_home_path
+from ..foundation.store_snapshot import stat_token as stat_token
 from . import memo, store
 from .store_codec import Entry, Header
 from .watermark import read_fingerprints
 
 WorkstreamView = tuple[dict[str, Any], dict[str, Any]]  # (detail payload, `attention_facts` + ``closed``)
-
-
-def stat_token(path: Path) -> str:
-    """``os.stat`` token of a SQLite file and its WAL; an empty WAL (a reader just opened it) reads as absent. The
-    ctime moves on a permission change too, so a store that became unreadable never matches its earlier token."""
-    parts = []
-    for p in (path, Path(f"{path}-wal")):
-        try:
-            st = os.stat(p)
-        except (FileNotFoundError, NotADirectoryError):
-            st = None
-        parts.append(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}" if st is not None and st.st_size
-                     else "0")
-    return "|".join(parts)
 
 
 ReadSet = tuple[tuple[Mapping[str, Any], ...], frozenset[tuple[str, str]]]  # (gate targets, summary keys) read

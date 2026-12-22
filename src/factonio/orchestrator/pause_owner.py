@@ -13,7 +13,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import in_worker_context
 from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, CardStateUnknown,
-                                       StoreChangedError, board_health, chunked_in_query, open_kanban_ro,
+                                       StoreChangedError, board_busy_s, board_health, chunked_in_query, open_kanban_ro,
                                        resolve_kanban_db_path, sqlite_problem)
 from ..foundation.store_snapshot import Tries, healthy_ro, snapshot_ro
 from ..foundation.validators import validate_workstream_slug
@@ -186,16 +186,22 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
     return row, status == "written"
 
 
+def shown_board(path: Path, tries: Tries, *, healthy: bool) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+    """One `snapshot_ro` of the board at ``path`` for what is only shown; ``healthy``: it must also pass `board_health`."""
+    def opener(p: Path, immutable: bool) -> Optional[sqlite3.Connection]:
+        return open_kanban_ro(p, strict=True, immutable=immutable)
+
+    if not healthy:
+        return snapshot_ro(path, opener, tries)
+    return healthy_ro(path, opener, tries, lambda pinned: board_health(path, pinned), board_busy_s())
+
+
 def listed_holds(path: Path, names: list[str], tries: Tries, *, healthy: bool = False
                  ) -> tuple[Optional[str], Optional[dict[str, list[dict[str, Any]]]]]:
     """``(board file, {workstream: its hold Cards})`` of one `snapshot_ro` of the board at ``path``; ``None`` holds for a
     missing or unreadable one. ``healthy``: the board must also pass `board_health`, whose error is raised."""
-    def opener(p: Path, immutable: bool) -> Optional[sqlite3.Connection]:
-        return open_kanban_ro(p, strict=True, immutable=immutable)
-
     try:
-        with healthy_ro(path, opener, tries, lambda pinned: board_health(path, pinned)) if healthy else \
-                snapshot_ro(path, opener, tries) as conn:
+        with shown_board(path, tries, healthy=healthy) as conn:
             if conn is None:
                 return None, None
             out: dict[str, list[dict[str, Any]]] = {}

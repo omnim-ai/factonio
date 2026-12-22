@@ -213,9 +213,10 @@ def save(head: Header, entries: Iterable[Entry], keep: int, turn: Optional[memo.
     try:
         fresh = {name for name, entry in pending if _write_newest(fd, head, name, entry, turn, written)}
         if fresh:
-            kept = set(_names(fd, keep, frozenset(fresh)))
-            for name in [n for n in list(written) if n not in kept]:  # a snapshot: concurrent saves share `written`
-                written.pop(name, None)
+            with _WRITE_LOCK:  # an entry written after this listing would otherwise lose its turn
+                kept = set(_names(fd, keep, frozenset(fresh)))
+                for name in [n for n in written if n not in kept]:
+                    del written[name]
     except OSError:
         pass
     finally:
@@ -224,10 +225,12 @@ def save(head: Header, entries: Iterable[Entry], keep: int, turn: Optional[memo.
 
 def _write_newest(fd: int, head: Header, name: str, entry: Entry, turn: Optional[memo.Turn],
                   written: dict[str, tuple[Header, Hashable, Any, Optional[memo.Turn]]]) -> bool:
-    """`_write` recorded in ``written``, unless a later read than ``turn`` wrote ``name``."""
+    """`_write` recorded in ``written``, unless a later read than ``turn`` wrote ``name`` or keeps another version of it
+    in the memo (it may have found that one there or restored, and so written nothing)."""
     with _WRITE_LOCK:
         held = written.get(name)
-        if (held is not None and memo.superseded(turn, held[3])) or not _write(fd, head, name, entry):
+        if (held is not None and memo.superseded(turn, held[3])) or memo.displaced(entry.key, entry.version, turn) \
+                or not _write(fd, head, name, entry):
             return False
         written[name] = (head, entry.version, entry.grain, turn)
         return True

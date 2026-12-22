@@ -4,9 +4,8 @@ Humble Object. The pure core (`project_workstream`, `summary_of`, `page_summarie
 workstream's already-loaded live cards, `GET /cards` meta, governing trail rows, run timers and registry facts into
 the detail payload; the list summary is a slice of that same detail, so list and detail agree by construction. Unit
 states, holds, panels, countersigns, receipts and publish eligibility come from `metrics.workstream_summary` (never
-re-decided here). `load_scope` is the thin shell: ONE `mode=ro` `kanban.db` connection and ONE `trail.db`
-connection, each inside one read snapshot, serve the watermark, scope, versions, run timers, ``start_workstream``
-titles and the batched `thread_cards` read of the workstreams whose version is not memoized yet.
+re-decided here). `load_scope` is the thin shell: ONE snapshot each of `kanban.db` and `trail.db` serves the watermark,
+scope, versions, run timers, ``start_workstream`` titles and `thread_cards` of the workstreams not memoized yet.
 """
 
 from __future__ import annotations
@@ -15,16 +14,16 @@ import base64
 import copy
 import binascii
 import json
-import os
 import re
 import sqlite3
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from collections.abc import Callable, Mapping
 from typing import Any, Hashable, NamedTuple, Optional, Sequence
 
-from .. import metrics, summaries, trail
+from .. import metrics, summaries
 from ..config import config
 from ..foundation.store_kanban import resolve_kanban_db_path, sqlite_idle
 from ..foundation.store_snapshot import Tries
@@ -64,7 +63,7 @@ from .watermark import (
     store_identities,
     trail_anchor,
     trail_anchors,
-    unlent_trail_db, watermark_on,
+    captured_tokens, store_paths as _store_paths, unlent_trail_db, watermark_on,
     workstream_maxima,
 )
 from .store_codec import Entry
@@ -719,16 +718,17 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
                    index: specialists.RosterIndex, reads: Optional[dict[str, ReadSet]] = None,
                    shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
-                   reviewed: Optional[dict[str, specialists.Reviewed]] = None) -> dict[str, WorkstreamView]:
+                   reviewed: Optional[dict[str, specialists.Reviewed]] = None, trail_db: Optional[Path] = None
+                   ) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
     (`metrics.thread_cards` ``status_shares``), ``specs`` its `spec_inputs`, ``reviewed`` what each name's
-    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`)."""
+    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`), ``trail_db``: `unlent_trail_db`."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys, snapshots = dict[str, Any](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
-                                  trail_db=unlent_trail_db(tconn), gate_targets=gates, summary_keys=keys, status_shares=shares, closure_inputs=snapshots)
+                                  trail_db=trail_db, gate_targets=gates, summary_keys=keys, status_shares=shares, closure_inputs=snapshots)
     whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
     by_ws: dict[Any, list[dict[str, Any]]] = {}
@@ -738,7 +738,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
     humans = ledger.human_counts_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
-        ws) or {}, policies) for ws in names})
+        ws) or {}, policies) for ws in names}, trail_db)
     batch: dict[str, WorkstreamFacts] = {}
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -824,31 +824,29 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
     writer or a stale snapshot, and the same read the projection uses), so a live run's start, update, clear or
     expiry re-keys it at once; never the global maxima, so an unrelated workstream's change keeps this one cached.
 
-    Both stores are pinned first (`watermark.open_kanban` ``pinned``: an idle one gains no sidecar file), so no commit
-    invalidates a projection; only pinning is retried, over both stores within one budget of `READ_ATTEMPTS`. A detail
-    read (``only``) is read again, once, when an idle store moved meanwhile, so it serves that commit. A read that ends
-    after a later one (`memo.Turn`) replaces nothing the later one kept.
+    Both stores are pinned first (`watermark.open_kanban` ``pinned``), so no commit invalidates a projection; only
+    pinning is retried, over both stores within one budget of `READ_ATTEMPTS`. A detail read (``only``) is read again,
+    once, when an idle store moved meanwhile, so it serves that commit. If writers spoil that second pinning, the shown
+    detail (``unreadable_trail_absent``) is the first, complete one; an owner action's count (`needs_you_total`) fails.
+    A read that ends after a later one (`memo.Turn`) replaces nothing the later one kept.
 
     shortcut: arena manifests are not in the memo key, so they refresh with the workstream's next card / trail
     change; add them to the watermark if they must be live."""
-    idle, tries = {p: _stat_token(p) for p in map(Path, _store_paths()) if only is not None and sqlite_idle(p)}, Tries(READ_ATTEMPTS)
+    tries = Tries(READ_ATTEMPTS)
 
     def pinned() -> ScopeRead:
         return tries.run(lambda: _load_once(tries, session_id, only, focus_session, unreadable_trail_absent))
 
     try:
+        idle = {p: _stat_token(p) for p in map(Path, _store_paths()) if only is not None and sqlite_idle(p)}
         read = pinned()
-        return read if all(_stat_token(p) == token for p, token in idle.items()) else pinned()
-    except StoreChangedError as exc:
+        if all(_stat_token(p) == token for p, token in idle.items()):
+            return read
+        with suppress(StoreChangedError) if unreadable_trail_absent else nullcontext():
+            return pinned()
+        return read
+    except (StoreChangedError, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-
-
-def _store_paths() -> tuple[str, str]:
-    return os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path())
-
-
-def _stat_tokens(paths: tuple[str, str]) -> tuple[str, str]:
-    return _stat_token(Path(paths[0])), _stat_token(Path(paths[1]))
 
 
 def _scope_names(kconn: Optional[sqlite3.Connection], session_id: Optional[str], only: Optional[str]) -> list[str]:
@@ -930,18 +928,19 @@ def _coalesced(key: tuple[Any, ...], tokens: Optional[tuple[str, str]], read: Ca
 
 
 def _load_once(tries: Tries, session_id: Optional[str], only: Optional[str], focus_session: Optional[str], unreadable_trail_absent: bool) -> ScopeRead:
-    paths, begun = _store_paths(), memo.ticket()
+    paths = _store_paths()
     fresh_views: dict[str, WorkstreamView] = {}
     fresh_extra: list[Entry] = []  # other freshly computed entries persisted with the views
     try:
-        identities, before = store_identities(), _stat_tokens(paths)
+        identities = store_identities()
         with memo.Batch[str]() as batch:
             with pinned_stores(unreadable_trail_absent, tries) as (kconn, tconn):
                 if store_identities() != identities:
                     raise StoreChangedError("a store was replaced while it was opened")
-                tokens = before if _stat_tokens(paths) == before else None  # the pinned states', when proven
+                turn, current = memo.turn_of(tries.captured, _stat_token)
+                batch.turn = turn
+                tokens = captured_tokens(tries, paths) if current else None  # the pinned states', when proven
                 mark = watermark_on(kconn, tconn, identities)
-                turn = batch.turn = memo.Turn(begun, memo.ticket(), mark.k, mark.t)
                 head = store_header(kconn, tconn, identities)
                 restore(head)  # once per process and home: persisted entries enter the memo under their stored versions
                 registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
@@ -959,6 +958,7 @@ def _load_once(tries: Tries, session_id: Optional[str], only: Optional[str], foc
                         json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1])
                     for n in names_all}
                 grained = _grain_versions(bases, grain, turn)
+                trail_db = unlent_trail_db(tconn, tries)
                 index = specialists.rosters(tconn, identity=lin["ti"], upto=mark.t,
                                             anchor=lambda rowid: trail_anchor(tconn, rowid))
                 final = specialists.review_versions(grained, registry, store=mark, trail_conn=tconn, kanban_conn=kconn,
@@ -969,7 +969,7 @@ def _load_once(tries: Tries, session_id: Optional[str], only: Optional[str], foc
                 def compute(own: list[str]) -> dict[str, Any]:
                     names_own = [n for n in own if n != _STATUS_SHARES]
                     out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed), turn) \
+                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed, trail_db), turn) \
                         if kconn is not None and names_own else {}
                     fresh_views.update(out)
                     if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it

@@ -730,6 +730,16 @@ def read_trail_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
             conn.execute("ROLLBACK")
 
 
+@contextmanager
+def trail_reads(path: Path, lent: Optional[sqlite3.Connection] = None) -> Iterator[sqlite3.Connection]:
+    """``lent``, a caller's own snapshot of `trail.db`, else one read snapshot of the store at ``path``."""
+    if lent is not None:
+        yield lent
+        return
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        yield conn
+
+
 def trail_db_exists(path: Path) -> bool:
     """``False`` only when `trail.db` is genuinely absent; ``True`` for a regular file (symlinks followed).
 
