@@ -154,8 +154,9 @@ class TestParent(unittest.TestCase):
             self.assertEqual(bench.main(["steady", "--head", "no-such-ref", "--sizes", "4", "--out", str(out)]), 1)
             self.assertIn("rev-parse", json.loads(out.read_text())["setup_error"])
             self.assertEqual(out.stat().st_mode & 0o777, 0o600)
-            with self.assertRaises(SystemExit):
-                bench.main(["steady", "--head", "HEAD", "--sizes", "0", "--out", str(out)])
+            for bad in (["--sizes", "0", "--head", "HEAD"], ["--sizes", "4"]):
+                with self.assertRaises(SystemExit):
+                    bench.main(["steady", *bad, "--out", str(out)])
 
     def test_a_paired_run_alternates_the_revisions_over_one_untouched_seed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bench, "CASES", {"pair": bench.CASES["pair"]}), \

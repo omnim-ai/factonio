@@ -493,30 +493,30 @@ def positive(text: str) -> int:
 
 def parser() -> argparse.ArgumentParser:
     out = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    commands = out.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("steady", help="cold, warm and restarted reads of an unchanging store")
-    run.add_argument("--base")
-    run.add_argument("--head", required=True)
-    run.add_argument("--sizes", type=lambda text: [positive(n) for n in text.split(",")], required=True)
-    run.add_argument("--seed", type=int, default=322)
-    run.add_argument("--samples", type=positive, default=3)
-    run.add_argument("--out", type=Path, required=True)
-    for name in ("_seed", "_control", "_run"):
-        inner = commands.add_parser(name)
-        inner.add_argument("--code", type=Path, required=True)
-        inner.add_argument("--size", type=int)
-        inner.add_argument("--seed", type=int)
-        inner.add_argument("--expected")
-        inner.add_argument("--case", choices=CASES)
-        inner.add_argument("--phase", choices=("fresh", "restart"))
+    out.add_argument("command", choices=("steady", "_seed", "_control", "_run"), metavar="steady",
+                     help="cold, warm and restarted reads of an unchanging store")
+    out.add_argument("--base", help="revision to compare with (omit for a head-only check)")
+    out.add_argument("--head")
+    out.add_argument("--sizes", type=lambda text: [positive(n) for n in text.split(",")])
+    out.add_argument("--seed", type=int, default=322)
+    out.add_argument("--samples", type=positive, default=3)
+    out.add_argument("--out", type=Path)
+    out.add_argument("--code", type=Path, help=argparse.SUPPRESS)
+    out.add_argument("--size", type=int, help=argparse.SUPPRESS)
+    out.add_argument("--expected", help=argparse.SUPPRESS)
+    out.add_argument("--case", choices=CASES, help=argparse.SUPPRESS)
+    out.add_argument("--phase", choices=("fresh", "restart"), help=argparse.SUPPRESS)
     return out
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    args = parser().parse_args(argv)
+    options = parser()
+    args = options.parse_args(argv)
     if args.command != "steady":
         print(json.dumps(child(args)))
         return 0
+    if None in (args.head, args.sizes, args.out):
+        options.error("steady requires --head, --sizes and --out")
     try:
         report = steady(args)
     except SetupError as exc:
@@ -524,7 +524,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"bench_scope: {exc}", file=sys.stderr)
         return 1
     write_private(args.out, report)
-    print(json.dumps([{"size": s["size"], "parity": s["parity"], "summary": s["summary"]} for s in report["sizes"]]))
+    print(json.dumps([{"size": s["size"], "image_untouched": s["image_untouched"], "parity": s["parity"],
+                       "outcomes": dict(Counter(a["outcome"] for a in s["attempts"]))} for s in report["sizes"]]))
     return 0
 
 
