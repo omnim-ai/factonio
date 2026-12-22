@@ -388,7 +388,7 @@ class TestTargetIdentity(_Home):
 
     def test_a_snapshot_stale_for_a_new_head_never_lends_its_base(self):
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
-                                                                       "offset": 2}])
+                                                                       "offset": 1000}])
         lg._finish(lg._round(POLICY, head=OTHER)["sdk"], "pass", "sdk", head=OTHER)  # round of the new head on main
         memo.clear()
         review = self._agree("blocked", OTHER, None)  # snapshot still at SHA / main: the base is unknown
@@ -924,7 +924,7 @@ class TestRetryHistorySpecialist(_Home):
 
     def _retry(self) -> list[str]:
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
-                                                                       "offset": 2}])
+                                                                       "offset": 1000}])
         _snapshot(head=OTHER)
         lg._finish(lg._round(POLICY, head=OTHER)["sdk"], "pass", "sdk", head=OTHER)
         unit = self._unit()
@@ -953,7 +953,7 @@ class TestRetryHistorySpecialist(_Home):
         lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
         self._sign()
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
-                                                                       "offset": 2}])
+                                                                       "offset": 1000}])
         _snapshot(head=OTHER)
         bad = trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="bad",
                                  result="spawned", evidence={"pr_number": 21, "head_sha": OTHER,

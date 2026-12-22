@@ -583,6 +583,7 @@ class TestUnitRetries(unittest.TestCase):
         self.assertEqual(self._retries([a, b, c, late], runs), 0)
         self.assertEqual(self._retries([a, b, c, {**late, "parents": ["t_x", "b"]}], runs), 1)
         self.assertEqual(self._retries([a, b, c, {**late, "parents": ["c"]}], runs), 0)
+        self.assertEqual(self._retries([a, b, c, {**late, "parents": ["b", "c"]}], runs), 0)  # its newest parent
         self.assertEqual(self._retries([{**late, "created_at": 0}, a, b], runs), 0)  # before every Build
         tied = [{**t, "created_at": 1, "seq": n} for t, n in ((b, 3), (late, 2), (a, 1))]
         self.assertEqual(self._retries(tied, runs), 1)  # one second: the board's insertion order

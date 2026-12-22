@@ -21,17 +21,16 @@ from ..verification.retry_assessment import RETRY_LIMIT_DECISION
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
-_RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha")
+_RUN_FIELDS = ("started_at", "ended_at", "outcome", "metadata", "head_sha")
 
 
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
-    """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded, the
-    error of a crashed or reclaimed run and a crashed run's metadata) and
+    """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded and, as its
+    ``metadata``, only the verdict `summarize_unit_retries` reads) and
     its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
-    error = "CASE WHEN r.outcome IN ('crashed', 'reclaimed') THEN r.error END" \
-        if "error" in table_columns(conn, "task_runs") else "NULL"
-    rows = chunked_in_query(conn, f"SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, {error}, CASE WHEN "
-                            "r.outcome = 'crashed' THEN r.metadata END, CASE WHEN json_valid(r.metadata) THEN "
+    rows = chunked_in_query(conn, "SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, CASE WHEN "
+                            "json_valid(r.metadata) AND json_extract(r.metadata, '$.verdict') IS NOT NULL THEN "
+                            "json_object('verdict', json_extract(r.metadata, '$.verdict')) END, CASE WHEN json_valid(r.metadata) THEN "
                             "json_extract(r.metadata, '$.head_sha') END FROM tasks t LEFT JOIN task_runs r ON "
                             f"r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
                             "ORDER BY t.rowid, r.id", list(names))
@@ -40,8 +39,8 @@ def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str,
     for row in rows:
         seq[str(row[0])] = int(row[1])
         if row[2] is not None:
-            head = row[8].lower() if isinstance(row[8], str) and FULL_SHA_RE.fullmatch(row[8].lower()) else None
-            runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, (*row[3:8], head), strict=True)))
+            head = row[7].lower() if isinstance(row[7], str) and FULL_SHA_RE.fullmatch(row[7].lower()) else None
+            runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, (*row[3:7], head), strict=True)))
     return runs, seq
 
 

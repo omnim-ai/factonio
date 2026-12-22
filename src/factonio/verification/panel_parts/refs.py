@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Collection, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 
 # A Change target keeps its complete repository path (`owner/repo` or a GitLab `group/subgroup/.../repo`); a
@@ -107,16 +107,17 @@ def task_run_count(runs_by_task: Mapping[Any, Any], task_id: Any) -> int:
     return len(runs) if isinstance(runs, (list, tuple)) else 0
 
 
-def rejected_builds(cards: Sequence[Mapping[str, Any]], build_ids: Collection[str]) -> set[Optional[str]]:
-    """The Builds that ``cards`` (Builds and rejecting Verify Cards, oldest first) reject: each Verify Card's parent
-    Build, else the newest Build before it (``None``: it precedes every Build)."""
+def rejected_builds(cards: Sequence[Mapping[str, Any]], build_ids: Sequence[str]) -> set[Optional[str]]:
+    """The Builds that ``cards`` (Builds and rejecting Verify Cards, oldest first) reject: each Verify Card's newest
+    parent Build (`rounds.unit_rounds`), else the newest Build before it (``None``: it precedes every Build)."""
     out: set[Optional[str]] = set()
     newest: Optional[str] = None
     for card in cards:
         if str(card["id"]) in build_ids:
             newest = str(card["id"])
         else:
-            out.add(next((str(p) for p in card.get("parents") or () if str(p) in build_ids), newest))
+            parents = {str(p) for p in card.get("parents") or ()}
+            out.add(next((b for b in reversed(build_ids) if b in parents), newest))
     return out
 
 

@@ -468,20 +468,20 @@ class TestWireSchemas(unittest.TestCase):
 
 
 class TestThinReads(unittest.TestCase):
-    def test_runs_carry_outcome_and_budget_evidence_only_where_a_rule_reads_it(self):
+    def test_runs_carry_only_their_outcome_and_recorded_verdict(self):
         conn = sqlite3.connect(":memory:")
         conn.executescript("CREATE TABLE tasks (id TEXT, tenant TEXT); CREATE TABLE task_runs (id INTEGER PRIMARY KEY, "
                            "task_id TEXT, started_at INTEGER, ended_at INTEGER, outcome TEXT, metadata TEXT, error TEXT);"
                            "INSERT INTO tasks VALUES ('t_1', 'ws-a'), ('t_2', 'ws-b');")
-        rows = [("t_1", 1, 2, "crashed", '{"exit_kind": "x"}', "boom"), ("t_1", 3, 4, "completed", '{"big": 1}', "e"),
+        rows = [("t_1", 1, 2, "crashed", '{"exit_kind": "x"}', "boom"), ("t_1", 3, 4, "completed", '{"big": 1, "verdict": "reject"}', "e"),
                 ("t_1", 5, 6, "reclaimed", None, MANUAL_RECLAIM), ("t_2", 1, 2, "completed", None, None)]
         conn.executemany("INSERT INTO task_runs (task_id, started_at, ended_at, outcome, metadata, error) "
                          "VALUES (?, ?, ?, ?, ?, ?)", rows)
         got, seq = load_runs(conn, ["ws-a"])
         self.assertEqual((list(got), seq), (["t_1"], {"t_1": 1}))
-        self.assertEqual([(r["outcome"], r["error"], r["metadata"]) for r in got["t_1"]],
-                         [("crashed", "boom", '{"exit_kind": "x"}'), ("completed", None, None),
-                          ("reclaimed", MANUAL_RECLAIM, None)])
+        self.assertEqual([(r["outcome"], r["metadata"]) for r in got["t_1"]],
+                         [("crashed", None), ("completed", '{"verdict":"reject"}'), ("reclaimed", None)])
+        self.assertNotIn("error", got["t_1"][0])
 
     def test_receipt_history_needs_a_lent_connection_and_tolerates_a_store_without_decisions(self):
         keep = lambda *_: True  # noqa: E731
