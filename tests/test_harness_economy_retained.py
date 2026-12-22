@@ -805,7 +805,7 @@ class TestNamesOfNothing(Refusing):
                 self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), (path, value))
                 self.assertTrue(any(gap["code"].startswith(code) for gap in found["gaps"]), (path, value))
                 self.assertEqual(evaluate_economy(example(change=put(path, value))), found)
-        self.assertEqual(report(change=put("repository", "<unknown>"))["comparison"]["repository"], "[withheld]")
+        self.assertEqual([report(change=put("repository", name))["comparison"]["repository"] for name in ("<unknown>", "o/p")], ["[withheld]", "o/p"])
         for real in ("none-such", "unknown-os", "n", "null_check", "a\u0301"):
             self.assertEqual(deltas(report(change=put(ATTEMPT + "receipt_id", real))), ALL_VALID, real)
 
@@ -1020,7 +1020,7 @@ class TestEveryBound(Refusing):
                                     ({"end_ms": 1}, {"start_ms": 1000}, {}), ({"start_ms": 1500}, {"end_ms": 1000}, {}), ({"start_ms": 1500, "end_ms": 1000}, {}, {}),
                                     ({"start_ms": 100}, over, {"start_ms": 500})):
             self.refused(pointed(told, kept, **wrapper), "relisted_conflict", "retry")
-        for told, kept, wrapper in (({"end_ms": 2000}, begun, {}), ({"end_ms": 1500}, begun, {"completed_ms": 1500}), ({"start_ms": 0}, over, {}), ({}, begun, {})):
+        for told, kept, wrapper in (({"end_ms": 2000}, begun, {}), ({"end_ms": 0}, begun, {}), ({"end_ms": 1500}, begun, {"completed_ms": 1500}), ({"start_ms": 0}, over, {}), ({}, begun, {})):
             found, plain = report("retry", pointed(told, kept, **wrapper)), report("retry", both(pointed({}, kept, **wrapper), lambda d: attempts(d)[2]["jobs"].pop()))
             self.assertEqual(standing(found), standing(plain), (told, kept))
             self.assertEqual((found["protection"], found["attempts"][1]["runner_ms"]), ("intact", None))
