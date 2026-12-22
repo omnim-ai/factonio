@@ -108,7 +108,7 @@ def allocate(attempts: Sequence[Attempt], names: Names) -> Allocation:
     """Every allocation of this Change's attempts, each once, in the round that ran it. Work of another Change is not
     here."""
     mine = [a for a in attempts if not a.foreign]
-    works = {job.execution: Work(job.execution, a, job, job_label(a, job, names), job.runner, job.span if job.allocated and not job.bad_time else None,
+    works = {job.execution: Work(job.execution, a, job, job_label(a, job, names), job.runner, job.span if job.allocated and not (job.bad_time or job.hook) else None,
                                  None if a.runner is None else _session_key(a), job.status in _FREE and not job.signalled) for a in mine for job in a.own}
     loose = frozenset(key for key, work in works.items() if work.parent is not None and _cover_of(work, works, works.keys()) is None)
     works.update({work.key: work for work in map(_session, mine) if work is not None})
@@ -373,10 +373,11 @@ def _work_name(work: Work) -> str:
     return canonical([work.owner.source.run or [work.owner.order], None if work.job is None else [work.job.identity[1:]]])
 
 
-def unowed_work(plan: Plan, allocation: Allocation, owed: frozenset[str]) -> frozenset[str]:
-    """The names of the jobs ``plan`` measures beside the ``owed`` ones: what they are must match on both sides."""
-    beside = (allocation.works[key] for key in plan.works - owed)
-    return frozenset(canonical([work.owner.scope, work.owner.values.get("workflow"), work.owner.trigger, work.job.identity[1:]]) for work in beside if work.job is not None)
+def executed_work(plan: Plan, allocation: Allocation) -> frozenset[str]:
+    """What the jobs ``plan`` measures are, owed or not: it must match on both sides, also where the policy leaves the
+    workflow or event of a check open."""
+    works = (allocation.works[key] for key in plan.works)
+    return frozenset(canonical([work.owner.scope, work.owner.values.get("workflow"), work.owner.trigger, work.job.identity[1:]]) for work in works if work.job is not None)
 
 
 def _rest_of_plan(core: Sequence[Work], works: Sequence[Work]) -> frozenset[str]:

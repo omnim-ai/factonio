@@ -66,7 +66,7 @@ class Attempt:
     reasons: tuple[str, ...]
     attributed: bool  # it is known to be this Change's work, on a known head, that no other record counts
     partial: bool  # some of its job records are unreadable
-    worked: bool  # it reports a positive execution time of its own
+    worked: bool  # it or its receipt reports a positive execution time, or its receipt a start or an end
     notes: tuple[str, ...] = ()
     references: int = 1
     explained: bool = False  # a job of its run that no later one had replaced by then failed
@@ -128,11 +128,15 @@ class Attempt:
         return any(job.executed for job in self.own)
 
     @property
+    def signalled(self) -> bool:
+        """Does anything it reports of itself, not of its jobs, show that it ran, whatever it says?"""
+        return self.worked or self.bad_time or self.completed.bad or any((*self.bounds, self.completed_at))
+
+    @property
     def went_ahead(self) -> bool:
         """Did it start work or report a result, without being cancelled? What it then leaves open is no interruption."""
         idle = self.stated[0] in _NOT_EXECUTED or self.stated == ("unknown", None)
-        return self.stated[0] != "cancelled" and not (idle and not (self.worked or any((*self.bounds, self.completed_at)) or any(
-            job.signalled for job in self.own)))
+        return self.stated[0] != "cancelled" and not (idle and not (self.signalled or any(job.signalled for job in self.own)))
 
 
 def _elsewhere(why: str) -> bool:
@@ -143,7 +147,8 @@ def doubt(attempt: Attempt) -> Optional[str]:
     """Why the attempt's own result cannot be relied on although it is bound, or ``None``."""
     if attempt.stated[1] in UNSETTLED:
         return attempt.stated[1]
-    if attempt.stated[0] in _NOT_EXECUTED and attempt.ran or any(job.status == "not_run" and job.signalled for job in attempt.own):
+    idle = attempt.stated[0] in _NOT_EXECUTED and attempt.ran or attempt.stated[0] == "not_run" and attempt.signalled
+    if idle or any(job.status == "not_run" and job.signalled for job in attempt.own):
         return "execution_conflict"
     if attempt.status == "failed" and not attempt.explained:
         return "unattributed_failure"
@@ -393,13 +398,14 @@ def _excluded(result: Finding, found: Sequence[Finding]) -> bool:
 
 def _lost(attempt: Attempt) -> bool:
     """Did the attempt run without a record of what its jobs did? A cancelled one was interrupted, and one that says it
-    never ran, with nothing of its own to contradict that, left nothing out. A job that is only named or only listed
-    again is no such record. A failure or dispute that no job of an attempt without credit explains is lost work too."""
+    never ran, with nothing of its own to contradict that, left nothing out. A job that is only named, only listed again,
+    interrupted or never run is no such record, whatever times it states. A failure or dispute that no job of an attempt
+    without credit explains is lost work too."""
     if attempt.partial or attempt.mixed:
         return True
-    if any(job.reason != "result_not_reported" or job.signalled for job in attempt.own):
+    if any(job.status in ("passed", "failed") for job in attempt.own):
         return not attempt.credited and doubt(attempt) is not None
-    return attempt.went_ahead
+    return attempt.went_ahead and attempt.status != "cancelled"
 
 
 def _unread(ob: Obligation, attempts: Iterable[Attempt], after: int) -> Optional[Finding]:

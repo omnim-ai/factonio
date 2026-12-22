@@ -940,11 +940,11 @@ class TestContradictions(Refusing):
             return change
         good: Doc = {"repo": "example/project", "pr_number": 42, "target_mode": "pr", "status": "pass", "ok": True,
                      "mechanical_checks": {"status": "pass", "ok": True, "doctor_ok": True}}
-        for fields in ({}, good, {"target_mode": "local", "pr_number": None}):
+        for fields in ({}, good):
             self.assertEqual(report(change=receipt(**fields))["protection"], "intact", fields)
         for fields, code in (
             ({"pr_number": 700}, "other_change"), ({"repo": "example/other"}, "other_change"),
-            ({"pr_number": None}, "receipt_target_unverified"), ({"target_mode": "x"}, "receipt_target_unverified"),
+            ({"pr_number": None}, "receipt_target_unverified"), ({"target_mode": "local", "pr_number": None}, "receipt_target_unverified"), ({"target_mode": "x"}, "receipt_target_unverified"),
             ({"status": "fail", "ok": False}, "unattributed_failure"), ({"ok": False}, "conflicting_evidence"),
             ({"status": "pending", "ok": None, "mechanical_checks": None}, "result_unrecognized"),
             ({"mechanical_checks": {"doctor_ok": False}}, "conflicting_evidence"),

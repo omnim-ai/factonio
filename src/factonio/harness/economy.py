@@ -15,11 +15,11 @@ from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
 from ..foundation.validators import full_sha_or_none
 from .economy_parts.accounting import (
-    METRICS, UNAVAILABLE, VIEWS, Allocation, Cost, Plan, allocate, attempt_costs, compare, delivery, job_label, limit_row,
-    observed_scopes, public_contributors, public_receipt, public_waits, recurring, representative, retry_delays, unowed_work,
+    METRICS, UNAVAILABLE, VIEWS, Allocation, Cost, Plan, allocate, attempt_costs, compare, delivery, executed_work, job_label,
+    limit_row, observed_scopes, public_contributors, public_receipt, public_waits, recurring, representative, retry_delays,
 )
 from .economy_parts.evidence import SURE, UNPLACED, Attempt, Finding, answers, doubt, excusable, judge, reported_by
-from .economy_parts.intake import dimension
+from .economy_parts.intake import dimension, input_faults, side_faults
 from .economy_parts.reconcile import disordered, read_side, settle
 from .economy_parts.records import (
     INPUT_KEYS, LEVELS, SCHEMA_VERSION, SCOPES, SIDES, WITHHELD, EconomyInputError as EconomyInputError, Job, Names,
@@ -68,8 +68,8 @@ _TEXT = {
     "result_unrecognized": "its outcome was supplied but is not understood",
     "execution_conflict": "it is reported as not executed although its jobs ran",
     "trigger_unverified": "the run does not say which event triggered it, so it cannot answer for this one",
-    "trigger_conflict": "the rounds of this one run claim different triggers",
-    "workflow_conflict": "the rounds of this one run claim different workflows",
+    "trigger_conflict": "records of this one side or run claim different triggers",
+    "workflow_conflict": "records of this one side or run claim different workflows",
     "obligation_repeated": "another obligation can be answered by the same execution, which cannot prove both",
     "relisted_conflict": "attempts of one run state different facts about this one job",
     "partial_rerun": "its last clean run lists again work of an earlier attempt, so no feedback time covers the whole plan",
@@ -106,8 +106,13 @@ _TEXT = {
     "other_change": "it belongs to another Repository or Change and is ignored",
     "shared_execution": "both sides claim this execution, so it is evidence for neither",
     "repeated_reference": "several records reference this one execution; it counts once",
-    "scope_conflict": "the rounds of this one run claim different scopes",
+    "scope_conflict": "records of this one side or run claim different scopes",
     "invalid_measurement": "a supplied time is not usable",
+    "repository_conflict": "it is stated to be more than one Repository",
+    "change_conflict": "it is stated to be more than one Change",
+    "branch_conflict": "it is stated to be more than one branch",
+    "head_sha_conflict": "it is stated to have more than one head",
+    "base_sha_conflict": "it is stated to have more than one base",
     "baseline_missing": "no baseline was supplied",
     "baseline_not_base": "the baseline did not test the proposal's effective base",
     "baseline_protection_failed": "the baseline did not pass its owed checks",
@@ -136,6 +141,7 @@ class _Side(NamedTuple):
     allocation: Allocation
     plan: Optional[Plan]  # the works that stand for one complete run of the owed plan
     adverse: Mapping[str, Sequence[Adverse]]  # by attempt (its ``order``), what it answered owed checks with that is no pass
+    faults: Sequence[str]  # what is unusable in the context the side itself states
 
 
 class _Policy(NamedTuple):
@@ -145,7 +151,7 @@ class _Policy(NamedTuple):
     rules: Sequence[Any]
     limits: Sequence[Any]
     changes: Sequence[dict[str, Any]]
-    problems: Sequence[str]
+    problems: Sequence[str]  # why it, or the subject it is applied to, settles nothing
     head_problems: Sequence[str]
     private: Private  # every branch the input names
 
@@ -271,7 +277,7 @@ def _branches(subject: Mapping[str, str], document: Mapping[str, Any]) -> Privat
     return Private(name for name in named if name is not None and not is_placeholder(name) and not _NUMBER_RE.fullmatch(name))
 
 
-def _read_policy(raw: Mapping[str, Any], proposed: Mapping[str, Any], private: Private) -> _Policy:
+def _read_policy(raw: Mapping[str, Any], proposed: Mapping[str, Any], private: Private, unusable: Sequence[str]) -> _Policy:
     listed = raw["obligations"]
     prior = usable_rows(listed)
     declared = proposed.get("inventory")
@@ -288,7 +294,7 @@ def _read_policy(raw: Mapping[str, Any], proposed: Mapping[str, Any], private: P
               (raw.get("fingerprint") not in (None, fingerprint), "policy_fingerprint_changed"),
               (any("trigger" in row and usable(text_claim(row["trigger"])) is None for row in (*prior.values(), *head.values())), "unresolved_trigger"))
     return _Policy(version, fingerprint, obligations, raw["rules"], raw.get("limits") or [], changes,
-                   [code for bad, code in checks if bad],
+                   [*unusable, *(code for bad, code in checks if bad)],
                    ["head_inventory_unreadable"] if declared is not None and len(head) != len(declared) else [], private)
 
 
@@ -368,7 +374,7 @@ def _read_sides(raw: Mapping[str, Mapping[str, Any]], subject: Mapping[str, str]
         attempts = settle(read[name], read.get(next(s for s in SIDES if s != name), []))
         findings = _judge_side(policy, side, attempts, base, name == "proposed")
         found = _Side(side, attempts, unreadable[name], findings, allocate(attempts, names), None,
-                      {a.order: _adverse(policy, name, findings, a) for a in attempts})
+                      {a.order: _adverse(policy, name, findings, a) for a in attempts}, side_faults(side, subject))
         owed = [ob for ob in policy.obligations if ob.change is None and _work(ob, found)]
         out[name] = found._replace(plan=representative(owed, findings, attempts, found.allocation))
     return out
@@ -386,25 +392,25 @@ def _doubts(side: _Side, relied_on: Iterable[Obligation]) -> list[str]:
     later attempt settles what it did not run itself."""
     found = [(ob, side.findings[ob.raw_id]) for ob in relied_on]
     after = [a for a in side.attempts if a.credited and any(
-        ob.scope == a.scope and f.work and f.ran < a.place and ob.trigger in (None, a.trigger) for ob, f in found)]
+        ob.scope == a.scope and f.work and f.ran < a.place and (a.trigger is None or ob.trigger in (None, a.trigger)) for ob, f in found)]
     return [why for why in (*map(doubt, _latest(side.attempts)), *(f.doubt for _, f in found), *map(doubt, after)) if why is not None]
 
 
 def _unsound(side: _Side) -> bool:
-    """Does any attempt fail the evidence contract itself? No other attempt makes up for that."""
-    return any(a.unsound for a in side.attempts)
+    """Does the side or any attempt fail the evidence contract itself? No other attempt makes up for that."""
+    return bool(side.faults) or any(a.unsound for a in side.attempts)
 
 
 def _protection(policy: _Policy, side: _Side, added: bool) -> str:
-    """Nothing is concluded from unsound evidence. Else failed work stays failed; anything owed and not shown is
-    insufficient; an empty plan proves nothing."""
-    if _unsound(side):
+    """Nothing is concluded from unsound evidence or by an unusable policy. Else failed work stays failed; anything owed
+    and not shown is insufficient; an empty plan proves nothing."""
+    if _unsound(side) or policy.problems:
         return "insufficient_evidence"
     found = [ob for ob in policy.obligations if ob.owed and (added or ob.change is None)]
     owed = [side.findings[ob.raw_id].status for ob in found]
     if "failed" in owed:
         return "failed"
-    open_ends = policy.problems or (added and policy.head_problems) or _doubts(side, found)
+    open_ends = (added and policy.head_problems) or _doubts(side, found)
     if open_ends or "passed" not in owed or not set(owed) <= _SETTLED:
         return "insufficient_evidence"
     return "intact"
@@ -428,15 +434,13 @@ def _work_changed(policy: _Policy, before: _Side, after: _Side, view: str) -> bo
         measured = view == "delivery" or side.plan is not None and found.work <= side.plan.works
         return measured and found.status in ("passed", "failed")
 
-    if view == "recurring" and _beside(policy, before) != _beside(policy, after):
+    if view == "recurring" and _executed(before) != _executed(after):
         return True
     return any(ran(before, ob) != ran(after, ob) for ob in prior if not ob.owed)
 
 
-def _beside(policy: _Policy, side: _Side) -> frozenset[str]:
-    """The jobs measured with the owed plan that it does not ask for."""
-    owed = [side.findings[ob.raw_id].work for ob in policy.obligations if ob.change is None and _work(ob, side)]
-    return frozenset() if side.plan is None else unowed_work(side.plan, side.allocation, frozenset().union(*owed))
+def _executed(side: _Side) -> frozenset[str]:
+    return frozenset() if side.plan is None else executed_work(side.plan, side.allocation)
 
 
 def _drift(policy: _Policy, sides: Mapping[str, _Side], view: str) -> list[str]:
@@ -603,6 +607,7 @@ def _notes(side: _Side, attempt: Attempt) -> list[str]:
 
 
 def _attempt_gaps(policy: _Policy, name: str, side: _Side) -> Iterable[dict[str, Any]]:
+    yield from (_gap(code, name) for code in side.faults)
     for attempt in side.attempts:
         yield from (_gap(code, name, attempt=attempt.number, scope=attempt.scope) for code in _notes(side, attempt))
         for ob, *others in side.adverse[attempt.order] if attempt.status == "passed" else []:
@@ -675,11 +680,11 @@ def _attempt_rows(policy: _Policy, name: str, side: _Side, names: Names) -> list
 
 def _unexplained(policy: _Policy, side: _Side, scope: str) -> bool:
     """Is the last result of some job of ``scope`` a failure that the policy does not call optional? A green parent does
-    not hide it, and only a completed rerun of that job settles it."""
+    not hide it, nor does a pass of the same round, and only a completed rerun of that job settles it."""
     last: dict[str, tuple[Attempt, Job]] = {}
-    for a in side.attempts:
-        if a.credited and a.scope == scope:
-            last.update({canonical([a.values.get("workflow"), a.trigger, job.identity[1:]]): (a, job) for job in a.own if job.executed})
+    done = [(a, job) for a in side.attempts if a.credited and a.scope == scope for job in a.own if job.status in ("passed", "failed")]
+    for a, job in sorted(done, key=lambda row: (row[0].place, row[1].status == "failed")):
+        last[canonical([a.values.get("workflow"), a.trigger, job.identity[1:]])] = (a, job)
     return any(job.status == "failed" and not any(ob.required is False and answers(ob, a, job) == SURE for ob in policy.obligations) for a, job in last.values())
 
 
@@ -780,7 +785,7 @@ def _comparison(subject: Mapping[str, str], doc: Mapping[str, Any], sides: Mappi
     return {
         "frozen": True, "provenance": kind if kind in ("observed", "synthetic") else "unstated",
         "repository": subject["repository"] if public_name(subject["repository"].replace("/", ".")) and subject["repository"] not in policy.private else WITHHELD,
-        "change": opaque("branch", subject["branch"]) if "branch" in subject else subject["change"], "workstream": shown_name(doc.get("workstream"), policy.private), "unit": shown_name(doc.get("unit"), policy.private),
+        "change": WITHHELD if any(code.startswith("change_") for code in input_faults(doc, subject)) else opaque("branch", subject["branch"]) if "branch" in subject else subject["change"], "workstream": shown_name(doc.get("workstream"), policy.private), "unit": shown_name(doc.get("unit"), policy.private),
         "head_sha": dimension(proposed, "head_sha", None), "base_sha": dimension(proposed, "base_sha", None),
         "policy_version": shown_name(policy.version, policy.private), "policy_fingerprint": policy.fingerprint,
         "runner_profiles": {scope: shown_name(text_or_none(profiles.get(scope)), policy.private) for scope in SCOPES
@@ -806,7 +811,7 @@ def _stated_coverage(side: Mapping[str, Any]) -> dict[str, str]:
 def evaluate_economy(document: Any) -> dict[str, Any]:
     """The v1 report of one frozen v1 input; `EconomyInputError` when the envelope itself is not usable."""
     doc, subject, raw = _envelope(document)
-    policy = _read_policy(doc["policy"], raw["proposed"], _branches(subject, doc))
+    policy = _read_policy(doc["policy"], raw["proposed"], _branches(subject, doc), input_faults(doc, subject))
     sides = _read_sides(raw, subject, policy)
     protection = _protection(policy, sides["proposed"], True)
     before = _protection(policy, sides["baseline"], False) if "baseline" in sides else "intact"

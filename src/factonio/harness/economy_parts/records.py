@@ -324,6 +324,7 @@ class Job:
     ends: frozenset[Instant]
     faults: frozenset[Fault]
     worked: bool = False  # it reports a positive execution time, which shows that it ran but not when
+    hook: bool = False  # it is a hook of a receipt, whose times are no measure of a runner
     rumours: frozenset[Fault] = frozenset()  # adverse results that only a reference to it states: open, not proven
     notes: tuple[str, ...] = ()
     execution: str = ""  # the physical job, by its run, original round and id
@@ -332,8 +333,8 @@ class Job:
 
     @property
     def signalled(self) -> bool:
-        """Does anything it reports show that it ran, whatever it says?"""
-        return self.worked or bool(self.starts or self.ends or self.cases) or self.bad_time
+        """Does anything it reports show that it ran, whatever it says? A case report that cannot be read may."""
+        return self.worked or bool(self.starts or self.ends or self.cases) or self.bad_time or self.case_reason == "case_evidence_invalid"
 
     @property
     def executed(self) -> bool:
@@ -430,28 +431,29 @@ def positive_time(raw: Mapping[str, Any]) -> bool:
     return any(bool(milliseconds(raw.get(key))) for key in ("execution_ms", "duration_s"))
 
 
-def read_job(raw: Mapping[str, Any], workflow: Optional[str] = None) -> Job:
+def read_job(raw: Mapping[str, Any], workflow: Optional[str] = None, hook: bool = False) -> Job:
     """One job record as stated, of an attempt of ``workflow``: `reconcile` settles it with every other record of it."""
     status, reason = status_of(raw)
     (start, end), (starts, ends) = ends_of(raw), bounds_of(raw)
     cases, case_reason = _read_cases(raw)
-    identity = (workflow or claim_of(raw, "workflow"), *(claim(raw.get(key)) for key in ("name", "shard", "target")))
-    named = [claim(raw.get(key)) for key in ("id", "parent", "runner_id")]
+    identity = (workflow or claim_of(raw, "workflow"), claim(raw.get("name")), claim_of(raw, "shard"), claim_of(raw, "target"))
+    named = [claim_of(raw, "id"), claim(raw.get("parent")), claim(raw.get("runner_id"))]
     uid, parent, runner = map(usable, named)
     quarantined, unreadable = _quarantined(raw)
     detail = _detail(raw, start)
     checks = ((unreadable, "quarantine_unreadable"), (None in detail.values(), "detail_unreadable"))
     return Job(identity, uid, parent, runner, status, reason, start, end,
                not {INVALID, UNKNOWN} & {*named}, cases, quarantined, case_reason, detail,
-               frozenset([identity]), starts, ends, _faults(status, cases, quarantined), positive_time(raw),
+               frozenset([identity]), starts, ends, _faults(status, cases, quarantined), positive_time(raw), hook,
                notes=tuple(note for found, note in checks if found))
 
 
 RECEIPT_ROWS: tuple[str, ...] = ("required_hooks", "hook_results", "optional_hook_results")
-# What a hook row may state besides its name: every outcome field, its binding context and its explanatory times.
+# What a hook row may state besides its name: every outcome field, its binding context, its explanatory times and every
+# other sign that it ran.
 _HOOK_FACTS = (*_OUTCOME_READERS, "head_sha", "base_sha", "journey_base_sha", "policy_version", "runner_profile", "inputs",
                "workflow", "trigger", "repository", "repo", "change", "pr_number", "branch", "duration_s", "resource_wait_s",
-               "host", "batch")
+               "host", "batch", "execution_ms", "start_ms", "end_ms", "started_at", "completed_at", "junit_xml", "quarantined_cases")
 
 
 def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:

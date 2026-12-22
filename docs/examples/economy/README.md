@@ -38,11 +38,13 @@ fingerprint differences are left as they are, so it reports gaps instead of a co
    - **Several attempts on a side, or a job listed by more than one:** every attempt and every job, cancelled and not-run
      ones too, needs an integer `run_id` (1 to 9223372036854775807) and `run_attempt` (1 to 999999999). Nothing missing is
      worked out from order, times or other records. See [retry.json](retry.json).
-   - **One attempt, or one local receipt of hooks beside one CI run:** no run pair is needed. A label such as `run-100`
-     will do there, and only there.
-   - Leave out what you do not record. A context or run field, or an obligation's `trigger`, that is `null`, `unknown` or
-     malformed is refused, never replaced by another value. Only in a receipt may `base_sha` be `null` (none was measured)
-     and the name its target does not use (`pr_number` for a local branch, `branch` for a pull request).
+   - **One first attempt, or one local receipt of hooks beside one first CI run:** no run pair is needed. A label such as
+     `run-100` will do there, and only there. An `attempt` or `run_attempt` above 1 is a retry and needs the pair, even alone.
+   - Leave out what you do not record. A context or run field, a `receipt_id`, a job's `id`, `shard` or `target`, or an
+     obligation's `trigger`, that is `null`, `unknown` or malformed is refused, never replaced by another value. The same
+     holds for the context a side or the input itself states, which must also agree with the selected Change. Only in a
+     receipt may `base_sha` be `null` (none was measured) and the name its target does not use (`pr_number` for the selected
+     local branch, `branch` for a pull request). `pr_number` is always a positive integer.
 
    An attempt that fails one of these checks is reported with its reasons, and that report compares nothing: protection is
    `insufficient_evidence` and every `delta` is `null`, whatever ran later. Correct the record; do not drop it.
@@ -63,8 +65,8 @@ Where results come from:
   with a `flakyFailure`, `rerunFailure` or similar child is not a clean pass. Nor is any clean row in a suite whose
   `failures`, `errors`, `skipped` or `disabled` totals say more than its rows show.
 - **Mechanical Verification receipts.** Put the receipt in the attempt's `receipt`. It is always `handoff` evidence, and
-  its own Repository, Change, base and result count: for a `change` that is a branch name, a `local` receipt must name
-  that `branch`. Hook durations explain time
+  its own Repository, Change, base and result count: a `local` receipt must name the `branch` that is the `change`, and
+  without a `pr_number` proves nothing for a numbered one. Hook times explain, and show that a hook ran,
   without measuring a runner. If one runner held the whole session, give the attempt a `runner_id` with `start_ms` and
   `end_ms`.
 - **Commands.** Give a job an `exit_code`, with times if you have them.
@@ -87,11 +89,12 @@ crossing it changes nothing else.
   (`<id>:added2` if that id is taken). A prior exclusion covers it only for the same job, stage and trigger.
   The same job at a new stage stays `unknown` there: no record says which stage a run was for. For the same reason one
   job cannot pass two obligations of different stages.
-- A retry that started or ended without job results of its own leaves its checks `unknown`, unless it was cancelled. Jobs
-  it only names or lists again are no such results.
+- A retry that started or ended without a passed or failed job of its own leaves its checks `unknown`, unless it was
+  cancelled. Jobs it only names, lists again, stopped or never ran are no such results.
 - `history` counts the attempts supplied; `retries` also counts those the numbering shows are missing. Without the first
   one, `first_outcome` is `unknown`. `retry_delay_ms` runs from the end of one round to the first trigger of the next.
-- `recurring` is the last clean run of the whole owed plan, measured on the very jobs `protection` rests on. `delivery` is
+- `recurring` is the last clean run of the whole owed plan, measured on the very jobs `protection` rests on. It compares only
+  the same jobs of the same `workflow` and `trigger`, even where no obligation names those. `delivery` is
   every observed attempt, reruns included, and equals the sum of the attempts' `runner_ms` when all of it is known.
 - A job with `reused_from` was only listed again: its time is charged to that earlier attempt.
   Runs that share a scope and `attempt` number are one round, timed from its first trigger to its last result.

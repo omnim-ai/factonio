@@ -175,7 +175,7 @@ class TestRetainedCopies(Refusing):
             {**copy.deepcopy(attempts(d)[0]["jobs"][0]), "run_attempt": 1, **fields}))
         self.assertEqual(report(change=told())["protection"], "intact")
         for fields in ({"head_sha": OTHER}, {"change": 7}, {"base_sha": OTHER}, {"trigger": "push"}, {"inputs": {"plan": "other"}}):
-            self.refused(told(**fields), "mixed_executions")
+            self.refused(told(**fields), "relisted_conflict")
         for fields in ({"outcome": "failed"}, {"start_ms": 1}, {"end_ms": 5000}, {"name": "other"}, {"shard": "2"}, {"junit_xml": suite(("A", "failed"), ("B", "passed"))},
                        {"quarantined_cases": [True]}):
             self.refused(told(**fields), "relisted_conflict")
@@ -183,7 +183,7 @@ class TestRetainedCopies(Refusing):
         self.refused(greener("failed"), "relisted_conflict")
         self.assertNotIn("relisted_conflict", codes(self.refused(greener(None))))  # it contradicts nothing, and supplies nothing
         dated = lambda head: both(put(ATTEMPT + "workflow", "ci"), told(workflow=head))
-        self.refused(dated("other.yml"), "mixed_executions")
+        self.refused(dated("other.yml"), "relisted_conflict")
         self.assertEqual(report(change=dated("ci"))["protection"], "intact")
 
 
@@ -555,10 +555,10 @@ class TestPrivateBranches(Refusing):
                 first.update(receipt_id=receipt, receipt={"status": "pass", "target_mode": "local", "branch": "customer-rollout",
                                                           "hook_results": [{"name": "check", "ok": True}]})
             return apply
-        for change in ("customer-rollout", 42):
+        for change, protection in (("customer-rollout", "intact"), (42, "insufficient_evidence")):
             for receipt, shown in (("customer-rollout", "receipt#1"), ("run-customer-rollout-2", "receipt#1"), ("mv-17", "mv-17")):
                 found = report("command-only", local(receipt, change))
-                self.assertEqual((found["protection"], found["attempts"][-1]["receipt"]), ("intact", shown))
+                self.assertEqual((found["protection"], found["attempts"][-1]["receipt"]), (protection, shown))
                 self.assertNotIn("customer-rollout", json.dumps(found))
         named = both(*(put(path, "customer-rollout") for path in ("change", "workstream", "unit", "policy.version", "policy.obligations.1.id",
                                                                   "baseline.policy_version", "proposed.policy_version", "proposed.runner_profile",
@@ -566,6 +566,205 @@ class TestPrivateBranches(Refusing):
         found = report(change=named)
         self.assertEqual(deltas(found), [2000, -3000, 2000, -3000])
         self.assertNotIn("customer-rollout", json.dumps(found))
+
+
+class TestClaimsOfTheWhole(Refusing):
+    """The input, its sides and every identity in it are held to one rule: what is stated must be usable and agree."""
+
+    def test_an_input_selects_one_usable_change(self) -> None:
+        for path, value, code in (("change", "unknown", "change_unverified"), ("change", "0", "change_invalid"), ("change", "-7", "change_invalid"), ("repo", None, "repository_unverified"),
+                                  ("repo", "elsewhere/project", "repository_conflict"), ("pr_number", 7, "change_conflict"), ("pr_number", None, "change_unverified"),
+                                  ("pr_number", 0, "change_invalid"), ("pr_number", "42", "change_invalid")):
+            found = report(change=put(path, value))
+            self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), (path, value))
+            self.assertIn(code, codes(found, None))
+            self.assertEqual(found["comparison"]["change"], "[withheld]" if code.startswith("change_") else "42")
+        for usable in (put("change", "topic"), put("change", "42"), both(put("repo", "example/project"), put("pr_number", 42))):
+            self.assertEqual(deltas(report(change=usable)), ALL_VALID)
+
+    def test_a_side_states_the_context_its_attempts_refer_to(self) -> None:
+        odd = (("repository", "elsewhere/project", None, "repository"), ("repo", "elsewhere/project", None, "repository"), ("change", 99, None, "change"), ("pr_number", 43, None, "change"),
+               ("trigger", "push", None, "trigger"), ("workflow", 7, None, "workflow"), ("scope", "push", "odd", "scope"), ("journey_base_sha", OTHER, None, "base_sha"),
+               ("base_sha", None, None, "base_sha"), ("head_sha", None, None, "head_sha"))
+        for side, (field, *values, name) in itertools.product(("baseline", "proposed"), odd):
+            for value in values:
+                found = report(change=put(f"{side}.{field}", value))
+                self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), (side, field, value))
+                self.assertTrue(any(code.startswith(name) for code in codes(found, side)), (side, field, value))
+        agreed = both(*(put(f"{side}.{field}", value) for side in ("baseline", "proposed") for field, value in (
+            ("repo", "example/project"), ("pr_number", 42), ("trigger", "pull_request"), ("workflow", "ci"), ("scope", "pr"))))
+        self.assertEqual(deltas(report(change=agreed)), ALL_VALID)
+        self.assertEqual(deltas(report(change=both(agreed, put("proposed.workflow", "qa")))), [None, None, 2000, -3000])  # what an attempt leaves out is that of its side
+
+    def test_an_identity_that_is_not_known_is_none_left_out(self) -> None:
+        numbers = run_of({"tests": (100, 0, 2000, BAD), "lint": (101, 0, 2000, OK)}, {"tests": (200, 2000, 4000, OK)}, listed={1: ("lint@1",)})
+        for at, job, field, value in itertools.product((0, 1), (0, 1), ("id", "shard", "target"), (None, "unknown", "")):
+            self.refused(both(numbers, put(f"proposed.attempts.{at}.jobs.{job}.{field}", value)), "job_identity_invalid")
+        for value in (None, "unknown", ""):
+            self.refused(put(ATTEMPT + "receipt_id", value), "execution_invalid")
+        self.assertEqual(report(change=numbers)["protection"], "intact")
+
+    def test_an_unusable_policy_concludes_nothing_even_of_a_failure(self) -> None:
+        failed = put(ATTEMPT + "jobs.0.outcome", "failed")
+        self.assertEqual(report(change=failed)["protection"], "failed")
+        found = self.refused(both(failed, put("policy.obligations.1.trigger", None)))
+        self.assertEqual((row(found, "unit-tests")["proposed"], codes(found, None) >= {"unresolved_trigger"}), ("failed", True))
+
+
+class TestLoneRetries(Refusing):
+    """An attempt that is not the first says so itself, and needs the numbers of one."""
+
+    def test_no_later_round_passes_for_a_first_one(self) -> None:
+        for side in ("baseline", "proposed"):
+            def told(doc: Doc, side: str = side, number: int = 1) -> None:
+                first = attempts(doc, side)[0]
+                first["attempt"] = number
+                for holder in (first, *first["jobs"]):
+                    holder.update(run_id=4477, run_attempt=2)
+            whole = report(change=told)
+            self.assertEqual((whole["protection"], deltas(whole)), ("intact", [2000, -3000, None, None]))
+            history = next(h for h in whole["history"] if h["side"] == side)
+            self.assertEqual((history["first_outcome"], history["retries"]), ("unknown", 1))
+            for number, (who, field) in itertools.product((1, 2), (("all", "run_id"), ("wrapper", "run_id"), ("wrapper", "run_attempt"), ("job", "run_attempt"), ("job", "run_id"))):
+                doc = example(change=lambda d, n=number: told(d, number=n))
+                first = attempts(doc, side)[0]
+                for holder in {"wrapper": [first], "job": first["jobs"][:1], "all": [first, *first["jobs"]]}[who]:
+                    del holder[field]
+                found = evaluate_economy(doc)
+                self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), (side, number, who, field))
+                self.assertIn("run_unnumbered", codes(found, side))
+            self.assertIn("run_unnumbered", codes(report(change=put(f"{side}.attempts.0.attempt", 2)), side))
+
+
+class TestPointersApart(Refusing):
+    """The context of a round is what its own work says; a pointer is checked against its original alone."""
+
+    def test_a_pointer_neither_binds_nor_unbinds_the_round_that_lists_it(self) -> None:
+        side = DOCS["normal"]["proposed"]
+        first, last = {"tests": (100, 0, 2000, OK), "lint": (101, 0, 2000, BAD)}, {"tests": (200, 2000, 4000, OK), "lint": (201, 2000, 4000, OK)}
+        for field, value in (("scope", "pr"), ("trigger", "pull_request"), ("workflow", "ci"), ("head_sha", side["head_sha"]), ("base_sha", side["base_sha"]), ("change", 42)):
+            for own, old in itertools.product((True, False), repeat=2):
+                def told(doc: Doc, listed: bool = True, field: str = field, value: Any = value, own: bool = own, old: bool = old) -> None:
+                    run_of(first, last, listed={1: ("tests@1",)} if listed else None)(doc)
+                    one, two = attempts(doc)
+                    for attempt in (one, two):
+                        attempt.update({key: side[key] for key in ("head_sha", "base_sha", "policy_version", "inputs", "runner_profile")})
+                        del attempt["context"]
+                    two.pop(field, None)
+                    one["workflow"] = "ci"
+                    for job in two["jobs"]:
+                        job.pop(field, None)
+                        if job["run_attempt"] == 2 and own or job["run_attempt"] == 1 and old:
+                            job[field] = value
+                copied, plain = report(change=told), report(change=lambda d: told(d, False))
+                self.assertEqual(standing(copied), standing(plain), (field, own, old))
+                self.assertEqual(plain["protection"], "intact" if own or field in ("change", "workflow") else "insufficient_evidence", (field, own))
+
+    def test_no_wrong_head_is_lost_between_two_records_of_a_round(self) -> None:
+        numbers = run_of({"tests": (100, 0, 2000, OK), "lint": (101, 0, 2000, OK)})
+
+        def split(doc: Doc, head: str = OTHER) -> None:
+            numbers(doc)
+            second = copy.deepcopy(attempts(doc)[0])
+            del second["context"], second["jobs"][0]["head_sha"]
+            second["jobs"][1]["head_sha"] = head
+            attempts(doc)[0]["jobs"].pop()
+            attempts(doc).append(second)
+        self.refused(split, "conflicting_records")
+        self.assertEqual(report(change=lambda d: split(d, "c" * 40))["protection"], "intact")
+
+    def test_a_pointer_with_another_duration_is_no_copy(self) -> None:
+        for told, kept in (({"execution_ms": 2000}, True), ({"duration_s": 2}, True), ({}, True), ({"execution_ms": 1}, False), ({"duration_s": 1}, False), ({"execution_ms": "x"}, False)):
+            def change(doc: Doc, told: Doc = told) -> None:
+                run_of({"tests": (100, 0, 2000, OK), "lint": (101, 0, 2000, OK)}, {"lint": (201, 2000, 4000, OK)}, listed={1: ("tests@1",)})(doc)
+                next(job for job in attempts(doc)[1]["jobs"] if job["run_attempt"] == 1).update(told)
+                attempts(doc)[0]["jobs"][0]["execution_ms"] = 2000
+            found = report(change=change)
+            self.assertEqual((found["protection"], "relisted_conflict" in codes(found)), ("intact", False) if kept else ("insufficient_evidence", True), told)
+
+
+class TestReceiptBinding(Refusing):
+    """A native receipt is of one handoff of the selected Change, in everything it lists or only declares."""
+
+    def test_no_part_of_a_receipt_is_of_another_change_or_scope(self) -> None:
+        receipt = ATTEMPT + "receipt."
+        clean = report("factonio")
+        self.assertEqual({o["proposed"] for o in clean["obligations"] if o["scope"] == "handoff"}, {"passed"})
+        everywhere = both(put(ATTEMPT + "scope", "pr"), put(receipt + "scope", "pr"), lambda d: [r.update(scope="pr") for r in attempts(d)[0]["receipt"]["hook_results"]])
+        local = lambda **more: lambda d: attempts(d)[0]["receipt"].update({"target_mode": "local", "branch": "elsewhere", **more})
+        branch = put("change", "topic")
+        for change in (everywhere, *(put(f"{receipt}{rows}.0.{field}", value) for rows in ("required_hooks", "hook_results") for field, value in (("repo", "other/project"), ("pr_number", 7), ("change", 7))),
+                       local(pr_number=None), local(), put(receipt + "target_mode", None), both(branch, local(pr_number=None)),
+                       both(branch, local(target_mode="pr", pr_number="topic")), both(branch, put(receipt + "hook_results.0.pr_number", "topic"))):
+            found = self.refused(change, name="factonio")
+            self.assertNotIn("passed", {o["proposed"] for o in found["obligations"] if o["scope"] == "handoff"})
+        for change in (local(target_mode="pr", branch=None, pr_number=699), both(branch, local(branch="topic", pr_number=None)), put(receipt + "required_hooks.0.pr_number", 699)):
+            self.assertEqual({o["proposed"] for o in report("factonio", change)["obligations"] if o["scope"] == "handoff"}, {"passed"})
+
+    def test_a_doubtful_event_books_nothing(self) -> None:
+        for trigger, failed, charge in ((None, 0, None), ("unknown", 0, None), ("push", 0, None), ("pull_request", 1, 12000)):
+            found = report(change=both(put(ATTEMPT + "jobs.0.trigger", trigger), put(ATTEMPT + "jobs.0.outcome", "failed")))
+            self.assertEqual((found["history"][-1]["failed"], found["attempts"][-1]["runner_ms"]), (failed, charge), trigger)
+
+
+class TestSignsOfWork(Refusing):
+    """What started, ended or took time ran, whoever says so; only a result of its own settles a retry that did."""
+
+    def test_a_retry_needs_a_result_of_its_own(self) -> None:
+        idle: Doc = {"id": "n", "name": "lint", "outcome": "not_run"}
+        signs: tuple[Doc, ...] = ({"start_ms": 6000}, {"completed_ms": 7000}, {"end_ms": 7000}, {"execution_ms": 1}, {"duration_s": 1}, {"started_at": "2026-01-01T00:00:00Z"})
+        for sign, name in itertools.product(signs, ("lint", "extra")):
+            self.refused(retry([{**idle, "name": name}], outcome="not_run", **sign), "execution_conflict")
+        self.assertEqual(report(change=retry([idle], outcome="not_run"))["protection"], "intact")
+        stub: Doc = {"id": "n", "name": "extra", "start_ms": 6000, "end_ms": 7000}
+        for job in (idle, stub, {**stub, "outcome": "cancelled"}, {**stub, "name": "lint", "outcome": "cancelled"}, {**stub, "outcome": "skipped"}):
+            self.refused(retry([job], completed_ms=7000), "result_not_reported")
+        self.assertEqual(report(change=retry([lint(outcome="passed"), {**idle, "id": "x"}], completed_ms=7000))["protection"], "insufficient_evidence")
+        for change in (retry([lint(outcome="passed")], completed_ms=7000), retry([lint(outcome="cancelled")], outcome="cancelled", completed_ms=7000), retry([lint(outcome="cancelled")], outcome="absent")):
+            self.assertEqual(report(change=change)["protection"], "intact")
+
+    def test_a_hook_shows_that_it_ran_like_a_job(self) -> None:
+        def hook(**row: Any) -> Change:
+            def change(doc: Doc) -> None:
+                for side, end in (("baseline", 2000), ("proposed", 1000)):
+                    attempts(doc, side)[0].update(triggered_ms=0)
+                    attempts(doc, side)[0]["jobs"][0].update(start_ms=0, end_ms=end)
+                attempts(doc)[0]["receipt"] = {"status": "pass", "hook_results": [{"name": "other", "outcome": "not_run", **row}]}
+            return change
+        for sign in ({"execution_ms": 1000}, {"duration_s": 1}, {"start_ms": 0}, {"end_ms": 500}, {"started_at": "2026-01-01T00:00:00Z"}, {"completed_at": "2026-01-01T00:00:00Z"},
+                     {"junit_xml": suite(("A", "passed"))}, {"junit_xml": "<"}):
+            self.refused(hook(**sign), "execution_conflict", "command-only")
+        for idle in ({}, {"execution_ms": 0}, {"duration_s": 0}):
+            self.assertEqual(deltas(report("command-only", hook(**idle))), [-1000] * 4)
+        timed = report("command-only", hook(outcome="passed", start_ms=0, end_ms=500))
+        self.assertEqual((timed["protection"], timed["delivery"]["runner_ms"]["proposed"]), ("intact", None))  # its times are no measure of a runner
+
+
+class TestSameWork(Refusing):
+    """Recurring cost compares what really ran, also where the policy leaves it open; delivery covers whatever did."""
+
+    def test_another_workflow_or_event_is_other_recurring_work(self) -> None:
+        neutral = lambda d: [ob.pop("trigger") for ob in d["policy"]["obligations"]]
+        for field, one, two in (("workflow", "ci", "qa"), ("workflow", "ci", None), ("workflow", None, "ci"), ("trigger", "pull_request", "merge_group"), ("trigger", None, "push")):
+            for name, delivered in (("normal", [2000, -3000]), ("retry", [5000, 0])):
+                def ran(before: Any, after: Any, field: str = field) -> Change:
+                    return both(neutral, lambda d: [a.update({field: value}) if value else a.pop(field, None) for side, value in (("baseline", before), ("proposed", after)) for a in attempts(d, side)])
+                found = report(name, ran(one, two))
+                self.assertEqual((found["protection"], deltas(found), metrics(found, "recurring")[1]), ("intact", [None, None, *delivered], 12000), (name, field, one, two))
+                self.assertIn("owed_work_changed", codes(found, None))
+                self.assertEqual(deltas(report(name, ran(one, one))), [2000, -3000, *delivered])
+
+    def test_no_pass_of_its_own_round_hides_a_failed_job(self) -> None:
+        extra: Doc = {"name": "extra", "start_ms": 0, "end_ms": 1000}
+        for bad, good in (("a", "b"), ("b", "a")):
+            pair = [{**extra, "id": bad, "outcome": "failed"}, {**extra, "id": good, "outcome": "passed"}]
+            together = lambda d, pair=pair: attempts(d)[0]["jobs"].extend(pair)
+            found = report(change=together)
+            self.assertEqual((deltas(found)[2:], found["history"][-1]["final_outcome"]), ([None, None], "failed"))
+            again_ = lint(id="z", name="extra", outcome="passed")
+            self.assertEqual(report(change=both(together, retry([again_, lint(outcome="passed")])))["history"][-1]["final_outcome"], "passed")
+            apart = lambda d, pair=pair: [attempts(d)[0]["jobs"].append(pair[0]), attempts(d).append({**attempts(d)[0], "run_id": 9, "receipt_id": "9", "jobs": [pair[1]]})]
+            self.assertEqual(report(change=apart)["history"][-1]["final_outcome"], "failed")
 
 
 if __name__ == "__main__":
