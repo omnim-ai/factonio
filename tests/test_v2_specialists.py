@@ -535,7 +535,7 @@ class TestLandedReview(_Home):
         from tests._repo_fixtures import _complete
         from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        code, behavior = _verify_card("code"), _verify_card("behavior")
+        code, behavior = _verify_card("code", WS), _verify_card("behavior", WS)
         _complete(code, "pass")
         _complete(behavior, "pass")
         return lg._round(POLICY, verify_code_task_id=code, verify_behavior_task_id=behavior)
@@ -962,7 +962,7 @@ class TestRetryHistorySpecialist(_Home):
         live = unit["specialist_review"]
         self.assertEqual((live["state"], live["countersign_id"], live["countersignable"]), ("blocked", None, False))
         self.assertIn("malformed", live["reason"])
-        self.assertEqual(unit["retry_summary"]["rounds"][0], "warn")
+        self.assertIsNone(unit["retry_summary"])  # it may have named a required reviewer: the Retry count is unknown
         kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         with closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):  # lists the earlier round only
             [review] = sg.specialist_reviews({"k": {"repo": lg.REPO, "target": {"pr_number": 21}, "live_head": OTHER,
@@ -1034,7 +1034,10 @@ class TestRetryHistorySpecialist(_Home):
             self.assertEqual((review["state"], review["round"], review["countersignable"], review["countersign_id"],
                               review["history"], review["actions"]), ("blocked", None, False, None, [], []), roster)
             self.assertIn("recorded specialist round", review["reason"])
-            self.assertEqual(unit["retry_summary"]["rounds"], ["warn", "warn"], roster)  # the landed round is uncleared
+            if "reviewers" in roster:
+                self.assertEqual(unit["retry_summary"]["rounds"], ["warn", "warn"], roster)  # the landed round is uncleared
+            else:  # it may have named a required reviewer: the Retry count is unknown
+                self.assertIsNone(unit["retry_summary"], roster)
         cs.revoke_countersign(lg.REPO, 21, signed, why="reconsidered", actor="cli")
         self.assertEqual(self._unit()["retry_summary"]["rounds"], ["fail", "warn"])  # only its own countersign signs it
 

@@ -656,7 +656,7 @@ class TestUnitRetries(unittest.TestCase):
                 _fail(None, ts="1970-01-01T00:00:03Z", evidence={"status": "fail", "unit": ["u"]}),
                 *(_fail("b", evidence={"status": status}) for status in (["fail"], None, "failed", 1)),
                 *(_fail("b", "spawn_verify", evidence=ev) for ev in (
-                    {"panel_lanes": ["x"]}, {"specialists": {"reviewers": 7}}, {"specialists": [1]},
+                    {"panel_lanes": ["x"]}, {"specialists": {"reviewers": 7}}, {"specialists": {"schema_version": 1}}, {"specialists": [1]},
                     {"verify_code_task_id": "gone"}))]
         for trail in (None, *({row["decision"]: [row]} for row in rows)):
             with self.subTest(trail=trail):

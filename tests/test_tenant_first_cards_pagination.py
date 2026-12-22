@@ -1403,15 +1403,17 @@ class TestLightweightStatusCounts(unittest.TestCase):
         with isolated_hermes_home() as home:
             _seed_status_board(home / "kanban.db")
             decoded: list[str] = []
-            real = card_memo.parse_json_dict
 
-            def parse(raw: Any) -> Any:
-                if isinstance(raw, str):
-                    decoded.append(raw)
-                return real(raw)
+            def counted(real: Any) -> Any:
+                def parse(raw: Any) -> Any:
+                    if isinstance(raw, str):
+                        decoded.append(raw)
+                    return real(raw)
+                return parse
 
-            with mock.patch.object(card_memo, "parse_json_dict", side_effect=parse), \
-                    mock.patch.object(panel, "parse_json_dict", side_effect=parse):
+            with mock.patch.object(card_memo, "parse_json_object_or_none", counted(card_memo.parse_json_object_or_none)), \
+                    mock.patch.object(panel, "parse_json_object_or_none", counted(panel.parse_json_object_or_none)), \
+                    mock.patch.object(panel, "parse_json_dict", counted(panel.parse_json_dict)):
                 counts = metrics.status_counts(home / "kanban.db", repos={})
             with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
                 runs = conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0]

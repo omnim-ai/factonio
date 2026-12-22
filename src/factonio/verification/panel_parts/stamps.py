@@ -146,8 +146,9 @@ def mappings(value: Any) -> list[Mapping[str, Any]]:
 
 
 def _reviewers(ev: Mapping[str, Any]) -> Any:
+    """A ``spawn_verify`` row's specialist entries; ``None``: no roster recorded, ``False``: one without its reviewers."""
     roster = ev.get("specialists")
-    return roster.get("reviewers") if isinstance(roster, Mapping) else roster
+    return roster.get("reviewers", False) if isinstance(roster, Mapping) else roster
 
 
 def spawn_verify_members(ev: Mapping[str, Any]) -> dict[str, Optional[Mapping[str, Any]]]:

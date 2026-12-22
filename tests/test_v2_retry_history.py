@@ -32,7 +32,8 @@ MANUAL_RECLAIM = "manual_reclaim: switched model"
 
 
 def _run(start: Any, end: Optional[float] = None, outcome: Optional[str] = "completed", **kw: Any) -> dict[str, Any]:
-    return {"started_at": start, "ended_at": end, "outcome": outcome, "error": None, "metadata": None, **kw}
+    """A run as `load_runs` serves it: ``metadata`` ``"{}"`` is a record without a verdict, ``None`` no record at all."""
+    return {"started_at": start, "ended_at": end, "outcome": outcome, "error": None, "metadata": "{}", **kw}
 
 
 def _done_runs(cards: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
