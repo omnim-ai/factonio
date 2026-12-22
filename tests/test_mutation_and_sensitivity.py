@@ -72,7 +72,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
-    "harness/economy.py", *(f"harness/economy_parts/{m}.py" for m in ("records", "evidence", "reconcile", "accounting", "inventory")),
+    "harness/economy.py", *(f"harness/economy_parts/{m}.py" for m in ("records", "intake", "evidence", "reconcile", "accounting", "inventory")),
     "harness/flags.py", "harness/o11y_starter.py", "harness/arch_starter.py",
     "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py",
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
