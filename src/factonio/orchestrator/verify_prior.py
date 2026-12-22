@@ -5,12 +5,10 @@ Verify (kanban.db and trail.db reads only; the rules live in `verification.findi
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-from ..foundation.vocabulary import names_any
 from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import (
     REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_card_count, build_findings_ledger,
@@ -20,8 +18,8 @@ from ..verification.findings_ledger import (
     verdict_report_section,
 )
 from ..verification.review_correction import (
-    REVIEW_CONTRACT_STAMP, build_corrections, link_rule, linkable_entries, linkable_stamp, parse_linkable,
-    render_review_history, requires_review_contract,
+    REVIEW_CONTRACT_STAMP, build_corrections, link_rule, linkable_entries, linkable_stamp, mask_restricted,
+    masked_note, parse_linkable, render_review_history, requires_review_contract,
 )
 from .guards import linked_cards, unit_label, withheld_names
 
@@ -47,8 +45,7 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
         cards, hidden = linked_cards(board, tasks), withheld_names(workstream, unit, tasks, runs)
         ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
         recorded = recorded_findings(cards, runs, unit=unit)
-        out.update({lane: [{**e, "restricted": _restricted(e["recorded"], hidden)}
-                           for e in prior_findings(ledger, lane, recorded)] for lane in lanes})
+        out.update({lane: [_without_names(e, hidden) for e in prior_findings(ledger, lane, recorded)] for lane in lanes})
         out["linkable"] = {lane: linkable_entries(ledger["entries"], lane) for lane in lanes}
         builds, reports = unit_builds(cards, unit), review_reports(cards, runs, unit=unit)
         corrections = build_corrections(str(builds[-1]["id"]), runs.get(builds[-1]["id"])) if builds else None
@@ -57,9 +54,15 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
     return out
 
 
-def _restricted(recorded: Any, hidden: Optional[list[str]]) -> bool:
-    """Does a finding as recorded name one of the ``hidden`` names (`withheld_names`; ``None``: unknown, so it may)?"""
-    return hidden is None or names_any(json.dumps(recorded, ensure_ascii=False, default=str), hidden)
+def _without_names(entry: dict[str, Any], hidden: Optional[list[str]]) -> dict[str, Any]:
+    """A prior ``entry`` whose ``recorded`` finding shows no ``hidden`` name (`withheld_names`): masked in place
+    (``masked``) or, when that would lose an observation, ``restricted`` to the ledger's projection. Behavior Check's own
+    findings stay as recorded."""
+    if entry["lane"] == "behavior":
+        return entry
+    shown = mask_restricted(entry["recorded"], hidden)
+    return {**entry, "restricted": True} if shown is None else \
+        {**entry, "recorded": shown, "masked": shown != entry["recorded"]}
 
 
 def _sources(entries: list[dict[str, Any]]) -> dict[str, tuple[Any, Any]]:
@@ -74,7 +77,8 @@ def lane_additions(inputs: dict[str, Any], lane: str) -> tuple[str, str]:
     Every new Card stamps the ids its blocking findings may link to (`review_correction.linkable_stamp`)."""
     entries, linkable = inputs.get(lane), (inputs.get("linkable") or {}).get(lane, [])
     stamp, sections = ("", "") if entries is None else (
-        prior_findings_stamp(entries) + prior_sources_stamp(_sources(entries)), render_prior_findings(entries))
+        prior_findings_stamp(entries) + prior_sources_stamp(_sources(entries)), render_prior_findings(entries)
+        + masked_note([e["id"] for e in entries if e.get("masked")]))
     sections = link_rule(linkable) + sections + (inputs.get("history") or {}).get(lane, "")
     stamp = (f"{REPRO_CONTRACT_STAMP}\n{REVIEW_CONTRACT_STAMP}\n" if lane == "code" else "") + stamp \
         + linkable_stamp(linkable)

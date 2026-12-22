@@ -20,6 +20,8 @@ from the ids that owe a status.
   ``code`` findings, each bound to the run that recorded it): a new blocking ``code`` finding may carry
   ``related_prior: {"id", "evidence"}`` naming one of them; any other link blocks the handoff, and one on an older Card
   is never trusted (`retry_assessment.repeat_links` reads only stamped links).
+- **Masked findings** (`mask_restricted`): Code Check keeps its own lane's finding as recorded when only a bare restricted
+  file name must go; when that would cost an observation, the finding is not recorded evidence but the ledger's projection.
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one.
 """
 
@@ -27,9 +29,11 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
-from ..foundation.vocabulary import barrier_text, hidden_names, names_any
+from ..foundation.vocabulary import (
+    WITHHELD_BARRIER, barrier_text, contains_holdout_reference, hidden_names, names_any,
+)
 from .panel_parts.stamps import card_header_block
 
 REVIEW_CONTRACT_STAMP = "- Review contract: `coverage.checked`, `cause`, `regression`"
@@ -50,6 +54,9 @@ _FINDING_ID_RE = re.compile(_FINDING_ID)
 _STAMP_TOKEN_RE = re.compile(rf"`({_FINDING_ID})`")
 _LINK_TOKEN_RE = re.compile(rf"`({_FINDING_ID})`@(?:`([0-9]+)`|none)")
 _HISTORY_FIELDS = ("location", "issue", "cause", "input", "observed", "expected")
+WITHHELD_NAME = "[withheld: restricted name]"
+_PROSE_FIELDS = ("rule", "issue", "attribution", "fix", *CAUSE_FIELDS)
+_PROSE_DETAIL = ("inputs", "observed", "reason")
 
 
 def _nonblank(value: Any) -> bool:
@@ -70,6 +77,51 @@ def _items(value: Any) -> list[Any]:
 
 def _header_has(body: Any, label: str) -> bool:
     return any(line.strip().startswith(label) for line in card_header_block(body).splitlines())
+
+
+# --- Restricted names in a recorded finding ------------------------------------------------------------------------
+
+
+def _shows(value: Any, hidden: Collection[str]) -> bool:
+    """Does any key or text at any depth of ``value`` name one of ``hidden``? Each text is read decoded: JSON escapes
+    would hide a name split by a control character."""
+    if isinstance(value, Mapping):
+        return any(_shows(part, hidden) for pair in value.items() for part in pair)
+    return any(_shows(part, hidden) for part in value) if isinstance(value, list) else names_any(str(value), hidden)
+
+
+def _mask_fields(item: Mapping[str, Any], prose: Sequence[str], command: str, hidden: Collection[str]) -> dict[str, Any]:
+    """``item`` with each ``hidden`` file name standing alone in a ``prose`` field masked, and a ``command`` naming one
+    withheld whole: cutting a name out of a command could leave one that still runs."""
+    names = "|".join(re.escape(n) for n in sorted(hidden, key=len, reverse=True) if re.fullmatch(r"\S+\.\w+", n))
+    alone = re.compile(rf"(?<![\w./\\-])(?:{names})(?![\w/\\-]|\.\w)" if names else r"(?!)", re.IGNORECASE)
+    out = {k: alone.sub(WITHHELD_NAME, v) if k in prose and isinstance(v, str) else v for k, v in item.items()}
+    if isinstance(item.get(command), str) and names_any(item[command], hidden):
+        out[command] = WITHHELD_BARRIER
+    return out
+
+
+def mask_restricted(finding: Any, hidden: Optional[Collection[str]]) -> Optional[Any]:
+    """A recorded Code Check ``finding`` without any ``hidden`` name (casefolded, `hidden_names`) and with every
+    observation intact, or ``None`` when that is not possible: an unknown listing, a holdout path, a name in a location,
+    a path, a longer word, another field or an unusual spelling, or in a command whose text may itself be the
+    observation (no ``checkout`` or ``inline`` ``repro_detail``)."""
+    if hidden is None or contains_holdout_reference(json.dumps(finding, ensure_ascii=False, default=str)):
+        return None
+    if not _shows(finding, hidden):
+        return finding
+    detail = _mapping(_mapping(finding).get("repro_detail"))
+    if detail.get("mode") not in ("checkout", "inline"):
+        return None
+    masked = {**_mask_fields(finding, _PROSE_FIELDS, "repro", hidden),
+              "repro_detail": _mask_fields(detail, _PROSE_DETAIL, "source", hidden)}
+    return None if _shows(masked, hidden) else masked
+
+
+def masked_note(ids: Sequence[str]) -> str:
+    """What a reader must know of the Prior Findings ``ids`` shown masked (``""``: none is)."""
+    return (f"\nRedacted above, so not the whole record: {', '.join(f'`{i}`' for i in ids)}. `{WITHHELD_NAME}` stands for a "
+            f"file name and `{WITHHELD_BARRIER}` for a whole command; never rebuild or run either.\n") if ids else ""
 
 
 # --- Code Check report -------------------------------------------------------------------------------------------

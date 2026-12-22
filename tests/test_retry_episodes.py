@@ -737,6 +737,43 @@ class TestEarlyAssessmentContradictions(_Transitions):
                 self.assertEqual(shown, {k: source is None or source == k == "assessment" for k in bodies})
                 self.assertIn("a.py:3", bodies["later"])  # the rest of the finding stays
 
+    def test_early_assessment_a_code_check_card_keeps_the_evidence_beside_a_restricted_name(self):
+        """The next Code Check Card shows the safe case, control and observation of its own lane's finding without the
+        name; a masked command never runs, and a finding a mask would cut short is never shown as recorded."""
+        name, said = "violet-example-Z412.md", "`a > b` -> held; control `a > c` -> restarts"
+        probe = {"mode": "inline", "inputs": f"history a, log {name}", "observed": "held at 11111111", "source": f"print(1)  # {name}"}
+        base = {**trl.F1, "issue": f"{name.upper()} shows {said}", "repro": f'python3 -B -c "{probe["source"]}"', "repro_detail": probe}
+        gone, cut = "[withheld: restricted name]", "[withheld: barrier]"
+        for label, finding, state in (
+                ("bare name", base, "masked"), ("no name", {**trl.F1, "issue": said, "repro_detail": {**probe, "inputs": "a", "source": "print(1)"}}, "whole"),
+                ("name in the location", {**base, "location": f"{name}:3"}, "projected"),
+                ("name in a path", {**base, "cause": f"docs/{name} is read"}, "projected"),
+                ("name in a longer name", {**base, "cause": f"old-{name} is read"}, "projected"),
+                ("name in an unlisted field", {**base, "notes": name}, "projected"),
+                ("unusual spelling", {**base, "cause": name.replace("-", "-\u200b")}, "projected"),
+                ("name split by a terminal code", {**base, "cause": name.replace("-", "-\x1b[31m")}, "projected"),
+                ("the trace is the observation", {**base, "repro_detail": {**probe, "mode": "trace", "reason": "no host"}}, "projected"),
+                ("a path to it in the same finding", {**base, "cause": f"holdout/u1/{name}"}, "projected"),
+                ("no complete listing", base, "unlisted")):
+            with self.subTest(case=label), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                trl._mode("feature")
+                repeat_board(REOPENED, first=finding)
+                trl._alter("t_b1", notes=f"holdout/u1/{name}")
+                with mock.patch("factonio.orchestrator.guards.restricted_scenario_names",
+                                return_value=None if state == "unlisted" else []):
+                    text = _verify_sections()
+                section = text.split("## Prior Findings\n", 1)[1].split("\n## ", 1)[0]
+                line = next(row for row in section.splitlines() if row.startswith("`t_"))
+                shown = {"name": name.lower() in text.lower(), "recorded": "recorded: {" in line, "note": "not the whole record" in section,
+                         "said": said in line}
+                self.assertEqual(shown, {"name": False, "recorded": state in ("masked", "whole"), "note": state == "masked",
+                                         "said": state in ("masked", "whole")})
+                if state == "masked":
+                    got = json.loads(line.partition("recorded: ")[2])
+                    self.assertEqual(got, {**finding, "issue": f"{gone} shows {said}", "repro": cut,
+                                           "repro_detail": {**probe, "inputs": f"history a, log {gone}", "source": cut}})
+
 
 def _inbox() -> list[dict[str, Any]]:
     from tests.test_v2_retry_limit import _Api
