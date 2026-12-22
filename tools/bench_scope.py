@@ -39,10 +39,12 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 from unittest.mock import patch
+from urllib.parse import quote
 
+import bench_discovery
 import bench_scope_seed as workload
+from bench_discovery import SetupError, export_revision, positive, resolve_sha, spread
 
-ROOT = Path(__file__).resolve().parents[1]
 API = "/api/plugins/factonio"
 FOCUS = workload.FOCUS
 PATHS = {"inbox": f"/v2/inbox?scope=global&focus_session={FOCUS}",
@@ -51,10 +53,6 @@ CASES = {"inbox": ("inbox",), "workstreams": ("workstreams",), "pair": ("inbox",
          "scope": ("scope",), "work": ("work",)}
 DEADLINE_S = 30.0
 CHILD_TIMEOUT_S = 900.0  # a hung child only; a request over the deadline still runs to its end
-
-
-class SetupError(RuntimeError):
-    """The benchmark could not be set up as specified; no sample may stand in for it."""
 
 
 # --- child: one process of one revision ------------------------------------------------------------------------------
@@ -216,16 +214,22 @@ def run_case(case: str, phase: str) -> dict[str, Any]:
 
 
 def pages(http: Any, query: str) -> list[dict[str, Any]]:
+    """Every row of the list. `SetupError` when a page claims more but its cursor is missing or does not advance."""
     rows: list[dict[str, Any]] = []
-    cursor = ""
+    seen: set[str] = set()
+    before = ""
     while True:
-        response = http.get(f"{API}/v2/workstreams?{query}{cursor}")
+        response = http.get(f"{API}/v2/workstreams?{query}{before}")
         response.raise_for_status()
         body = response.json()
         rows += body["workstreams"]
         if not body["has_more"]:
             return rows
-        cursor = f"&before={body['next_cursor']}"
+        cursor = body.get("next_cursor")
+        if not isinstance(cursor, str) or not cursor.strip() or cursor in seen or not body["workstreams"]:
+            raise SetupError("a page claims more Workstreams but its next_cursor is missing or does not advance")
+        seen.add(cursor)
+        before = f"&before={quote(cursor, safe='')}"
 
 
 def control(expected: dict[str, Any]) -> dict[str, Any]:
@@ -267,23 +271,6 @@ def child(args: argparse.Namespace) -> dict[str, Any]:
 
 
 # --- parent: revisions, copies, order, report ------------------------------------------------------------------------
-
-
-def git(*args: str) -> str:
-    out = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False)
-    if out.returncode:
-        raise SetupError(f"git {args[0]} failed: {out.stderr.strip()[-300:]}")
-    return out.stdout.strip()
-
-
-def export(sha: str, target: Path) -> Path:
-    """The tracked files of ``sha`` in ``target``."""
-    target.mkdir(parents=True)
-    tar = target.with_suffix(".tar")
-    git("archive", "--format=tar", f"--output={tar}", sha)
-    shutil.unpack_archive(str(tar), str(target), "tar", filter="data")
-    tar.unlink()
-    return target
 
 
 def child_env(code: Path, home: Path) -> dict[str, str]:
@@ -330,6 +317,8 @@ def image_digest(home: Path) -> str:
 
 
 def new_home(home: Path) -> Path:
+    """A new private home (an existing one is never adopted) with the empty directories a child expects."""
+    home.mkdir(mode=0o700)
     for part in (".hermes/kanban/workspaces", "cache", "config", "tmp"):
         (home / part).mkdir(parents=True)
     return home
@@ -417,11 +406,6 @@ def parity(controls: dict[str, Any]) -> Optional[dict[str, bool]]:
             **{name: base["digests"][name] == head["digests"][name] for name in head["digests"]}}
 
 
-def spread(values: list[float]) -> dict[str, float]:
-    return {"median": statistics.median(values), "variance": statistics.pvariance(values), "worst": max(values),
-            "best": min(values)}
-
-
 def summarize(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Per case, state, request and side: successes over attempts and the spread of the successful ones; plus the
     base minus head difference of each sample where both succeeded. Warmups are left out (they stay in the raw list)."""
@@ -459,20 +443,25 @@ def _matched(sides: dict[str, list[dict[str, Any]]]) -> Optional[dict[str, Any]]
 def environment() -> dict[str, Any]:
     import hermes_cli
 
-    probe = hashlib.sha256(b"".join(Path(str(m)).read_bytes() for m in (__file__, workload.__file__))).hexdigest()
+    tools = Path(__file__).parent
+    parts = (__file__, workload.__file__, bench_discovery.__file__, tools / "verify_fixture_store.py",
+             tools / "verify_fixture_seed.py")
+    probe = hashlib.sha256(b"".join(Path(str(part)).read_bytes() for part in parts)).hexdigest()
     return {"probe_sha256": probe, "host": platform.node(), "platform": platform.platform(), "python": sys.version,
             "sqlite": sqlite3.sqlite_version, "hermes": getattr(hermes_cli, "__version__", None), "cpus": os.cpu_count(),
             "worker": "HERMES_KANBAN_TASK" in os.environ, "deadline_s": DEADLINE_S, **host_state()}
 
 
 def steady(args: argparse.Namespace, report: dict[str, Any]) -> None:
-    shas = {side: git("rev-parse", "--verify", f"{ref}^{{commit}}")
+    shas = {side: resolve_sha(ref)
             for side, ref in (("base", args.base), ("head", args.head)) if ref}
     report.update(revisions=shas, seed=args.seed, samples=args.samples, environment=environment(), sizes=[])
     memory = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None  # fsync would dominate seeding on disk
     with tempfile.TemporaryDirectory(prefix="factonio-bench-", dir=memory) as tmp:
         root = Path(tmp)
-        code = {side: export(sha, root / f"code-{side}") for side, sha in shas.items()}
+        code = {side: root / f"code-{side}" for side in shas}
+        for side, sha in shas.items():
+            export_revision(sha, code[side])
         for size in args.sizes:
             report["sizes"].append({})
             measure_size(size, args, code, root, report["sizes"][-1])
@@ -484,13 +473,6 @@ def write_private(path: Path, report: dict[str, Any]) -> None:
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
         os.fchmod(out.fileno(), 0o600)  # an existing file keeps its own mode through `os.open`
         json.dump(report, out, indent=1)
-
-
-def positive(text: str) -> int:
-    value = int(text)
-    if value < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return value
 
 
 def parser() -> argparse.ArgumentParser:
@@ -522,7 +504,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     report: dict[str, Any] = {"schema_version": 1, "command": "steady"}
     try:
         steady(args, report)
-    except (SetupError, OSError) as exc:
+    except (SetupError, OSError, subprocess.CalledProcessError) as exc:
         write_private(args.out, {**report, "setup_error": f"{type(exc).__name__}: {exc}"})
         print(f"bench_scope: {exc}", file=sys.stderr)
         return 1

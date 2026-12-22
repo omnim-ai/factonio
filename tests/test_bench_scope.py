@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -104,6 +104,116 @@ class TestChild(unittest.TestCase):
         self.assertEqual(bench.timed("x", mock.Mock(side_effect=OSError))["error"], "OSError")
 
 
+class TestSeedOwnership(unittest.TestCase):
+    """`seed_home` writes only into a home it claimed fresh; anything already there is refused and left as it was."""
+
+    @contextlib.contextmanager
+    def _home(self) -> Iterator[Path]:
+        with isolated_hermes_home(fresh=True):
+            yield Path(os.environ["HOME"])
+
+    def _refused(self, home: Path, why: str) -> None:
+        def tree() -> dict[str, Any]:
+            return {str(p.relative_to(home)): p.read_bytes() if p.is_file() else p.is_symlink() for p in home.rglob("*")}
+
+        before = tree()
+        with self.assertRaisesRegex(RuntimeError, why):
+            workload.seed_home(1, 322)
+        self.assertEqual(tree(), before)
+
+    def test_each_preexisting_store_is_refused_alone_and_nothing_is_written(self) -> None:
+        import verify_fixture_store as store
+
+        with self._home():
+            labels = list(store.destinations())
+        self.assertEqual(set(labels), {"board", "Decision Trail", "Repository registry", "Merge Gate snapshots"})
+        for label in labels:
+            with self.subTest(label), self._home() as home:
+                path = Path(store.destinations()[label])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if label == "Merge Gate snapshots":
+                    path.mkdir()
+                    path = path / "old.json"
+                path.write_text(json.dumps({"acme-alpha": {"repo": "acme/alpha", "specialist_reviewers": workload.POLICY}}))
+                self._refused(home, f"the {label} already exists")
+
+    def test_any_other_file_in_the_home_is_refused(self) -> None:
+        for name in (".hermes/config.yaml", ".hermes/kanban.db-wal", ".hermes/plugin-data/factonio/repos.json.lock",
+                     "cache/factonio/views.db"):
+            with self.subTest(name), self._home() as home:
+                (home / name).parent.mkdir(parents=True, exist_ok=True)
+                (home / name).write_text("synthetic")
+                self._refused(home, "already holds a file")
+        with self._home() as home, tempfile.TemporaryDirectory() as other:
+            (home / "cache").symlink_to(other)
+            self._refused(home, "already holds a file")
+
+    def test_a_store_outside_the_home_is_refused(self) -> None:
+        for name, stores in (("HERMES_KANBAN_DB", ("kanban.db",)),
+                             ("HERMES_HOME", ("plugin-data/factonio/trail.db", "plugin-data/factonio/repos.json"))):
+            with self.subTest(name), self._home() as home, tempfile.TemporaryDirectory() as other:
+                for store in stores:
+                    (Path(other) / store).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(other) / store).write_text("live")
+                target = str(Path(other) / "kanban.db") if name == "HERMES_KANBAN_DB" else other
+                with mock.patch.dict(os.environ, {name: target}):
+                    self._refused(home, "inside the disposable home")
+                self.assertEqual({(Path(other) / store).read_text() for store in stores}, {"live"})
+                self.assertEqual(sum(p.is_file() for p in Path(other).rglob("*")), len(stores))
+
+    def test_a_shared_home_is_refused(self) -> None:
+        with self._home() as home:
+            home.chmod(0o755)
+            self._refused(home, "private directory")
+
+    def test_only_one_of_two_seeders_proceeds_and_a_seeded_home_stays_as_it_is(self) -> None:
+        with self._home() as home:
+            real = os.open
+
+            def raced(path: Any, *args: Any, **kwargs: Any) -> int:
+                if Path(path).name == workload.CLAIM and not (home / workload.CLAIM).exists():
+                    (home / workload.CLAIM).write_text("the other seeder")
+                return real(path, *args, **kwargs)
+
+            with mock.patch.object(workload.os, "open", side_effect=raced), \
+                    self.assertRaisesRegex(RuntimeError, "another process is seeding"):
+                workload.seed_home(1, 322)
+            self.assertEqual([p.name for p in home.rglob("*") if p.is_file()], [workload.CLAIM])
+        with self._home() as home:
+            self.assertEqual(workload.seed_home(1, 322)["workstreams"], 1)
+            self._refused(home, "already exists")
+
+    def test_the_parent_never_adopts_an_existing_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = bench.new_home(Path(tmp) / "seed")
+            self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+            with self.assertRaises(FileExistsError):
+                bench.new_home(home)
+
+
+class TestPages(unittest.TestCase):
+    def _pages(self, *bodies: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+        http = mock.Mock()
+        http.get.side_effect = [mock.Mock(json=mock.Mock(return_value=body)) for body in bodies]
+        return bench.pages(http, "scope=global"), [call.args[0].partition("?")[2] for call in http.get.call_args_list]
+
+    def test_every_page_is_followed_by_its_cursor(self) -> None:
+        rows, queries = self._pages({"workstreams": [1], "has_more": True, "next_cursor": "a+b"},
+                                    {"workstreams": [2], "has_more": False, "next_cursor": None})
+        self.assertEqual((rows, queries), ([1, 2], ["scope=global", "scope=global&before=a%2Bb"]))
+
+    def test_a_missing_or_repeated_cursor_fails_while_more_pages_are_claimed(self) -> None:
+        def page(rows: list[int], **cursor: Any) -> dict[str, Any]:
+            return {"workstreams": rows, "has_more": True, **cursor}
+
+        for bodies in ([page([1])], [page([1], next_cursor=None)], [page([1], next_cursor=" ")],
+                       [page([1], next_cursor="a"), page([1], next_cursor="a")],
+                       [page([1], next_cursor="a"), page([2], next_cursor="b"), page([1], next_cursor="a")],
+                       [page([], next_cursor="a")]):
+            with self.subTest(bodies), self.assertRaisesRegex(bench.SetupError, "next_cursor"):
+                self._pages(*bodies)
+
+
 class TestParent(unittest.TestCase):
     def test_a_child_is_confined_and_keeps_only_the_worker_marker(self) -> None:
         inherited = os.pathsep.join([str(PLUGIN_ROOT / "src"), "/opt/hermes"])
@@ -154,7 +264,7 @@ class TestParent(unittest.TestCase):
             out.write_text("old")
             out.chmod(0o644)
             self.assertEqual(bench.main(["steady", "--head", "no-such-ref", "--sizes", "4", "--out", str(out)]), 1)
-            self.assertIn("rev-parse", json.loads(out.read_text())["setup_error"])
+            self.assertIn("not a commit", json.loads(out.read_text())["setup_error"])
             self.assertEqual(out.stat().st_mode & 0o777, 0o600)
             for bad in (["--sizes", "0", "--head", "HEAD"], ["--sizes", "4"]):
                 with self.assertRaises(SystemExit):
@@ -163,7 +273,7 @@ class TestParent(unittest.TestCase):
     def test_a_full_disk_is_a_setup_error_that_keeps_the_attempts_already_made(self) -> None:
         made = [_attempt("head", -1, digest="a")]
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), \
-                mock.patch.object(bench, "export", return_value=Path(tmp)), \
+                mock.patch.object(bench, "export_revision"), \
                 mock.patch.object(bench.shutil, "copytree", side_effect=lambda _image, home: home.mkdir()), \
                 mock.patch.object(bench, "CASES", {"inbox": ("inbox",)}), \
                 mock.patch.object(bench, "spawn", return_value={"bodies": {"inbox": {"digest": "a"}}}), \
