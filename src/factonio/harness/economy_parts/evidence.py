@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Mapping
+from functools import cached_property
 from typing import Iterable, NamedTuple, Optional, Sequence
 
 from .intake import MIXED
@@ -69,6 +70,7 @@ class Attempt:
     worked: bool  # it or its receipt reports a positive execution time, or its receipt a start or an end
     notes: tuple[str, ...] = ()
     references: int = 1
+    denied: bool = False  # some record of it says that it did not run, whatever any other says
     explained: bool = False  # a job of its run that no later one had replaced by then failed
 
     @property
@@ -113,7 +115,7 @@ class Attempt:
     def bad_time(self) -> bool:
         return self.start.bad or self.end.bad
 
-    @property
+    @cached_property
     def own(self) -> tuple[Job, ...]:
         """The jobs it ran. One it only lists again is a reference to the round that ran it: it says nothing of this one."""
         return tuple(job for job in self.jobs if not job.reused)
@@ -147,9 +149,16 @@ EXECUTION_CONFLICT = "execution_conflict"
 
 
 def ran_unsaid(attempt: Attempt) -> bool:
-    """Does the attempt or a job of it say that it did not run, and show that it did? No later round settles what that was."""
-    idle = attempt.stated[0] in _NOT_EXECUTED and attempt.ran or attempt.stated[0] == "not_run" and attempt.signalled
-    return idle or any(job.status == "not_run" and job.signalled for job in attempt.own)
+    """Does the attempt or a job of it say that it did not run, and show that it did? Neither another record that says
+    otherwise nor a later round settles what that was."""
+    worked = any(job.executed or _held(job) for job in attempt.own)
+    idle = (attempt.denied or attempt.stated[0] in _NOT_EXECUTED) and worked or attempt.denied and attempt.signalled
+    return idle or any(job.denied and job.signalled for job in attempt.own)
+
+
+def _held(job: Job) -> bool:
+    """Does the job show work, if only work that was stopped? One that was left out has at most one moment to its name."""
+    return job.signalled and (job.status not in ("skipped", "not_applicable") or job.worked or bool(job.cases) or len(job.starts | job.ends) > 1)
 
 
 def doubt(attempt: Attempt) -> Optional[str]:
@@ -211,8 +220,8 @@ def _case_result(outcomes: tuple[str, ...], quarantined: bool) -> Result:
 
 def _case_results(ob: Obligation, job: Job) -> tuple[Result, ...]:
     results = job.cases
-    if results is None:  # a quarantine is known without any report
-        return tuple(("quarantined", "quarantined") if case.key in job.quarantined else ("unknown", job.case_reason) for case in ob.cases)
+    if results is None:  # a quarantine is known without any report, but takes the place of no failure that was reported
+        return tuple(("quarantined", "quarantined") if case.key in job.quarantined and (case.key, "failed") not in job.faults else ("unknown", job.case_reason) for case in ob.cases)
     return tuple(_case_result(results.get(case.key, ()), case.key in job.quarantined) for case in ob.cases)
 
 
@@ -301,7 +310,7 @@ def _observed_job(ob: Obligation, attempt: Attempt, job: Job) -> Finding:
     if unread and (found.reason in _EXCLUDABLE or ob.cases and found.interrupted):
         found = found._replace(status="unknown", reason="quarantine_unreadable", interrupted=False)
     silent = bool(ob.trigger) and attempt.trigger is None
-    checks = ((silent, "trigger_unverified"), (unread, "quarantine_unreadable"))
+    checks = ((silent, "trigger_unverified"), (unread, "quarantine_unreadable"), (ob.owed and job.optional, "optional_result"))
     why = next((reason for bad, reason in checks if bad), None)
     if why and found.status == "passed":
         found = Finding("unknown", why, precision=found.precision)
@@ -416,10 +425,27 @@ def _lost(attempt: Attempt) -> bool:
     return attempt.went_ahead and attempt.status != "cancelled"
 
 
-def _unread(ob: Obligation, attempts: Iterable[Attempt], after: int) -> Optional[Finding]:
-    """The last attempt past the round ``after`` whose lost job records may hold a newer result of ``ob``, if any. One of
-    several contexts may hold a result of any scope and event."""
-    lost = [a for a in attempts if a.place > after and not (a.foreign or a.elsewhere) and _lost(a) and (
+def _reports(attempt: Attempt, work: frozenset[str]) -> bool:
+    """Does the attempt account for itself, by a job of that ``work`` or by leaving all of its jobs out?"""
+    return any(job.execution in work for job in attempt.own) or bool(attempt.own) and all(job.status in ("skipped", "not_applicable") for job in attempt.own)
+
+
+def _outlasts(attempt: Attempt, begun: Iterable[Instant]) -> bool:
+    """Was the attempt still open when the later one had ``begun``? Then that is no rerun of what it lost."""
+    ends = [p for p in (*attempt.bounds[1], *attempt.completed_at) if p.ms is not None]
+    return any(p.ms is not None and p.utc == end.utc and p.ms < (end.ms or 0) for p in begun for end in ends)
+
+
+def _unread(ob: Obligation, attempts: Iterable[Attempt], after: int, work: frozenset[str]) -> Optional[Finding]:
+    """The last attempt past the round ``after``, or of another run beside the one that did the ``work``, whose lost job
+    records may hold a newer result of ``ob``, if any: a number alone does not make work later than what it ran beside. One
+    of several contexts may hold a result of any scope and event."""
+    rows = list(attempts)
+    begun = [p for a in rows for job in a.own if job.execution in work for p in job.starts]
+
+    def newer(a: Attempt) -> bool:
+        return a.place > after or not (a.unsound or _reports(a, work)) and (a.place == after or _outlasts(a, begun))
+    lost = [a for a in rows if newer(a) and not (a.foreign or a.elsewhere) and _lost(a) and (
         a.mixed or a.scope in (None, ob.scope) and (not ob.trigger or a.trigger in (None, ob.trigger)))]
     if not lost:
         return None
@@ -435,7 +461,7 @@ def judge(ob: Obligation, attempts: Sequence[Attempt], rule: Optional[str] = Non
     found = _standing(ob, attempts)
     result = _governing(found) if found else Finding("unknown", "no_evidence")
     if result.status != "failed":
-        result = _unread(ob, attempts, result.ran) or result
+        result = _unread(ob, attempts, result.ran, result.work) or result
     if rule is not None and _excluded(result, found):
         return Finding("not_applicable", None, result.attempt, None, rule, ran=result.ran)
     return result if result.cases or not ob.cases else result._replace(

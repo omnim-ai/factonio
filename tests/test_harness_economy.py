@@ -612,9 +612,8 @@ class TestCoalescing(unittest.TestCase):
         self.assertEqual(found["protection"], "intact")
         self.assertEqual(found["delivery"]["runner_ms"]["proposed"], 13000)
         self.assertEqual(found["delivery"]["elapsed_ms"]["proposed"], 8000)
-        self.assertEqual(found["recurring"]["runner_ms"]["proposed"], 7000)
-        self.assertIsNone(found["recurring"]["elapsed_ms"]["proposed"])  # 1000 ms was the lint rerun, not the plan
-        self.assertEqual(found["recurring"]["elapsed_ms"]["reason_codes"], ["proposed_partial_rerun"])
+        for metric in ("runner_ms", "elapsed_ms"):  # no round ran the whole plan clean
+            self.assertEqual((found["recurring"][metric]["proposed"], found["recurring"][metric]["reason_codes"]), (None, ["proposed_no_complete_run"]))
 
 
 class TestAccounting(unittest.TestCase):
@@ -666,9 +665,9 @@ class TestAccounting(unittest.TestCase):
 
     def test_a_session_runner_is_charged_once_for_its_hooks(self) -> None:
         def change(doc: Doc) -> None:
-            doc["policy"]["obligations"] = [{"id": "hook", "scope": "handoff", "required": True, "level": "command",
-                                             "job": "mypy"}, {"id": "late", "scope": "handoff", "job": "late", "required": True},
-                                            {"id": "lost", "scope": "handoff", "job": "lost", "required": False}]
+            local = {"source": "harness", "stage": "handoff", "scope": "handoff", "required": True}
+            doc["policy"]["obligations"] = [{**local, "id": "hook", "level": "command", "job": "mypy"}, {**local, "id": "late", "job": "late"},
+                                            {**local, "id": "lost", "job": "lost", "required": False}]
             doc["proposed"]["attempts"] = [{
                 "attempt": 1, "scope": "handoff", "receipt_id": "mv", "context": "side", "triggered_ms": 0, "start_ms": 100,
                 "end_ms": 4100, "runner_id": "host", "receipt": {

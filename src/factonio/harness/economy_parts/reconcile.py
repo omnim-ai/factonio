@@ -14,7 +14,7 @@ from .evidence import EARLIER_HEAD, OTHER_CHANGE, UNSETTLED, Attempt, Result, So
 from .intake import DIMENSIONS, Enclosing, Expected, Intake, Raw, admit, as_object, expected, listed_jobs, row_claims, unreadable
 from .records import (
     CANCEL_REASONS, DISPUTED, OBJECT, Identity, Instant, Job, attempt_number, bounds_of, canonical, claim, ends_of, instant, one, ordered,
-    positive_time, read_job, receipt_jobs, stated_points, status_of, usable,
+    positive_time, read_job, receipt_jobs, says, stated_points, status_of, usable,
 )
 
 T = TypeVar("T")
@@ -23,6 +23,7 @@ Link = tuple[str, str]
 Slot = tuple[Optional[str], ...]  # a job id, else job, shard and target
 _RECEIPT_CHECKS = ("ok", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync")
 CONFLICTING = "conflicting_records"
+_CHECK_BLOCKS = ("mechanical_checks", "local_layer_a")  # the second is what older receipts call the first
 RELISTED = "relisted_conflict"
 RENAMED = "job_renamed"
 # Disputes over whose work a round is, unlike those over its order or time: it is charged to and failed by nobody.
@@ -98,19 +99,21 @@ def _same_job(group: Sequence[Job]) -> Job:
     start, end = ordered(_same_instant([j.start for j in group]), _same_instant([j.end for j in group]))
     (parent, parent_clash), (runner, runner_clash) = one(j.parent for j in group), one(j.runner for j in group)
     detail, disputed = _same_detail(group)
+    spent = one(j.detail.get("execution_ms") for j in group)[1]  # how long it ran is part of what it cost
     return dataclasses.replace(
         group[0], identity=(one(j.identity[0] for j in group)[0], *group[0].identity[1:]), names=names, status=status,
         reason=reason, start=start, end=end, starts=_union(group, lambda j: j.starts), ends=_union(group, lambda j: j.ends),
-        parent=parent, runner=runner, allocated=not (parent_clash or runner_clash) and all(j.allocated for j in group),
+        parent=parent, runner=runner, allocated=not (parent_clash or runner_clash or spent) and all(j.allocated for j in group),
         cases=None if told is None else told.cases, case_reason=case_reason, faults=_union(group, lambda j: j.faults),
-        quarantined=_union(group, lambda j: j.quarantined), detail=detail, worked=any(j.worked for j in group), hook=all(j.hook for j in group),
+        quarantined=_union(group, lambda j: j.quarantined), detail=detail, worked=any(j.worked or bool(j.cases) for j in group),
+        denied=any(j.denied for j in group), optional=any(j.optional for j in group) and not any(j.status == "passed" and not j.optional for j in group), hook=all(j.hook for j in group),
         notes=tuple(sorted({n for j in group for n in j.notes} | ({"conflicting_detail"} if disputed else set()))))
 
 
 def _job_order(job: Job) -> str:
     """A total order over every field, so records that tie on identity never fall back to input order."""
     return canonical([job.identity, job.uid, job.start, job.end, job.status, job.reason, job.case_reason, job.runner,
-                      job.parent, job.detail, _case_items(job), sorted(job.quarantined), job.notes, job.allocated, job.worked])
+                      job.parent, job.detail, _case_items(job), sorted(job.quarantined), job.notes, job.allocated, job.worked, job.denied, job.optional])
 
 
 def _own_jobs(listings: Sequence[Sequence[Job]]) -> list[Job]:
@@ -151,13 +154,17 @@ def merged_result(rows: Sequence[Result]) -> Result:
     return "unknown", next((reason for _, reason in rows if reason in unsettled or not unsettled and reason), None)
 
 
+def _whole(receipt: Raw) -> dict[str, Any]:
+    """The outcome fields of a receipt as those of any record."""
+    return {"outcome": receipt.get("status"), **{key: receipt.get(key) for key in ("conclusion", "ok", "exit_code")}}
+
+
 def _stated_result(raw: Mapping[str, Any]) -> Result:
     """The outcome the attempt and its receipt state, with an unusable statement kept apart from none."""
     receipt = as_object(raw.get("receipt"))
-    whole = {"outcome": receipt.get("status"), **{key: receipt.get(key) for key in ("conclusion", "ok", "exit_code")}}
-    outer = merged_result([status_of(raw), status_of(whole)])
-    nested = _nested_result(receipt.get("mechanical_checks"))
-    status, reason = outer if outer[0] == "failed" else merged_result([outer, nested])
+    outer = merged_result([status_of(raw), status_of(_whole(receipt))])
+    nested = [_nested_result(receipt.get(key)) for key in _CHECK_BLOCKS]
+    status, reason = outer if outer[0] == "failed" else merged_result([outer, *nested])
     return status, reason if reason in UNSETTLED else None
 
 
@@ -168,11 +175,13 @@ def _nested_result(checks: Any) -> Result:
     if not isinstance(checks, OBJECT):
         return "unknown", "result_unrecognized"
     status, reason = status_of({"outcome": checks.get("status")})
-    flags = [checks[flag] for flag in _RECEIPT_CHECKS if checks.get(flag) is not None]
-    if status == "failed" or False in [flag for flag in flags if isinstance(flag, bool)]:
+    flags, ran = [checks[flag] for flag in _RECEIPT_CHECKS if checks.get(flag) is not None], checks.get("ran")
+    if status == "failed" or any(flag is False for flag in flags):
         return "failed", None
-    if not all(isinstance(flag, bool) for flag in flags):
+    if not all(isinstance(flag, bool) for flag in (*flags, *([] if ran is None else [ran]))):
         return "unknown", "result_unrecognized"
+    if ran is False:
+        return "not_run", None
     return ("unknown", None) if status == "passed" else (status, reason)
 
 
@@ -209,6 +218,8 @@ def _round(group: Sequence[Intake], side: Expected) -> Round:
     pointers = [] if first.mixed else [Pointer(attempt_number(job["run_attempt"]) or 0, read_job(job, workflow), row_claims(job, record.scope))
                                        for record in group for at, job in enumerate(listed_jobs(record.raw)) if at in record.pointers]
     own = tuple(_own_jobs(listings))
+    denials = [holder for raw in raws for holder in (raw, _whole(as_object(raw.get("receipt"))))]
+    unrun = any(as_object(as_object(raw.get("receipt")).get(key)).get("ran") is False for raw in raws for key in _CHECK_BLOCKS)
     renamed = any(len({name[1:] for name in job.names}) > 1 for job in own)  # no later round settles which job that was
     notes = ((len(group) > 1, "repeated_reference"), (clash or runner is not None and usable(runner) is None, "allocation_unresolved"))
     attempt = Attempt(
@@ -222,6 +233,7 @@ def _round(group: Sequence[Intake], side: Expected) -> Round:
         reasons=tuple(sorted({*faults, *context, *([RENAMED] if renamed else [])})), partial=any(map(unreadable, raws)),
         attributed=all(record.attributable for record in group) and not torn and "head_sha" in values,
         worked=any(map(positive_time, raws)) or any(positive_time(receipt) or any(bounds_of(receipt)) for receipt in (as_object(raw.get("receipt")) for raw in raws)),
+        denied=any(says(holder, "not_run") for holder in denials) or unrun and any(job.hook and job.executed for job in own),
         notes=tuple(note for found, note in notes if found), references=len(group))
     return Round(attempt, tuple(sorted(pointers, key=lambda p: (p.round, _job_order(p.job), canonical(p.claims)))))
 
@@ -387,7 +399,7 @@ def _strays(pointer: Pointer, *known: Attempt) -> bool:
     return any(value != context.get(name, value) for name, value in pointer.claims.items())
 
 
-def _contradicts(pointer: Pointer, ran: Attempt, job: Job, lister: Attempt, peers: Iterable[Attempt]) -> bool:
+def _contradicts(pointer: Pointer, ran: Attempt, job: Job, peers: Iterable[Attempt]) -> bool:
     """Does the listing say anything of ``job`` that the round that ran it does not bear out? A pass or a time only the
     listing states is no contradiction, but supplies nothing either; anything adverse is one."""
     told = pointer.job
@@ -396,11 +408,24 @@ def _contradicts(pointer: Pointer, ran: Attempt, job: Job, lister: Attempt, peer
     cases = told.cases is not None and job.cases is not None and told.cases != job.cases or told.case_reason == "case_evidence_invalid" != job.case_reason
     named = any(value is not None and all(value != name[at] for name in job.names) for at, value in enumerate(told.identity) if at)
     held = any(None not in pair and pair[0] != pair[1] for pair in ((told.runner, job.runner), (told.parent, job.parent)))
-    timed = "execution_ms" in told.detail and told.detail["execution_ms"] != job.detail.get("execution_ms", told.detail["execution_ms"])
+    spent = told.detail.get("execution_ms")
+    timed = "execution_ms" in told.detail and (spent != job.detail.get("execution_ms", spent) or spent is None and "execution_ms" not in job.detail)
     ran_after_all = job.status == "not_run" and told.signalled and not job.signalled
     unread = "quarantine_unreadable" in told.notes and "quarantine_unreadable" not in job.notes
-    return any((status, cases, named, held, _strays(pointer, ran, lister), timed, ran_after_all, unread, bool(told.faults - job.faults),
+    return any((status, cases, named, held, timed, ran_after_all, unread, bool(told.faults - job.faults),
                 _apart(told.start, job.start), _apart(told.end, job.end), _misplaced(told, job, ran, peers)))
+
+
+def _at_odds(group: Sequence[Pointer]) -> tuple[bool, bool]:
+    """``(any, of context)``: do the listings of one job contradict each other, whatever the round that ran it says? Each may
+    fit that alone, and still no two of them can be true."""
+    jobs = [pointer.job for pointer in group]
+    facts: list[list[Any]] = [[_case_items(job), job.runner, job.parent, job.detail.get("execution_ms"), *job.identity[1:],
+                               *(end if end.ms is not None else None for end in (job.start, job.end))] for job in jobs]
+    context = any(one(p.claims.get(name) for p in group)[1] for name in {name for p in group for name in p.claims})
+    starts, ends = _union(jobs, lambda j: j.starts), _union(jobs, lambda j: j.ends)
+    backwards = any(start.utc == end.utc and (end.ms or 0) < (start.ms or 0) for start in starts for end in ends)
+    return context or backwards or any(one(values)[1] for values in zip(*facts, strict=True)), context
 
 
 def _disputed(job: Job, told: Iterable[Job]) -> Job:
@@ -416,6 +441,8 @@ def _pointed(rounds: Sequence[Round]) -> list[Attempt]:
     runs = _by_run(a for a in attempts if not a.unsound)
     wrong: dict[tuple[int, Optional[str]], list[Job]] = {}
     liars: set[int] = set()
+    strays: set[int] = set()  # the liars that claim another context: it is open whose work they are
+    listed: dict[tuple[int, str], list[tuple[int, Pointer]]] = {}
     shown: dict[int, dict[str, tuple[Optional[int], Job]]] = {}
     for at, (attempt, pointers) in enumerate(rounds):
         for pointer in pointers:
@@ -423,17 +450,26 @@ def _pointed(rounds: Sequence[Round]) -> list[Attempt]:
             home = homes.get((attempt.source.run, pointer.round))
             ran = None if home is None else next((job for job in attempts[home].own if job.uid == uid), None)
             shown.setdefault(at, {})[canonical([pointer.round, uid])] = (None if ran is None else home, pointer.job if ran is None else ran)
-            if ran is None and _strays(pointer, attempt):  # nothing vouches for its context, so only that of the listing could
-                liars.add(at)
-            elif home is not None and ran is not None and not attempt.unsound and _contradicts(pointer, attempts[home], ran, attempt, runs[attempt.source.run or ""]):
-                wrong.setdefault((home, uid), []).append(pointer.job)
-                liars.add(at)
+            stray = _strays(pointer, attempt) if home is None or ran is None else _strays(pointer, attempts[home], attempt)
+            strays |= {at} if stray else set()  # where nothing else vouches for its context, only that of the listing could
+            if home is not None and ran is not None and not attempt.unsound:
+                listed.setdefault((home, uid), []).append((at, pointer))
+                if stray or _contradicts(pointer, attempts[home], ran, peers=runs[attempt.source.run or ""]):
+                    wrong.setdefault((home, uid), []).append(pointer.job)
+                    liars.add(at)
+    for key, rows in listed.items():
+        odd, context = _at_odds([pointer for _, pointer in rows])
+        if odd:
+            wrong[key] = [pointer.job for _, pointer in rows]
+            liars |= {at for at, _ in rows}
+            strays |= {at for at, _ in rows if context}
+    liars |= strays
     own = [tuple(_disputed(job, wrong[at, job.uid]) if (at, job.uid) in wrong else job for job in a.jobs) for at, a in enumerate(attempts)]
 
     def copy(home: Optional[int], job: Job) -> Job:
         now = job if home is None else next(known for known in own[home] if known.uid == job.uid)
         return dataclasses.replace(now, reused=True, number=None if home is None else attempts[home].number)
-    return [_flagged(dataclasses.replace(a, jobs=(*own[at], *(copy(*shown[at][key]) for key in sorted(shown.get(at, {}))))), *([RELISTED] if at in liars else []))
+    return [_flagged(dataclasses.replace(a, attributed=a.attributed and at not in strays, jobs=(*own[at], *(copy(*shown[at][key]) for key in sorted(shown.get(at, {}))))), *([RELISTED] if at in liars else []))
             for at, a in enumerate(attempts)]
 
 

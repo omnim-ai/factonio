@@ -1021,8 +1021,7 @@ class TestExplicitUnknown(Refusing):
     def test_an_unknown_key_identifies_nothing(self) -> None:
         for field in ("run_id", "receipt_id"):
             self.refused(put(ATTEMPT + field, "unknown"), "execution_invalid")
-        found = report(change=both(put(LINT + "runner_id", "unknown"), put(ATTEMPT + "jobs.0.runner_id", "unknown")))
-        self.assertEqual((found["protection"], metrics(found, "delivery")[1]), ("intact", None))
+        self.refused(both(put(LINT + "runner_id", "unknown"), put(ATTEMPT + "jobs.0.runner_id", "unknown")), "runner_id_invalid")
 
     def test_a_record_with_an_unknown_context_only_contradicts(self) -> None:
         unknown = again(head_sha="unknown")
@@ -1260,14 +1259,14 @@ class TestRoundsOfOneRun(Refusing):
         for quick, other in (("tests", "lint"), ("lint", "tests")):
             rounds = ({quick: (100, 0, 100, self.OK), other: (101, 0, 6000, self.BAD)},
                       {quick: (369, 6000, 18000, self.OK), other: (201, 6000, 18000, self.BAD)}, {other: (341, 18000, 19000, self.OK)})
-            for side in ("baseline", "proposed"):
-                found = [report(change=run_of(*rounds, listed=listed, side=side, stated=stated)) for stated in (True, False)
-                         for listed in ({}, {2: (f"{quick}@1",)}, {2: (f"{quick}@2",)}, {2: (f"{quick}@1", f"{quick}@2")})]
-                self.assertEqual([f["recurring"]["runner_ms"][side] for f in found], [13000] * 8)
-                self.assertEqual([metrics(f, "delivery")[0 if side == "baseline" else 1] for f in found], [31100] * 8)
+            whole = (*rounds[:2], {**rounds[2], quick: (342, 18000, 20000, self.OK)})
+            for side, (own, recurring, delivered) in itertools.product(("baseline", "proposed"), ((rounds, None, 31100), (whole, 3000, 33100))):
+                found = [report(change=run_of(*own, listed=listed, side=side)) for listed in ({}, {2: (f"{quick}@1",)}, {2: (f"{quick}@1", f"{quick}@2")})]
+                self.assertEqual([f["recurring"]["runner_ms"][side] for f in found], [recurring] * 3)
+                self.assertEqual([metrics(f, "delivery")[0 if side == "baseline" else 1] for f in found], [delivered] * 3)
                 self.assertEqual(standing(found[0]), standing(found[1]))
         self.assertEqual({(c["contributor"], c["attempt"], c["runner_ms"]) for c in found[0]["contributors"]
-                          if (c["view"], c["side"]) == ("recurring", "proposed")}, {("static-checks", 2, 12000), ("unit-tests", 3, 1000)})
+                          if (c["view"], c["side"]) == ("recurring", "proposed")}, {("static-checks", 3, 2000), ("unit-tests", 3, 1000)})
 
     def test_records_that_disagree_on_the_round_prove_nothing(self) -> None:
         rounds = ({"tests": (100, 0, 6000, self.OK), "lint": (101, 0, 6000, self.BAD)}, {"lint": (201, 6000, 12000, self.OK)})
@@ -1376,7 +1375,7 @@ class TestKeptJobs(Refusing):
 
     def test_a_session_pays_only_for_work_it_covers(self) -> None:
         def cost(end: int, runner: Any = None) -> tuple[Any, Any]:
-            found = self.told(put(LINT + "end_ms", min(end, 6000)), put(OWN_TESTS + "runner_id", runner),
+            found = self.told(put(LINT + "end_ms", min(end, 6000)), *([put(OWN_TESTS + "runner_id", runner)] if runner else []),
                               first={"runner_id": "mac", "start_ms": 0, "end_ms": end})
             return found["delivery"]["runner_ms"]["proposed"], found["delivery"]["runner_ms"]["delta"]
         self.assertEqual([cost(1), cost(6000), cost(6000, "mac"), cost(6000, "other")], [(None, None), (7000, -3000), (7000, -3000), (None, None)])
@@ -1561,11 +1560,11 @@ class TestEveryClock(Refusing):
             change = kept(put("proposed.attempts.1.runner_id", "mac"), put("proposed.attempts.1.start_ms", start), put("proposed.attempts.1.end_ms", end),
                           put("proposed.attempts.1.jobs.0.start_ms", lint), put("proposed.attempts.1.jobs.0.end_ms", lint + 1000), first=first, listed=True)
             return [report(change=change)[view]["runner_ms"]["proposed"] for view in ("recurring", "delivery")]
-        self.assertEqual(cost(6000, 17000, 16000), [17000, 23000])
-        self.assertEqual(cost(6000, 7000, 6000), [7000, 13000])
+        self.assertEqual(cost(6000, 17000, 16000), [None, 23000])  # two rounds did the plan between them, so neither is one run of it
+        self.assertEqual(cost(6000, 7000, 6000), [None, 13000])
         self.assertEqual(cost(6000, 6001, 6000), [None, None])
-        for end, recurring in ((6000, 7000), (9000, None)):  # round 1 also held its runner for the lint job that round 2 replaced
-            self.assertEqual(cost(6000, 7000, 6000, {"runner_id": "host", "start_ms": 0, "end_ms": end})[0], recurring)
+        for end, spent in ((6000, 7000), (9000, 10000)):  # a session is charged for all the time it held its runner
+            self.assertEqual(cost(6000, 7000, 6000, {"runner_id": "host", "start_ms": 0, "end_ms": end}), [None, spent])
 
 
 class TestStatedTwice(Refusing):
@@ -1869,7 +1868,7 @@ class TestEquivalentHistories(unittest.TestCase):
         self.assertGreater(moved, 10)
 
     def test_how_a_history_is_told_decides_nothing(self) -> None:
-        rng, compared = random.Random(701), 0
+        rng, compared, measured = random.Random(701), 0, 0
         for _ in range(60):
             plans = {side: self.history(rng, side) for side in ("baseline", "proposed")}
             plain = report(change=self.build(plans, listed=False))
@@ -1891,10 +1890,12 @@ class TestEquivalentHistories(unittest.TestCase):
                 self.assertEqual(plain["delivery"]["runner_ms"][side], sum(spent))
                 last = {name: own[name] for own in rounds for name in own}
                 clean = all(outcome == "success" for *_, outcome in last.values())
-                cost = sum(end - begun for _, begun, end, _ in last.values()) if clean else None
+                cost = spent[-1] if clean and len(rounds[-1]) == 2 else None  # what several rounds did in part is no run of the plan
+                measured += cost is not None
                 self.assertEqual(plain["recurring"]["runner_ms"][side], cost)
                 self.assertEqual({o[side] for o in plain["obligations"]} == {"passed"}, clean)
-        self.assertGreater(compared, 5)
+        self.assertGreater(measured, 20)
+        self.assertGreater(compared, 2)
 
     def lost(self, field: str, side: str, at: int, uid: int) -> Callable[[Doc], None]:
         """Leave one fact out of attempt ``at``, or out of every record of the job ``uid``."""

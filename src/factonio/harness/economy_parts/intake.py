@@ -146,6 +146,8 @@ def _context_claims(holder: Raw, name: str, scope: Optional[str]) -> list[str]:
     """What ``holder`` says of one field; the base its journeys were measured against is a claim about its base."""
     if name in _READERS:
         return [read(holder[key]) for key, read in _READERS[name].items() if key in holder]
+    if ("inputs" if name in INPUT_KEYS else name) not in holder and "journey_base_sha" not in holder:
+        return []  # by far the most common answer of a job
     found = [read_dimension_claim(holder, name, scope)]
     if name == "base_sha" and "journey_base_sha" in holder:
         found.append(read_dimension_claim({name: holder["journey_base_sha"]}, name, scope))
@@ -213,6 +215,9 @@ class _Told(NamedTuple):
     faults: frozenset[str]
 
 
+_UNTOLD = _Told(None, None, False, frozenset())
+
+
 def _told(name: str, holders: _Holders, scope: Optional[str], default: Optional[str] = None) -> _Told:
     """The one value the attempt states of a field. One said by the attempt or its receipt, or by every row of it, is that
     of the attempt; ``default`` counts as said by an attempt that is silent."""
@@ -220,6 +225,8 @@ def _told(name: str, holders: _Holders, scope: Optional[str], default: Optional[
     rows = [_context_claims(row, name, scope) for row in holders.rows]
     if default is not None and not _context_claims(holders.outer[0], name, scope):
         outer.append(default)
+    if not (outer or holders.declared or any(rows)):
+        return _UNTOLD
     said = {*outer, *(value for row in rows for value in row), *(v for row in holders.declared for v in _context_claims(row, name, scope))}
     known = said - {INVALID, UNKNOWN}
     checks = ((INVALID in said, f"{name}_invalid"), (UNKNOWN in said, f"{name}_unverified"), (len(known) > 1, MIXED))
@@ -314,6 +321,16 @@ def input_faults(document: Raw, subject: Mapping[str, str], proposed: Raw) -> li
     return claim_faults(document, _claimed(subject), {**{name: value for name, value in told.items() if value is not None}, **subject})
 
 
+def fact_faults(side: Raw, ran: frozenset[str]) -> list[str]:
+    """Why the event among the recorded facts of a side is not that of its attempts, which ``ran`` on these. It is a claim
+    like any other, whether or not a rule asks for it."""
+    facts = as_object(side.get("facts"))
+    told = _told("trigger", _Holders([facts], [], []), None)
+    said = _told("trigger", _Holders([side], [], []), None).value
+    apart = told.value is not None and (said not in (None, told.value) or bool(ran) and told.value not in ran)
+    return [*sorted(told.faults), *(["trigger_conflict"] if apart else [])]
+
+
 def side_faults(side: Raw, subject: Mapping[str, str]) -> list[str]:
     """Why the context a side states is none that its attempts may refer to."""
     return claim_faults(side, _claimed(subject), subject)
@@ -379,12 +396,19 @@ def _unidentified(job: Raw) -> bool:
     return usable(claim_of(job, "name")) is None or any(claim_of(job, key) in (INVALID, UNKNOWN) for key in ("id", "shard", "target"))
 
 
+def _unassigned(row: Raw) -> bool:
+    """Does a record name its runner by something that is no name? A runner that is not recorded is left out instead."""
+    return claim_of(row, "runner_id") in (INVALID, UNKNOWN)
+
+
 def _vet(raw: Raw, side: Expected, subject: Mapping[str, str], around: Enclosing) -> Intake:
     run, now, pointers, unclear, said = _origin(raw)
     jobs = listed_jobs(raw)
     found = _context(raw, [job for at, job in enumerate(jobs) if at not in pointers], side, subject)
+    receipt = as_object(raw.get("receipt"))
+    rows = (*jobs, *_hooks(receipt, RECEIPT_ROWS))
     checks = ((attempt_number(raw.get("attempt")) is None, "attempt_unresolved"), (unreadable(raw), "job_unreadable"),
-              (any(map(_unidentified, (*jobs, *_hooks(as_object(raw.get("receipt")), RECEIPT_ROWS)))), "job_identity_invalid"))
+              (any(map(_unidentified, rows)), "job_identity_invalid"), (any(map(_unassigned, (raw, receipt, *rows))), "runner_id_invalid"))
     context = {"scope": found.scope, **{name: found.values.get(name) for name in _EVENT}}
     stated: dict[str, set[str]] = {**said, **{name: {value} for name, value in context.items() if value is not None}}
     apart = {f"{name}_conflict" for name, values in stated.items() if not found.foreign and values and around.claims[name] - values}

@@ -166,6 +166,7 @@ def public_shard(value: Optional[str], private: Private = NO_BRANCHES) -> Option
     return value if value is not None and value not in private and _SHARD_RE.fullmatch(value) else shown_name(value, private)
 
 
+@lru_cache(maxsize=1024)  # one input states the same few identities over and over
 def _visible(value: str) -> str:
     """What a reader sees of ``value``: no control, format or zero-width characters, and no blanks around it."""
     if value.isascii() and value.isprintable():
@@ -185,7 +186,7 @@ def identifier(value: Any) -> Optional[str]:
     return str(value) if type(value) is int else text_or_none(value) or INVALID
 
 
-@lru_cache(maxsize=1024)  # one input states the same few identities over and over
+@lru_cache(maxsize=1024)
 def _names_nothing(value: str) -> bool:
     shown = _visible(value)
     return bool(shown) and _AROUND_RE.sub("", shown).lower() in _PLACEHOLDERS
@@ -312,15 +313,17 @@ def status_of(raw: Mapping[str, Any]) -> tuple[str, Optional[str]]:
     return status, "result_unrecognized" if status == "unknown" else None
 
 
-def _says_failed(raw: Mapping[str, Any]) -> bool:
-    """Does any outcome field report a failure, whatever the others say?"""
-    return any(read(raw[key]) == "failed" for key, read in _OUTCOME_READERS.items() if raw.get(key) is not None)
+def says(raw: Mapping[str, Any], status: str) -> bool:
+    """Does any outcome field report ``status``, whatever the others say?"""
+    return any(read(raw[key]) == status for key, read in _OUTCOME_READERS.items() if raw.get(key) is not None)
 
 
 CaseKey = tuple[str, str]
 CaseResults = Mapping[CaseKey, tuple[str, ...]]
 Identity = tuple[Optional[str], ...]
 
+
+NAMELESS: CaseKey = ("", "")  # every row that names no case
 
 Fault = tuple[Optional[CaseKey], str]  # a case (``None`` for the job itself) and what was reported against it
 
@@ -349,7 +352,9 @@ class Job:
     starts: frozenset[Instant]
     ends: frozenset[Instant]
     faults: frozenset[Fault]
-    worked: bool = False  # it reports a positive execution time, which shows that it ran but not when
+    worked: bool = False  # it reports a positive execution time, or a copy of it any sign that it ran, but not when
+    denied: bool = False  # some record of it says that it did not run, whatever any other says
+    optional: bool = False  # only a hook that its receipt calls optional reported it
     hook: bool = False  # it is a hook of a receipt, whose times are no measure of a runner
     rumours: frozenset[Fault] = frozenset()  # adverse results that only a reference to it states: open, not proven
     notes: tuple[str, ...] = ()
@@ -378,8 +383,8 @@ class Job:
 def case_key(raw: Any) -> Optional[CaseKey]:
     if not isinstance(raw, OBJECT):
         return None
-    classname, name = raw.get("classname", ""), text_or_none(raw.get("name"))
-    return (classname, name) if isinstance(classname, str) and name is not None else None
+    classname, name = raw.get("classname", ""), usable(text_claim(raw.get("name")))
+    return (classname, name) if name is not None and (classname == "" or usable(text_claim(classname)) is not None) else None
 
 
 def _quarantined(raw: Mapping[str, Any]) -> tuple[frozenset[CaseKey], bool]:
@@ -391,7 +396,7 @@ def _quarantined(raw: Mapping[str, Any]) -> tuple[frozenset[CaseKey], bool]:
 
 def _read_cases(raw: Mapping[str, Any]) -> tuple[Optional[CaseResults], Optional[str]]:
     """``(outcomes by structured case name, reason)`` of a job's literal ``junit_xml``. A row without a name is no owed
-    case, but still shows that something ran and what came of it."""
+    case, but still shows that something ran and what came of it; nor is one whose name or class is a placeholder."""
     text = raw.get("junit_xml")
     if text is None:
         return None, "case_evidence_missing"
@@ -404,7 +409,7 @@ def _read_cases(raw: Mapping[str, Any]) -> tuple[Optional[CaseResults], Optional
         return None, "case_evidence_invalid"
     found: dict[CaseKey, tuple[str, ...]] = {}
     for classname, name, outcome in rows:
-        key = (classname or "", name or "")
+        key = case_key({"classname": classname or "", "name": name}) or NAMELESS
         found[key] = (*found.get(key, ()), outcome if outcome in (FLAKY, CONTRADICTED) else _word_status(outcome))
     return found, None
 
@@ -463,21 +468,22 @@ def read_job(raw: Mapping[str, Any], workflow: Optional[str] = None, hook: bool 
     (start, end), (starts, ends) = ends_of(raw), bounds_of(raw)
     cases, case_reason = _read_cases(raw)
     identity = (workflow or claim_of(raw, "workflow"), claim(raw.get("name")), claim_of(raw, "shard"), claim_of(raw, "target"))
-    named = [claim_of(raw, "id"), claim(raw.get("parent")), claim(raw.get("runner_id"))]
+    named = [claim_of(raw, key) for key in ("id", "parent", "runner_id")]
     uid, parent, runner = map(usable, named)
     quarantined, unreadable = _quarantined(raw)
     detail = _detail(raw, start)
     checks = ((unreadable, "quarantine_unreadable"), (None in detail.values(), "detail_unreadable"))
     return Job(identity, uid, parent, runner, status, reason, start, end,
                not {INVALID, UNKNOWN} & {*named}, cases, quarantined, case_reason, detail,
-               frozenset([identity]), starts, ends, _faults(_says_failed(raw), cases, quarantined), positive_time(raw), hook,
+               frozenset([identity]), starts, ends, _faults(says(raw, "failed"), cases, quarantined), positive_time(raw),
+               says(raw, "not_run"), hook and raw.get("optional") is True, hook,
                notes=tuple(note for found, note in checks if found))
 
 
 RECEIPT_ROWS: tuple[str, ...] = ("required_hooks", "hook_results", "optional_hook_results")
-# What a hook row may state besides its name: every outcome field, its binding context, its explanatory times and every
+# What a hook row may state besides its name: every outcome field, the part of the check it is of, its binding context, its explanatory times and every
 # other sign that it ran.
-_HOOK_FACTS = (*_OUTCOME_READERS, "head_sha", "base_sha", "journey_base_sha", "policy_version", "runner_profile", "inputs",
+_HOOK_FACTS = (*_OUTCOME_READERS, *IDENTITY_KEYS[2:], "head_sha", "base_sha", "journey_base_sha", "policy_version", "runner_profile", "inputs",
                "workflow", "trigger", "repository", "repo", "change", "pr_number", "branch", "duration_s", "resource_wait_s",
                "host", "batch", "execution_ms", "start_ms", "end_ms", "started_at", "completed_at", "junit_xml", "quarantined_cases")
 
@@ -485,7 +491,8 @@ _HOOK_FACTS = (*_OUTCOME_READERS, "head_sha", "base_sha", "journey_base_sha", "p
 def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The raw jobs of a Mechanical Verification receipt: hook wall times explain, they never measure a runner. ``ok`` is
     the verdict of the whole hook (its report gate and reruns too), so a clean exit of its command does not dispute it. A
-    pass of an optional hook, or of one of another kind, is none of the required hook that has the same name."""
+    pass of an optional hook, or of one of another kind, is none of the required hook that has the same name: it is left
+    out beside one the receipt declares or reports, and else marked ``optional``."""
     def rows(key: str) -> list[Any]:
         value = receipt.get(key)
         return value if isinstance(value, list) else []
@@ -495,21 +502,24 @@ def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
         return {k: row[k] for k in _HOOK_FACTS if k in row and not (gated and k == "exit_code")}
 
     kinds: dict[str, list[Any]] = {}
-    for hook in rows("required_hooks"):
-        if isinstance(hook, OBJECT) and hook.get("optional") is not True:
+    declared = [r for r in rows("required_hooks") if isinstance(r, OBJECT)]
+    for hook in declared:
+        if hook.get("optional") is not True:
             kinds.setdefault(canonical(hook.get("name")), []).append(hook.get("kind"))
+    spared = {canonical(r.get("name")) for r in declared} - {*kinds}  # what the receipt declares as optional alone
+    found = [(r, canonical(r.get("name")), key == "optional_hook_results" or r.get("optional", False) is not False or canonical(r.get("name")) in spared)
+             for key in RECEIPT_ROWS[1:] for r in rows(key) if isinstance(r, OBJECT)]
+    owed = {*kinds, *(name for _, name, optional in found if not optional)}
 
-    def result(row: Mapping[str, Any], optional: bool) -> dict[str, Any]:
-        facts, wanted = stated(row), kinds.get(canonical(row.get("name")), [])
-        other = optional or row.get("optional") is True or "kind" in row and None not in wanted and row["kind"] not in wanted
-        lent = bool(wanted) and other and status_of(facts)[0] == "passed"
-        return {"name": row.get("name"), **{k: v for k, v in facts.items() if not (lent and k in _OUTCOME_READERS)}}
+    def result(row: Mapping[str, Any], name: str, optional: bool) -> dict[str, Any]:
+        facts, wanted = stated(row), kinds.get(name, [])
+        other = optional or bool(wanted) and "kind" in row and None not in wanted and row["kind"] not in wanted
+        lent = name in owed and other and status_of(facts)[0] == "passed"
+        return {"name": row.get("name"), "optional": optional, **{k: v for k, v in facts.items() if not (lent and k in _OUTCOME_READERS)}}
 
-    jobs = [result(r, key == "optional_hook_results") for key in RECEIPT_ROWS[1:] for r in rows(key) if isinstance(r, OBJECT)]
-    jobs += [{"name": name, "outcome": "not_run"} for name in rows("not_run_hooks")]
+    jobs = [result(*row) for row in found] + [{"name": name, "outcome": "not_run"} for name in rows("not_run_hooks")]
     seen = {canonical(job["name"]) for job in jobs}
-    declared = [r.get("name") for r in rows("required_hooks") if isinstance(r, OBJECT)]
-    return jobs + [{"name": name} for name in declared if canonical(name) not in seen]
+    return jobs + [{key: r[key] for key in IDENTITY_KEYS[2:] if key in r} | {"name": r.get("name")} for r in declared if canonical(r.get("name")) not in seen]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -574,9 +584,32 @@ def _case_label(joined: str, private: Private) -> Optional[str]:
     return public_name(joined) if _CASE_NAME_RE.fullmatch(joined) and joined not in private else None
 
 
-def _problem(scope: Optional[str], trigger: Optional[str], identity: Identity, level: Optional[str],
-             cases: Optional[tuple[Case, ...]]) -> Optional[str]:
-    checks = ((scope is None, "unresolved_scope"), (trigger in (INVALID, UNKNOWN), "unresolved_trigger"),
+def unusable_row(raw: Mapping[str, Any]) -> list[str]:
+    """What an obligation states that cannot be used, or leaves out although every one needs it. A row that says of itself
+    that it does not know a part of its identity is not one that has no such part."""
+    checks = ((usable(_event_claim(raw, "trigger")) is None and "trigger" in raw, "unresolved_trigger"),
+              (not {INVALID, UNKNOWN}.isdisjoint(_owed_identity(raw)), "unresolved_identity"),
+              (_member(raw.get("source"), SOURCES) is None, "unresolved_source"), (_read_stage(raw.get("stage")) is None, "unresolved_stage"),
+              (_read_case_roster(raw.get("cases"), NO_BRANCHES) is None, "unresolved_precision"))
+    return [code for bad, code in checks if bad]
+
+
+def _event_claim(raw: Mapping[str, Any], key: str) -> Optional[str]:
+    """The trigger or workflow a row names, which is text and never a number."""
+    return text_claim(raw[key]) if key in raw else None
+
+
+def _owed_identity(raw: Mapping[str, Any]) -> Identity:
+    return (_event_claim(raw, "workflow"), *(claim_of(raw, key) for key in IDENTITY_KEYS[1:]))
+
+
+def _read_stage(value: Any) -> Optional[str]:
+    return read_scope(value) or usable(text_claim(value))
+
+
+def _problem(source: Optional[str], stage: Optional[str], scope: Optional[str], trigger: Optional[str], identity: Identity,
+             level: Optional[str], cases: Optional[tuple[Case, ...]]) -> Optional[str]:
+    checks = ((scope is None, "unresolved_scope"), (source is None, "unresolved_source"), (stage is None, "unresolved_stage"), (trigger in (INVALID, UNKNOWN), "unresolved_trigger"),
               (identity[1] is None or bool({INVALID, UNKNOWN} & {*identity}), "unresolved_identity"),
               (cases is None or level is None or (level == "case") != bool(cases), "unresolved_precision"),
               (level == "target" and identity[3] is None, "unresolved_precision"))
@@ -587,13 +620,11 @@ def read_obligation(raw: Mapping[str, Any], label: str, private: Private = NO_BR
     cases = _read_case_roster(raw.get("cases"), private)
     level = _member(raw.get("level", "case" if cases else "job"), LEVELS)
     scope = read_scope(raw.get("scope"))
-    required, trigger = raw.get("required"), text_claim(raw["trigger"]) if "trigger" in raw else None
-    stage = raw.get("stage", raw.get("scope"))
-    identity = (text_claim(raw["workflow"]) if "workflow" in raw else None, *(claim(raw.get(key)) for key in IDENTITY_KEYS[1:]))
-    return Obligation(raw["id"], raw["id"], label, _member(raw.get("source"), SOURCES), trigger,
-                      read_scope(stage) or text_or_none(stage), scope,
+    required, trigger, identity = raw.get("required"), _event_claim(raw, "trigger"), _owed_identity(raw)
+    source, stage = _member(raw.get("source"), SOURCES), _read_stage(raw.get("stage"))
+    return Obligation(raw["id"], raw["id"], label, source, trigger, stage, scope,
                       required if isinstance(required, bool) else None, level, identity, cases or (),
-                      _problem(scope, trigger, identity, level, cases), raw.get("condition") == "unresolved",
+                      _problem(source, stage, scope, trigger, identity, level, cases), raw.get("condition") == "unresolved",
                       raw["id"] if change is None else None, change)
 
 

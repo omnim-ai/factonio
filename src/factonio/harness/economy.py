@@ -22,12 +22,12 @@ from .economy_parts.accounting import (
 from .economy_parts.evidence import (
     EXECUTION_CONFLICT, SURE, UNPLACED, Attempt, Finding, answers, doubt, excusable, judge, ran_unsaid, reported_by,
 )
-from .economy_parts.intake import dimension, enclosing, input_faults, side_faults
+from .economy_parts.intake import dimension, enclosing, fact_faults, input_faults, side_faults
 from .economy_parts.reconcile import disordered, read_side, settle
 from .economy_parts.records import (
-    INPUT_KEYS, LEVELS, SCHEMA_VERSION, SCOPES, SIDES, WITHHELD, EconomyInputError as EconomyInputError, Job, Names,
+    CONTRADICTED, INPUT_KEYS, LEVELS, SCHEMA_VERSION, SCOPES, SIDES, WITHHELD, EconomyInputError as EconomyInputError, Job, Names,
     Obligation, Private, canonical, group_obligations_by_job, is_placeholder, label_names, opaque, nested, public_name, public_shard,
-    read_obligations, require, require_shallow, shown_ms, shown_name, text_claim, text_or_none, usable, usable_rows,
+    read_obligations, require, require_shallow, shown_ms, shown_name, text_claim, text_or_none, unusable_row, usable, usable_rows,
 )
 
 _REPOSITORY_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){1,8}")
@@ -75,13 +75,17 @@ _TEXT = {
     "workflow_conflict": "records of this one side or run claim different workflows",
     "obligation_repeated": "another obligation can be answered by the same execution, which cannot prove both",
     "job_renamed": "one job id is given to jobs of different names, so which of them it was is not known",
+    "optional_result": "only an optional hook reported it, which proves no required check",
+    "runner_id_invalid": "a job or session names its runner by a null, placeholder or malformed id, so whose time it was is not known",
     "job_identity_invalid": "a job or hook has no usable name, or states an id, shard or target that is not usable",
     "relisted_conflict": "attempts of one run state different facts about this one job",
-    "partial_rerun": "its last clean run lists again work of an earlier attempt, so no feedback time covers the whole plan",
+    "partial_rerun": "a later round of the same run passed too, so no single feedback time covers the plan",
     "unresolved_scope": "its scope is not resolved",
     "unresolved_trigger": "its trigger is not usable",
     "unresolved_identity": "it names no usable job, shard, target or command",
     "unresolved_precision": "its precision does not agree with its target or case roster",
+    "unresolved_source": "it names no usable source, so the inventory is incomplete",
+    "unresolved_stage": "it names no usable stage, so the inventory is incomplete",
     "required_unknown": "whether it is required is not known, so it is treated as owed",
     "condition_unresolved": "its trigger condition is not resolved; that is not an exemption",
     "command_precision": "only a command result is shown; no individual case was observed",
@@ -129,7 +133,7 @@ _TEXT = {
     "owed_work_changed": "the two sides did not owe or run the same checks, so less work is not a saving",
     "run_not_passed": "its last run did not pass, so its cost is not an efficiency result",
     "delivery_context_mixed": "some delivery work ran in a different or unverified context",
-    "no_complete_run": "no single clean run covers the whole owed plan",
+    "no_complete_run": "no single clean round ran the whole owed plan",
     "plan_repeated": "several runs of one round did the same owed work, so none of them alone stands for the plan",
     "runner_time_unknown": "runner time is not fully measured",
     "feedback_unknown": "the trigger or the final result has no usable time",
@@ -295,12 +299,12 @@ def _read_policy(raw: Mapping[str, Any], proposed: Mapping[str, Any], private: P
     fingerprint = hashlib.sha256(canonical(frozen).encode("utf-8")).hexdigest()
     version = usable(text_claim(raw.get("version")))
     changes = _changes(prior, head, obligations)
+    rows = {code for row in (*prior.values(), *head.values()) for code in unusable_row(row)}
     checks = ((version is None, "policy_version_unverified"),
               (raw.get("complete") is not None and raw["complete"] is not True or len(prior) != len(listed), "inventory_incomplete"),
-              (raw.get("fingerprint") not in (None, fingerprint), "policy_fingerprint_changed"),
-              (any("trigger" in row and usable(text_claim(row["trigger"])) is None for row in (*prior.values(), *head.values())), "unresolved_trigger"))
+              (raw.get("fingerprint") not in (None, fingerprint), "policy_fingerprint_changed"))
     return _Policy(version, fingerprint, obligations, raw["rules"], raw.get("limits") or [], changes,
-                   [*unusable, *(code for bad, code in checks if bad)],
+                   [*unusable, *(code for bad, code in checks if bad), *sorted(rows)],
                    ["head_inventory_unreadable"] if declared is not None and len(head) != len(declared) else [], private)
 
 
@@ -316,15 +320,12 @@ def _rule_holds(rule: Mapping[str, Any], policy: _Policy, base: Optional[str], f
     return all(canonical(facts[key]) == canonical(value) for key, value in when.items())
 
 
-def _event_disputed(side: Mapping[str, Any], attempts: Sequence[Attempt], scope: Optional[str]) -> bool:
-    """Do the recorded facts name another event than the side or its attempts do, those of ``scope`` where it has any?"""
-    facts = side.get("facts")
-    if not isinstance(facts, Mapping) or "trigger" not in facts:
-        return False
-    fact, stated = usable(text_claim(facts["trigger"])), usable(text_claim(side["trigger"])) if "trigger" in side else None
-    known = [(a.scope, a.trigger) for a in attempts if a.trigger is not None and not a.foreign]
-    ran = {trigger for of, trigger in known if of == scope} or {trigger for _, trigger in known}
-    return fact is None or stated not in (None, fact) or bool(ran) and fact not in ran
+def _events(attempts: Sequence[Attempt], scope: Optional[str] = None) -> frozenset[str]:
+    """The events the attempts of the selected head ran on, those of ``scope`` where it has any: no earlier head and no
+    attempt without credit vouches for one that they do not name."""
+    current = [a for a in attempts if a.trigger is not None and not (a.foreign or a.history)]
+    known = [(a.scope, a.trigger) for a in ([a for a in current if a.credited] or current) if a.trigger is not None]
+    return frozenset({trigger for of, trigger in known if of == scope} or {trigger for _, trigger in known})
 
 
 def _exclusions(policy: _Policy, side: Mapping[str, Any], attempts: Sequence[Attempt],
@@ -336,7 +337,7 @@ def _exclusions(policy: _Policy, side: Mapping[str, Any], attempts: Sequence[Att
         target = rule.get("obligation")
         if not isinstance(target, str):
             continue
-        holds = None if _event_disputed(side, attempts, scopes.get(target)) else _rule_holds(rule, policy, base, side.get("facts"))
+        holds = None if fact_faults(side, _events(attempts, scopes.get(target))) else _rule_holds(rule, policy, base, side.get("facts"))
         if holds is None:
             unverified.add(target)
         elif holds:
@@ -393,7 +394,7 @@ def _read_sides(raw: Mapping[str, Mapping[str, Any]], document: Mapping[str, Any
         attempts = settle(read[name], read.get(next(s for s in SIDES if s != name), []))
         findings = _judge_side(policy, side, attempts, base, name == "proposed")
         found = _Side(side, attempts, unreadable[name], findings, allocate(attempts, names), None,
-                      {a.order: _adverse(policy, name, findings, a) for a in attempts}, faults[name])
+                      {a.order: _adverse(policy, name, findings, a) for a in attempts}, [*faults[name], *fact_faults(side, _events(attempts))])
         owed = [ob for ob in policy.obligations if ob.change is None and _work(ob, found)]
         out[name] = found._replace(plan=representative(owed, findings, attempts, found.allocation))
     return out
@@ -701,10 +702,13 @@ def _attempt_rows(policy: _Policy, name: str, side: _Side, names: Names) -> list
 
 def _verdict(job: Job) -> str:
     """What a job leaves behind. A failure that something else said of the very same job disputes is unsettled, not gone."""
-    if job.status == "failed" or not job.faults and job.reason != "conflicting_evidence":
-        return job.status
-    red = any("failed" in words for words in (job.cases or {}).values())
-    return "unknown" if red or job.reason == "conflicting_evidence" else job.status
+    return "unknown" if job.status != "failed" and (_red(job) or job.reason == "conflicting_evidence") else job.status
+
+
+def _red(job: Job) -> bool:
+    """Does any record of the job report a failure, of it or of a case, be it flaky, quarantined or without a name? So do
+    suite totals that no case explains."""
+    return any(word == "failed" for _, word in job.faults) or any(CONTRADICTED in words for words in (job.cases or {}).values())
 
 
 def _first_failed(policy: _Policy, attempt: Attempt) -> bool:
@@ -713,7 +717,8 @@ def _first_failed(policy: _Policy, attempt: Attempt) -> bool:
 
 
 def _optional(policy: _Policy, attempt: Attempt, job: Job) -> bool:
-    return any(ob.required is False and answers(ob, attempt, job) == SURE for ob in policy.obligations)
+    """Only the prior policy excuses a job: what the head declares rewrites the history of neither side."""
+    return any(ob.required is False and ob.change is None and answers(ob, attempt, job) == SURE for ob in policy.obligations)
 
 
 def _left_open(policy: _Policy, side: _Side, scope: str) -> Optional[str]:
@@ -723,7 +728,7 @@ def _left_open(policy: _Policy, side: _Side, scope: str) -> Optional[str]:
     last: dict[str, tuple[Attempt, Job]] = {}
     order = ("passed", "unknown", "failed")
     done = [(a, job) for a in side.attempts if a.credited and a.scope == scope for job in a.own
-            if job.status in ("passed", "failed") or job.reason == "conflicting_evidence"]
+            if job.status in ("passed", "failed") or _verdict(job) == "unknown" and (_red(job) or job.reason == "conflicting_evidence")]
     for a, job in sorted(done, key=lambda row: (row[0].place, order.index(_verdict(row[1])))):
         last[canonical([a.values.get("workflow"), a.trigger, job.identity[1:]])] = (a, job)
     found = {_verdict(job) for a, job in last.values() if not _optional(policy, a, job)}
