@@ -393,7 +393,7 @@ class TestEarlyAssessmentServedRepair(_Transitions):
                     meta[field] = f"see {NAME}"
                 _complete(aid, meta)
                 before, inbox = json.dumps(_Api().unit()), json.dumps(_Api().inbox())
-                if field in ("fix", "recommendation"):  # the repair, or the recorded reason, would be withheld whole
+                if field in ("fix", "finding_ids", "recommendation"):  # the repair, or the recorded reason, would not arrive
                     self.assertNotIn(NAME.lower(), (before + inbox).lower())
                     self.assertNotIn("complete_fix", _owner_step()[2])
                     refused = _post(aid)
@@ -869,10 +869,16 @@ import json, os, sys
 os.environ.update(json.loads(sys.argv[1]))
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect_closing
-from hermes_cli.plugins import discover_plugins
+from hermes_cli.plugins import discover_plugins, invoke_hook
 discover_plugins()
+metadata = json.loads(sys.argv[3])
 with connect_closing() as conn:
-    assert kb.complete_task(conn, sys.argv[2], summary="assessed", metadata=json.loads(sys.argv[3]))
+    assert kb.claim_task(conn, sys.argv[2])
+os.environ["HERMES_KANBAN_TASK"] = sys.argv[2]
+blocked = invoke_hook("pre_tool_call", tool_name="kanban_complete", args={"summary": "assessed", "metadata": metadata})
+assert not blocked, blocked
+with connect_closing() as conn:
+    assert kb.complete_task(conn, sys.argv[2], summary="assessed", metadata=metadata)
 """
 
 
@@ -1243,10 +1249,15 @@ class TestEarlyAssessmentCompletionNotAVisit(_Transitions):
                              read_model_cache_files_created=created["outside"], sqlite_sidecars_created=created["sidecars"],
                              **_stop(aid))
                     self.assertEqual((set(after["stores"]), updated, same_rows), (set(first["stores"]), [], True), name)
+                    sidecars = created.pop("sidecars")  # overlapping reads can leave the pause panel's writability probe's behind
+                    self.assertEqual((created, after["outside"]), ({"stores": 0, "outside": 0}, before["outside"]), name)
+                    self.assertTrue(sidecars == 0 or name == "concurrent", (name, sidecars))
                     self.assertEqual({c // 100 for c in codes}, {4} if name.startswith("failed") else {2}, codes)
                 self.answered_once(aid, case="get_writes", read="after all of them")
 
     def test_early_assessment_an_interrupted_first_view_neither_strands_nor_proves_a_completion(self):
+        from factonio.projections import workstreams
+
         for proven, (leftover, partial) in itertools.product((True, False), (("killed mid-read", None), (
                 "partial cache files", "{"), ("empty cache files", ""))):
             facts = {"case": "interrupted_first_view", "first_view": leftover, "completion": "proven" if proven else "unproven"}
@@ -1259,7 +1270,9 @@ class TestEarlyAssessmentCompletionNotAVisit(_Transitions):
                 before, rows = _files(home)["stores"], _stored(home)
                 killed = _killed_reader()
                 if partial is not None:
-                    _owner_step()
+                    persist = workstreams.persist  # as a revision left them that persisted these views too
+                    with mock.patch.object(workstreams, "persist", lambda *a, _all=persist, **_kw: _all(*a)):
+                        _owner_step()
                     views = [p for p in (home.parent / ".cache").rglob("*.json")]
                     self.assertGreater(len(views), 0)
                     for view in views:

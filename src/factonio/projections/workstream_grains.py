@@ -9,7 +9,7 @@ import os
 import threading
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Hashable, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Collection, Hashable, Mapping, NamedTuple, Optional, Sequence
 
 from .. import summaries, trail
 from ..arena.arena.manifests import runs_root, safe_workstream
@@ -227,15 +227,16 @@ def restore(head: Optional[Header]) -> None:
 
 
 def persist(head: Optional[Header], views: Mapping[str, WorkstreamView], versions: Mapping[str, Hashable],
-            extra: Sequence[Entry] = ()) -> None:
+            extra: Sequence[Entry] = (), *, assessed: Collection[str] = ()) -> None:
     """Write each freshly computed view whose projection no write raced (and whose workstream has no arena), plus
-    ``extra`` entries, after the read that computed them published cleanly."""
+    ``extra`` entries, after the read that computed them published cleanly. A read of ``assessed`` workstreams (the ones
+    with a Retry assessment) writes no file: their views are never persisted, and ``extra`` only beside another view, so neither does a failed one."""
     if head is None:
         return
     with _GRAINS_LOCK:
         grains = {n: g for n in views if (g := GRAINS.get(n)) is not None and g.token is not _UNSURE
                   and g.version == versions.get(n)}
     entries = [Entry((VIEW, n), g.version, (g.reads, g.token, g.grain), views[n]) for n, g in grains.items()
-               if _own_base(g) and not has_arena(n)]
-    if entries or extra:
+               if _own_base(g) and not has_arena(n) and n not in assessed]
+    if entries:
         store.save(head, [*entries, *extra], memo.MAX_ENTRIES)

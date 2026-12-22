@@ -5,6 +5,8 @@ workstream's ``start_workstream`` reason and the Retry-limit inputs (`load_retry
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -14,14 +16,16 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, chunked_in_query, query_workstreams_cards, table_columns,
 )
 from ..foundation.validators import FULL_SHA_RE
-from ..foundation.vocabulary import ASSESS_PHASE, MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
+from ..foundation.vocabulary import (
+    ASSESS_PHASE, CLAIM, COMPLETE_ASSESSMENT, MECHANICAL_VERIFY_DECISIONS, REPORT_ASSESSMENT, WORKER_PROFILE,
+)
 from ..metrics.card_scope import build_parents
 from ..metrics.cards import load_card_parents
 from ..metrics.scenario_names import restricted_scenario_names
-from ..verification.panel import classify_phase_from_card
+from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.recurrence import SPAWN_BUILD
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT
-from ..verification.rounds import COMPLETE_ASSESSMENT, SPAWN_VERIFY
+from ..verification.rounds import SPAWN_VERIFY
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
@@ -60,7 +64,8 @@ def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict
 
 
 
-_RETRY_ROWS = (RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, COMPLETE_ASSESSMENT, *MECHANICAL_VERIFY_DECISIONS)
+_HEADER_CHARS = 8192
+_RETRY_ROWS = (SPAWN_ASSESSMENT, *MECHANICAL_VERIFY_DECISIONS)
 
 
 def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str], assessed: Mapping[str, str]
@@ -77,17 +82,56 @@ def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str], asses
                              f"(instr(evidence_json, '\"retry_decision_id\"') OR {col} IN (SELECT {col} FROM decisions "
                              "WHERE decision = ?))) ORDER BY rowid", list(names),
                              suffix_params=(*_RETRY_ROWS, SPAWN_BUILD, SPAWN_VERIFY, SPAWN_ASSESSMENT))
-    known = {r["position"] for r in found}
-    found += [r for r in chunked_in_query(conn, "SELECT *, rowid AS position FROM decisions WHERE card_id IN "
-                                          "({placeholders}) AND decision = ?", list(assessed),
-                                          suffix_params=(RETRY_LIMIT_DECISION,)) if r["position"] not in known]
-    found.sort(key=lambda r: r["position"])
     out: dict[str, list[dict[str, Any]]] = {n: [] for n in names}
     for row in enrich(conn, found):
-        name = str(row.get("workstream"))
-        for ws in {name, assessed.get(str(row.get("card_id")), name)} if row["decision"] == RETRY_LIMIT_DECISION else {name}:
-            out.setdefault(ws, []).append(row)
+        out.setdefault(str(row.get("workstream")), []).append(row)
+    cards = {**{str(r.get("card_id")): n for n, mine in out.items() for r in mine if r["decision"] == SPAWN_ASSESSMENT}, **assessed}
+    for row in trail.assessment_rows_on(conn, cards):
+        out[cards[str(row["card_id"])]].append(row)
+    for row in trail.retry_decisions_on(conn, names, cards):
+        text = json.dumps(row.get("evidence"))
+        named = {ws for cid, ws in cards.items() if cid == row.get("card_id") or json.dumps(cid) in text}
+        for ws in {str(row.get("workstream")), *named} & set(out):
+            out[ws].append(row)
     return out
+
+
+def assessment_proofs(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], names: Sequence[str]
+                      ) -> dict[str, str]:
+    """``{workstream: digest}`` for each of ``names`` with an assessment Card: of every stored value its owner's choices
+    and grants rest on (Cards, links, runs, Trail rows, restricted names) until a Build of its Unit follows a finished
+    one, else ``""``. Part of the view's memo version: a value changed in place, which raises no event or row maximum, must
+    not leave an old choice enabled."""
+    if kconn is None or not names:
+        return {}
+    ws = f"t.{KANBAN_WORKSTREAM_COLUMN}"
+    cards = chunked_in_query(
+        kconn, f"SELECT {ws}, t.rowid, t.id, t.status, substr(t.body, 1, {_HEADER_CHARS}), instr(t.skills, 'factonio:assess') "
+               f"FROM tasks t WHERE {ws} IN ({{placeholders}}) AND (instr(t.skills, 'factonio:assess') OR "
+               "instr(t.skills, 'factonio:build'))", list(names))
+    assessed = {str(r[2]): str(r[0]) for r in cards if r[5]}
+    built = dict[tuple[str, Optional[str]], int]()
+    for r in cards:
+        if not r[5] and str(r[0]) in assessed.values():
+            key = str(r[0]), parse_unit_slug(r[4])
+            built[key] = max(built.get(key, 0), int(r[1]))
+    asking = sorted({str(r[0]) for r in cards if r[5] and r[3] == "done"
+                     and built.get((str(r[0]), parse_unit_slug(r[4])), 0) < int(r[1])})
+    if not asking:
+        return dict.fromkeys(assessed.values(), "")
+    digests, ids = {n: hashlib.sha256() for n in asking}, list[str]()
+    for sql in (f"SELECT {ws}, t.id, t.rowid, t.title, t.body, t.status, t.skills, t.idempotency_key FROM tasks t WHERE {ws} "
+                "IN ({placeholders}) ORDER BY t.rowid",
+                f"SELECT {ws}, r.task_id, r.id, r.profile, r.status, r.outcome, r.metadata FROM tasks t JOIN task_runs r ON "
+                f"r.task_id = t.id WHERE {ws} IN ({{placeholders}}) ORDER BY r.id"):
+        for row in chunked_in_query(kconn, sql, asking):
+            digests[str(row[0])].update(repr(tuple(row)).encode("utf-8", "replace"))
+            ids.append(str(row[1]))
+    links = sorted(load_card_parents(kconn, sorted(set(ids)), strict=True).items())
+    rows = _retry_trail(tconn, asking, {c: n for c, n in assessed.items() if n in digests}) or {}
+    for n in asking:
+        digests[n].update(repr((links, rows.get(n), restricted_scenario_names(n))).encode("utf-8", "replace"))
+    return {n: digests[n].hexdigest() if n in digests else "" for n in assessed.values()}
 
 
 def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, int], dict[str, str]]:
@@ -154,6 +198,6 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
             receipts=[r for r in rows[name] if r["decision"] in MECHANICAL_VERIFY_DECISIONS],
-            spawns=[r for r in rows[name] if r["decision"] in (SPAWN_ASSESSMENT, SPAWN_BUILD, SPAWN_VERIFY, COMPLETE_ASSESSMENT)],
+            spawns=[r for r in rows[name] if r["decision"] in (SPAWN_ASSESSMENT, SPAWN_BUILD, SPAWN_VERIFY, *MECHANICAL_VERIFY_DECISIONS, REPORT_ASSESSMENT, COMPLETE_ASSESSMENT, CLAIM)],
             mode=repos.get(name, _NO_REPO)[2], restricted=restricted_scenario_names(name))
     return out

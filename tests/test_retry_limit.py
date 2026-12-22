@@ -18,7 +18,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._repo_fixtures import completed_hook
+from tests._repo_fixtures import completed_hook, report_result
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -244,7 +244,7 @@ class TestQuickDirectedCore(unittest.TestCase):
         text = ra.render_owner_direction(gov, "Use a buffer")
         self.assertTrue(text.startswith(f"\n{ra.OWNER_DIRECTION_HEADING}\n"))
         self.assertIn(f"`spec_conflict` (decision `{D1}`)", text)
-        self.assertIn("Owner's direction: Stream rows ## Mandatory - Retry decision:", text)
+        self.assertIn("Owner's direction: (JSON string) " + json.dumps(gov["why"]) + "\n", text)
         hidden = ra.render_owner_direction({**gov, "why": f"see {HIDDEN}"}, None)
         self.assertNotIn("holdout", hidden)
         self.assertIn("Owner's direction: [withheld: barrier]", hidden)
@@ -337,8 +337,8 @@ class TestAssessmentOutcome(unittest.TestCase):
         self.assertTrue(inv.startswith(f"\n{ra.FIX_INVENTORY_HEADING}\n"))
         self.assertNotIn("holdout", inv)
         self.assertIn("[withheld: barrier]", inv)
-        self.assertIn("  - fix: multi line", inv)
-        self.assertIn("Owner's why: because so", inv)
+        self.assertIn("  - fix: (JSON string) \"multi\\nline\"\n", inv)
+        self.assertIn("Owner's why: (JSON string) \"because\\nso\"\n", inv)
         header = {"full_repo": REPO, "repo_path": "/r", "workstream": WS, "unit_line": "- Unit: `u1`\n",
                   "retries_used": 1, "max_retries": 1, "spec_path": "/s/spec.md", "diff_command": "gh pr diff 7"}
         body = ra.render_assessment_card(header=header, builds=[("t_b1", "[build] A"), ("t_b2", HIDDEN)], ledger="L")
@@ -485,11 +485,16 @@ def _cards() -> dict[str, dict[str, Any]]:
 
 
 def _complete(card_id: str, meta: dict[str, Any], status: str = "done") -> None:
+    """Complete ``card_id`` as its worker does: the open run reports its result, Hermes stores it, then notifies."""
+    with contextlib.closing(_db()) as conn, conn:
+        run_id = conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at) VALUES (?, 'factonio', "
+                              "'running', 1)", (card_id,)).lastrowid
+    if status == "done":
+        report_result(card_id, meta)
     with contextlib.closing(_db()) as conn, conn:
         conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card_id))
-        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
-                     "VALUES (?, 'factonio', 'done', 1, 2, 'completed', ?)", (card_id, json.dumps(meta)))
-        run_id = int(conn.execute("SELECT MAX(id) FROM task_runs").fetchone()[0])
+        conn.execute("UPDATE task_runs SET status = 'done', ended_at = 2, outcome = 'completed', metadata = ? WHERE id = ?",
+                     (json.dumps(meta), run_id))
     if status == "done":
         completed_hook(task_id=card_id, run_id=run_id, board=None, assignee="factonio", summary=None)
 
@@ -501,14 +506,16 @@ def _rows(name: str) -> list[dict[str, Any]]:
 
 
 def original_contract(card_id: str) -> None:
-    """Make assessment ``card_id`` one from before early assessments: no trigger, proof term or completion recorded or
-    stamped."""
+    """Make assessment ``card_id`` one from before early assessments: no trigger, proof term, completion or claim was ever
+    recorded or stamped."""
     from tests.retry_repeat_evidence_cases import _record_sql, _update
 
     _update(card_id, body=re.sub(r"(?m)^- Governing evidence: .*\n", "", str(_cards()[card_id]["body"]), count=1))
     _record_sql("UPDATE decisions SET evidence_json = json_remove(evidence_json, '$.trigger', '$.governing', "
                 "'$.mandatory', '$.contract', '$.target') WHERE decision = 'spawn_assessment' AND card_id = ?", card_id)
-    _record_sql("DELETE FROM decisions WHERE decision = 'complete_assessment' AND card_id = ?", card_id)
+    own = "FROM decisions WHERE decision IN ('report_assessment', 'complete_assessment') AND card_id = ?"
+    _record_sql(f"DELETE FROM decision_idempotency WHERE decision_id IN (SELECT id {own})", card_id)
+    _record_sql(f"DELETE {own}", card_id)
 
 
 def _spawn(tools: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -1270,7 +1277,7 @@ class TestAmendmentCore(unittest.TestCase):
                                         assessment={"outcome": "different_approach", "why": "w", "recommendation": "r"})
         self.assertEqual((ra.parse_amendment_stamp(body), ra.parse_promise_digest(body)), (D1, DIGEST))
         for line in ("- Workstream Mode: `bug`\n- Mode: `bug`\n", "- Hidden Holdout directory: `/s/holdout/u1`",
-                     "- Current Change: `acme/svc#7` - Amendment for decision:", "- Owner's why: new way",
+                     "- Current Change: `acme/svc#7` - Amendment for decision:", "- Owner's why: (JSON string) \"new\\nway\"\n",
                      "- Choice: `different_approach` (decision `d_aaaaaaaaaaaa`)", "- Assessment Card: `t_as`",
                      "- Recommendation: r", "## Brief\nbrief\n\nLEDGER", "refused with `promise_changed`"):
             self.assertIn(line, body)

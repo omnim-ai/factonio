@@ -26,7 +26,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification import recurrence as rec  # noqa: E402
 from tests import test_retry_limit as trl  # noqa: E402
 from tests.retry_repeat_evidence_cases import (  # noqa: E402
-    GHE, GOVERNING, LANES, MODES, _effects, _metadata, _owner_step, _record_sql, _restore, _summary, _update, _via,
+    GHE, GOVERNING, LANES, MODES, _bound, _effects, _metadata, _owner_step, _record_sql, _restore, _summary, _update, _via,
 )
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _tools  # noqa: E402
@@ -61,7 +61,7 @@ def _rejected(build: str, name: str, header: str = "", *, lane: str = "code", he
     """Complete ``build`` on PR #7 at ``head`` and reject it with an independent Verify Card ``name``."""
     _complete(build, {"pr_number": 7, "repo": REPO, "head_sha": head})
     report = meta or {"findings": [dict(trl.UNRELATED)], "prior_findings": []}
-    _seed([{**card(name, lane, 0, header=target_stamp(7, head, 2) + (header or prior_header(linkable=None))),
+    _seed([{**card(name, lane, 0, header=target_stamp(7, head, 2) + (_bound(header) or prior_header(linkable=None))),
             "created_at": 4_000_000_000, "parents": (build,)}],
           {name: [run(verdict="reject", head_sha=head, **report)]})
 
@@ -162,8 +162,11 @@ class TestEarlyAssessmentExactGrant(_Case):
                         conn.execute("DELETE FROM task_runs WHERE id = (SELECT max(id) FROM task_runs WHERE task_id = ?)",
                                      (aid,))
                     self.step(builds=0, decisions=1, phase="newer_run_lost", **facts)  # its completion is still recorded
-                    _record_sql("DELETE FROM decisions WHERE rowid = (SELECT max(rowid) FROM decisions WHERE decision = "
-                                "'complete_assessment')")  # as if that newer run had never completed
+                    newest = "(SELECT id FROM decisions WHERE decision = 'complete_assessment' ORDER BY rowid DESC LIMIT 1)"
+                    gone = _record_sql(f"SELECT rowid, * FROM decisions WHERE id = {newest}")[0]
+                    _record_sql("DELETE FROM decisions WHERE id = ?", gone[1])
+                    self.step(builds=0, decisions=1, phase="newer_run_and_record_lost", **facts)  # its claim still says so
+                    _record_sql("DELETE FROM decision_idempotency WHERE decision_id = ?", gone[1])  # it never completed
                 build = self.step(builds=1, decisions=1, ok=True, phase="restored", **facts)["task_id"]
                 body, [decision] = _cards()[build]["body"], _rows("retry_limit_decision")
                 approved = rec_inventory(result, decision["why"])

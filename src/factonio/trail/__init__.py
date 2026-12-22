@@ -110,6 +110,8 @@ if TYPE_CHECKING:
     from .retry_decided import (
         query_retry_decisions as query_retry_decisions, retry_decided_id as retry_decided_id,
         retry_decided_locked as retry_decided_locked, completion_recorded_id as completion_recorded_id,
+        assessment_rows as assessment_rows, assessment_rows_on as assessment_rows_on, claim_answer as claim_answer,
+        claim_completion as claim_completion, reported_result as reported_result, retry_decisions_on as retry_decisions_on,
     )
     from .gate_snapshots import (
         MAX_GATE_CHECKS as MAX_GATE_CHECKS,
@@ -210,7 +212,8 @@ else:
         "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail "
         "workstream_repos_from_trail",
         ".closure_marks": "workstream_closure_marks_from_trail",
-        ".retry_decided": "completion_recorded_id query_retry_decisions retry_decided_id retry_decided_locked",
+        ".retry_decided": "assessment_rows assessment_rows_on claim_answer claim_completion completion_recorded_id "
+        "query_retry_decisions reported_result retry_decided_id retry_decided_locked retry_decisions_on",
         ".gate_snapshots": "MAX_GATE_CHECKS PENDING_TTL_S TERMINAL_TTL_S capture_gate_snapshot gate_snapshot_tokens "
         "gate_snapshots_dir is_gate_snapshot_due public_gate_snapshot read_gate_snapshot "
         "read_gate_snapshots_for_targets write_gate_snapshot",
@@ -320,6 +323,12 @@ __all__ = [
     "retry_decided_id",
     "retry_decided_locked",
     "completion_recorded_id",
+    "assessment_rows",
+    "assessment_rows_on",
+    "claim_answer",
+    "claim_completion",
+    "reported_result",
+    "retry_decisions_on",
     "design_decided",
     "workstream_modes_from_trail",
     "workstream_repos_from_trail",

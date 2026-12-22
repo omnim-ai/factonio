@@ -1918,9 +1918,9 @@ def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: 
     unfiltered suite runs them as modules of their own (`tests.test_retry_persisted_cases`, `tests.test_retry_episodes`)."""
     if loader.testNamePatterns:
         from tests import retry_authorization_cases as authorization, retry_repeat_evidence_cases as persisted
-        from tests import retry_transition_cases as transitions, test_retry_episodes as episodes
+        from tests import retry_proof_cases as proof, retry_transition_cases as transitions, test_retry_episodes as episodes
 
-        tests.addTests(loader.loadTestsFromTestCase(case) for module in (persisted, authorization, transitions, episodes)
+        tests.addTests(loader.loadTestsFromTestCase(case) for module in (persisted, authorization, transitions, proof, episodes)
                        for case in module._cases())
     return tests
 

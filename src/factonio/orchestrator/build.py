@@ -52,10 +52,11 @@ from .common import (
     unit_field,
     unit_line,
 )
+from ..verification.recurrence import RetryAuthority
 from ..verification.retry_assessment import ledger_open_code_ids, retry_decision_stamp_line
 from ..verification.review_correction import correction_section, mandatory_findings_stamp, parse_mandatory_findings
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
-from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
+from .guards import guard_closed_workstream, guard_non_code_only, require_same_admission, retry_findings_ledger
 from .retry_limit import guard_retry_limit
 from .verify_cards import ref_check_cwd, validate_local_branch
 
@@ -157,8 +158,9 @@ def seed_worktree_branch(
 
 
 def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                       allow_closed: bool, idempotency_key: Optional[str]) -> tuple[dict[str, Any], bool, str, str]:
-    """``(trail evidence, replay, header stamp lines, generated sections)``: closed-workstream, non-code-only
+                       allow_closed: bool, idempotency_key: Optional[str]
+                       ) -> tuple[dict[str, Any], bool, str, str, Optional[RetryAuthority]]:
+    """``(trail evidence, replay, header stamp lines, generated sections, the authority that allowed it)``: closed-workstream, non-code-only
     (`guards.guard_non_code_only`), advisory-only and Retry-limit (`retry_limit.guard_retry_limit`) and complete-round
     guards, then a Retry's ``## Fix Inventory`` (under an owner's ``complete_fix``) or ``## Owner Direction`` (an
     owner-directed ``different_approach`` / ``spec_conflict``) and generated ``## Findings
@@ -169,7 +171,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     every guard: ``create_task`` returns that card, so no Retry is spent and no branch is seeded.
     """
     if find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None:
-        return {}, True, "", ""
+        return {}, True, "", "", None
     closed_override, tasks, runs = guard_closed_workstream(workstream, board, allow_closed)
     guard_non_code_only(workstream, board, unit, tasks, runs)
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs)
@@ -184,7 +186,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
         **({"retry_decision_id": decision_id} if decision_id else {}),
         **({"closed_workstream_override": True} if closed_override else {}),
     }, False, (retry_decision_stamp_line(decision_id) if decision_id else "") + mandatory, \
-        limit["decision_section"] + ledger + correction_section(owed)
+        limit["decision_section"] + ledger + correction_section(owed), limit["authority"]
 
 
 def spawn_build_card(
@@ -284,8 +286,8 @@ def spawn_build_locked(
     from ..repos import ensure_worktrees_excluded
 
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before any guard or branch
-    overrides, replay, decision_line, ledger_section = spawn_build_guards(workstream, board, repo, clean_unit,
-                                                                          allow_closed, idempotency_key)
+    overrides, replay, decision_line, ledger_section, authority = spawn_build_guards(
+        workstream, board, repo, clean_unit, allow_closed, idempotency_key)
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
     repo_path = str(repo["path"])
@@ -350,12 +352,16 @@ def spawn_build_locked(
     seed: Optional[dict[str, Any]] = None
     branch_kwargs: dict[str, Any] = {}
     if seed_source is not None and not replay:
+        if authority is not None:
+            require_same_admission(workstream, board, repo, clean_unit, authority)
         seed, branch_kwargs = seed_worktree_branch(repo_path, project_slug, seed_source, seed_branch)
     branch_seeded = bool(branch_kwargs)
     worktrees_excluded = False if replay else bool(ensure_worktrees_excluded(repo_path).get("excluded"))
 
     card_title = f"[build] {_LEADING_BUILD_TAGS_RE.sub('', unit_title.strip())}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
+    if authority is not None:  # read again where it is spent: preparing the Card took time
+        require_same_admission(workstream, board, repo, clean_unit, authority)
     with open_board(board) as conn:
         task_id = create_workstream_task(
             conn,

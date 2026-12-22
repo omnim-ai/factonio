@@ -195,8 +195,17 @@ def record_retry_decision(args: dict[str, Any], error: Callable[[int, str, str],
         except (_retry_limit.RetryStoreUnavailable, sqlite3.Error, OSError):
             _settle_store_failure(args, attempt, error)
         except ValueError as exc:
+            _require_registry(error)
             raise error(422, "invalid_request", str(exc)) from None
     raise AssertionError("unreachable")
+
+
+def _require_registry(error: Callable[[int, str, str], Exception]) -> None:
+    """``503`` while ``repos.json`` is unreadable: no refusal read then says anything about the request."""
+    try:
+        _config.list_repos()
+    except ValueError:
+        raise error(503, "store_unavailable", validation.REGISTRY_UNAVAILABLE) from None
 
 
 def _settle_store_failure(args: Mapping[str, Any], attempt: int, error: Callable[[int, str, str], Exception]) -> None:
@@ -208,6 +217,9 @@ def _settle_store_failure(args: Mapping[str, Any], attempt: int, error: Callable
             card_id, _retry_limit.decided_scope(args["repo"], args["workstream"], args["unit"], card_id))
     except (sqlite3.Error, OSError):  # TrailUnavailable is an sqlite3.OperationalError
         raise error(503, "store_unavailable", STORE_DOWN) from None
+    except ValueError:  # the registry became unreadable since this request was accepted
+        _require_registry(error)
+        raise
     if decided is not None:
         raise error(409, "conflict", f"the owner already decided on assessment Card {card_id} ({decided}); it is "
                                      "decided once") from None

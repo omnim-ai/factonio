@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from ..config.config import in_worker_context, is_worker_profile
+from ..foundation.store_kanban import resolve_kanban_db_path
 from ..foundation.vocabulary import AMENDMENT_REASONS, RETRY_OUTCOMES
 from .agent_tools_common import completion_metadata, ToolSpec, UNIT_SCHEMA
 from .agent_tools_policy import approve_directive, decide_policy_gate, registered_entry
@@ -120,19 +121,40 @@ def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any,
                                  args["choice"], args["why"], actor="human", approved=row)
 
 
+def _as_stored(metadata: Any) -> Any:
+    """``metadata`` as Hermes stores it: redacted leaf by leaf (as it is on a host without that step)."""
+    try:
+        from agent.redact_structured import redact_structured
+    except ImportError:
+        return metadata
+    return redact_structured(metadata)
+
+
 def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own assessment Card: block until its
     metadata holds a valid outcome and, on a repeated-defect assessment, its diagnosis
-    (`retry_assessment.assessment_result_failures`); ``None`` for any other Card."""
+    (`retry_assessment.assessment_result_failures`), and record what it hands in, which alone its completion can bind
+    (`assessment_completion.report_assessment_result`); ``None`` for any other Card."""
     from ..orchestrator.retry_limit import load_assessment_card
-    from ..verification.retry_assessment import assessment_result_failures
+    from ..orchestrator.assessment_completion import report_assessment_result
+    from ..verification.panel_parts.stamps import card_header_block
+    from ..verification.retry_assessment import assessment_result_failures, result_digest
+    from ..verification.review_correction import undeliverable_repair
+    from ..verification.rounds import governed
 
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_assessment_card(card_id) if card_id else None
     if card is None:
         return None
-    failures = assessment_result_failures(completion_metadata(args), card.get("body"))
+    metadata = completion_metadata(args)
+    failures = assessment_result_failures(metadata, card.get("body"))
+    if not failures and isinstance(metadata, Mapping) and metadata.get("inventory"):  # say it now, not once the owner chooses
+        failures = [f"metadata.{field} names a URL, an absolute or parent path or a secret, or is empty" for field in
+                    undeliverable_repair(metadata["inventory"], (), ()) if governed(card_header_block(card.get("body")))]
+    if not failures and result_digest(_as_stored(metadata), card.get("body")) != result_digest(metadata, card.get("body")):
+        failures = ["it holds a value Hermes redacts as a secret; word it without that"]
     if not failures:
+        report_assessment_result(card_id, metadata, resolve_kanban_db_path())
         return None
     return {"action": "block", "message": (
         "BLOCKED: kanban_complete of a Retry assessment Card needs metadata with exactly one outcome, its why, "

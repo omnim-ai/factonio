@@ -51,7 +51,7 @@ from . import actions as actions, ci_freshness, dependencies, framing, intervent
 from . import unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
-from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, start_whys as _start_whys
+from .workstream_reads import RetryRepo, assessment_proofs, load_retry_inputs, load_runs as _runs, start_whys as _start_whys
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -952,9 +952,10 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 fp, lin = mark.fingerprints(), mark.lineage()
                 extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
                 live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(flagged), spec_inputs(names_all)
+                proofs = assessment_proofs(kconn, tconn, names_all)
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
-                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1])
+                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], proofs.get(n, ""))
                     for n in names_all}
                 grained = _grain_versions(bases, grain)
                 index = specialists.rosters(tconn, identity=lin["ti"], upto=mark.t,
@@ -984,7 +985,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
             # for the write instead of contending with it (the store never raises). A view whose specialist state
             # keyed it (``final`` differs from its grain version) is never persisted: only views read where no review
             # can apply are restored on restart.
-            persist(head, fresh_views, final, fresh_extra)
+            persist(head, fresh_views, final, fresh_extra, assessed=proofs)
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:

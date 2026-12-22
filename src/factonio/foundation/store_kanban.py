@@ -690,10 +690,10 @@ KnownCards = Mapping[str, tuple[Mapping[str, Any], list[dict[str, Any]]]]
 def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
     """``{task_id: [run, ...]}`` (oldest first) for ``task_ids``, chunked under SQLite's variable limit.
 
-    Optional ``summary`` / ``error`` columns are selected only when the board schema has them.
+    Optional ``summary`` / ``error`` / ``status`` / ``profile`` columns are selected only when the board schema has them.
     """
     run_cols = table_columns(conn, "task_runs")
-    run_extra = "".join(f", {c}" for c in ("summary", "error") if c in run_cols)
+    run_extra = "".join(f", {c}" for c in ("summary", "error", "status", "profile") if c in run_cols)
     out: dict[str, list[dict[str, Any]]] = {}
     for r in chunked_in_query(
         conn,

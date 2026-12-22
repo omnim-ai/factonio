@@ -706,6 +706,15 @@ def stored_text(value: Any) -> str:
     return str(scrub_public(str(value or "").strip()))
 
 
+# --- the Decision Trail history of a Retry assessment's completion and answer ---
+
+COMPLETE_ASSESSMENT = "complete_assessment"  # binds one completed run to its result
+REPORT_ASSESSMENT = "report_assessment"  # what the worker handed in, recorded before Hermes completed its run
+# A pseudo-row per once-only claim an assessment Card took (`trail.retry_decided.assessment_rows`): it outlives the row
+# it was taken for, so losing that row is a loss and never an absence.
+CLAIM, COMPLETION_CLAIM, ANSWER_CLAIM = "assessment_claim", "completion", "answer"
+
+
 # --- host-path vocabulary -------------------------------------------------------------------------
 
 # Absolute / home-relative / Windows paths, backslashes, parent traversal and Hermes home markers (check names).

@@ -20,8 +20,12 @@ def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
     """Basenames of the Workstream's hidden scenario files, from a read-only listing (`walk_scenarios`; no scenario
     is read or executed): ``[]`` without the directory, ``None`` when it cannot be listed completely."""
     root = workstream_run_dir(workstream) / "holdout"
-    if not os.path.lexists(root):
+    try:
+        os.lstat(root)
+    except FileNotFoundError:
         return []
+    except OSError:  # it cannot be inspected: unknown, never known to be absent
+        return None
     try:
         top = resolve_holdout_scope(root)["scoped_dir"]
         files, errors = walk_scenarios(top) if top is not None else ([], ["unlisted"])

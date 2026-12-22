@@ -30,7 +30,7 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Amendments** (`amendment_refusal`): an ``approach`` / ``spec_conflict`` Define amendment needs the Unit's
   governing ``different_approach`` / ``spec_conflict`` decision, a ``scenario_fix`` an open non-code ledger finding.
   ``approach`` and ``scenario_fix`` Cards carry the `promise_digest` of the Specification's promise (Goals and
-  Non-goals), which the Define handoff gate compares with the amended ``spec.md``.
+  Non-goals), which the Define handoff gate compares with the amended ``spec.md`` (`use_cases.promise_digest`).
 - **Promise approval** (`promise_approved`): the owner's ``promise_approval`` row authorizes exactly one amendment
   Card (id, Workstream, Unit, stamped digest) to hand off a changed promise, and nothing else.
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one; a header whose
@@ -56,7 +56,7 @@ from .review_correction import (
     unsafe_term_failures,
 )
 from .rounds import GOVERNING_LABEL, board_order, completed_round, sealed_digest
-from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
+from .use_cases import promise_digest as promise_digest
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 RETRY_LIMIT_DECISION = "retry_limit_decision"
@@ -83,7 +83,6 @@ _AMENDMENT_REASON_RE = re.compile(rf"^- Amendment: `({'|'.join(AMENDMENT_REASONS
 _PROMISE_DIGEST_RE = re.compile(r"^- Promise digest: `([0-9a-f]{64})`[ \t]*$", re.MULTILINE)
 # Any amendment stamp line, well formed or not: a header carrying one is an amendment Card's, whatever it parses to.
 _AMENDMENT_LABEL_RE = re.compile(r"^- (?:Amendment|Amendment for decision|Promise digest):", re.MULTILINE)
-NON_GOALS_TITLE = "Non-goals"
 PROMISE_APPROVAL_DECISION = "promise_approval"
 PROMISE_APPROVAL_SURFACE = ("`hermes factonio retry-decision <repo> --workstream W [--unit U] --approve-promise "
                             "<amendment card_id> --why <text> --confirm`")
@@ -127,7 +126,8 @@ def assessment_metadata(runs: Any) -> dict[str, Any]:
 def completed_result(runs: Any) -> dict[str, Any]:
     """`assessment_metadata` when the newest run ``completed``, else ``{}``: any other run recorded no result."""
     rows = [r for r in runs if isinstance(r, Mapping)] if isinstance(runs, (list, tuple)) else []
-    return assessment_metadata(rows[-1:]) if rows and rows[-1].get("outcome") == "completed" else {}
+    return assessment_metadata(rows[-1:]) if rows and rows[-1].get("outcome") == "completed" \
+        and not rounds.contradicted(rows[-1]) else {}
 
 
 def newest_run_id(runs: Any) -> Optional[int]:
@@ -266,9 +266,17 @@ def decision_effect(mode: Any, choice: Any) -> str:
 
 
 def decision_mode(mode: Any, decision: Optional[Mapping[str, Any]]) -> Any:
-    """The ``mode`` ``decision`` is read in: unknown once approved for another effect than directing Builds, so a later
-    ``quick`` mode never turns its why into an owner direction."""
-    return mode if decision is None or decision.get("effect") in (None, "directed_build") else None
+    """The ``mode`` ``decision`` is read in, so that it keeps the effect it was approved with whatever the mode is now."""
+    if decision is None or decision.get("effect") is None:
+        return mode
+    return OWNER_DIRECTED_MODES[0] if decision["effect"] == "directed_build" else None
+
+
+def effect_problem(mode: Any, decision: Mapping[str, Any]) -> str:
+    """Why ``decision`` cannot be spent in a Workstream of ``mode`` (``""``: it can): it was approved to direct Builds,
+    which that mode does not allow, and is never read as another effect."""
+    return f"the owner's decision {decision['id']} directs Builds without an amendment, which Workstream mode {mode!r} does " \
+        "not allow" if decision.get("effect") == "directed_build" and mode not in OWNER_DIRECTED_MODES else ""
 
 
 def owner_reason_required(mode: Any, choice: Any) -> bool:
@@ -454,6 +462,12 @@ def ledger_open_code_ids(body: Any) -> list[str]:
     return _ENTRY_ID_RE.findall(section)
 
 
+def ledger_finding_ids(body: Any) -> frozenset[str]:
+    """Every finding id the body's generated ledger lists, in any group: the only ones an inventory may name."""
+    text = body.replace("\r\n", "\n") if isinstance(body, str) else ""
+    return frozenset(_ENTRY_ID_RE.findall(text.partition(f"\n{LEDGER_HEADING}\n")[2].split("\n## ", 1)[0]))
+
+
 def _item_failures(n: int, item: Any) -> list[str]:
     if not isinstance(item, Mapping):
         return [f"inventory[{n}] must be an object with finding_ids, location, violation and fix"]
@@ -510,7 +524,7 @@ def _opened(decision: Mapping[str, Any]) -> str:
 
 
 def render_owner_direction(decision: Mapping[str, Any], recommendation: Any, hidden: Optional[Collection[str]] = ()) -> str:
-    """The ``## Owner Direction`` of each Build a ``directed_build`` decision allows: the owner's why (folded,
+    """The ``## Owner Direction`` of each Build a ``directed_build`` decision allows: the owner's why (exact,
     holdout-scrubbed prose below the trusted header, never a stamp) binds; the assessment's recommendation is context
     only."""
     rec = recommendation if isinstance(recommendation, str) and recommendation.strip() else "none"
@@ -634,21 +648,21 @@ def _stamped_trigger(body: Any) -> Optional[str]:
 
 def newer_contract(card: Mapping[str, Any], rows: Sequence[Any]) -> bool:
     """Was assessment ``card`` opened under the contract that records its whole creation and its completion
-    (`rounds.ASSESSMENT_CONTRACT`)? Any trace of it left on the Card, in its creation records or its completion records
+    (`rounds.ASSESSMENT_CONTRACT`)? Any trace of it left on the Card, in its creation records or its completion records or claims
     among the Trail ``rows`` says so: losing the others damages a newer Card and never makes it an original one."""
     header, cid = card_header_block(card.get("body")), str(card.get("id"))
     stated = [r["evidence"] for r in own_records(cid, rows) if isinstance(r.get("evidence"), Mapping)]
     return rounds.governed(header) or bool(rounds.header_lines(header, _TRIGGER_LABEL)) \
         or str(card.get("title") or "").startswith(REPEATED_TITLE) \
         or any(key in e for e in stated for key in (*rounds.CREATION_TERMS, "repeats")) \
-        or bool(rounds.completions_of(cid, rows))
+        or rounds.completed_before(cid, rows)
 
 
-def assessment_problem(card: Mapping[str, Any], run_id: Any, result_sha256: Any, rows: Sequence[Any]) -> str:
-    """`rounds.completion_problem` of run ``run_id`` of a `newer_contract` assessment ``card`` against the Trail
+def assessment_problem(card: Mapping[str, Any], run_id: Any, result_sha256: Any, rows: Sequence[Any], runs: Any = ()) -> str:
+    """`rounds.run_problem` (``runs``: the Card's) or `rounds.completion_problem` of run ``run_id`` of a `newer_contract` assessment ``card`` against the Trail
     ``rows``; an original one, whose completion nothing recorded, stands on its own run (``""``)."""
     cid = str(card.get("id"))
-    return rounds.completion_problem(cid, run_id, result_sha256, own_records(cid, rows), rows) \
+    return (rounds.run_problem(cid, run_id, runs) or rounds.completion_problem(cid, run_id, result_sha256, own_records(cid, rows), rows)) \
         if newer_contract(card, rows) else ""
 
 
@@ -759,7 +773,7 @@ def assessment_result_failures(metadata: Any, body: Any, choice: Optional[str] =
     out = retry_choice_failures(metadata, ids, choice) if choice is not None else assessment_handoff_failures(metadata,
                                                                                                              ids)
     if isinstance(metadata, Mapping) and (rounds.governed(header) or requires_diagnosis(body)):
-        out += unsafe_term_failures(metadata)
+        out += unsafe_term_failures(metadata, ledger_finding_ids(body))
     return out + (recurrence_handoff_failures(metadata) if requires_diagnosis(body) else [])
 
 
@@ -853,32 +867,9 @@ def amendment_refusal(reason: Any, decision: Optional[Mapping[str, Any]], open_n
     want, got = _REASON_CHOICE[reason], decision["choice"] if decision else None
     if got != want:
         return f"{reason} needs the Unit's governing Retry-limit decision to be {want}, not {got or 'none'}"
+    if decision is not None and decision.get("effect") == "directed_build":
+        return f"decision {decision['id']} was approved to direct Builds itself, so no amendment follows it"
     return None
-
-
-def _promise_section(lines: Sequence[str], headings: Sequence[Any], title: str) -> list[str]:
-    """The first level-2 ``title`` section (heading included, up to the next level-1 or level-2 heading), each line
-    without trailing whitespace and trailing blank lines dropped."""
-    first = next((i for i, h in enumerate(headings) if h.level == 2 and h.title == title), None)
-    if first is None:
-        return []
-    end = next((h.start for h in headings[first + 1:] if h.level <= 2), len(lines))
-    out = [line.rstrip() for line in lines[headings[first].start:end]]
-    while out and not out[-1]:
-        out.pop()
-    return out
-
-
-def promise_digest(spec_text: str) -> Optional[str]:
-    """The sha256 of the promise in ``spec.md``: its first ``## Goals and acceptance criteria`` and ``## Non-goals``
-    sections (CommonMark headings), trailing whitespace on each line ignored. ``None`` without a Goals section; raises
-    `ImportError` without markdown-it-py, so the caller refuses instead of guessing."""
-    headings = markdown_headings(spec_text)
-    lines = LINE_BREAK_RE.split(spec_text)
-    goals = _promise_section(lines, headings, GOALS_TITLE)
-    if not goals:
-        return None
-    return sealed_digest([goals, _promise_section(lines, headings, NON_GOALS_TITLE)])
 
 
 def promise_approval_failures(card: Optional[Mapping[str, Any]], *, repo_full: str, workstream: str,

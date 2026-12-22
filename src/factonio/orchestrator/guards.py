@@ -17,7 +17,8 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import ASSESS_PHASE, MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
-    contains_holdout_reference, query_decisions_in_append_order, query_retry_decisions, workstream_closure_marks_from_trail,
+    assessment_rows, contains_holdout_reference, query_decisions_in_append_order, query_retry_decisions,
+    retry_decided_id, workstream_closure_marks_from_trail,
 )
 from ..metrics.scenario_names import (
     restricted_scenario_names as restricted_scenario_names, workstream_run_dir as _run_dir,
@@ -41,8 +42,8 @@ from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, REPEATED_DEFECT, RETRY_LIMIT, SPAWN_ASSESSMENT, AmendmentStamps,
     advisory_only_retry, assessment_card, assessment_idempotency_key, assessment_stamps, creation_agrees, promise_approved, withheld_terms,
 )
-from ..verification.rounds import COMPLETE_ASSESSMENT, SPAWN_VERIFY, retries
-from .common import facade
+from ..verification.rounds import SPAWN_VERIFY, retries
+from .common import facade, registered_now
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +354,7 @@ def require_deliverable(card: Mapping[str, Any], choice: str, result: Mapping[st
     if hidden is None:
         raise RetryStoreUnavailable("the restricted names of this Workstream cannot be listed, so whether this decision "
                                     "can be delivered is unknown; nothing was recorded.")
-    lost = withheld_terms(card, spawn_records(str(card.get("workstream"))), choice, result, why, hidden)
+    lost = withheld_terms(card, spawn_records(str(card.get("workstream")), [str(card.get("id"))]), choice, result, why, hidden)
     if lost:
         raise ValueError(f"{choice} cannot be recorded on assessment Card {card.get('id')}: {', '.join(lost)} names a "
                          "restricted file or holds a URL, an absolute or parent path or a secret, which no Card may show; "
@@ -369,13 +370,15 @@ def require_deliverable_answer(decision: Optional[Mapping[str, Any]], tasks: lis
         require_deliverable({**card, "workstream": workstream}, decision["choice"], decision["result"], decision["why"], hidden)
 
 
-def spawn_records(workstream: str) -> list[dict[str, Any]]:
+def spawn_records(workstream: str, assessments: Collection[str] = ()) -> list[dict[str, Any]]:
     """The Workstream's assessment, Build and Verify creation records (`SPAWN_ASSESSMENT`, `SPAWN_BUILD`, `SPAWN_VERIFY`)
-    and the completion records of its assessments (`COMPLETE_ASSESSMENT`) in Trail order;
+    and Mechanical Verification receipts in Trail order, then what the Trail holds on the completions and answers of its
+    assessment Cards (``assessments`` and every recorded one: `trail.assessment_rows`);
     `RetryStoreUnavailable` when trail.db cannot be read: an unread record is never a proven absence."""
     try:
-        return query_decisions_in_append_order((SPAWN_ASSESSMENT, SPAWN_BUILD, SPAWN_VERIFY, COMPLETE_ASSESSMENT),
-                                               workstream=workstream)
+        rows = query_decisions_in_append_order(
+            (SPAWN_ASSESSMENT, SPAWN_BUILD, SPAWN_VERIFY, *MECHANICAL_VERIFY_DECISIONS), workstream=workstream)
+        return rows + assessment_rows({*assessments, *(str(r["card_id"]) for r in rows if r["decision"] == SPAWN_ASSESSMENT)})
     except (sqlite3.Error, OSError, ValueError):
         raise RetryStoreUnavailable("trail.db is unreadable, so whether an assessment still awaits the owner is "
                                     "unknown. No Build Card or assessment Card was created.") from None
@@ -402,7 +405,7 @@ def read_retry_authority(workstream: str, board: Optional[str], repo: Mapping[st
     limit = resolve_repo_max_retries(repo)
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
     assessments = [str(t["id"]) for t in tasks if classify_phase_from_card(t) == ASSESS_PHASE]
-    spawns, decisions = spawn_records(workstream), retry_decision_rows(workstream, assessments)
+    spawns, decisions = spawn_records(workstream, assessments), retry_decision_rows(workstream, assessments)
     snapshot = RetrySnapshot(
         repo=repo, workstream=workstream, unit=unit, max_retries=limit, mode=resolved_mode(workstream, tasks, runs),
         tasks=linked_cards(board, tasks), runs=runs,
@@ -430,7 +433,7 @@ def load_assessment_card(card_id: str, board: Optional[str] = None) -> Optional[
         return None
     full_repo, _, unit = assessment_stamps(card["body"])
     repo = facade().get_repo(full_repo) if full_repo else None
-    if not creation_agrees(card, spawn_records(str(card["workstream"])), key=str(card["idempotency_key"] or ""),
+    if not creation_agrees(card, spawn_records(str(card["workstream"]), [card_id]), key=str(card["idempotency_key"] or ""),
                            repo_slug=repo["slug"] if repo else None):
         raise unknown_assessment(unit, card_id)
     return card
@@ -474,3 +477,46 @@ def assessment_keys(workstream: str, board: Optional[str], unit: Optional[str], 
         f"{unit_label(unit)}: the newest Build's assessment Card cannot be read: {why}, so whether an assessment "
         "still awaits the owner is unknown. No Build Card or assessment Card was created; retry once kanban.db reads "
         "consistently.")
+
+
+def retry_cards(workstream: Any, board: Optional[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
+    if status != "ok":
+        raise RetryStoreUnavailable(f"kanban.db is {status}; the assessment Card cannot be read.")
+    return tasks, runs
+
+
+def _admission(auth: RetryAuthority) -> tuple[Any, ...]:
+    return (auth.allowed, auth.verdict, auth.decision, auth.stop, auth.problem, auth.evidence, auth.used, auth.limit, auth.hidden)
+
+
+def require_same_admission(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+                           before: RetryAuthority) -> None:
+    """The Build guard's decision ``before`` read again at the write it allowed: `RetryStoreUnavailable` when a record it
+    rests on was lost or changed since, so nothing is seeded, created or spent on it."""
+    tasks, runs = retry_cards(workstream, board)
+    now, _ = read_retry_authority(workstream, board, registered_now(repo["slug"]), unit, tasks, runs)
+    refuse_unavailable(unit, now)
+    if _admission(now) != _admission(before):
+        raise RetryStoreUnavailable(f"{unit_label(unit)}: the evidence or owner decision this Card rests on changed while it "
+                                    "was being prepared. No Card was created and no Retry was spent; ask again.")
+
+
+def current_change(builds: list[dict[str, Any]], runs: Mapping[str, Any]) -> str:
+    """The Change the Unit's newest Build that recorded one is on: ``owner/repo#N`` or ``branch@head_sha``."""
+    for build in reversed(builds):
+        pr, local = card_targets(build, list(runs.get(build["id"]) or []))
+        if pr is not None:
+            return f"`{pr['repo']}#{int(pr['number'])}`"
+        if local is not None:
+            return f"`{local['branch']}@{local['head_sha']}`"
+    return "none recorded on the Unit's Build Cards"
+
+
+def decided_id(conn: sqlite3.Connection, decision: str, card_id: str, mine: Optional[Callable[[Any], bool]]
+               ) -> Optional[str]:
+    if mine is not None:
+        return retry_decided_id(conn, card_id, mine)
+    row = conn.execute("SELECT id FROM decisions WHERE decision = ? AND card_id = ? LIMIT 1",
+                       (decision, card_id)).fetchone()
+    return None if row is None else str(row[0])

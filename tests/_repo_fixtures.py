@@ -422,6 +422,17 @@ def completed_hook(**kwargs: Any) -> None:
         hook(**kwargs)
 
 
+def report_result(card_id: str, metadata: Any) -> None:
+    """What the worker's ``kanban_complete`` records of an assessment result before Hermes completes the open run; nothing
+    on a revision without that step."""
+    from factonio.foundation.store_kanban import resolve_kanban_db_path
+    from factonio.orchestrator import assessment_completion
+
+    report = getattr(assessment_completion, "report_assessment_result", None)
+    if report is not None:
+        report(card_id, metadata, resolve_kanban_db_path())
+
+
 def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
     """Complete the Card through Hermes, which reports it to the plugin as in a worker (`completed_hook`)."""
     from hermes_cli import kanban_db as kb
@@ -434,6 +445,13 @@ def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
         if event == "kanban_task_completed":
             completed_hook(**kwargs)
         return []
+    with connect_closing() as conn:
+        task = kb.get_task(conn, task_id)
+        assessment = task is not None and "factonio:assess" in (task.skills or ())
+        if assessment:  # its worker reports the result from its open run first (`report_result`)
+            assert kb.claim_task(conn, task_id), task_id
+    if assessment:
+        report_result(task_id, metadata)
     with connect_closing() as conn, mock.patch.object(lifecycle, "invoke_hook", report):
         assert kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata), task_id
 

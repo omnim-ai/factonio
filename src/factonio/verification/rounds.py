@@ -22,7 +22,10 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.validators import FULL_SHA_RE
-from ..foundation.vocabulary import normalize_card_phase
+from ..foundation.vocabulary import (
+    ANSWER_CLAIM, CLAIM, COMPLETE_ASSESSMENT as COMPLETE_ASSESSMENT, COMPLETION_CLAIM, REPORT_ASSESSMENT, WORKER_PROFILE,
+    normalize_card_phase,
+)
 
 Card = Mapping[str, Any]
 PRIOR_SOURCES_LABEL = "- Prior finding sources:"
@@ -168,6 +171,13 @@ def completed_round(build: Mapping[str, Any], runs: Any) -> bool:
     return settled_run(build, runs) is not None or not runs and str(build.get("status") or "").strip().lower() == "done"
 
 
+def contradicted(run: Optional[Mapping[str, Any]]) -> bool:
+    """Does ``run`` say that it completed (its outcome) and that it did not (its status)? It proves neither. Hermes writes
+    ``done`` or ``completed``; a run read without its status contradicts nothing."""
+    return run is not None and run.get("outcome") == "completed" \
+        and str(run.get("status") or "done").strip().lower() not in ("done", "completed")
+
+
 def settled_run(card: Mapping[str, Any], runs: Any) -> Optional[Mapping[str, Any]]:
     """The run that completed ``card``'s round, the one positive rule for a Build and a Verify Card alike: its newest
     run, when that run ``completed`` and the Card is ``done`` or ``archived``. ``None`` for a cancelled, unfinished or
@@ -176,7 +186,7 @@ def settled_run(card: Mapping[str, Any], runs: Any) -> Optional[Mapping[str, Any
     status = str(card.get("status") or "").strip().lower()
     listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
     return listed[-1] if status in ("done", "archived") and listed and listed[-1].get("outcome") == "completed" \
-        else None
+        and not contradicted(listed[-1]) else None
 
 
 class ChangeScope(NamedTuple):
@@ -421,7 +431,6 @@ def retries(count: Any) -> str:
 
 # The contract of an assessment opened with a complete creation record, whose trusted completion is recorded too.
 ASSESSMENT_CONTRACT = 2
-COMPLETE_ASSESSMENT = "complete_assessment"  # the Decision Trail transition binding one completed run to its result
 # What only that contract's creation record states: any one left tells a damaged new record from an original one.
 CREATION_TERMS: tuple[str, ...] = ("contract", "trigger", "governing", "mandatory", "target")
 
@@ -440,6 +449,35 @@ def completions_of(card_id: str, rows: Sequence[Any]) -> list[Mapping[str, Any]]
     """The `COMPLETE_ASSESSMENT` rows of assessment Card ``card_id`` among the Trail ``rows``."""
     return [r for r in rows if isinstance(r, Mapping) and r.get("decision") == COMPLETE_ASSESSMENT
             and str(r.get("card_id")) == card_id]
+
+
+def _claims(rows: Sequence[Any], kind: str) -> list[tuple[str, str]]:
+    return [(str(r["card_id"]), str(r["evidence"]["decision_id"])) for r in rows if isinstance(r, Mapping)
+            and r.get("decision") == CLAIM and r["evidence"]["kind"] == kind]
+
+
+def answer_claims(rows: Sequence[Any]) -> dict[str, str]:
+    """``{assessment Card: the id of the owner's answer recorded on it}`` among the claims in ``rows``."""
+    return dict(_claims(rows, ANSWER_CLAIM))
+
+
+def completion_recorded(card_id: str, rows: Sequence[Any]) -> bool:
+    """Was a completion of assessment Card ``card_id`` ever recorded, whether or not its row is still there?"""
+    return bool(completions_of(card_id, rows)) or card_id in dict(_claims(rows, COMPLETION_CLAIM))
+
+
+def completed_before(card_id: str, rows: Sequence[Any]) -> bool:
+    """Was assessment Card ``card_id`` ever reported or recorded complete under `ASSESSMENT_CONTRACT`?"""
+    reported_rows = [r for r in rows if isinstance(r, Mapping) and r.get("decision") == REPORT_ASSESSMENT]
+    return completion_recorded(card_id, rows) or card_id in {str(r.get("card_id")) for r in reported_rows}
+
+
+def run_problem(card_id: str, run_id: Any, runs: Any) -> str:
+    """Why run ``run_id`` of assessment Card ``card_id``, as the board holds it, is not the Factonio worker's successful
+    run (``""``: it is, or ``runs`` do not say)."""
+    run = next((r for r in runs or () if isinstance(r, Mapping) and r.get("id") == run_id), None)
+    bad = run is not None and (contradicted(run) or run.get("profile", WORKER_PROFILE) != WORKER_PROFILE)
+    return f"run {run_id} of assessment Card {card_id} no longer reads as the Factonio worker's completed run" if bad else ""
 
 
 def completion_terms(card_id: str, run_id: Any, result_sha256: Any, creation: Sequence[Mapping[str, Any]]
@@ -463,11 +501,11 @@ def _completed_run(row: Mapping[str, Any]) -> Optional[int]:
 
 
 def _intact_completion(card_id: str, row: Mapping[str, Any], creation: Sequence[Mapping[str, Any]]) -> bool:
-    """Is ``row`` a whole trusted completion of this very episode: written by Factonio, for the Repository of the
+    """Is ``row`` a whole trusted completion of this very episode: written by Factonio, for the Repository and Workstream of the
     Card's ``creation``, of a run that completed, with the terms it was sealed with?"""
-    scope = {r.get("repo_slug") for r in creation}
+    scope = {(r.get("repo_slug"), r.get("workstream")) for r in creation}
     ev = row.get("evidence")
-    return isinstance(ev, Mapping) and scope == {row.get("repo_slug")} and row.get("actor") == COMPLETION_ACTOR \
+    return isinstance(ev, Mapping) and scope == {(row.get("repo_slug"), row.get("workstream"))} and row.get("actor") == COMPLETION_ACTOR \
         and row.get("result") == COMPLETION_RESULT \
         and ev == completion_terms(card_id, _completed_run(row), ev.get("result_sha256"), creation)
 
@@ -486,6 +524,9 @@ def completion_problem(card_id: str, run_id: Any, result_sha256: Any, creation: 
     mine = [r["evidence"] for r in stated if _completed_run(r) == run_id]
     if not mine:
         return f"the completion of run {run_id} of assessment Card {card_id} was never recorded, or that record is lost"
+    claimed = [row_id for cid, row_id in _claims(rows, COMPLETION_CLAIM) if cid == card_id]
+    if claimed and claimed[-1] not in {str(r.get("id")) for r in stated}:
+        return f"assessment Card {card_id} completed again after run {run_id}, but the record of that completion is lost"
     return "" if all(e["result_sha256"] == result_sha256 for e in mine) else \
         f"run {run_id} of assessment Card {card_id} no longer holds the result and episode recorded when it completed"
 

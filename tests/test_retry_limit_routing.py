@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import re
 import os
 import sqlite3
 import sys
@@ -93,7 +94,8 @@ def _earlier_episode_decision(aid: str) -> str:
     from factonio import trail
 
     old = {**card("t_as0", "build", 50), "title": "[assess] Retry limit: u1",
-           "skills": json.dumps([ra.ASSESS_SKILL]), "body": _cards()[aid]["body"].replace(ra.TRIGGER_STAMP + "\n", "")}
+           "skills": json.dumps([ra.ASSESS_SKILL]), "body": re.sub(rf"(?m)^{ra.GOVERNING_LABEL} .*\n", "", _cards()[aid]["body"].replace(
+               ra.TRIGGER_STAMP + "\n", ""))}
     _seed([old], {"t_as0": [run(**_full_fix(aid), **DIAGNOSIS)]})  # an ordinary limit's, from before pins
     row = trail.log_decision(ra.RETRY_LIMIT_DECISION, workstream=WS, repo_slug="acme-svc", phase="build",
                              card_id="t_as0", actor="human", why="earlier", result="recorded",
@@ -921,6 +923,7 @@ class TestQuickDirectedRepeat(unittest.TestCase):
                                   _rows("spawn_amendment")), ({first["task_id"]}, 1, []))  # a replay creates none
 
     def test_a_new_repeat_under_a_directed_decision_holds_through_an_unfinished_reverify(self):
+        from tests.retry_repeat_evidence_cases import _bound
         from tests.test_v2_retry_limit import _Api
 
         api, tools = _Api(), _tools()
@@ -929,7 +932,7 @@ class TestQuickDirectedRepeat(unittest.TestCase):
             aid, decided = self._directed(tools, "quick")
             build_id = _spawn(tools)["task_id"]
             _complete(build_id, {"pr_number": 7, "repo": REPO, "head_sha": SHA3})
-            header = target_stamp(7, SHA3, 2) + prior_header()
+            header = target_stamp(7, SHA3, 2) + _bound(prior_header())
             _seed([{**card("t_v3", "code", 0, header=header), "created_at": 4_000_000_000, "parents": (build_id,)}],
                   {"t_v3": [run(head_sha=SHA3, **REOPENED)]})
             again = _spawn(tools)["retry_limit"]  # the direction does not answer a new repeat: a new assessment

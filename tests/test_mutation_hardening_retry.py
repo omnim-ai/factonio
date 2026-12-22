@@ -144,7 +144,9 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
         for name, board, rows, want in (
                 ("whole", full, [row], ()), ("gone", (tasks, runs), [row], ("t_v2b",)), ("gone, unrecorded", (tasks, runs), [], ()),
                 ("gone, runs kept", (tasks, full[1]), [row], ("t_v2b",)),
-                ("another panel", (tasks, runs), [{**row, "evidence": {**row["evidence"], "panel_id": "vp_r1"}}], ()),
+                ("another panel", (tasks, runs), [{**row, "evidence": {"panel_id": "vp_r1", "panel_lanes": [{"verify_code_task_id": "t_x"}]}}], ()),
+                ("newest in conflict with its record", full, [{**row, "evidence": {**row["evidence"], "panel_id": "vp_r1"}}], ("t_v2", "t_v2b")),
+                ("newest panel line lost", ([*tasks, untagged], full[1]), [row], ("t_v2b",)),
                 ("panel line lost", ([*tasks[:3], untagged, tasks[3]], full[1]), [row, {**row, "evidence": None}], ("t_v2b",))):
             with self.subTest(peer=name):
                 got = authority(board, spawns=rows)
@@ -171,7 +173,12 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
                 tasks = [{**t, "status": "archived"} if t["id"] == card_id else t for t in tasks]
                 del runs[card_id]
                 out = rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE)
-                self.assertEqual((out.status, out.unreadable), (rec.ABSENT, ()))
+                self.assertEqual((out.status, out.unreadable),
+                                 (rec.UNAVAILABLE, ("t_v1",)) if card_id == "t_v1" else (rec.ABSENT, ()))  # its run is pinned
+                loose = repeat_round({**LINKED, "findings": [dict(SIBLING)]})
+                del loose[1][card_id]
+                self.assertEqual(rec.repeat_evidence([{**t, "status": "archived"} if t["id"] == card_id else t for t in loose[0]],
+                                                     loose[1], unit="u1", scope=SCOPE).status, rec.ABSENT)
 
     def test_malformed_stored_link_ids_are_skipped_without_losing_a_valid_sibling(self):
         for bad, sibling in itertools.product(([], ["t_v1#1"], {"id": "t_v1#1"}, 7), (False, True)):
@@ -391,7 +398,7 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
             "traversal why": (good, "read ../../private/notes", (), ["why"]), "names unknown": (
                 good, ok, None, ["why", *(f"inventory[0].{k}" for k in ("location", "violation", "fix", "finding_ids")), "inventory.finding_ids"]),
             **{key: ({**good, key: "X_NAME.md"}, ok, ["x_name.md"], [f"inventory[0].{key}"]) for key in ("location", "violation", "fix")},
-            "partly masked violation": ({**good, "violation": "GET https://example.com fails"}, ok, (), []),
+            "partly masked violation": ({**good, "violation": "GET https://example.com fails"}, ok, (), ["inventory[0].violation"]),
             "unsafe fix": ({**good, "fix": "copy /srv/x"}, ok, (), ["inventory[0].fix"]),
             "extra id": (item("t_v1#1", "X_NAME.md"), ok, ["x_name.md"], []),
             "only id": (item("X_NAME.md"), ok, ["x_name.md"], ["inventory[0].finding_ids", "inventory.finding_ids"])}
@@ -663,13 +670,14 @@ class TestBoundCompletionCore(unittest.TestCase):
 
     def test_unsafe_terms_name_the_field_never_the_value(self):
         safe = {"recommendation": "close it with </b> or GET /v2/units", "inventory": [item("t_v1#1", fix="wrap in <b>x</b>")]}
-        self.assertEqual(rc.unsafe_term_failures(safe), [])
-        for key, value in {"location": "https://example.com", "fix": "see ../secret-notes", "finding_ids": ["../x"]}.items():
-            found = rc.unsafe_term_failures({"inventory": [item("t_v1#1"), {**item("t_v1#1"), key: value}]})
+        self.assertEqual(rc.unsafe_term_failures(safe, {"t_v1#1"}), [])
+        self.assertEqual(len(rc.unsafe_term_failures(safe, {"t_v2#1"})), 1)  # another Unit's or an invented id
+        for key, value in {"location": "https://example.com", "fix": "see ../secret-notes", "finding_ids": ["t_foreign#9"]}.items():
+            found = rc.unsafe_term_failures({"inventory": [item("t_v1#1"), {**item("t_v1#1"), key: value}]}, {"t_v1#1"})
             self.assertEqual([f.split(" ")[0] for f in found], [f"metadata.inventory[1].{key}"])
             self.assertNotIn(str(value), found[0])
         for text in ("</etc/passwd>", "copy </b/c>", "a\n/srv/x"):
-            self.assertEqual(len(rc.unsafe_term_failures({"recommendation": text})), 1, text)
+            self.assertEqual(len(rc.unsafe_term_failures({"recommendation": text}, ())), 1, text)
 
 
 class TestCreationRecordPureCore(unittest.TestCase):

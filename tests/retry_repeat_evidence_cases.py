@@ -358,12 +358,20 @@ _TRIGGER_DAMAGE = ("stamp_removed", "stamp_contradicted", "stamp_doubled", "reco
                    "record_of_another_card")
 
 
+def _bound(header: str) -> str:
+    """``header`` with its linkable stamp bound to `t_v1`'s real run, as `repeat_board` binds round 2's."""
+    with contextlib.closing(_db()) as conn:
+        row = conn.execute("SELECT id FROM task_runs WHERE task_id = 't_v1'").fetchone()
+    return header if row is None else header.replace("`t_v1#1`@`11`", f"`t_v1#1`@`{row['id']}`")
+
+
 def _record_sql(sql: str, *params: Any) -> list[Any]:
     """Run ``sql`` on this isolated `trail.db` with its append-only triggers set aside, as store damage would."""
     from factonio import trail
 
     with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn, conn:
-        guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'")
+        guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN "
+                              "('decisions', 'decision_idempotency')")
         guards = guards.fetchall()
         for name, _ in guards:
             conn.execute(f"DROP TRIGGER {name}")
@@ -687,6 +695,7 @@ class TestEarlyAssessmentHoldState(unittest.TestCase):
                                  ("repeated_defect", 0, 1))
 
     def test_early_assessment_archival_without_completion_keeps_ordinary_routing(self):
+        """A lost run no claim pins; the Verify Card whose very run the later rejection pinned is a loss, archived or not."""
         for (lane, prs), damaged in itertools.product(self.CASES, ("t_b1", "t_v1")):
             facts = {"lane": lane, "local": prs[0] is None, "card": damaged, "how": "archived"}
             with self.subTest(**facts), isolated_hermes_home() as home:
@@ -698,7 +707,8 @@ class TestEarlyAssessmentHoldState(unittest.TestCase):
                 out = _spawn(_tools())
                 effects = _effects()
                 _summary(**facts, ok=out.get("ok"), error=out.get("error", "")[:80], **effects)
-                self.assertNotIn("cannot be read", out.get("error", ""))
+                pinned = damaged == "t_v1"
+                self.assertEqual((out.get("ok"), "record of t_v1 cannot be read" in out.get("error", "")), (not pinned, pinned), out)
                 self.assertEqual((effects["spawn_assessment"], (out.get("retry_limit") or {}).get("trigger")),
                                  (0, None), out)
 

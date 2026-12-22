@@ -54,7 +54,8 @@ from .panel import (
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
 from .review_correction import (
-    CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
+    CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, WITHHELD_BEHAVIOR_STATUS as WITHHELD_BEHAVIOR_STATUS, cause_siblings,
+    escaped, inert_literal as inert_literal, surface_rule_section as surface_rule_section,
 )
 from .rounds import (
     board_order, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds,
@@ -79,7 +80,6 @@ CLASS_NOT_RECORDED, CLASS_INVALID = "unavailable: not recorded", "unavailable: n
 NO_HEAD = "unavailable: no full head SHA in its Card's target stamp or run metadata (missing, malformed or conflicting)"
 REPRO_NOT_RECORDED = ("unavailable: not recorded (the report has no repro_detail: it predates that contract or omitted "
                       "it), so only the repro text exists and nothing was verified")
-WITHHELD_BEHAVIOR_STATUS = "[withheld: Behavior Check status text stays in its lane]"
 GROUP_OPEN_CODE = "Open: fix in this Change"
 GROUP_OPEN_NON_CODE = "Open: routed to a scenario or verification fix (change no code for these)"
 GROUP_OPEN_ADVISORY = "Open advisories: optional, no repair owed (they stay listed until a Verdict reports them fixed)"
@@ -90,7 +90,6 @@ NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or C
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 _COMPLETED_STATUSES = ("done", "archived")
 _EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
-_INERT_ESCAPES_RE = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 _MALFORMED = "malformed"
 _NEW_OR_PRIOR = "(new, or a prior finding reported open)"
 _ADVISORY_STAMP = ("code", "non-blocking")
@@ -527,16 +526,22 @@ def unit_builds(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
     return [c for c in board_order(unit_cards(tasks, unit)) if c["phase"] == "build"]
 
 
-def newest_round_has_evidence(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str]) -> bool:
-    """Does the round of the Unit's newest Build hold a completed Verdict or a Mechanical Verification receipt?"""
+def newest_round_sources(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str]
+                         ) -> tuple[list[dict[str, Any]], list[Mapping[str, Any]]]:
+    """``(completed Verdicts, Mechanical Verification receipts)`` of the round of the Unit's newest Build, each Verdict
+    with the ``card_id`` and ``run_id`` it was really read from (never a newer run without one)."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
     newest = max((rounds[str(c["id"])] for c in cards if c["phase"] == "build"), default=None)
     if newest is None:
-        return False
-    if any(v["completed"] and v["round"] == newest for v in _verdicts(cards, runs, rounds)):
-        return True
+        return [], []
     heads = _build_heads(cards, runs, rounds)
-    return any(_receipt_round(r, cards, rounds, heads) == newest for r in unit_receipts(receipts, unit))
+    return [v for v in _verdicts(cards, runs, rounds) if v["completed"] and v["round"] == newest], \
+        [r for r in unit_receipts(receipts, unit) if _receipt_round(r, cards, rounds, heads) == newest]
+
+
+def newest_round_has_evidence(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str]) -> bool:
+    """Does the round of the Unit's newest Build hold a completed Verdict or a Mechanical Verification receipt?"""
+    return any(newest_round_sources(tasks, runs_by_task, receipts, unit=unit))
 
 
 def newest_round_verdicts(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[str]:
@@ -571,12 +576,8 @@ def ledger_groups(ledger: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     }
 
 
-def _escaped(text: str) -> str:
-    return _INERT_ESCAPES_RE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
-
-
 def _indented(text: str) -> str:
-    return _escaped(text).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n      ")
+    return escaped(text).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n      ")
 
 
 def render_entry(entry: Mapping[str, Any]) -> str:
@@ -587,13 +588,6 @@ def render_entry(entry: Mapping[str, Any]) -> str:
              f"rule: {_indented(entry['rule'])}"]
     lines += [f"  - {_indented(key)}: {_indented(value)}" for key, value in entry["details"].items()]
     return "\n".join(lines)
-
-
-def inert_literal(text: str) -> str:
-    """``text`` as one JSON string literal on one line: lossless (``json.loads`` restores it exactly, Unicode
-    included) and inert (no line break, C1 control or lone surrogate survives raw, so it can forge no heading, stamp,
-    id or choice)."""
-    return _escaped(json.dumps(text, ensure_ascii=False))
 
 
 def _source_ref(source: Mapping[str, Any]) -> str:

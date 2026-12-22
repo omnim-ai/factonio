@@ -122,7 +122,7 @@ def _status(card: Optional[Card]) -> str:
 
 def _text(value: Any, cap: int, roots: Sequence[str], hidden: Optional[Collection[str]], *, typed: bool = False
           ) -> tuple[Optional[str], bool]:
-    """``(served text, cut)``: whitespace folded, withheld whole when it names holdout, a host path or a ``hidden``
+    """``(served text, cut)``: line breaks folded, withheld whole when it names holdout, a host path or a ``hidden``
     name (`report_names`; ``None``: unknown), any other unsafe reference in it withheld (`barrier_text`; not in what the
     owner ``typed``), capped."""
     if not isinstance(value, str) or not value.strip():
@@ -132,7 +132,9 @@ def _text(value: Any, cap: int, roots: Sequence[str], hidden: Optional[Collectio
         return HOLDOUT_REDACTED, False
     if served_text(folded, cap, roots) is None:
         return HOLDOUT_REDACTED, False
-    return served_text(folded if typed else barrier_text(folded), cap, roots) or HOLDOUT_REDACTED, len(folded) > cap
+    shown = served_text(folded if typed else barrier_text(folded), cap, roots) or HOLDOUT_REDACTED
+    exact = value.strip()  # shown as it is recorded when it is one line: its spaces can be part of the repair
+    return exact if shown == folded and exact.isprintable() else shown, len(folded) > cap
 
 
 class _Ctx(NamedTuple):
