@@ -30,6 +30,7 @@ def _states(mech: Optional[dict[str, Any]]) -> tuple[Any, list[Any]]:
     return (mech["state"], [r["state"] for r in mech["earlier_runs"]]) if mech else (None, [])
 
 
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestReceiptIdentity(unittest.TestCase):
     """Distinct executions are told apart by decision id and trail order, never by timestamp."""
 
@@ -54,6 +55,7 @@ class TestReceiptIdentity(unittest.TestCase):
         self.assertEqual((_states(_mech(unit)), unit["retry_summary"]["reruns"]), (("pass", ["fail"]), 1))
 
 
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestAttribution(unittest.TestCase):
     """Only the round's own repository, target, Build window and heads attribute a receipt."""
 
@@ -98,6 +100,7 @@ class TestAttribution(unittest.TestCase):
             self.assertEqual((parsed.call_count, sum(f.governing is not None for f in found)), (2 * n, n))
 
 
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestGoverningChecks(unittest.TestCase):
     """A replaced Card or an earlier Panel's lane never governs a verdict, a mark or a head; board order breaks a
     same-second tie."""
@@ -136,6 +139,7 @@ class TestGoverningChecks(unittest.TestCase):
         self.assertEqual(len(unit["rounds"][0]["cards"]), 4)  # every lane stays disclosed
 
 
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestRecordedSpecialistRounds(unittest.TestCase):
     """Each specialist round keeps its own recorded result; the live gate caps only the current round."""
 

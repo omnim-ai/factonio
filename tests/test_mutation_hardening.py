@@ -1644,7 +1644,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         tasks = [self._card("a", unit="u"), self._card("e", skill="factonio:verify-diff", unit="u"), self._card("b", unit="u"),
                  self._card("c", unit="u", status="cancelled"), self._card("d", unit="u", status="Cancelled")]
         runs = {"a": [{}, {}, {}], "c": [{}], "e": [{"outcome": "changes_requested"}, {}]}
-        out = summarize_unit_retries(tasks, runs, max_retries=1)
+        out = summarize_unit_retries(tasks, runs, max_retries=1, verify_rows={"t": []})
         u = out["by_unit"]["u"]
         self.assertEqual(u["card_ids"], ["a", "b", "c"])
         self.assertEqual((u["card_count"], u["run_count"], u["executions"], u["retries"]), (3, 4, 2, 1))
@@ -1653,11 +1653,11 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         self.assertEqual(out["by_card"], {"a": 2, "b": 0, "c": 0, "e": 1})
         self.assertEqual((out["units_total"], out["units_with_retries"], out["total_retries"], out["total_executions"]),
                          (1, 1, 1, 2))
-        one = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}]}, max_retries=1)["by_unit"]["u"]
+        one = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}]}, max_retries=1, verify_rows={"t": []})["by_unit"]["u"]
         self.assertEqual((one["executions"], one["retries"], one["retries_remaining"], one["budget_exhausted"]),
                          (1, 0, 1, False))
-        self.assertEqual(summarize_unit_retries([self._card("a", unit="u")], {}, max_retries=1)["units_with_retries"], 0)
-        edge = summarize_unit_retries(tasks[:3], runs, max_retries=2)["by_unit"]["u"]
+        self.assertEqual(summarize_unit_retries([self._card("a", unit="u")], {}, max_retries=1, verify_rows={"t": []})["units_with_retries"], 0)
+        edge = summarize_unit_retries(tasks[:3], runs, max_retries=2, verify_rows={"t": []})["by_unit"]["u"]
         self.assertEqual((edge["retries"], edge["retries_remaining"], edge["budget_exhausted"]), (1, 1, False))
         multi = summarize_unit_retries([self._card("a", unit="u"), self._card("b", unit="u", workstream="t2")], {})
         self.assertEqual(sorted(multi["by_unit"]), [("t", "u"), ("t2", "u")])

@@ -98,6 +98,7 @@ def _two_rounds(second: str = "running") -> list[dict[str, Any]]:
             _card("t_b2", "build", second, T0 + 1000, pr=_pr(head=OTHER_SHA))]
 
 
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestRetrySummary(unittest.TestCase):
     def test_a_clean_first_pass_serves_null_and_empty_history(self):
         unit = _unit(_verified_pr_unit())
@@ -203,6 +204,7 @@ class TestRetrySummary(unittest.TestCase):
         self.assertEqual(uh.specialist_marks({**foreign, "state": "pass"}, _plan([cards])), [None])
 
 
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestEvidenceAwareMarks(unittest.TestCase):
     """Current and earlier rounds share one mark: verdict evidence, Panel consensus and a governing-head receipt."""
 
@@ -241,6 +243,7 @@ class TestEvidenceAwareMarks(unittest.TestCase):
         self.assertEqual((unit["rounds"][0]["mechanical"], unit["spine"][1]), (None, "pending"))
 
 
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestRoundMechanical(unittest.TestCase):
     def test_two_receipts_of_an_earlier_build_stay_there_and_a_receiptless_retry_has_none(self):
         old, new = _receipt(T0 + 200, "fail", decision="d1", passed=1), _receipt(T0 + 400, decision="d2")
@@ -337,6 +340,7 @@ def _decided(state: str, reviewers: list[dict[str, Any]]) -> dict[str, Any]:
     return {"repo": "acme/api", "review": review, "live_head": SHA, "change_id": 7, "target_base": "main"}
 
 
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestSpecialistHold(unittest.TestCase):
     def _ready(self, review: Optional[dict[str, Any]]) -> dict[str, Any]:
         reviews = {} if review is None else {"pr:acme/api#7": review}

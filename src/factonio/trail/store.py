@@ -798,10 +798,10 @@ def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def read_by_workstream(wanted: list[str], read: Callable[[sqlite3.Connection, list[str]], list[dict[str, Any]]], *,
-                       db_path: Optional[Path], conn: Optional[sqlite3.Connection]
+                       db_path: Optional[Path], conn: Optional[sqlite3.Connection], missing_ok: bool
                        ) -> Optional[dict[str, list[dict[str, Any]]]]:
-    """``{workstream: its rows}`` of ``read(conn, wanted)``, in the order read, over one read snapshot. An absent
-    `trail.db` yields ``[]`` per workstream and is never created; ``None``: it is unreadable. A borrowed ``conn`` is
+    """``{workstream: its rows}`` of ``read(conn, wanted)``, in the order read, over one read snapshot. ``None``: the
+    `trail.db` is unreadable or, unless ``missing_ok`` (then ``[]`` per workstream), absent; it is never created. A borrowed ``conn`` is
     read as is (never closed; its ``sqlite3.Error`` propagates)."""
     out: dict[str, list[dict[str, Any]]] = {name: [] for name in wanted}
     if conn is not None:
@@ -809,8 +809,10 @@ def read_by_workstream(wanted: list[str], read: Callable[[sqlite3.Connection, li
     else:
         try:
             path = resolve_db_path(db_path)
-            if not wanted or not trail_db_exists(path):
+            if not wanted:
                 return out
+            if not trail_db_exists(path):
+                return out if missing_ok else None
             with closing(query_trail_ro(path)) as own, read_trail_snapshot(own):
                 rows = read(own, wanted)
         except (sqlite3.Error, OSError):

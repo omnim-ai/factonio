@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factonio.entrypoints.commands import handle_cli, setup_parser
+from factonio.trail.store import bootstrap_store
 
 
 def check_cli_outcome(test: unittest.TestCase, unit: str) -> None:
@@ -45,6 +46,8 @@ def check_cli_outcome(test: unittest.TestCase, unit: str) -> None:
         output = io.StringIO()
         with patch.dict(os.environ, HERMES_HOME=tmp, HERMES_KANBAN_DB=str(db),
                         HERMES_KANBAN_WORKSPACES_ROOT=str(home / "workspaces")), contextlib.redirect_stdout(output):
+            if unit == "retry-budget":
+                bootstrap_store()  # an empty Decision Trail: a missing one would make every Retry count unknown
             handle_cli(parser.parse_args(argv), Path.cwd())
         result = json.loads(output.getvalue())
         if unit == "retry-budget":

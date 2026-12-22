@@ -53,6 +53,7 @@ def _verify_rows(conn: sqlite3.Connection, wanted: list[str]) -> list[dict[str, 
 def verify_rows_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None,
                            conn: Optional[sqlite3.Connection] = None) -> VerifyRows:
     """``{workstream: rows}``: every ``spawn_verify`` and Mechanical Verification row (superseded ones too) of each
-    workstream in append order (`read_by_workstream`). An unreadable `trail.db` yields ``{}``: a missing key is an
-    unknown Trail."""
-    return read_by_workstream(wanted_workstreams(workstreams), _verify_rows, db_path=db_path, conn=conn) or {}
+    workstream in append order (`read_by_workstream`). An unreadable or missing `trail.db` yields ``{}``: a
+    missing key is an unknown Trail."""
+    return read_by_workstream(wanted_workstreams(workstreams), _verify_rows, db_path=db_path, conn=conn,
+                              missing_ok=False) or {}

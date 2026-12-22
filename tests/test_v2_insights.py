@@ -96,6 +96,7 @@ class TestBucketEdges(unittest.TestCase):
             insights.bucket_edges("90d", NOW_MS, None)
 
 
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestCardFacts(unittest.TestCase):
     """`card_facts` keeps the `metrics.kpi` rules and dates each fact as the Specification decides."""
 

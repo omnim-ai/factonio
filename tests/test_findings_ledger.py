@@ -392,8 +392,8 @@ class TestImplicitUnitRetrySummary(unittest.TestCase):
     def test_switch_groups_unstamped_builds_and_leaves_stamped_units_identical(self):
         tasks = [card("t_a", "build", 0), card("t_n1", "build", 1, unit=None), card("t_n2", "build", 2, unit=None)]
         runs = {"t_a": [{}, {}]}
-        legacy = summarize_unit_retries(tasks, runs, max_retries=3)
-        implicit = summarize_unit_retries(tasks, runs, max_retries=3, implicit_unit=True)
+        legacy = summarize_unit_retries(tasks, runs, max_retries=3, verify_rows={WS: []})
+        implicit = summarize_unit_retries(tasks, runs, max_retries=3, implicit_unit=True, verify_rows={WS: []})
         self.assertEqual(list(legacy["by_unit"]), ["u1"])
         self.assertEqual(implicit["by_unit"]["u1"], legacy["by_unit"]["u1"])
         self.assertEqual((implicit["by_unit"][None]["card_count"], implicit["by_unit"][None]["executions"]), (2, 1))
@@ -759,7 +759,7 @@ class TestRetryGuaranteesAfterInterruptedRuns(unittest.TestCase):
         for outcome in INTERRUPTED_RUNS:
             with self.subTest(outcome=outcome):
                 tasks, runs = self._earlier_build(outcome, "done")
-                entry = summarize_unit_retries(tasks, runs, implicit_unit=True)["by_unit"]["u1"]
+                entry = summarize_unit_retries(tasks, runs, implicit_unit=True, verify_rows={WS: []})["by_unit"]["u1"]
                 self.assertEqual((entry["executions"], entry["retries"]), (1, 0))  # the free first Build
                 self.assertTrue(fl.has_build_card(tasks, "u1"))
         self.assertTrue(fl.has_build_card([card("t_b1", "build", 0, status="archived")], "u1"))

@@ -121,10 +121,10 @@ class TestReadersAgree(unittest.TestCase):
                 conn.execute("UPDATE tasks SET created_at = created_at - 864000 WHERE id IN ('t_a', 't_v')")
             rework = kpi._compute_kanban_metrics(_board(), range_key="1d", workstream=None, assignee="factonio", now=None)["rework"]
             self.assertEqual((rework["units_total"], rework["total_retries"]), (1, 1))
-        with stored(cards, {"t_a": [run()], "t_v": [REJECT]}) as home:  # `t_b` is reserved: no worker started yet
+        with stored(cards, {"t_a": [run()], "t_v": [REJECT]}):  # `t_b` is reserved: no worker started yet
             with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
                 conn.execute("UPDATE tasks SET created_at = created_at - 864000 WHERE id IN ('t_a', 't_v')")
-            out = metrics.compute_metrics(_board(), range_key="1d", trail_db=home / "absent.db")["rework"]
+            out = metrics.compute_metrics(_board(), range_key="1d")["rework"]
             self.assertEqual((out["units_total"], out["total_retries"]), (1, 1))
 
     def test_round_charge_readers_metrics_read_the_trail_they_are_given(self):
@@ -132,7 +132,18 @@ class TestReadersAgree(unittest.TestCase):
                     [("t_a", {"status": "fail", "unit": "u1"})]) as home:
             totals = [metrics.compute_metrics(_board(), range_key="7d", trail_db=db)["rework"]["total_retries"]
                       for db in (None, home / "absent.db", home)]
-            self.assertEqual(totals, [1, 0, None])  # the active Trail, one without rows, one that cannot be read
+            self.assertEqual(totals, [1, None, None])  # the active Trail, a missing one, one that cannot be read
+
+    def test_round_charge_readers_report_no_count_for_a_missing_trail(self):
+        with stored([card("t_a", "build", 0), card("t_b", "build", 40)], {b: [run()] for b in ("t_a", "t_b")},
+                    [("t_a", {"status": "fail", "unit": "u1"})], limit=1):
+            for path in trail.trail_db_path().parent.glob("trail.db*"):
+                path.unlink()
+            memo.clear()
+            self.assertEqual(readers(), dict.fromkeys(readers()))
+            before = set(_bodies())
+            self.assertIs(_spawn(_tools())["ok"], False)
+            self.assertEqual(set(_bodies()), before)
 
     def test_round_charge_readers_open_the_trail_once_however_many_units(self):
         opens = []

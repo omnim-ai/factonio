@@ -893,7 +893,7 @@ def governing_decisions_from_trail(
     wanted = wanted_workstreams(workstreams)
     if not wanted:
         return {}
-    rows = read_by_workstream(wanted, _governing_rows, db_path=db_path, conn=conn)
+    rows = read_by_workstream(wanted, _governing_rows, db_path=db_path, conn=conn, missing_ok=True)
     return dict.fromkeys(wanted) if rows is None else {**rows}
 
 
