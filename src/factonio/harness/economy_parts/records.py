@@ -72,12 +72,20 @@ def require(ok: bool, message: str) -> None:
         raise EconomyInputError(message)
 
 
+_SCALARS = frozenset({str, int, float, bool, type(None)})  # told apart by class first: most nodes of an input are one
+
+
+def nested(level: Iterable[Any]) -> list[Any]:
+    """Every item directly inside the objects and lists of ``level``."""
+    return [item for node in level if node.__class__ not in _SCALARS and isinstance(node, (dict, list, Mapping))
+            for item in (node if isinstance(node, list) else node.values())]
+
+
 def require_shallow(document: Any) -> None:
     """Refuse nesting that a recursive reader could fail on, before any of them sees it."""
     level = [document]
     for _ in range(MAX_DEPTH):
-        level = [item for node in level if isinstance(node, (Mapping, list))
-                 for item in (node.values() if isinstance(node, Mapping) else node)]
+        level = nested(level)
         if not level:
             return
     raise EconomyInputError(f"the input nests deeper than {MAX_DEPTH} levels")
@@ -103,6 +111,8 @@ def one(values: Iterable[Optional[T]]) -> tuple[Optional[T], bool]:
 
 def order_free(value: Any) -> Any:
     """``value`` with every list in one stable order: a tie-break between records, never an equality of policies."""
+    if value.__class__ in _SCALARS:
+        return value
     if isinstance(value, Mapping):
         return {str(key): order_free(item) for key, item in value.items()}
     return sorted((order_free(item) for item in value), key=canonical) if isinstance(value, list) else value

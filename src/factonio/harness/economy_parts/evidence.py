@@ -332,7 +332,7 @@ def merged_result(rows: Sequence[Result]) -> Result:
 
 
 def _object(value: Any) -> Mapping[str, Any]:
-    return value if isinstance(value, Mapping) else {}
+    return value if isinstance(value, (dict, Mapping)) else {}
 
 
 def _stated_result(raw: Mapping[str, Any]) -> Result:
@@ -590,10 +590,11 @@ def answers(ob: Obligation, attempt: Attempt, job: Job) -> int:
     """How firmly ``job`` is the owed work, under any name its records give it, for the scope it was made for; 0 when it
     is not. An unresolved scope can be any its run is not known to exclude."""
     placed = ob.scope in job.scopes
-    if (ob.trigger and attempt.trigger and ob.trigger != attempt.trigger) or not placed and (
-            job.scopes or attempt.lane not in (None, ob.scope)):
+    if not placed and (job.scopes or attempt.lane not in (None, ob.scope)):
         return 0
     named = max(_named(ob.identity, name) for name in job.names)
+    if not named or ob.trigger and attempt.trigger not in (None, ob.trigger):
+        return 0
     return named if placed else min(named, LIKELY)
 
 

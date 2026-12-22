@@ -25,7 +25,7 @@ from .economy_parts.evidence import (
 from .economy_parts.reconcile import coalesce, disordered, settle
 from .economy_parts.records import (
     INPUT_KEYS, LEVELS, SCHEMA_VERSION, SCOPES, SIDES, WITHHELD, EconomyInputError as EconomyInputError, Job, Names,
-    Obligation, Private, canonical, group_obligations_by_job, is_placeholder, label_names, opaque, public_name, public_shard,
+    Obligation, Private, canonical, group_obligations_by_job, is_placeholder, label_names, opaque, nested, public_name, public_shard,
     read_obligations, require, require_shallow, shown_ms, shown_name, text_or_none, usable_rows,
 )
 
@@ -123,6 +123,9 @@ _TEXT = {
 }
 
 
+Adverse = Sequence[tuple[Obligation, Finding]]  # one result, for each owed check it answers or may answer
+
+
 class _Side(NamedTuple):
     raw: Mapping[str, Any]
     attempts: tuple[Attempt, ...]
@@ -130,6 +133,7 @@ class _Side(NamedTuple):
     findings: Mapping[str, Finding]
     allocation: Allocation
     plan: Optional[Plan]  # the works that stand for one complete run of the owed plan
+    adverse: Mapping[str, Sequence[Adverse]]  # by attempt (its ``order``), what it answered owed checks with that is no pass
 
 
 class _Policy(NamedTuple):
@@ -241,8 +245,8 @@ def _branches(subject: Mapping[str, str], document: Mapping[str, Any]) -> Privat
     named: list[Optional[str]] = [subject.get("branch")]
     level: list[Any] = [document]
     while level:
-        named += [text_or_none(node["branch"]) for node in level if isinstance(node, Mapping) and "branch" in node]
-        level = [item for node in level for item in (node.values() if isinstance(node, Mapping) else node) if isinstance(item, (Mapping, list))]
+        named += [text_or_none(node["branch"]) for node in level if isinstance(node, (dict, Mapping)) and "branch" in node]
+        level = [item for item in nested(level) if isinstance(item, (dict, list, Mapping))]
     return Private(name for name in named if name is not None and not is_placeholder(name))
 
 
@@ -341,7 +345,8 @@ def _read_sides(raw: Mapping[str, Mapping[str, Any]], subject: Mapping[str, str]
     for name, side in raw.items():
         attempts = settle(read[name], read.get(next(s for s in SIDES if s != name)))
         findings = _judge_side(policy, side, attempts, base, name == "proposed")
-        found = _Side(side, attempts, unreadable[name], findings, allocate(attempts, names), None)
+        found = _Side(side, attempts, unreadable[name], findings, allocate(attempts, names), None,
+                      {a.order: _adverse(policy, name, findings, a) for a in attempts})
         owed = [ob for ob in policy.obligations if ob.change is None and _work(ob, found)]
         out[name] = found._replace(plan=representative(owed, findings, attempts, found.allocation))
     return out
@@ -404,8 +409,7 @@ def _drift(policy: _Policy, sides: Mapping[str, _Side], view: str) -> list[str]:
     codes += [] if moved is None else [moved]
     if _work_changed(policy, before, after, view):
         codes.append("owed_work_changed")
-    return codes + dimension_differences(before.raw, after.raw, [(n, None) for n in ("policy_version", *INPUT_KEYS)],
-                                         "changed")
+    return codes
 
 
 def _runner_drift(policy: _Policy, sides: Mapping[str, _Side], view: str) -> list[str]:
@@ -420,9 +424,15 @@ def _runner_drift(policy: _Policy, sides: Mapping[str, _Side], view: str) -> lis
     return list(dict.fromkeys(found))
 
 
-def _view_drift(policy: _Policy, sides: Mapping[str, _Side], view: str) -> list[str]:
+def _context_drift(sides: Mapping[str, _Side]) -> list[str]:
+    """What the two sides state of the policy and inputs they ran with that is not the same, for both views alike."""
+    pairs = [(name, None) for name in ("policy_version", *INPUT_KEYS)]
+    return dimension_differences(sides["baseline"].raw, sides["proposed"].raw, pairs, "changed") if "baseline" in sides else []
+
+
+def _view_drift(policy: _Policy, sides: Mapping[str, _Side], view: str, context: Sequence[str]) -> list[str]:
     """Every reason, results of the proposal aside, why ``view`` cannot be compared."""
-    codes = [*_drift(policy, sides, view), *_runner_drift(policy, sides, view)]
+    codes = [*_drift(policy, sides, view), *context, *_runner_drift(policy, sides, view)]
     if view == "recurring":
         return codes
     unclean = [name for name in SIDES if name in sides and any(a.status != "passed" for a in _latest(sides[name].attempts))]
@@ -520,17 +530,14 @@ def _due(policy: _Policy, name: str) -> list[Obligation]:
     return [ob for ob in policy.obligations if ob.owed and ob.problem is None and (ob.change is None or name == "proposed")]
 
 
-Adverse = Sequence[tuple[Obligation, Finding]]  # one result, for each owed check it answers or may answer
-
-
-def _adverse(policy: _Policy, name: str, side: _Side, attempt: Attempt) -> list[Adverse]:
+def _adverse(policy: _Policy, name: str, findings: Mapping[str, Finding], attempt: Attempt) -> list[Adverse]:
     """What this one attempt answered owed checks with that is no pass, whatever its own outcome, a later rerun or a
     later exclusion says; an exclusion covers only work this attempt left out. Work of which it is open whether it
     answers one check or another is one result, not one of each."""
     found = [(ob, f) for ob in _due(policy, name) for f in reported_by(ob, attempt)]
     settled = {key for _, f in found if not f.unresolved for key in f.work}
     rows: list[Adverse] = [[(ob, f)] for ob, f in found if not f.unresolved and f.status != "passed"
-                           and not (side.findings[ob.raw_id].status == "not_applicable" and excusable(f))]
+                           and not (findings[ob.raw_id].status == "not_applicable" and excusable(f))]
     shared: dict[str, list[tuple[Obligation, Finding]]] = {}
     for ob, f in found:
         if f.unresolved and not f.work & settled:
@@ -560,7 +567,7 @@ def _attempt_gaps(policy: _Policy, name: str, side: _Side) -> Iterable[dict[str,
         yield from (_gap(code, name, attempt=attempt.number, scope=attempt.scope) for code in _notes(side, attempt))
         yield from (_gap(code, name, attempt=attempt.number, scope=min(job.scopes, default=None))
                     for job in (*attempt.jobs, *attempt.asides) for code in job.context)
-        for ob, *others in _adverse(policy, name, side, attempt) if attempt.status == "passed" else []:
+        for ob, *others in side.adverse[attempt.order] if attempt.status == "passed" else []:
             if not others and side.findings[ob[0].raw_id].ran > attempt.place:
                 yield _gap("superseded_result", name, obligation=ob[0].label, attempt=attempt.number)
     yield from (_gap("attempt_unreadable", name) for _ in range(min(side.unreadable, 1)))
@@ -623,7 +630,7 @@ def _attempt_rows(policy: _Policy, name: str, side: _Side, names: Names) -> list
             "credited": attempt.credited, "history_only": attempt.history, "reasons": list(attempt.reasons),
             "references": attempt.references, "runner_ms": shown_ms(runner), "elapsed_ms": shown_ms(elapsed),
             "retry_delay_ms": shown_ms(delays.get(position - 1)),
-            "findings": [_public_finding(result) for result in _adverse(policy, name, side, attempt)],
+            "findings": [_public_finding(result) for result in side.adverse[attempt.order]],
             "jobs": [_job_row(attempt, job, names, policy.private) for job in attempt.jobs]})
     return rows
 
@@ -638,7 +645,7 @@ def _rounds(policy: _Policy, name: str, side: _Side, mine: Sequence[Attempt]) ->
             early.append("unknown")
             late.append("unknown")
             continue
-        adverse = [found for result in _adverse(policy, name, side, a) for _, found in result]
+        adverse = [found for result in side.adverse[a.order] for _, found in result]
         late += [a.status, *(found.status for found in adverse), *_outlived(policy, name, side, a)]
         early += [a.status, *("failed" if found.earlier_failure else found.status for found in adverse)]
     return rounds
@@ -754,7 +761,8 @@ def evaluate_economy(document: Any) -> dict[str, Any]:
     sides = _read_sides(raw, subject, policy)
     protection = _protection(policy, sides["proposed"], True)
     before = _protection(policy, sides["baseline"], False) if "baseline" in sides else "intact"
-    drift, names = {view: _view_drift(policy, sides, view) for view in VIEWS}, label_names(policy.obligations)
+    context, names = _context_drift(sides), label_names(policy.obligations)
+    drift = {view: _view_drift(policy, sides, view, context) for view in VIEWS}
     base_codes = [] if before == "intact" else [f"baseline_protection_{before}"]
     blockers = base_codes + ([] if protection == "intact" else [f"protection_{protection}"])
     views, contributors = _views(sides, drift, blockers)

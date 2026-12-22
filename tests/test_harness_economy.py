@@ -32,12 +32,13 @@ from factonio.harness.economy_parts import accounting, evidence, inventory, reco
 
 EXAMPLES = PLUGIN_ROOT / "docs" / "examples" / "economy"
 NAMES = ("factonio", "normal", "skipped", "retry", "command-only")
-DOCS = {name: json.loads((EXAMPLES / f"{name}.json").read_text(encoding="utf-8")) for name in NAMES}
+TEXTS = {name: (EXAMPLES / f"{name}.json").read_text(encoding="utf-8") for name in NAMES}
+DOCS = {name: json.loads(text) for name, text in TEXTS.items()}
 Doc = dict[str, Any]
 
 
 def example(name: str = "normal", change: Optional[Callable[[Doc], Any]] = None) -> Doc:
-    doc = copy.deepcopy(DOCS[name])
+    doc: Doc = json.loads(TEXTS[name])
     if change is not None:
         change(doc)
     return doc

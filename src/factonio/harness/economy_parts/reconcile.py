@@ -312,7 +312,7 @@ def _in_workflow(job: Job, ran: Attempt, own: bool) -> Job:
     """``job`` under the one workflow that the records of the round that ran it name. Another round that lists it, so
     not its ``own``, adds none."""
     workflow = usable(one(ran.workflows)[0])
-    if job.identity[0] in (UNKNOWN, INVALID) or own and workflow is None:
+    if job.identity[0] in (UNKNOWN, INVALID, workflow) or own and workflow is None:
         return job
     identity = (workflow, *job.identity[1:])
     return dataclasses.replace(job, identity=identity, names=frozenset([identity]))
@@ -329,7 +329,8 @@ def _slots(at: int, listed: Round) -> list[list[Sighting]]:
             slots.setdefault(key, []).append(Sighting(at, index, donor and not headless(job), job))
     for key in [key for key, rows in slots.items() if rows[0].job.uid is None]:
         _place_unnamed(slots, key)
-    return sorted((sorted(rows, key=lambda s: _job_order(s.job)) for rows in slots.values()), key=lambda rows: _job_order(rows[0].job))
+    ranked = [rows if len(rows) == 1 else sorted(rows, key=lambda s: _job_order(s.job)) for rows in slots.values()]
+    return ranked if len(ranked) < 2 else sorted(ranked, key=lambda rows: _job_order(rows[0].job))
 
 
 def _place_unnamed(slots: dict[str, list[Sighting]], key: str) -> None:
@@ -462,7 +463,7 @@ def _index(peers: _Peers) -> list[Execution]:
         ran_in = peers.ran_in(seen)
         origin = next((at for at, _ in peers.rows if peers.ordinal(at) == ran_in), None)
         named = [_in_workflow(s.job, peers.attempts[s.at if origin is None else origin], origin in (None, s.at)) for s in seen]
-        rows = [s._replace(job=dataclasses.replace(job, parent=job.parent and ids.get(job.parent, f"?{job.parent}")))
+        rows = [s._replace(job=job if job.parent is None else dataclasses.replace(job, parent=ids.get(job.parent, f"?{job.parent}")))
                 for s, job in zip(seen, named, strict=True)]
         out.append(Execution(key, ran_in, origin, tuple(rows)))
     return out
@@ -699,7 +700,10 @@ def _view(execution: Execution, at: int, scope: frozenset[str], attempts: Sequen
         merged = dataclasses.replace(merged, allocated=False)
     if moved or "conflicting_evidence" in results or execution.ran_in is None:
         merged = dataclasses.replace(merged, status="unknown", reason="relisted_conflict")
-    return dataclasses.replace(merged, scopes=scope, context=_union(lent, lambda s: s.job.context), unbound=not trusted, unconfirmed=not trusted)
+    context = _union(lent, lambda s: s.job.context)
+    if trusted and merged.scopes == scope and merged.context == context:
+        return merged
+    return dataclasses.replace(merged, scopes=scope, context=context, unbound=not trusted, unconfirmed=not trusted)
 
 
 def _ended(attempt: Attempt) -> bool:
