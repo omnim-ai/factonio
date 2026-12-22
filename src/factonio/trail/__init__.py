@@ -103,7 +103,7 @@ from .decisions import (
 from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
 from .retry_decided import (
     query_retry_decisions as query_retry_decisions, retry_decided_id as retry_decided_id,
-    retry_decided_locked as retry_decided_locked, served_result_changed as served_result_changed,
+    retry_decided_locked as retry_decided_locked, serve_result as serve_result, served_result as served_result,
 )
 from .design_decided import design_decided as design_decided
 from .gate_snapshots import (
@@ -277,7 +277,8 @@ __all__ = [
     "query_retry_decisions",
     "retry_decided_id",
     "retry_decided_locked",
-    "served_result_changed",
+    "serve_result",
+    "served_result",
     "design_decided",
     "workstream_modes_from_trail",
     "workstream_repos_from_trail",

@@ -225,10 +225,13 @@ class TestEarlyAssessmentDurableHold(_Case):
 
         line = "- Retry assessment: retries 1 of 9"
         for case, shown in (("intact", "1 of 9"), ("line absent", "1 of 9"), ("line altered", None), ("legacy", None)):
+            legacy = case == "legacy"  # only a Card from before early assessments may lack recorded counts
             with self.subTest(case=case), isolated_hermes_home() as home:
-                _register(home, max_retries=9)
+                _register(home, max_retries=1 if legacy else 9)
                 aid = _early()
-                body = _cards()[aid]["body"]
+                if legacy:
+                    trl.original_contract(aid)
+                body = _cards()[aid]["body"].replace("retries 1 of 1", "retries 1 of 9")
                 self.assertIn(line, body)
                 if case != "intact":
                     _update(aid, body=body.replace(line, "- Retry assessment: retries 7 of 12" if case == "line altered"
@@ -360,7 +363,9 @@ class TestEarlyAssessmentServedChoices(_Case):
 
         body = {"repo": SLUG, "workstream": WS, "unit": "u1", "assessment_card_id": aid, "expected_run_id": _run_id(aid),
                 "choice": choice, "confirmed": True, **changed}
-        return int(_Api().post(body).status_code)
+        api = _Api()
+        api.unit()  # the owner confirms what the dashboard served
+        return int(api.post(body).status_code)
 
     @staticmethod
     def _served_run() -> Optional[int]:

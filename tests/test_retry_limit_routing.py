@@ -750,7 +750,7 @@ class TestEarlyAssessmentFlow(unittest.TestCase):
     def test_early_assessment_card_shows_only_safe_correction_evidence(self):
         for listing in ([SENTINEL], None):
             with self.subTest(listing=listing), isolated_hermes_home() as home, mock.patch(
-                    "factonio.orchestrator.retry_limit.restricted_scenario_names", return_value=listing):
+                    "factonio.orchestrator.guards.restricted_scenario_names", return_value=listing):
                 _register(home, max_retries=3)
                 repeat_board(REOPENED, corrections=UNSAFE_CORRECTIONS)
                 limit = _spawn(_tools())["retry_limit"]

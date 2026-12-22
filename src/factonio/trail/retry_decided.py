@@ -1,10 +1,10 @@
-"""The once-only key of a Retry-limit decision on the Decision Trail (`orchestrator.retry_limit._not_yet_decided`)."""
+"""The once-only key of a Retry-limit decision on the Decision Trail (`orchestrator.retry_limit._not_yet_decided`) and,
+beside `trail.db`, the result each assessment run was first served with (`serve_result`, `served_result`)."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Optional
@@ -17,19 +17,38 @@ from .store import (
 Mine = Callable[[Mapping[str, Any]], bool]
 
 
-_SERVED: dict[tuple[str, str, int], str] = {}
-_SERVED_LOCK = threading.Lock()
+SERVED_DB = "served-results.db"
+_SERVED_TIMEOUT_S = 5.0
 
 
-def served_result_changed(card_id: str, run_id: int, digest: str) -> bool:
-    """Does run ``run_id`` of assessment Card ``card_id`` no longer hold the result (``digest``) this process first read
-    for it? The dashboard's confirmation pins only the run id, so a completed run's result may not change under it:
-    the first one read, before any choice on it is served, stays the only one that can be answered.
+def served_result(card_id: str, run_id: int) -> Optional[str]:
+    """The result digest run ``run_id`` of assessment Card ``card_id`` was first served with by any dashboard process,
+    read-only; ``None`` when no choice on that run was ever served. An unreadable store raises (``sqlite3.Error``,
+    ``OSError``)."""
+    path = resolve_db_path(None).with_name(SERVED_DB)
+    if not trail_db_exists(path):
+        return None
+    with closing(query_trail_ro(path)) as conn:
+        row = conn.execute("SELECT sha256 FROM served WHERE card_id = ? AND run_id = ?", (card_id, run_id)).fetchone()
+    return None if row is None else str(row[0])
 
-    shortcut: process memory, so a dashboard restarted between the read and the answer takes the result it finds then;
-    store the digest with the completion once Hermes records one."""
-    with _SERVED_LOCK:
-        return _SERVED.setdefault((str(resolve_db_path(None)), card_id, run_id), digest) != digest
+
+def serve_result(card_id: str, run_id: int, digest: str) -> bool:
+    """May the result ``digest`` be served for a choice on that run? The dashboard's confirmation pins only the run id,
+    so the first result served for it, in any process, stays the only one that can be confirmed: it is recorded here
+    before it is served and never replaced. ``False`` for any other one. Raises like `served_result`, also when the
+    record cannot be written: what was not recorded is not served."""
+    first = served_result(card_id, run_id)
+    if first is None:
+        path = resolve_db_path(None).with_name(SERVED_DB)
+        with closing(sqlite3.connect(path, timeout=_SERVED_TIMEOUT_S, isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS served (card_id TEXT NOT NULL, run_id INTEGER NOT NULL, "
+                         "sha256 TEXT NOT NULL, PRIMARY KEY (card_id, run_id))")
+            conn.execute("INSERT OR IGNORE INTO served VALUES (?, ?, ?)", (card_id, run_id, digest))
+            conn.execute("COMMIT")
+        first = served_result(card_id, run_id)
+    return first == digest
 
 
 def retry_decided_id(conn: sqlite3.Connection, card_id: str, mine: Mine) -> Optional[str]:

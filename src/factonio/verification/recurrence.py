@@ -194,13 +194,24 @@ class _Rounds:
                          if isinstance(t, Mapping)} if isinstance(tasks, (list, tuple)) else {}
         self.members = {(n, lane): governing_members(rnd, lane) for n, rnd in enumerate(self.rounds, start=1)
                         for lane in dict.fromkeys(map(card_lane, rnd)) if lane is not None}
-        panels: dict[tuple[str, str], set[int]] = {}
-        for n, rnd in enumerate(self.rounds, start=1):
-            for c in rnd:
-                if (lane := self.lane_of[str(c["id"])]) is not None and (panel := _panel_id(c)) is not None:
-                    panels.setdefault((lane, panel), set()).add(n)
-        self.split = {(n, lane) for (lane, _), found in panels.items() if len(found) > 1 for n in found}
+        self._add_strays(tasks)
         self._final: dict[str, tuple[Optional[Mapping[str, Any]], Optional[dict[str, Any]]]] = {}
+
+    def _add_strays(self, tasks: Any) -> None:
+        """Every Card of a governing panel governs with it, also one its Build link or its Unit stamp files elsewhere:
+        a contradicting member never disappears from its panel (`verified` then finds no one Build and Unit). A panel
+        that governs no round is history and vetoes nothing."""
+        panels: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        for key, found in self.members.items():
+            if found and (panel := _panel_id(found[-1])) is not None:
+                panels.setdefault((key[1], panel), []).append(key)
+        self.strays: dict[tuple[int, str], dict[str, Mapping[str, Any]]] = {}
+        for t in tasks if panels else ():
+            tagged = _panel_id(t) if isinstance(t, Mapping) and t.get("id") is not None else None
+            for key in panels.get((card_lane(t) or "", tagged), []) if tagged is not None else []:
+                if str(t["id"]) not in {str(c["id"]) for c in self.members[key]}:
+                    self.members[key] = [*self.members[key], t]
+                    self.strays.setdefault(key, {})[str(t["id"])] = t
 
     def final(self, card: Mapping[str, Any]) -> tuple[Optional[Mapping[str, Any]], Optional[dict[str, Any]]]:
         """``card``'s completing run (`settled_run`) and its decoded metadata (``None``: it does not decode)."""
@@ -252,7 +263,7 @@ class _Rounds:
         linked to that Build as its one Build parent; unlike `pin`, a member need not name the whole target."""
         build = self.rounds[n - 1][0]
         pin, meta = build_pin(build, self.runs.get(build["id"]), scope=self.scope), self.final(build)[1]
-        if pin is None or meta is None or (n, lane) in self.split:  # a member linked to another round is no absence
+        if pin is None or meta is None or (n, lane) in self.strays:
             return None
         claims = _claims(build.get("body"), meta)
         for member in self.members[(n, lane)]:
@@ -476,7 +487,7 @@ def damaged_records(records: Any, rounds: _Rounds) -> list[str]:
     (`record_of`); a newer report, also one that drops the link, is no damage. A malformed list names no Card."""
     if not isinstance(records, list) or not all(isinstance(r, Mapping) for r in records):
         return ["the recorded evidence list"]
-    cards, out = {str(c["id"]): c for rnd in rounds.rounds for c in rnd}, []
+    cards, out = {str(c["id"]): c for group in (*rounds.members.values(), *rounds.rounds) for c in group}, []
     for r in records:
         card = cards.get(str(r.get("card_id")))
         run = None if card is None else next((x for x in rounds.runs.get(card["id"]) or ()
@@ -846,6 +857,36 @@ def _assessed_build_lost(s: RetrySnapshot, builds: Sequence[Mapping[str, Any]], 
     return False
 
 
+def _unindexed(s: RetrySnapshot, builds: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
+    """This Unit's newest assessment Card when no Build is newer: it is the newest Build's although neither its key nor
+    its creation record says so any more. A header that lost its Repository or Workstream still counts; one that names
+    others is theirs."""
+    def ours(repo: Optional[str], workstream: Optional[str], unit: Optional[str]) -> bool:
+        return repo in (None, s.repo.get("repo")) and workstream in (None, s.workstream) and unit == s.unit
+    cards = [t for t in s.tasks if classify_phase_from_card(t) == ASSESS_PHASE and ours(*assessment_stamps(t.get("body")))]
+    newest = board_order(cards)[-1] if cards else None
+    return newest if newest is not None and board_order([*builds, newest])[-1]["id"] == newest["id"] else None
+
+
+def _current(s: RetrySnapshot, builds: Sequence[Mapping[str, Any]], answered: Collection[str]
+             ) -> tuple[Optional[Mapping[str, Any]], bool]:
+    """``(the newest Build's assessment Card, whether that is known)``: found by its key (`current_assessment`), else
+    the Card itself (`_unindexed`). Without a key only an original Card, which owes no creation record, can still be
+    answered: any other lost what it was opened on, so it holds but nothing about it can be decided. An ``answered`` one
+    is judged with its decision (`_terms_problem`)."""
+    if not builds:
+        return None, not _assessed_build_lost(s, builds, answered)
+    key = assessment_idempotency_key(s.workstream, s.unit, str(builds[-1]["id"]))
+    current, known = current_assessment(keyed_card(s.tasks, s.keys, key), key=key, spawns=s.spawns, repo=s.repo,
+                                        workstream=s.workstream, unit=s.unit)
+    if known and current is None and (held := _unindexed(s, builds)) is not None:
+        cid = str(held["id"])
+        known = cid in answered or not s.keys.get(cid) and not own_records(cid, s.spawns) and creation_agrees(
+            held, s.spawns, repo_slug=s.repo.get("slug"))
+        current = held if known else None
+    return current, known and not _assessed_build_lost(s, builds, answered)
+
+
 def retry_authority(s: RetrySnapshot, entry: Optional[Mapping[str, Any]]) -> RetryAuthority:
     """The one authorization decision over a snapshot: durable history first (the newest Build's assessment, the
     governing decision and its charges, usable or not), then whether it can be acted on. ``entry``: the Unit's
@@ -853,13 +894,8 @@ def retry_authority(s: RetrySnapshot, entry: Optional[Mapping[str, Any]]) -> Ret
     builds, unfinished = unit_builds(s.tasks, s.unit), unfinished_verify_cards(s.tasks, s.unit)
     rounds = _Rounds(s.tasks, s.runs, s.unit, change_scope(s.repo))
     evidence, terms = _unit_evidence(rounds, s.tasks, s.unit, unfinished), governing_terms(s, builds, rounds)
-    decision, current, known = terms.decision, None, True
+    decision, (current, known) = terms.decision, _current(s, builds, terms.answered)
     mode = decision_mode(s.mode, decision)
-    if builds:
-        key = assessment_idempotency_key(s.workstream, s.unit, str(builds[-1]["id"]))
-        current, known = current_assessment(keyed_card(s.tasks, s.keys, key), key=key, spawns=s.spawns, repo=s.repo,
-                                            workstream=s.workstream, unit=s.unit)
-    known = known and not _assessed_build_lost(s, builds, terms.answered)
     directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(
         builds, s.max_retries, decision, amendment_done(s.tasks, decision, s.workstream, s.unit, s.runs, s.repo.get("repo")),

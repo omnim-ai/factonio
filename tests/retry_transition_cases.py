@@ -90,8 +90,10 @@ def _decision_row(edit: Callable[[dict[str, Any]], Any]) -> Iterator[None]:
 def _post(aid: str, choice: str = "complete_fix", **changed: Any) -> int:
     from tests.test_v2_retry_limit import SLUG, _Api, _run_id
 
-    return int(_Api().post({"repo": SLUG, "workstream": WS, "unit": "u1", "assessment_card_id": aid,
-                            "expected_run_id": _run_id(aid), "choice": choice, "confirmed": True, **changed}).status_code)
+    api = _Api()
+    api.unit()  # the owner confirms what the dashboard served
+    return int(api.post({"repo": SLUG, "workstream": WS, "unit": "u1", "assessment_card_id": aid,
+                         "expected_run_id": _run_id(aid), "choice": choice, "confirmed": True, **changed}).status_code)
 
 
 def _directed(*, mode: str = "quick", cap: int = 9) -> str:

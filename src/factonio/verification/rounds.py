@@ -296,6 +296,30 @@ def header_lines(header: str, label: str) -> list[str]:
     return [s for s in (line.strip() for line in header.splitlines()) if s.startswith(label)]
 
 
+# Any header line that names one of these identities, however it is indented, bulleted or cased.
+_IDENTITY_RE = re.compile(r"^[^\S\n]*(?:[-*+][^\S\n]*)?(Repository|Workstream|Unit|Amendment for decision|Amendment)"
+                          r"[^\S\n]*:", re.MULTILINE | re.IGNORECASE)
+
+
+def named_identities(header: str) -> list[str]:
+    """The identities a trusted Card ``header`` names, lower-cased, one entry per line that names one."""
+    return [m.lower() for m in _IDENTITY_RE.findall(header)]
+
+
+def one_identity(header: str) -> bool:
+    """Does no identity have a second line in ``header``? A second one contradicts the stamp that parses."""
+    named = named_identities(header)
+    return len(named) == len(set(named))
+
+
+# The header line only an assessment created with a complete creation record carries (`evidence_digest` of its runs).
+GOVERNING_LABEL = "- Governing evidence:"
+
+
+def governed(header: str) -> bool:
+    return bool(header_lines(header, GOVERNING_LABEL))
+
+
 _COUNTS_LABEL = "- Retry assessment:"
 _COUNTS_RE = re.compile(rf"{_COUNTS_LABEL} retries ([0-9]{{1,9}}) of ([0-9]{{1,9}}|None)")
 
@@ -319,15 +343,17 @@ def _stamped_counts(header: str) -> Optional[list[tuple[Any, Any]]]:
 def counts_agree(header: str, records: Sequence[Mapping[str, Any]]) -> bool:
     """Do the stop counts an assessment Card's creation ``records`` state agree with each other and with every
     display line of its header, each one readable? A lost line, or a legacy record without counts, contradicts
-    nothing; a record that states its trigger always stated both counts, so a line it no longer backs is unproven."""
+    nothing. A record that states its trigger, and any record of a `governed` Card, always stated both counts: without
+    them they are lost, whatever the header still shows."""
     recorded, stamped = _recorded_counts(records), _stamped_counts(header)
-    if stamped is None:
+    if stamped is None or not all(_count(v) for pair in recorded for v in pair):  # before any hashing: any JSON value
         return False
-    for ev in (e for r in records if isinstance(e := r.get("evidence"), Mapping) and "trigger" in e):
-        kept = {"retries_used", "max_retries"} & set(ev)
-        if len(kept) == 1 or not kept and stamped:
-            return False
-    return len({*recorded, *stamped}) <= 1 and all(_count(v) for pair in recorded for v in pair)
+    stated = [e for r in records if isinstance(e := r.get("evidence"), Mapping)]
+    newer = governed(header)
+    if newer and not stated or any(type(e.get("retries_used")) is not int or "max_retries" not in e
+                                   for e in stated if newer or "trigger" in e):
+        return False
+    return len({*recorded, *stamped}) <= 1
 
 
 def stop_counts(header: str, records: Sequence[Mapping[str, Any]] = ()) -> tuple[Optional[int], Optional[int]]:

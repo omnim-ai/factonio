@@ -917,6 +917,9 @@ class TestQuickOwnerDirection(unittest.TestCase):
                                                       expected_run_id=run_id)
             self.assertEqual(_rows("retry_limit_decision"), [])
             self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "owner_decision")
+            from tests.test_v2_retry_limit import _Api
+
+            _Api().unit()  # the confirmed result is the one a dashboard read served
             row = retry_limit.record_dashboard_decision(REPO, WS, "u1", assess_id, "spec_conflict", why=" Stream. ",
                                                         expected_run_id=run_id)
             self.assertEqual((row["effect"], _rows("retry_limit_decision")[0]["why"]), ("directed_build", "Stream."))

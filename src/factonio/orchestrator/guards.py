@@ -35,7 +35,7 @@ from ..verification.findings_ledger import (
 )
 from ..verification.recurrence import (
     INCONSISTENT_EPISODE, PENDING_EPISODE, SPAWN_BUILD, UNAVAILABLE_EPISODE, RetryAuthority, RetrySnapshot, decides_for,
-    decision_cards, retry_authority,
+    decision_cards, report_names, retry_authority,
 )
 from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, REPEATED_DEFECT, RETRY_LIMIT, SPAWN_ASSESSMENT, AmendmentStamps,
@@ -166,16 +166,16 @@ def unit_label(unit: Optional[str]) -> str:
 
 def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
     """The Workstream's Mechanical Verification receipts in Decision Trail append order (oldest first, whatever their
-    ``ts``); ``ValueError`` when `trail.db` is unreadable."""
+    ``ts``); `RetryStoreUnavailable` when `trail.db` is unreadable."""
     try:
         return query_decisions_in_append_order(MECHANICAL_VERIFY_DECISIONS, workstream=workstream)
     except (sqlite3.Error, OSError, ValueError):
-        raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
+        raise RetryStoreUnavailable("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
 
 
 def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to, and
-    which of them are Builds of any Unit (`build_parents`)."""
+    which of them are Builds of any Unit (`build_parents`); `RetryStoreUnavailable` when the links cannot be read."""
     try:
         conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
         if conn is None:
@@ -184,9 +184,18 @@ def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict
             parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True)
             builds = build_parents(conn, tasks, parents)
     except sqlite3.Error as exc:
-        raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
+        raise RetryStoreUnavailable(
+            f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
     return [{**t, "parents": parents.get(str(t["id"]), []), "build_parents": builds.get(str(t["id"]), [])}
             for t in tasks]
+
+
+def withheld_names(workstream: str, unit: Optional[str], tasks: list[dict[str, Any]], runs: Mapping[str, Any]
+                   ) -> Optional[list[str]]:
+    """What no section of any Card generated for ``unit`` may show (`report_names` over the Workstream's hidden scenario
+    files): one set for the whole handoff; ``None`` when those files could not be listed (everything is withheld)."""
+    names = report_names(tasks, runs, unit, restricted_scenario_names(workstream))
+    return None if names is None else sorted(names)
 
 
 def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit: Optional[str]) -> dict[str, Any]:
@@ -212,7 +221,7 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
             f"{', '.join(unfinished)}."
         )
     ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
-                                   restricted_names=restricted_scenario_names(workstream))
+                                   restricted_names=withheld_names(workstream, unit, tasks, runs))
     return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries, budget=budget,
                                   snapshot=ledger_snapshot(board, repository, workstream, unit))
 
@@ -308,11 +317,11 @@ def repair_builds(builds: list[dict[str, Any]], runs: Mapping[str, Any], links: 
 
 def retry_decision_rows(workstream: str, card_ids: Collection[str]) -> list[dict[str, Any]]:
     """The ``retry_limit_decision`` rows of the Workstream or on its assessment Cards ``card_ids`` in Decision Trail
-    append order (`query_retry_decisions`); ``ValueError`` if unreadable."""
+    append order (`query_retry_decisions`); `RetryStoreUnavailable` if unreadable."""
     try:
         return query_retry_decisions(workstream, card_ids)
     except (sqlite3.Error, OSError, ValueError):
-        raise ValueError("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
+        raise RetryStoreUnavailable("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
 
 
 def decided_scope(repo_spec: Any, workstream: Any, unit: Optional[str], card_id: str) -> Callable[[Any], bool]:
@@ -408,8 +417,8 @@ def unavailable_proof(unit: Optional[str], problem: str) -> "RetryStoreUnavailab
 
 
 class RetryStoreUnavailable(ValueError):
-    """`kanban.db` cannot be read (or reads inconsistently), so the assessment Card cannot be checked; nothing was
-    recorded or created."""
+    """`kanban.db` or `trail.db` cannot be read (or reads inconsistently), so what may happen is unknown; nothing was
+    recorded or created. Never an invalid request."""
 
 
 def assessment_keys(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],

@@ -567,6 +567,7 @@ class TestEarlyAssessmentHoldState(unittest.TestCase):
                     _record_sql("UPDATE decisions SET evidence_json = json_remove(evidence_json, '$.trigger') "
                                 "WHERE card_id = ?", aid)
                 elif recorded == "none":
+                    trl.original_contract(aid)
                     _record_sql("DELETE FROM decisions WHERE card_id = ?", aid)
                 self.assertIsNone(_handoff(aid, _full_fix(aid)))
                 _complete(aid, _full_fix(aid))

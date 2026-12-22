@@ -5,10 +5,12 @@ Verify (kanban.db and trail.db reads only; the rules live in `verification.findi
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
+from ..foundation.vocabulary import names_any
 from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import (
     REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_card_count, build_findings_ledger,
@@ -21,7 +23,7 @@ from ..verification.review_correction import (
     REVIEW_CONTRACT_STAMP, build_corrections, link_rule, linkable_entries, linkable_stamp, parse_linkable,
     render_review_history, requires_review_contract,
 )
-from .guards import linked_cards, restricted_scenario_names, unit_label
+from .guards import linked_cards, unit_label, withheld_names
 
 
 def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[str]) -> dict[str, Any]:
@@ -42,16 +44,22 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
     out: dict[str, Any] = {"code": None, "behavior": None, "builds": build_card_count(tasks, unit), "history": {},
                            "linkable": {}}
     if lanes:
-        cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
+        cards, hidden = linked_cards(board, tasks), withheld_names(workstream, unit, tasks, runs)
         ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
         recorded = recorded_findings(cards, runs, unit=unit)
-        out.update({lane: prior_findings(ledger, lane, recorded) for lane in lanes})
+        out.update({lane: [{**e, "restricted": _restricted(e["recorded"], hidden)}
+                           for e in prior_findings(ledger, lane, recorded)] for lane in lanes})
         out["linkable"] = {lane: linkable_entries(ledger["entries"], lane) for lane in lanes}
         builds, reports = unit_builds(cards, unit), review_reports(cards, runs, unit=unit)
         corrections = build_corrections(str(builds[-1]["id"]), runs.get(builds[-1]["id"])) if builds else None
         out["history"] = {lane: render_review_history(lane, ledger["entries"], reports, corrections, hidden)
                           for lane in lanes}
     return out
+
+
+def _restricted(recorded: Any, hidden: Optional[list[str]]) -> bool:
+    """Does a finding as recorded name one of the ``hidden`` names (`withheld_names`; ``None``: unknown, so it may)?"""
+    return hidden is None or names_any(json.dumps(recorded, ensure_ascii=False, default=str), hidden)
 
 
 def _sources(entries: list[dict[str, Any]]) -> dict[str, tuple[Any, Any]]:

@@ -52,7 +52,7 @@ from .panel import (
 )
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from . import rounds
-from .rounds import board_order, completed_round
+from .rounds import GOVERNING_LABEL, board_order, completed_round
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
@@ -594,8 +594,6 @@ REPEATED_DEFECT, RETRY_LIMIT = "repeated_defect", "retry_limit"
 _TRIGGER_LABEL = "- Assessment trigger:"
 TRIGGER_STAMP = f"{_TRIGGER_LABEL} `{REPEATED_DEFECT}`"
 REPEATED_TITLE = "[assess] Repeated defect:"  # how an early assessment Card's title starts
-# The header line only an assessment created with a complete record of its governing runs carries (`evidence_digest`).
-GOVERNING_LABEL = "- Governing evidence:"
 WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 
 
@@ -691,14 +689,16 @@ def creation_agrees(card: Mapping[str, Any], spawns: Sequence[Any], *, repo_slug
     Workstream's `SPAWN_ASSESSMENT` rows) state the same scope, Build and trigger, and, given the ``key`` the Card
     holds, that key? ``False``: which episode it answers is unknown, so it is neither a repeated-defect nor an ordinary
     assessment. A Card from before governing evidence was recorded stands on its own header without a record, unless
-    its title names a repeated defect or its key was recorded for another Card. An early assessment always had one:
-    without it, what it was opened on is lost, and today's evidence never replaces that."""
+    its title names a repeated defect or its key was recorded for another Card. An early or `rounds.governed`
+    one always had it: what it was opened on is lost, and today's evidence never replaces that. A header that names an
+    identity twice agrees with nothing."""
     body, cid, stamped = card.get("body"), str(card.get("id")), _stamped_trigger(card.get("body"))
     own = own_records(cid, spawns)
-    if stamped is None:
+    if stamped is None or not rounds.one_identity(card_header_block(body)):
         return False
     if not own:
-        lost = stamped == REPEATED_DEFECT or str(card.get("title") or "").startswith(REPEATED_TITLE)
+        lost = stamped == REPEATED_DEFECT or rounds.governed(card_header_block(body)) \
+            or str(card.get("title") or "").startswith(REPEATED_TITLE)
         return not lost and not (key and recorded_assessments(spawns, key))
     return all(_recorded_trigger(r, body, repo_slug) == stamped and key in (None, r["evidence"]["idempotency_key"])
                for r in own)
@@ -821,7 +821,7 @@ def amendment_binding_failures(card: Optional[Mapping[str, Any]], *, workstream:
                                reason: str, decision_id: Optional[str], repo: Optional[str] = None) -> list[str]:
     """Why ``card`` is not the Define amendment Card of ``reason`` (and ``decision_id``) for ``unit`` in
     ``workstream``: its trusted header must be stamped for exactly them (``[]``: it binds), and a Repository it names
-    must be ``repo`` (``None``: not checked)."""
+    must be ``repo`` (``None``: not checked). A line naming one of them is a claim however it is written, never absent."""
     if card is None:
         return [f"no Card of Workstream {workstream}"]
     body = card.get("body")
@@ -832,7 +832,10 @@ def amendment_binding_failures(card: Optional[Mapping[str, Any]], *, workstream:
     if got != (workstream, unit, reason, decision_id):
         out.append(f"{card.get('id')} is stamped for Workstream {got[0]!r}, Unit {got[1]!r}, amendment {got[2]!r} "
                    f"and decision {got[3]!r}, not {workstream!r}, {unit!r}, {reason!r}, {decision_id!r}")
-    if repo is not None and "\n- Repository:" in card_header_block(body) and one_stamp(REPO_LINE_RE, body) != repo:
+    named = rounds.named_identities(card_header_block(body))
+    if len(named) != len(set(named)) or unit is None and "unit" in named:
+        out.append(f"{card.get('id')} names a Repository, Workstream, Unit, amendment or decision it is not for")
+    if repo is not None and "repository" in named and one_stamp(REPO_LINE_RE, body) != repo:
         out.append(f"{card.get('id')} is not stamped for Repository {repo!r}")
     return out
 

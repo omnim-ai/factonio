@@ -105,6 +105,14 @@ def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> t
     return out, assessed
 
 
+def _serve(card_id: str, run_id: int, digest: str) -> bool:
+    """`trail.serve_result`; a store that cannot record what is served serves no choice, and the read still answers."""
+    try:
+        return trail.serve_result(card_id, run_id, digest)
+    except (sqlite3.Error, OSError):
+        return False
+
+
 RetryRepo = tuple[Optional[dict[str, Any]], Optional[int], Optional[str]]  # registry entry, max_retries, mode
 _NO_REPO: RetryRepo = (None, None, None)
 
@@ -154,5 +162,5 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             receipts=[r for r in rows[name] if r["decision"] in MECHANICAL_VERIFY_DECISIONS],
             spawns=[r for r in rows[name] if r["decision"] in (SPAWN_ASSESSMENT, SPAWN_BUILD)],
             mode=repos.get(name, _NO_REPO)[2], restricted=restricted_scenario_names(name),
-            changed=trail.served_result_changed)
+            serve=_serve)
     return out

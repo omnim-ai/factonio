@@ -738,9 +738,9 @@ def prior_findings(ledger: Mapping[str, Any], lane: str, recorded: Mapping[str, 
 
 def _prior_text(entry: Mapping[str, Any]) -> str:
     """The finding as recorded, as one line of JSON (ASCII-escaped, so it cannot break the line); a Code Check Card
-    whose recorded finding mentions a holdout gets the ledger's barrier-checked projection instead."""
+    whose recorded finding mentions a holdout or is ``restricted`` gets the ledger's barrier-checked projection."""
     recorded = json.dumps(entry["recorded"], sort_keys=False, default=str)
-    if entry["lane"] == "behavior" or not contains_holdout_reference(recorded):
+    if entry["lane"] == "behavior" or not (entry.get("restricted") or contains_holdout_reference(recorded)):
         return f"recorded: {recorded}"
     details = "".join(f"; {' '.join(k.split())}: {' '.join(v.split())}" for k, v in entry["details"].items())
     return f"rule: {' '.join(entry['rule'].split())}{details}"

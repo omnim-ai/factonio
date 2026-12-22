@@ -101,8 +101,8 @@ class RetryInputs(NamedTuple):
     spawns: Sequence[Mapping[str, Any]]  # ``spawn_assessment`` rows (each assessment Card's key), append order
     mode: Optional[str] = None  # the Workstream's resolved mode (start evidence first), as the Build guard reads it
     restricted: Optional[Sequence[str]] = ()  # the hidden scenario files' names (``None``: they could not be listed)
-    # (Card, run, result digest) -> does that run no longer hold the result first served for it?
-    changed: Callable[[str, int, str], bool] = lambda _card, _run, _digest: False
+    # (Card, run, result digest) -> is that the result this run was first served with (`trail.serve_result`)?
+    serve: Callable[[str, int, str], bool] = lambda _card, _run, _digest: True
 
 
 def outcome_name(code: str, mode: Optional[str]) -> str:
@@ -359,11 +359,11 @@ def _state(ctx: _Ctx, unit: Optional[str], auth: RetryAuthority, builds: Sequenc
 
 
 def _result_changed(ctx: _Ctx, card: Card, result: Optional[_Result]) -> bool:
-    """Is the usable result about to be served for a choice another one than this run was first served with? Its
-    confirmation pins only the run id, so no choice on a changed one works."""
+    """Is the usable result about to be served for a choice another one than this run was first served with, in any
+    dashboard process? Its confirmation pins only the run id, so no choice on a changed one works."""
     listed = ctx.inp.runs.get(str(card["id"])) or ()
     run_id = newest_run_id(listed)
-    return result is not None and result.usable and run_id is not None and ctx.inp.changed(
+    return result is not None and result.usable and run_id is not None and not ctx.inp.serve(
         str(card["id"]), run_id, result_digest(completed_result(listed), card.get("body")))
 
 

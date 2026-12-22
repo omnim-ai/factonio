@@ -3,8 +3,8 @@ allowance is damaged, foreign or replaced (Unit 4, `d_3f5cfb4575f2`), over persi
 only. Names of restricted files are synthetic. A module of its own, so the suite runs it beside `tests.test_verify_reports`;
 that module's ``-k early_assessment`` filter (Unit 4's public command) loads these cases too.
 
-The module runs unchanged on the failed candidate ``78dc56f3`` as the red control: it uses only fixtures and interfaces
-that revision ships.
+The module runs unchanged on the failed candidates ``78dc56f3`` and, for the classes from
+`TestEarlyAssessmentWithoutIndexes` on, ``c3998eec`` as the red control: it uses only fixtures and interfaces they ship.
 """
 
 from __future__ import annotations
@@ -12,7 +12,11 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import os
+import sqlite3
+import subprocess
 import sys
+import tempfile
 import unittest
 from collections.abc import Callable, Iterator
 from typing import Any, Optional
@@ -29,7 +33,7 @@ from tests.retry_repeat_evidence_cases import (  # noqa: E402
     GITLAB, LANES, _effects, _handoff, _owner_step, _put_row, _record_sql, _summary, _task_row, _update,
 )
 from tests.retry_transition_cases import _body, _directed, _post, _Transitions  # noqa: E402
-from tests.test_findings_ledger import REPO, SHA2, SHA3, _register, _seed, card, run  # noqa: E402
+from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _tools  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
     DIAGNOSIS, REOPENED, _cards, _complete, _db, _full_fix, _rows, _spawn, amendment_card, prior_header, repeat_board,
@@ -251,7 +255,8 @@ class TestEarlyAssessmentServedRepair(_Transitions):
 
         def rerun(aid: str) -> None:
             _complete(aid, {**_full_fix(aid), **DIAGNOSIS, "recommendation": "OTHER REPAIR"})
-        fix: Edit = lambda meta: {**meta, "inventory": [{**meta["inventory"][0], "fix": "OTHER REPAIR"}]}  # noqa: E731
+        def fix(meta: dict[str, Any]) -> dict[str, Any]:
+            return {**meta, "inventory": [{**meta["inventory"][0], "fix": "OTHER REPAIR"}]}
         changes: dict[str, Any] = {"unchanged": None, "inventory edited": fix, "replacement run": rerun,
                                    "recommendation edited": lambda meta: {**meta, "recommendation": "OTHER REPAIR"}}
         for name, change in changes.items():
@@ -487,6 +492,301 @@ class TestEarlyAssessmentSingleVariations(_Transitions):
                 self.answered_once(aid, case="completion", lane=lane)
 
 
+class TestEarlyAssessmentWithoutIndexes(_Transitions):
+    """An unanswered Card holds its Build although neither its key nor its creation record names it any more."""
+
+    def test_early_assessment_losing_every_index_neither_frees_the_repair_nor_assesses_it_twice(self):
+        other = f"retry-assessment:{WS}:u2:t_b2"
+        damage: dict[str, tuple[Optional[dict[str, Any]], Optional[Edit]]] = {  # the Card's key, its creation record
+            "none": (None, _evidence()), "key": ({"idempotency_key": None}, _evidence()), "record": (None, None),
+            "key and record": ({"idempotency_key": None}, None),
+            "key and recorded key": ({"idempotency_key": None}, _evidence(idempotency_key=None)),
+            "both name another Unit": ({"idempotency_key": other}, _evidence(idempotency_key=other, unit="u2"))}
+        for lane, linked, (name, (cols, edit)) in itertools.product(LANES, (True, False), damage.items()):
+            facts = {"case": "lost_indexes", "lane": lane, "still_linked": linked, "lost": name}
+            with self.subTest(**facts), isolated_hermes_home() as home, contextlib.ExitStack() as stack:
+                _register(home, max_retries=9)
+                aid = _early(lane, second=trl.LINKED)
+                if not linked:
+                    trl.supersede(lane, (7, 7), "related_prior", "rerun")
+                stack.enter_context(_trail_row("spawn_assessment", edit))
+                if cols is not None:
+                    stack.enter_context(_card_as(aid, **cols))
+                outs = [_spawn(_tools())["ok"] for _ in range(2)]
+                effects, served = _effects(), _owner_step()[2]
+                _summary(**facts, ok=outs, enabled=served, **effects)
+                self.assertEqual((outs, effects["assessments"], effects["spawn_build"], effects["decisions"]),
+                                 ([False, False], [aid], 0, 0))
+                self.assertEqual(served, CHOICES if name == "none" else [])
+                if name != "none":
+                    self.frozen(aid, 503, phase="answer", **facts)
+                stack.close()
+                self.answered_once(aid, **facts)
+
+    def test_early_assessment_an_original_card_without_indexes_stays_the_one_that_is_answered(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            aid = _early()
+            trl.original_contract(aid)
+            _update(aid, idempotency_key=None)
+            _record_sql("DELETE FROM decisions WHERE card_id = ?", aid)
+            out = self.step(builds=0, decisions=0, assessments=0, case="lost_indexes", contract="original")
+            self.assertEqual((out["retry_limit"]["assessment_task_id"], _effects()["assessments"]), (aid, [aid]))
+            self.assertEqual((_post(aid), _spawn(_tools())["ok"], _effects()["assessments"]), (201, True, [aid]))
+
+    def test_early_assessment_an_unindexed_card_of_another_unit_or_an_older_build_is_no_veto(self):
+        for name in ("another Unit", "an older Build", "this Unit's newest Build"):
+            with self.subTest(card=name), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                repeat_board({**REOPENED, "prior_findings": [trl.FIXED_F1], "findings": [dict(trl.UNRELATED)]})
+                stamps = (f"- Repository: `{REPO}` (`/r`)\n- Workstream: `{WS}`\n- Unit: `{'u2' if name == 'another Unit' else 'u1'}`\n"
+                          f"{trl.ra.TRIGGER_STAMP}\n")
+                _seed([{**card("t_as", "build", 1 if name == "an older Build" else 9), "title": "[assess] Repeated defect: x",
+                        "skills": json.dumps(["factonio:assess"]), "body": f"## Factonio Retry Assessment Card\n{stamps}\n## A\n"}],
+                      {"t_as": [run()]})
+                held = name.startswith("this")
+                self.step(builds=int(not held), decisions=0, assessments=0, ok=not held, case="unindexed_card", card=name)
+
+    def test_early_assessment_a_new_stop_without_its_recorded_counts_is_not_decidable(self):
+        line = "- Retry assessment: retries 1 of {}\n"
+        lost: dict[str, dict[str, Any]] = {
+            "both": {"retries_used": None, "max_retries": None}, "used": {"retries_used": None}, "limit": {"max_retries": None},
+            "used is a list": {"retries_used": []}, "limit is an object": {"max_retries": {}}, "used is text": {"retries_used": "1"},
+            "used is true": {"retries_used": True}, "limit is negative": {"max_retries": -1}, "nothing": {}}
+        for cap, shown, (name, change) in itertools.product((9, 1), (True, False), lost.items()):
+            facts = {"case": "recorded_counts", "max_retries": cap, "line_shown": shown, "damaged": name}
+            display = line.format(cap)
+            with self.subTest(**facts), isolated_hermes_home() as home, contextlib.ExitStack() as stack:
+                _register(home, max_retries=cap)
+                aid = _early()
+                if not shown:
+                    stack.enter_context(_body(aid, lambda b, _line=display: b.replace(_line, "", 1)))
+                stack.enter_context(_trail_row("spawn_assessment", _evidence(**change)))
+                items = [i for i in _inbox() if i["needs_you"]]
+                self.assertEqual(len(items), int(name == "nothing"))
+                if name != "nothing":
+                    self.frozen(aid, 503, **facts)
+                    stack.close()
+                self.answered_once(aid, **facts)
+
+    def test_early_assessment_a_new_limit_card_without_its_creation_record_is_not_a_legacy_one(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            aid = _early()
+            with _trail_row("spawn_assessment", None):
+                self.frozen(aid, 503, case="recorded_counts", damaged="record gone", max_retries=1)
+            self.answered_once(aid, case="recorded_counts", damaged="record gone", max_retries=1)
+
+
+class TestEarlyAssessmentConfirmedAcrossProcesses(_Transitions):
+    """A confirmation is of the result first served for its run, whichever dashboard process served or answers it."""
+
+    def test_early_assessment_another_process_or_a_restart_never_confirms_a_changed_result(self):
+        def fix(meta: dict[str, Any]) -> dict[str, Any]:
+            return {**meta, "inventory": [{**meta["inventory"][0], "fix": "NOT SERVED"}]}
+        changes: dict[str, Any] = {"unchanged": None, "inventory": fix,
+                                   "recommendation": lambda meta: {**meta, "recommendation": "NOT SERVED"}}
+        for cap, (name, change), again in itertools.product((9, 1), changes.items(), (False, True)):
+            facts = {"case": "served_elsewhere", "max_retries": cap, "changed": name, "read_again_after": again}
+            with self.subTest(**facts), isolated_hermes_home() as home, contextlib.ExitStack() as stack:
+                _register(home, max_retries=cap)
+                aid = _early()
+                pins = _served_by_another_process()
+                self.assertEqual(pins["assessment_card_id"], aid)
+                if change is not None:
+                    stack.enter_context(_changed(aid, change))
+                if again:  # another client reads the changed result before the first one answers
+                    self.assertEqual(_served_by_another_process(), {} if change is not None else pins)
+                status, effects = _answer(pins), _effects()
+                built = _spawn(_tools())["ok"]
+                _summary(**facts, status=status, built=built, **effects)
+                self.assertEqual((status, effects["decisions"], built), (201, 1, True) if change is None else (409, 0, False))
+                stack.close()
+                if change is not None:
+                    self.answered_once(aid, **facts)
+
+    def test_early_assessment_nothing_is_confirmed_that_was_not_or_could_not_be_recorded_as_served(self):
+        from factonio import trail
+        from tests.test_v2_retry_limit import SLUG, _run_id
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            aid = _early()
+            pins = {"repo": SLUG, "workstream": WS, "unit": "u1", "assessment_card_id": aid, "expected_run_id": _run_id(aid),
+                    "choice": "complete_fix"}
+            store = trail.trail_db_path().with_name("served-results.db")
+            never = _answer(pins)
+            store.write_bytes(b"not a database" * 100)
+            served, broken = _owner_step(), _answer(pins)
+            _summary(case="served_record", never_served=never, unreadable=[served, broken], **_effects())
+            self.assertEqual((never, served, broken, _effects()["decisions"]), (409, ("owner_decision", aid, []), 503, 0))
+            store.unlink()
+            self.answered_once(aid, case="served_record")
+
+    def test_early_assessment_an_unavailable_store_is_never_an_invalid_request(self):
+        from factonio.orchestrator import guards
+
+        reads = ("query_retry_decisions", "query_decisions_in_append_order", "load_card_parents", "build_parents")
+        for cap, name in itertools.product((9, 1), (None, *reads)):
+            facts = {"case": "store_down", "max_retries": cap, "failed_read": name}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=cap)
+                aid = _early()
+                pins = _served_by_another_process()
+                if name is not None:
+                    with mock.patch.object(guards, name, side_effect=sqlite3.OperationalError("unavailable")) as read:
+                        status = _answer(pins)
+                        out = _spawn(_tools())
+                    _summary(**facts, calls=read.call_count > 0, status=status, ok=out["ok"], **_effects())
+                    self.assertEqual((status, out["ok"], _effects()["decisions"]), (503, False, 0))
+                    self.assertGreater(read.call_count, 0)
+                self.answered_once(aid, **facts)
+
+
+class TestEarlyAssessmentContradictions(_Transitions):
+    """A contradicting line, panel member or report never disappears from what it contradicts."""
+
+    def test_early_assessment_an_amendment_naming_a_second_identity_ends_no_wait(self):
+        own = f"- Repository: `{REPO}`\n"
+        decision = "- Amendment for decision: `d_ffffffffffff`\n"
+        headers = {"own": (own, True), "none": ("", True), "indented foreign": (" - Repository: `other/other`\n", False),
+                   "own, then indented foreign": (own + "  - Repository: `other/other`\n", False),
+                   "own, then foreign in a tab": (own + "\t- repository: other/other\n", False),
+                   "own, then unbulleted foreign": (own + "Repository: `other/other`\n", False),
+                   "own twice": (own * 2, False), "a second Workstream": (own + "  - Workstream: `other-ws`\n", False),
+                   "a second Unit": (own + "  - Unit: `u2`\n", False), "a second decision": (own + "  " + decision, False),
+                   "a second amendment": (own + "  - Amendment: `spec_conflict`\n", False)}
+        for name, (lines, unlocks) in headers.items():
+            with self.subTest(header=name), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                amend = amendment_card(_directed(mode="feature"), "approach", status="done")
+                amend["body"] = amend["body"].replace("- Workstream:", f"{lines}- Workstream:", 1)
+                _seed([amend], {"t_am": [run()]})
+                served = _owner_step()[0]
+                self.step(builds=int(unlocks), decisions=1, ok=unlocks, case="amendment_header", header=name, served=served)
+                self.assertEqual(served, "build_allowed" if unlocks else "amendment")
+
+    def test_early_assessment_a_card_naming_a_second_identity_is_not_decidable(self):
+        for line in ("  - Repository: `other/other`\n", "  - Workstream: `other-ws`\n", "  - Unit: `u2`\n"):
+            with self.subTest(line=line), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                aid = _early()
+                with _body(aid, lambda b, _line=line: b.replace("- Workstream:", f"{_line}- Workstream:", 1)):
+                    self.frozen(aid, 503, case="assessment_header", line=line.strip())
+                self.answered_once(aid, case="assessment_header", line=line.strip())
+
+    def test_early_assessment_an_obsolete_split_panel_vetoes_no_newer_verdict(self):
+        for lane, number, split in itertools.product(LANES, (1, 2), (False, True)):
+            facts = {"case": "obsolete_panel", "lane": lane, "round": number, "member_linked_elsewhere": split}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                repeat_board(REOPENED, lane=lane)
+                head, at = (SHA1, SHA2)[number - 1], int(_task_row("t_v1")["created_at"]) - 1  # before either Verdict
+                _seed([{**card(f"t_p{n}", lane, 0, header=target_stamp(7, head, number - 1) + trl.PANEL.format("old", vendor)),
+                        "created_at": at, "parents": (f"t_b{3 - number if split and n == 2 else number}",)}
+                       for n, vendor in ((1, "openai"), (2, "anthropic"))],
+                      {f"t_p{n}": [run("pass", [], head_sha=head)] for n in (1, 2)})
+                out = self.step(builds=0, decisions=0, **facts)
+                self.assertEqual(out["retry_limit"]["trigger"], "repeated_defect")
+
+    def test_early_assessment_a_governing_member_stamped_for_another_unit_still_contradicts_its_panel(self):
+        for lane, number, (unit, pr), cap in itertools.product(LANES, (1, 2), (("u1", 7), ("u1", 8), ("u2", 8), ("u2", 7)), (9, 1)):
+            facts = {"case": "panel_unit", "lane": lane, "round": number, "member_unit": unit, "member_change": pr, "max_retries": cap}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=cap)
+                repeat_board(REOPENED, lane=lane)
+                rejecting, head = f"t_v{number}", (SHA1, SHA2)[number - 1]
+                _update(rejecting, body=str(_cards()[rejecting]["body"]).replace(
+                    "\n## Unit", trl.PANEL.format("shared", "openai") + "\n## Unit", 1))
+                stamp = target_stamp(pr, head, number - 1) + (prior_header() if number == 2 else "")
+                _seed([{**card("t_vp", lane, 2 * number - 1, unit=unit, header=stamp + trl.PANEL.format("shared", "anthropic")),
+                        "parents": (f"t_b{number}",)}],
+                      {"t_vp": [run("pass", [], head_sha=head, **({"prior_findings": [trl.FIXED_F1]} if number == 2 else {}))]})
+                stops = (unit, pr) == ("u1", 7)
+                if cap == 9:
+                    self.step(builds=int(not stops), decisions=0, assessments=int(stops), ok=not stops, **facts)
+                    continue
+                aid = str(self.step(builds=0, decisions=0, **facts)["retry_limit"]["assessment_task_id"])
+                _complete(aid, _full_fix(aid))  # the limit still assesses once, and its own proof stays readable
+                self.answered_once(aid, **facts)
+
+    def test_early_assessment_no_later_card_repeats_a_name_another_report_restricted(self):
+        name = "violet-example-Z412.md"
+        note = {"notes": f"holdout/u1/{name}"}
+        for source, answer in itertools.product((None, "t_b1", "t_v2", "assessment"), ("complete_fix", "different_approach")):
+            facts = {"case": "restricted_ledger", "restricted_by": source, "answer": answer}
+            with self.subTest(**facts), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                trl._mode("feature")
+                repeat_board(REOPENED, first={**trl.F1, "issue": f"{name} is unescaped"})
+                if source in ("t_b1", "t_v2"):
+                    trl._alter(source, **note)
+                aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+                _complete(aid, {**_full_fix(aid), **DIAGNOSIS, **(note if source == "assessment" else {})})
+                self.assertEqual(_post(aid, answer), 201)
+                bodies = {"assessment": str(_cards()[aid]["body"])}
+                if answer == "complete_fix":
+                    later = self.step(builds=1, decisions=1, ok=True, **facts)["task_id"]
+                    bodies["verify"] = _verify_sections()
+                else:
+                    later = _amend()
+                bodies["later"] = str(_cards()[later]["body"])
+                shown = {k: name.lower() in v.lower() for k, v in bodies.items()}
+                _summary(phase="rendered", shown=shown, **facts)
+                self.assertEqual(shown, {k: source is None or source == k == "assessment" for k in bodies})
+                self.assertIn("a.py:3", bodies["later"])  # the rest of the finding stays
+
+
+def _inbox() -> list[dict[str, Any]]:
+    from tests.test_v2_retry_limit import _Api
+
+    return _Api().inbox()
+
+
+def _answer(pins: dict[str, Any]) -> int:
+    """The served ``pins`` confirmed as they are, with no read of this process before."""
+    from tests.test_v2_retry_limit import _Api
+
+    return int(_Api().post({**pins, "confirmed": True}).status_code)
+
+
+_READER = """
+import json, os, sys
+from tests.test_v2_retry_limit import _Api
+os.environ.update(json.loads(sys.argv[1]))
+acts = [a for a in _Api().unit()["actions"] if a["kind"] == "record_retry_decision" and not a.get("disabled_reason")]
+print(json.dumps(next((a["pins"] for a in acts if a["pins"]["choice"] == "complete_fix"), {})))
+"""
+
+
+def _served_by_another_process() -> dict[str, Any]:
+    """The enabled ``complete_fix`` pins a dashboard in a process of its own serves on this home (``{}``: none), read
+    from the stores (an edit behind Hermes's back does not expire a persisted view)."""
+    env = {k: v for k, v in os.environ.items() if k == "HOME" or k.startswith("HERMES_")}
+    env["XDG_CACHE_HOME"] = tempfile.mkdtemp(dir=env["HOME"])
+    out = subprocess.run([sys.executable, "-c", _READER, json.dumps(env)], cwd=PLUGIN_ROOT, capture_output=True, text=True,
+                         timeout=120)
+    assert out.returncode == 0, out.stderr
+    return dict(json.loads(out.stdout.splitlines()[-1]))
+
+
+def _verify_sections() -> str:
+    """The sections the next Code Check Card of `u1` adds from earlier rounds."""
+    from factonio.orchestrator.verify_prior import lane_additions, verify_round_inputs
+
+    return "".join(lane_additions(verify_round_inputs(WS, None, "u1"), "code"))
+
+
+def _amend() -> str:
+    """The amendment Card spawned for the recorded ``different_approach`` answer."""
+    from factonio.config.config import spec_file_path
+    from factonio.orchestrator.retry_limit import spawn_amendment
+
+    spec_file_path(WS).parent.mkdir(parents=True, exist_ok=True)
+    spec_file_path(WS).write_text("# S\n\n## Goals and acceptance criteria\n- [ ] works\n", encoding="utf-8")
+    return str(spawn_amendment(REPO, WS, "u1", "approach", "Change the approach")["task_id"])
+
+
 def _cards_run(card_id: str) -> str:
     from tests.retry_repeat_evidence_cases import _metadata
 
@@ -495,7 +795,8 @@ def _cards_run(card_id: str) -> str:
 
 def _cases() -> tuple[type, ...]:
     return (TestEarlyAssessmentOneScopedAnswer, TestEarlyAssessmentDurableEpisode, TestEarlyAssessmentServedRepair,
-            TestEarlyAssessmentSingleVariations)
+            TestEarlyAssessmentSingleVariations, TestEarlyAssessmentWithoutIndexes, TestEarlyAssessmentConfirmedAcrossProcesses,
+            TestEarlyAssessmentContradictions)
 
 
 if __name__ == "__main__":

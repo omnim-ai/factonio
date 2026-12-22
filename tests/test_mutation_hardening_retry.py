@@ -367,6 +367,43 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
         self.assertEqual([board("t_b1", "p1").status, board("t_b2", "p1").status, board("t_b2", "p2").status],
                          [rec.REPEAT, rec.ABSENT, rec.REPEAT])
 
+    def test_only_the_governing_panel_is_contradicted_by_its_members_wherever_they_are_filed(self):
+        def board(tag: str, *, unit: str = "u1", lane: str = "code", parent: str = "t_b1", stamped: str = "x") -> rec.RepeatEvidence:
+            tasks, runs = repeat_round(REOPENED)
+            tasks[1]["body"] = str(tasks[1]["body"]).replace("\n## Unit", PANEL.format(stamped, "openai") + "\n## Unit", 1)
+            tasks.insert(1, {**card("t_p", lane, 0, unit=unit, header=target_stamp(7, SHA1, 0) + PANEL.format(tag, "anthropic")),
+                             "parents": (parent,)})
+            runs["t_p"] = [{**run("pass", [], head_sha=SHA1), "id": 9}]
+            return rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE)
+        self.assertEqual(board("x").status, rec.REPEAT)
+        self.assertEqual(board("x", unit="u2").status, rec.ABSENT)
+        self.assertEqual(board("x", parent="t_b2").status, rec.ABSENT)
+        for history in (board("y", unit="u2"), board("y", parent="t_b2"), board("x", unit="u2", lane="behavior")):
+            self.assertEqual(history.status, rec.REPEAT)
+
+    def test_an_unindexed_card_holds_the_newest_build_unless_another_scope_or_build_is_newer(self):
+        def held(changed: Optional[dict[str, Any]] = None, *, label: str = "", edit: tuple[str, str] = ("", ""), key: str = ""
+                 ) -> rec.RetryAuthority:
+            body = (f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `{WS}`\n- Unit: `u1`\n"
+                    f"{label}\n## A\n").replace(*edit)
+            tasks, runs = repeat_round({**REOPENED, "prior_findings": []})
+            tasks.append({"id": "t_as", "status": "done", "title": "[assess] u1", "skills": json.dumps([ra.ASSESS_SKILL]),
+                          "body": body, "created_at": 300, **(changed or {})})
+            return rec.retry_authority(rec.RetrySnapshot(
+                repo=BOUND["repo"], workstream=WS, unit="u1", max_retries=9, mode=None, tasks=tasks,
+                runs={**runs, "t_as": [{**run(), "id": 30}]}, keys={"t_as": key} if key else {}, decisions=(), spawns=()), None)
+        original = held()
+        self.assertEqual((original.stop, (original.current or {}).get("id")), (rec.PENDING_EPISODE, "t_as"))
+        new = {"label": f"{ra.GOVERNING_LABEL} `x`\n"}, {"label": ra.TRIGGER_STAMP + "\n"}, {"key": "retry-assessment:other"}, \
+            {"edit": (f"- Repository: `{REPO}` (`/r`)\n", ""), "label": ra.TRIGGER_STAMP + "\n"}
+        for kw in new:
+            with self.subTest(**kw):
+                self.assertEqual((held(**kw).stop, held(**kw).current), (rec.INCONSISTENT_EPISODE, None))
+        for kw in ({"changed": {"created_at": 1}}, {"edit": ("`u1`", "`u2`")}, {"edit": (REPO, "other/other")},
+                   {"edit": (f"`{WS}`", "`other-ws`")}, {"changed": {"title": "[build] u1", "skills": "[]", "created_at": 1}}):
+            with self.subTest(**kw):
+                self.assertIsNone(held(**kw).stop)
+
     def test_only_a_completed_matching_rejection_of_the_newest_build_is_a_new_one(self):
         def rejected(change: object = None, *, unfinished: tuple[str, ...] = (), **verdict: object) -> bool:
             tasks, runs = repeat_round({**REOPENED, **verdict})
@@ -568,6 +605,32 @@ class TestCreationRecordPureCore(unittest.TestCase):
                 self.assertEqual((got.stop, got.allowed), (None, True) if agrees else (rec.INCONSISTENT_EPISODE, False))
 
 
+class TestNamedIdentityPureCore(unittest.TestCase):
+    """`rounds.named_identities`: a line naming an identity is a claim however it is written."""
+
+    def test_every_spelling_of_an_identity_line_counts_and_other_labels_do_not(self):
+        for line in ("- Repository: `a/b`", "  - Repository: `a/b`", "\t* repository : a/b", "Repository: a/b", "+ REPOSITORY:"):
+            self.assertEqual(rounds.named_identities(f"## H\n{line}\n"), ["repository"], line)
+        self.assertEqual(rounds.named_identities("## H\n- Workstream Mode: `quick`\n- Units: 2\n- Note: Unit: x\n"), [])
+        self.assertEqual(rounds.named_identities("- Amendment: `a`\n- Amendment for decision: `d`\n"),
+                         ["amendment", "amendment for decision"])
+        self.assertTrue(rounds.one_identity("- Unit: `a`\n- Workstream: `b`\n"))
+        self.assertFalse(rounds.one_identity("- Unit: `a`\n - unit: `a`\n"))
+
+    def test_an_amendment_binds_only_with_each_identity_named_once_and_as_asked(self):
+        def failures(lines: str = "", unit: Optional[str] = "u1", repo: Optional[str] = REPO) -> list[str]:
+            stamp = f"- Unit: `{unit}`\n" if unit else ""
+            body = f"## Factonio Define Card\n{lines}- Workstream: `{WS}`\n{stamp}{ra.amendment_stamp_lines('spec_conflict', D1, None)}\n## B\n"
+            return ra.amendment_binding_failures({"id": "t_am", "title": "[define] x", "skills": "[]", "body": body}, workstream=WS,
+                                                 unit=unit, reason="spec_conflict", decision_id=D1, repo=repo)
+        own = f"- Repository: `{REPO}` (`/r`)\n"
+        for good in (failures(), failures(own), failures(own, None), failures("- Repository: `other/other`\n", repo=None)):
+            self.assertEqual(good, [])
+        for bad in (failures(" - Repository: `other/other`\n"), failures(own + "  - Repository: `other/other`\n", repo=None),
+                    failures(own + own), failures("  - Unit: `u2`\n", None), failures("  - Workstream: `x`\n")):
+            self.assertNotEqual(bad, [])
+
+
 class TestTargetScopePureCore(unittest.TestCase):
     """Forge, host with port, Repository, Change number and local base bind a round; nothing is preferred."""
 
@@ -741,6 +804,15 @@ class TestAssessmentResultPureCore(unittest.TestCase):
         for lost in ("retries_used", "max_retries"):  # a newer record always stated both
             newer = {**REPEATED, **COUNTS}
             self.assertFalse(ra.counts_agree(self.BODY, [spawned(**{k: v for k, v in newer.items() if k != lost})]))
+            self.assertFalse(ra.counts_agree("## Factonio Retry Assessment Card\n\n## A\n", [spawned(**REPEATED)]))
+        for name, bad in (("list", []), ("object", {}), ("text", "1"), ("true", True), ("negative", -1)):
+            for field in COUNTS:
+                with self.subTest(value=name, field=field):
+                    for row in (spawned(**{**COUNTS, field: bad}), spawned(**{**REPEATED, **COUNTS, field: bad})):
+                        self.assertEqual((ra.counts_agree(self.BODY, [row]), ra.stop_counts(self.BODY, [row])), (False, (None, None)))
+        governed = self.BODY.replace(ra.TRIGGER_STAMP, f"{ra.GOVERNING_LABEL} `x`")  # its record always had both, and exists
+        self.assertEqual([ra.counts_agree(governed, rows) for rows in ([], [spawned()], [spawned(**COUNTS)])], [False, False, True])
+        self.assertFalse(ra.counts_agree(self.BODY, [spawned(**REPEATED, retries_used=None, max_retries=3)]))
         self.assertTrue(ra.counts_agree(self.BODY.replace("of 3", "of None"), [spawned(**{**COUNTS, "max_retries": None})]))
         self.assertEqual(ra.stop_counts(self.BODY), (None, None))
         self.assertEqual(ra.stop_counts("## Factonio Retry Assessment Card\n\n## A\n"), (None, None))
