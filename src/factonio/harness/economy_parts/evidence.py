@@ -10,8 +10,8 @@ from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
 from ...foundation.validators import full_sha_or_none
 from .records import (
-    CANCEL_REASONS, CONTRADICTED, FLAKY, INPUT_KEYS, INVALID, RECEIPT_ROWS, SCOPES, UNKNOWN, CaseKey, Fault, Identity, Instant,
-    Interval, Job, Obligation, bounds_of, canonical, claim, claim_of, ends_of, instant, is_placeholder, one, order_free, read_job,
+    CANCEL_REASONS, CONTRADICTED, FLAKY, INPUT_KEYS, INVALID, OBJECT, RECEIPT_ROWS, SCOPES, UNKNOWN, CaseKey, Fault, Identity, Instant,
+    Interval, Job, Obligation, attempt_number, bounds_of, canonical, claim, claim_of, ends_of, instant, is_placeholder, one, order_free, read_job,
     read_scope, receipt_jobs, span_of, stated_points, status_of, text_or_none, usable,
 )
 
@@ -27,6 +27,8 @@ _DISPUTED = frozenset({"conflicting_evidence", "relisted_conflict"})
 # A Change without a number is a local one, which its branch names.
 _SUBJECT_KEYS = {"repository": ("repository", "repo"), "change": ("change", "pr_number"), "branch": ("branch",)}
 OTHER_CHANGE = "other_change"
+# Why an independent job may be the work of any scope.
+UNSCOPED = "scope_unverified"
 NUMBERED, BRANCHED, BRANCH_OWED = "numbered", "branched", "branch_owed"
 # Why a case is open when its report simply says nothing of it; any other reason is something that was reported.
 _SILENT = frozenset({"case_not_reported", "case_evidence_missing"})
@@ -45,14 +47,14 @@ def read_dimension_claim(raw: Mapping[str, Any], name: str, scope: Optional[str]
     them."""
     value: Any = raw
     for key in ("inputs", name) if name in INPUT_KEYS else (name,):
-        if not isinstance(value, Mapping):
+        if not isinstance(value, OBJECT):
             return INVALID
         if key not in value:
             return None
         value = value[key]
         if value is None or is_placeholder(value):
             return UNKNOWN
-    if name == "runner_profile" and isinstance(value, Mapping):
+    if name == "runner_profile" and isinstance(value, OBJECT):
         if scope not in value:
             return None
         value = value[scope]
@@ -137,6 +139,7 @@ class Attempt:
     notes: tuple[str, ...] = ()
     references: int = 1
     uids: frozenset[str] = frozenset()  # every job id its records list
+    borrowed: frozenset[str] = frozenset()  # those of jobs that another attempt ran and lists itself
     own_times: tuple["OwnTime", ...] = ()  # of each job it ran itself
     lane: Optional[str] = None  # its scope, else the one scope of its run when it states none
     place: int = UNPLACED  # its number, or the one the run's own attempt order gives it
@@ -166,27 +169,35 @@ class Attempt:
 
     @property
     def own(self) -> tuple[Job, ...]:
-        """The jobs it ran itself, whichever attempt lists them, as opposed to those it only lists again."""
+        """The jobs it ran itself, whichever attempt lists them. One it only lists again is a reference to the attempt
+        that ran it: it says nothing of this one."""
         return (*(job for job in self.jobs if not job.reused), *self.unlisted)
 
     @property
-    def shown(self) -> tuple[Job, ...]:
-        """Every job that says something of it: those it lists and those it ran."""
-        return (*self.jobs, *self.unlisted)
+    def work(self) -> tuple[Job, ...]:
+        """The jobs it ran for its own scope. Another one beside them has a result, an event and a head of its own."""
+        return tuple(job for job in self.own if not job.apart)
+
+    @property
+    def answerable(self) -> tuple[Job, ...]:
+        """Every job this attempt is asked about: those it ran, and those no supplied attempt ran."""
+        return (*(job for job in (*self.jobs, *self.asides) if not (job.reused and job.ran_by)), *self.unlisted)
 
     @property
     def status(self) -> str:
         status, reason = self.stated
-        return status if status != "unknown" or reason in _UNSETTLED else _derived_status(self.own or self.jobs)
+        return status if status != "unknown" or reason in _UNSETTLED else derived_status(self.work)
 
     @property
     def ran(self) -> bool:
-        return any(job.status in _RAN for job in self.shown)
+        return any(job.executed for job in self.work)
 
     @property
-    def relisted(self) -> bool:
-        """Does it only list work of earlier attempts?"""
-        return bool(self.jobs) and not self.own
+    def went_ahead(self) -> bool:
+        """Did it start work or report a result, without being cancelled? What it then leaves open is no interruption."""
+        idle = self.stated[0] in _NOT_EXECUTED or self.stated == ("unknown", None)
+        return self.stated[0] != "cancelled" and not (idle and not any(
+            (*self.bounds, self.completed_at, *(times for own in self.own_times for times in (own.starts, own.ends)))))
 
 
 def doubt(attempt: Attempt) -> Optional[str]:
@@ -202,9 +213,8 @@ def doubt(attempt: Attempt) -> Optional[str]:
 
 def _own_jobs(raw: Mapping[str, Any], scope: Optional[str]) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
     """The job records made for the attempt's own scope, and those beside it that were made for another one."""
-    rows = [(job, _job_scope(raw, job, scope)) for job in _listed_jobs(raw)]
-    mine = [job for job, made_for in rows if made_for in (None, scope)]
-    return mine + receipt_jobs(_object(raw.get("receipt"))), [job for job, made_for in rows if made_for not in (None, scope)]
+    rows = [(job, _is_apart(raw, job, scope)) for job in listed_jobs(raw)]
+    return [job for job, apart in rows if not apart] + receipt_jobs(_object(raw.get("receipt"))), [job for job, apart in rows if apart]
 
 
 # A receipt that measured no base says so with a null, which is no statement about the run.
@@ -221,7 +231,8 @@ def _receipt(raw: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def _claims_on(holders: Sequence[Mapping[str, Any]], name: str, scope: Optional[str]) -> list[Optional[str]]:
     """What each holder says of a dimension; the base its journeys were measured against is a claim about its base."""
-    found = [read_dimension_claim(holder, name, scope) for holder in holders]
+    key = "inputs" if name in INPUT_KEYS else name
+    found = [read_dimension_claim(holder, name, scope) if key in holder else None for holder in holders]
     if name == "base_sha":
         found += [read_dimension_claim({name: holder[_BASES[1]]}, name, scope) for holder in holders if _BASES[1] in holder]
     return found
@@ -231,7 +242,7 @@ class _Binding(NamedTuple):
     reasons: tuple[str, ...]
     unstated: frozenset[str]
     history: bool
-    known_head: bool  # some head is stated, even if it is unusable or disputed
+    known_head: bool  # one usable head is stated, and nothing contradicts it
     explicit: bool  # some dimension is said to be unknown
     elsewhere: bool  # it all ran in another context than the side's
 
@@ -253,11 +264,14 @@ def _bind(raw: Mapping[str, Any], side: Mapping[str, Any], scope: Optional[str])
         value = None if clash or UNKNOWN in stated else value
         if value is None and not silent and not clash and raw.get("context") == "side":
             value = wanted
-        known_head = known_head or name == "head_sha" and (clash or value is not None)
         why = f"{name}_invalid" if value == INVALID else dimension_difference(
             value, wanted, f"{name}_unverified", f"{name}_mismatch")
+        some = why == f"{name}_mismatch" and len({*inner}) > 1 and {*outer} == {None}
+        if some and name == "head_sha":  # the past of one job is no past of those beside it
+            value, clash, why = None, True, "head_sha_unverified"
+        known_head = known_head or name == "head_sha" and usable(value) is not None
         reasons += [code for code in ("mixed_executions" if clash else None, why) if code is not None]
-        partly = partly or why == f"{name}_mismatch" and len({*inner}) > 1 and {*outer} == {None}
+        partly = partly or some
         if value is None and not clash:
             unstated.add(f"{name}_unverified")
     history, elsewhere = "head_sha_mismatch" in reasons, any(r.endswith("_mismatch") for r in reasons)
@@ -283,9 +297,24 @@ def _aside_context(raw: Mapping[str, Any], job: Mapping[str, Any], side: Mapping
     return frozenset(found - {"head_sha_mismatch", "base_sha_mismatch"} | {"earlier_head"} if past else found)
 
 
+def _stray(job: Mapping[str, Any], side: Mapping[str, Any], subject: Mapping[str, str], scope: Optional[str]) -> frozenset[str]:
+    """What a reference to earlier work states of that work which is not the side's. What it leaves out says nothing."""
+    found = {OTHER_CHANGE} if _contradicts(job, subject) else set()
+    odd = [name for name, value in _subject_claims(job, subject) if value in (INVALID, UNKNOWN)]
+    for name in DIMENSIONS:
+        for value in {*_claims_on([job], name, scope)} - {None, dimension(side, name, scope)}:
+            found.add(f"{name}_mismatch" if usable(value) is not None else f"{name}_unverified")
+    return frozenset(found | {f"{name}_unverified" for name in odd})
+
+
 def headless(job: Job) -> bool:
     """Is it not known which head this job, made for another scope than its attempt, tested?"""
     return bool(job.context & {"head_sha_unverified", "head_sha_invalid"})
+
+
+def event_of(attempt: Attempt, job: Job) -> Optional[str]:
+    """The event that ``job`` ran for: its own where it is independent of its attempt and states one."""
+    return usable(job.trigger) if job.apart and job.trigger is not None else attempt.trigger
 
 
 def _subject_claims(raw: Mapping[str, Any], subject: Mapping[str, str]) -> list[tuple[str, str]]:
@@ -332,7 +361,7 @@ def merged_result(rows: Sequence[Result]) -> Result:
 
 
 def _object(value: Any) -> Mapping[str, Any]:
-    return value if isinstance(value, (dict, Mapping)) else {}
+    return value if isinstance(value, OBJECT) else {}
 
 
 def _stated_result(raw: Mapping[str, Any]) -> Result:
@@ -349,7 +378,7 @@ def _nested_result(checks: Any) -> Result:
     """What the Mechanical Checks inside a receipt take away from it. Their pass is no pass of the whole receipt."""
     if checks is None:
         return "unknown", None
-    if not isinstance(checks, Mapping):
+    if not isinstance(checks, OBJECT):
         return "unknown", "result_unrecognized"
     status, reason = status_of({"outcome": checks.get("status")})
     flags = [checks[flag] for flag in _RECEIPT_CHECKS if checks.get(flag) is not None]
@@ -360,14 +389,16 @@ def _nested_result(checks: Any) -> Result:
     return ("unknown", None) if status == "passed" else (status, reason)
 
 
-def _derived_status(jobs: Sequence[Job]) -> str:
+def derived_status(jobs: Sequence[Job]) -> str:
     found = {job.status for job in jobs} - {"skipped", "not_applicable"}
     worst = next((w for w in ("failed", "cancelled", "unknown", "not_run", "quarantined") if w in found), None)
     return worst or ("passed" if found else "unknown")
 
 
-def _attempt_number(value: Any) -> Optional[int]:
-    return value if type(value) is int and 0 < value < 10**9 else None
+def refers_back(raw: Mapping[str, Any], job: Mapping[str, Any]) -> bool:
+    """Does the job itself state an earlier round of the run than the attempt that lists it?"""
+    now, then = attempt_number(raw.get("run_attempt")), attempt_number(job.get("run_attempt"))
+    return now is not None and then is not None and then < now
 
 
 def _source(raw: Mapping[str, Any], number: Optional[int]) -> tuple[Source, list[str]]:
@@ -375,11 +406,12 @@ def _source(raw: Mapping[str, Any], number: Optional[int]) -> tuple[Source, list
     run its own jobs name (as forge job records do) must be the attempt's. A job may have run in an earlier round of it,
     never in a later one."""
     jobs = _raw_jobs(raw)
-    run, run_clash = one(claim(holder.get("run_id")) for holder in (raw, *jobs))
+    named = [(claim(job.get("run_id")), refers_back(raw, job)) for job in jobs]
+    run, run_clash = one((claim(raw.get("run_id")), *(value for value, back in named if usable(value) is not None or not back)))
     stated = [job["run_attempt"] for job in jobs if job.get("run_attempt") is not None]
-    rounds = [value for value in map(_attempt_number, stated) if value is not None]
+    rounds = [value for value in map(attempt_number, stated) if value is not None]
     if raw.get("run_attempt") is not None:
-        order = _attempt_number(raw["run_attempt"])
+        order = attempt_number(raw["run_attempt"])
     else:  # the newest round of jobs that all state theirs; with a silent one among them only the attempt itself can tell
         order = max(rounds, default=None) if stated and len(stated) == len(jobs) else number
     receipt = claim(raw.get("receipt_id"))
@@ -399,20 +431,20 @@ def _scope(raw: Mapping[str, Any]) -> tuple[Optional[str], list[str], tuple[str,
     claims = {read_scope(job["scope"]) for job in _raw_jobs(raw) if "scope" in job}
     if stated is None and "scope" not in raw and len(claims) == 1:
         stated = next(iter(claims))
-    if isinstance(raw.get("receipt"), Mapping):
+    if isinstance(raw.get("receipt"), OBJECT):
         return "handoff", [], () if stated in (None, "handoff") else ("local_evidence_only",)
     checks = ((None in {stated, *claims}, "unresolved_scope"), (bool(claims - {stated}), "mixed_executions"))
     return stated, [reason for bad, reason in checks if bad], ()
 
 
-def _listed_jobs(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+def listed_jobs(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     listed = raw.get("jobs")
-    return [job for job in listed if isinstance(job, Mapping)] if isinstance(listed, list) else []
+    return [job for job in listed if isinstance(job, OBJECT)] if isinstance(listed, list) else []
 
 
 def _raw_jobs(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     receipt = raw.get("receipt")
-    return _listed_jobs(raw) + (receipt_jobs(receipt) if isinstance(receipt, Mapping) else [])
+    return listed_jobs(raw) + (receipt_jobs(receipt) if isinstance(receipt, OBJECT) else [])
 
 
 def _job_scope(raw: Mapping[str, Any], job: Mapping[str, Any], scope: Optional[str]) -> Optional[str]:
@@ -423,13 +455,25 @@ def _job_scope(raw: Mapping[str, Any], job: Mapping[str, Any], scope: Optional[s
     return read_scope(raw["scope"]) if "scope" in raw else scope
 
 
-def _read_jobs(raw: Mapping[str, Any], side: Mapping[str, Any], scope: Optional[str]) -> tuple[Job, ...]:
-    def bound(row: Mapping[str, Any]) -> Job:
-        made_for = _job_scope(raw, row, scope)
-        job = read_job(row, made_for)
-        return job if made_for in (None, scope) else dataclasses.replace(job, context=_aside_context(raw, row, side, made_for))
+def _is_apart(raw: Mapping[str, Any], job: Mapping[str, Any], scope: Optional[str]) -> bool:
+    """Is a listed job independent of its attempt? Beside a receipt, so is one whose scope is said to be unknown."""
+    made_for = _job_scope(raw, job, scope)
+    return made_for != scope and (made_for is not None or isinstance(raw.get("receipt"), OBJECT))
 
-    return (*(bound(job) for job in _listed_jobs(raw)),
+
+def _read_jobs(raw: Mapping[str, Any], side: Mapping[str, Any], subject: Mapping[str, str], scope: Optional[str], index: int,
+               references: frozenset[int]) -> tuple[Job, ...]:
+    def bound(position: int, row: Mapping[str, Any]) -> Job:
+        made_for = _job_scope(raw, row, scope)
+        job, apart = read_job(row, made_for, (index, position)), _is_apart(raw, row, scope)
+        if position in references:
+            return dataclasses.replace(job, apart=apart, stray=_stray(row, side, subject, made_for))
+        if not apart:
+            return job
+        unknown = frozenset() if made_for is not None else frozenset([UNSCOPED])
+        return dataclasses.replace(job, apart=True, context=_aside_context(raw, row, side, made_for) | unknown)
+
+    return (*(bound(position, job) for position, job in enumerate(listed_jobs(raw))),
             *(read_job(job, "handoff") for job in receipt_jobs(_object(raw.get("receipt")))))
 
 
@@ -437,13 +481,13 @@ def _partial(raw: Mapping[str, Any]) -> bool:
     """Were any job records supplied that cannot be read?"""
     receipt = raw.get("receipt")
     listed = [raw.get("jobs")]
-    if isinstance(receipt, Mapping):
+    if isinstance(receipt, OBJECT):
         listed += [receipt.get(key) for key in RECEIPT_ROWS]
         names = receipt.get("not_run_hooks")
         listed.append([{} if text_or_none(n) else None for n in names] if isinstance(names, list) else names)
     elif receipt is not None:
         return True
-    return any(rows is not None and not (isinstance(rows, list) and all(isinstance(row, Mapping) for row in rows))
+    return any(rows is not None and not (isinstance(rows, list) and all(isinstance(row, OBJECT) for row in rows))
                for rows in listed)
 
 
@@ -453,18 +497,23 @@ def _claims(raw: Mapping[str, Any], scope: Optional[str], key: str) -> frozenset
     return frozenset(value for value in (claim_of(holder, key) for holder in holders) if value is not None)
 
 
-def read_attempt(raw: Mapping[str, Any], side: Mapping[str, Any], subject: Mapping[str, str]) -> Attempt:
-    """One attempt record bound to its own recorded context, not yet settled with others of the same execution."""
-    number, (scope, scope_reasons, notes) = _attempt_number(raw.get("attempt")), _scope(raw)
-    source, own_reasons = _source(raw, number)
+def read_attempt(record: Mapping[str, Any], side: Mapping[str, Any], subject: Mapping[str, str], index: int = 0,
+                 references: frozenset[int] = frozenset()) -> Attempt:
+    """One attempt record bound to its own recorded context, not yet settled with others of the same execution. The jobs
+    at the positions ``references`` ran in an earlier attempt: they are listed, but bind nothing here."""
+    listed = listed_jobs(record)
+    raw = {**record, "jobs": [job for at, job in enumerate(listed) if at not in references]} if references else record
+    number, (scope, scope_reasons, notes) = attempt_number(raw.get("attempt")), _scope(raw)
+    source, own_reasons = _source(record, number)
     bound, (foreign, subject_reasons, explicit) = _bind(raw, side, scope), _subject(raw, subject)
     (start, end), (starts, ends), completed = ends_of(raw), bounds_of(raw), instant(raw, "completed_ms", "completed_at")
-    cancel, runner, partial = raw.get("cancel_reason"), claim(raw.get("runner_id")), _partial(raw)
-    triggers, workflows, jobs = _claims(raw, scope, "trigger"), _claims(raw, scope, "workflow"), _read_jobs(raw, side, scope)
+    cancel, runner, partial = raw.get("cancel_reason"), claim(raw.get("runner_id")), _partial(record)
+    triggers, workflows = _claims(raw, scope, "trigger"), _claims(raw, scope, "workflow")
+    jobs = _read_jobs(record, side, subject, scope, index, references)
     reasons = [*([] if number else ["attempt_unresolved"]), *scope_reasons, *own_reasons, *subject_reasons, *bound.reasons]
     flags = ((partial, "job_unreadable"), (runner is not None and usable(runner) is None, "allocation_unresolved"))
     return Attempt(
-        order=canonical(order_free(raw)), source=source, number=number, scope=scope, claimed=frozenset([scope] if scope else []),
+        order=canonical(order_free(record)), source=source, number=number, scope=scope, claimed=frozenset([scope] if scope else []),
         triggers=triggers, workflows=workflows, targets=_targets(_object(raw.get("receipt")), subject), stated=_stated_result(raw),
         cancel_reason=cancel if cancel in CANCEL_REASONS else None, jobs=jobs, runner=usable(runner), start=start, end=end,
         triggered=instant(raw, "triggered_ms", "created_at"),
@@ -556,7 +605,7 @@ def _plain(job: Job, precision: Optional[str]) -> Finding:
     if job.status == "cancelled":
         return Finding("unknown", "cancelled", precision=precision, interrupted=True)
     if job.status == "not_run":
-        return Finding("unknown", "execution_conflict", precision=precision) if job.cases else Finding(
+        return Finding("unknown", "execution_conflict", precision=precision) if job.executed else Finding(
             "not_run", job.reason or "not_run", precision=precision, interrupted=True)
     if job.reason == "result_not_reported":
         begun, over = bool(job.starts) or job.start.bad, bool(job.ends) or job.end.bad or job.cases is not None
@@ -590,10 +639,10 @@ def answers(ob: Obligation, attempt: Attempt, job: Job) -> int:
     """How firmly ``job`` is the owed work, under any name its records give it, for the scope it was made for; 0 when it
     is not. An unresolved scope can be any its run is not known to exclude."""
     placed = ob.scope in job.scopes
-    if not placed and (job.scopes or attempt.lane not in (None, ob.scope)):
+    if not placed and (job.scopes or not job.apart and attempt.lane not in (None, ob.scope)):
         return 0
     named = max(_named(ob.identity, name) for name in job.names)
-    if not named or ob.trigger and attempt.trigger not in (None, ob.trigger):
+    if not named or ob.trigger and event_of(attempt, job) not in (None, ob.trigger):
         return 0
     return named if placed else min(named, LIKELY)
 
@@ -625,7 +674,7 @@ def _observed_job(ob: Obligation, attempt: Attempt, job: Job) -> Finding:
     if unread and (found.reason in _EXCLUDABLE or ob.cases and found.interrupted):
         found = found._replace(status="unknown", reason="quarantine_unreadable", interrupted=False)
     found = _with_rumours(ob, job, found)
-    silent = bool(ob.trigger) and (not attempt.trigger or job.untriggered)
+    silent = bool(ob.trigger) and (not event_of(attempt, job) or job.untriggered)
     checks = ((silent, "trigger_unverified"), (unread, "quarantine_unreadable"))
     why = next((reason for bad, reason in checks if bad), None)
     if job.unbound or why and found.status == "passed":
@@ -670,52 +719,50 @@ def _unbound(found: Finding, attempt: Attempt) -> Optional[Finding]:
 Listed = tuple[Attempt, Job, int]  # an attempt, its view of one physical job, and how firmly that is the owed work
 
 
-def _of_work(ob: Obligation, rows: Sequence[Listed], origin: Optional[Attempt]) -> Optional[Finding]:
-    """What one physical job shows over every attempt that lists it. Those that earn credit share one view of it. What the
-    attempt that ran it, its ``origin``, left open stays open whether that one lists it or not."""
-    bound, unsettled, doubts = [], [], []
+def _of_work(ob: Obligation, rows: Sequence[Listed]) -> Optional[Finding]:
+    """What one physical job shows: by the attempt that ran it alone, or by every one that lists it when that attempt
+    was not supplied. What the attempt it comes from left open stays open."""
+    bound, unsettled = [], []
     for attempt, job, firm in rows:
         found = _observed_job(ob, attempt, job)
-        if attempt.credited and attempt.scope == ob.scope and firm == SURE:
-            bound.append(found)
-            doubts.append(doubt(attempt))
+        if attempt.credited and attempt.scope == ob.scope and firm == SURE and not job.apart:
+            bound.append(found._replace(doubt=doubt(attempt)))
         else:
             unsettled.append(_unbound(found, attempt))
     adverse = sorted((f for f in unsettled if f is not None), key=lambda f: str(f.reason))
     if not bound or adverse and bound[0].status != "failed" and bound[0].reason not in _DISPUTED:
         return adverse[0] if adverse else None
-    if origin is not None and all(attempt is not origin for attempt, _, _ in rows):
-        doubts.append(doubt(origin))
-    why = next((why for why in doubts if why is not None), None)
-    found = next((f for f in bound if f.reason == "carried_unbound"), bound[0])
-    if why is not None and len(doubts) > 1 and found.status == "passed":  # listing it again does not settle what one of these attempts left open
-        found = found._replace(status="unknown", reason="carried_unbound", precision=None, cases=(), interrupted=False)
-    return found._replace(doubt=why)
+    return bound[0]
 
 
-def _of_round(ob: Obligation, works: Sequence[Sequence[Listed]], origin: Optional[Attempt]) -> list[Finding]:
-    """What the jobs one round, ``origin`` if it was supplied, ran show, each job by all its listings."""
+def _of_round(ob: Obligation, works: Sequence[Sequence[Listed]]) -> list[Finding]:
+    """What the jobs one round ran show."""
     certain = [rows for rows in works if any(firm == SURE for _, _, firm in rows)]
     if len(certain) < 2:
-        return [f for f in (_of_work(ob, rows, origin) for rows in works) if f is not None]
+        return [f for f in (_of_work(ob, rows) for rows in works) if f is not None]
     attempt = certain[0][0][0]
     found: Optional[Finding] = _ambiguous(ob, [_observed_job(ob, *rows[0][:2]) for rows in certain])
     if found is not None and not (attempt.credited and attempt.scope == ob.scope):
         found = _unbound(found, attempt)
-    rest = [_of_work(ob, rows, origin) for rows in works if rows not in certain]
+    rest = [_of_work(ob, rows) for rows in works if rows not in certain]
     return [f for f in (found, *rest) if f is not None]
 
 
 def _standing(ob: Obligation, attempts: Sequence[Attempt]) -> list[Finding]:
-    """What every execution that is, or may be, the owed work shows, grouped by the round that ran it."""
+    """What every execution that is, or may be, the owed work shows, grouped by the round that ran it. A past head is
+    that of the attempt's own work: a job beside it answers for its own."""
     rounds: dict[tuple[str, int], dict[str, list[Listed]]] = {}
     for attempt in attempts:
-        for job in () if attempt.foreign or attempt.history else (*attempt.jobs, *attempt.asides):
-            firm = answers(ob, attempt, job)
-            if firm and "earlier_head" not in job.context:
+        for job in () if attempt.foreign else attempt.answerable:
+            firm = 0 if attempt.history and not job.apart or "earlier_head" in job.context else answers(ob, attempt, job)
+            if firm:
                 rounds.setdefault((job.ran_by, job.place), {}).setdefault(job.execution, []).append((attempt, job, firm))
-    ran = {attempt.order: attempt for attempt in attempts}
-    return [found for (by, _), works in rounds.items() for found in _of_round(ob, list(works.values()), ran.get(by))]
+    return [found for works in rounds.values() for found in _of_round(ob, list(works.values()))]
+
+
+def _refers(ob: Obligation, attempts: Iterable[Attempt]) -> bool:
+    """Does an attempt that earns credit list the owed work again, although the one that ran it proves nothing?"""
+    return any(job.reused and answers(ob, a, job) == SURE for a in attempts if a.credited for job in a.jobs)
 
 
 def reported_by(ob: Obligation, attempt: Attempt) -> list[Finding]:
@@ -760,14 +807,14 @@ def _excluded(result: Finding, found: Sequence[Finding]) -> bool:
 
 def _lost(attempt: Attempt) -> bool:
     """Did the attempt run without a record of what its jobs did? A cancelled one was interrupted, and one that says it
-    never ran, with no time of its own to contradict that, left nothing out. A failure or dispute that no job of an attempt
-    without credit explains is lost work too."""
+    never ran, with no time of its own to contradict that, left nothing out. A job that is only named or only listed
+    again is no such record. A failure or dispute that no job of an attempt without credit explains is lost work too."""
     if attempt.partial:
         return True
-    if attempt.shown:
+    if any(job.reason != "result_not_reported" or job.starts or job.ends or job.bad_time or job.cases is not None
+           for job in attempt.work):
         return not attempt.credited and doubt(attempt) is not None
-    idle = attempt.stated[0] in _NOT_EXECUTED or attempt.stated == ("unknown", None)
-    return attempt.stated[0] != "cancelled" and not (idle and not any((*attempt.bounds, attempt.completed_at)))
+    return attempt.went_ahead
 
 
 def _unread(ob: Obligation, attempts: Iterable[Attempt], after: int) -> Optional[Finding]:
@@ -790,5 +837,7 @@ def judge(ob: Obligation, attempts: Sequence[Attempt], rule: Optional[str] = Non
         result = _unread(ob, attempts, result.ran) or result
     if rule is not None and _excluded(result, found):
         return Finding("not_applicable", None, result.attempt, None, rule, ran=result.ran)
+    if result.reason == "no_evidence" and _refers(ob, attempts):
+        result = result._replace(reason="carried_unbound")
     return result if result.cases or not ob.cases else result._replace(
         cases=tuple((result.status, result.reason) for _ in ob.cases))

@@ -1031,7 +1031,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                          {p: dep if p.endswith("dep_policy.py") else reports if "/reports" in p else
                           ["tests.test_v2_taxonomy"] if p.endswith("projections/taxonomy.py") else
                           ["tests.test_harness_gap_report"] if p.endswith("harness/gaps.py") else
-                          ["tests.test_harness_economy", "tests.test_harness_economy_evidence"] if "/harness/economy" in p else
+                          ["tests.test_harness_economy", "tests.test_harness_economy_evidence", "tests.test_harness_economy_retained"] if "/harness/economy" in p else
                           ["tests.test_feature_flags"] if p.endswith("harness/flags.py") else
                           ["tests.test_o11y_starters"] if p.endswith("harness/o11y_starter.py") else
                           ["tests.test_python_architecture_rules"] if p.endswith("harness/arch_starter.py") else

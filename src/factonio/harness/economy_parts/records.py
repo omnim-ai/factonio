@@ -72,6 +72,7 @@ def require(ok: bool, message: str) -> None:
         raise EconomyInputError(message)
 
 
+OBJECT = (dict, Mapping)  # the plain class first: the abstract one alone is far slower to ask about
 _SCALARS = frozenset({str, int, float, bool, type(None)})  # told apart by class first: most nodes of an input are one
 
 
@@ -105,6 +106,8 @@ def one(values: Iterable[Optional[T]]) -> tuple[Optional[T], bool]:
     given = [v for v in values if v is not None]
     if len(given) < 2:
         return (given[0] if given else None), False
+    if all(v.__class__ is str for v in given):  # by far the most common kind, which needs no other key than itself
+        return (given[0], False) if len({*given}) == 1 else (None, True)
     known = {canonical(v): v for v in given}
     return (next(iter(known.values())), False) if len(known) == 1 else (None, len(known) > 1)
 
@@ -113,7 +116,7 @@ def order_free(value: Any) -> Any:
     """``value`` with every list in one stable order: a tie-break between records, never an equality of policies."""
     if value.__class__ in _SCALARS:
         return value
-    if isinstance(value, Mapping):
+    if isinstance(value, OBJECT):
         return {str(key): order_free(item) for key, item in value.items()}
     return sorted((order_free(item) for item in value), key=canonical) if isinstance(value, list) else value
 
@@ -176,12 +179,12 @@ def is_placeholder(value: Any) -> bool:
 
 def claim(value: Any) -> Optional[str]:
     """What a record says of an identity or binding: ``None`` (absent), `UNKNOWN`, `INVALID` or the value itself."""
-    return UNKNOWN if is_placeholder(value) else identifier(value)
+    return None if value is None else UNKNOWN if is_placeholder(value) else identifier(value)
 
 
 def claim_of(raw: Mapping[str, Any], key: str) -> Optional[str]:
     """What ``raw`` says under ``key``: a key that is there with a null says that the value is unknown."""
-    return UNKNOWN if key in raw and raw[key] is None else claim(raw.get(key))
+    return None if key not in raw else UNKNOWN if raw[key] is None else claim(raw[key])
 
 
 def usable(value: Optional[str]) -> Optional[str]:
@@ -328,7 +331,16 @@ class Job:
     unconfirmed: bool = False  # only records whose own context is unknown state it: no known charge
     untriggered: bool = False  # the attempt that ran it does not say which event triggered it
     halted: bool = False  # its attempt was cancelled
-    finished: bool = False  # an attempt that lists it ran to its end
+    finished: bool = False  # its attempt went ahead with work
+    apart: bool = False  # made for another scope than its attempt, or for one it says is not known: independent of it
+    trigger: Optional[str] = None  # the event it states itself, which only one ``apart`` answers to
+    stray: frozenset[str] = frozenset()  # what a mere reference to earlier work states of it that is not its side's
+    at: tuple[int, int] = (-1, -1)  # the record that lists it and its position there
+
+    @property
+    def executed(self) -> bool:
+        """Did it run, whatever it says? One that has a time or cases did, even if it is reported as never run."""
+        return self.status in ("passed", "failed") or self.status == "not_run" and bool(self.starts or self.ends or self.cases)
 
     @property
     def span(self) -> Optional[Interval]:
@@ -340,7 +352,7 @@ class Job:
 
 
 def case_key(raw: Any) -> Optional[CaseKey]:
-    if not isinstance(raw, Mapping):
+    if not isinstance(raw, OBJECT):
         return None
     classname, name = raw.get("classname", ""), text_or_none(raw.get("name"))
     return (classname, name) if isinstance(classname, str) and name is not None else None
@@ -383,7 +395,7 @@ def _detail(raw: Mapping[str, Any], start: Instant) -> dict[str, Optional[float]
     unusable, or stated twice with different values. The v5 receipt fields are read when present."""
     host = raw.get("host")
     aliases = {"slot_wait_ms": raw.get("resource_wait_s"), "execution_ms": raw.get("duration_s"),
-               "lock_wait_ms": host.get("lock_wait_s") if isinstance(host, Mapping) else None}
+               "lock_wait_ms": host.get("lock_wait_s") if isinstance(host, OBJECT) else None}
     found = {key: _seconds(value) for key, value in aliases.items() if value is not None}
     queued = instant(raw, "queued_ms", "created_at")
     if queued.bad:
@@ -412,7 +424,16 @@ def points(*given: Instant) -> frozenset[Instant]:
     return frozenset(point for point in given if point.ms is not None)
 
 
-def read_job(raw: Mapping[str, Any], scope: Optional[str]) -> Job:
+def attempt_number(value: Any) -> Optional[int]:
+    return value if type(value) is int and 0 < value < 10**9 else None
+
+
+def _round_claim(value: Any) -> Optional[str]:
+    """The run attempt a job states, bounded before it is ever text; `INVALID` for anything that is no such number."""
+    return None if value is None else INVALID if attempt_number(value) is None else str(value)
+
+
+def read_job(raw: Mapping[str, Any], scope: Optional[str], at: tuple[int, int] = (-1, -1)) -> Job:
     """One job record as stated, made for ``scope``: `reconcile` settles it with every other record of the same job."""
     status, reason = status_of(raw)
     (start, end), (starts, ends) = ends_of(raw), bounds_of(raw)
@@ -426,8 +447,8 @@ def read_job(raw: Mapping[str, Any], scope: Optional[str]) -> Job:
     return Job(identity, uid, parent, runner, status, reason, start, end,
                not {INVALID, UNKNOWN} & {*named}, cases, quarantined, case_reason, detail,
                frozenset([identity]), frozenset([] if scope is None else [scope]), starts, ends,
-               _faults(status, cases, quarantined), claim(raw.get("run_attempt")),
-               notes=tuple(note for found, note in checks if found))
+               _faults(status, cases, quarantined), _round_claim(raw.get("run_attempt")),
+               notes=tuple(note for found, note in checks if found), trigger=claim_of(raw, "trigger"), at=at)
 
 
 RECEIPT_ROWS: tuple[str, ...] = ("required_hooks", "hook_results", "optional_hook_results")
@@ -449,10 +470,10 @@ def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
         return {k: row[k] for k in _HOOK_FACTS if k in row and not (gated and k == "exit_code")}
 
     jobs = [{"name": r.get("name"), **stated(r)}
-            for r in (*rows("hook_results"), *rows("optional_hook_results")) if isinstance(r, Mapping)]
+            for r in (*rows("hook_results"), *rows("optional_hook_results")) if isinstance(r, OBJECT)]
     jobs += [{"name": name, "outcome": "not_run"} for name in rows("not_run_hooks")]
     seen = {canonical(job["name"]) for job in jobs}
-    declared = [r.get("name") for r in rows("required_hooks") if isinstance(r, Mapping)]
+    declared = [r.get("name") for r in rows("required_hooks") if isinstance(r, OBJECT)]
     return jobs + [{"name": name} for name in declared if canonical(name) not in seen]
 
 
@@ -543,7 +564,7 @@ def read_obligation(raw: Mapping[str, Any], label: str, private: Private = NO_BR
 
 def usable_rows(rows: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
     """The obligation entries with a usable id, by id; a repeated id is ambiguous, so the whole input is refused."""
-    usable = [r for r in rows if isinstance(r, Mapping) and text_or_none(r.get("id")) is not None]
+    usable = [r for r in rows if isinstance(r, OBJECT) and text_or_none(r.get("id")) is not None]
     found = {r["id"]: r for r in usable}
     require(len(found) == len(usable), "obligation ids must be unique")
     return found

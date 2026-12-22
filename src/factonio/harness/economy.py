@@ -19,10 +19,10 @@ from .economy_parts.accounting import (
     observed_scopes, public_contributors, public_receipt, public_waits, recurring, representative, retry_delays, unplaced,
 )
 from .economy_parts.evidence import (
-    UNPLACED, Attempt, Finding, dimension, dimension_difference, dimension_differences, doubt, excusable, judge,
-    read_attempt, reported_by,
+    UNPLACED, UNSCOPED, Attempt, Finding, derived_status, dimension, dimension_difference, dimension_differences, doubt,
+    excusable, headless, judge, reported_by,
 )
-from .economy_parts.reconcile import coalesce, disordered, settle
+from .economy_parts.reconcile import disordered, read_side, settle
 from .economy_parts.records import (
     INPUT_KEYS, LEVELS, SCHEMA_VERSION, SCOPES, SIDES, WITHHELD, EconomyInputError as EconomyInputError, Job, Names,
     Obligation, Private, canonical, group_obligations_by_job, is_placeholder, label_names, opaque, nested, public_name, public_shard,
@@ -30,6 +30,8 @@ from .economy_parts.records import (
 )
 
 _REPOSITORY_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){1,8}")
+_NUMBER_RE = re.compile(r"[0-9]+")
+_CHANGE_KEYS = ("branch", "change", "pr_number")
 _COVERED = frozenset({"complete", "none"})
 _SETTLED = frozenset({"passed", "not_applicable"})
 _WORST = ("failed", "cancelled", "unknown", "not_run", "quarantined", "skipped", "not_applicable", "passed")
@@ -208,7 +210,7 @@ def _envelope(document: Any) -> tuple[Mapping[str, Any], dict[str, str], dict[st
     sides = {"proposed": _check_side(doc.get("proposed"), "proposed")}
     if doc.get("baseline") is not None:
         sides["baseline"] = _check_side(doc["baseline"], "baseline")
-    named = {} if re.fullmatch(r"[0-9]+", str(change)) else {"branch": str(change)}
+    named = {} if _NUMBER_RE.fullmatch(str(change)) else {"branch": str(change)}
     return doc, {"repository": str(repository), "change": str(change), **named}, sides
 
 
@@ -241,13 +243,14 @@ def _changes(prior: Mapping[str, Any], head: Mapping[str, Any], known: Sequence[
 
 
 def _branches(subject: Mapping[str, str], document: Mapping[str, Any]) -> Private:
-    """Every branch name the input states, for the Change itself or anywhere in a record."""
+    """Every branch name the input states, for the Change itself or anywhere in a record: a Change that is no number is
+    named by its branch, whichever Change it is."""
     named: list[Optional[str]] = [subject.get("branch")]
     level: list[Any] = [document]
     while level:
-        named += [text_or_none(node["branch"]) for node in level if isinstance(node, (dict, Mapping)) and "branch" in node]
+        named += [text_or_none(node.get(key)) for node in level if isinstance(node, (dict, Mapping)) for key in _CHANGE_KEYS]
         level = [item for item in nested(level) if isinstance(item, (dict, list, Mapping))]
-    return Private(name for name in named if name is not None and not is_placeholder(name))
+    return Private(name for name in named if name is not None and not is_placeholder(name) and not _NUMBER_RE.fullmatch(name))
 
 
 def _read_policy(raw: Mapping[str, Any], proposed: Mapping[str, Any], private: Private) -> _Policy:
@@ -337,9 +340,9 @@ def _read_sides(raw: Mapping[str, Mapping[str, Any]], subject: Mapping[str, str]
     allocate the runner time that both views and every attempt row then share."""
     read, unreadable, names = {}, {}, label_names(policy.obligations)
     for name, side in raw.items():
-        rows = [a for a in side["attempts"] if isinstance(a, Mapping)]
-        unreadable[name] = len(side["attempts"]) - len(rows)
-        read[name] = coalesce(read_attempt(a, side, subject) for a in rows)
+        rows = [a if isinstance(a, Mapping) else {} for a in side["attempts"]]  # an unreadable one is still one of unknown place
+        unreadable[name] = sum(not isinstance(a, Mapping) for a in side["attempts"])
+        read[name] = read_side(rows, side, subject)
     base = dimension(raw["proposed"], "base_sha", None)
     out = {}
     for name, side in raw.items():
@@ -353,22 +356,25 @@ def _read_sides(raw: Mapping[str, Mapping[str, Any]], subject: Mapping[str, str]
 
 
 def _latest(attempts: Sequence[Attempt]) -> list[Attempt]:
-    """The last attempt number of each scope that completed any work of its own, and any later one that only lists work
-    again: their results govern what the scope shows."""
+    """The last attempt number of each scope that completed any work of its own: its results govern what the scope shows."""
     current = [a for a in attempts if a.credited and (a.ran or a.status not in ("cancelled", "not_run"))]
-    last = {a.scope: a.place for a in current if not a.relisted}
+    last = {a.scope: a.place for a in current}
     return [a for a in current if a.place >= last.get(a.scope, 0)]
 
 
-def _doubts(side: _Side, relied_on: Iterable[Finding]) -> list[str]:
-    """What is unsettled in the last attempts, and in any earlier one a result still rests on."""
-    return [why for why in (*map(doubt, _latest(side.attempts)), *(f.doubt for f in relied_on)) if why is not None]
+def _doubts(side: _Side, relied_on: Iterable[Obligation]) -> list[str]:
+    """What is unsettled in the last attempts, in any earlier one a result still rests on and in any one after that: no
+    later attempt settles what it did not run itself."""
+    found = [(ob, side.findings[ob.raw_id]) for ob in relied_on]
+    after = [a for a in side.attempts if a.credited and any(
+        ob.scope == a.scope and f.work and f.ran < a.place and ob.trigger in (None, a.trigger) for ob, f in found)]
+    return [why for why in (*map(doubt, _latest(side.attempts)), *(f.doubt for _, f in found), *map(doubt, after)) if why is not None]
 
 
 def _protection(policy: _Policy, side: _Side, added: bool) -> str:
     """Failed work stays failed; anything owed and not shown is insufficient; an empty plan proves nothing."""
-    found = [side.findings[ob.raw_id] for ob in policy.obligations if ob.owed and (added or ob.change is None)]
-    owed = [finding.status for finding in found]
+    found = [ob for ob in policy.obligations if ob.owed and (added or ob.change is None)]
+    owed = [side.findings[ob.raw_id].status for ob in found]
     if "failed" in owed:
         return "failed"
     open_ends = policy.problems or (added and policy.head_problems) or _doubts(side, found)
@@ -469,7 +475,7 @@ def _delivery(side: _Side) -> Cost:
 
 def _mixed_delivery(sides: Mapping[str, _Side]) -> list[str]:
     odd = any(reason != "earlier_head" for side in sides.values() for a in _local_attempts(side)
-              for reasons in (a.reasons, *(job.context for job in (*a.jobs, *a.asides))) for reason in reasons)
+              for reasons in (a.reasons, *(job.context for job in a.answerable)) for reason in reasons)
     return ["delivery_context_mixed"] if odd else []
 
 
@@ -555,10 +561,10 @@ def _outlived(policy: _Policy, name: str, side: _Side, attempt: Attempt) -> list
 def _notes(side: _Side, attempt: Attempt) -> list[str]:
     why = doubt(attempt) if attempt.credited else None
     checks = ((why is not None, str(why)), (attempt.bad_time or attempt.triggered.bad or attempt.completed.bad
-               or any(job.bad_time for job in attempt.jobs), "invalid_measurement"),
-              (not all(job.allocated for job in attempt.jobs), "allocation_unresolved"),
-              (any(job.execution in side.allocation.loose for job in attempt.jobs), "child_unresolved"))
-    return [*attempt.reasons, *attempt.notes, *(note for job in attempt.jobs for note in job.notes),
+               or any(job.bad_time for job in attempt.answerable), "invalid_measurement"),
+              (not all(job.allocated for job in attempt.answerable), "allocation_unresolved"),
+              (any(job.execution in side.allocation.loose for job in attempt.answerable), "child_unresolved"))
+    return [*attempt.reasons, *attempt.notes, *(note for job in attempt.answerable for note in job.notes),
             *(code for found, code in checks if found)]
 
 
@@ -566,7 +572,7 @@ def _attempt_gaps(policy: _Policy, name: str, side: _Side) -> Iterable[dict[str,
     for attempt in side.attempts:
         yield from (_gap(code, name, attempt=attempt.number, scope=attempt.scope) for code in _notes(side, attempt))
         yield from (_gap(code, name, attempt=attempt.number, scope=min(job.scopes, default=None))
-                    for job in (*attempt.jobs, *attempt.asides) for code in job.context)
+                    for job in attempt.answerable for code in job.context)
         for ob, *others in side.adverse[attempt.order] if attempt.status == "passed" else []:
             if not others and side.findings[ob[0].raw_id].ran > attempt.place:
                 yield _gap("superseded_result", name, obligation=ob[0].label, attempt=attempt.number)
@@ -635,19 +641,22 @@ def _attempt_rows(policy: _Policy, name: str, side: _Side, names: Names) -> list
     return rows
 
 
-def _rounds(policy: _Policy, name: str, side: _Side, mine: Sequence[Attempt]) -> dict[int, tuple[list[str], list[str]]]:
-    """What came first and what came last in each round of one scope. An attempt that is not known to be this Change's
-    stays a round of its own, but what it reported is no result of this Change."""
+def _rounds(policy: _Policy, name: str, side: _Side, scope: str) -> dict[int, tuple[list[str], list[str]]]:
+    """What came first and what came last in each round of one scope: its attempts, and the jobs made for it that an
+    attempt of another scope lists. One that is not known to be this Change's stays a round of its own, but what it
+    reported is no result of this Change."""
     rounds: dict[int, tuple[list[str], list[str]]] = {}
-    for a in mine:
-        early, late = rounds.setdefault(a.place, ([], []))
-        if not a.attributed:
-            early.append("unknown")
-            late.append("unknown")
-            continue
+    for a in _local_attempts(side):
         adverse = [found for result in side.adverse[a.order] for _, found in result]
-        late += [a.status, *(found.status for found in adverse), *_outlived(policy, name, side, a)]
-        early += [a.status, *("failed" if found.earlier_failure else found.status for found in adverse)]
+        beside = [job for job in a.answerable if job.apart and not job.reused]
+        told = [(a.attributed, a.status, [f for f in adverse if not f.work & {job.execution for job in beside}],
+                 _outlived(policy, name, side, a))] if a.lane == scope else []
+        told += [(not headless(job), derived_status([job]), [f for f in adverse if job.execution in f.work], [])
+                 for job in beside if scope in job.scopes]
+        for known, status, found, outlived in told:
+            early, late = rounds.setdefault(a.place, ([], []))
+            late += [status, *(f.status for f in found), *outlived] if known else ["unknown"]
+            early += [status, *("failed" if f.earlier_failure else f.status for f in found)] if known else ["unknown"]
     return rounds
 
 
@@ -658,7 +667,7 @@ def _history(policy: _Policy, name: str, side: _Side) -> list[dict[str, Any]]:
     rows = []
     for scope in SCOPES:
         mine = [a for a in _local_attempts(side) if a.lane == scope]
-        rounds = _rounds(policy, name, side, mine)
+        rounds = _rounds(policy, name, side, scope)
         if not rounds:
             continue
         begun, ended = ([min(rounds[place][at], key=_WORST.index) for place in sorted(rounds)] for at in (0, 1))
@@ -682,7 +691,8 @@ def _open_checks(policy: _Policy, side: _Side, failed: bool) -> list[str]:
         finding = side.findings[ob.raw_id]
         if not ob.owed or finding.status in _SETTLED or (finding.status == "failed") != failed:
             continue
-        cases = [case.label for case, (status, _) in zip(ob.cases, finding.cases, strict=False) if status != "passed"]
+        cases = [case.label for case, (status, _) in zip(ob.cases, finding.cases, strict=False)
+                 if (status == "failed" if failed else status != "passed")]
         out.append(f"{ob.label} ({', '.join(cases)})" if cases else ob.label)
     return out
 
@@ -710,7 +720,7 @@ def _story(policy: _Policy, sides: Mapping[str, _Side], protection: str,
         if labels:
             return (f"Owed protection is not shown for: {labels}. No saving is claimed.",
                     "Supply a passing result for each of these at the owed scope and precision.")
-        doubts = _doubts(side, (side.findings[ob.raw_id] for ob in policy.obligations if ob.owed))
+        doubts = _doubts(side, (ob for ob in policy.obligations if ob.owed))
         why = [*doubts, *policy.problems, *policy.head_problems, "no_evidence"][0]
         return (f"Owed protection is not shown: {_message(why)}. No saving is claimed.",
                 "Complete the prior inventory and its evidence, then replay.")
@@ -742,8 +752,11 @@ def _comparison(subject: Mapping[str, str], doc: Mapping[str, Any], sides: Mappi
 
 
 def _coverage(side: _Side) -> dict[str, str]:
-    """What the side states about each source, except that work of a source it says has none leaves it unknown."""
+    """What the side states about each source, except that work of a source it says has none, or that may be of it, leaves
+    it unknown."""
     seen = {"local" if scope == "handoff" else "ci" for scope in observed_scopes(_local_attempts(side))}
+    if any(UNSCOPED in job.context for a in _local_attempts(side) for job in a.answerable):
+        seen = {"local", "ci"}  # it may be the work of either
     return {key: "unknown" if value == "none" and key in seen else value
             for key, value in _stated_coverage(side.raw).items()}
 

@@ -13,7 +13,8 @@ import dataclasses
 from typing import Any, Callable, Hashable, Iterable, Mapping, NamedTuple, Optional, Sequence, TypeVar
 
 from .evidence import (
-    BRANCH_OWED, BRANCHED, NUMBERED, UNPLACED, Attempt, OwnTime, Source, attempt_order, headless, merged_result,
+    BRANCH_OWED, BRANCHED, NUMBERED, OTHER_CHANGE, UNPLACED, Attempt, OwnTime, Source, attempt_order, headless,
+    listed_jobs, merged_result, read_attempt, refers_back,
 )
 from .records import (
     DISPUTED, INVALID, SCOPES, UNKNOWN, Fault, Identity, Instant, Job, canonical, one, ordered, usable,
@@ -36,12 +37,14 @@ class Sighting(NamedTuple):
 
 class Execution(NamedTuple):
     """One physical job of one run. ``ran_in`` is the run attempt that ran it, ``None`` when its records disagree on
-    that; ``origin`` is the position of that attempt, ``None`` when it was not supplied."""
+    that; ``origin`` is the position of that attempt, ``None`` when it was not supplied. It is ``disputed`` when a later
+    attempt lists it as work of another context than the one that ran it."""
 
     key: str
     ran_in: Optional[int]
     origin: Optional[int]
     seen: tuple[Sighting, ...]
+    disputed: bool = False
 
 
 class Ledger(NamedTuple):
@@ -105,8 +108,9 @@ def _same_job(group: Sequence[Job]) -> Job:
     start, end = ordered(_same_instant([j.start for j in group]), _same_instant([j.end for j in group]))
     (parent, parent_clash), (runner, runner_clash) = one(j.parent for j in group), one(j.runner for j in group)
     detail, disputed = _same_detail(group)
+    trigger, torn = one(j.trigger for j in group)
     return dataclasses.replace(
-        group[0], identity=(one(j.identity[0] for j in group)[0], *group[0].identity[1:]), names=names, status=status,
+        group[0], trigger=INVALID if torn else trigger, identity=(one(j.identity[0] for j in group)[0], *group[0].identity[1:]), names=names, status=status,
         reason=reason, start=start, end=end, starts=_union(group, lambda j: j.starts), ends=_union(group, lambda j: j.ends),
         parent=parent, runner=runner, allocated=not (parent_clash or runner_clash) and all(j.allocated for j in group),
         cases=None if told is None else told.cases, case_reason=case_reason, faults=_union(group, lambda j: j.faults),
@@ -166,6 +170,12 @@ def _all_history(group: Sequence[Attempt]) -> bool:
     return any(a.history for a in group) and all(a.history or "head_sha_unverified" in a.unstated for a in group)
 
 
+def _head_disputed(group: Sequence[Attempt]) -> bool:
+    """Does any record state a head that is unusable or that another one contradicts? One that states none does not."""
+    return any(a.history for a in group) and not _all_history(group) or any(
+        {"head_sha_invalid", "head_sha_unverified"} & {*a.reasons} - a.unstated for a in group)
+
+
 def _merged_reasons(group: Sequence[Attempt], donors: Sequence[Attempt], claimed: frozenset[str]) -> set[str]:
     """Every contradiction any record shows, plus each missing fact that no donor supplies. Where every record says
     that some of its context is unknown there is none: two of them do not vouch for each other."""
@@ -217,7 +227,7 @@ def _round(group: Sequence[Attempt]) -> Attempt:
         bounds=(_union(group, lambda a: a.bounds[0]), _union(group, lambda a: a.bounds[1])),
         triggers_at=_union(group, lambda a: a.triggers_at), completed_at=_union(group, lambda a: a.completed_at),
         reasons=tuple(sorted(_merged_reasons(group, donors, claimed))), history=_all_history(group),
-        elsewhere=all(a.elsewhere for a in group), attributed=any(a.attributed for a in group),
+        elsewhere=all(a.elsewhere for a in group), attributed=any(a.attributed for a in group) and not _head_disputed(group),
         partial=any(a.partial for a in group), references=sum(a.references for a in group), uids=_union(group, lambda a: a.uids),
         notes=tuple(sorted({n for a in group for n in a.notes} | {note for found, note in notes if found})))
 
@@ -226,6 +236,11 @@ def _links(attempts: Iterable[Attempt]) -> Links:
     """The source identities ``attempts`` name: a receipt or a provider job id, whatever the wrapper says."""
     return frozenset((kind, value) for a in attempts for kind, values in (("job", a.uids), ("receipt", a.source.receipts))
                      for value in values)
+
+
+def _claimed(attempt: Attempt) -> Links:
+    """The identities ``attempt`` claims for itself: a job of another attempt that it lists again is that one's."""
+    return _links([attempt]) - {("job", uid) for uid in attempt.borrowed}
 
 
 def _same_round(attempts: Iterable[Attempt]) -> Links:
@@ -312,7 +327,7 @@ def _in_workflow(job: Job, ran: Attempt, own: bool) -> Job:
     """``job`` under the one workflow that the records of the round that ran it name. Another round that lists it, so
     not its ``own``, adds none."""
     workflow = usable(one(ran.workflows)[0])
-    if job.identity[0] in (UNKNOWN, INVALID, workflow) or own and workflow is None:
+    if job.identity[0] in (UNKNOWN, INVALID, workflow) or own and workflow is None or job.apart and job.identity[0] is not None:
         return job
     identity = (workflow, *job.identity[1:])
     return dataclasses.replace(job, identity=identity, names=frozenset([identity]))
@@ -326,7 +341,7 @@ def _slots(at: int, listed: Round) -> list[list[Sighting]]:
         donor = record.donor or not any(other.donor for other in records if other.claimed == record.claimed)
         for job in record.jobs:
             key = canonical(["id", job.uid] if job.uid is not None else job.identity[1:])
-            slots.setdefault(key, []).append(Sighting(at, index, donor and not headless(job), job))
+            slots.setdefault(key, []).append(Sighting(at, index, donor and not headless(job) and not job.stray, job))
     for key in [key for key, rows in slots.items() if rows[0].job.uid is None]:
         _place_unnamed(slots, key)
     ranked = [rows if len(rows) == 1 else sorted(rows, key=lambda s: _job_order(s.job)) for rows in slots.values()]
@@ -376,18 +391,22 @@ class _Peers(NamedTuple):
         """The run attempt that ran a job: the one its records state, else the first that lists it, unless it had begun
         before that one. ``None`` when they state several, or one that had not begun when the job was first listed."""
         first, stated = min(self.ordinal(s.at) for s in seen), {s.job.round for s in seen if s.job.round is not None}
+        foreign = self.attempts[seen[0].at].foreign
+        jobs = [s.job for s in seen if self.attempts[s.at].foreign == foreign]
         if not stated:
-            return self._begun_in(first, [s.job for s in seen if self.ordinal(s.at) == first])
+            return self._begun_in(first, first, jobs)
         told = next(iter(stated))
-        if len(stated) > 1 or not told.isdecimal():
+        if len(stated) > 1 or told == INVALID:
             return None
         known = [self.ordinal(at) for at, _ in self.rows if self.attempts[at].source.round == int(told)]
         ran = max((place for place in known if place <= first), default=int(told))
-        return ran if ran <= first else None
+        return self._begun_in(first, ran, jobs) if ran <= first else None
 
-    def _begun_in(self, first: int, jobs: Sequence[Job]) -> Optional[int]:
-        """The run attempt that can have run ``jobs``, first listed by number ``first``: that one, unless they began before
-        it did. Then it is the only earlier one with room for them, supplied or not; ``None`` when there are several."""
+    def _begun_in(self, first: int, told: int, jobs: Sequence[Job]) -> Optional[int]:
+        """The run attempt that can have run ``jobs``, first listed by number ``first`` and by every time any listing of
+        them states: ``told``, unless they began before it did or, where that is an earlier one, after it was over. A
+        number they state themselves is then no answer. Else it is the only earlier one with room for them, supplied or
+        not; ``None`` when there are several."""
         times = [(utc, _begun([j.starts for j in jobs], utc), _begun([j.ends for j in jobs], utc)) for utc in (False, True)]
 
         def early(number: int) -> bool:
@@ -398,18 +417,26 @@ class _Peers(NamedTuple):
             closed = [(self._closed(number, utc), start) for utc, start, _ in times]
             return any(at is not None and start is not None and start >= at for at, start in closed)
 
+        if told < first:
+            supplied = any(self.ordinal(at) == told for at, _ in self.rows)
+            return None if told > 1 and early(told) or supplied and over(told) else told
         if first < 2 or not early(first):
             return first
+        if any(job.round is not None for job in jobs):
+            return None
         near = {1, first - 1, *(self.ordinal(at) + step for at, _ in self.rows for step in (-1, 0, 1))}
         room = [number for number in near if 0 < number < first and not early(number) and not over(number)]
         return room[0] if len(room) == 1 else None
 
     def _opened(self, number: int, utc: bool) -> Optional[float]:
-        """The trigger of run attempt ``number``, else the last known end of an earlier one: a rerun waits for that."""
+        """The trigger of run attempt ``number`` on that timeline, else the last known end of an earlier one there: a rerun
+        waits for that."""
         rows = [(self.ordinal(at), listed) for at, listed in self.rows]
-        own = [a.triggers_at for order, (a, _) in rows if order == number and a.triggers_at]
+        own = _begun([a.triggers_at for order, (a, _) in rows if order == number], utc)
+        if own is not None:
+            return own
         past = [ends for order, (a, records) in rows if order < number for ends in (a.bounds[1], a.completed_at, *(j.ends for r in records for j in r.jobs))]
-        return _begun(own, utc) if own else max((p.ms for ends in past for p in ends if p.utc == utc and p.ms is not None), default=None)
+        return max((p.ms for ends in past for p in ends if p.utc == utc and p.ms is not None), default=None)
 
     def _closed(self, number: int, utc: bool) -> Optional[float]:
         """When run attempt ``number`` was over: by its own completion or the trigger of the next one."""
@@ -443,6 +470,18 @@ def _homes(groups: Sequence[Sequence[Sighting]], slots: Sequence[Sequence[Sighti
     return homes
 
 
+def _strays(listing: Sighting, origin: int, ran: Attempt, seen: Sequence[Sighting]) -> bool:
+    """Does a later ``listing`` place the job in another context than the attempt at ``origin`` that ``ran`` it does? Repeating what
+    that one says of it does not."""
+    job, own = listing.job, [s.job for s in seen if s.at == origin]
+    if ran.reasons or job.apart or any(other.context for other in own):
+        return False
+    stated = ((usable(job.trigger), {other.trigger for other in own} - {None} or ran.triggers),
+              (usable(job.identity[0]), {other.identity[0] for other in own} - {None} or ran.workflows))
+    return any(value is not None and known and value not in known for value, known in stated) or any(
+        why == OTHER_CHANGE or why.endswith("_mismatch") for why in job.stray)
+
+
 def _index(peers: _Peers) -> list[Execution]:
     """Every physical job of one run with all its sightings, under the round that ran it."""
     groups: list[list[Sighting]] = []
@@ -462,10 +501,11 @@ def _index(peers: _Peers) -> list[Execution]:
     for key, seen in zip(keys, groups, strict=True):
         ran_in = peers.ran_in(seen)
         origin = next((at for at, _ in peers.rows if peers.ordinal(at) == ran_in), None)
+        disputed = origin is not None and any(_strays(s, origin, peers.attempts[origin], seen) for s in seen if s.at != origin)
         named = [_in_workflow(s.job, peers.attempts[s.at if origin is None else origin], origin in (None, s.at)) for s in seen]
         rows = [s._replace(job=job if job.parent is None else dataclasses.replace(job, parent=ids.get(job.parent, f"?{job.parent}")))
                 for s, job in zip(seen, named, strict=True)]
-        out.append(Execution(key, ran_in, origin, tuple(rows)))
+        out.append(Execution(key, ran_in, origin, tuple(rows), disputed))
     return out
 
 
@@ -508,15 +548,38 @@ def coalesce(records: Iterable[Attempt]) -> Ledger:
         rows.sort(key=lambda row: (row[1][0].source.run or ("", 0), row[1][0].foreign, row[0]))
         executions += _index(_Peers(attempts, rows))
     times: dict[int, list[OwnTime]] = {}
+    borrowed: dict[int, set[str]] = {}
     for execution in executions:
+        if any(s.at == execution.origin for s in execution.seen):
+            for s in execution.seen:
+                if s.at != execution.origin and s.job.uid is not None:
+                    borrowed.setdefault(s.at, set()).add(s.job.uid)
         first = execution.seen[0].at
         ran = first if execution.ran_in is None else execution.origin
         if ran is not None and attempts[ran].foreign == attempts[first].foreign:
             for confirmed in (True, False):
                 told = [s for s in execution.seen if s.donor == confirmed and attempts[s.at].foreign == attempts[ran].foreign]
                 times.setdefault(ran, []).append(OwnTime(_union(told, lambda s: s.job.starts), _union(told, lambda s: s.job.ends), confirmed))
-    attempts = _with_lanes([dataclasses.replace(a, own_times=tuple(times.get(at, ()))) for at, a in enumerate(attempts)])
+    attempts = _with_lanes([dataclasses.replace(a, own_times=tuple(times.get(at, ())), borrowed=frozenset(borrowed.get(at, ()))) for at, a in enumerate(attempts)])
     return Ledger(_reconciled(attempts), tuple(executions))
+
+
+def read_side(records: Sequence[Mapping[str, Any]], side: Mapping[str, Any], subject: Mapping[str, str]) -> Ledger:
+    """The attempts of one side. Only when all of them are indexed is it known which listed jobs are references to work of
+    an earlier round, or cannot be placed in the one that lists them: these bind nothing there, so it is read without them."""
+    known = [frozenset(at for at, job in enumerate(listed_jobs(raw)) if refers_back(raw, job)) for raw in records]
+    read = [read_attempt(raw, side, subject, index, known[index]) for index, raw in enumerate(records)]
+    ledger = coalesce(read)
+    found: dict[int, set[int]] = {}
+    for execution in ledger.executions:
+        for s in execution.seen:
+            if s.at != execution.origin and not ledger.attempts[s.at].foreign:
+                found.setdefault(s.job.at[0], set()).add(s.job.at[1])
+    late = {index: known[index] | positions for index, positions in found.items() if not positions <= known[index]}
+    if not late:  # every reference says so itself
+        return ledger
+    return coalesce(read_attempt(records[index], side, subject, index, late[index]) if index in late else attempt
+                    for index, attempt in enumerate(read))
 
 
 def _reused(attempts: Sequence[Attempt]) -> Links:
@@ -524,7 +587,7 @@ def _reused(attempts: Sequence[Attempt]) -> Links:
     seen: dict[tuple[str, str], set[str]] = {}
     for attempt in attempts:
         run = attempt.source.run
-        for link in _links([attempt]):
+        for link in _claimed(attempt):
             seen.setdefault(link, set()).add(canonical(["run", run[0]] if run is not None else ["record", attempt.order]))
     return frozenset(link for link, owners in seen.items() if len(owners) > 1)
 
@@ -567,6 +630,8 @@ def _came_first(later: _Clock, earlier: _Clock) -> bool:
 def disordered(attempts: Iterable[Attempt]) -> bool:
     """Do the attempt numbers of one scope contradict a run's own attempt order, or any known time of the work?"""
     mine = sorted((a for a in attempts if a.number is not None), key=attempt_order)
+    if len(mine) < 2:
+        return False
     for peers in _by_run(mine, lambda run: run[0]).values():
         orders = sorted((a.number or 0, a.source.run[1]) for a in peers if a.source.run is not None)
         if any(b[1] < a[1] or b[0] == a[0] for a, b in zip(orders, orders[1:], strict=False)):
@@ -608,7 +673,7 @@ def _reconciled(attempts: Sequence[Attempt]) -> tuple[Attempt, ...]:
     out = []
     for a in settled:
         run = a.source.run[0] if a.source.run is not None else ""
-        shared = {kind for kind, _ in reused & _links([a])}
+        shared = {kind for kind, _ in reused & _claimed(a)}
         checks = (("job" in shared, "shared_job"), ("receipt" in shared, "shared_receipt"), (a.scope in swapped and not a.history, "order_conflict"))
         found = [why for bad, why in checks if bad] if "mixed_executions" not in a.reasons else []
         out.append(a if a.foreign else _flagged(a, *conflicts.get(run, []), *found))
@@ -622,8 +687,8 @@ def settle(ledger: Ledger, others: Optional[Ledger]) -> tuple[Attempt, ...]:
     """The attempts with one view per physical job they list. An execution both sides claim, by its run, a receipt or
     one job, is evidence for neither; with that, credit is final and every job is decided once."""
     rivals = () if others is None else others.attempts
-    runs, links = _by_run(rivals, lambda run: run[0]), _links(rivals)
-    attempts = [_flagged(a, "shared_execution") if _links([a]) & links or (a.source.run is not None and a.source.run[0] in runs) else a
+    runs, links = _by_run(rivals, lambda run: run[0]), _union(rivals, _claimed)
+    attempts = [_flagged(a, "shared_execution") if _claimed(a) & links or (a.source.run is not None and a.source.run[0] in runs) else a
                 for a in ledger.attempts]
     jobs: dict[int, list[Job]] = {}
     asides: dict[int, list[Job]] = {}
@@ -659,7 +724,8 @@ def _late(execution: Execution, attempts: Sequence[Attempt]) -> Optional[Job]:
     at = next((at for at in listed if attempts[at].credited), listed[0])
     scope = _ordered_scopes(execution, at, attempts)[0]
     job = _placed(execution, origin, _view(execution, at, scope, attempts), attempts)
-    return dataclasses.replace(job, restated=not attempts[at].credited)
+    return dataclasses.replace(job, apart=bool(job.scopes) and attempts[origin].scope not in job.scopes, restated=not attempts[at].credited,
+                               unconfirmed=job.unconfirmed or not attempts[at].attributed)
 
 
 def _failing(executions: Sequence[Execution], jobs: Mapping[int, Sequence[Job]], attempts: Sequence[Attempt]) -> set[int]:
@@ -669,10 +735,10 @@ def _failing(executions: Sequence[Execution], jobs: Mapping[int, Sequence[Job]],
     ran: dict[str, list[tuple[int, str, bool]]] = {}
     for execution in executions:
         first, run = execution.seen[0], attempts[execution.seen[0].at].source.run
-        if execution.ran_in is not None and run is not None and not attempts[first.at].foreign:
+        if execution.ran_in is not None and run is not None and not (first.job.apart or attempts[first.at].foreign):
             name = canonical(first.job.identity[1:])
             ran.setdefault(run[0], []).append((execution.ran_in, name, status[first.at, execution.key] == "failed"))
-    found = {at for at, listed in jobs.items() if any(job.status == "failed" and not job.reused for job in listed)}
+    found = {at for at, listed in jobs.items() if any(job.status == "failed" and not job.reused and not job.apart for job in listed)}
     for at, attempt in enumerate(attempts):
         last: dict[str, tuple[int, bool]] = {}
         for order, name, failed in sorted(ran.get(attempt.source.run[0], ())) if attempt.source.run is not None else ():
@@ -702,14 +768,10 @@ def _view(execution: Execution, at: int, scope: frozenset[str], attempts: Sequen
     if moved or "conflicting_evidence" in results or execution.ran_in is None:
         merged = dataclasses.replace(merged, status="unknown", reason="relisted_conflict")
     context = _union(lent, lambda s: s.job.context)
-    if trusted and merged.scopes == scope and merged.context == context:
+    apart = any(s.job.apart for s in seen if s.at == at and s.job.scopes == scope)
+    if trusted and merged.scopes == scope and merged.context == context and merged.apart == apart:
         return merged
-    return dataclasses.replace(merged, scopes=scope, context=context, unbound=not trusted, unconfirmed=not trusted)
-
-
-def _ended(attempt: Attempt) -> bool:
-    """Did the attempt run to its end? One that was cancelled says nothing of the jobs it leaves open."""
-    return attempt.stated[0] in ("passed", "failed") or attempt.completed.ms is not None and attempt.stated[0] != "cancelled"
+    return dataclasses.replace(merged, scopes=scope, context=context, apart=apart, unbound=not trusted, unconfirmed=not trusted)
 
 
 def _placed(execution: Execution, at: int, view: Job, attempts: Sequence[Attempt]) -> Job:
@@ -719,19 +781,19 @@ def _placed(execution: Execution, at: int, view: Job, attempts: Sequence[Attempt
     ran = attempts[first if origin is None else origin]
     place, number, by = ran.place, ran.number, ran.order
     if execution.ran_in is None:
-        place, number, by = max(attempts[i].place for i in listed), None, ""
+        number, by = None, ""  # it ran no later than the first attempt that lists it
     elif origin is None:  # the round that ran it was not supplied
         order = ran.source.round or 0 if ran.source.run is None else ran.source.run[1]
         place = UNPLACED if place == UNPLACED else max(place - order + execution.ran_in, 0)
         number, by = None, ""
     reused = at != (first if execution.ran_in is None else origin)
-    told = {of: {canonical([s.job.status, s.job.reason, s.job.case_reason, _case_items(s.job), sorted(s.job.quarantined)])
-                 for s in execution.seen if s.at == of} for of in (at, first)}
+    told = {of: {(s.job.status, s.job.reason, s.job.case_reason, None if s.job.cases is None else frozenset(s.job.cases.items()), s.job.quarantined)
+                 for s in execution.seen if s.at == of} for of in ((at, first) if at != first else ())}
     others = {first, first if origin is None else origin} - {at}
     return dataclasses.replace(
         view, execution=execution.key, ran_by=by, place=place, number=number, reused=reused, restated=at != first and told[at] <= told[first],
-        unbound=view.unbound or origin is None and execution.ran_in is not None or any(not attempts[i].credited for i in others),
+        unbound=view.unbound or execution.disputed or origin is None and execution.ran_in is not None or any(not attempts[i].credited for i in others),
         untriggered=ran.trigger is None,
         halted=origin is not None and ran.stated[0] == "cancelled",
-        finished=any(_ended(attempts[i]) for i in {*listed, *(() if origin is None else (origin,))} if not attempts[i].foreign))
+        finished=any(attempts[i].went_ahead for i in (listed if origin is None else {origin}) if not attempts[i].foreign))
 

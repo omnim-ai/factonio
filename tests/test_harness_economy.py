@@ -226,7 +226,8 @@ class TestProtection(unittest.TestCase):
             ({"outcome": None, "exit_code": 2}, "failed"), ({"outcome": None, "exit_code": False}, "unknown"),
             ({"outcome": "passed", "exit_code": 1}, "unknown"), ({"outcome": "neutral"}, "unknown"),
             ({"outcome": ["passed"]}, "unknown"), ({"outcome": "cancelled"}, "unknown"),
-            ({"outcome": "skipped"}, "skipped"), ({"outcome": "not_run"}, "not_run"),
+            ({"outcome": "skipped"}, "skipped"), ({"outcome": "not_run", "start_ms": None, "end_ms": None}, "not_run"),
+            ({"outcome": "not_run"}, "unknown"),
             ({"outcome": "quarantined"}, "quarantined"), ({"outcome": "not_applicable"}, "unknown"),
         ):
             def change(doc: Doc, fields: Doc = fields) -> None:
@@ -243,7 +244,7 @@ class TestProtection(unittest.TestCase):
                 new.update(attempt=2, run_attempt=2, receipt_id="second")
                 for attempt, outcome, uid in ((old, first, "x"), (new, last, "y")):
                     attempt["outcome"] = None
-                    attempt["jobs"][1].update(outcome=outcome, id=uid)
+                    attempt["jobs"][1].update(outcome=outcome, id=uid, **({"start_ms": None, "end_ms": None} if outcome == "not_run" else {}))
                 doc["proposed"]["attempts"] = [new, old]
             return row(report(change=change), "static-checks")["proposed"]
 
@@ -371,7 +372,7 @@ class TestExclusions(unittest.TestCase):
         def change(doc: Doc) -> None:
             doc["policy"]["rules"] = [{**self.RULE, **rule}, "junk", {"obligation": 4}]
             doc["proposed"]["facts"] = {"trigger": "pull_request"} if facts is None else facts
-            doc["proposed"]["attempts"][0]["jobs"][1]["outcome"] = outcome
+            doc["proposed"]["attempts"][0]["jobs"][1].update(outcome=outcome, **({"start_ms": None, "end_ms": None} if outcome == "not_run" else {}))
         return report(change=change)
 
     def test_a_verified_prior_rule_excludes_without_counting_as_a_pass(self) -> None:

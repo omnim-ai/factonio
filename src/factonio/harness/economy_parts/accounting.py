@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
-from .evidence import SURE, UNPLACED, Attempt, Finding, answers, attempt_order, matches
+from .evidence import SURE, UNPLACED, UNSCOPED, Attempt, Finding, answers, attempt_order, event_of, matches
 from .records import WAIT_KEYS, Instant, Interval, Job, Names, Obligation, Private, canonical, milliseconds, public_name, shown_ms
 
 VIEWS: tuple[str, ...] = ("recurring", "delivery")
@@ -72,9 +72,10 @@ class Bill(NamedTuple):
 def job_label(attempt: Attempt, job: Job, names: Names) -> str:
     """The public obligation(s) a job answers, else its opaque position: raw job names never reach a report."""
     scopes = {attempt.scope} if attempt.scope in job.scopes else job.scopes
+    event = event_of(attempt, job)
     known = {ob.label for scope in scopes for name in job.names for ob in names.get(canonical([scope, name[1:]]), ())
-             if matches(ob.identity, name) and (not attempt.trigger or ob.trigger in (None, attempt.trigger))}
-    return "+".join(sorted(known)) or f"job#{attempt.jobs.index(job) + 1}"
+             if matches(ob.identity, name) and (not event or ob.trigger in (None, event))}
+    return "+".join(sorted(known)) or f"job#{sorted((*attempt.jobs, *attempt.asides), key=lambda known: known.reused).index(job) + 1}"
 
 
 def _inside(job: Job, span: Optional[Interval], runner: Optional[str]) -> bool:
@@ -105,9 +106,12 @@ Listing = tuple[Attempt, Job]
 
 
 def _made_for(owner: Attempt, views: Iterable[Job]) -> Optional[str]:
-    """The scope of one physical job: its attempt's where a record says so, else its own. Local work linked from another
-    scope stays local."""
-    scopes = {scope for job in views for scope in job.scopes}
+    """The scope of one physical job: its attempt's where a record says so, else its own, ``None`` when that is open. Local
+    work linked from another scope stays local."""
+    listed = list(views)
+    scopes = {scope for job in listed for scope in job.scopes}
+    if not scopes and any(UNSCOPED in job.context for job in listed):
+        return None  # it says that its scope is not known, so its owner's is not it
     return owner.scope if not scopes or owner.scope in scopes else "handoff" if "handoff" in scopes else min(scopes)
 
 
@@ -115,27 +119,26 @@ def observed_scopes(attempts: Sequence[Attempt]) -> frozenset[str]:
     """Every scope whose work ``attempts`` show: that of each physical job once, and what each attempt says of itself."""
     views: dict[str, list[Listing]] = {}
     for attempt in attempts:
-        for job in (*attempt.jobs, *attempt.asides):
+        for job in attempt.answerable:
             views.setdefault(job.execution, []).append((attempt, job))
     found = {_made_for(rows[0][0], [job for _, job in rows]) for rows in views.values()}
     found |= {"handoff" if "handoff" in a.claimed else scope for a in attempts for scope in a.claimed}
     return frozenset(scope for scope in found if scope is not None)
 
 
-def _work(rows: Sequence[Listing], owners: Mapping[str, Attempt], names: Names) -> Work:
-    """One physical job as the attempts that earn credit show it, else as the first one that lists it does: the others
-    can dispute its time but never supply it."""
+def _work(rows: Sequence[Listing], owners: Mapping[str, Attempt], names: Names, teller: Listing) -> Work:
+    """One physical job as the attempt that ran it shows it. When that one was not supplied, the attempts that earn credit
+    do, else the first one that lists it: the others can dispute its time but never supply it."""
     ranked = sorted(rows, key=lambda row: (not row[0].credited, row[1].reused, attempt_order(row[0])))
     lead, job = ranked[0]
     peers = [j for a, j in ranked if (a.credited if lead.credited else a is lead)]
     owner = owners.get(job.ran_by, lead)
-    teller, shown = next(((a, j) for a, j in rows if a is owner), (lead, job))  # the round that ran it may not list it
     spans = {j.span for j in peers if j.span is not None}
     sound = len(spans) == 1 and lead.attributed and all(j.allocated and not (j.bad_time or j.unconfirmed) for j in peers)
     parents = {j.parent for j in peers if j.parent is not None}
-    free = all(j.span is None and not j.bad_time and j.status in _FREE for j in peers)
+    free = all(j.span is None and not j.bad_time and not j.executed and j.status in _FREE for j in peers)
     session = canonical(["session", owner.order]) if owner.runner is not None and job.ran_by and _held(owner, job) else None
-    return Work(job.execution, owner, _made_for(owner, [j for _, j in rows]), job, job.place, job.number, job_label(teller, shown, names), next((j.runner for j in peers if j.runner), None),
+    return Work(job.execution, owner, _made_for(owner, [j for _, j in rows]), job, job.place, job.number, job_label(*(next(((a, j) for a, j in rows if a is owner and j in (*a.jobs, *a.asides)), teller)), names), next((j.runner for j in peers if j.runner), None),
                 next(iter(spans)) if sound else None, frozenset(s for j in peers if j.span is not None for s in j.scopes),
                 next(iter(sorted(parents)), None), session, free)
 
@@ -160,15 +163,16 @@ def allocate(attempts: Sequence[Attempt], names: Names) -> Allocation:
     """Every allocation of this Change's attempts, each once, whatever lists it. Work another Change ran is not here."""
     owners = {a.order: a for a in attempts}
     listings: dict[str, list[Listing]] = {}
+    tellers = {job.execution: (a, job) for a in reversed(attempts) if not a.foreign for job in (*reversed(a.asides), *reversed(a.jobs))}
     for attempt in attempts:
-        for job in () if attempt.foreign else (*attempt.jobs, *attempt.asides):
+        for job in () if attempt.foreign else attempt.answerable:
             if job.ran_by not in owners or not owners[job.ran_by].foreign:
                 listings.setdefault(job.execution, []).append((attempt, job))
-    works = _apart({key: _work(rows, owners, names) for key, rows in listings.items()}, listings)
+    works = _apart({key: _work(rows, owners, names, tellers[key]) for key, rows in listings.items()}, listings)
     loose = frozenset(key for key, work in works.items() if work.parent is not None and _cover_of(work, works, works.keys()) is None)
     works.update({work.key: work for work in map(_session, (a for a in attempts if not a.foreign)) if work is not None})
     unknown = frozenset(a.order for a in attempts if a.runner is None and (
-        a.partial or "allocation_unresolved" in a.notes or not a.shown))
+        a.partial or "allocation_unresolved" in a.notes or not a.own))
     return Allocation(works, unknown, loose)
 
 
@@ -238,14 +242,14 @@ def _comparable(points: Iterable[Instant], utc: bool) -> list[Instant]:
 def _final(attempt: Attempt) -> tuple[Optional[float], Optional[bool]]:
     """The attempt's final result: its own completion, else its last job end when every job it ran has one. A job that
     only unverified records state gives no end, but nothing any record states, disputed or not, may be later."""
-    ran = attempt.own or attempt.jobs
+    ran = attempt.own
     ends = [job.end for job in ran if job.end.ms is not None and not job.unconfirmed]
     known = not attempt.partial and all(job.end.ms is not None or (job.status in _FREE and not job.end.bad) for job in ran)
     stated = attempt.completed.ms is not None
     if attempt.completed.bad or not (stated or ends and known):
         return None, None
     final = attempt.completed if stated else max(ends)
-    points = [point for holder in (attempt.bounds, *((job.starts, job.ends) for job in attempt.shown)) for some in holder for point in some]
+    points = [point for holder in (attempt.bounds, *((job.starts, job.ends) for job in ran)) for some in holder for point in some]
     late = any(p.utc != final.utc or (p.ms or 0) > (final.ms or 0) for p in _comparable(points, final.utc))
     return (None, None) if late else (final.ms, final.utc)
 
@@ -259,22 +263,15 @@ def _before(starts: Iterable[Instant], ends: Iterable[Instant], trigger: Instant
     return any((p.ms or 0) < moment for p in (*begun, *over)) or not begun and any(p.ms == moment for p in over)
 
 
-def _unexplained(attempt: Attempt, job: Job) -> bool:
-    """Work before the trigger, unless this run is shown to have carried the whole job over from an earlier attempt."""
-    trigger = attempt.triggered
-    whole = all(end.utc == trigger.utc and (end.ms or 0) <= (trigger.ms or 0) for end in job.ends)
-    return _before(job.starts, job.ends, trigger) and not (job.reused and whole)
-
-
 def window(attempt: Attempt) -> Optional[_Window]:
     """From trigger to final result on the attempt's one timeline, or ``None``."""
     end, utc = _final(attempt)
     start = attempt.triggered
     if start.ms is None or end is None or utc is None or start.utc != utc or start.ms > end:
         return None
-    if _before(*attempt.bounds, start) or any(_unexplained(attempt, job) for job in attempt.shown):
+    if _before(*attempt.bounds, start) or any(_before(job.starts, job.ends, start) for job in attempt.own):
         return None
-    if start.ms == end and not attempt.bounds[0] and not any(job.starts for job in attempt.shown):
+    if start.ms == end and not attempt.bounds[0] and not any(job.starts for job in attempt.own):
         return None  # no work is known to have begun, so nothing shows that it took no time
     return _Window(start.ms, end, utc)
 
@@ -432,11 +429,19 @@ def _separable(session: str, chosen: frozenset[str], allocation: Allocation) -> 
     return _covered([_Window(*work.span) for work in jobs.values() if work.span is not None]) == held.end - held.start
 
 
+def _work_name(work: Work) -> str:
+    """What a rerun of ``work`` replaces: the same job, shard and target of the same run. One run has one workflow and one
+    event, whether each attempt repeats them or not; an independent job has its own."""
+    run, job = work.owner.source.run, work.job
+    part = [run[0]] if run is not None else [None, work.owner.order]
+    return canonical([part, None if job is None else [job.identity[1:], [job.identity[0], event_of(work.owner, job)] if job.apart else None]])
+
+
 def _rest_of_plan(core: Sequence[Work], works: Sequence[Work]) -> frozenset[str]:
-    """What else the same run held a runner for: the last execution of each job that is not owed, and its session."""
-    owed = {work.job.identity[1:] for work in core if work.job is not None}
-    latest: dict[Any, int] = {}
-    others = [(work, work.job and work.job.identity[1:]) for work in works if not work.free]
+    """What else the same runs held a runner for: the last execution of each job that is not owed, and its session."""
+    owed = {_work_name(work) for work in core}
+    latest: dict[str, int] = {}
+    others = [(work, _work_name(work)) for work in works if not work.free]
     for work, name in others:
         latest[name] = max(latest.get(name, 0), work.place)
     return frozenset(work.key for work, name in others if name not in owed and work.place == latest[name])

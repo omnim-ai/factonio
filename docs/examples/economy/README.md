@@ -46,10 +46,10 @@ Where results come from:
   the obligation's `job`, and `shard` to its `shard`. A run has one `workflow`, `trigger` and `scope`: records of it that
   disagree prove nothing. A rerun may list the jobs it kept from an earlier attempt of the run: they count and cost once,
   in the round that ran them, and earn credit only if that attempt does. Listing an old pass again never replaces newer
-  work, and a listing from another context fills in nothing. A job that only a later attempt lists still belongs to the
+  work, says nothing of the retry that lists it, and a listing from another context fills in nothing. A job that only a later attempt lists still belongs to the
   round its `run_attempt` names, with or without a `run_id`: without that round, its context or its workflow, it earns no
   credit, and what that round left open stays open. Without a `run_attempt`, a job that began before the attempt that
-  lists it belongs to the earlier round its times fit.
+  lists it belongs to the earlier round its times fit. One whose times cannot belong to the round it names proves nothing.
 - **JUnit XML.** Put the literal XML text in the job's `junit_xml`. Cases match on `classname` and `name`, one by one.
   A `status` or `result` attribute that says a case failed or did not run counts. A case with parameters is shown as
   `case#1`, because a parameter may hold private data. Only a `testcase` directly in a `testsuite` is a result, and one
@@ -57,8 +57,10 @@ Where results come from:
   `failures`, `errors`, `skipped` or `disabled` totals say more than its rows show.
 - **Mechanical Verification receipts.** Put the receipt in the attempt's `receipt`. It is always `handoff` evidence, and
   its own Repository, Change, base and result count: for a `change` that is a branch name, a `local` receipt must name
-  that `branch`. Jobs beside it keep their own scope, runner and head, and are charged and compared as such. Hook durations explain time without measuring a runner. If one runner held
-  the whole session, give the attempt a `runner_id` with `start_ms` and `end_ms`.
+  that `branch`. Jobs beside it keep their own scope, event, workflow, runner and head, and are judged, charged and
+  compared as such; one whose `scope` is `null` or not known is never taken for local work. Hook durations explain time
+  without measuring a runner. If one runner held the whole session, give the attempt a `runner_id` with `start_ms` and
+  `end_ms`.
 - **Commands.** Give a job an `exit_code`, with times if you have them.
 
 `coverage` says whether local and CI work is `complete`, `none` or `partial` in the evidence. Missing or unstated work
@@ -79,7 +81,8 @@ crossing it changes nothing else.
   (`<id>:added2` if that id is taken). A prior exclusion covers it only for the same job, stage and trigger.
   The same job at a new stage stays `unknown` there: no record says which stage a run was for. For the same reason one
   job cannot pass two obligations of different stages.
-- A retry that started or ended without job results leaves its checks `unknown`, unless it was cancelled.
+- A retry that started or ended without job results of its own leaves its checks `unknown`, unless it was cancelled. Jobs
+  it only names or lists again are no such results.
 - `history` counts the attempts supplied; `retries` also counts those the numbering shows are missing. Without the first
   one, `first_outcome` is `unknown`. `retry_delay_ms` runs from the end of one round to the first trigger of the next.
 - `recurring` is the last clean run of the whole owed plan, measured on the very jobs `protection` rests on. `delivery` is
