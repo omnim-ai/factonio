@@ -343,16 +343,16 @@ def _blocked_unit_targets(rows: list[Any]) -> dict[str, list[tuple[Any, str]]]:
 
 
 def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict[Any, int]:
-    """Unified Unit retries (``task_runs`` + repeat Build cards) per blocked Unit-stamped Build card, read-only.
+    """Unified Unit retries (`summarize_unit_retries`) per blocked Unit-stamped Build card, read-only.
 
-    A workstream whose cards cannot be read contributes nothing (``consecutive_failures`` still applies).
+    A Unit whose cards or Retry count cannot be read contributes nothing (``consecutive_failures`` still applies).
     """
     out: dict[Any, int] = {}
     for workstream, targets in _blocked_unit_targets(rows).items():
         status, tasks, runs = query_workstream_cards(db_path, workstream=workstream, assignee=assignee)
         by_unit = summarize_unit_retries(tasks, runs)["by_unit"] if status == "ok" else {}
         for task_id, unit in targets:
-            if unit in by_unit:
+            if unit in by_unit and by_unit[unit]["executions"] is not None:
                 out[task_id] = by_unit[unit]["retries"]
     return out
 

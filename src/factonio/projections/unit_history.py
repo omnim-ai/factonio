@@ -242,12 +242,13 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
 def retry_used(plan: Sequence[RoundPlan], runs: Mapping[str, Sequence[Run]],
                budgets: Mapping[str, Mapping[str, Any]]) -> int:
     """Build retries the Unit consumed: the stamped `summarize_unit_retries` entry (archived executions included) of
-    its newest Build counted in one, else the implicit Unit of its own Builds; ``0`` without a Build."""
+    its newest Build counted in one, else the implicit Unit of its own rounds' Cards; ``0`` without a Build."""
     builds = [rnd.build for rnd in plan if rnd.build is not None]
     entry = next((budgets[i] for i in (str(b.get("id")) for b in reversed(builds)) if i in budgets), None)
     if entry is None and builds:
         ids = {str(b.get("id")) for b in builds}
-        entry = next((e for e in summarize_unit_retries(builds, runs, implicit_unit=True)["by_unit"].values()
+        cards = [c for rnd in plan for c in rnd.cards]
+        entry = next((e for e in summarize_unit_retries(cards, runs, implicit_unit=True)["by_unit"].values()
                       if ids & {str(i) for i in e["card_ids"]}), None)
     return int(entry["retries"]) if entry is not None else 0
 

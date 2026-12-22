@@ -17,6 +17,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import reject_build
 from tests.test_watchdog_metrics_api import (
     _api,
     _kanban_conn,
@@ -132,7 +133,10 @@ class TestCardFacts(unittest.TestCase):
         by_kind: dict[str, list[Fact]] = {}
         for f in facts:
             by_kind.setdefault(f.kind, []).append(f)
-        self.assertEqual(sorted(by_kind["unit"]), [Fact("unit", 10_000, "ws-a", 3.0), Fact("unit", 50_000, "ws-b", 3.0)])
+        self.assertEqual(sorted(by_kind["unit"]), [Fact("unit", 10_000, "ws-a", 1.0), Fact("unit", 50_000, "ws-b", 1.0)])
+        rejected = [{"decision": "mechanical_verify", "card_id": "b1", "evidence": {"status": "fail"}}]
+        with mock.patch("factonio.verification.panel.query_decisions_by_name_safe", return_value=rejected):
+            self.assertIn(Fact("unit", 10_000, "ws-a", 2.0), insights.card_facts(tasks, runs))
         self.assertEqual(by_kind["escape"], [Fact("escape", 70_000, "ws-a", 1.0)])
         # Earliest *live* card: ws-a's archived Define card does not start it; ws-c has no live card.
         self.assertEqual(sorted(by_kind["started"]), [Fact("started", 10_000, "ws-a", 1.0),
@@ -167,7 +171,7 @@ class TestCardFacts(unittest.TestCase):
         run = {"started_at": 600.0, "ended_at": 630.0, "outcome": "completed", "metadata": "{}"}
         units = sorted(f for f in insights.card_facts(tasks, {"ran": [run], "ran-c": [run], "ran-b": [run]})
                        if f.kind == "unit")
-        self.assertEqual(units, [Fact("unit", 300_000, "ws-b", 2.0), Fact("unit", 500_000, "ws-a", 1.0)])
+        self.assertEqual(units, [Fact("unit", 300_000, "ws-b", 1.0), Fact("unit", 500_000, "ws-a", 1.0)])
 
     def test_bad_timestamps_never_date_a_fact(self):
         for bad in (None, True, "5", float("nan"), float("inf")):
@@ -459,10 +463,12 @@ class TestInsightsRoute(unittest.TestCase):
             _write_registry(home, {"acme-api": {"repo": "acme/api"}, "acme-web": {"repo": "acme/web"},
                                    "acme-none": {"repo": "acme/none"}}, None)
             _seed_unit_cards(home / "kanban.db", [
-                {"id": "a1", "workstream": "ws-one", "runs": [{"repo": "acme/api", "pr_number": 1}] * 2},
+                {"id": "a1", "workstream": "ws-one", "unit": "u", "runs": [{"repo": "acme/api", "pr_number": 1}] * 2},
+                {"id": "a2", "workstream": "ws-one", "unit": "u", "runs": [{"repo": "acme/api", "pr_number": 1}]},
                 {"id": "w1", "workstream": "ws-two", "runs": [{"repo": "acme/web", "pr_number": 2}]},
                 {"id": "p1", "workstream": "acme-web-prefixed", "runs": [{}]},
             ], now)
+            reject_build("a1", workstream="ws-one")
             api = self._get("?repo=acme-api&range=all").json()
             web = self._get("?repo=acme-web&range=all").json()
             none = self._get("?repo=acme-none&range=all").json()

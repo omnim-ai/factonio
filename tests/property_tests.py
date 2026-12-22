@@ -1389,7 +1389,7 @@ def _retry_inputs(cards: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], di
     tasks = [{"id": f"c{i}", "phase": c["phase"], "status": c["status"], "workstream": c["workstream"],
               "body": f"- Unit: `{c['unit']}`" if c["unit"] else "",
               "pr": {"repo": "a/b", "number": c["pr"]} if c["pr"] else None} for i, c in enumerate(cards)]
-    return tasks, {f"c{i}": [{}] * c["runs"] for i, c in enumerate(cards)}
+    return tasks, {f"c{i}": [{"outcome": "changes_requested"}] * c["runs"] for i, c in enumerate(cards)}
 
 
 class TestGlossaryUnitRetryProperties(unittest.TestCase):
@@ -1439,9 +1439,11 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         valid = limit if type(limit) is int and limit >= 1 else None
         self.assertEqual(out["max_retries"], valid)
         for entry in out["by_unit"].values():
-            self.assertEqual(entry["retries"], max(0, entry["executions"] - 1))
-            self.assertGreaterEqual(entry["executions"], entry["card_count"])
-            self.assertGreaterEqual(entry["executions"], entry["run_count"])
+            self.assertEqual(entry["retries"], entry["executions"] - 1)
+            self.assertLess(entry["retries"], entry["card_count"])
+            quiet = verification.summarize_unit_retries(tasks, {k: r[:1] for k, r in runs.items()}, max_retries=limit)
+            self.assertEqual({**entry, "run_count": 0}, {**next(
+                e for e in quiet["by_unit"].values() if e["card_ids"] == entry["card_ids"]), "run_count": 0})
             allowed, _ = verification.check_unit_retry_budget(entry, limit)
             self.assertEqual(allowed, valid is not None and entry["executions"] <= valid)
             if valid is not None:

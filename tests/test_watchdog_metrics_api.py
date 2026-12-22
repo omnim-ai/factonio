@@ -32,6 +32,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
+from tests._repo_fixtures import reject_build
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -275,7 +276,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             self.assertEqual(m["totals"]["workstreams"], 3)
             self.assertEqual(m["verification"]["code"]["pass"], 1)
             self.assertEqual(m["verification"]["behavior"]["pass"], 1)
-            self.assertEqual(m["rework"]["cards_with_rework"], 1)
+            self.assertEqual((m["rework"]["cards_with_rework"], m["rework"]["avg_runs_per_build_card"]), (0, 1.5))
             self.assertEqual(m["escapes"]["count"], 1)
             self.assertEqual(m["phases"]["define"]["median_seconds"], 120.0)
 
@@ -3012,11 +3013,11 @@ class TestThreadCardUnitFields(unittest.TestCase):
     def test_cards_api_surfaces_unit_and_workstream_units(self):
         now = time.time()
         with isolated_hermes_home(stores=True) as home:
-            _seed_unit_cards(home / "kanban.db", [{"id": "t_a", "unit": "u1", "runs": [{}, {}]}], now)
+            _seed_unit_cards(home / "kanban.db", [{"id": "t_0", "unit": "u1"}, {"id": "t_a", "unit": "u1", "runs": [{}, {}]}], now)
+            reject_build("t_0")
             client = _api()
             body = client.get("/api/plugins/factonio/cards?workstream=ws-u").json()
-            self.assertEqual(body["cards"][0]["unit"], "u1")
-            self.assertEqual(body["cards"][0]["retries"], 1)
+            self.assertEqual((body["cards"][0]["unit"], body["cards"][0]["retries"]), ("u1", 1))
             ws = body["workstreams"]["ws-u"]
             self.assertEqual(ws["units"]["u1"]["retries"], 1)
             self.assertEqual((ws["closed"], ws["closed_reason"]), (False, None))
@@ -3045,12 +3046,13 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 {"id": "t_4", "unit": "billing", "status": "running", "runs": [_pr_meta(8)]},
                 {"id": "t_5", "body": "legacy\n", "runs": [_pr_meta(9)]},
             ], now)
+            reject_build("t_1")
             ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
             self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws), (2, False))
             self.assertEqual(set(ws["units"]), {"auth", "billing"})
             self.assertEqual(ws["units"]["auth"], {
-                "card_ids": ["t_1", "t_2"], "card_count": 2, "run_count": 3, "executions": 3, "retries": 2,
-                "max_retries": 2, "retries_remaining": 0, "budget_exhausted": True,
+                "card_ids": ["t_1", "t_2"], "card_count": 2, "run_count": 3, "executions": 2, "retries": 1,
+                "max_retries": 2, "retries_remaining": 1, "budget_exhausted": False,
             })
             self.assertEqual(
                 {k: ws["units"]["billing"][k] for k in ("retries", "retries_remaining", "budget_exhausted")},
@@ -3144,6 +3146,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 {"id": "t_2", "workstream": "ws-retry", "unit": "auth", "runs": [_pr_meta(10)]},
                 {"id": "t_3", "workstream": "ws-retry", "status": "blocked", "body": _unit_body("auth", stamp)},
             ], now)
+            reject_build("t_1", "t_2", workstream="ws-retry")
             client = _api()
             for limit in (1, 100):
                 with self.subTest(limit=limit):
@@ -3153,7 +3156,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                     ws = body["workstreams"]["ws-retry"]
                     self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws), (2, False))
                     auth = ws["units"]["auth"]
-                    self.assertEqual((auth["executions"], auth["retries"]), (4, 3))
+                    self.assertEqual((auth["executions"], auth["retries"]), (3, 2))
                     self.assertEqual((auth["max_retries"], auth["retries_remaining"], auth["budget_exhausted"]),
                                      (2, 0, True))
 
@@ -3316,16 +3319,12 @@ class TestReworkUnits(unittest.TestCase):
                 {"id": "t_l2", "body": "legacy\n"},  # never ran: not a Unit
                 {"id": "t_s1", "unit": "solo", "status": "todo"},  # stamped but never ran: not counted
             ], now)
+            reject_build("t_a1")
             rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
             self.assertEqual(rework, {
-                "avg_runs_per_build_card": round(5 / 4, 2),
-                "cards_with_rework": 1,
-                "first_pass_rate": round(2 / 3, 3),
-                "units_total": 3,
-                "units_with_retries": 1,
-                "total_retries": 2,
-                "avg_retries_per_unit": round(2 / 3, 2),
-                "avg_executions_per_unit": round(5 / 3, 2),
+                "avg_runs_per_build_card": round(5 / 4, 2), "cards_with_rework": 1, "first_pass_rate": round(2 / 3, 3),
+                "units_total": 3, "units_with_retries": 1, "total_retries": 1,
+                "avg_retries_per_unit": round(1 / 3, 2), "avg_executions_per_unit": round(4 / 3, 2),
             })
 
     def test_legacy_only_board_matches_per_card_counts(self):
@@ -3341,8 +3340,8 @@ class TestReworkUnits(unittest.TestCase):
             ], now)
             rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
             self.assertEqual((rework["avg_runs_per_build_card"], rework["cards_with_rework"],
-                              rework["first_pass_rate"]), (1.5, 1, 0.5))
-            self.assertEqual((rework["units_total"], rework["total_retries"]), (2, 1))
+                              rework["first_pass_rate"]), (1.5, 0, 1.0))
+            self.assertEqual((rework["units_total"], rework["total_retries"]), (2, 0))
 
     def test_queued_repeat_build_cards_count_as_one_unit_with_a_retry(self):
         from factonio import metrics
@@ -3362,6 +3361,7 @@ class TestReworkUnits(unittest.TestCase):
             with self.subTest(cards=[c["id"] for c in cards]), isolated_hermes_home(stores=True) as home:
                 db = home / "kanban.db"
                 _seed_unit_cards(db, cards, now)
+                reject_build(cards[0]["id"])
                 rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
                 self.assertEqual({k: rework[k] for k in expected}, expected)
                 units = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]["units"]

@@ -418,6 +418,15 @@ def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
         assert kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata), task_id
 
 
+def reject_build(*card_ids: str, workstream: str = "ws-u", repo_slug: str = "acme-api", unit: Optional[str] = None) -> None:
+    """One failed Mechanical Verification receipt per Build Card: the next Build of its Unit is a Retry."""
+    from factonio import trail
+
+    for card_id in card_ids:
+        trail.log_decision("mechanical_verify", workstream=workstream, repo_slug=repo_slug, phase="verify", card_id=card_id,
+                           evidence={"status": "fail", "public_errors": ["ruff failed"], "unit": unit}, result="fail")
+
+
 def known_workstream(workstream: str) -> None:
     """Give ``workstream`` the Trail entry its start records before its first Card: Cards of a Workstream without one
     leave its pause state unknown, so publish, land and restack refuse it."""

@@ -32,7 +32,6 @@ from ..verification.panel import (
     parse_panel_tag,
     parse_unit_slug,
     summarize_unit_retries,
-    task_budgeted_runs,
     valid_mechanical_checks_receipt,
 )
 from ..foundation.vocabulary import (
@@ -481,15 +480,14 @@ def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dic
 
 def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[int]:
     """Budgeted executions per Build Unit (`summarize_unit_retries`): a stamped ``(workstream, unit)`` group that ran
-    or holds repeat cards (every counted card in it), else one Unit per unstamped Build card that ran (unstarted
-    singletons never count)."""
+    or holds repeat cards (every counted card in it), else one Unit of one execution per unstamped Build card that ran
+    (unstarted singletons never count). A Unit whose Retry count is unknown is left out, never averaged as zero."""
     stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
     groups = summarize_unit_retries(stamped, runs_by_task)["by_unit"].values()
-    executions = [e["executions"] for e in groups if e["run_count"] > 0 or e["card_count"] > 1]
+    executions = [e["executions"] for e in groups
+                  if e["executions"] is not None and (e["run_count"] > 0 or e["card_count"] > 1)]
     stamped_ids = {t["id"] for t in stamped}
-    executions += [task_budgeted_runs(runs_by_task, t["id"]) for t in impl_tasks
-                   if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
-    return executions
+    return executions + [1 for t in impl_tasks if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
 
 
 def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]:

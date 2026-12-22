@@ -25,8 +25,8 @@ _RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_s
 
 
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
-    """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded and only the
-    budget evidence `run_spends_retry` reads: the error of a crashed or reclaimed run, a crashed run's metadata) and
+    """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded, the
+    error of a crashed or reclaimed run and a crashed run's metadata) and
     its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
     error = "CASE WHEN r.outcome IN ('crashed', 'reclaimed') THEN r.error END" \
         if "error" in table_columns(conn, "task_runs") else "NULL"
@@ -76,7 +76,7 @@ def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Op
 
 def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> dict[str, int]:
     """Each workstream's upper bound on the Build executions `guard_retry_limit` budgets: every worker Build Card
-    (archived too) counts its raw run count, at least one (a Card without a run reserves one, `task_budgeted_runs`)."""
+    (archived too) counts its raw run count, at least one (a Unit never spends more than one per Build Card)."""
     col, out = KANBAN_WORKSTREAM_COLUMN, dict[str, int]()
     for row in chunked_in_query(
             conn, f"SELECT t.{col}, t.title, t.skills, COUNT(r.id) FROM tasks t LEFT JOIN task_runs r ON "

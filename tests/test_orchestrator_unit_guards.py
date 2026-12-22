@@ -23,6 +23,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 # AI Verification-focused: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
+from tests._repo_fixtures import reject_build
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -84,6 +85,10 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
                     "VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
                     (card_id, 100 + i, 101 + i, json.dumps(meta)),
                 )
+
+
+def _reject(card_id: str) -> None:
+    reject_build(card_id, workstream=WS, repo_slug=REPO, unit="api-guards")
 
 
 def _merged(number: int, workstream: str = WS) -> None:
@@ -265,6 +270,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=1)
             first = spawn_build_card(REPO, WS, "A", "Do A", unit="api-guards")
+            _reject(first["task_id"])
             retry = spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
             with mock.patch("factonio.repos.seed_stacked_branch") as seed:
                 with self.assertRaisesRegex(ValueError, r"1 of 1 retries used.*retries used: 1, max_retries: 1"):
@@ -299,27 +305,41 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             _register(home, max_retries=1)
             _seed([("t_x", "[implement] A", WS, "cancelled", None),
                    ("t_y", "[implement] A", WS, "blocked", {"outcome": "blocked"})], body=UNIT_STAMP)
+            for card_id in ("t_x", "t_y"):
+                _reject(card_id)
             spawn_build_card(REPO, WS, "A retry", "Retry A", unit="api-guards")
             with self.assertRaisesRegex(ValueError, "Retry budget exhausted"):
                 spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
 
-    def test_known_interruptions_spend_no_retry_but_unknown_crashes_do(self):
+    def test_round_charge_runs_spend_no_retry_and_a_rejected_build_spends_one(self):
         from factonio.orchestrator import spawn_build_card
-        from tests.test_glossary_read_compat import EXEMPT_RUNS, insert_task_runs
+        from tests.test_glossary_read_compat import BUILD_RUNS, insert_task_runs
 
+        twelve = [{"outcome": o} for o in ["review_requested"] * 4 + ["blocked"] * 3 + ["crashed"] * 4 + ["completed"]]
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
-            _seed([("t_a", "[implement] A", WS, "done", {}), ("t_b", "[implement] A", WS, "blocked", None)],
-                  body=UNIT_STAMP)
-            insert_task_runs(_board(), "t_b", EXEMPT_RUNS)
-            retry = spawn_build_card(REPO, WS, "A retry", "Retry A", unit="api-guards")
-            self.assertNotIn("retry_decision_id",
-                             {r["card_id"]: r["evidence"] for r in _rows("spawn_build")}[retry["task_id"]])
-            insert_task_runs(_board(), retry["task_id"], [{"outcome": "crashed", "error": "pid 9 exited with code 1"},
-                                                          EXEMPT_RUNS[2]])
+            _seed([("t_a", "[implement] A", WS, "done", None)], body=UNIT_STAMP)
+            insert_task_runs(_board(), "t_a", twelve)
+            second = spawn_build_card(REPO, WS, "A next", "Continue A", unit="api-guards")["task_id"]  # none rejected
+            insert_task_runs(_board(), second, BUILD_RUNS)
+            _reject(second)
+            retry = spawn_build_card(REPO, WS, "A retry", "Retry A", unit="api-guards")["task_id"]
+            self.assertNotIn("retry_decision_id", {r["card_id"]: r["evidence"] for r in _rows("spawn_build")}[retry])
             with self.assertRaisesRegex(ValueError, r"Retry budget exhausted: 1 of 1 retries used"):
                 spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
-            self.assertEqual(len(_tasks()), 3)
+            self.assertEqual(set(_tasks()), {"t_a", second, retry})
+
+    def test_round_charge_unknown_count_refuses_the_build(self):
+        from factonio.orchestrator import spawn_build_card
+        from factonio.verification import panel
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=5)
+            _seed([(i, "[implement] A", WS, "done", None) for i in ("t_a", "t_b")], body=UNIT_STAMP)
+            with mock.patch.object(panel, "query_decisions_by_name_safe", return_value=None), \
+                    self.assertRaisesRegex(ValueError, "Retry count unknown"):
+                spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
+            self.assertEqual((set(_tasks()), _rows("spawn_assessment")), ({"t_a", "t_b"}, []))
 
     def test_closed_workstream_refused_unless_overridden(self):
         from factonio.config.config import get_root_hermes_home_path
@@ -560,6 +580,7 @@ class TestUnitStampConflicts(unittest.TestCase):
                                  body="- Unit: `auth`\nDo A", unit="auth")
                 self.assertIs(out.get("ok"), True, out)
                 ids.append(out["task_id"])
+                _reject(out["task_id"])
             self.assertEqual({parse_unit_slug(_tasks()[t]["body"]) for t in ids}, {"auth"})
             for body in ("Do A", "- Unit: `other`\n"):
                 out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A4", body=body,
@@ -613,6 +634,7 @@ class TestSpawnSerialization(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=1)
             initial = orchestrator.spawn_build_card(REPO, WS, "A", "Do A", unit="api-guards")
+            _reject(initial["task_id"])
             barrier = threading.Barrier(2, timeout=10)
             real_get_repo, real_snapshot = orchestrator.get_repo, orchestrator._closure_snapshot
 
@@ -671,7 +693,7 @@ class TestSpawnSerialization(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=1)
-            spawn_build_card(REPO, WS, "A", "Do A", unit="api-guards")
+            _reject(spawn_build_card(REPO, WS, "A", "Do A", unit="api-guards")["task_id"])
             retry = spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards", idempotency_key="k1")
             with mock.patch("factonio.repos.seed_stacked_branch") as seed:
                 replay = spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards",

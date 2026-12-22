@@ -270,8 +270,8 @@ def _stamped(builds: Sequence[Mapping[str, Any]], decision_id: str) -> int:
 
 def _fresh_budget(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], max_retries: Optional[int],
                   decision_id: str) -> tuple[bool, str]:
-    """The existing Retry accounting over only the Builds stamped with ``decision_id``: dispatcher re-runs spend it,
-    proven interruptions do not."""
+    """The existing Retry accounting over only the Builds stamped with ``decision_id``: the first is free, each later
+    one after a rejected Build spends it."""
     if type(max_retries) is not int or max_retries <= 0:
         return False, f"max_retries {max_retries!r} is not a positive integer"
     stamped = [b for b in builds if parse_retry_decision_stamp(b.get("body")) == decision_id]

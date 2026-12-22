@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Mapping, Optional
+from typing import Any, Collection, Mapping, Optional, Sequence
 
 
 # A Change target keeps its complete repository path (`owner/repo` or a GitLab `group/subgroup/.../repo`); a
@@ -107,61 +107,36 @@ def task_run_count(runs_by_task: Mapping[Any, Any], task_id: Any) -> int:
     return len(runs) if isinstance(runs, (list, tuple)) else 0
 
 
-# Positive cause evidence Hermes's dispatcher writes for a run it ended without the work failing: an operator
-# reclaim (`reclaim_task`, also on a model switch) and a terminal provider refusal (exit 78; the canonical error is
-# the fallback for a run whose metadata predates `exit_kind`). A quota wall is the dispatcher-only `rate_limited`
-# outcome. Anything else, including stale-lock reclaims, worker metadata and stray quota text, counts.
-_MANUAL_RECLAIM_ERROR_RE = re.compile(r"manual_reclaim(?:: | lock=)")
-_TERMINAL_PROVIDER_EXIT_CODE = 78
-_TERMINAL_PROVIDER_ERROR_RE = re.compile(r"pid [0-9]+ exited on a terminal provider error \(exit 78\): ")
-_TERMINAL_PROVIDER_KEYS = ("exit_kind", "exit_code", "terminal_provider")
+def rejected_builds(cards: Sequence[Mapping[str, Any]], build_ids: Collection[str]) -> set[Optional[str]]:
+    """The Builds that ``cards`` (Builds and rejecting Verify Cards, oldest first) reject: each Verify Card's parent
+    Build, else the newest Build before it (``None``: it precedes every Build)."""
+    out: set[Optional[str]] = set()
+    newest: Optional[str] = None
+    for card in cards:
+        if str(card["id"]) in build_ids:
+            newest = str(card["id"])
+        else:
+            out.add(next((str(p) for p in card.get("parents") or () if str(p) in build_ids), newest))
+    return out
 
 
-def _terminal_provider_proven(run: Mapping[str, Any]) -> bool:
-    meta = parse_json_dict(run.get("metadata"))
-    if not any(key in meta for key in _TERMINAL_PROVIDER_KEYS):
-        error = run.get("error")
-        return isinstance(error, str) and _TERMINAL_PROVIDER_ERROR_RE.match(error) is not None
-    code = meta.get("exit_code")
-    return (meta.get("exit_kind") == "terminal_provider" and meta.get("terminal_provider") is True
-            and type(code) is int and code == _TERMINAL_PROVIDER_EXIT_CODE)
-
-
-def run_spends_retry(run: Any) -> bool:
-    """Does this run consume the Unit's Retry budget? Only a proven provider or operator interruption does not."""
-    if not isinstance(run, Mapping):
-        return True
-    outcome, error = run.get("outcome"), run.get("error")
-    if outcome == "rate_limited":
-        return False
-    if outcome == "reclaimed":
-        return not (isinstance(error, str) and _MANUAL_RECLAIM_ERROR_RE.match(error) is not None)
-    return not (outcome == "crashed" and _terminal_provider_proven(run))
-
-
-def task_budgeted_runs(runs_by_task: Mapping[Any, Any], task_id: Any) -> int:
-    """A Build card's budgeted executions: its runs that spend a Retry; a card with no runs yet reserves one."""
-    runs = runs_by_task.get(task_id)
-    if not isinstance(runs, (list, tuple)) or not runs:
-        return 1
-    return sum(1 for run in runs if run_spends_retry(run))
-
-
-def retry_entry(workstream: str, unit: Optional[str], card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int]) -> dict[str, Any]:
-    run_count = sum(task_run_count(runs, tid) for tid in card_ids)
-    executions = sum(task_budgeted_runs(runs, tid) for tid in card_ids)
-    retries = max(0, executions - 1)
+def retry_entry(workstream: str, unit: Optional[str], card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int],
+                charges: Optional[int]) -> dict[str, Any]:
+    """One Unit's Retry entry: its free first Build plus ``charges``. ``None`` (unknown) leaves the budget keys ``None``
+    and ``retries`` at its ceiling, every repeat Build, so no reader can show an unknown count as zero."""
+    known = limit if charges is not None else None
+    retries = len(card_ids) - 1 if charges is None else charges
     return {
         "workstream": workstream,
         "unit": unit,
         "card_ids": [str(tid) for tid in card_ids],
         "card_count": len(card_ids),
-        "run_count": run_count,
-        "executions": executions,
+        "run_count": sum(task_run_count(runs, tid) for tid in card_ids),
+        "executions": None if charges is None else charges + 1,
         "retries": retries,
         "max_retries": limit,
-        "retries_remaining": max(0, limit - retries) if limit is not None else None,
-        "budget_exhausted": retries >= limit if limit is not None else None,
+        "retries_remaining": max(0, known - retries) if known is not None else None,
+        "budget_exhausted": retries >= known if known is not None else None,
     }
 
 
@@ -181,11 +156,14 @@ def check_unit_retry_budget(existing_unit_entry: Optional[Mapping[str, Any]], ma
     """May another Build card be spawned for a Unit? ``(allowed, reason)``, fail closed.
 
     No prior entry (or zero executions) is the initial Build: allowed. Otherwise the new card is retry
-    number ``executions``; it needs a positive-int ``max_retries`` and ``executions <= max_retries``.
+    number ``executions``; it needs a positive-int ``max_retries`` and ``executions <= max_retries``. An unknown count
+    (``executions`` is ``None``) refuses.
     """
     if existing_unit_entry is None:
         return True, ""
-    executions = existing_unit_entry.get("executions") if isinstance(existing_unit_entry, Mapping) else None
+    executions = existing_unit_entry.get("executions", -1) if isinstance(existing_unit_entry, Mapping) else -1
+    if executions is None:
+        return False, "Retry count unknown: the Decision Trail evidence of the Unit's rejected Builds is unreadable."
     if type(executions) is not int or executions < 0:
         return False, "Unit retry summary is malformed (executions must be a non-negative integer)."
     if executions == 0:

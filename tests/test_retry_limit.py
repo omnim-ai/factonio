@@ -105,6 +105,12 @@ class TestStampsAndDecisions(unittest.TestCase):
         self.assertFalse(ra.valid_retry_decision({**decision(D1, "complete_fix"), "decision": "note"}, "u1"))
 
 
+def rejected(*build_ids: str) -> Any:
+    """Patch the Decision Trail the Retry count reads: one failed Mechanical Verification receipt per Build."""
+    rows = [{"decision": "mechanical_verify", "card_id": b, "evidence": {"status": "fail"}} for b in build_ids]
+    return mock.patch("factonio.verification.panel.query_decisions_by_name_safe", return_value=rows)
+
+
 class TestRetryAllowance(unittest.TestCase):
     def allowance(self, builds: list[dict[str, Any]], dec: Optional[dict[str, Any]], amended: bool = False,
                   budget: tuple[bool, str] = (False, "Retry budget exhausted"),
@@ -132,8 +138,9 @@ class TestRetryAllowance(unittest.TestCase):
                 waiting = self.allowance([build()], decision(D1, choice))
                 self.assertEqual((waiting["allowed"], waiting["awaiting"]), (False, "amendment"))
                 stamped = [build(D1, f"b{n}") for n in range(3)]
-                self.assertTrue(self.allowance(stamped[:2], decision(D1, choice), amended=True)["allowed"])
-                spent = self.allowance(stamped, decision(D1, choice), amended=True)
+                with rejected("b0", "b1", "b2"):
+                    self.assertTrue(self.allowance(stamped[:2], decision(D1, choice), amended=True)["allowed"])
+                    spent = self.allowance(stamped, decision(D1, choice), amended=True)
                 self.assertEqual((spent["allowed"], spent["limit"]), (False, True))
 
     def test_an_amended_approach_without_a_positive_limit_allows_nothing(self):
@@ -141,16 +148,23 @@ class TestRetryAllowance(unittest.TestCase):
         self.assertFalse(ra.retry_allowance([], None, gov, True, budget=(True, ""), runs={})["allowed"])
         self.assertFalse(ra.retry_allowance([], 0, gov, True, budget=(True, ""), runs={})["allowed"])
 
-    def test_an_amended_budget_counts_dispatcher_reruns_of_stamped_builds_except_interruptions(self):
-        crashed, limited = {"outcome": "crashed"}, {"outcome": "rate_limited"}
+    def test_round_charge_an_amended_budget_counts_only_stamped_builds_after_a_rejected_one(self):
+        crashed, stamped = {"outcome": "crashed"}, [build(D1, f"b{n}") for n in range(3)]
+        runs = {b["id"]: [crashed] * 3 for b in stamped}
         for choice in ra.AMENDMENT_CHOICES:
             with self.subTest(choice=choice):
-                rerun = self.allowance([build(D1)], decision(D1, choice), True, runs={"b": [crashed] * 3})
-                self.assertEqual((rerun["allowed"], rerun["limit"], rerun["decision_id"]), (False, True, D1))
-                self.assertIn("Retry budget exhausted: 2 of 2 retries used", rerun["reason"])
-                spared = self.allowance([build(D1)], decision(D1, choice), True, runs={"b": [crashed, limited, limited]})
-                self.assertTrue(spared["allowed"])
-                self.assertTrue(self.allowance([build(D2)], decision(D1, choice), True, runs={"b": [crashed] * 3})["allowed"])
+                with rejected("b0", "b1"):
+                    spent = self.allowance(stamped, decision(D1, choice), True, runs=runs)
+                    self.assertEqual((spent["allowed"], spent["limit"], spent["decision_id"]), (False, True, D1))
+                    self.assertIn("Retry budget exhausted: 2 of 2 retries used", spent["reason"])
+                    before = [build(D2, "b0"), *stamped[1:]]  # a Build of an earlier decision spends nothing of this one
+                    self.assertTrue(self.allowance(before, decision(D1, choice), True, runs=runs)["allowed"])
+                with rejected("b0"):
+                    self.assertTrue(self.allowance(stamped, decision(D1, choice), True, runs=runs)["allowed"])
+                with mock.patch("factonio.verification.panel.query_decisions_by_name_safe", return_value=None):
+                    unknown = self.allowance(stamped, decision(D1, choice), True, runs=runs)
+                self.assertFalse(unknown["allowed"])
+                self.assertIn("Retry count unknown", unknown["reason"])
 
     def test_assessment_needs_a_done_newest_build_with_evidence_and_no_unfinished_verify(self):
         done = {"id": "b", "status": " Done "}
@@ -210,7 +224,8 @@ class TestQuickDirectedCore(unittest.TestCase):
                 self.assertIn("no new Verify rejection", waiting["reason"])
                 self.assertTrue(self.allowance([build(), one], choice, rejected=True)["allowed"])
                 self.assertFalse(self.allowance([build(), one, build(D2, "x")], choice, rejected=True)["allowed"])
-                spent = self.allowance([build(), one, two], choice, rejected=True)
+                with rejected("b1"):
+                    spent = self.allowance([build(), one, two], choice, rejected=True)
                 self.assertEqual((spent["allowed"], spent["limit"], spent["awaiting"]), (False, True, None))
                 self.assertIn("are spent", spent["reason"])
 
@@ -718,11 +733,12 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertIs(first["ok"], True, first)
             self.assertEqual(ra.parse_retry_decision_stamp(_cards()[first["task_id"]]["body"]), decision_id)
             self.assertNotIn(ra.FIX_INVENTORY_HEADING, _cards()[first["task_id"]]["body"])
-            self.assertIs(_spawn(tools)["ok"], True)  # max_retries + 1 Builds under the decision
+            _mechanical_failure(first["task_id"])
+            self.assertIs(_spawn(tools)["ok"], True)  # max_retries Retries after the first Build under the decision
             spent = _spawn(tools)["retry_limit"]
             self.assertEqual((spent["decision_id"], spent["awaiting"]), (decision_id, "verify"))
 
-    def test_a_re_run_stamped_build_spends_the_fresh_budget(self):
+    def test_a_re_run_stamped_build_spends_none_of_the_fresh_budget(self):
         tools = _tools()
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
@@ -732,11 +748,14 @@ class TestOwnerDecision(unittest.TestCase):
                 for outcome in ("crashed", "crashed"):
                     conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome) "
                                  "VALUES (?, 'factonio', 'failed', 1, 2, ?)", (first, outcome))
+            _mechanical_failure(first)
+            retry = _spawn(tools)
+            self.assertIs(retry["ok"], True, retry)
+            self.assertEqual(ra.parse_retry_decision_stamp(_cards()[retry["task_id"]]["body"]), decision_id)
             before = set(_cards())
             spent = _spawn(tools)
             self.assertIs(spent["ok"], False, spent)
-            self.assertEqual(spent["retry_limit"]["decision_id"], decision_id)
-            self.assertIn("Retry budget exhausted", spent["error"])
+            self.assertIn("Retry budget exhausted: 1 of 1 retries used", spent["error"])
             self.assertEqual(set(_cards()), before)
 
     def test_complete_fix_is_refused_on_an_assessment_without_a_full_inventory(self):
@@ -781,9 +800,13 @@ def _mode(mode: str) -> None:
 
 
 def _reject(build_id: str, verify_id: str, n: int, verdict: str = "reject") -> None:
-    """Complete ``build_id`` and verify its round with a Code Check ``verdict``."""
+    """Complete ``build_id`` and verify its round with a Code Check ``verdict``, as `spawn_verify` records it."""
+    from factonio import trail
+
     head = f"{n}" * 40
     _complete(build_id, {"pr_number": 7, "repo": REPO, "head_sha": head})
+    trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id=build_id, result="spawned",
+                       evidence={"verify_code_task_id": verify_id, "unit": "u1"})
     verify = card(verify_id, "code", 10 + n)
     verify["parents"] = (build_id,)
     _seed([verify], {verify_id: [run(verdict, [{"rule": "r", "kind": "code", "issue": "again"}], head_sha=head)]})
@@ -1460,10 +1483,11 @@ class TestAmendmentSpawning(unittest.TestCase):
         self.assertEqual(waiting["retry_limit"]["awaiting"], "amendment")
         self.assertIn("`factonio_spawn_amendment`", waiting["error"])
         _complete(card_id, {"phase": "define", "planned_units": 1})
-        for _ in range(2):  # max_retries + 1 Builds under the decision
+        for _ in range(2):  # the first Build under the decision, then its max_retries Retries
             built = _spawn(self.tools)
             self.assertIs(built["ok"], True, built)
             self.assertEqual(ra.parse_retry_decision_stamp(_cards()[built["task_id"]]["body"]), decision_id)
+            _mechanical_failure(built["task_id"])
         spent = _spawn(self.tools)
         self.assertEqual((spent["ok"], spent["retry_limit"]["decision_id"]), (False, decision_id))
 
@@ -1687,11 +1711,11 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
             with self.subTest(limit=limit), isolated_hermes_home() as home:
                 _register(home, max_retries=limit)
                 advisory_board("code")
-                receipt = _mechanical_failure()
+                receipts = [_mechanical_failure(b) for b in (("t_b2",) if limit == 3 else ("t_b1", "t_b2"))]
                 out = _spawn(tools)
                 card_id = out["task_id"] if limit == 3 else out["retry_limit"]["assessment_task_id"]
                 body = _cards()[card_id]["body"]
-                self.assertEqual(ra.ledger_open_code_ids(body), [f"{receipt}#1"])
+                self.assertEqual(ra.ledger_open_code_ids(body), [f"{receipt}#1" for receipt in receipts])
                 self.assertIn("`t_c1#1`", body.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
                 self.assertEqual(_persisted()[1:], (1, 0) if limit == 3 else (0, 1))
         cases = {"clean ledger": (None, None),
