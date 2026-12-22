@@ -6,11 +6,12 @@ conditions and expressions are never reported, and what cannot be resolved is a 
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import re
 from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
-from .records import WITHHELD, public_name
+from .records import WITHHELD, canonical, public_name
 
 MAX_SHARDS = 64
 _EVENT_SCOPES = {"pull_request": "pr", "pull_request_target": "pr", "merge_group": "pr", "push": "push",
@@ -53,6 +54,11 @@ def _job_name(value: Any) -> Optional[str]:
     return value if public_name(re.sub(r"[ ()/]", "-", value)) is not None else None
 
 
+def _alias(kind: str, value: Any) -> str:
+    """A stable opaque name for text that is not shown: the same text keeps it wherever it is listed."""
+    return f"{kind}-{hashlib.sha256(canonical(value).encode('utf-8')).hexdigest()[:12]}"
+
+
 def _row(row_id: str, source: str, job: str, **fields: Any) -> dict[str, Any]:
     return {"id": row_id, "source": source, "trigger": None, "stage": fields.get("scope"), "scope": None,
             "required": None, "level": "job", "job": job, **fields}
@@ -61,9 +67,9 @@ def _row(row_id: str, source: str, job: str, **fields: Any) -> dict[str, Any]:
 def harness_inventory(hooks: Iterable[Any]) -> Discovery:
     """One handoff command per declared Harness hook; an optional hook is the owner's own exemption."""
     rows, gaps = [], []
-    for position, hook in enumerate((h for h in hooks if isinstance(h, Mapping)), 1):
+    for hook in (h for h in hooks if isinstance(h, Mapping)):
         name = _job_name(hook.get("name"))
-        row_id = f"harness:{name}" if name else f"harness:hook#{position}"
+        row_id = f"harness:{name or _alias('hook', hook.get('name'))}"
         rows.append(_row(row_id, "harness", name or WITHHELD, trigger="mechanical_verification", scope="handoff",
                          required=hook.get("optional") is not True, level="command"))
         if name is None:
@@ -71,12 +77,11 @@ def harness_inventory(hooks: Iterable[Any]) -> Discovery:
     return Discovery(rows, gaps)
 
 
-def command_inventory(kinds: Iterable[tuple[str, Any]], required: Optional[bool] = None) -> Discovery:
-    """Command-only checks: ``(kind, command)`` pairs named by kind and position, never by their body."""
-    rows, gaps, counts = [], [], dict[str, int]()
-    for kind, _ in kinds:
-        counts[kind] = counts.get(kind, 0) + 1
-        name = f"{kind}-{counts[kind]}"
+def command_inventory(kinds: Iterable[tuple[str, str]], required: Optional[bool] = None) -> Discovery:
+    """Command-only checks: ``(kind, command)`` pairs named by kind and an opaque digest, never by their body or
+    position, so a name follows its command and one listed twice is one check."""
+    rows, gaps = [], []
+    for name in dict.fromkeys(_alias(kind, command.strip()) for kind, command in kinds):
         rows.append(_row(f"command:{name}", "command", name, trigger="manual", scope="handoff", required=required,
                          level="command"))
         if required is None:
@@ -140,6 +145,15 @@ def _emit(out: Discovery, row: dict[str, Any], codes: Iterable[str]) -> None:
     out.gaps.extend(gap(code, row["id"]) for code in found)
 
 
+def _emit_shards(out: Discovery, shards: Optional[Iterable[Optional[str]]], codes: Iterable[str], *, source: str,
+                 alias: str, event: Optional[str], **fields: Any) -> None:
+    """One row per shard of a CI job, or one for a job whose shards are not resolved."""
+    found = list(codes)
+    for shard in shards or [None]:
+        row_id = f"ci:{source}:{alias}{f'[{shard}]' if shard else ''}:{event or 'unknown'}"
+        _emit(out, _row(row_id, "ci", trigger=event, **fields, **({"shard": shard} if shard else {})), found)
+
+
 def github_inventory(workflow: str, doc: Optional[Mapping[Any, Any]]) -> Discovery:
     """One obligation per job, static matrix combination and triggering event of a GitHub Actions workflow."""
     jobs = doc.get("jobs") if doc is not None else None
@@ -147,7 +161,7 @@ def github_inventory(workflow: str, doc: Optional[Mapping[Any, Any]]) -> Discove
         return Discovery([], [gap("workflow_unreadable")])
     out, label = Discovery([], []), public_name(workflow) or WITHHELD
     events: list[tuple[Optional[str], bool]] = [*_events(doc)] or [(None, False)]
-    for (position, (key, job)), (event, filtered) in itertools.product(enumerate(jobs.items(), 1), events):
+    for (key, job), (event, filtered) in itertools.product(jobs.items(), events):
         if not isinstance(job, Mapping):
             continue
         name = _job_name(key)
@@ -155,11 +169,9 @@ def github_inventory(workflow: str, doc: Optional[Mapping[Any, Any]]) -> Discove
         shards = _matrix(strategy.get("matrix") if isinstance(strategy, Mapping) else strategy)
         scope = _EVENT_SCOPES.get(event or "")
         codes = [*_github_codes(job, filtered, shards, scope), *([] if name else ["name_withheld"])]
-        for shard in shards or [None]:
-            row_id = f"ci:{label}:{name or f'job#{position}'}{f'[{shard}]' if shard else ''}:{event or 'unknown'}"
-            _emit(out, _row(row_id, "ci", name or WITHHELD, workflow=label, trigger=event, scope=scope,
-                            required=False if job.get("continue-on-error") is True else None,
-                            **({"shard": shard} if shard else {})), codes)
+        _emit_shards(out, shards, codes, source=label, alias=name or _alias("job", key), event=event,
+                     job=name or WITHHELD, workflow=label, scope=scope,
+                     required=False if job.get("continue-on-error") is True else None)
     return out
 
 
@@ -174,7 +186,7 @@ def gitlab_inventory(doc: Optional[Mapping[Any, Any]]) -> Discovery:
     if doc is None:
         return Discovery([], [gap("workflow_unreadable")])
     out = Discovery([], [gap("external_include")] if "include" in doc else [])
-    for position, (key, job) in enumerate(doc.items(), 1):
+    for key, job in doc.items():
         if not isinstance(job, Mapping) or str(key).startswith(".") or not any(k in job for k in _GITLAB_WORK):
             continue
         name, shards = _job_name(key), _parallel(job.get("parallel"))
@@ -183,10 +195,9 @@ def gitlab_inventory(doc: Optional[Mapping[Any, Any]]) -> Discovery:
                   (shards is None, "matrix_unresolved"), ("trigger" in job, "reusable_workflow"),
                   (not advisory, "required_unknown"), (name is None, "name_withheld"))
         codes = ["scope_unresolved", *(code for bad, code in checks if bad)]
-        for shard in shards or [None]:
-            row_id = f"ci:gitlab:{name or f'job#{position}'}{f'[{shard}]' if shard else ''}:pipeline"
-            _emit(out, _row(row_id, "ci", name or WITHHELD, workflow="gitlab", trigger="pipeline",
-                            required=False if advisory else None, **({"shard": shard} if shard else {})), codes)
+        stage = None if job.get("stage") is None else _job_name(job["stage"]) or WITHHELD
+        _emit_shards(out, shards, codes, source="gitlab", alias=name or _alias("job", key), event="pipeline",
+                     job=name or WITHHELD, workflow="gitlab", stage=stage, required=False if advisory else None)
     return out
 
 

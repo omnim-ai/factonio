@@ -38,7 +38,14 @@ _STATUS_WORDS = {
     "not_applicable": ("not_applicable",),
 }
 _STATUS_OF = {word: status for status, words in _STATUS_WORDS.items() for word in words}
-_PUBLIC_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:=,\[\]@+-]{0,119}")
+# Plain identifiers, with a matrix part only as ``axis=value``: free text (an address, a test parameter) never matches.
+_PLAIN = r"[A-Za-z0-9_][A-Za-z0-9_.:+-]*"
+_AXES = r"[A-Za-z0-9_.+-]+=[A-Za-z0-9_.+-]+(?:,[A-Za-z0-9_.+-]+=[A-Za-z0-9_.+-]+)*"
+_PUBLIC_NAME_RE = re.compile(rf"{_PLAIN}(?:\[{_AXES}\][A-Za-z0-9_.:+-]*)?|{_AXES}")
+_CASE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+MAX_NAME = 120
+# An identity value that was supplied but is unusable: it equals no usable one and is never read as absent.
+INVALID = "\0"
 _SHARD_RE = re.compile(r"[0-9]{1,4}/[0-9]{1,4}")
 _PRIVATE_WORD_RE = re.compile(r"scenario|fixture|secret|passw|credential", re.IGNORECASE)
 
@@ -66,7 +73,7 @@ def order_free(value: Any) -> Any:
 
 def public_name(value: Any) -> Optional[str]:
     """``value`` when it is a plain identifier that names no path, secret, scenario or fixture, else ``None``."""
-    if not isinstance(value, str) or _PUBLIC_NAME_RE.fullmatch(value) is None or ".." in value:
+    if not isinstance(value, str) or len(value) > MAX_NAME or ".." in value or not _PUBLIC_NAME_RE.fullmatch(value):
         return None
     if _PRIVATE_WORD_RE.search(value) or SENSITIVE_TEXT_RE.search(value) or contains_holdout_reference(value):
         return None
@@ -82,6 +89,17 @@ def public_shard(value: Optional[str]) -> Optional[str]:
 def text_or_none(value: Any) -> Optional[str]:
     """A usable identity string: non-blank and free of NUL; anything else is absent, never coerced."""
     return value if isinstance(value, str) and value.strip() and "\0" not in value else None
+
+
+def identifier(value: Any) -> Optional[str]:
+    """An identity value as text (providers number their ids), ``None`` when absent, `INVALID` when unusable."""
+    if value is None:
+        return None
+    return str(value) if type(value) is int else text_or_none(value) or INVALID
+
+
+def usable(value: Optional[str]) -> Optional[str]:
+    return None if value == INVALID else value
 
 
 def milliseconds(value: Any) -> Optional[float]:
@@ -137,6 +155,13 @@ def interval(raw: Mapping[str, Any]) -> tuple[Optional[Interval], bool]:
     return Interval(start.ms, end.ms, start.utc), False
 
 
+def completion(raw: Mapping[str, Any], span: Optional[Interval]) -> Instant:
+    """When a job ended, known even without its start; an end its own start contradicts is not."""
+    end, start = instant(raw, "end_ms", "completed_at"), instant(raw, "start_ms", "started_at")
+    disputed = span is None and start.ms is not None and end.ms is not None
+    return Instant(None, False, True) if disputed else end
+
+
 def _word_status(value: Any) -> str:
     return _STATUS_OF.get(value.lower(), "unknown") if isinstance(value, str) else "unknown"
 
@@ -168,6 +193,8 @@ Identity = tuple[Optional[str], ...]
 
 @dataclasses.dataclass(frozen=True)
 class Job:
+    """One observed job. ``allocated`` is False when the runner, parent or id it names is unusable or disputed."""
+
     identity: Identity
     uid: Optional[str]
     parent: Optional[str]
@@ -175,11 +202,15 @@ class Job:
     status: str
     reason: Optional[str]
     span: Optional[Interval]
+    end: Instant
     bad_time: bool
+    allocated: bool
     cases: Optional[CaseResults]
+    quarantined: frozenset[CaseKey]
     case_reason: Optional[str]
     waits: Mapping[str, float]
     batch: Optional[int]
+    notes: tuple[str, ...] = ()
 
 
 def case_key(raw: Any) -> Optional[CaseKey]:
@@ -189,10 +220,11 @@ def case_key(raw: Any) -> Optional[CaseKey]:
     return (classname, name) if isinstance(classname, str) and name is not None else None
 
 
-def _quarantined(raw: Mapping[str, Any], found: CaseResults) -> dict[CaseKey, tuple[str, ...]]:
+def _quarantined(raw: Mapping[str, Any]) -> tuple[frozenset[CaseKey], bool]:
+    """``(cases, unreadable)`` of the quarantine list, a fact beside each case's own outcome."""
     listed = raw.get("quarantined_cases")
-    keys = [case_key(item) for item in listed] if isinstance(listed, list) else []
-    return {key: ("quarantined",) * len(found.get(key, ("",))) for key in keys if key is not None}
+    keys = [case_key(item) for item in listed] if isinstance(listed, list) else [None] if listed is not None else []
+    return frozenset(key for key in keys if key is not None), None in keys
 
 
 def _read_cases(raw: Mapping[str, Any]) -> tuple[Optional[CaseResults], Optional[str]]:
@@ -212,7 +244,7 @@ def _read_cases(raw: Mapping[str, Any]) -> tuple[Optional[CaseResults], Optional
         if name is not None:
             key = (classname or "", name)
             found[key] = (*found.get(key, ()), _word_status(outcome))
-    return {**found, **_quarantined(raw, found)}, None
+    return found, None
 
 
 def _seconds(value: Any) -> Optional[float]:
@@ -232,20 +264,21 @@ def _waits(raw: Mapping[str, Any], span: Optional[Interval]) -> dict[str, float]
     return {key: value for key, value in found.items() if value is not None}
 
 
-def _uid(value: Any) -> Optional[str]:
-    return str(value) if type(value) is int else text_or_none(value)
-
-
 def read_job(raw: Mapping[str, Any], workflow: Optional[str]) -> Job:
     status, reason = status_of(raw)
     span, bad = interval(raw)
     cases, case_reason = _read_cases(raw)
     batch = raw.get("batch")
-    identity = (text_or_none(raw.get("workflow")) or workflow, text_or_none(raw.get("name")),
-                text_or_none(raw.get("shard")), text_or_none(raw.get("target")))
-    return Job(identity, _uid(raw.get("id")), _uid(raw.get("parent")), text_or_none(raw.get("runner_id")), status,
-               reason, span, bad, cases, case_reason, _waits(raw, span),
-               batch if type(batch) is int and batch > 0 else None)
+    named, name, shard, target = (identifier(raw.get(key)) for key in ("workflow", "name", "shard", "target"))
+    uid, parent, runner = (identifier(raw.get(key)) for key in ("id", "parent", "runner_id"))
+    quarantined, unreadable = _quarantined(raw)
+    return Job((named or workflow, name, shard, target), usable(uid), usable(parent), usable(runner), status, reason,
+               span, completion(raw, span), bad, INVALID not in (uid, parent, runner), cases, quarantined, case_reason,
+               _waits(raw, span), batch if type(batch) is int and batch > 0 else None,
+               ("quarantine_unreadable",) if unreadable else ())
+
+
+RECEIPT_ROWS: tuple[str, ...] = ("required_hooks", "hook_results", "optional_hook_results")
 
 
 def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -307,31 +340,36 @@ def _read_case_roster(value: Any) -> Optional[tuple[Case, ...]]:
     known = sorted(key for key in keys if key is not None)
     if len(known) != len(keys) or len(set(known)) != len(known):
         return None
-    labels = [public_name(f"{cls}.{name}" if cls else name) for cls, name in known]
-    return tuple(Case(key, label or f"case#{i}") for i, (key, label) in enumerate(zip(known, labels, strict=True), 1))
+    labels = [_case_label(f"{cls}.{name}" if cls else name) for cls, name in known]
+    return tuple(Case(key, label if label and labels.count(label) == 1 else f"case#{i}")
+                 for i, (key, label) in enumerate(zip(known, labels, strict=True), 1))
 
 
-def _problem(raw: Mapping[str, Any], scope: Optional[str], level: Optional[str],
+def _case_label(joined: str) -> Optional[str]:
+    """A parameter may hold fixture data, so only a name without one is shown."""
+    return public_name(joined) if _CASE_NAME_RE.fullmatch(joined) else None
+
+
+def _problem(scope: Optional[str], trigger: Optional[str], identity: Identity, level: Optional[str],
              cases: Optional[tuple[Case, ...]]) -> Optional[str]:
-    if scope is None:
-        return "unresolved_scope"
-    if text_or_none(raw.get("job")) is None:
-        return "unresolved_identity"
-    if cases is None or level is None or (level == "case") != bool(cases):
-        return "unresolved_precision"
-    return None
+    checks = ((scope is None, "unresolved_scope"), (trigger == INVALID, "unresolved_trigger"),
+              (identity[1] is None or INVALID in identity, "unresolved_identity"),
+              (cases is None or level is None or (level == "case") != bool(cases), "unresolved_precision"),
+              (level == "target" and identity[3] is None, "unresolved_precision"))
+    return next((reason for bad, reason in checks if bad), None)
 
 
 def read_obligation(raw: Mapping[str, Any], label: str, change: Optional[str] = None) -> Obligation:
     cases = _read_case_roster(raw.get("cases"))
     level = _member(raw.get("level", "case" if cases else "job"), LEVELS)
     scope = read_scope(raw.get("scope"))
-    required = raw.get("required")
-    return Obligation(raw["id"], label, _member(raw.get("source"), SOURCES), text_or_none(raw.get("trigger")),
-                      read_scope(raw.get("stage", raw.get("scope"))), scope,
-                      required if isinstance(required, bool) else None, level,
-                      tuple(text_or_none(raw.get(key)) for key in IDENTITY_KEYS), cases or (),
-                      _problem(raw, scope, level, cases), raw.get("condition") == "unresolved", change)
+    required, trigger = raw.get("required"), identifier(raw.get("trigger"))
+    stage = raw.get("stage", raw.get("scope"))
+    identity = tuple(identifier(raw.get(key)) for key in IDENTITY_KEYS)
+    return Obligation(raw["id"], label, _member(raw.get("source"), SOURCES), trigger,
+                      read_scope(stage) or text_or_none(stage), scope,
+                      required if isinstance(required, bool) else None, level, identity, cases or (),
+                      _problem(scope, trigger, identity, level, cases), raw.get("condition") == "unresolved", change)
 
 
 def usable_rows(rows: Iterable[Any]) -> dict[str, Mapping[str, Any]]:

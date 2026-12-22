@@ -24,27 +24,33 @@ fingerprint differences are left as they are, so it reports gaps instead of a co
 ## Use your own evidence
 
 1. Run `discover`. It lists declared Harness hooks and CI jobs without running them, and a gap for everything it
-   cannot resolve. A project with neither can name its checks with `--command "<existing check>"`.
+   cannot resolve. A project with neither can name its checks with `--command "<existing check>"`; each gets a stable
+   name from a digest of its text, which is never shown.
 2. Settle the gaps, then copy the owed rows into `policy.obligations`. Set `required`, `scope` and a policy `version`.
    Use the policy as it stood at the proposal's base, never one edited to fit the result.
 3. Fill `baseline` and `proposed`. The baseline's `head_sha` must be the proposal's `base_sha`.
    Fingerprint `workload`, `fixtures`, `dependencies` and `plan` with any stable text, such as Git object ids.
-4. Add each attempt once with its `receipt_id`, and `run_id` when it has one. Say `"context": "side"` only when it really ran
-   with that side's head, base, inputs, runner and policy; otherwise give the attempt its own fields.
+4. Add each attempt once with its `receipt_id`, its `trigger`, and `run_id` and `run_attempt` when it has them. Number
+   `attempt` in the order they ran. A pass without a trigger cannot answer an obligation that names one. Say
+   `"context": "side"` only when it really ran with that side's head, base, inputs, runner and policy; otherwise give the
+   attempt its own fields.
 5. Run `report`, and keep the input: the same file always gives the same report.
 
 Where results come from:
 
 - **CI job records.** Copy a GitHub job's `id`, `run_id`, `run_attempt`, `head_sha`, `conclusion`, `created_at`, `started_at`
-  and `completed_at` into `jobs`. Set `name` to the obligation's `job`, and `shard` to its `shard`.
+  and `completed_at` into `jobs`. An `id` stands for one physical job: two runs that claim it prove nothing. Set `name` to
+  the obligation's `job`, and `shard` to its `shard`.
 - **JUnit XML.** Put the literal XML text in the job's `junit_xml`. Cases match on `classname` and `name`, one by one.
-- **Mechanical Verification receipts.** Put the receipt in the attempt's `receipt`. It is always `handoff` evidence, and hook
-  durations explain time without measuring a runner. If one runner held the whole session, give the attempt a `runner_id`
-  with `start_ms` and `end_ms`.
+  A `status` or `result` attribute that says a case failed or did not run counts. A case with parameters is shown as
+  `case#1`, because a parameter may hold private data.
+- **Mechanical Verification receipts.** Put the receipt in the attempt's `receipt`. It is always `handoff` evidence, and
+  its own Repository, Change and result count. Hook durations explain time without measuring a runner. If one runner held
+  the whole session, give the attempt a `runner_id` with `start_ms` and `end_ms`.
 - **Commands.** Give a job an `exit_code`, with times if you have them.
 
-`coverage` says whether local and CI work is `complete`, `none` or `partial` in the evidence. Known missing work makes
-delivery cost partial. A prior exclusion goes in `policy.rules` with the policy version, the proposal's base and the recorded
+`coverage` says whether local and CI work is `complete`, `none` or `partial` in the evidence. Missing or unstated work
+makes delivery cost partial. A prior exclusion goes in `policy.rules` with the policy version, the proposal's base and the recorded
 `facts` that trigger it; [factonio.json](factonio.json) has two.
 
 `policy.limits` is empty by default. A row such as
@@ -54,6 +60,7 @@ crossing it changes nothing else.
 ## Reading a report
 
 - `protection` is `intact`, `failed` or `insufficient_evidence`; `cause` and `next_action` say why and what to do.
+- `attempts[].findings` and `history` keep what each attempt did not pass, even after a clean rerun or under a green job.
 - `recurring` is the last clean run of the whole owed plan. `delivery` is every observed attempt, reruns included.
 - `runner_ms` adds the time runners were held; `elapsed_ms` is trigger to final result. `delta` is proposal minus baseline,
   and `null` with a `reason` when the two are not comparable. An unknown value is `null`, never zero.

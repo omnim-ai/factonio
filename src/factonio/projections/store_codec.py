@@ -27,7 +27,7 @@ import re
 from json.encoder import encode_basestring_ascii
 from typing import Any, Callable, Hashable, NamedTuple, Optional
 
-from ..foundation.validators import no_duplicate_keys
+from ..foundation.validators import finite_json_float, no_duplicate_keys
 
 FORMAT = 1
 MAX_ENTRY_BYTES = 8 * 1024 * 1024
@@ -165,13 +165,6 @@ def _plain(value: Any) -> bool:
     return _plain_item(value)
 
 
-def _finite(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise EntryError("non-finite number")
-    return value
-
-
 def _reject_constant(name: str) -> Any:
     raise EntryError(f"non-finite number {name}")
 
@@ -209,8 +202,8 @@ def _tagged(pairs: list[tuple[str, Any]]) -> Any:
     return _TAGS[pairs[0][0]](pairs[0][1])
 
 
-_TAGGED_JSON = json.JSONDecoder(object_pairs_hook=_tagged, parse_float=_finite, parse_constant=_reject_constant)
-_PLAIN_JSON = json.JSONDecoder(object_pairs_hook=_object, parse_float=_finite, parse_constant=_reject_constant)
+_TAGGED_JSON = json.JSONDecoder(object_pairs_hook=_tagged, parse_float=finite_json_float, parse_constant=_reject_constant)
+_PLAIN_JSON = json.JSONDecoder(object_pairs_hook=_object, parse_float=finite_json_float, parse_constant=_reject_constant)
 
 
 def _parse(decoder: json.JSONDecoder, text: str, at: int = 0) -> tuple[Any, int]:

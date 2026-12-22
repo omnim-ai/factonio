@@ -16,6 +16,13 @@ from .common import MAX_REPORT_BYTES, Findings, FindingsDigest
 ROOTS: tuple[str, ...] = ("testsuites", "testsuite")
 # A testcase's classifying child, in precedence order; the first two are findings.
 OUTCOMES: tuple[str, ...] = ("error", "failure", "skipped")
+# What a testcase's own ``status`` / ``result`` attributes state, worst first; `cases` only, never the summary.
+_STATED: tuple[tuple[str, frozenset[str]], ...] = (
+    ("error", frozenset({"error", "errored"})), ("failure", frozenset({"failure", "failed", "fail"})),
+    ("skipped", frozenset({"skipped", "skip", "ignored", "disabled", "pending"})),
+    ("not_run", frozenset({"notrun", "not_run", "not run", "suppressed"})),
+)
+_RAN = frozenset({"", "run", "completed", "passed", "pass", "success", "successful", "ok"})
 _LINE = re.compile(r"[0-9]+")
 
 
@@ -42,6 +49,14 @@ class _Testcase:
     def outcome(self) -> str:
         return next((tag for tag in OUTCOMES if tag in self.messages), "passed")
 
+    def stated_outcome(self) -> str:
+        """`outcome`, or worse when an attribute says the case failed or did not run; ``unknown`` for a status no
+        reader understands."""
+        words = {self.attrs.get(key, "").strip().lower() for key in ("status", "result")}
+        found = {self.outcome(), *(outcome for outcome, known in _STATED if words & known)}
+        worst = next((outcome for outcome, _ in _STATED if outcome in found), None)
+        return worst or ("passed" if words <= _RAN else "unknown")
+
     def label(self, outcome: str) -> str:
         name = ".".join(part for part in (self.attrs.get("classname"), self.attrs.get("name")) if part)
         message = self.messages.get(outcome)
@@ -54,7 +69,7 @@ class _Collector:
     `MAX_REPORT_FINDINGS` earliest in document order survive even when testcases nest, while ``digest`` hashes every
     failed or errored testcase's full identity (outcome, raw classname, name, message, file and line)."""
 
-    def __init__(self, observe: Optional[Callable[[_Testcase, str], None]] = None) -> None:
+    def __init__(self, observe: Optional[Callable[[_Testcase], None]] = None) -> None:
         self.observe = observe
         self.stack: list[Optional[_Testcase]] = []
         self.counts = dict.fromkeys(("passed", *OUTCOMES), 0)
@@ -81,7 +96,7 @@ class _Collector:
         outcome = case.outcome()
         self.counts[outcome] += 1
         if self.observe is not None:
-            self.observe(case, outcome)
+            self.observe(case)
         if outcome in OUTCOMES[:2]:
             self.finding_count += 1
             self.digest.add(outcome, case.attrs.get("classname"), case.attrs.get("name"), case.messages.get(outcome),
@@ -98,7 +113,7 @@ class _Collector:
         return findings
 
 
-def _collect(data: bytes, max_bytes: int, observe: Optional[Callable[[_Testcase, str], None]] = None) -> _Collector:
+def _collect(data: bytes, max_bytes: int, observe: Optional[Callable[[_Testcase], None]] = None) -> _Collector:
     if not isinstance(data, bytes):
         raise ReportParseError("junit report must be bytes")
     if len(data) > max_bytes:
@@ -146,6 +161,6 @@ class JunitReportParser:
     def cases(self, data: bytes) -> tuple[ReportCase, ...]:
         """Every testcase in document order (`ports.CaseReportParser`), names raw and never joined for display."""
         found: list[tuple[int, ReportCase]] = []
-        _collect(data, self.max_bytes, lambda case, outcome: found.append(
-            (case.index, (case.attrs.get("classname"), case.attrs.get("name"), outcome))))
+        _collect(data, self.max_bytes, lambda case: found.append(
+            (case.index, (case.attrs.get("classname"), case.attrs.get("name"), case.stated_outcome()))))
         return tuple(row for _, row in sorted(found, key=lambda item: item[0]))

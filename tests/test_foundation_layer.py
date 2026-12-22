@@ -1165,6 +1165,14 @@ class TestValidatorBarrierDiagnostics(unittest.TestCase):
 
 
 class TestNamedRowId(unittest.TestCase):
+    def test_a_json_float_is_finite_or_refused(self):
+        from factonio.foundation.validators import finite_json_float
+
+        self.assertEqual(finite_json_float("-1.5e3"), -1500.0)
+        for text in ("1e999", "-1e999"):
+            with self.assertRaisesRegex(ValueError, "^non-finite number$"):
+                finite_json_float(text)
+
     def test_a_written_row_takes_the_named_id_and_a_malformed_id_writes_nothing(self):
         from factonio import trail
 

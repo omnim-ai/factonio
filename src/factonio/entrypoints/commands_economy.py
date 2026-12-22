@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import statistics
 import sys
@@ -18,7 +17,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Optional, Sequence
 
 from ..foundation.confined_fs import read_confined
-from ..foundation.validators import no_duplicate_keys
+from ..foundation.validators import finite_json_float, no_duplicate_keys
 from ..harness import declared_root_commands
 from ..harness.economy import EconomyInputError, evaluate_economy
 from ..harness.economy_parts.inventory import (
@@ -41,14 +40,16 @@ input (schema_version 1, JSON; unknown fields are ignored):
   policy                      version, obligations, rules, optional limits (none by default)
     obligations[]             id, source, trigger, stage, scope (handoff|pr|push|exhaustive|release), required, level
                               (command|job|target|case), job, optional workflow/shard/target, cases [{classname, name}]
+                              (a trigger must also be on the attempt; level target needs a target)
     rules[]                   prior exclusions: id, version, obligation, base_sha (the proposal's base), when {fact: value}
     limits[]                  advisory only: view, metric, ceiling_ms and/or allowance_ms
   baseline, proposed          head_sha, base_sha, inputs {workload, fixtures, dependencies, plan}, runner_profile (one
                               value or one per scope), policy_version, attempts; optional facts, coverage {local, ci}
                               (complete|none|partial), proposed.inventory (the head's own obligations)
-    attempts[]                attempt, scope, receipt_id, run_id, triggered_ms or created_at, outcome, cancel_reason, and
+    attempts[]                attempt (in the order they ran), scope, trigger, receipt_id, run_id, run_attempt,
+                              triggered_ms or created_at, outcome, cancel_reason, and
                               its own head_sha, base_sha, ... or context: "side" to state it ran in the side's context
-      jobs[]                  name (= obligation job), id, shard, outcome | conclusion | ok | exit_code, start_ms/end_ms
+      jobs[]                  name (= obligation job), id (the provider's, unique), shard, outcome | conclusion | ok | exit_code, start_ms/end_ms
                               or started_at/completed_at, junit_xml (the literal XML text), parent, runner_id
       receipt                 an existing Mechanical Verification receipt, as is; it is always handoff evidence
 
@@ -61,20 +62,13 @@ def _reject_constant(_: str) -> Any:
     raise ValueError("non-finite number")
 
 
-def _finite(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError("non-finite number")
-    return value
-
-
 def parse_input(data: bytes) -> Any:
     """One strict UTF-8 JSON document; `EconomyInputError` (never quoting it) for anything else."""
     if len(data) > MAX_INPUT_BYTES:
         raise EconomyInputError(f"the input exceeds {MAX_INPUT_BYTES} bytes")
     try:
         return json.loads(data.decode("utf-8"), object_pairs_hook=no_duplicate_keys, parse_constant=_reject_constant,
-                          parse_float=_finite)
+                          parse_float=finite_json_float)
     except (ValueError, RecursionError):
         raise EconomyInputError("the input is not one strict UTF-8 JSON document") from None
 

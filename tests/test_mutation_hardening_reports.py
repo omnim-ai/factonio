@@ -180,6 +180,23 @@ def lines(summary: ReportSummary) -> dict[str, tuple[set[int], set[int]]]:
     return {path: (set(f.covered), set(f.missed)) for path, f in summary.line_coverage.items()}
 
 
+class TestJunitStatedOutcomeHardening(unittest.TestCase):
+    def test_an_attribute_can_only_worsen_a_case_and_never_changes_the_summary(self):
+        parser = JunitReportParser()
+        for attrs, child, outcome in (
+            ("", "", "passed"), ('status="run" result="completed"', "", "passed"), ('status=" OK "', "", "passed"),
+            ('status="run" result="suppressed"', "", "not_run"), ('status="notrun"', "", "not_run"),
+            ('status="disabled"', "", "skipped"), ('status="notrun" result="skipped"', "", "skipped"),
+            ('status="failed" result="skipped"', "", "failure"), ('result="error" status="failed"', "", "error"),
+            ('status="passed"', "<failure/>", "failure"), ('status="odd"', "<skipped/>", "skipped"),
+            ('status="failed"', "<skipped/>", "failure"), ('status="odd"', "", "unknown"), ('result="7"', "", "unknown"),
+        ):
+            data = f'<testsuite><testcase classname="C" name="n" {attrs}>{child}</testcase></testsuite>'.encode()
+            self.assertEqual(parser.cases(data), (("C", "n", outcome),), attrs)
+            plain = data.replace(attrs.encode(), b"") if attrs else data
+            self.assertEqual(parser.parse(data), parser.parse(plain))
+
+
 class TestLineCoveragePortHardening(unittest.TestCase):
     def test_file_line_coverage_needs_disjoint_frozensets_of_positive_ints(self) -> None:
         self.assertEqual(FileLineCoverage(frozenset({1}), frozenset({2})).missed, frozenset({2}))

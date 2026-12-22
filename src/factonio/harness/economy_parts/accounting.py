@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
-from .evidence import Attempt, attempt_order, judge
+from .evidence import Attempt, attempt_order, job_facts, judge, matches
 from .records import Interval, Job, Obligation, canonical, milliseconds, public_name, shown_ms
+
+Names = Mapping[str, Sequence[Obligation]]  # the readable obligations of each (scope, job, shard, target)
 
 VIEWS: tuple[str, ...] = ("recurring", "delivery")
 METRICS: tuple[str, ...] = ("runner_ms", "elapsed_ms")
@@ -41,14 +43,24 @@ class _Charge(NamedTuple):
     span: Interval
     runner: Optional[str]
     marks: frozenset[str]
+    uid: Optional[str]
     label: str
     attempt: Attempt
 
 
-def job_label(attempt: Attempt, job: Job, names: Mapping[str, str]) -> str:
+def label_names(obligations: Iterable[Obligation]) -> Names:
+    found: dict[str, list[Obligation]] = {}
+    for ob in obligations:
+        if ob.problem is None:
+            found.setdefault(canonical([ob.scope, ob.identity[1:]]), []).append(ob)
+    return found
+
+
+def job_label(attempt: Attempt, job: Job, names: Names) -> str:
     """The public obligation(s) a job answers, else its opaque position: raw job names never reach a report."""
-    known = names.get(canonical([attempt.scope, job.identity[1:]]))
-    return known or f"job#{attempt.jobs.index(job) + 1}"
+    known = {ob.label for ob in names.get(canonical([attempt.scope, job.identity[1:]]), ())
+             if matches(ob.identity, job.identity) and (not attempt.trigger or ob.trigger in (None, attempt.trigger))}
+    return "+".join(sorted(known)) or f"job#{attempt.jobs.index(job) + 1}"
 
 
 def _marks(attempt: Attempt, job: Job, span: Interval) -> frozenset[str]:
@@ -60,34 +72,67 @@ def _marks(attempt: Attempt, job: Job, span: Interval) -> frozenset[str]:
     return frozenset(keys or [canonical([attempt.order, *facts])])
 
 
-def _job_charge(attempt: Attempt, job: Job, names: Mapping[str, str]) -> tuple[Optional[_Charge], bool]:
+def _inside(job: Job, span: Optional[Interval], runner: Optional[str]) -> bool:
+    """Is ``job`` covered by an allocation of ``runner`` over ``span``? Only then is its own time already charged."""
+    if span is None or not job.allocated or job.bad_time or job.runner not in (None, runner):
+        return False
+    return job.span is None or (job.span.utc == span.utc and span.start <= job.span.start and job.span.end <= span.end)
+
+
+def included(attempt: Attempt, job: Job) -> bool:
+    """Does every step from this child up to a job without a parent lie inside the next one?"""
+    seen: set[Optional[str]] = set()
+    while job.parent is not None:
+        parent = next((other for other in attempt.jobs if other.uid == job.parent), None)
+        if job.uid in seen or parent is None or not _inside(job, parent.span, parent.runner):
+            return False
+        seen.add(job.uid)
+        job = parent
+    return True
+
+
+def _job_charge(attempt: Attempt, job: Job, names: Names) -> tuple[Optional[_Charge], bool]:
     """``(charge, known)``: no charge for a child span or a job that never ran, unknown without a sound interval."""
+    if job.span is None and job.status in _FREE:
+        return None, not job.bad_time
     if job.parent is not None:
-        return None, any(other.uid == job.parent for other in attempt.jobs if other is not job)
-    if job.span is None:
-        return None, job.status in _FREE and not job.bad_time
-    return _Charge(job.span, job.runner, _marks(attempt, job, job.span), job_label(attempt, job, names), attempt), True
+        return None, included(attempt, job)
+    if job.span is None or not job.allocated:
+        return None, False
+    return _Charge(job.span, job.runner, _marks(attempt, job, job.span), job.uid, job_label(attempt, job, names),
+                   attempt), True
 
 
-def _charges(attempt: Attempt, names: Mapping[str, str]) -> tuple[list[_Charge], bool]:
+def _charges(attempt: Attempt, names: Names) -> tuple[list[_Charge], bool]:
     """The runner allocations of one attempt: its one runner when it names one (its jobs are then child spans)."""
     if attempt.runner is not None:
-        if attempt.span is None:
+        if attempt.span is None or not all(_inside(job, attempt.span, attempt.runner) for job in attempt.jobs):
             return [], False
         mark = frozenset([canonical(["attempt", attempt.execution, attempt.span])])
-        return [_Charge(attempt.span, attempt.runner, mark, "session", attempt)], True
+        return [_Charge(attempt.span, attempt.runner, mark, None, "session", attempt)], True
     rows = [_job_charge(attempt, job, names) for job in attempt.jobs]
-    return [charge for charge, _ in rows if charge is not None], bool(rows) and all(known for _, known in rows)
+    known = bool(rows) and not attempt.partial and "allocation_unresolved" not in attempt.notes
+    return [charge for charge, _ in rows if charge is not None], known and all(sound for _, sound in rows)
 
 
-def _distinct(charges: Iterable[_Charge]) -> list[_Charge]:
+def _distinct(rows: Iterable[Sequence[_Charge]]) -> tuple[list[_Charge], bool]:
+    """``(charges, undisputed)``: what an earlier attempt already charged is dropped, and so is every interval of a
+    job whose records disagree on it. Two jobs of one attempt are always two charges."""
     seen: set[str] = set()
-    out = []
-    for charge in charges:
-        if not seen & charge.marks:
-            out.append(charge)
-        seen |= charge.marks
-    return out
+    out, spans = [], dict[str, set[Interval]]()
+    for charges in rows:
+        out += [charge for charge in charges if not seen & charge.marks]
+        seen = seen.union(*(charge.marks for charge in charges))
+        for charge in charges:
+            if charge.uid is not None:
+                spans.setdefault(charge.uid, set()).add(charge.span)
+    disputed = {uid for uid, found in spans.items() if len(found) > 1}
+    return [charge for charge in out if charge.uid not in disputed], not disputed
+
+
+def _uncovered(start: float, end: float, until: float) -> tuple[float, float]:
+    """``(time not yet covered, new cover)`` of one more span, taken in start order."""
+    return max(end - max(start, until), 0), max(end, until)
 
 
 def _contributions(charges: Sequence[_Charge]) -> list[Contributor]:
@@ -96,10 +141,8 @@ def _contributions(charges: Sequence[_Charge]) -> list[Contributor]:
     out = []
     for charge in sorted(charges, key=lambda c: (c.span, c.label, attempt_order(c.attempt))):
         key = canonical([charge.runner, charge.span.utc]) if charge.runner is not None else canonical(sorted(charge.marks))
-        start = max(charge.span.start, until.get(key, 0))
-        until[key] = max(charge.span.end, until.get(key, 0))
-        out.append(Contributor(charge.label, charge.attempt.scope, charge.attempt.number,
-                               max(charge.span.end - start, 0)))
+        added, until[key] = _uncovered(charge.span.start, charge.span.end, until.get(key, 0))
+        out.append(Contributor(charge.label, charge.attempt.scope, charge.attempt.number, added))
     return sorted(out, key=lambda c: (-c.ms, c.label, c.scope or "", c.attempt or 0))
 
 
@@ -111,14 +154,22 @@ class _Window(NamedTuple):
 
 def _final(attempt: Attempt) -> tuple[Optional[float], Optional[bool]]:
     """The attempt's final result: its own completion, else its last job end when every job that ran has one."""
-    ends = [job.span for job in attempt.jobs if job.span is not None]
-    known = all(job.span is not None or job.status in _FREE for job in attempt.jobs)
+    ends = [(job.end.ms, job.end.utc) for job in attempt.jobs if job.end.ms is not None]
+    known = not attempt.partial and all(job.end.ms is not None or (job.status in _FREE and not job.end.bad)
+                                        for job in attempt.jobs)
     if attempt.completed.ms is not None:
-        late = any(span.utc != attempt.completed.utc or span.end > attempt.completed.ms for span in ends)
+        late = any(utc != attempt.completed.utc or end > attempt.completed.ms for end, utc in ends)
         return (None, None) if late else (attempt.completed.ms, attempt.completed.utc)
-    if attempt.completed.bad or not ends or not known or len({span.utc for span in ends}) > 1:
+    if attempt.completed.bad or not ends or not known or len({utc for _, utc in ends}) > 1:
         return None, None
-    return max(span.end for span in ends), ends[0].utc
+    return max(ends)
+
+
+def _unexplained(attempt: Attempt, job: Job, start: float) -> bool:
+    """Work before the trigger, unless this run is shown to have carried the whole job over from an earlier attempt."""
+    if job.end.ms is None or (job.end.ms > start if job.span is None else job.span.start >= start):
+        return False
+    return job.span is None or job.end.ms > start or job_facts(job) not in attempt.carried
 
 
 def window(attempt: Attempt) -> Optional[_Window]:
@@ -127,8 +178,7 @@ def window(attempt: Attempt) -> Optional[_Window]:
     start = attempt.triggered
     if start.ms is None or end is None or utc is None or start.utc != utc or start.ms > end:
         return None
-    # A job may only start before the trigger when it was carried over whole from an earlier attempt.
-    if any(job.span is not None and job.span.start < start.ms < job.span.end for job in attempt.jobs):
+    if any(_unexplained(attempt, job, start.ms) for job in attempt.jobs):
         return None
     return _Window(start.ms, end, utc)
 
@@ -136,8 +186,8 @@ def window(attempt: Attempt) -> Optional[_Window]:
 def _covered(windows: Sequence[_Window]) -> float:
     total, until = 0.0, float("-inf")
     for start, end, _ in sorted(windows):
-        total += max(end - max(start, until), 0)
-        until = max(until, end)
+        added, until = _uncovered(start, end, until)
+        total += added
     return total
 
 
@@ -153,16 +203,17 @@ def _elapsed(attempts: Sequence[Attempt], whole: bool) -> tuple[Optional[float],
     return (max(w.end for w in known) - min(w.start for w in known) if whole else _covered(known)), None
 
 
-def measure(attempts: Sequence[Attempt], names: Mapping[str, str], *, whole: bool,
+def measure(attempts: Sequence[Attempt], names: Names, *, whole: bool,
             complete: bool = True) -> Cost:
     """The `Cost` of distinct ``attempts``; ``complete`` is False when some of the work is known to be unobserved."""
     rows = [_charges(a, names) for a in attempts]
-    contributors = _contributions(_distinct(charge for charges, _ in rows for charge in charges))
+    charges, undisputed = _distinct([found for found, _ in rows])
+    contributors = _contributions(charges)
     total = sum(c.ms for c in contributors)
     elapsed, why = _elapsed(attempts, whole)
     if not complete:
         return Cost(None, None, "work_unobserved", "work_unobserved", total, tuple(contributors))
-    if not rows or not all(known for _, known in rows):
+    if not rows or not undisputed or not all(known for _, known in rows):
         return Cost(None, elapsed, "runner_time_unknown", why, total if contributors else None, tuple(contributors))
     return Cost(total, elapsed, None, why, None, tuple(contributors))
 

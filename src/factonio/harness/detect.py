@@ -645,6 +645,16 @@ def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, An
     }
 
 
+def profile_root_manifests(root: Path, files: set[str], manifests: list[str], entrypoints: list[str],
+                           cli_commands: dict[str, str], add_stack: Callable[[str], None],
+                           add_cmd: Callable[[str, str], None]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Every root manifest but Python's, profiled in order; the ``(package.json, Cargo.toml)`` documents."""
+    pkg = profile_package_json(root, files, manifests, entrypoints, cli_commands, add_stack, add_cmd)
+    cargo = profile_cargo(root, files, manifests, entrypoints, cli_commands, add_stack, add_cmd)
+    profile_other_manifests(root, files, manifests, entrypoints, add_stack, add_cmd)
+    return pkg, cargo
+
+
 def declared_root_commands(root: Path, files: set[str], kinds: tuple[str, ...]) -> list[tuple[str, str]]:
     """``(kind, command)`` of the test / lint / build entries the root manifests among ``files`` declare; no other
     file is opened and nothing runs."""
@@ -657,9 +667,7 @@ def declared_root_commands(root: Path, files: set[str], kinds: tuple[str, ...]) 
     def add_stack(_: str) -> None:
         return None
 
-    profile_package_json(root, files, [], [], {}, add_stack, add_cmd)
-    profile_cargo(root, files, [], [], {}, add_stack, add_cmd)
-    profile_other_manifests(root, files, [], [], add_stack, add_cmd)
+    profile_root_manifests(root, files, [], [], {}, add_stack, add_cmd)
     return found
 
 
@@ -731,9 +739,7 @@ def profile_repo_files(root: Path, files: list[str], truncated: bool, manifest: 
             commands[kind].append(cmd)
 
     pyproject = profile_python_manifests(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
-    pkg = profile_package_json(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
-    cargo = profile_cargo(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
-    profile_other_manifests(root, file_set, manifests, entrypoints, add_stack, add_cmd)
+    pkg, cargo = profile_root_manifests(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
     workspaces = profile_workspaces(root, file_set, pkg, cargo, manifests)
     root_tested = bool(commands["test"])  # subproject `cd <dir> && ...` tests never replace root Python defaults
     polyglot = profile_polyglot_subdirs(root, file_set, workspaces, manifests, add_stack, add_cmd)
