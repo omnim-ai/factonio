@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..arena.arena import ARENA_TARGETS, evaluate_arena, spawn_arena
 from ..config.config import (
     DESIGN_PROVIDERS,
     in_worker_context,
@@ -16,18 +15,7 @@ from ..config.config import (
     resolve_design_provider,
     strict_merge_method,
 )
-from ..harness import HOOK_KINDS
-from ..orchestrator import (
-    WORKSTREAM_MODES,
-    evaluate_verification_panel,
-    spawn_design_card,
-    spawn_verification_pair,
-    start_workstream,
-    workstream_status,
-)
-from ..orchestrator.workstream_done import mark_workstream_done
-from ..repos import AGENT_EDITABLE_REPO_FIELDS, add_repo, owner_only_fields_error, update_repo
-from ..foundation.vocabulary import FORGE_IDS
+from ..foundation.vocabulary import ARENA_TARGETS, FORGE_IDS, HOOK_KINDS, WORKSTREAM_MODES
 from .agent_tools_common import (
     ALLOW_CLOSED_SCHEMA,
     GATE_VERIFY_ON_CI_HELP,
@@ -46,6 +34,8 @@ from .agent_tools_common import (
 def _refuse_owner_only_fields(args: dict[str, Any]) -> None:
     """Agents never set the safety/policy fields in ``OWNER_ONLY_REPO_FIELDS`` (even to ``null``), nor the retired
     ``max_fix_rounds`` spelling of ``max_retries``."""
+    from ..repos import owner_only_fields_error
+
     error = owner_only_fields_error(args)
     if error:
         raise ValueError(error)
@@ -54,6 +44,8 @@ def _refuse_owner_only_fields(args: dict[str, Any]) -> None:
 
 
 def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..repos import add_repo
+
     _refuse_owner_only_fields(args)
     # An omitted merge_method / Retry limit inherits; a present one (even null) is forwarded raw so add_repo fails
     # closed on null or invalid values. An explicit merge_method must be a concrete value (null /
@@ -131,6 +123,8 @@ ADD_REPO_TOOL = ToolSpec(
 
 
 def _tool_update_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..repos import AGENT_EDITABLE_REPO_FIELDS, update_repo
+
     updates = {k: v for k, v in args.items() if k != "repo"}
     _refuse_owner_only_fields(updates)
     unknown = sorted(set(updates) - set(AGENT_EDITABLE_REPO_FIELDS))
@@ -176,6 +170,8 @@ UPDATE_REPO_TOOL = ToolSpec(
 
 
 def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator import start_workstream
+
     if "kind" in args:
         raise ValueError("kind is no longer accepted: pass mode.")
     return start_workstream(
@@ -220,6 +216,8 @@ START_TOOL = ToolSpec(
 
 
 def _tool_spawn_design(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator import spawn_design_card
+
     return spawn_design_card(
         str(args["repo"]),
         str(args["workstream"]),
@@ -263,6 +261,8 @@ SPAWN_DESIGN_TOOL = ToolSpec(
 
 
 def tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator import spawn_verification_pair
+
     # Target fields pass through raw so spawn_verification_pair fails closed on bad input.
     return spawn_verification_pair(
         str(args["repo"]),
@@ -390,6 +390,8 @@ SPAWN_VERIFY_TOOL = ToolSpec(
 
 
 def _tool_evaluate_panel(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator import evaluate_verification_panel
+
     if "pr_number" in args:
         raise ValueError("pr_number is no longer accepted: pass change_id.")
     change_id = strict_int(args.get("change_id"), "change_id")
@@ -432,6 +434,8 @@ EVALUATE_PANEL_TOOL = ToolSpec(
 
 
 def _tool_spawn_arena(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..arena.arena import spawn_arena
+
     return spawn_arena(
         str(args["repo"]),
         args.get("workstream") or None,
@@ -488,6 +492,8 @@ SPAWN_ARENA_TOOL = ToolSpec(
 
 
 def _tool_evaluate_arena(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..arena.arena import evaluate_arena
+
     return evaluate_arena(
         arena_id=args.get("arena_id") or None,
         workstream=args.get("workstream") or None,
@@ -524,6 +530,8 @@ EVALUATE_ARENA_TOOL = ToolSpec(
 
 
 def tool_status(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator import workstream_status
+
     res = workstream_status(
         workstream=args.get("workstream"),
         # An explicit workstream inspects that workstream from any chat; the session scope applies otherwise.
@@ -555,6 +563,8 @@ STATUS_TOOL = ToolSpec(
 
 
 def tool_mark_done(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator.workstream_done import mark_workstream_done
+
     if in_worker_context(kwargs.get("plugin_ctx")):
         raise PermissionError("factonio_mark_done is owner-only and refused in the factonio worker profile and Kanban "
                               "worker runs; the owner runs `hermes factonio done`.")
