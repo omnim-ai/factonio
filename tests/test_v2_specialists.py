@@ -1231,7 +1231,7 @@ class TestRetryHistorySpecialist(_Home):
         live = unit["specialist_review"]
         self.assertEqual((live["state"], live["countersign_id"], live["countersignable"]), ("blocked", None, False))
         self.assertIn("malformed", live["reason"])
-        self.assertIsNone(unit["retry_summary"])  # it may have named a required reviewer: the Retry count is unknown
+        self.assertEqual((unit["retry_summary"]["used"], unit["retry_summary"]["unknown"]), (None, True))  # it may name a required one
         kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         with closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):  # lists the earlier round only
             [review] = sg.specialist_reviews({"k": {"repo": lg.REPO, "target": {"pr_number": 21}, "live_head": OTHER,
@@ -1306,7 +1306,7 @@ class TestRetryHistorySpecialist(_Home):
             if "reviewers" in roster:
                 self.assertEqual(unit["retry_summary"]["rounds"], ["warn", "warn"], roster)  # the landed round is uncleared
             else:  # it may have named a required reviewer: the Retry count is unknown
-                self.assertIsNone(unit["retry_summary"], roster)
+                self.assertEqual((unit["retry_summary"]["used"], unit["retry_summary"]["unknown"]), (None, True), roster)
         cs.revoke_countersign(lg.REPO, 21, signed, why="reconsidered", actor="cli")
         self.assertEqual(self._unit()["retry_summary"]["rounds"], ["fail", "warn"])  # only its own countersign signs it
 

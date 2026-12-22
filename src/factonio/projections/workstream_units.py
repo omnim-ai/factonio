@@ -195,8 +195,7 @@ class WorkstreamFacts:
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
     retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
     builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)
-    verify_rows: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None  # `trail.verify_rows_from_trail`
-    recorded_runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # ``runs`` of archived Cards too
+    unit_retries: Optional[Mapping[str, Mapping[str, Any]]] = None  # `metrics.thread_cards` ``unit_retries``; None: not read
 
     @cached_property
     def evidence(self) -> UnitEvidence:
@@ -206,24 +205,15 @@ class WorkstreamFacts:
                  for cid, runs in self.runs.items()}
         return UnitEvidence(receipt_index(receipts), heads)
 
-    def unit_retries(self, cards: Sequence[Mapping[str, Any]], *, implicit_unit: bool = False) -> Mapping[Any, Any]:
-        """`summarize_unit_retries` of ``cards`` over the recorded evidence: where their recorded runs were read, a
-        displayed ``pass`` is none (any done check without a verdict displays one)."""
-        if self.recorded_runs:
-            cards = [{**c, "verdict": None} if c.get("verdict") == "pass" else c for c in cards]
-        units: Mapping[Any, Any] = summarize_unit_retries(cards, self.recorded_runs or self.runs, implicit_unit=implicit_unit,
-                                                          verify_rows=self.verify_rows)["by_unit"]
-        return units
-
     @cached_property
-    def budgets(self) -> dict[str, Mapping[str, Any]]:
-        """Each counted Build Card's stamped Unit retry entry (``meta["units"]``: `summarize_unit_retries` over every
-        card, archived ones included; else over ``cards``), indexed once by card id."""
-        units = self.meta.get("units")
-        if not isinstance(units, Mapping):
-            units = self.unit_retries(sorted(self.cards, key=chrono_key))
-        return {str(cid): entry for entry in units.values() if isinstance(entry, Mapping)
-                for cid in entry.get("card_ids") or ()}
+    def budgets(self) -> Mapping[str, Mapping[str, Any]]:
+        """Each Card's Unit Retry entry (`summarize_unit_retries` ``entry_of_card``): the workstream's one count over every
+        recorded Card, archived ones included, else (facts built without that read) over ``cards``."""
+        if self.unit_retries is not None:
+            return self.unit_retries
+        entries: Mapping[str, Mapping[str, Any]] = summarize_unit_retries(
+            sorted(self.cards, key=chrono_key), self.runs, implicit_unit=True)["entry_of_card"]
+        return entries
 
     @cached_property
     def landings(self) -> LandingIndex:

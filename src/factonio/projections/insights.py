@@ -35,16 +35,16 @@ from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, 
 from ..metrics.card_repos import observation_run_keys, observation_workstream_repos, resolve_workstream_repo
 from ..metrics.observation import RunSummary, finite_number, summary_matches
 from ..metrics.observation_store import read_run_calls, read_run_summaries
-from ..metrics.kpi import (
-    UnitEntries, entries_by_build, metric_runs, metric_tasks, percentile, phase_active_seconds, unit_entries, unit_executions,
-    verdict_key,
-)
+from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, verdict_key
+from ..metrics.unit_retries import UnitEntries, unit_entries, unit_executions
 from .. import trail
 from ..trail.decisions import workstream_repos_on_conn
 from ..verification.panel import card_targets, card_verdict, classify_phase, parse_unit_slug
 from . import memo, performance
 from .repos import read_registry
-from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_kanban, open_trail, read_watermark
+from .watermark import (
+    STORE_UNAVAILABLE, StoreChangedError, StoreUnavailableError, has_table, open_kanban, open_trail, read_watermark,
+)
 
 RANGES: tuple[str, ...] = ("7d", "30d", "all")  # whole-day buckets
 HOURLY_RANGE = "24h"
@@ -93,7 +93,7 @@ def _workstream(task: Mapping[str, Any]) -> Optional[str]:
 
 def _unit_facts(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
                 entries: UnitEntries) -> list[Fact]:
-    """One ``unit`` fact per executed Build Unit (`kpi.unit_executions`), dated by its earliest counted Build card
+    """One ``unit`` fact per executed Build Unit (`unit_retries.unit_executions`), dated by its earliest counted Build card
     (a cancelled card that never ran is not counted, as in `verification.panel.summarize_unit_retries`)."""
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for task in builds:
@@ -105,7 +105,7 @@ def _unit_facts(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, lis
         dated = [ms for ms in (_ms(t.get("created_at")) for t in group
                                if str(t.get("status") or "").lower() != "cancelled" or runs_by_task.get(t["id"]))
                  if ms is not None]
-        for executions in unit_executions(group, runs_by_task, entries) if dated else []:
+        for executions in unit_executions(group, runs_by_task, entries)[0] if dated else []:
             out.append(Fact("unit", min(dated), _workstream(group[0]), float(executions)))
     return out
 
@@ -133,9 +133,9 @@ def _card_fact(task: dict[str, Any], runs: list[dict[str, Any]]) -> list[Fact]:
 
 
 def card_facts(tasks: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
-               entries: Optional[UnitEntries] = None) -> list[Fact]:
+               entries: UnitEntries) -> list[Fact]:
     """Every fact of ``tasks`` (chronological Factonio cards, archived included) and their ``runs_by_task``;
-    ``entries``: their Units' Retry counts (`kpi.unit_entries`), default: counted from ``tasks`` alone."""
+    ``entries``: their Units' Retry counts (`unit_retries.unit_entries`)."""
     facts: list[Fact] = []
     first: dict[Optional[str], int] = {}
     started: dict[str, int] = {}
@@ -149,7 +149,7 @@ def card_facts(tasks: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[
         if classify_phase(task) == "build":
             builds.append(task)
         facts += _card_fact(task, runs_by_task.get(task["id"], []))
-    facts += _unit_facts(builds, runs_by_task, entries_by_build(tasks, runs_by_task) if entries is None else entries)
+    facts += _unit_facts(builds, runs_by_task, entries)
     facts += [Fact("started", ms, ws, 1.0) for ws, ms in started.items()]
     facts += [Fact("first", ms, ws, 0.0) for ws, ms in first.items()]
     return facts
@@ -395,20 +395,19 @@ class PerformanceInputs(NamedTuple):
     receipts: ReceiptRows
 
 
-def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, str], ReceiptRows]:
+def _read_trail(conn: Optional[sqlite3.Connection], workstreams: Iterable[str], receipts: bool
+                ) -> tuple[dict[str, str], ReceiptRows]:
     """Each workstream's newest ``start_workstream`` repo slug (and, with ``receipts``, every Mechanical
-    Verification decision row, unparsed) in one read transaction, read strictly: an absent `trail.db` (or one without a
+    Verification decision row, unparsed) in the caller's read transaction, read strictly: an absent `trail.db` (or one without a
     ``decisions`` table) is empty, any read error on an existing one propagates."""
-    with open_trail() as conn:
-        if conn is None or not has_table(conn, "decisions"):
-            return {}, []
-        with read_snapshot(conn):
-            repos = workstream_repos_on_conn(conn, workstreams, fail_closed=True)
-            rows = conn.execute("SELECT id, ts, repo_slug, "
-                                f"{trail.workstream_column(conn, 'decisions')} AS workstream, card_id, result, evidence_json "
-                                "FROM decisions WHERE decision IN "
-                                f"({', '.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)})",
-                                MECHANICAL_VERIFY_DECISIONS).fetchall() if receipts else []
+    if conn is None or not has_table(conn, "decisions"):
+        return {}, []
+    repos = workstream_repos_on_conn(conn, workstreams, fail_closed=True)
+    rows = conn.execute("SELECT id, ts, repo_slug, "
+                        f"{trail.workstream_column(conn, 'decisions')} AS workstream, card_id, result, evidence_json "
+                        "FROM decisions WHERE decision IN "
+                        f"({', '.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)})",
+                        MECHANICAL_VERIFY_DECISIONS).fetchall() if receipts else []
     return repos, [dict(r) for r in rows]
 
 
@@ -424,9 +423,10 @@ Board = tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[st
               Optional[str], UnitEntries]
 
 
-def _read_board(with_performance: bool) -> Board:
+def _read_board(with_performance: bool, tconn: Optional[sqlite3.Connection]) -> Board:
     """``(quality tasks, every Factonio Card with performance (specialists included), their runs, their
-    ``owner_admitted`` events, board generation, their Units' Retry counts)`` in one `kanban.db` read transaction."""
+    ``owner_admitted`` events, board generation, their Units' Retry counts)`` in one `kanban.db` read transaction. The
+    counts read their Trail evidence from ``tconn``, strictly; without a Decision Trail they are unknown."""
     try:
         with open_kanban() as conn:
             if conn is None or not has_table(conn, "tasks"):
@@ -439,24 +439,40 @@ def _read_board(with_performance: bool) -> Board:
                     "WHERE assignee = ? ORDER BY created_at ASC", (WORKER_PROFILE,))] if with_performance else []
                 ids = [t["id"] for t in (workers if with_performance else tasks)]
                 runs = metric_runs(conn, ids) if ids else {}
+                names = {ws for ws in map(_workstream, tasks) if ws is not None}
+                rows = trail.verify_rows_from_trail(names, conn=tconn) if tconn is not None and has_table(tconn, "decisions") else {}
                 return tasks, workers, runs, _admissions(conn, ids if with_performance else []), generation, \
-                    unit_entries(conn, tasks, runs, assignee=WORKER_PROFILE)
+                    unit_entries(conn, names, rows, assignee=WORKER_PROFILE)
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
+PAIRED_READ_ATTEMPTS = 3
+
+
 def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[PerformanceInputs]]:
+    """`_read_once`, redone at most `PAIRED_READ_ATTEMPTS` times while an idle `trail.db` changes under it."""
+    for _ in range(PAIRED_READ_ATTEMPTS):
+        try:
+            return _read_once(with_performance)
+        except StoreChangedError:
+            continue
+        except (sqlite3.Error, OSError) as exc:
+            raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    raise StoreUnavailableError(STORE_UNAVAILABLE)
+
+
+def _read_once(with_performance: bool) -> tuple[Snapshot, Optional[PerformanceInputs]]:
     """The quality `Snapshot` and, ``with_performance``, its `PerformanceInputs`: the registry, `kanban.db` and
-    `trail.db` are each read once, so both halves come from the same per-store revisions."""
+    `trail.db` are each read once, so the Retry counts, ownership and both halves come from the same per-store
+    revisions."""
     repos = read_registry()
-    tasks, workers, runs, events, generation, entries = _read_board(with_performance)
-    quality_runs = {t["id"]: runs[t["id"]] for t in tasks if t["id"] in runs}
-    by_ws = _cards_by_workstream(tasks, quality_runs)
-    worker_ws = _cards_by_workstream(workers, runs)
-    try:
-        newest, receipts = _read_trail(sorted({*by_ws, *worker_ws}), with_performance)
-    except (sqlite3.Error, OSError) as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    with open_trail() as tconn, trail.read_trail_snapshot(tconn):
+        tasks, workers, runs, events, generation, entries = _read_board(with_performance, tconn)
+        quality_runs = {t["id"]: runs[t["id"]] for t in tasks if t["id"] in runs}
+        by_ws = _cards_by_workstream(tasks, quality_runs)
+        worker_ws = _cards_by_workstream(workers, runs)
+        newest, receipts = _read_trail(tconn, sorted({*by_ws, *worker_ws}), with_performance)
     workstream_repos = {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
     quality = (card_facts(tasks, quality_runs, entries), workstream_repos, repos)
     if not with_performance:
@@ -474,7 +490,6 @@ def load_snapshot() -> Snapshot:
     return memo.get_or_compute(("insights",), mark.token(), lambda: _read_stores(False)[0])
 
 
-PAIRED_READ_ATTEMPTS = 3
 _T = TypeVar("_T")
 
 

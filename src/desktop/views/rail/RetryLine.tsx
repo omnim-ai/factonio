@@ -1,20 +1,22 @@
 // The Unit head's third line: the one home of its round and retry counts, on a closed and an open Unit alike, from
 // the served `retry_summary` (the list summary: no detail read). `Round N · Retries U of L` through the limit,
 // `Round N · Retries U · limit L` past it, `Round N · Retries U` without a known limit, each with one mark per served
-// round, oldest first; `Round N · Reruns K` with reruns alone; nothing on a clean first pass. An older backend
-// without the field: only an open Unit says `Round N of M` (served `retry`) or `Round N`; never a count or a mark.
+// round, oldest first; `Round N · Retries unknown` when the server cannot tell; `Round N · Reruns K` with reruns
+// alone; nothing on a clean first pass. An older backend without the field: only an open Unit says `Round N of M`
+// (served `retry`) or `Round N`; never a count or a mark.
 import { StateGlyph, stageStateWord } from '../../components/Spine'
 import type { RetrySummaryV2, UnitDetailV2, UnitSummaryV2 } from '../../types/api.generated'
 
 const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+const usedOk = (used: unknown, unknown: unknown) => unknown === true ? used === null : count(used)
 
 /** The served summary when well formed (`null`: served, nothing to count; `undefined`: not served or malformed). */
 function servedSummary(unit: UnitSummaryV2): RetrySummaryV2 | null | undefined {
   const s: unknown = (unit as { retry_summary?: unknown }).retry_summary
   if (s === null) return null
   if (typeof s !== 'object' || s === undefined) return undefined
-  const { used, limit, rounds, reruns } = s as Record<string, unknown>
-  const ok = count(used) && count(reruns) && (limit === null || count(limit)) && Array.isArray(rounds) && rounds.every(r => typeof r === 'string')
+  const { used, unknown, limit, rounds, reruns } = s as Record<string, unknown>
+  const ok = usedOk(used, unknown) && count(reruns) && (limit === null || count(limit)) && Array.isArray(rounds) && rounds.every(r => typeof r === 'string')
   return ok ? s as RetrySummaryV2 : undefined
 }
 
@@ -26,7 +28,7 @@ function Marks({ rounds }: { rounds: RetrySummaryV2['rounds'] }) {
 }
 
 function Retries({ s, n }: { s: RetrySummaryV2; n: number }) {
-  const tally = s.limit === null ? <b key="u">{String(s.used)}</b>
+  const tally = s.used === null || s.limit === null ? <b key="u">{s.used === null ? 'unknown' : String(s.used)}</b>
     : s.used > s.limit ? [<b key="u">{String(s.used)}</b>, ' \u00b7 limit ', <b key="l">{String(s.limit)}</b>]
       : <b key="u">{`${s.used} of ${s.limit}`}</b>
   return <p className="fc2-rt" data-count="retries">
@@ -50,7 +52,7 @@ export function RetryLine({ unit, detail }: { unit: UnitSummaryV2; detail: UnitD
   if (s === undefined) return <LegacyRound detail={detail} />
   if (s === null) return null
   const n = s.rounds.length > 0 ? s.rounds.length : 1
-  if (s.used > 0) return <Retries s={s} n={n} />
+  if (s.used === null || s.used > 0) return <Retries s={s} n={n} />
   if (s.reruns === 0) return null
   return <p className="fc2-rt" data-count="reruns">
     <span>{'Round '}<b key="n">{String(n)}</b>{' \u00b7 Reruns '}<b key="k">{String(s.reruns)}</b></span>

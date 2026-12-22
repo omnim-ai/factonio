@@ -841,7 +841,7 @@ class TestWatchdogUnitRetries(_SeededHome):
                 self.assertNotEqual(found.get("t_v", {}).get("kind"), "retry_cap_reached")
 
     def test_unreadable_workstream_query_falls_back_to_failures(self):
-        with mock.patch("factonio.runtime.watchdog.query_workstream_cards", return_value=("unreadable", [], {})):
+        with mock.patch("factonio.metrics.unit_retries.query_workstreams_cards", return_value=("unreadable", {}, {})):
             found = self._scan(max_retries=2)
         self.assertNotEqual(found.get("t_u2", {}).get("kind"), "retry_cap_reached")
 

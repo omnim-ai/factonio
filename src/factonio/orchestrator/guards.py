@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
-from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
+from ..metrics import define_planned_units, merged_prs_from_trail, workstream_modes_from_trail
+from ..foundation.store_kanban import current_board, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
@@ -158,19 +157,6 @@ def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
         raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
 
 
-def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to."""
-    try:
-        conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
-        if conn is None:
-            raise sqlite3.OperationalError("the database is missing")
-        with closing(conn):
-            parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True)
-    except sqlite3.Error as exc:
-        raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
-    return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
-
-
 def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
     """Basenames of the Workstream's hidden scenario files, from a read-only listing (`walk_scenarios`; no scenario
     is read or executed): ``[]`` without the directory, ``None`` when it cannot be listed completely."""
@@ -207,7 +193,7 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
             f"{unit_label(unit)}: a Retry needs every Verify Card of the Unit finished; still unfinished: "
             f"{', '.join(unfinished)}."
         )
-    ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
+    ledger = build_findings_ledger(tasks, runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_scenario_names(workstream))
     return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries,
                                   snapshot=ledger_snapshot(board, repository, workstream, unit))
@@ -220,7 +206,7 @@ def guard_non_code_only(workstream: str, board: Optional[str], unit: Optional[st
     spawns no assessment either; with an unfinished Verify Card the later guards refuse instead."""
     if not has_build_card(tasks, unit) or unfinished_verify_cards(tasks, unit):
         return
-    ids = open_non_code_only(build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream),
+    ids = open_non_code_only(build_findings_ledger(tasks, runs, mechanical_receipts(workstream),
                                                    unit=unit))
     if ids:
         raise ValueError(

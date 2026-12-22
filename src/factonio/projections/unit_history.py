@@ -239,17 +239,12 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
 
 
 def retry_used(plan: Sequence[RoundPlan], facts: WorkstreamFacts) -> Optional[int]:
-    """Build retries the Unit consumed: the stamped `summarize_unit_retries` entry (archived executions included) of
-    its newest Build counted in one, else the implicit Unit of its own rounds' Cards; ``0`` without a Build, ``None``
-    when the count is unknown."""
-    builds = [rnd.build for rnd in plan if rnd.build is not None]
-    budgets = facts.budgets
-    entry = next((budgets[i] for i in (str(b.get("id")) for b in reversed(builds)) if i in budgets), None)
-    if entry is None and builds:
-        ids = {str(b.get("id")) for b in builds}
-        cards = [c for rnd in plan for c in rnd.cards]
-        entry = next((e for e in facts.unit_retries(cards, implicit_unit=True).values()
-                      if ids & {str(i) for i in e["card_ids"]}), None)
+    """Build retries the Unit consumed: the recorded count (`WorkstreamFacts.budgets`) of its newest Build counted in
+    one, else of its newest check (its Builds may be archived); ``0`` for a Unit that never had a Build, ``None`` when the
+    count is unknown."""
+    cards = [rnd.build for rnd in reversed(plan) if rnd.build is not None]
+    cards += [c for rnd in reversed(plan) for c in reversed(rnd.cards)]
+    entry = next((facts.budgets[i] for i in (str(c.get("id")) for c in cards) if i in facts.budgets), None)
     return entry["retries"] if entry is not None else 0
 
 
@@ -282,8 +277,8 @@ def _round_marks(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
 
 def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels, *,
                  countersigns: Optional[CountersignIndex] = None) -> UnitHistory:
-    """The Unit's display history. ``retry_summary`` is ``None`` when it used no Build retry and replaced nothing,
-    and when its Retry count is unknown;
+    """The Unit's display history. ``retry_summary`` is ``None`` when it used no Build retry and replaced nothing;
+    ``unknown`` (``used`` ``None``): the recorded evidence cannot tell how many it used;
     ``reruns`` counts exactly the earlier runs of its Build Cards, the replaced receipts and the superseded built-in
     check Cards over every round (never Panel lanes, specialists or new rounds); ``limit`` is the effective
     ``max_retries`` (``None`` when unknown), never a round count."""
@@ -296,11 +291,9 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     reruns = (sum(len(row[0]) for rnd, row in zip(plan, prior, strict=True) if rnd.build is not None)
               + sum(len(f.earlier) for f in found if f.governing is not None) + sum(len(r.superseded) for r in plan))
     used = retry_used(plan, facts)
-    if used is None:  # the wire has no unknown count: serve no summary, never an invented one
-        return UnitHistory(cards, mechanical, None)
     if used == 0 and reruns == 0:
         return UnitHistory(cards, mechanical, None)
     max_retries = facts.meta.get("max_retries")
     return UnitHistory(cards, mechanical, {
-        "used": used, "limit": max_retries if type(max_retries) is int and max_retries >= 0 else None,
+        "used": used, "unknown": used is None, "limit": max_retries if type(max_retries) is int and max_retries >= 0 else None,
         "rounds": _round_marks(unit, facts, panels, plan, mechanical, countersigns=countersigns), "reruns": reruns})

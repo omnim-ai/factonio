@@ -495,6 +495,7 @@ def insert_task_runs(db: Path, task_id: str, runs: Any) -> None:
 
 
 SPECIALIST_STAMP = "- Specialist reviewer: `sec` (role=`{}`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
+SPECIALIST_RESULT: dict[str, Any] = {"reviewer_id": "sec", "head_sha": "1" * 40, "reason": "r", "findings": ["f"]}
 
 
 def _verdict(verdict: Any, outcome: str = "completed", **meta: Any) -> dict[str, Any]:
@@ -557,7 +558,7 @@ class TestUnitRetries(unittest.TestCase):
             "a later pass refunds nothing": ({}, [_verdict("reject"), _verdict("pass")], 1),
             "Panel lane": ({"body": "- Unit: `u`\n- Verification panel: `vp_1` (rigor=`high`, vendor=`x`)\n"},
                            [_verdict("reject")], 1),
-            "required specialist": (required, [_verdict("reject", reviewer_id="sec")], 1),
+            "required specialist": (required, [_verdict("reject", **SPECIALIST_RESULT)], 1),
             "advisory specialist": (advisory, [_verdict("reject")], 0),
             "pass": ({}, [_verdict("pass")], 0), "inconclusive": ({}, [_verdict("inconclusive")], 0),
             "crashed": ({}, [{"outcome": "crashed"}], 0), "pending": ({"status": "running"}, [], 0),
@@ -592,7 +593,7 @@ class TestUnitRetries(unittest.TestCase):
             return _fail("a", "spawn_verify", evidence=evidence)
 
         reviewers = [{"role": "required", "card_id": "s", "id": "sec"}, {"role": "advisory", "card_id": "o", "id": "adv"}]
-        runs = {i: [_verdict("reject", reviewer_id="sec")] for i in ("v", "s", "o")}
+        runs = {i: [_verdict("reject", **SPECIALIST_RESULT)] for i in ("v", "s", "o")}
         cases: dict[str, tuple[dict[str, Any], int]] = {
             "receipt": (_fail("a"), 1), "legacy receipt": (_fail("a", "deterministic_verify"), 1),
             "passing receipt": (_fail("a", evidence={"status": "pass"}), 0),
@@ -740,18 +741,6 @@ class TestUnitRetries(unittest.TestCase):
             ok, why = check(bad_entry, 3)  # type: ignore[arg-type]
             self.assertFalse(ok, bad_entry)
             self.assertIn("malformed", why)
-
-    def test_rework_executions_match_the_budget(self):
-        from factonio.metrics.kpi import unit_executions
-
-        self.trail = {"mechanical_verify": [_fail("a")]}
-        tasks = [_card("a", unit="u"), _card("b", unit="u"), _card("l"), _card("m"), _card("never")]
-        runs = {"a": [{}, {}], "l": [{}, {}, {}], "m": [{}]}
-        self.assertEqual(self._retries(tasks[:2], runs), 1)
-        self.assertEqual(sorted(unit_executions(tasks, runs)), [1, 1, 2])
-        self.assertEqual(sorted(unit_executions(tasks[1:], runs)), [1, 1])  # `b` alone reserves nothing
-        self.trail = None
-        self.assertEqual(unit_executions(tasks, runs), [1, 1])  # an unknown count is left out, never averaged as zero
 
 
 def _pr(repo: Optional[str], number: Any) -> dict[str, Any]:

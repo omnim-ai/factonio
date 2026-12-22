@@ -46,7 +46,7 @@ from ..metrics.workstream_summary import (
 )
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
-from ..trail import receipt_history_from_trail, verify_rows_from_trail
+from ..trail import receipt_history_from_trail
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, retry_limit, specialists, store, taxonomy
 from . import unit_history
 from .intervention_reads import load_blocks
@@ -729,9 +729,10 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     (`metrics.thread_cards` ``status_shares``), ``specs`` its `spec_inputs`, ``reviewed`` what each name's
     `specialists.with_reviews` decided over ``index`` (`specialists.rosters`)."""
     gates: dict[str, list[dict[str, Any]]] = {}
+    entries: dict[str, dict[str, dict[str, Any]]] = {}
     keys, snapshots = dict[str, Any](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
-                                  gate_targets=gates, summary_keys=keys, status_shares=shares, closure_inputs=snapshots)
+                                  gate_targets=gates, summary_keys=keys, status_shares=shares, closure_inputs=snapshots, unit_retries=entries)
     whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
     by_ws: dict[Any, list[dict[str, Any]]] = {}
@@ -739,10 +740,9 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
         by_ws.setdefault(card.get("workstream"), []).append(card)
     receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
-    humans, verify_rows = ledger.human_counts_on(tconn, names), verify_rows_from_trail(names, conn=tconn)
-    recorded = {cid: runs.get(cid, []) for cid in seq}
+    humans = ledger.human_counts_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
-        ws) or {}, policies) for ws in names}, verify_rows)
+        ws) or {}, policies) for ws in names}, entries)
     batch: dict[str, WorkstreamFacts] = {}
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -752,8 +752,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], verify_rows=verify_rows,
-                                recorded_runs=recorded)
+            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], unit_retries=entries.get(ws, {}))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
     if reviewed is not None:

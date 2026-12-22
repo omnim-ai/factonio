@@ -4,6 +4,7 @@ findings ledger, Thread Cards, the watchdog, KPIs, Insights and `/v2`."""
 from __future__ import annotations
 
 import contextlib
+import json
 import sqlite3
 import sys
 import time
@@ -19,6 +20,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio import metrics, trail  # noqa: E402
 from factonio.metrics import kpi  # noqa: E402
+from factonio.metrics.unit_retries import unit_executions  # noqa: E402
 from factonio.projections import insights, memo, workstreams  # noqa: E402
 from factonio.runtime import watchdog  # noqa: E402
 from factonio.verification import panel, retry_assessment as ra  # noqa: E402
@@ -26,7 +28,7 @@ from factonio.verification.findings_ledger import unit_builds  # noqa: E402
 from tests import test_findings_ledger as fl  # noqa: E402
 from tests.test_findings_ledger import REPO, SPECIALIST, WS, _board, _bodies, _register, _seed, run  # noqa: E402
 from tests.test_glossary_read_compat import _card, _fail, _verdict  # noqa: E402
-from tests.test_retry_limit import _spawn, assert_assessment_replayed  # noqa: E402
+from tests.test_retry_limit import _spawn, assert_assessment_replayed, assert_spawn_refused  # noqa: E402
 from tests.test_orchestrator_unit_guards import _tools  # noqa: E402
 
 REJECT = run("reject", [{"rule": "r", "kind": "code", "issue": "broken"}])
@@ -38,8 +40,13 @@ def card(cid: str, kind: str, n: int, *, header: str = "", **kw: Any) -> dict[st
     return fl.card(cid, kind, n, header=f"{header}- Pull Request: `{REPO}#7`\n", **kw)
 
 
-def specialist(cid: str, n: int) -> dict[str, Any]:
-    return card(cid, "specialist", n, header=SPECIALIST.format(role="required"))
+def specialist(cid: str, n: int, role: str = "required", **kw: Any) -> dict[str, Any]:
+    return card(cid, "specialist", n, header=SPECIALIST.format(role=role), **kw)
+
+
+def result(verdict: str = "reject", **change: Any) -> dict[str, Any]:
+    """The specialist reviewer ``sec``'s completion, as the Merge Gate requires it."""
+    return run(verdict, ["broken"], **{"reviewer_id": "sec", "head_sha": fl.SHA1, "reason": "r", **change})
 
 
 @contextlib.contextmanager
@@ -57,13 +64,28 @@ def stored(cards: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]], r
         yield home
 
 
-def lose_receipt_body(build_id: str) -> None:
-    """A receipt whose stored evidence is no JSON (the Trail is append-only, so it is written that way)."""
+def lose_receipt_body(build_id: str, text: str = '{"status": "fa', decision: str = "mechanical_verify") -> None:
+    """A receipt (or another ``decision``) whose stored evidence is ``text`` (the Trail is append-only, so it is written that way)."""
     with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn, conn:
         conn.execute("INSERT INTO decisions (id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, "
                      "evidence_json, result) VALUES ('d_lost', '2026-01-01T00:00:00Z', ?, ?, 'verify', ?, 'system', "
-                     "'mechanical_verify', '', '{\"status\": \"fa', 'fail')", (WS, REPO, build_id))
+                     "?, '', ?, 'fail')", (WS, REPO, build_id, decision, text))
     memo.clear()
+
+
+def blocked_retries(build: dict[str, Any]) -> Optional[int]:
+    with contextlib.closing(sqlite3.connect(_board())) as conn:
+        conn.row_factory = sqlite3.Row
+        return watchdog._blocked_unit_retries(conn, [build], "factonio").get(build["id"])
+
+
+def served() -> list[Optional[int]]:
+    """The Retries of each served `/v2` Unit, the same in the list summary and in the detail (a null summary: 0)."""
+    [(detail, _facts)] = workstreams.load_views(only=WS)
+    summaries = [u["retry_summary"] for u in detail["units"]]
+    assert summaries == [u["retry_summary"] for u in workstreams.summary_of(detail, ())["units"]]
+    assert all(s is None or s["unknown"] == (s["used"] is None) for s in summaries)
+    return [0 if s is None else s["used"] for s in summaries]
 
 
 def readers() -> dict[str, Optional[int]]:
@@ -76,12 +98,10 @@ def readers() -> dict[str, Optional[int]]:
         newest = [t for t in blocked if "build" in t["skills"]][-1]
     rework = kpi._compute_kanban_metrics(_board(), range_key="7d", workstream=None, assignee="factonio", now=None)["rework"]
     units = [f.value for f in insights.load_snapshot()[0] if f.kind == "unit"]
-    [(detail, _facts)] = workstreams.load_views(only=WS)
-    summaries = [u["retry_summary"] for u in detail["units"]]  # a queued Build without a Change is served apart
-    used = {None if s is None else s["used"] for s in summaries}
+    used = set(served())  # a queued Build without a Change is served apart
     return {
         "cards": cards["retries"],
-        "watchdog": watchdog._blocked_unit_retries(_board(), [{**newest, "status": "blocked"}], "factonio").get(newest["id"]),
+        "watchdog": blocked_retries({**newest, "status": "blocked"}),
         "kpi": rework["total_retries"] if rework["units_total"] else None,
         "insights": int(units[0]) - 1 if units else None,
         "v2": used.pop() if len(used) == 1 else -1,
@@ -95,7 +115,7 @@ class TestReadersAgree(unittest.TestCase):
         histories: dict[str, tuple[list[dict[str, Any]], dict[str, Any], list[Any]]] = {
             "Code Check": ([a, card("t_v", "code", 20), b], {"t_v": [REJECT]}, []),
             "archived check": ([a, card("t_v", "code", 20, status="archived"), b], {"t_v": [REJECT]}, []),
-            "required specialist": ([a, specialist("t_s", 20), b], {"t_s": [run("reject", ["broken"], reviewer_id="sec", reason="r")]}, []),
+            "required specialist": ([a, specialist("t_s", 20), b], {"t_s": [result()]}, []),
             "receipt": ([a, b], {}, [("t_a", {"status": "fail", "unit": "u1"})]),
             "late check of the first Build": ([a, b, {**card("t_v", "code", 60), "parents": ("t_a",)}], {"t_v": [REJECT]}, []),
         }
@@ -103,7 +123,7 @@ class TestReadersAgree(unittest.TestCase):
             with self.subTest(name), stored(cards, {**build, **runs}, receipts):
                 self.assertEqual(readers(), dict.fromkeys(readers(), 1))
         with stored([a, card("t_v", "code", 20), b], {**build, "t_v": [run("pass")]}):
-            self.assertEqual(readers(), {**dict.fromkeys(readers(), 0), "v2": None})  # `/v2`: null for a clean Unit
+            self.assertEqual(readers(), dict.fromkeys(readers(), 0))
 
     def test_round_charge_readers_report_no_count_for_unreadable_evidence(self):
         cards = [card("t_a", "build", 0), card("t_v", "code", 20), card("t_b", "build", 40)]
@@ -141,9 +161,7 @@ class TestReadersAgree(unittest.TestCase):
                 path.unlink()
             memo.clear()
             self.assertEqual(readers(), dict.fromkeys(readers()))
-            before = set(_bodies())
-            self.assertIs(_spawn(_tools())["ok"], False)
-            self.assertEqual(set(_bodies()), before)
+            assert_spawn_refused(self, _tools(), None)
 
     def test_round_charge_readers_open_the_trail_once_however_many_units(self):
         opens = []
@@ -152,7 +170,7 @@ class TestReadersAgree(unittest.TestCase):
             with stored(cards, {}):
                 with mock.patch.object(trail, "_open_trail_ro", wraps=trail._open_trail_ro) as opened:
                     metrics.thread_cards(_board(), workstream=WS)
-                    watchdog._blocked_unit_retries(_board(), [{**cards[-1], "status": "blocked", "workstream": WS}], "factonio")
+                    blocked_retries({**cards[-1], "status": "blocked", "workstream": WS})
                     insights.load_snapshot()
                     workstreams.load_views(only=WS)
                 opens.append(opened.call_count)
@@ -171,19 +189,16 @@ class TestAdmission(unittest.TestCase):
         }
         for name, (cards, runs, limit) in cases.items():
             with self.subTest(name), stored(cards, {"t_a": [run()], "t_b": [run()], **runs}, limit=limit):
-                self._assert_refused(tools, set(_bodies()))
+                self._assert_refused(tools)
         with stored([a, b, w], {"t_a": [run()], "t_b": [run()], "t_w": [REJECT]}):
             lose_receipt_body("t_a")
-            self._assert_refused(tools, {"t_a", "t_b", "t_w"})
+            self._assert_refused(tools)
 
-    def _assert_refused(self, tools: Any, before: set[str]) -> None:
-        out = _spawn(tools)
-        self.assertIs(out["ok"], False, out)
+    def _assert_refused(self, tools: Any) -> None:
+        out = assert_spawn_refused(self, tools, "evidence")
         self.assertIn("Retry count unknown", out["error"])
         self.assertIn("retries used: unknown", out["error"])
-        self.assertEqual({k: out["retry_limit"][k] for k in ("retries_used", "assessment_task_id", "awaiting")},
-                         {"retries_used": None, "assessment_task_id": None, "awaiting": "evidence"})
-        self.assertEqual(set(_bodies()), before)
+        self.assertEqual((out["retry_limit"]["retries_used"], out["retry_limit"]["assessment_task_id"]), (None, None))
 
     def test_round_charge_allowance_the_last_retry_is_allowed_and_the_real_limit_assesses_once(self):
         tools = _tools()
@@ -236,6 +251,16 @@ class TestBinding(unittest.TestCase):
         self.assertEqual(self._charged([a, {**late, "body": ""}, b], runs), ["b"])  # unstamped: the row's
         self.trail = {"spawn_verify": [{**row, "evidence": {"verify_code_task_id": "v", "unit": "w"}}]}
         self.assertEqual(self._charged([a, b], runs), [])
+
+    def test_round_charge_readers_executions_match_the_count(self):
+        tasks = [_card("a", unit="u"), _card("b", unit="u"), _card("l"), _card("m"), _card("never")]
+        runs = {"a": [{}, {}], "l": [{}, {}, {}], "m": [{}]}
+        for rows, own, want in (({"t1": [_fail("a")]}, tasks, ([1, 1, 2], False)), ({"t1": [_fail("a")]}, tasks[1:], ([1, 1, 2], False)),
+                                ({"t1": []}, tasks[1:], ([1, 1], False)),  # `b` alone neither ran nor was charged
+                                ({}, tasks, ([], True))):  # an unknown count is left out, never averaged as zero
+            entries = panel.summarize_unit_retries(tasks, runs, implicit_unit=True, verify_rows=rows)["entry_of_card"]
+            counts, unknown = unit_executions(own, runs, entries)
+            self.assertEqual((sorted(counts), unknown), want)
 
 
 def spawned(build_id: str, *, workstream: str = WS, **evidence: Any) -> None:
@@ -336,7 +361,7 @@ class TestOneOwner(unittest.TestCase):
         legacy = {**self.V, "skills": "[]", "title": "check"}
         cancelled = {**self.V, "status": "cancelled"}
         link = row("t_a", verify_code_task_id="t_v")
-        reject = {"t_v": [run("reject", ["broken"], reviewer_id="sec")]}
+        reject = {"t_v": [result()]}
         for name, check, alone, linked in (("Code Check", self.V, ["t_b"], ["t_b"]), ("Define", define, [], []),
                                            ("advisory", advisory, [], []), ("legacy", legacy, [], ["t_b"])):
             with self.subTest(name):
@@ -345,7 +370,7 @@ class TestOneOwner(unittest.TestCase):
         self.assertEqual(counted([self.A, cancelled, self.B], {}, link), {"u1": []})  # never ran: nothing was lost
         entry = {"id": "sec", "card_id": "t_v", "role": "required"}
         for check, change, charged in ((required, {}, ["t_b"]), (required, {"id": "perf"}, None), (advisory, {}, None),
-                                       (required, {"role": "advisory"}, ["t_b"]), (advisory, {"role": "advisory"}, []),
+                                       (required, {"role": "advisory"}, None), (advisory, {"role": "advisory"}, []),
                                        (legacy, {}, ["t_b"]), (legacy, {"id": "perf"}, None), (legacy, {"role": "advisory"}, [])):
             with self.subTest(check["title"], change=change):
                 self.assertEqual(counted([self.A, check, self.B], reject, row("t_a", specialists={"reviewers": [
@@ -361,7 +386,7 @@ class TestOneOwner(unittest.TestCase):
             for verdict, head, charged in (("reject", pin.upper(), ["t_b"]), ("pass", pin, []), ("reject", "2" * 40, None),
                                            ("pass", "2" * 40, None), ("reject", None, None)):
                 with self.subTest(name, verdict=verdict, head=head):
-                    runs = {"t_v": [run(verdict, reviewer_id="sec", head_sha=head)]}
+                    runs = {"t_v": [result(verdict, head_sha=head)]}
                     self.assertEqual(counted([self.A, check, self.B], runs, *rows), {"u1": charged})
         for found, charged in ((run(), None), ({"outcome": "changes_requested", "metadata": None}, None),
                                ({"outcome": "crashed", "metadata": None}, [])):  # no result of its reviewer
@@ -392,41 +417,42 @@ class TestOneOwner(unittest.TestCase):
         self.assertLess(visits[1], 2.6 * visits[0])
 
 
+@contextlib.contextmanager
+def denied_reads(table: str, times: int, *, column: Optional[str] = None) -> Iterator[list[int]]:
+    """SQLite refuses the first ``times`` reads of ``table`` (of its ``column``)."""
+    connect, denied = sqlite3.connect, []
+
+    def authorize(action: int, name: Optional[str], field: Optional[str], *_: Any) -> int:
+        if action == sqlite3.SQLITE_READ and name == table and column in (None, field) and len(denied) < times:
+            denied.append(1)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def opened(*args: Any, **kw: Any) -> sqlite3.Connection:
+        conn = connect(*args, **kw)
+        conn.set_authorizer(authorize)
+        return conn
+
+    with mock.patch.object(sqlite3, "connect", opened):
+        yield denied
+
+
 class TestStoreFaults(unittest.TestCase):
     """What the stores cannot say is unknown to admission and to the statistics, never a free Retry."""
 
     CARDS = (card("t_a", "build", 0), card("t_b", "build", 40), card("t_w", "code", 60))
     RUNS = {"t_a": [run()], "t_b": [run()], "t_v": [REJECT], "t_w": [REJECT]}
 
-    @contextlib.contextmanager
-    def _failing_links(self, times: int) -> Iterator[list[int]]:
-        """SQLite refuses the first ``times`` reads of ``task_links``."""
-        connect, denied = sqlite3.connect, []
-
-        def authorize(action: int, table: Optional[str], *_: Any) -> int:
-            if action == sqlite3.SQLITE_READ and table == "task_links" and len(denied) < times:
-                denied.append(1)
-                return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK
-
-        def opened(*args: Any, **kw: Any) -> sqlite3.Connection:
-            conn = connect(*args, **kw)
-            conn.set_authorizer(authorize)
-            return conn
-
-        with mock.patch.object(sqlite3, "connect", opened):
-            yield denied
-
     def test_round_charge_allowance_a_failed_parent_read_refuses_and_reports_no_count(self):
         tools, late = _tools(), {**card("t_v", "code", 50), "parents": ("t_a",)}
         with stored([*self.CARDS[:2], late], self.RUNS, limit=1):
             before = set(_bodies())
-            with self._failing_links(1) as denied:
+            with denied_reads("task_links", 1) as denied:
                 out = _spawn(tools)
             self.assertEqual((out["ok"], len(denied)), (False, 1), out)
             self.assertNotIn("exhausted", out["error"])
             self.assertEqual(set(_bodies()), before)
-            with self._failing_links(10 ** 6):
+            with denied_reads("task_links", 10 ** 6):
                 out = kpi._compute_kanban_metrics(_board(), range_key="7d", workstream=None, assignee="factonio", now=None)
             self.assertEqual((out["rework"]["total_retries"], out["rework"]["units_with_retries"]), (None, None))
             self.assertEqual((out["totals"]["cards"], out["verification"]["code"]["reject"]), (3, 1))  # what was read stays
@@ -441,10 +467,7 @@ class TestStoreFaults(unittest.TestCase):
                          {"panel_lanes": [{"verify_code_task_id": 42}]}, {"specialists": {"reviewers": None}}, *roster):
             with self.subTest(evidence=evidence), stored(list(self.CARDS), self.RUNS, limit=1):
                 spawned("t_a", **evidence)
-                before = set(_bodies())
-                out = _spawn(tools)
-                self.assertEqual((out["ok"], out["retry_limit"]["awaiting"]), (False, "evidence"), out)
-                self.assertEqual(set(_bodies()), before)
+                assert_spawn_refused(self, tools, "evidence")
         for evidence in ({"specialists": {"reviewers": [{**reviewer, "role": "advisory"}]}}, {"verify_behavior_task_id": None},
                          {"specialists": {"reviewers": [{**reviewer, "card_id": None}]}}):
             with self.subTest(evidence=evidence), stored(list(self.CARDS), self.RUNS, limit=1):
@@ -486,20 +509,224 @@ class TestStoreFaults(unittest.TestCase):
             self.assertEqual(shown(), (0, 1, 1))
 
 
-class TestStoredMetadata(unittest.TestCase):
-    def test_round_charge_evidence_survives_the_v2_run_reader(self):
-        from factonio.projections.workstream_reads import load_runs
+class TestOneSnapshot(unittest.TestCase):
+    """One response, one revision per store: a commit during a read is wholly in it or wholly absent."""
 
-        conn = sqlite3.connect(":memory:")
-        conn.executescript("CREATE TABLE tasks (id TEXT, tenant TEXT); CREATE TABLE task_runs (id INTEGER PRIMARY KEY, "
-                           "task_id TEXT, started_at INTEGER, ended_at INTEGER, outcome TEXT, metadata TEXT);"
-                           "INSERT INTO tasks VALUES ('t_1', 'ws-a');")
-        stored_as = {'{"verdict":"rej': '{"verdict":"rej', '["reject"]': '["reject"]', "{}": "{}", '{"big": 1}': "{}",
-                     '{"verdict": null}': '{"verdict":null,"reviewer_id":null,"head_sha":null}', None: None,
-                     '{"verdict": "pass", "reviewer_id": "sec", "head_sha": "h", "big": 1}':
-                         '{"verdict":"pass","reviewer_id":"sec","head_sha":"h"}'}
-        conn.executemany("INSERT INTO task_runs (task_id, metadata) VALUES ('t_1', ?)", [(m,) for m in stored_as])
-        self.assertEqual([r["metadata"] for r in load_runs(conn, ["ws-a"])[0]["t_1"]], list(stored_as.values()))
+    CARDS = (card("t_a", "build", 0), card("t_b", "build", 40))
+    RUNS = {"t_a": [run()], "t_b": [run()]}
+
+    def _fail_first_build(self) -> None:
+        trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_a",
+                           evidence={"status": "fail", "unit": "u1"}, result="fail")
+
+    def _assert_one_revision(self, module: Any, reader: str, show: Any, commit: Any, before: Any, after: Any) -> None:
+        """``commit`` lands right before ``module.reader`` reads."""
+        read, pending = getattr(module, reader), [commit]
+
+        def raced(*args: Any, **kw: Any) -> Any:
+            if pending:
+                pending.pop()()
+            return read(*args, **kw)
+
+        self.assertEqual(show(), before)
+        with mock.patch.object(module, reader, raced):
+            self.assertIn(show(), (before, after))
+        self.assertEqual(show(), after)
+
+    def test_round_charge_readers_kpis_never_mix_two_trail_revisions(self):
+        def show() -> tuple[int, int]:
+            out = metrics.compute_metrics(_board(), range_key="7d")
+            return out["trail"]["decision_count"], out["rework"]["total_retries"]
+
+        with stored(list(self.CARDS), self.RUNS):
+            self._assert_one_revision(kpi, "_trail_metrics", show, self._fail_first_build, (1, 0), (2, 1))
+
+    def test_round_charge_readers_cards_never_mix_two_trail_revisions(self):
+        from factonio.metrics import cards
+
+        def show() -> tuple[int, int]:
+            data = metrics.thread_cards(_board(), workstream=WS)["workstreams"][WS]
+            return len(data["governing_trail"]), data["units"]["u1"]["retries"]
+
+        with stored([*self.CARDS, card("t_v", "code", 60)], {**self.RUNS, "t_v": [REJECT]}):
+            self._assert_one_revision(cards, "workstream_closure_marks_from_trail", show,
+                                      lambda: spawned("t_a", verify_code_task_id="t_v"), (0, 0), (1, 1))
+
+    def test_round_charge_readers_insights_never_mix_two_trail_revisions(self):
+        def show() -> tuple[Any, list[float]]:
+            memo.clear()
+            facts, repos, _ = insights.load_snapshot()
+            return repos[WS], [f.value for f in facts if f.kind == "unit"]
+
+        def commit() -> None:
+            self._fail_first_build()
+            trail.log_decision("start_workstream", workstream=WS, repo_slug="acme/other", phase="define", result="spawned")
+
+        builds = [fl.card("t_a", "build", 0), fl.card("t_b", "build", 40)]  # no Change: the Trail alone says whose they are
+        with stored(builds, self.RUNS):
+            self._assert_one_revision(insights, "_read_trail", show, commit, (REPO, [1.0]), ("acme/other", [2.0]))
+
+    def test_round_charge_readers_insights_report_a_failed_evidence_read_and_recover(self):
+        from tests.test_v2_insights import _tile
+        from tests.test_v2_workstreams import API, _client
+
+        with stored(list(self.CARDS), self.RUNS):
+            self._fail_first_build()
+            _, client = _client()
+
+            def show() -> tuple[int, Any]:
+                got = client.get(API + "/v2/insights", params={"range": "7d"})
+                return got.status_code, _tile(got.json(), "avg_retries")["value"] if got.status_code == 200 else None
+
+            memo.clear()
+            with denied_reads("decisions", 1, column="evidence_json") as denied:
+                self.assertEqual((show(), len(denied)), ((503, None), 1))
+            self.assertEqual(show(), (200, 1.0))  # no memo clearing and no write in between
+
+
+class TestRecordedEvidence(unittest.TestCase):
+    """One validator: what a record cannot say readably, or says twice in conflict, is unknown."""
+
+    A, B = card("t_a", "build", 0), card("t_b", "build", 40)
+    W = card("t_w", "code", 60)
+    RUNS = {"t_a": [run()], "t_b": [run()], "t_w": [REJECT]}
+
+    def _next_build(self, tools: Any) -> tuple[Any, Any]:
+        """``(retries used, what the refusal awaits)`` of the next Build at a limit of 1; an allowed one: ``ok``."""
+        used = readers()["cards"]
+        before = set(_bodies())
+        out = _spawn(tools)
+        if out["ok"]:
+            return used, "ok"
+        if out["retry_limit"]["awaiting"] == "evidence":
+            self.assertEqual(set(_bodies()), before)
+        return used, out["retry_limit"]["awaiting"]
+
+    def test_round_charge_evidence_a_recorded_panel_rejection_charges_once_whatever_the_board_says_now(self):
+        tools = _tools()
+        lanes = [card(f"t_l{i}", "code", 20 + i, header=f"- Verification panel: `vp_1` (rigor=`high`, vendor=`{v}`)\n")
+                 for i, v in enumerate("xy")]
+        for board in ("pass", "reject"):
+            for verdict, consensus, want in (("pass", "pass", 0), ("reject", "reject", 1), ("pass", "reject", 1)):
+                if (board, consensus) == ("reject", "pass"):
+                    continue
+                runs = {**self.RUNS, "t_l0": [run(board)], "t_l1": [run("pass")]}
+                with self.subTest(board=board, consensus=consensus, lane=verdict), \
+                        stored([self.A, *lanes, self.B, self.W], runs, limit=1):
+                    trail.log_decision("verify_panel_consensus", workstream=WS, repo_slug=REPO, phase="verify", result=consensus,
+                                       evidence={"panel_id": "vp_1", "lanes": [{"task_id": "t_l0", "verdict": verdict},
+                                                                              {"task_id": "t_l1", "verdict": "pass"}]})
+                    self.assertEqual(readers(), dict.fromkeys(readers(), want))
+                    self.assertEqual(self._next_build(tools), (want, "assessment" if want else "ok"))
+
+    def test_round_charge_evidence_a_record_that_is_no_object_is_unknown(self):
+        tools = _tools()
+        for text, want in (("[]", None), ("null", None), ('"x"', None), ("7", None), ("{}", None), ('{"verify', None),
+                           ('{"unit": "u1"}', 0)):
+            for decision in ("spawn_verify", "mechanical_verify", "verify_panel_consensus"):
+                if want == 0 and decision != "spawn_verify":
+                    continue
+                with self.subTest(text, decision=decision), stored([self.A, self.B, self.W], self.RUNS, limit=1):
+                    lose_receipt_body("t_a", text, decision)
+                    self.assertEqual(self._next_build(tools), (want, "ok" if want == 0 else "evidence"))
+
+    def test_round_charge_evidence_contradictory_membership_is_unknown_in_either_order(self):
+        tools = _tools()
+        required, advisory = ({"id": i, "card_id": "t_gone", "role": r} for i, r in (("sec", "required"), ("perf", "advisory")))
+        for reviewers, want in (([advisory, required], "evidence"), ([required, advisory], "evidence"),
+                                ([required], "evidence"), ([advisory], "ok")):
+            with self.subTest(reviewers=reviewers), stored([self.A, self.B, self.W], self.RUNS, limit=1):
+                spawned("t_a", specialists={"reviewers": reviewers})
+                self.assertEqual(self._next_build(tools), (0 if want == "ok" else None, want))
+
+    def test_round_charge_evidence_a_unit_is_read_by_the_slug_rule_of_a_card(self):
+        tools = _tools()
+        for unit, want in (("u1", (1, "assessment")), ("U1", (1, "assessment")), ("u2", (0, "ok")), (None, (1, "assessment")),
+                           ("", (None, "evidence")), ("bad unit", (None, "evidence")), (["u1"], (None, "evidence")),
+                           (7, (None, "evidence"))):
+            for decision in ("mechanical_verify", "spawn_verify"):
+                with self.subTest(unit=unit, decision=decision), \
+                        stored([self.A, self.B, card("t_v", "code", 50), self.W], {**self.RUNS, "t_v": [REJECT]}, limit=1):
+                    trail.log_decision(decision, workstream=WS, repo_slug=REPO, phase="verify", card_id="t_a", evidence={
+                        "unit": unit, **({"status": "fail"} if decision == "mechanical_verify" else {"verify_code_task_id": "t_v"})})
+                    self.assertEqual(self._next_build(tools), want)
+
+    def test_round_charge_evidence_a_specialist_result_the_merge_gate_calls_malformed_is_unknown(self):
+        cards = [self.A, specialist("t_s", 20), self.B]
+        for verdict in ("reject", "pass"):
+            for change in ({"reviewer_id": None}, {"reviewer_id": "perf"}, {"head_sha": "2" * 40}, {"reason": " "}, {}):
+                with self.subTest(verdict=verdict, change=change):
+                    rows = row("t_a", head_sha=fl.SHA1, specialists={"policy_revision": None, "reviewers": [
+                        {"id": "sec", "card_id": "t_s", "role": "required", "brief_sha256": "a" * 64}]})
+                    want = None if change else ["t_b"] if verdict == "reject" else []
+                    self.assertEqual(counted(cards, {"t_s": [result(verdict, **change)]}, rows), {"u1": want})
+        dropped = json.loads(result()["metadata"])
+        del dropped["reviewer_id"]
+        for found in (result("block"), {"outcome": "completed", "metadata": json.dumps(dropped)}):
+            self.assertEqual(counted(cards, {"t_s": [found]}), {"u1": None})
+
+    def test_round_charge_evidence_a_roster_that_contradicts_the_cards_stamp_is_unknown(self):
+        cards, entry = [self.A, specialist("t_s", 20), self.B], {"id": "sec", "card_id": "t_s", "role": "required"}
+        for policy, brief, want in ((None, "a" * 64, ["t_b"]), ("b" * 64, "a" * 64, None), (None, "b" * 64, None)):
+            with self.subTest(policy=policy, brief=brief):
+                rows = row("t_a", specialists={"policy_revision": policy, "reviewers": [{**entry, "brief_sha256": brief}]})
+                self.assertEqual(counted(cards, {"t_s": [result()]}, rows), {"u1": want})
+
+
+class TestServedCount(unittest.TestCase):
+    """`/v2` serves the recorded count, whichever of the Unit's Cards are still on the board."""
+
+    def test_round_charge_readers_v2_counts_all_recorded_evidence_of_either_unit_style(self):
+        for unit in ("u1", None):
+            a, b = card("t_a", "build", 0, unit=unit), card("t_b", "build", 40, unit=unit)
+            check = card("t_v", "code", 20, unit=unit)
+            histories: dict[str, tuple[dict[str, Any], dict[str, Any], Optional[int]]] = {
+                "done": (check, REJECT, 1), "archived": ({**check, "status": "archived"}, REJECT, 1),
+                "archived, unreadable": ({**check, "status": "archived"}, TRUNCATED, None), "pass": (check, run("pass"), 0),
+                "required specialist": (specialist("t_v", 20, unit=unit), result(), 1),
+                "advisory specialist": (specialist("t_v", 20, "advisory", unit=unit), result(), 0),
+            }
+            for name, (found, verdict, want) in histories.items():
+                with self.subTest(name, unit=unit), stored([a, found, b], {"t_a": [run(), run()], "t_v": [verdict], "t_b": [run()]}):
+                    self.assertEqual(served(), [want])
+                    rework = metrics.compute_metrics(_board(), range_key="7d")["rework"]
+                    self.assertEqual(rework["total_retries"], want)  # the statistics charge an unstamped Build too
+
+    def test_round_charge_readers_v2_counts_archived_builds_from_their_visible_checks(self):
+        for kind, stamped, linked, n in (("code", True, True, 4), ("behavior", True, True, 4), ("code", False, True, 4),
+                                         ("code", True, True, 2), ("code", True, False, 4)):
+            for status in ("archived", "done"):
+                cards = [c for i in range(n) for c in (
+                    card(f"t_b{i}", "build", 40 * i, status=status),
+                    {**card(f"t_v{i}", kind, 40 * i + 20, unit="u1" if stamped else None),
+                     "parents": (f"t_b{i}",) if linked else ()})]
+                runs = {c["id"]: [REJECT if "v" in c["id"] else run()] for c in cards}
+                with self.subTest(kind, stamped=stamped, linked=linked, n=n, status=status), stored(cards, runs, limit=3):
+                    self.assertEqual(set(served()), {n - 1})
+                    self.assertEqual(readers()["cards"], n - 1)
+
+    def test_round_charge_readers_v2_never_serves_an_unknown_count_as_zero(self):
+        roleless = {**card("t_s", "specialist", 65), "parents": ("t_b",)}
+        for status, linked in (("archived", True), ("done", True), ("done", False)):
+            cards = [card("t_a", "build", 0, status=status), {**card("t_v", "code", 20), "parents": ("t_a",) if linked else ()},
+                     card("t_b", "build", 40, status=status), {**card("t_w", "code", 60), "parents": ("t_b",) if linked else ()},
+                     roleless]
+            runs = {"t_a": [run()], "t_b": [run()], "t_v": [REJECT], "t_w": [run("pass")], "t_s": [result()]}
+            with self.subTest(status=status, linked=linked), stored(cards, runs, limit=3):
+                self.assertEqual((set(served()), readers()["cards"]), ({None}, None))
+
+    def test_round_charge_readers_v2_step_reads_linked_checks_without_a_stamp(self):
+        for unit in ("u1", None):
+            for peer, state in (("done", "not_started"), ("running", "verify")):
+                cards = [card("t_a", "build", 0), card("t_v", "code", 20), card("t_b", "build", 40),
+                         {**card("t_w", "code", 60, unit=unit), "parents": ("t_b",)},
+                         {**card("t_x", "behavior", 61, unit=unit, status=peer), "parents": ("t_b",)}]
+                runs = {"t_a": [run()], "t_b": [run()], "t_v": [REJECT], "t_w": [REJECT],
+                        "t_x": [run("pass")] if peer == "done" else []}
+                with self.subTest(unit=unit, peer=peer), stored(cards, runs, limit=1):
+                    [(detail, _)] = workstreams.load_views(only=WS)
+                    self.assertEqual([u["retry_limit"]["state"] for u in detail["units"]], [state])
+                    self.assertEqual(_spawn(_tools())["retry_limit"]["awaiting"], "assessment" if peer == "done" else "verify")
 
 
 if __name__ == "__main__":

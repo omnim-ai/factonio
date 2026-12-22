@@ -616,8 +616,7 @@ class TestBudget(unittest.TestCase):
     def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
                  _card("t_b2", "build", "cancelled", T0 + 1000, pr=_pr(head=OTHER_SHA))]
-        stamped = {"u-1": {"card_ids": ["t_b0", "t_b1"], "retries": 2}}
-        unit = _unit(cards, meta={"units": stamped})
+        unit = _unit(cards, unit_retries=dict.fromkeys(("t_b0", "t_b1"), {"retries": 2}))
         self.assertEqual(unit["retry_summary"]["used"], 2)
 
 

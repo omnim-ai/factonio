@@ -21,11 +21,13 @@ def _ensure(model: Any, ok: bool, message: str) -> Any:  # `model_validator` tai
 
 
 class RetrySummaryV2(_Wire):  # Build retries ``used`` of the effective ``limit`` (null: unknown, never max rounds), one mark per round, same-round ``reruns``
-    used: int = Field(ge=0); limit: Optional[int] = Field(ge=0); rounds: list[StageStatusV2] = Field(min_length=1); reruns: int = Field(ge=0)
+    # ``unknown``: the recorded evidence cannot tell how many were used, so ``used`` is null and never 0
+    used: Optional[int] = Field(ge=0); unknown: bool = False; limit: Optional[int] = Field(ge=0); rounds: list[StageStatusV2] = Field(min_length=1); reruns: int = Field(ge=0)
 
     @model_validator(mode="after")
     def _counted(self) -> "RetrySummaryV2":
-        return _ensure(self, self.used + self.reruns > 0, "retry_summary is null when used and reruns are both zero")
+        _ensure(self, self.unknown == (self.used is None), "used is null exactly when the count is unknown")
+        return _ensure(self, self.unknown or (self.used or 0) + self.reruns > 0, "retry_summary is null when used and reruns are both zero")
 
 
 class EarlierRunV2(_Wire):  # one earlier execution of a Card, oldest first: a short outcome word (never an error), its span

@@ -699,9 +699,17 @@ def open_trail_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
     return conn
 
 
+# The open connection `trail.retry_decided.one_trail_revision` lends for its path.
+LENT: ContextVar[Optional[tuple[Path, sqlite3.Connection]]] = ContextVar("factonio_trail_lent", default=None)
+
+
 def query_trail_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
     """Read-only `trail.db` handle for every query path: never creates, migrates, or write-locks it
-    (``immutable=1`` only for an idle store whose caller fails closed on a change, see `store_kanban.sqlite_idle`)."""
+    (``immutable=1`` only for an idle store whose caller fails closed on a change, see `store_kanban.sqlite_idle`);
+    inside `one_trail_revision` its shared one."""
+    lent = LENT.get()
+    if lent is not None and lent[0] == path:
+        return lent[1]
     seams = facade()
     conn = seams._open_trail_ro(path, immutable=True) if immutable else seams._open_trail_ro(path)
     try:

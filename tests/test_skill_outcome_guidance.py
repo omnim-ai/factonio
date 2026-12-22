@@ -1023,7 +1023,7 @@ def recheck_meta(report: dict[str, Any], listed: dict[str, str], revision: str, 
 
 # --- Cards rendered by the real builders ---------------------------------------------------------------------------
 
-_BOARD_READS = {"linked_cards": lambda _board, cards: cards, "restricted_scenario_names": lambda _ws: RESTRICTED}
+_BOARD_READS = {"restricted_scenario_names": lambda _ws: RESTRICTED}
 
 def code_card(tasks: list[dict[str, Any]], runs: dict[str, Any], sha: str) -> str:
     """A Code Check Card body as `verify_round_inputs` + `lane_body` assemble it, its board reads served ``tasks`` and

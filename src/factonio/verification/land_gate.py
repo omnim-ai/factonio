@@ -225,7 +225,7 @@ def _same_sha(a: Any, b: Any) -> bool:
     return is_full_sha(a) and is_full_sha(b) and str(a).lower() == str(b).lower()
 
 
-def _malformed_result(meta: Mapping[str, Any], reviewer_id: str, head_sha: Any) -> bool:
+def malformed_result(meta: Mapping[str, Any], reviewer_id: str, head_sha: Any) -> bool:
     """Whether completion ``meta`` is not exactly this reviewer's result for ``head_sha``: a missing key, another
     reviewer or head, an unknown verdict, a blank ``reason`` or ``findings`` that is not a list of strings."""
     if any(k not in meta for k in _RESULT_KEYS):
@@ -259,7 +259,7 @@ def specialist_reviewer_state(entry: Mapping[str, Any], card: Optional[Mapping[s
     meta = card.get("metadata")
     if entry.get("role") != role or not isinstance(meta, Mapping) or card.get("phase") != SPECIALIST_PHASE \
             or card.get("stamp") != stamp or not round_identity or card.get("identity") != round_identity \
-            or _malformed_result(meta, str(entry.get("id")), head_sha):
+            or malformed_result(meta, str(entry.get("id")), head_sha):
         return "malformed"
     return str(meta["verdict"])
 

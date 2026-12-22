@@ -100,15 +100,19 @@ _NEW_OR_PRIOR_BLOCKER = "(new, or a blocking prior one reported open)"
 
 
 def unit_cards(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
-    """The Build and ledger-lane Verify Cards stamped ``unit`` (``None``: unstamped), input order, with ``phase``."""
-    out: list[dict[str, Any]] = []
-    for task in tasks if isinstance(tasks, (list, tuple)) else []:
-        if not isinstance(task, Mapping) or task.get("id") is None or parse_unit_slug(task.get("body")) != unit:
-            continue
-        projected = {**task, "phase": classify_phase_from_card(task)}
-        if projected["phase"] == "build" or card_lane(projected) is not None:
-            out.append(projected)
-    return out
+    """The Build and ledger-lane Verify Cards of ``unit`` (``None``: the implicit one), input order, with ``phase``: by
+    their own Unit stamp, else (a check) by the stamp of the newest Build among its Kanban ``parents``."""
+    cards = [{**t, "phase": classify_phase_from_card(t)} for t in (tasks if isinstance(tasks, (list, tuple)) else ())
+             if isinstance(t, Mapping) and t.get("id") is not None]
+    unit_of = {str(c["id"]): parse_unit_slug(c.get("body")) for c in board_order(cards) if c["phase"] == "build"}
+
+    def owner(card: Mapping[str, Any]) -> Optional[str]:
+        parents = {str(p) for p in card.get("parents") or ()}
+        stamp = parse_unit_slug(card.get("body"))
+        return next((unit_of[b] for b in reversed(unit_of) if b in parents), None) if stamp is None else stamp
+
+    return [c for c in cards if (parse_unit_slug(c.get("body")) if c["phase"] == "build" else owner(c)) == unit
+            and (c["phase"] == "build" or card_lane(c) is not None)]
 
 
 def has_build_card(tasks: Any, unit: Optional[str]) -> bool:

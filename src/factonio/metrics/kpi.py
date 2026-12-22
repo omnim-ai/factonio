@@ -16,16 +16,17 @@ from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional
 
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, query_workstreams_cards, read_snapshot,
+    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, read_snapshot,
     resolve_kanban_db_path, table_columns,
 )
 from ..trail import (
-    BEST_EFFORT_BUDGET_S, VerifyRows, query_decisions as _UNPATCHED_QUERY_DECISIONS, verify_rows_from_trail,
+    BEST_EFFORT_BUDGET_S, one_trail_revision, query_decisions as _UNPATCHED_QUERY_DECISIONS, verify_rows_from_trail,
 )
 from ..foundation.validators import is_full_sha
+from .unit_retries import UnitEntries, unit_entries, unit_executions
 from ..verification.panel import (
     aggregate_panel_verdicts,
     card_targets,
@@ -33,9 +34,6 @@ from ..verification.panel import (
     classify_phase,
     panel_lane,
     parse_panel_tag,
-    parse_unit_slug,
-    retry_count_unknown,
-    summarize_unit_retries,
     valid_mechanical_checks_receipt,
 )
 from ..foundation.vocabulary import (
@@ -53,9 +51,6 @@ from ..foundation.vocabulary import (
 def _facade() -> ModuleType:
     """The `metrics` package facade: patchable seams resolve there at call time."""
     return sys.modules[__name__.rpartition(".")[0]]
-
-
-UnitEntries = Mapping[str, Mapping[str, Any]]  # Build card id -> its Unit's `summarize_unit_retries` entry
 
 
 def percentile(values: list[float], pct: float) -> Optional[float]:
@@ -241,17 +236,18 @@ def compute_metrics(
     trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Compute phase durations, verification pass rates, rework, escape rate, trail and history counts."""
-    result = _compute_kanban_metrics(db_path, range_key=range_key, workstream=workstream, assignee=assignee, now=now,
-                                     trail_db=trail_db)
-    window = RANGE_SECONDS[range_key]
-    now_ts = float(now if now is not None else time.time())
-    cutoff = (now_ts - window) if window is not None else None
-    result["trail"] = _trail_metrics(workstream=workstream, cutoff=cutoff, trail_db=trail_db)
-    rows = _mechanical_checks_rows(workstream=workstream, since=_since_iso(cutoff), trail_db=trail_db)
-    diff_cards = _mechanical_checks_diff_cards(db_path, rows)
-    rows = [ev for ev in rows if _in_assignee_scope(ev, diff_cards, assignee)]
-    _apply_mechanical_checks_metrics(result, rows, diff_cards)
-    result["history"] = _history_metrics(workstream=workstream, trail_db=trail_db)
+    with one_trail_revision(trail_db):  # the Retries and the Trail blocks: one `trail.db` revision
+        result = _compute_kanban_metrics(db_path, range_key=range_key, workstream=workstream, assignee=assignee, now=now,
+                                         trail_db=trail_db)
+        window = RANGE_SECONDS[range_key]
+        now_ts = float(now if now is not None else time.time())
+        cutoff = (now_ts - window) if window is not None else None
+        result["trail"] = _trail_metrics(workstream=workstream, cutoff=cutoff, trail_db=trail_db)
+        rows = _mechanical_checks_rows(workstream=workstream, since=_since_iso(cutoff), trail_db=trail_db)
+        diff_cards = _mechanical_checks_diff_cards(db_path, rows)
+        rows = [ev for ev in rows if _in_assignee_scope(ev, diff_cards, assignee)]
+        _apply_mechanical_checks_metrics(result, rows, diff_cards)
+        result["history"] = _history_metrics(workstream=workstream, trail_db=trail_db)
     return result
 
 
@@ -456,7 +452,7 @@ def _ratio(numerator: int, denominator: int, digits: int) -> Optional[float]:
     return round(numerator / denominator, digits) if denominator else None
 
 
-def _rework_block(impl_run_counts: list[int], unit_executions: list[int], *, unknown: bool = False) -> dict[str, Any]:
+def _rework_block(impl_run_counts: list[int], unit_executions: list[int], unknown: bool = False) -> dict[str, Any]:
     """Legacy per-card rework keys plus unified `Retry` keys over executed Build Units.
 
     ``cards_with_rework`` / ``first_pass_rate`` count Units (a stamped ``(workstream, unit)`` group, else one card), so
@@ -479,46 +475,6 @@ def _rework_block(impl_run_counts: list[int], unit_executions: list[int], *, unk
     }
 
 
-def unit_entries(conn: sqlite3.Connection, tasks: Sequence[dict[str, Any]],
-                 runs_by_task: Mapping[str, list[dict[str, Any]]], *, assignee: str,
-                 trail_db: Optional[Path] = None) -> UnitEntries:
-    """The one Retry count (`summarize_unit_retries`) of every stamped Unit of ``tasks``' Workstreams by Build card id,
-    from all their cards: a check, specialist or Build outside the metric window still decides a charge in it.
-    ``runs_by_task`` serves only cards without a Workstream."""
-    loose = [t for t in tasks if not t.get("workstream")]
-    names = {str(t["workstream"]) for t in tasks if t.get("workstream")}
-    status, cards, runs = query_workstreams_cards(Path(), workstreams=sorted(names), assignee=assignee, conn=conn)
-    if status != "ok":
-        raise sqlite3.DatabaseError(f"kanban.db is {status}")
-    return entries_by_build([*loose, *(c for mine in cards.values() for c in mine)],
-                             {**{t["id"]: runs_by_task.get(t["id"], []) for t in loose}, **runs},
-                             verify_rows_from_trail(names, db_path=trail_db))
-
-
-def entries_by_build(cards: Sequence[dict[str, Any]], runs: Mapping[str, list[dict[str, Any]]],
-                     verify_rows: Optional[VerifyRows] = None) -> UnitEntries:
-    """Every stamped Unit's `summarize_unit_retries` entry over ``cards``, by Build card id."""
-    return {cid: e for e in summarize_unit_retries(cards, runs, verify_rows=verify_rows)["by_unit"].values() for cid in e["card_ids"]}
-
-
-def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
-                    entries: Optional[UnitEntries] = None) -> list[int]:
-    """Budgeted executions per Build Unit: a stamped ``(workstream, unit)`` group that ran, holds repeat cards or a charged one (one,
-    plus its ``impl_tasks`` the Unit was charged for in ``entries``, default: `summarize_unit_retries` over
-    ``impl_tasks``), else one Unit of one execution per unstamped Build card that ran (unstarted singletons never
-    count). A Unit whose Retry count is unknown is left out, never averaged as zero."""
-    stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
-    entries = entries_by_build(stamped, runs_by_task) if entries is None else entries
-    groups: dict[str, tuple[Mapping[str, Any], list[str]]] = {}
-    for cid in (str(t["id"]) for t in stamped):
-        if cid in entries:  # else a cancelled card that never ran
-            groups.setdefault(entries[cid]["card_ids"][0], (entries[cid], []))[1].append(cid)
-    executions = [1 + len(set(entry["charged_ids"]) & set(own)) for entry, own in groups.values()
-                  if entry["charged_ids"] is not None and (len(own) > 1 or own[0] in entry["charged_ids"] or runs_by_task.get(own[0]))]
-    stamped_ids = {t["id"] for t in stamped}
-    return executions + [1 for t in impl_tasks if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
-
-
 def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
     panel_counts = _empty_panel_counts()
     for lanes in panel_lanes.values():
@@ -535,7 +491,7 @@ def _tally_metric_tasks(
     entries: Optional[UnitEntries] = None,
 ) -> dict[str, Any]:
     """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes.
-    ``entries`` ``None``: the Units' Retry evidence could not be read, so every stamped Unit is unknown."""
+    ``entries`` ``None``: the Units' Retry evidence could not be read, so every Unit is unknown."""
     phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
     phase_counts = {p: {"count": 0, "done": 0} for p in phase_durations}
     verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("code", "behavior")}
@@ -571,8 +527,7 @@ def _tally_metric_tasks(
         "phase_counts": phase_counts,
         "verdicts": verdicts,
         "impl_run_counts": impl_run_counts,
-        "unit_executions": unit_executions(impl_tasks, runs_by_task, entries or {}),
-        "retries_unknown": entries is None or any(retry_count_unknown(entries.get(str(t["id"]))) for t in impl_tasks),
+        "unit_executions": unit_executions(impl_tasks, runs_by_task, entries),
         "escape_count": escape_count,
         "panel_lanes": panel_lanes,
     }
@@ -609,7 +564,9 @@ def _compute_kanban_metrics(
             runs_by_task = metric_runs(conn, [t["id"] for t in tasks])
 
             try:
-                entries: Optional[UnitEntries] = unit_entries(conn, tasks, runs_by_task, assignee=assignee, trail_db=trail_db)
+                names = {str(t["workstream"]) for t in tasks if t.get("workstream")}
+                entries: Optional[UnitEntries] = unit_entries(conn, names, verify_rows_from_trail(names, db_path=trail_db),
+                                                              assignee=assignee)
             except sqlite3.Error:
                 entries = None
             acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"], entries)
@@ -620,7 +577,7 @@ def _compute_kanban_metrics(
             _fill_phases(empty["phases"], phase_durations, phase_counts)
             empty["verification"] = _verification_block(verdicts)
 
-            empty["rework"] = _rework_block(impl_run_counts, acc["unit_executions"], unknown=acc["retries_unknown"])
+            empty["rework"] = _rework_block(impl_run_counts, *acc["unit_executions"])
 
             verified_total = max(verdicts["code"]["pass"], verdicts["behavior"]["pass"])
             empty["escapes"] = {

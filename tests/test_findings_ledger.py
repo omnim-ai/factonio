@@ -443,8 +443,8 @@ def tied_older_build_pass(lane: str, *, seqs: bool = True) -> tuple[list[dict[st
     tasks = [tied("t_z_old", "build", s(1)), tied("t_a_new", "build", s(2)),
              tied("t_m_find", lane, s(3), header=header, parents=("t_a_new",)),
              tied("t_b_late", lane, s(4), header=header, parents=("t_z_old",))]
-    runs = {"t_m_find": [run("reject", [{"rule": "r", "input": "i", "observed": "o", "expected": "e"}])],
-            "t_b_late": [run("pass", [], prior_findings=[{"id": "t_m_find#1", "status": "fixed"}])]}
+    own = {"reviewer_id": "sec", "head_sha": SHA1, "reason": "r"}
+    runs = {"t_m_find": [run("reject", ["f"], **own)], "t_b_late": [run("pass", [], **own, prior_findings=[{"id": "t_m_find#1", "status": "fixed"}])]}
     return tasks, runs
 
 

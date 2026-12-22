@@ -21,9 +21,7 @@ from ..foundation.vocabulary import ASSESS_PHASE, HOLDOUT_REDACTED
 from ..verification.findings_ledger import (
     newest_round_has_evidence, newest_round_verdicts, unfinished_verify_cards, unit_builds,
 )
-from ..verification.panel import (
-    classify_phase_from_card, parse_unit_slug, summarize_unit_retries,
-)
+from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
     assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decision_effect,
@@ -90,7 +88,7 @@ class RetryInputs(NamedTuple):
     decisions: Optional[Sequence[Mapping[str, Any]]]  # ``retry_limit_decision`` rows, append order
     receipts: Optional[Sequence[Mapping[str, Any]]]  # Mechanical Verification rows, append order
     mode: Optional[str] = None  # the Workstream's resolved mode (start evidence first), as the Build guard reads it
-    verify_rows: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None  # `trail.verify_rows_from_trail`
+    entries: Mapping[str, Mapping[str, Any]] = {}  # card id -> its Unit's Retry count (`metrics.thread_cards` ``unit_retries``)
 
 
 def outcome_name(code: str, mode: Optional[str]) -> str:
@@ -337,10 +335,11 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
     return ("owner_decision" if assessment_awaiting(card.get("status")) == "owner_decision" else "assessment"), None, card
 
 
-def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+def _unit_view(ctx: _Ctx, unit: Optional[str]) -> Optional[dict[str, Any]]:
     builds = unit_builds(ctx.inp.tasks, unit)
     if not builds:
         return None
+    entry = ctx.inp.entries.get(str(builds[-1]["id"]))
     state, decision, card = _state(ctx, unit, entry, builds)
     if state is None:
         return None
@@ -380,10 +379,8 @@ def unit_views(inp: Optional[RetryInputs], workstream: str, cards: Sequence[Card
     if inp is None or inp.decisions is None or inp.receipts is None:
         return {}
     ctx = _Ctx(inp, workstream, {str(c.get("id")): c for c in cards}, attempts, roots)
-    entries = summarize_unit_retries(inp.tasks, inp.runs, max_retries=inp.max_retries, implicit_unit=True,
-                                     verify_rows=inp.verify_rows)["by_unit"]
     units = {parse_unit_slug(t.get("body")) for t in inp.tasks if classify_phase_from_card(t) == "build"}
-    views = (_unit_view(ctx, unit, entries.get(unit)) for unit in sorted(units, key=lambda u: (u is not None, u or "")))
+    views = (_unit_view(ctx, unit) for unit in sorted(units, key=lambda u: (u is not None, u or "")))
     return {v["build_id"]: v for v in views if v is not None}
 
 

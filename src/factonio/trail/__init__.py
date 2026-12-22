@@ -108,7 +108,8 @@ if TYPE_CHECKING:
     )
     from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
     from .retry_decided import (
-        VerifyRows as VerifyRows, retry_decided_id as retry_decided_id, retry_decided_locked as retry_decided_locked,
+        VerifyRows as VerifyRows, one_trail_revision as one_trail_revision, retry_decided_id as retry_decided_id,
+        retry_decided_locked as retry_decided_locked,
         verify_rows_from_trail as verify_rows_from_trail,
     )
     from .gate_snapshots import (
@@ -210,7 +211,7 @@ else:
         "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail "
         "workstream_repos_from_trail",
         ".closure_marks": "workstream_closure_marks_from_trail",
-        ".retry_decided": "VerifyRows retry_decided_id retry_decided_locked verify_rows_from_trail",
+        ".retry_decided": "VerifyRows one_trail_revision retry_decided_id retry_decided_locked verify_rows_from_trail",
         ".gate_snapshots": "MAX_GATE_CHECKS PENDING_TTL_S TERMINAL_TTL_S capture_gate_snapshot gate_snapshot_tokens "
         "gate_snapshots_dir is_gate_snapshot_due public_gate_snapshot read_gate_snapshot "
         "read_gate_snapshots_for_targets write_gate_snapshot",

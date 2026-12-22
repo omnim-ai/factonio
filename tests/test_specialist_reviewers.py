@@ -291,7 +291,7 @@ class TestBuiltInReadersIgnoreSpecialistCards(unittest.TestCase):
         self.assertEqual(acc["verdicts"], {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("code", "behavior")})
         self.assertEqual(acc["panel_lanes"], {})
         self.assertTrue(all(v["count"] == 0 for v in acc["phase_counts"].values()))
-        kinds = {f.kind for f in insights.card_facts([task], {"t_spec": runs})}
+        kinds = {f.kind for f in insights.card_facts([task], {"t_spec": runs}, {})}
         self.assertFalse(kinds & {"code", "behavior"} or any(k.startswith("phase:") for k in kinds), kinds)
 
     def _metrics_db(self, path: Any, extra: tuple[tuple[Any, ...], ...] = ()) -> Any:

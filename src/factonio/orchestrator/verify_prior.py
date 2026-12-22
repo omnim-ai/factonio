@@ -20,7 +20,7 @@ from ..verification.findings_ledger import (
 from ..verification.review_correction import (
     REVIEW_CONTRACT_STAMP, build_corrections, render_review_history, requires_review_contract,
 )
-from .guards import linked_cards, restricted_scenario_names, unit_label
+from .guards import restricted_scenario_names, unit_label
 
 
 def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[str]) -> dict[str, Any]:
@@ -39,7 +39,7 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
     lanes = completed_verdict_lanes(tasks, runs, unit=unit) & set(VERIFY_LANES)
     out: dict[str, Any] = {"code": None, "behavior": None, "builds": build_card_count(tasks, unit), "history": {}}
     if lanes:
-        cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
+        cards, hidden = tasks, restricted_scenario_names(workstream)
         ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
         recorded = recorded_findings(cards, runs, unit=unit)
         out.update({lane: prior_findings(ledger, lane, recorded) for lane in lanes})

@@ -26,14 +26,14 @@ from ..config.config import (
 )
 from ..foundation.store_kanban import (
     open_kanban_ro,
-    query_workstream_cards,
+    read_snapshot,
     resolve_kanban_db_path,
     select_list,
     table_columns,
 )
 from ..trail import verify_rows_from_trail
 from ..summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
-from ..verification.panel import classify_phase, parse_unit_slug, summarize_unit_retries
+from ..verification.panel import classify_phase, parse_unit_slug
 from ..foundation.vocabulary import scrub_public
 from ..metrics.card_activity import (
     batched_card_activity,
@@ -45,6 +45,7 @@ from ..metrics.card_activity import (
     run_dir_activity_ts,
     workspace_activity_ts,
 )
+from ..metrics.unit_retries import unit_entries
 
 logger = logging.getLogger("factonio.watchdog")
 
@@ -308,9 +309,9 @@ def scan_stuck_cards(
     ambiguous: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
     try:
-        with closing(conn):
+        with closing(conn), read_snapshot(conn):
             rows, activity = _load_watched_cards(conn, assignee)
-            opts["unit_retries"] = _blocked_unit_retries(db_path, rows, assignee)
+            opts["unit_retries"] = _blocked_unit_retries(conn, rows, assignee)
             for row in rows:
                 _evaluate_card(dict(row), activity, opts, findings, ambiguous)
     except sqlite3.Error as exc:
@@ -332,32 +333,19 @@ def scan_stuck_cards(
     return [scrub_public(f) for f in findings]
 
 
-def _blocked_unit_targets(rows: list[Any]) -> dict[str, list[tuple[Any, str]]]:
-    """``{workstream: [(task_id, unit)]}`` for blocked Build cards stamped with a valid Unit."""
-    out: dict[str, list[tuple[Any, str]]] = {}
-    for row in rows:
-        task = dict(row)
-        unit = parse_unit_slug(task.get("body")) if task.get("status") == "blocked" and task.get("workstream") else None
-        if unit is not None and classify_phase(task) == "build":
-            out.setdefault(str(task["workstream"]), []).append((task["id"], unit))
-    return out
-
-
-def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict[Any, int]:
-    """Unified Unit retries (`summarize_unit_retries`) per blocked Unit-stamped Build card, read-only.
+def _blocked_unit_retries(conn: sqlite3.Connection, rows: list[Any], assignee: str) -> dict[Any, int]:
+    """The Unit's Retries (`metrics.unit_retries.unit_entries`) per blocked Unit-stamped Build card, read-only.
 
     A Unit whose cards or Retry count cannot be read contributes nothing (``consecutive_failures`` still applies).
     """
-    out: dict[Any, int] = {}
-    blocked = _blocked_unit_targets(rows)
-    verify_rows = verify_rows_from_trail(blocked)
-    for workstream, targets in blocked.items():
-        status, tasks, runs = query_workstream_cards(db_path, workstream=workstream, assignee=assignee)
-        by_unit = summarize_unit_retries(tasks, runs, verify_rows=verify_rows)["by_unit"] if status == "ok" else {}
-        for task_id, unit in targets:
-            if unit in by_unit and by_unit[unit]["retries"] is not None:
-                out[task_id] = by_unit[unit]["retries"]
-    return out
+    blocked = {t["id"]: str(t["workstream"]) for t in map(dict, rows) if t.get("status") == "blocked" and t.get("workstream")
+               and parse_unit_slug(t.get("body")) is not None and classify_phase(t) == "build"}
+    names = set(blocked.values())
+    try:
+        entries = unit_entries(conn, names, verify_rows_from_trail(names), assignee=assignee) if names else {}
+    except sqlite3.Error:
+        return {}
+    return {cid: entries[cid]["retries"] for cid in blocked if cid in entries and entries[cid]["retries"] is not None}
 
 
 def _load_watched_cards(conn: sqlite3.Connection, assignee: str) -> tuple[list[Any], dict[str, dict[Any, Any]]]:

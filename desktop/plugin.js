@@ -18503,14 +18503,15 @@ function DependenciesRow({ plan, open, controls, onToggle }) {
 // src/desktop/views/rail/RetryLine.tsx
 import { jsx as jsx68, jsxs as jsxs59 } from "react/jsx-runtime";
 var count2 = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+var usedOk = (used, unknown) => unknown === true ? used === null : count2(used);
 function servedSummary(unit) {
   const s = unit.retry_summary;
   if (s === null)
     return null;
   if (typeof s !== "object" || s === undefined)
     return;
-  const { used, limit, rounds, reruns } = s;
-  const ok = count2(used) && count2(reruns) && (limit === null || count2(limit)) && Array.isArray(rounds) && rounds.every((r) => typeof r === "string");
+  const { used, unknown, limit, rounds, reruns } = s;
+  const ok = usedOk(used, unknown) && count2(reruns) && (limit === null || count2(limit)) && Array.isArray(rounds) && rounds.every((r) => typeof r === "string");
   return ok ? s : undefined;
 }
 function Marks2({ rounds }) {
@@ -18526,8 +18527,8 @@ function Marks2({ rounds }) {
   });
 }
 function Retries({ s, n }) {
-  const tally = s.limit === null ? /* @__PURE__ */ jsx68("b", {
-    children: String(s.used)
+  const tally = s.used === null || s.limit === null ? /* @__PURE__ */ jsx68("b", {
+    children: s.used === null ? "unknown" : String(s.used)
   }, "u") : s.used > s.limit ? [/* @__PURE__ */ jsx68("b", {
     children: String(s.used)
   }, "u"), " · limit ", /* @__PURE__ */ jsx68("b", {
@@ -18583,7 +18584,7 @@ function RetryLine({ unit, detail }) {
   if (s === null)
     return null;
   const n = s.rounds.length > 0 ? s.rounds.length : 1;
-  if (s.used > 0)
+  if (s.used === null || s.used > 0)
     return /* @__PURE__ */ jsx68(Retries, {
       s,
       n

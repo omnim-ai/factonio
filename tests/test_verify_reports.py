@@ -1094,7 +1094,7 @@ def _governing_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, A
                 **({} if verdict else {"outcome": "changes_requested"})}
 
     def fixed(cid: str) -> dict[str, Any]:
-        return run("pass", [], head_sha=SHA_2,
+        return run("pass", [], head_sha=SHA_2, reviewer_id="sec", reason="r",
                    prior_findings=[{"id": f"{cid}#1", "status": "fixed", "evidence": f"tested {cid}"}])
 
     tasks, runs = [card("t_b1", "build", 0), card("t_b2", "build", 8)], {"t_b1": [run(head_sha=SHA_1)],

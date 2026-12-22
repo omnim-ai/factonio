@@ -1338,7 +1338,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             for name, summary in names.items():
                 with self.subTest(name=name):
                     self.assertNotIn("rounds", json.dumps({**summary, "units": [{k: v for k, v in u.items() if k != "retry_summary"} for u in summary["units"]]}))
-                    self.assertTrue(all(u["retry_summary"] is None or set(u["retry_summary"]) == {"used", "limit", "rounds", "reruns"} for u in summary["units"]))
+                    self.assertTrue(all(u["retry_summary"] is None or set(u["retry_summary"]) == {"used", "unknown", "limit", "rounds", "reruns"} for u in summary["units"]))
                     detail = self._get(client, f"/v2/workstreams/{name}").json()
                     for key in ("status", "title", "version", "framing_steps", "human_decision_count"):
                         self.assertEqual(detail[key], summary[key])

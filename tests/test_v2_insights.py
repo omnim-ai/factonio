@@ -33,6 +33,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.projections import insights, memo  # noqa: E402
 from factonio.projections.insights import DAY_MS, Fact  # noqa: E402
+from factonio.verification.panel import summarize_unit_retries  # noqa: E402
 
 try:  # the `property-tests` toolchain (`uv run --with hypothesis==6.131.9`); the seeded stdlib driver always runs
     from hypothesis import configuration, given, settings
@@ -96,6 +97,11 @@ class TestBucketEdges(unittest.TestCase):
             insights.bucket_edges("90d", NOW_MS, None)
 
 
+def _facts(tasks: list[dict[str, Any]], runs: dict[str, Any]) -> list[Fact]:
+    """`insights.card_facts` with the Retry counts of these Cards alone."""
+    return insights.card_facts(tasks, runs, summarize_unit_retries(tasks, runs, implicit_unit=True)["entry_of_card"])
+
+
 @mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestCardFacts(unittest.TestCase):
     """`card_facts` keeps the `metrics.kpi` rules and dates each fact as the Specification decides."""
@@ -112,7 +118,7 @@ class TestCardFacts(unittest.TestCase):
                  self._task("c2", "[verify:code] y", "factonio:verify-code", created=20.0, completed=950.0)]
         runs = {"c1": [{"metadata": json.dumps({"verdict": "pass"}), "outcome": "completed"}],
                 "c2": [{"metadata": json.dumps({"verdict": "reject"}), "outcome": "completed"}]}
-        verdicts = sorted(f for f in insights.card_facts(tasks, runs) if f.kind in ("code", "behavior"))
+        verdicts = sorted(f for f in _facts(tasks, runs) if f.kind in ("code", "behavior"))
         self.assertEqual(verdicts, [Fact("code", 900_000, "ws-a", 1.0), Fact("code", 950_000, "ws-a", 0.0)])
 
     def test_units_escapes_starts_and_durations(self):
@@ -130,14 +136,14 @@ class TestCardFacts(unittest.TestCase):
         ]
         run = {"started_at": 100.0, "ended_at": 130.0, "outcome": "completed", "metadata": "{}"}
         runs = {"b1": [run], "b2": [run, run], "b3": [run, run, run]}
-        facts = insights.card_facts(tasks, runs)
+        facts = _facts(tasks, runs)
         by_kind: dict[str, list[Fact]] = {}
         for f in facts:
             by_kind.setdefault(f.kind, []).append(f)
         self.assertEqual(sorted(by_kind["unit"]), [Fact("unit", 10_000, "ws-a", 1.0), Fact("unit", 50_000, "ws-b", 1.0)])
         rejected = [{"decision": "mechanical_verify", "card_id": "b1", "evidence": {"status": "fail"}}]
         with mock.patch("factonio.verification.panel.verify_rows_from_trail", return_value={"ws-a": rejected}):
-            self.assertIn(Fact("unit", 10_000, "ws-a", 2.0), insights.card_facts(tasks, runs))
+            self.assertIn(Fact("unit", 10_000, "ws-a", 2.0), _facts(tasks, runs))
         self.assertEqual(by_kind["escape"], [Fact("escape", 70_000, "ws-a", 1.0)])
         # Earliest *live* card: ws-a's archived Define card does not start it; ws-c has no live card.
         self.assertEqual(sorted(by_kind["started"]), [Fact("started", 10_000, "ws-a", 1.0),
@@ -158,7 +164,7 @@ class TestCardFacts(unittest.TestCase):
         runs = {"blk": [{"outcome": "inconclusive", "metadata": "{}", "ended_at": 70.0}],
                 "rdy": [{"outcome": "changes_requested", "metadata": "{}", "ended_at": None}],
                 "bare": [{"outcome": "changes_requested", "metadata": "{}", "ended_at": 80.0}]}
-        verdicts = sorted(f for f in insights.card_facts(tasks, runs) if f.kind in ("code", "behavior"))
+        verdicts = sorted(f for f in _facts(tasks, runs) if f.kind in ("code", "behavior"))
         self.assertEqual(verdicts, [Fact("behavior", 80_000, "ws-a", 0.0), Fact("code", 20_000, "ws-a", 0.0),
                                     Fact("code", 70_000, "ws-a", 0.0)])
 
@@ -170,7 +176,7 @@ class TestCardFacts(unittest.TestCase):
                             created=300.0, ws="ws-b", body=stamped),
                  self._task("ran-b", "[build] b", "factonio:build", created=400.0, ws="ws-b", body=stamped)]
         run = {"started_at": 600.0, "ended_at": 630.0, "outcome": "completed", "metadata": "{}"}
-        units = sorted(f for f in insights.card_facts(tasks, {"ran": [run], "ran-c": [run], "ran-b": [run]})
+        units = sorted(f for f in _facts(tasks, {"ran": [run], "ran-c": [run], "ran-b": [run]})
                        if f.kind == "unit")
         self.assertEqual(units, [Fact("unit", 300_000, "ws-b", 1.0), Fact("unit", 500_000, "ws-a", 1.0)])
 
@@ -178,7 +184,7 @@ class TestCardFacts(unittest.TestCase):
         for bad in (None, True, "5", float("nan"), float("inf")):
             task = self._task("c", "[verify:code] x", "factonio:verify-code", created=bad, completed=bad)
             with self.subTest(bad=bad):
-                self.assertEqual(insights.card_facts([task], {}), [])
+                self.assertEqual(_facts([task], {}), [])
 
 
 class TestFoldTiles(unittest.TestCase):

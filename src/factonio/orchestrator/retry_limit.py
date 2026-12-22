@@ -20,7 +20,9 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_idempotency_key, validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..harness import resolve_holdout_scope
-from ..trail import log_decision_once, query_decisions_in_append_order, record_transition, retry_decided_id
+from ..trail import (
+    log_decision_once, one_trail_revision, query_decisions_in_append_order, record_transition, retry_decided_id,
+)
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
     newest_round_verdicts, open_advisories_only, render_findings_ledger,
@@ -41,7 +43,7 @@ from ..verification.retry_assessment import (
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    closure_cards, guard_closed_workstream, ledger_snapshot, linked_cards, mechanical_receipts,
+    closure_cards, guard_closed_workstream, ledger_snapshot, mechanical_receipts,
     restricted_scenario_names, unit_label, workstream_mode,
 )
 
@@ -100,17 +102,18 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     ``complete_fix`` Build carries. Must run under `kanban_spawn_lock`.
     """
     limit = resolve_repo_max_retries(repo)
-    entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
     builds = unit_builds(tasks, unit)
-    decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
-                              tasks=tasks, runs=runs) if builds else None
-    _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
-    mode = resolved_mode(workstream, tasks, runs)
+    with one_trail_revision():  # the count, the decision and the receipts: what one committed Trail says
+        entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
+        decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
+                                  tasks=tasks, runs=runs) if builds else None
+        _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
+        mode = resolved_mode(workstream, tasks, runs)
     directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
                               entry=entry, mode=mode,
                               newest_rejected=directed and newest_build_rejected(
-                                  builds, newest_round_verdicts(linked_cards(board, tasks), runs, unit=unit),
+                                  builds, newest_round_verdicts(tasks, runs, unit=unit),
                                   unfinished_verify_cards(tasks, unit)))
     if verdict["allowed"]:
         return {"entry": entry, "decision_id": verdict["decision_id"],
@@ -131,10 +134,9 @@ def _retries_used(entry: Optional[Mapping[str, Any]]) -> Optional[int]:
 def _refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
                           runs: Mapping[str, Any], builds: list[dict[str, Any]],
                           decision: Optional[Mapping[str, Any]]) -> None:
-    linked = linked_cards(board, tasks)
     ids = advisory_only_retry(
-        open_advisories_only(build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)), builds,
-        round_passed=newest_round_passed(linked, runs, unit=unit), unfinished=unfinished_verify_cards(tasks, unit),
+        open_advisories_only(build_findings_ledger(tasks, runs, mechanical_receipts(workstream), unit=unit)), builds,
+        round_passed=newest_round_passed(tasks, runs, unit=unit), unfinished=unfinished_verify_cards(tasks, unit),
         decision=decision)
     if ids:
         raise ValueError(f"{unit_label(unit)}: only open advisories {', '.join(ids)} remain and no repair is owed; an "
@@ -166,16 +168,16 @@ def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, 
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
                       payload: Mapping[str, Any], mode: Optional[str]) -> dict[str, Any]:
     """``{awaiting, assessment_task_id}`` at the limit: ``verify`` with nothing to assess yet, else the one Card."""
-    linked, receipts = linked_cards(board, tasks), mechanical_receipts(workstream)
+    receipts = mechanical_receipts(workstream)
     newest = builds[-1] if builds else None
-    if newest is None or not can_assess(newest, has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit),
+    if newest is None or not can_assess(newest, has_evidence=newest_round_has_evidence(tasks, runs, receipts, unit=unit),
                                         unfinished=unfinished_verify_cards(tasks, unit)):
         return {"awaiting": "verify"}
     key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
     card_id = find_idempotent_task(resolve_kanban_db_path(board), key)
     if card_id is None:
         ledger = render_findings_ledger(
-            build_findings_ledger(linked, runs, receipts, unit=unit,
+            build_findings_ledger(tasks, runs, receipts, unit=unit,
                                   restricted_names=restricted_scenario_names(workstream)),
             retry_number=int(payload["retries_used"]), max_retries=payload["max_retries"],
             snapshot=ledger_snapshot(board, str(repo["repo"]), workstream, unit))
@@ -527,7 +529,7 @@ def _amendment_target(workstream: str, board: Optional[str], repo: Mapping[str, 
     """``(the decision the amendment answers, the Unit's ledger)``; ``ValueError`` when ``reason`` is not allowed."""
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if unit_builds(tasks, unit) else None
-    ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
+    ledger = build_findings_ledger(tasks, runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_scenario_names(workstream))
     refusal = amendment_refusal(reason, decision, [e["id"] for e in ledger_groups(ledger)[GROUP_OPEN_NON_CODE]])
     if refusal is not None:

@@ -111,7 +111,9 @@ describe('the Unit head: one retry line from the served retry_summary', () => {
       [{ used: 2, limit: null, rounds: ['fail', 'fail', 'running'], reruns: 1 }, ['Round 3 · Retries 2', 3, expect.any(String)]],
       // Retries counted against the round count the server serves (a restart can spend budget without a new round).
       [{ used: 2, limit: 3, rounds: ['fail', 'running'], reruns: 0 }, ['Round 2 · Retries 2 of 3', 2, expect.any(String)]],
-      [{ used: 0, limit: 3, rounds: ['running'], reruns: 3 }, ['Round 1 · Reruns 3', 0, null]],
+      [{ used: 0, unknown: false, limit: 3, rounds: ['running'], reruns: 3 }, ['Round 1 · Reruns 3', 0, null]],
+      [{ used: null, unknown: true, limit: 3, rounds: ['fail', 'running'], reruns: 0 }, ['Round 2 · Retries unknown', 2, expect.any(String)]],
+      [{ used: null, unknown: true, limit: null, rounds: ['running'], reruns: 2 }, ['Round 1 · Retries unknown', 1, expect.any(String)]],
       [null, null],
     ]
     for (const [s, want] of cases) {
@@ -142,6 +144,8 @@ describe('the Unit head: one retry line from the served retry_summary', () => {
       [legacy({}), null],
       // A malformed summary is never read as counts.
       [unit({ retry_summary: { used: 'x', limit: 3, rounds: [], reruns: 0 }, rounds: two }), 'Round 2'],
+      [unit({ retry_summary: { used: null, limit: 3, rounds: ['fail', 'running'], reruns: 0 }, rounds: two }), 'Round 2'],
+      [unit({ retry_summary: { used: 0, unknown: true, limit: 3, rounds: ['fail', 'running'], reruns: 0 }, rounds: two }), 'Round 2'],
     ]
     for (const [u, want] of cases) {
       expect([want, rt(mount(u, { open: false }))]).toEqual([want, null])

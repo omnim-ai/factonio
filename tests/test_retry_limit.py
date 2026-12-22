@@ -512,6 +512,15 @@ def _spawn(tools: dict[str, Any], **extra: Any) -> dict[str, Any]:
                       **extra)
 
 
+def assert_spawn_refused(test: unittest.TestCase, tools: dict[str, Any], awaiting: Optional[str]) -> dict[str, Any]:
+    """The refusal of another Build, waiting for ``awaiting``, that created no Card."""
+    before = set(_cards())
+    out = _spawn(tools)
+    test.assertEqual((out["ok"], out.get("retry_limit", {}).get("awaiting")), (False, awaiting), out)
+    test.assertEqual(set(_cards()), before)
+    return out
+
+
 def assert_assessment_replayed(test: unittest.TestCase, tools: dict[str, Any], *, used: int) -> dict[str, Any]:
     """The ``retry_limit`` of a Build refused at the real limit; a replay is refused with the same assessment Card."""
     first, again = _spawn(tools), _spawn(tools)
@@ -612,11 +621,7 @@ class TestLimitSpawnsOneAssessment(unittest.TestCase):
             with self.subTest(newest=newest, verify=verify), isolated_hermes_home() as home:
                 _register(home, max_retries=1)
                 at_limit(newest_status=newest, verify_status=verify)
-                before = set(_cards())
-                out = _spawn(tools)
-                self.assertEqual((out["ok"], out["retry_limit"]["awaiting"], out["retry_limit"]["assessment_task_id"]),
-                                 (False, "verify", None))
-                self.assertEqual(set(_cards()), before)
+                self.assertIsNone(assert_spawn_refused(self, tools, "verify")["retry_limit"]["assessment_task_id"])
                 self.assertEqual(_rows("spawn_assessment"), [])
 
     def test_overflow_flag_and_log_decision_are_refused_with_nothing_written(self):
@@ -741,10 +746,7 @@ class TestOwnerDecision(unittest.TestCase):
                 assess_id = self._assessed(tools)
                 _complete(assess_id, {"outcome": "spec_conflict", "why": "w", "recommendation": "r"})
                 self.assertEqual(self._decide(assess_id, choice, "--confirm")[0], 0)
-                before = set(_cards())
-                out = _spawn(tools)
-                self.assertEqual((out["ok"], out["retry_limit"]["awaiting"]), (False, awaiting))
-                self.assertEqual(set(_cards()), before)
+                assert_spawn_refused(self, tools, awaiting)
 
     def _amended(self, tools: dict[str, Any]) -> str:
         """A done ``different_approach`` assessment, the owner's decision on it and its done amendment Card."""
@@ -947,10 +949,7 @@ class TestQuickOwnerDirection(unittest.TestCase):
                                card_id=assess_id, why="", result="recorded",
                                evidence={"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": assess_id,
                                          "choice": "different_approach"})
-            before = set(_cards())
-            out = _spawn(tools)
-            self.assertEqual((out["ok"], out["retry_limit"]["awaiting"]), (False, "none"), out)
-            self.assertEqual(set(_cards()), before)
+            assert_spawn_refused(self, tools, "none")
 
     def test_quick_never_applies_to_specification_modes(self):
         tools = _tools()

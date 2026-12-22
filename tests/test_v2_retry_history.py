@@ -111,7 +111,7 @@ class TestRetrySummary(unittest.TestCase):
         cards = [_card("t_b1", "build", "running", T0, pr=_pr(), completed_at=None)]
         runs = {"t_b1": [_run(T0 + 5, T0 + 65, "reclaimed", error=MANUAL_RECLAIM), _run(T0 + 600)]}
         unit = _unit(cards, runs)
-        self.assertEqual(unit["retry_summary"], {"used": 0, "limit": 3, "rounds": ["running"], "reruns": 1})
+        self.assertEqual(unit["retry_summary"], {"used": 0, "unknown": False, "limit": 3, "rounds": ["running"], "reruns": 1})
         [card] = unit["rounds"][0]["cards"]
         self.assertEqual(card["earlier_runs"], [{"label": "Interrupted", "tone": "warn", "active_seconds": 60}])
         self.assertEqual((card["active_seconds"], card["anchor_epoch_ms"]), (0, int((T0 + 600) * 1000)))
@@ -125,7 +125,7 @@ class TestRetrySummary(unittest.TestCase):
 
     def test_retries_count_rounds_oldest_first_against_the_configured_limit_never_max_rounds(self):
         unit = _unit(_two_rounds())
-        self.assertEqual(unit["retry_summary"], {"used": 1, "limit": 3, "rounds": ["fail", "running"], "reruns": 0})
+        self.assertEqual(unit["retry_summary"], {"used": 1, "unknown": False, "limit": 3, "rounds": ["fail", "running"], "reruns": 0})
         self.assertEqual(unit["retry"], {"round": 2, "max_rounds": 4})  # the legacy field keeps its meaning
         for max_retries, limit in ((0, 0), (None, None), (True, None), ("3", None), (-1, None)):
             with self.subTest(max_retries=max_retries):
@@ -158,7 +158,7 @@ class TestRetrySummary(unittest.TestCase):
         flags = {c["id"]: c["superseded"] for r in unit["rounds"] for c in r["cards"]}
         self.assertEqual({k for k, v in flags.items() if v}, {"t_c1"})
         self.assertEqual(len(unit["rounds"][1]["cards"]), 3)  # both lanes still served
-        self.assertEqual(unit["retry_summary"], {"used": 1, "limit": 3, "rounds": ["fail", "running"], "reruns": 1})
+        self.assertEqual(unit["retry_summary"], {"used": 1, "unknown": False, "limit": 3, "rounds": ["fail", "running"], "reruns": 1})
         self.assertEqual(unit["rounds"][0]["verdicts"], {"verify-code": "pass", "verify-behavior": "reject"})
 
     def test_a_blocked_check_replaced_by_a_pass_never_governs_and_a_new_build_keeps_the_round_mark(self):
@@ -169,7 +169,7 @@ class TestRetrySummary(unittest.TestCase):
         unit = _unit(cards, receipts=[receipt], meta={"mechanical_verifications": [receipt]})
         self.assertEqual(unit["spine"][:3], ["pass", "pass", "pass"])
         self.assertEqual(unit["stage_flow"][2]["status"], "pass")
-        self.assertEqual(unit["retry_summary"], {"used": 0, "limit": 3, "rounds": ["pass"], "reruns": 1})
+        self.assertEqual(unit["retry_summary"], {"used": 0, "unknown": False, "limit": 3, "rounds": ["pass"], "reruns": 1})
         self.assertEqual({c["id"]: c["superseded"] for c in unit["rounds"][0]["cards"]},
                          {"t_b1": False, "t_c1": True, "t_c2": False})
         # The same round, once a new Build starts, keeps its mark: current and history fold one selection.
@@ -264,7 +264,7 @@ class TestRoundMechanical(unittest.TestCase):
         mech = unit["rounds"][0]["mechanical"]
         self.assertEqual((mech["state"], mech["duration_seconds"], len(mech["earlier_runs"])), ("running", None, 1))
         self.assertEqual(unit["stage_flow"][1]["status"], "running")
-        self.assertEqual(unit["retry_summary"], {"used": 0, "limit": 3, "rounds": ["running"], "reruns": 1})
+        self.assertEqual(unit["retry_summary"], {"used": 0, "unknown": False, "limit": 3, "rounds": ["running"], "reruns": 1})
         # Repeated polls of the same live run are one execution, never reruns.
         again = _unit(cards, receipts=[done, {**live, "updated_at": "x"}],
                       meta={"mechanical_verifications": [{**live, "updated_at": "x"}]})
@@ -428,10 +428,10 @@ class TestSpecialistHold(unittest.TestCase):
 class TestWireSchemas(unittest.TestCase):
     def test_additions_validate_strictly_and_older_payloads_still_do(self):
         s = _schemas()
-        s.RetrySummaryV2.model_validate({"used": 0, "limit": None, "rounds": ["pass"], "reruns": 1})
-        for bad in ({"used": 0, "limit": 3, "rounds": ["pass"], "reruns": 0}, {"used": -1, "limit": 3, "rounds": ["pass"], "reruns": 1},
-                    {"used": 1, "limit": 3, "rounds": [], "reruns": 0}, {"used": True, "limit": 3, "rounds": ["pass"], "reruns": 0},
-                    {"used": 1, "limit": 3, "rounds": ["done"], "reruns": 0}):
+        s.RetrySummaryV2.model_validate({"used": 0, "unknown": False, "limit": None, "rounds": ["pass"], "reruns": 1})
+        for bad in ({"used": 0, "unknown": False, "limit": 3, "rounds": ["pass"], "reruns": 0}, {"used": -1, "limit": 3, "rounds": ["pass"], "reruns": 1},
+                    {"used": 1, "unknown": False, "limit": 3, "rounds": [], "reruns": 0}, {"used": True, "limit": 3, "rounds": ["pass"], "reruns": 0},
+                    {"used": 1, "unknown": False, "limit": 3, "rounds": ["done"], "reruns": 0}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 s.RetrySummaryV2.model_validate(bad)
         run = {"state": "pass", "harness_passed": 1, "harness_total": 2, "formal": None, "duration_seconds": None}
@@ -457,7 +457,7 @@ class TestWireSchemas(unittest.TestCase):
         schemas = spec["components"]["schemas"]
         self.assertIn("retry_summary", schemas["UnitSummaryV2"]["properties"])
         self.assertIn("retry_summary", schemas["UnitDetailV2"]["properties"])
-        self.assertEqual(set(schemas["RetrySummaryV2"]["properties"]), {"used", "limit", "rounds", "reruns"})
+        self.assertEqual(set(schemas["RetrySummaryV2"]["properties"]), {"used", "unknown", "limit", "rounds", "reruns"})
         self.assertTrue({"superseded", "earlier_runs"} <= set(schemas["CardV2"]["properties"]))
         self.assertIn("mechanical", schemas["RoundV2"]["properties"])
         self.assertEqual(set(schemas["MechanicalRoundV2"]["properties"]) - set(schemas["MechanicalRunV2"]["properties"]),
@@ -473,7 +473,7 @@ class TestWireSchemas(unittest.TestCase):
 
 
 class TestThinReads(unittest.TestCase):
-    def test_runs_carry_only_their_outcome_and_recorded_verdict(self):
+    def test_runs_carry_only_their_outcome(self):
         conn = sqlite3.connect(":memory:")
         conn.executescript("CREATE TABLE tasks (id TEXT, tenant TEXT); CREATE TABLE task_runs (id INTEGER PRIMARY KEY, "
                            "task_id TEXT, started_at INTEGER, ended_at INTEGER, outcome TEXT, metadata TEXT, error TEXT);"
@@ -484,9 +484,8 @@ class TestThinReads(unittest.TestCase):
                          "VALUES (?, ?, ?, ?, ?, ?)", rows)
         got, seq = load_runs(conn, ["ws-a"])
         self.assertEqual((list(got), seq), (["t_1"], {"t_1": 1}))
-        self.assertEqual([(r["outcome"], r["metadata"]) for r in got["t_1"]],
-                         [("crashed", "{}"), ("completed", '{"verdict":"reject","reviewer_id":null,"head_sha":null}'), ("reclaimed", None)])
-        self.assertNotIn("error", got["t_1"][0])
+        self.assertEqual([r["outcome"] for r in got["t_1"]], ["crashed", "completed", "reclaimed"])
+        self.assertEqual({k for r in got["t_1"] for k in r}, {"started_at", "ended_at", "outcome", "head_sha"})
 
     def test_receipt_history_needs_a_lent_connection_and_tolerates_a_store_without_decisions(self):
         keep = lambda *_: True  # noqa: E731
