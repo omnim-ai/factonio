@@ -12,7 +12,7 @@ import itertools
 import json
 import re
 from collections.abc import Mapping
-from typing import Any, Iterable, NamedTuple, Optional, TypeVar
+from typing import Any, Iterable, NamedTuple, Optional, Sequence, TypeVar
 
 from ...foundation.ports import CaseReportParser, ReportParseError, is_finite_number
 from ...foundation.registries import REPORT_PARSER_REGISTRY
@@ -117,15 +117,35 @@ def public_name(value: Any) -> Optional[str]:
     return value
 
 
+class Private:
+    """The branch names an input states: matched, never shown. A name is hidden wherever it is a word of its own, and one
+    that is distinctive (it has a separator, or is long) wherever it occurs at all."""
+
+    def __init__(self, names: Iterable[str] = ()) -> None:
+        self.names = frozenset(names)
+        parts = [re.escape(name) if not name.isalnum() or len(name) >= 8 else rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])"
+                 for name in sorted(self.names)]
+        self._found = re.compile("|".join(parts) or r"(?!)", re.IGNORECASE)
+
+    def __contains__(self, text: Any) -> bool:
+        return isinstance(text, str) and self._found.search(text) is not None
+
+
+NO_BRANCHES = Private()
+
+
 def opaque(kind: str, value: Any) -> str:
     """A stable opaque name for text that is not shown: the same text keeps it wherever it is listed."""
     return f"{kind}-{hashlib.sha256(canonical(value).encode('utf-8')).hexdigest()[:12]}"
 
 
-def public_shard(value: Optional[str]) -> Optional[str]:
-    if value is None:
-        return None
-    return value if _SHARD_RE.fullmatch(value) else public_name(value) or WITHHELD
+def shown_name(value: Optional[str], private: Private) -> Optional[str]:
+    """How a report shows a supplied name: itself, an opaque branch reference, or withheld."""
+    return None if value is None else opaque("branch", value) if value in private else public_name(value) or WITHHELD
+
+
+def public_shard(value: Optional[str], private: Private = NO_BRANCHES) -> Optional[str]:
+    return value if value is not None and value not in private and _SHARD_RE.fullmatch(value) else shown_name(value, private)
 
 
 def text_or_none(value: Any) -> Optional[str]:
@@ -147,6 +167,11 @@ def is_placeholder(value: Any) -> bool:
 def claim(value: Any) -> Optional[str]:
     """What a record says of an identity or binding: ``None`` (absent), `UNKNOWN`, `INVALID` or the value itself."""
     return UNKNOWN if is_placeholder(value) else identifier(value)
+
+
+def claim_of(raw: Mapping[str, Any], key: str) -> Optional[str]:
+    """What ``raw`` says under ``key``: a key that is there with a null says that the value is unknown."""
+    return UNKNOWN if key in raw and raw[key] is None else claim(raw.get(key))
 
 
 def usable(value: Optional[str]) -> Optional[str]:
@@ -280,6 +305,8 @@ class Job:
     ends: frozenset[Instant]
     faults: frozenset[Fault]
     round: Optional[str] = None  # the run attempt it says it ran in
+    context: frozenset[str] = frozenset()  # why it is not bound to its side, for one made for another scope than its attempt
+    rumours: frozenset[Fault] = frozenset()  # adverse results that only records which may not supply one state: open, not proven
     notes: tuple[str, ...] = ()
     execution: str = ""  # the physical job, however often and under whatever id it is listed
     ran_by: str = ""  # the attempt (by ``order``) that ran it, "" when that one was not supplied
@@ -380,7 +407,7 @@ def read_job(raw: Mapping[str, Any], scope: Optional[str]) -> Job:
     status, reason = status_of(raw)
     (start, end), (starts, ends) = ends_of(raw), bounds_of(raw)
     cases, case_reason = _read_cases(raw)
-    identity = tuple(claim(raw.get(key)) for key in ("workflow", "name", "shard", "target"))
+    identity = (claim_of(raw, "workflow"), *(claim(raw.get(key)) for key in ("name", "shard", "target")))
     named = [claim(raw.get(key)) for key in ("id", "parent", "runner_id")]
     uid, parent, runner = map(usable, named)
     quarantined, unreadable = _quarantined(raw)
@@ -390,13 +417,14 @@ def read_job(raw: Mapping[str, Any], scope: Optional[str]) -> Job:
                not {INVALID, UNKNOWN} & {*named}, cases, quarantined, case_reason, detail,
                frozenset([identity]), frozenset([] if scope is None else [scope]), starts, ends,
                _faults(status, cases, quarantined), claim(raw.get("run_attempt")),
-               tuple(note for found, note in checks if found))
+               notes=tuple(note for found, note in checks if found))
 
 
 RECEIPT_ROWS: tuple[str, ...] = ("required_hooks", "hook_results", "optional_hook_results")
 # What a hook row may state besides its name: every outcome field, its binding context and its explanatory times.
-_HOOK_FACTS = (*_OUTCOME_READERS, "head_sha", "base_sha", "policy_version", "runner_profile", "inputs", "workflow",
-               "trigger", "repository", "repo", "change", "pr_number", "duration_s", "resource_wait_s", "host", "batch")
+_HOOK_FACTS = (*_OUTCOME_READERS, "head_sha", "base_sha", "journey_base_sha", "policy_version", "runner_profile", "inputs",
+               "workflow", "trigger", "repository", "repo", "change", "pr_number", "branch", "duration_s", "resource_wait_s",
+               "host", "batch")
 
 
 def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -462,7 +490,7 @@ def read_scope(value: Any) -> Optional[str]:
     return _member(SCOPE_ALIASES.get(value, value) if isinstance(value, str) else None, SCOPES)
 
 
-def _read_case_roster(value: Any) -> Optional[tuple[Case, ...]]:
+def _read_case_roster(value: Any, private: Private) -> Optional[tuple[Case, ...]]:
     """The declared cases, sorted and labelled; ``None`` when any entry is unusable or repeated."""
     if value is None:
         return ()
@@ -470,14 +498,14 @@ def _read_case_roster(value: Any) -> Optional[tuple[Case, ...]]:
     known = sorted(key for key in keys if key is not None)
     if len(known) != len(keys) or len(set(known)) != len(known):
         return None
-    labels = [_case_label(f"{cls}.{name}" if cls else name) for cls, name in known]
+    labels = [_case_label(f"{cls}.{name}" if cls else name, private) for cls, name in known]
     return tuple(Case(key, label if label and labels.count(label) == 1 else f"case#{i}")
                  for i, (key, label) in enumerate(zip(known, labels, strict=True), 1))
 
 
-def _case_label(joined: str) -> Optional[str]:
-    """A parameter may hold fixture data, so only a name without one is shown."""
-    return public_name(joined) if _CASE_NAME_RE.fullmatch(joined) else None
+def _case_label(joined: str, private: Private) -> Optional[str]:
+    """A parameter may hold fixture data, so only a name without one is shown, and none that holds a branch name."""
+    return public_name(joined) if _CASE_NAME_RE.fullmatch(joined) and joined not in private else None
 
 
 def _problem(scope: Optional[str], trigger: Optional[str], identity: Identity, level: Optional[str],
@@ -489,8 +517,8 @@ def _problem(scope: Optional[str], trigger: Optional[str], identity: Identity, l
     return next((reason for bad, reason in checks if bad), None)
 
 
-def read_obligation(raw: Mapping[str, Any], label: str, change: Optional[str] = None) -> Obligation:
-    cases = _read_case_roster(raw.get("cases"))
+def read_obligation(raw: Mapping[str, Any], label: str, private: Private = NO_BRANCHES, change: Optional[str] = None) -> Obligation:
+    cases = _read_case_roster(raw.get("cases"), private)
     level = _member(raw.get("level", "case" if cases else "job"), LEVELS)
     scope = read_scope(raw.get("scope"))
     required, trigger = raw.get("required"), claim(raw.get("trigger"))
@@ -537,13 +565,25 @@ def _alike(one_part: Optional[str], other: Optional[str]) -> bool:
     return one_part is None or other is None or one_part == other
 
 
+Names = Mapping[str, Sequence[Obligation]]  # the readable obligations of each (scope, job, shard, target)
+
+
+def group_obligations_by_job(obligations: Iterable[Obligation]) -> Names:
+    """``obligations`` by the scope, job, shard and target they name."""
+    found: dict[str, list[Obligation]] = {}
+    for ob in obligations:
+        found.setdefault(canonical([ob.scope, ob.identity[1:]]), []).append(ob)
+    return found
+
+
+def label_names(obligations: Iterable[Obligation]) -> Names:
+    return group_obligations_by_job(ob for ob in obligations if ob.problem is None)
+
+
 def _related(obligations: Iterable[Obligation]) -> list[Obligation]:
     """``obligations`` marked where one execution could be taken for the work of two of them that it cannot both be."""
     rows = list(obligations)
-    groups: dict[str, list[Obligation]] = {}
-    for ob in rows:
-        if ob.problem is None:
-            groups.setdefault(canonical([ob.scope, ob.identity[1:]]), []).append(ob)
+    groups = label_names(rows)
 
     def mark(ob: Obligation) -> Obligation:
         peers = [other for other in groups.get(canonical([ob.scope, ob.identity[1:]]), ()) if _alike(ob.identity[0], other.identity[0])]
@@ -555,18 +595,18 @@ def _related(obligations: Iterable[Obligation]) -> list[Obligation]:
 
 
 def read_obligations(prior: Mapping[str, Mapping[str, Any]], head: Mapping[str, Mapping[str, Any]],
-                     private: frozenset[str] = frozenset()) -> list[Obligation]:
-    """Every prior obligation plus what only ``head`` asks for (``added``), in id order; an id that is one of the
+                     private: Private = NO_BRANCHES) -> list[Obligation]:
+    """Every prior obligation plus what only ``head`` asks for (``added``), in id order; an id that holds one of the
     ``private`` names is not shown."""
     merged, out = {**head, **prior}, []
     taken = set(merged)
     for index, key in enumerate(sorted(merged), 1):
         label = None if key in private else public_name(key)
         label = label or f"obligation#{index}"
-        out.append(read_obligation(merged[key], label, None if key in prior else "added"))
+        out.append(read_obligation(merged[key], label, private, None if key in prior else "added"))
         if key not in prior or key not in head:
             continue
-        added = _newly_owed(out[-1], read_obligation(head[key], label), _added_label(label, taken))
+        added = _newly_owed(out[-1], read_obligation(head[key], label, private), _added_label(label, taken))
         if added is not None:
             taken.add(added.label)
             out.append(added)

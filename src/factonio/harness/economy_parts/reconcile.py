@@ -13,10 +13,10 @@ import dataclasses
 from typing import Any, Callable, Hashable, Iterable, Mapping, NamedTuple, Optional, Sequence, TypeVar
 
 from .evidence import (
-    BRANCH_OWED, BRANCHED, NUMBERED, UNPLACED, Attempt, Source, attempt_order, merged_result,
+    BRANCH_OWED, BRANCHED, NUMBERED, UNPLACED, Attempt, OwnTime, Source, attempt_order, headless, merged_result,
 )
 from .records import (
-    DISPUTED, INVALID, SCOPES, UNKNOWN, Identity, Instant, Job, canonical, one, ordered, usable,
+    DISPUTED, INVALID, SCOPES, UNKNOWN, Fault, Identity, Instant, Job, canonical, one, ordered, usable,
 )
 
 T = TypeVar("T")
@@ -94,6 +94,9 @@ def _union(group: Iterable[T], read: Callable[[T], frozenset[K]]) -> frozenset[K
 
 def _same_job(group: Sequence[Job]) -> Job:
     """One job from ``group``: a blank is filled in, a contradiction proves nothing about the result or cost."""
+    if len(group) == 1:  # by far the most common group, with nothing to settle but its own two ends
+        start, end = ordered(group[0].start, group[0].end)
+        return group[0] if start == group[0].start and end == group[0].end else dataclasses.replace(group[0], start=start, end=end)
     names, renamed = _same_identity(group)
     told, case_reason, case_clash = _same_cases(group)
     status, reason = merged_result([(j.status, j.reason) for j in group])
@@ -107,20 +110,27 @@ def _same_job(group: Sequence[Job]) -> Job:
         reason=reason, start=start, end=end, starts=_union(group, lambda j: j.starts), ends=_union(group, lambda j: j.ends),
         parent=parent, runner=runner, allocated=not (parent_clash or runner_clash) and all(j.allocated for j in group),
         cases=None if told is None else told.cases, case_reason=case_reason, faults=_union(group, lambda j: j.faults),
+        rumours=_union(group, lambda j: j.rumours), context=_union(group, lambda j: j.context),
         quarantined=_union(group, lambda j: j.quarantined), detail=detail,
         notes=tuple(sorted({n for j in group for n in j.notes} | ({"conflicting_detail"} if disputed else set()))))
 
 
+def _unclean(job: Job) -> frozenset[Fault]:
+    """What the case report of ``job`` says beside plain passes, if only that it cannot be read."""
+    broken = {(None, "unreadable")} if job.case_reason == "case_evidence_invalid" else set()
+    return frozenset(broken | {(key, "unreadable") for key, words in (job.cases or {}).items() if words != ("passed",)})
+
+
 def _limited(job: Job, known: Job) -> Job:
     """``job`` without whatever ``known`` leaves blank, so that it fills nothing in. A runner or parent that only it
-    states leaves the allocation open."""
+    states leaves the allocation open, and an adverse result that only it states stays on record as a rumour."""
     silent = known.status == "unknown" and known.reason == "result_not_reported"
     unlisted = known.cases is None and known.case_reason == "case_evidence_missing"
     blank = Instant(None)
+    faults = frozenset(fault for fault in job.faults if not (silent if fault[0] is None else unlisted))
     return dataclasses.replace(
-        job, status="unknown" if silent else job.status, reason=known.reason if silent else job.reason,
-        faults=frozenset(fault for fault in job.faults if not (silent if fault[0] is None else unlisted)),
-        cases=None if unlisted else job.cases, case_reason=known.case_reason if unlisted else job.case_reason,
+        job, status="unknown" if silent else job.status, reason=known.reason if silent else job.reason, faults=faults,
+        rumours=job.rumours | (job.faults - faults) | (_unclean(job) if unlisted else frozenset()), cases=None if unlisted else job.cases, case_reason=known.case_reason if unlisted else job.case_reason,
         start=blank if known.start == blank else job.start, end=blank if known.end == blank else job.end,
         runner=known.runner and job.runner, parent=known.parent and job.parent,
         allocated=job.allocated and (known.runner or job.runner) == known.runner and (known.parent or job.parent) == known.parent,
@@ -166,8 +176,9 @@ def _merged_reasons(group: Sequence[Attempt], donors: Sequence[Attempt], claimed
     modes = targets - {NUMBERED, BRANCHED, BRANCH_OWED}
     unnamed = "pr" in modes and NUMBERED not in targets or BRANCH_OWED in targets and BRANCHED not in targets
     unsure = INVALID in modes or len(modes) > 1 or unnamed
+    torn = any(a.history for a in group) and not _all_history(group) or one(a.source.round for a in group)[1]
     checks = ((_common_scope(claimed) is None and len(claimed) > 1, "scope_conflict"), (unsure, "receipt_target_unverified"),
-              (any(a.history for a in group) and not _all_history(group), "mixed_executions"))
+              (torn, "mixed_executions"))
     return kept | {reason for bad, reason in checks if bad} | {*_disputes(group)}
 
 
@@ -198,12 +209,13 @@ def _round(group: Sequence[Attempt]) -> Attempt:
     return dataclasses.replace(
         group[0], number=min((a.number for a in group if a.number is not None), default=None),
         source=Source(next((a.source.run for a in group if a.source.run is not None), None),
-                      _union(group, lambda a: a.source.receipts), all(a.source.named for a in group)),
+                      _union(group, lambda a: a.source.receipts), one(a.source.round for a in group)[0], all(a.source.named for a in group)),
         scope=scope, claimed=claimed, triggers=_union(donors, lambda a: a.triggers), workflows=_union(donors, lambda a: a.workflows),
         targets=_union(group, lambda a: a.targets), stated=stated if stated == ("unknown", None) and whole[0] == "passed" else whole,
         cancel_reason=one(a.cancel_reason for a in group)[0], jobs=(), runner=runner, start=start, end=end, triggered=triggered,
         completed=DISPUTED if end.bad else completed,
         bounds=(_union(group, lambda a: a.bounds[0]), _union(group, lambda a: a.bounds[1])),
+        triggers_at=_union(group, lambda a: a.triggers_at), completed_at=_union(group, lambda a: a.completed_at),
         reasons=tuple(sorted(_merged_reasons(group, donors, claimed))), history=_all_history(group),
         elsewhere=all(a.elsewhere for a in group), attributed=any(a.attributed for a in group),
         partial=any(a.partial for a in group), references=sum(a.references for a in group), uids=_union(group, lambda a: a.uids),
@@ -251,22 +263,27 @@ def _flagged(attempt: Attempt, *reasons: str) -> Attempt:
 Round = tuple[Attempt, Sequence[Attempt]]  # a round and the records it was read from
 
 
-def _home(homes: Mapping[tuple[str, int], Links], cluster: Links) -> Optional[tuple[str, int]]:
-    """The round that records without a run list: the first one of their one run that lists every job of it they do."""
-    owed = cluster & _union(homes.values(), lambda links: links)
+def _home(homes: Mapping[tuple[str, int], Links], cluster: Sequence[Attempt]) -> Optional[tuple[str, int]]:
+    """The round that records without a run list: the one they state, else the first one of their one run that lists every
+    job of it they do."""
+    owed, stated = _links(cluster) & _union(homes.values(), lambda links: links), {a.source.round for a in cluster} - {None}
     if len({run for run, _ in homes}) != 1:
         return None
-    return next((home for home in sorted(homes, key=lambda home: home[1]) if owed <= homes[home]), None)
+    return next((home for home in sorted(homes, key=lambda home: home[1]) if owed <= homes[home] and stated <= {home[1]}), None)
 
 
 def _unnamed_run(cluster: Sequence[Attempt]) -> list[list[Attempt]]:
-    """Records that share a job but name no run: rounds of one unnamed run when their numbers tell them apart."""
+    """Records that share a job but name no run: rounds of one unnamed run when their numbers tell them apart. Each has
+    the run attempt it states where every one does, else its number."""
     rounds = [list(cluster)] if any(a.number is None for a in cluster) else _clusters(cluster, _same_round)
     if len(rounds) < 2:
         return [list(cluster)]
     run = canonical(["unnamed", min(a.order for a in cluster)])
-    return [[dataclasses.replace(a, source=Source((run, min(b.number or 0 for b in group)), a.source.receipts, False)) for a in group]
-            for group in rounds]
+    stated = [one(a.source.round for a in group)[0] for group in rounds]
+    numbers = [min(a.number or 0 for a in group) for group in rounds]
+    places = numbers if None in stated or len({*stated}) < len(rounds) else stated
+    return [[dataclasses.replace(a, source=a.source._replace(run=(run, place or 0), named=False)) for a in group]
+            for group, place in zip(rounds, places, strict=True)]
 
 
 def _rounds(records: Sequence[Attempt]) -> list[Round]:
@@ -275,7 +292,7 @@ def _rounds(records: Sequence[Attempt]) -> list[Round]:
     links, apart, spanning = {run: _links(group) for run, group in runs.items()}, [], []
     for cluster in _clusters(a for a in records if a.source.run is None and not a.source.torn):
         homes = {run: known for run, known in links.items() if known & _links(cluster)}
-        home = _home(homes, _links(cluster)) if homes else None
+        home = _home(homes, cluster) if homes else None
         if home is not None:
             runs[home] += cluster
         elif homes:
@@ -291,8 +308,11 @@ def _rounds(records: Sequence[Attempt]) -> list[Round]:
 # --- the physical jobs of a run ----------------------------------------------------------------------------------------
 
 
-def _in_workflow(job: Job, workflow: Optional[str]) -> Job:
-    if workflow is None or job.identity[0] == UNKNOWN:
+def _in_workflow(job: Job, ran: Attempt, own: bool) -> Job:
+    """``job`` under the one workflow that the records of the round that ran it name. Another round that lists it, so
+    not its ``own``, adds none."""
+    workflow = usable(one(ran.workflows)[0])
+    if job.identity[0] in (UNKNOWN, INVALID) or own and workflow is None:
         return job
     identity = (workflow, *job.identity[1:])
     return dataclasses.replace(job, identity=identity, names=frozenset([identity]))
@@ -300,14 +320,13 @@ def _in_workflow(job: Job, workflow: Optional[str]) -> Job:
 
 def _slots(at: int, listed: Round) -> list[list[Sighting]]:
     """The jobs one round lists, each with every record of it: by id, else by identity."""
-    attempt, records = listed
-    workflow = usable(one(attempt.workflows)[0])  # a run has one workflow, whichever record names it
+    _, records = listed
     slots: dict[str, list[Sighting]] = {}
     for index, record in enumerate(records):
         donor = record.donor or not any(other.donor for other in records if other.claimed == record.claimed)
         for job in record.jobs:
             key = canonical(["id", job.uid] if job.uid is not None else job.identity[1:])
-            slots.setdefault(key, []).append(Sighting(at, index, donor, _in_workflow(job, workflow)))
+            slots.setdefault(key, []).append(Sighting(at, index, donor and not headless(job), job))
     for key in [key for key, rows in slots.items() if rows[0].job.uid is None]:
         _place_unnamed(slots, key)
     return sorted((sorted(rows, key=lambda s: _job_order(s.job)) for rows in slots.values()), key=lambda rows: _job_order(rows[0].job))
@@ -337,6 +356,11 @@ def _shared_interval(job: Job, trigger: Instant, old: Job) -> bool:
     return job.start.ms < trigger.ms if job.start.ms is not None else (job.end.ms or 0) <= trigger.ms
 
 
+def _begun(groups: Iterable[Iterable[Instant]], utc: bool) -> Optional[float]:
+    """The earliest time stated on one timeline."""
+    return min((p.ms for points in groups for p in points if p.utc == utc and p.ms is not None), default=None)
+
+
 class _Peers(NamedTuple):
     """The rounds of one run in run order, with their positions."""
 
@@ -344,18 +368,52 @@ class _Peers(NamedTuple):
     rows: Sequence[tuple[int, Round]]
 
     def ordinal(self, at: int) -> int:
-        run = self.attempts[at].source.run
-        return 0 if run is None else run[1]
+        source = self.attempts[at].source
+        return source.round or 0 if source.run is None else source.run[1]
 
     def ran_in(self, seen: Sequence[Sighting]) -> Optional[int]:
-        """The run attempt that ran a job: the one its records state, else the first that lists it. ``None`` when they
-        state several, or one that had not begun when the job was first listed."""
-        first, named = min(self.ordinal(s.at) for s in seen), self.attempts[seen[0].at].source
-        stated = {s.job.round for s in seen if s.job.round is not None} if named.run is not None and named.named else set()
+        """The run attempt that ran a job: the one its records state, else the first that lists it, unless it had begun
+        before that one. ``None`` when they state several, or one that had not begun when the job was first listed."""
+        first, stated = min(self.ordinal(s.at) for s in seen), {s.job.round for s in seen if s.job.round is not None}
         if not stated:
-            return first
+            return self._begun_in(first, [s.job for s in seen if self.ordinal(s.at) == first])
         told = next(iter(stated))
-        return int(told) if len(stated) == 1 and told.isdecimal() and int(told) <= first else None
+        if len(stated) > 1 or not told.isdecimal():
+            return None
+        known = [self.ordinal(at) for at, _ in self.rows if self.attempts[at].source.round == int(told)]
+        ran = max((place for place in known if place <= first), default=int(told))
+        return ran if ran <= first else None
+
+    def _begun_in(self, first: int, jobs: Sequence[Job]) -> Optional[int]:
+        """The run attempt that can have run ``jobs``, first listed by number ``first``: that one, unless they began before
+        it did. Then it is the only earlier one with room for them, supplied or not; ``None`` when there are several."""
+        times = [(utc, _begun([j.starts for j in jobs], utc), _begun([j.ends for j in jobs], utc)) for utc in (False, True)]
+
+        def early(number: int) -> bool:
+            opened = [(self._opened(number, utc), start, end) for utc, start, end in times]
+            return any(at is not None and (start < at if start is not None else end is not None and end <= at) for at, start, end in opened)
+
+        def over(number: int) -> bool:
+            closed = [(self._closed(number, utc), start) for utc, start, _ in times]
+            return any(at is not None and start is not None and start >= at for at, start in closed)
+
+        if first < 2 or not early(first):
+            return first
+        near = {1, first - 1, *(self.ordinal(at) + step for at, _ in self.rows for step in (-1, 0, 1))}
+        room = [number for number in near if 0 < number < first and not early(number) and not over(number)]
+        return room[0] if len(room) == 1 else None
+
+    def _opened(self, number: int, utc: bool) -> Optional[float]:
+        """The trigger of run attempt ``number``, else the last known end of an earlier one: a rerun waits for that."""
+        rows = [(self.ordinal(at), listed) for at, listed in self.rows]
+        own = [a.triggers_at for order, (a, _) in rows if order == number and a.triggers_at]
+        past = [ends for order, (a, records) in rows if order < number for ends in (a.bounds[1], a.completed_at, *(j.ends for r in records for j in r.jobs))]
+        return _begun(own, utc) if own else max((p.ms for ends in past for p in ends if p.utc == utc and p.ms is not None), default=None)
+
+    def _closed(self, number: int, utc: bool) -> Optional[float]:
+        """When run attempt ``number`` was over: by its own completion or the trigger of the next one."""
+        rows = [(self.ordinal(at), a) for at, (a, _) in self.rows]
+        return _begun([a.triggers_at if order > number else a.completed_at for order, a in rows if order in (number, number + 1)], utc)
 
 
 def _homes(groups: Sequence[Sequence[Sighting]], slots: Sequence[Sequence[Sighting]], peers: _Peers, at: int) -> dict[int, int]:
@@ -403,7 +461,9 @@ def _index(peers: _Peers) -> list[Execution]:
     for key, seen in zip(keys, groups, strict=True):
         ran_in = peers.ran_in(seen)
         origin = next((at for at, _ in peers.rows if peers.ordinal(at) == ran_in), None)
-        rows = [s._replace(job=dataclasses.replace(s.job, parent=s.job.parent and ids.get(s.job.parent, f"?{s.job.parent}"))) for s in seen]
+        named = [_in_workflow(s.job, peers.attempts[s.at if origin is None else origin], origin in (None, s.at)) for s in seen]
+        rows = [s._replace(job=dataclasses.replace(job, parent=job.parent and ids.get(job.parent, f"?{job.parent}")))
+                for s, job in zip(seen, named, strict=True)]
         out.append(Execution(key, ran_in, origin, tuple(rows)))
     return out
 
@@ -446,13 +506,14 @@ def coalesce(records: Iterable[Attempt]) -> Ledger:
     for rows in runs.values():
         rows.sort(key=lambda row: (row[1][0].source.run or ("", 0), row[1][0].foreign, row[0]))
         executions += _index(_Peers(attempts, rows))
-    times: dict[int, list[tuple[Instant, Instant]]] = {}
+    times: dict[int, list[OwnTime]] = {}
     for execution in executions:
         first = execution.seen[0].at
         ran = first if execution.ran_in is None else execution.origin
         if ran is not None and attempts[ran].foreign == attempts[first].foreign:
-            jobs = [s.job for s in execution.seen if s.at == first]
-            times.setdefault(ran, []).append((_same_instant([j.start for j in jobs]), _same_instant([j.end for j in jobs])))
+            told = [s for s in execution.seen if s.at == first]
+            times.setdefault(ran, []).append(OwnTime(_union(told, lambda s: s.job.starts), _union(told, lambda s: s.job.ends),
+                                                     any(s.donor for s in told)))
     attempts = _with_lanes([dataclasses.replace(a, own_times=tuple(times.get(at, ()))) for at, a in enumerate(attempts)])
     return Ledger(_reconciled(attempts), tuple(executions))
 
@@ -468,23 +529,25 @@ def _reused(attempts: Sequence[Attempt]) -> Links:
 
 
 class _Clock(NamedTuple):
-    """What one attempt shows of its own time on one timeline; a job it only lists again is not its own work."""
+    """What one attempt shows of its own time on one timeline, by every time that is stated of it there, whatever else is
+    said of that moment; a job it only lists again is not its own work."""
 
-    trigger: Optional[float]
+    trigger: Optional[float]  # the last one stated
     opened: Optional[float]  # its trigger, else its first known start
     first: Optional[float]  # its earliest known moment
-    finished: Optional[float]
+    finished: Optional[float]  # by the records that may supply a fact, where any does
 
 
 def _clock(attempt: Attempt, utc: bool) -> _Clock:
-    def known(*points: Instant) -> list[float]:
-        return [p.ms for p in points if p.ms is not None and p.utc == utc]
+    def known(*groups: Iterable[Instant]) -> list[float]:
+        return [p.ms for points in groups for p in points if p.ms is not None and p.utc == utc]
 
-    trigger = known(attempt.triggered)
-    starts = known(attempt.start, *(start for start, _ in attempt.own_times))
-    ends = known(attempt.completed, attempt.end, *(end for _, end in attempt.own_times))
-    return _Clock(min(trigger, default=None), min(trigger or starts, default=None),
-                  min([*trigger, *starts, *ends], default=None), max(ends, default=None))
+    trigger, own = known(attempt.triggers_at), attempt.own_times
+    whole = (attempt.bounds[1], attempt.completed_at)
+    starts, ends = known(attempt.bounds[0], *(t.starts for t in own)), known(*whole, *(t.ends for t in own))
+    sure = known(*whole, *(t.ends for t in own if t.confirmed))
+    return _Clock(max(trigger, default=None), min(trigger or starts, default=None),
+                  min([*trigger, *starts, *ends], default=None), max(sure or ends, default=None))
 
 
 def _came_first(later: _Clock, earlier: _Clock) -> bool:
@@ -566,8 +629,7 @@ def settle(ledger: Ledger, others: Optional[Ledger]) -> tuple[Attempt, ...]:
     for execution in ledger.executions:
         views: dict[tuple[int, frozenset[str]], Job] = {}
         for at in dict.fromkeys(s.at for s in execution.seen):
-            scopes = sorted({s.job.scopes for s in execution.seen if s.at == at}, key=lambda found: (found != {attempts[at].scope}, sorted(found)))
-            for position, scope in enumerate(scopes):
+            for position, scope in enumerate(_ordered_scopes(execution, at, attempts)):
                 key = (-1 if attempts[at].credited else at), scope
                 if key not in views:
                     views[key] = _view(execution, at, scope, attempts)
@@ -582,14 +644,18 @@ def settle(ledger: Ledger, others: Optional[Ledger]) -> tuple[Attempt, ...]:
     return tuple(sorted(settled, key=attempt_order))
 
 
+def _ordered_scopes(execution: Execution, at: int, attempts: Sequence[Attempt]) -> list[frozenset[str]]:
+    """The scopes the attempt at ``at`` lists the job for, its own first."""
+    return sorted({s.job.scopes for s in execution.seen if s.at == at}, key=lambda found: (found != {attempts[at].scope}, sorted(found)))
+
+
 def _late(execution: Execution, attempts: Sequence[Attempt]) -> Optional[Job]:
     """The job as the attempt that ran it but does not list it is known by: what the first attempts to list it state."""
     origin, listed = execution.origin, [at for at in dict.fromkeys(s.at for s in execution.seen) if not attempts[at].foreign]
     if origin is None or not listed or attempts[origin].foreign or any(s.at == origin for s in execution.seen):
         return None
     at = next((at for at in listed if attempts[at].credited), listed[0])
-    scopes = {s.job.scopes for s in execution.seen if s.at == at}
-    scope = min(scopes, key=lambda found: (found != {attempts[at].scope}, sorted(found)))
+    scope = _ordered_scopes(execution, at, attempts)[0]
     job = _placed(execution, origin, _view(execution, at, scope, attempts), attempts)
     return dataclasses.replace(job, restated=not attempts[at].credited)
 
@@ -633,7 +699,7 @@ def _view(execution: Execution, at: int, scope: frozenset[str], attempts: Sequen
         merged = dataclasses.replace(merged, allocated=False)
     if moved or "conflicting_evidence" in results or execution.ran_in is None:
         merged = dataclasses.replace(merged, status="unknown", reason="relisted_conflict")
-    return dataclasses.replace(merged, scopes=scope, unbound=not trusted, unconfirmed=not trusted)
+    return dataclasses.replace(merged, scopes=scope, context=_union(lent, lambda s: s.job.context), unbound=not trusted, unconfirmed=not trusted)
 
 
 def _ended(attempt: Attempt) -> bool:
@@ -650,7 +716,7 @@ def _placed(execution: Execution, at: int, view: Job, attempts: Sequence[Attempt
     if execution.ran_in is None:
         place, number, by = max(attempts[i].place for i in listed), None, ""
     elif origin is None:  # the round that ran it was not supplied
-        order = 0 if ran.source.run is None else ran.source.run[1]
+        order = ran.source.round or 0 if ran.source.run is None else ran.source.run[1]
         place = UNPLACED if place == UNPLACED else max(place - order + execution.ran_in, 0)
         number, by = None, ""
     reused = at != (first if execution.ran_in is None else origin)
@@ -662,5 +728,5 @@ def _placed(execution: Execution, at: int, view: Job, attempts: Sequence[Attempt
         unbound=view.unbound or origin is None and execution.ran_in is not None or any(not attempts[i].credited for i in others),
         untriggered=ran.trigger is None,
         halted=origin is not None and ran.stated[0] == "cancelled",
-        finished=any(_ended(attempts[i]) for i in listed if not attempts[i].foreign))
+        finished=any(_ended(attempts[i]) for i in {*listed, *(() if origin is None else (origin,))} if not attempts[i].foreign))
 

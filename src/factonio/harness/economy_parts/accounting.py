@@ -8,14 +8,11 @@ subtotal is only ever partial); child spans, waits and repeated references are n
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
 from .evidence import SURE, UNPLACED, Attempt, Finding, answers, attempt_order, matches
-from .records import WAIT_KEYS, Instant, Interval, Job, Obligation, canonical, milliseconds, public_name, shown_ms
-
-Names = Mapping[str, Sequence[Obligation]]  # the readable obligations of each (scope, job, shard, target)
+from .records import WAIT_KEYS, Instant, Interval, Job, Names, Obligation, Private, canonical, milliseconds, public_name, shown_ms
 
 VIEWS: tuple[str, ...] = ("recurring", "delivery")
 METRICS: tuple[str, ...] = ("runner_ms", "elapsed_ms")
@@ -46,6 +43,7 @@ class Work(NamedTuple):
 
     key: str
     owner: Attempt  # the attempt that ran it, or that lists it when that one was not supplied
+    scope: Optional[str]  # the one its own records made it for, which need not be its owner's
     job: Optional[Job]
     place: int
     number: Optional[int]
@@ -71,18 +69,6 @@ class Bill(NamedTuple):
     unknown: tuple[Work, ...]
 
 
-def group_obligations_by_job(obligations: Iterable[Obligation]) -> Names:
-    """``obligations`` by the scope, job, shard and target they name."""
-    found: dict[str, list[Obligation]] = {}
-    for ob in obligations:
-        found.setdefault(canonical([ob.scope, ob.identity[1:]]), []).append(ob)
-    return found
-
-
-def label_names(obligations: Iterable[Obligation]) -> Names:
-    return group_obligations_by_job(ob for ob in obligations if ob.problem is None)
-
-
 def job_label(attempt: Attempt, job: Job, names: Names) -> str:
     """The public obligation(s) a job answers, else its opaque position: raw job names never reach a report."""
     scopes = {attempt.scope} if attempt.scope in job.scopes else job.scopes
@@ -104,11 +90,29 @@ def _session(attempt: Attempt) -> Optional[Work]:
     if attempt.runner is None:
         return None
     sound = attempt.span is not None and not attempt.bad_time and all(_inside(j, attempt.span, attempt.runner) for j in attempt.own)
-    return Work(canonical(["session", attempt.order]), attempt, None, attempt.place, attempt.number, "session", attempt.runner,
+    return Work(canonical(["session", attempt.order]), attempt, attempt.scope, None, attempt.place, attempt.number, "session", attempt.runner,
                 attempt.span if sound else None, attempt.claimed, None, None, False)
 
 
 Listing = tuple[Attempt, Job]
+
+
+def _made_for(owner: Attempt, views: Iterable[Job]) -> Optional[str]:
+    """The scope of one physical job: its attempt's where a record says so, else its own. Local work linked from another
+    scope stays local."""
+    scopes = {scope for job in views for scope in job.scopes}
+    return owner.scope if not scopes or owner.scope in scopes else "handoff" if "handoff" in scopes else min(scopes)
+
+
+def observed_scopes(attempts: Sequence[Attempt]) -> frozenset[str]:
+    """Every scope whose work ``attempts`` show: that of each physical job once, and what each attempt says of itself."""
+    views: dict[str, list[Listing]] = {}
+    for attempt in attempts:
+        for job in (*attempt.jobs, *attempt.asides):
+            views.setdefault(job.execution, []).append((attempt, job))
+    found = {_made_for(rows[0][0], [job for _, job in rows]) for rows in views.values()}
+    found |= {"handoff" if "handoff" in a.claimed else scope for a in attempts for scope in a.claimed}
+    return frozenset(scope for scope in found if scope is not None)
 
 
 def _work(rows: Sequence[Listing], owners: Mapping[str, Attempt], names: Names) -> Work:
@@ -124,7 +128,7 @@ def _work(rows: Sequence[Listing], owners: Mapping[str, Attempt], names: Names) 
     parents = {j.parent for j in peers if j.parent is not None}
     free = all(j.span is None and not j.bad_time and j.status in _FREE for j in peers)
     session = canonical(["session", owner.order]) if owner.runner is not None and job.ran_by else None
-    return Work(job.execution, owner, job, job.place, job.number, job_label(teller, shown, names), next((j.runner for j in peers if j.runner), None),
+    return Work(job.execution, owner, _made_for(owner, [j for _, j in rows]), job, job.place, job.number, job_label(teller, shown, names), next((j.runner for j in peers if j.runner), None),
                 next(iter(spans)) if sound else None, frozenset(s for j in peers if j.span is not None for s in j.scopes),
                 next(iter(sorted(parents)), None), session, free)
 
@@ -209,7 +213,7 @@ def bill(allocation: Allocation, chosen: frozenset[str]) -> Bill:
 
 
 def _contributors(found: Bill) -> tuple[Contributor, ...]:
-    rows = [Contributor(work.label, work.owner.scope, work.number, ms) for work, ms in found.slices]
+    rows = [Contributor(work.label, work.scope, work.number, ms) for work, ms in found.slices]
     return tuple(sorted(rows, key=lambda c: (-c.ms, c.label, c.scope or "", c.attempt or 0)))
 
 
@@ -225,10 +229,10 @@ def _comparable(points: Iterable[Instant], utc: bool) -> list[Instant]:
 
 
 def _final(attempt: Attempt) -> tuple[Optional[float], Optional[bool]]:
-    """The attempt's final result: its own completion, else its last job end when every job it ran has one. Nothing any
-    record of it or of its jobs states, disputed or not, may be later."""
+    """The attempt's final result: its own completion, else its last job end when every job it ran has one. A job that
+    only unverified records state gives no end, but nothing any record states, disputed or not, may be later."""
     ran = attempt.own or attempt.jobs
-    ends = [job.end for job in ran if job.end.ms is not None]
+    ends = [job.end for job in ran if job.end.ms is not None and not job.unconfirmed]
     known = not attempt.partial and all(job.end.ms is not None or (job.status in _FREE and not job.end.bad) for job in ran)
     stated = attempt.completed.ms is not None
     if attempt.completed.bad or not (stated or ends and known):
@@ -369,7 +373,7 @@ def _scope_plan(scope: str, due: Sequence[Obligation], standing: Mapping[str, Fi
     of several) that began with the whole plan and ended clean; an older or cheaper job never stands in for them."""
     mine = [a for a in attempts if a.scope == scope and not (a.history or a.foreign)]
     owned = {a.order for a in mine}
-    works = [work for work in allocation.works.values() if work.owner.order in owned]
+    works = [work for work in allocation.works.values() if work.owner.order in owned and work.scope in (scope, None)]
     chosen = frozenset().union(*(standing[ob.raw_id].work for ob in due))
     core = [work for work in works if work.key in chosen]
     start = _began(due, works, min((work.place for work in core), default=0)) if len(core) == len(chosen) else None
@@ -389,9 +393,31 @@ def _scope_plan(scope: str, due: Sequence[Obligation], standing: Mapping[str, Fi
             a.status != "passed" for a in final):
         return None
     chosen |= _rest_of_plan(core, [work for work in works if work.owner.order in ran and (work.job is not None or start == last)])
-    measured = all(scope in work.measured for work, _ in bill(allocation, chosen).slices)
+    sessions = _sessions(chosen, allocation)
+    chosen |= sessions
+    measured = not any(_mixed(key, chosen, allocation) for key in sessions) and all(scope in work.measured for work, _ in bill(allocation, chosen).slices)
     return Plan(chosen, (tuple(first),), measured and not allocation.open & ran,
                 last > start or any(a in after and a.status == "passed" for a in later))
+
+
+def _sessions(chosen: frozenset[str], allocation: Allocation) -> frozenset[str]:
+    """The sessions that held a runner for ``chosen`` jobs, setup included. One that also ran work a later round replaced
+    is left out when its jobs account for all of its time: each of them is then charged its own."""
+    found = {work.session for key, work in allocation.works.items() if key in chosen and work.session is not None and not work.free}
+    return frozenset(key for key in found - chosen if key in allocation.works and not _separable(key, chosen, allocation))
+
+
+def _mixed(session: str, chosen: frozenset[str], allocation: Allocation) -> bool:
+    """Did the session also run work that is not ``chosen``? Its total is then no cost of the chosen work."""
+    return any(work.session == session and not work.free and key not in chosen for key, work in allocation.works.items())
+
+
+def _separable(session: str, chosen: frozenset[str], allocation: Allocation) -> bool:
+    jobs = {key: work for key, work in allocation.works.items() if work.session == session and not work.free}
+    held = allocation.works[session].span
+    if held is None or not _mixed(session, chosen, allocation) or any(work.span is None for work in jobs.values()):
+        return False
+    return _covered([_Window(*work.span) for work in jobs.values() if work.span is not None]) == held.end - held.start
 
 
 def _rest_of_plan(core: Sequence[Work], works: Sequence[Work]) -> frozenset[str]:
@@ -477,8 +503,7 @@ def public_waits(job: Job) -> dict[str, Any]:
     return {key: shown_ms(job.detail[key]) for key in (*WAIT_KEYS, "batch") if job.detail.get(key) is not None}
 
 
-def public_receipt(attempt: Attempt, position: int, private: frozenset[str]) -> str:
-    """The receipt id, unless it holds one of the ``private`` names as a word of its own."""
-    words = [re.compile(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])") for name in private]
-    shown = (public_name(receipt) for receipt in sorted(attempt.source.receipts) if not any(word.search(receipt) for word in words))
+def public_receipt(attempt: Attempt, position: int, private: Private) -> str:
+    """The receipt id, unless it holds one of the ``private`` names."""
+    shown = (public_name(receipt) for receipt in sorted(attempt.source.receipts) if receipt not in private)
     return next((name for name in shown if name is not None), None) or f"receipt#{position}"

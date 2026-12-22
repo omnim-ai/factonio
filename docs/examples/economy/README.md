@@ -34,8 +34,9 @@ fingerprint differences are left as they are, so it reports gaps instead of a co
    `attempt` in the order they ran. A pass without a trigger cannot answer an obligation that names one. Say
    `"context": "side"` only when it really ran with that side's head, base, inputs, runner and policy; otherwise give the
    attempt its own fields. A job or receipt that states another context than its attempt is a contradiction.
-   Leave out what you do not record; a context field that is `null` or says `unknown` never falls back to the side's
-   value.
+   Leave out what you do not record: a Repository, Change, trigger, workflow, scope or context field that is `null` or
+   says `unknown`, on an attempt, job or hook, never falls back to another value. Only in a receipt does a `null` base
+   mean that it measured none, and a `null` `pr_number` (local) or `branch` (pull request) that it does not apply.
 5. Run `report`, and keep the input: the same file always gives the same report.
 
 Where results come from:
@@ -46,7 +47,9 @@ Where results come from:
   disagree prove nothing. A rerun may list the jobs it kept from an earlier attempt of the run: they count and cost once,
   in the round that ran them, and earn credit only if that attempt does. Listing an old pass again never replaces newer
   work, and a listing from another context fills in nothing. A job that only a later attempt lists still belongs to the
-  round its `run_attempt` names: without that round, or its context, it earns no credit.
+  round its `run_attempt` names, with or without a `run_id`: without that round, its context or its workflow, it earns no
+  credit, and what that round left open stays open. Without a `run_attempt`, a job that began before the attempt that
+  lists it belongs to the earlier round its times fit.
 - **JUnit XML.** Put the literal XML text in the job's `junit_xml`. Cases match on `classname` and `name`, one by one.
   A `status` or `result` attribute that says a case failed or did not run counts. A case with parameters is shown as
   `case#1`, because a parameter may hold private data. Only a `testcase` directly in a `testsuite` is a result, and one
@@ -54,7 +57,7 @@ Where results come from:
   `failures`, `errors`, `skipped` or `disabled` totals say more than its rows show.
 - **Mechanical Verification receipts.** Put the receipt in the attempt's `receipt`. It is always `handoff` evidence, and
   its own Repository, Change, base and result count: for a `change` that is a branch name, a `local` receipt must name
-  that `branch`. Jobs beside it keep their own scope. Hook durations explain time without measuring a runner. If one runner held
+  that `branch`. Jobs beside it keep their own scope, runner and head, and are charged and compared as such. Hook durations explain time without measuring a runner. If one runner held
   the whole session, give the attempt a `runner_id` with `start_ms` and `end_ms`.
 - **Commands.** Give a job an `exit_code`, with times if you have them.
 
@@ -74,7 +77,9 @@ crossing it changes nothing else.
   event it was for, or the job has no usable name. It settles none of them.
 - An obligation whose head version asks for more under the same `id` gets a second row, `<id>:added`, for the new part
   (`<id>:added2` if that id is taken). A prior exclusion covers it only for the same job, stage and trigger.
-  The same job at a new stage stays `unknown` there: no record says which stage a run was for.
+  The same job at a new stage stays `unknown` there: no record says which stage a run was for. For the same reason one
+  job cannot pass two obligations of different stages.
+- A retry that started or ended without job results leaves its checks `unknown`, unless it was cancelled.
 - `history` counts the attempts supplied; `retries` also counts those the numbering shows are missing. Without the first
   one, `first_outcome` is `unknown`. `retry_delay_ms` runs from the end of one round to the first trigger of the next.
 - `recurring` is the last clean run of the whole owed plan, measured on the very jobs `protection` rests on. `delivery` is
