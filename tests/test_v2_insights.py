@@ -135,7 +135,7 @@ class TestCardFacts(unittest.TestCase):
             by_kind.setdefault(f.kind, []).append(f)
         self.assertEqual(sorted(by_kind["unit"]), [Fact("unit", 10_000, "ws-a", 1.0), Fact("unit", 50_000, "ws-b", 1.0)])
         rejected = [{"decision": "mechanical_verify", "card_id": "b1", "evidence": {"status": "fail"}}]
-        with mock.patch("factonio.verification.panel.query_decisions_by_name_safe", return_value=rejected):
+        with mock.patch("factonio.verification.panel.verify_rows_from_trail", return_value={"ws-a": rejected}):
             self.assertIn(Fact("unit", 10_000, "ws-a", 2.0), insights.card_facts(tasks, runs))
         self.assertEqual(by_kind["escape"], [Fact("escape", 70_000, "ws-a", 1.0)])
         # Earliest *live* card: ws-a's archived Define card does not start it; ws-c has no live card.

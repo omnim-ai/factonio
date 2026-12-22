@@ -195,6 +195,8 @@ class WorkstreamFacts:
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
     retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
     builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)
+    verify_rows: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None  # `trail.verify_rows_from_trail`
+    recorded_runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # ``runs`` of archived Cards too
 
     @cached_property
     def evidence(self) -> UnitEvidence:
@@ -210,7 +212,8 @@ class WorkstreamFacts:
         card, archived ones included; else over ``cards``), indexed once by card id."""
         units = self.meta.get("units")
         if not isinstance(units, Mapping):
-            units = summarize_unit_retries(sorted(self.cards, key=chrono_key), self.runs)["by_unit"]
+            units = summarize_unit_retries(sorted(self.cards, key=chrono_key), self.recorded_runs or self.runs,
+                                           verify_rows=self.verify_rows)["by_unit"]
         return {str(cid): entry for entry in units.values() if isinstance(entry, Mapping)
                 for cid in entry.get("card_ids") or ()}
 

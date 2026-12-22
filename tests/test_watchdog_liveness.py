@@ -801,11 +801,13 @@ class TestWatchdogUnitRetries(_SeededHome):
         self.assertEqual(found["t_u2"]["reason"],
                          "Blocked after 1 consecutive failures, 1 Unit retries (cap 1): stuck")
         self.assertNotEqual(found.get("t_v", {}).get("kind"), "retry_cap_reached")
-        self.assertNotEqual(self._scan(max_retries=2).get("t_u2", {}).get("kind"), "retry_cap_reached")
+        below = self._scan(max_retries=2)
+        for card_id in ("t_u2", "t_l"):  # one Unit Retry, and a legacy Card's one failure
+            self.assertNotEqual(below.get(card_id, {}).get("kind"), "retry_cap_reached", card_id)
         self.assertEqual(db.read_bytes(), before)
 
     def test_round_charge_runs_and_an_unknown_count_do_not_reach_the_cap(self):
-        from factonio.verification import panel
+        from factonio.runtime import watchdog
         from tests.test_glossary_read_compat import BUILD_RUNS, insert_task_runs
 
         with isolated_hermes_home() as home:
@@ -820,7 +822,7 @@ class TestWatchdogUnitRetries(_SeededHome):
                 self.assertNotEqual(self._scan(max_retries=2).get("t_u2", {}).get("kind"), "retry_cap_reached")
                 self.assertEqual(self._scan(max_retries=1)["t_u2"]["reason"],
                                  "Blocked after 1 consecutive failures, 0 Unit retries (cap 1): stuck")
-                with mock.patch.object(panel, "query_decisions_by_name_safe", return_value=None):
+                with mock.patch.object(watchdog, "verify_rows_from_trail", return_value={}):
                     self.assertEqual(self._scan(max_retries=1)["t_u2"]["reason"],
                                      "Blocked after 1 consecutive failures (cap 1): stuck")
             finally:

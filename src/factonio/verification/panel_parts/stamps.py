@@ -140,6 +140,34 @@ def evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
     return next((ev[key] for key in keys if ev.get(key) is not None), None)
 
 
+def mappings(value: Any) -> list[Mapping[str, Any]]:
+    """The objects of a list (or tuple) ``value``; anything else holds none."""
+    return [v for v in value if isinstance(v, Mapping)] if isinstance(value, (list, tuple)) else []
+
+
+def _reviewers(ev: Mapping[str, Any]) -> Any:
+    roster = ev.get("specialists")
+    return roster.get("reviewers") if isinstance(roster, Mapping) else roster
+
+
+def spawn_verify_members(ev: Mapping[str, Any]) -> dict[str, Optional[Mapping[str, Any]]]:
+    """Every Card a ``spawn_verify`` row names, whole or partial: ``{card id: None}`` for a built-in check (the pair or
+    a Panel lane), its roster entry (``id``, ``role``) for a specialist reviewer."""
+    built_in = [evidence_id(lane, keys) for lane in (*mappings(ev.get("panel_lanes")), ev)
+                for keys in (CODE_TASK_KEYS, BEHAVIOR_TASK_KEYS)]
+    members: dict[str, Optional[Mapping[str, Any]]] = {i: None for i in built_in if isinstance(i, str) and i}
+    for entry in mappings(_reviewers(ev)):
+        if isinstance(entry.get("card_id"), str) and entry["card_id"]:
+            members.setdefault(entry["card_id"], entry)
+    return members
+
+
+def spawn_verify_readable(ev: Mapping[str, Any]) -> bool:
+    """Are the Panel lanes and specialist roster of a ``spawn_verify`` row absent or lists of objects?"""
+    return all(v is None or (isinstance(v, list) and len(mappings(v)) == len(v))
+               for v in (ev.get("panel_lanes"), _reviewers(ev)))
+
+
 def mechanical_checks_row_matches(ev: Mapping[str, Any], *, branch: str, base_branch: str, sha: str) -> bool:
     return (evidence_id(ev, _BEHAVIOR_CARD_KEYS) is None
             and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha))

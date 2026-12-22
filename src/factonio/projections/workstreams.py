@@ -46,7 +46,7 @@ from ..metrics.workstream_summary import (
 )
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
-from ..trail import receipt_history_from_trail
+from ..trail import receipt_history_from_trail, verify_rows_from_trail
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, retry_limit, specialists, store, taxonomy
 from . import unit_history
 from .intervention_reads import load_blocks
@@ -739,9 +739,10 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
         by_ws.setdefault(card.get("workstream"), []).append(card)
     receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
-    humans = ledger.human_counts_on(tconn, names)
+    humans, verify_rows = ledger.human_counts_on(tconn, names), verify_rows_from_trail(names, conn=tconn)
+    recorded = {cid: runs.get(cid, []) for cid in seq}
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
-        ws) or {}, policies) for ws in names})
+        ws) or {}, policies) for ws in names}, verify_rows)
     out = {}
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -752,11 +753,11 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
             facts, done = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
-                                                   repos=sorted(_card_repos(facts.cards)),
-                                                   index=index)
+                                                   repos=sorted(_card_repos(facts.cards)), index=index)
             if reviewed is not None:
                 reviewed[ws] = done
-            out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0]))
+            out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], verify_rows=verify_rows,
+                                            recorded_runs=recorded))
     return out
 
 

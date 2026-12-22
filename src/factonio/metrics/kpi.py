@@ -16,10 +16,11 @@ from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, resolve_kanban_db_path, table_columns,
+    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, query_workstreams_cards, resolve_kanban_db_path,
+    table_columns,
 )
 from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
 from ..foundation.validators import is_full_sha
@@ -50,6 +51,7 @@ def _facade() -> ModuleType:
     return sys.modules[__name__.rpartition(".")[0]]
 
 
+UnitEntries = Mapping[str, Mapping[str, Any]]  # Build card id -> its Unit's `summarize_unit_retries` entry
 RANGE_SECONDS: dict[str, Optional[int]] = {
     "1d": 1 * 86400,
     "3d": 3 * 86400,
@@ -478,14 +480,39 @@ def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dic
     }
 
 
-def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[int]:
-    """Budgeted executions per Build Unit (`summarize_unit_retries`): a stamped ``(workstream, unit)`` group that ran
-    or holds repeat cards (every counted card in it), else one Unit of one execution per unstamped Build card that ran
-    (unstarted singletons never count). A Unit whose Retry count is unknown is left out, never averaged as zero."""
+def unit_entries(conn: sqlite3.Connection, tasks: Sequence[dict[str, Any]],
+                 runs_by_task: Mapping[str, list[dict[str, Any]]], *, assignee: str) -> UnitEntries:
+    """The one Retry count (`summarize_unit_retries`) of every stamped Unit of ``tasks``' Workstreams by Build card id,
+    from all their cards: a check, specialist or Build outside the metric window still decides a charge in it.
+    ``runs_by_task`` serves only cards without a Workstream."""
+    loose = [t for t in tasks if not t.get("workstream")]
+    names = {str(t["workstream"]) for t in tasks if t.get("workstream")}
+    status, cards, runs = query_workstreams_cards(Path(), workstreams=sorted(names), assignee=assignee, conn=conn)
+    if status != "ok":
+        raise sqlite3.DatabaseError(f"kanban.db is {status}")
+    return entries_by_build([*loose, *(c for mine in cards.values() for c in mine)],
+                             {**{t["id"]: runs_by_task.get(t["id"], []) for t in loose}, **runs})
+
+
+def entries_by_build(cards: Sequence[dict[str, Any]], runs: Mapping[str, list[dict[str, Any]]]) -> UnitEntries:
+    """Every stamped Unit's `summarize_unit_retries` entry over ``cards``, by Build card id."""
+    return {cid: e for e in summarize_unit_retries(cards, runs)["by_unit"].values() for cid in e["card_ids"]}
+
+
+def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
+                    entries: Optional[UnitEntries] = None) -> list[int]:
+    """Budgeted executions per Build Unit: a stamped ``(workstream, unit)`` group that ran or holds repeat cards (one,
+    plus its ``impl_tasks`` the Unit was charged for in ``entries``, default: `summarize_unit_retries` over
+    ``impl_tasks``), else one Unit of one execution per unstamped Build card that ran (unstarted singletons never
+    count). A Unit whose Retry count is unknown is left out, never averaged as zero."""
     stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
-    groups = summarize_unit_retries(stamped, runs_by_task)["by_unit"].values()
-    executions = [e["executions"] for e in groups
-                  if e["executions"] is not None and (e["run_count"] > 0 or e["card_count"] > 1)]
+    entries = entries_by_build(stamped, runs_by_task) if entries is None else entries
+    groups: dict[str, tuple[Mapping[str, Any], list[str]]] = {}
+    for cid in (str(t["id"]) for t in stamped):
+        if cid in entries:  # else a cancelled card that never ran
+            groups.setdefault(entries[cid]["card_ids"][0], (entries[cid], []))[1].append(cid)
+    executions = [1 + len(set(entry["charged_ids"]) & set(own)) for entry, own in groups.values()
+                  if entry["charged_ids"] is not None and (len(own) > 1 or any(runs_by_task.get(cid) for cid in own))]
     stamped_ids = {t["id"] for t in stamped}
     return executions + [1 for t in impl_tasks if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
 
@@ -502,7 +529,8 @@ def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]
 
 
 def _tally_metric_tasks(
-    tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any]
+    tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any],
+    entries: Optional[UnitEntries] = None,
 ) -> dict[str, Any]:
     """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes."""
     phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
@@ -540,7 +568,7 @@ def _tally_metric_tasks(
         "phase_counts": phase_counts,
         "verdicts": verdicts,
         "impl_run_counts": impl_run_counts,
-        "unit_executions": unit_executions(impl_tasks, runs_by_task),
+        "unit_executions": unit_executions(impl_tasks, runs_by_task, entries),
         "escape_count": escape_count,
         "panel_lanes": panel_lanes,
     }
@@ -575,7 +603,8 @@ def _compute_kanban_metrics(
 
             runs_by_task = metric_runs(conn, [t["id"] for t in tasks])
 
-            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"])
+            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"],
+                                      unit_entries(conn, tasks, runs_by_task, assignee=assignee))
             phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]
             impl_run_counts, escape_count = acc["impl_run_counts"], acc["escape_count"]
 

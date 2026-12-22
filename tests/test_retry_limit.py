@@ -105,24 +105,38 @@ class TestStampsAndDecisions(unittest.TestCase):
         self.assertFalse(ra.valid_retry_decision({**decision(D1, "complete_fix"), "decision": "note"}, "u1"))
 
 
-def rejected(*build_ids: str) -> Any:
-    """Patch the Decision Trail the Retry count reads: one failed Mechanical Verification receipt per Build."""
-    rows = [{"decision": "mechanical_verify", "card_id": b, "evidence": {"status": "fail"}} for b in build_ids]
-    return mock.patch("factonio.verification.panel.query_decisions_by_name_safe", return_value=rows)
+def entry(*charged: str, known: bool = True) -> dict[str, Any]:
+    """A Unit's `summarize_unit_retries` entry charged for these Builds (``known=False``: an unknown count)."""
+    n = len(charged) if known else None
+    return {"executions": None if n is None else n + 1, "retries": n, "charged_ids": list(charged) if known else None}
+
+
+SPENT = entry("x", "y")  # both Retries of the limit 2 these tests use
 
 
 class TestRetryAllowance(unittest.TestCase):
     def allowance(self, builds: list[dict[str, Any]], dec: Optional[dict[str, Any]], amended: bool = False,
-                  budget: tuple[bool, str] = (False, "Retry budget exhausted"),
-                  runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                  counted: Optional[dict[str, Any]] = SPENT) -> dict[str, Any]:
         gov = ra.governing_decision([dec], "u1") if dec else None
-        return ra.retry_allowance(builds, 2, gov, amended, budget=budget, runs=runs or {})
+        return ra.retry_allowance(builds, 2, gov, amended, entry=counted)
 
     def test_without_a_decision_the_existing_budget_decides_and_its_refusal_is_the_limit(self):
-        self.assertEqual(self.allowance([], None, budget=(True, "")),
+        self.assertEqual(self.allowance([], None, counted=None),
                          {"allowed": True, "reason": "", "awaiting": None, "limit": False, "decision_id": None})
         refused = self.allowance([], None)
-        self.assertEqual((refused["allowed"], refused["limit"], refused["reason"]), (False, True, "Retry budget exhausted"))
+        self.assertEqual((refused["allowed"], refused["limit"]), (False, True))
+        self.assertIn("Retry budget exhausted: 2 of 2 retries used", refused["reason"])
+
+    def test_round_charge_allowance_an_unknown_count_refuses_and_is_never_the_limit(self):
+        unknown = entry(known=False)
+        self.assertEqual(self.allowance([build()], None, counted=unknown),
+                         {"allowed": False, "reason": ra.RETRY_COUNT_UNKNOWN, "awaiting": "evidence", "limit": False,
+                          "decision_id": None})
+        for choice in ("complete_fix", *ra.AMENDMENT_CHOICES):
+            for builds in ([build()], [build(), build(D1)]):
+                refused = self.allowance(builds, decision(D1, choice), True, counted=unknown)
+                self.assertEqual((refused["allowed"], refused["awaiting"], refused["limit"], refused["decision_id"]),
+                                 (False, "evidence", False, D1))
 
     def test_complete_fix_allows_exactly_one_stamped_build(self):
         self.assertTrue(self.allowance([build()], decision(D2, "complete_fix"))["allowed"])
@@ -138,33 +152,45 @@ class TestRetryAllowance(unittest.TestCase):
                 waiting = self.allowance([build()], decision(D1, choice))
                 self.assertEqual((waiting["allowed"], waiting["awaiting"]), (False, "amendment"))
                 stamped = [build(D1, f"b{n}") for n in range(3)]
-                with rejected("b0", "b1", "b2"):
-                    self.assertTrue(self.allowance(stamped[:2], decision(D1, choice), amended=True)["allowed"])
-                    spent = self.allowance(stamped, decision(D1, choice), amended=True)
+                self.assertTrue(self.allowance(stamped[:2], decision(D1, choice), True, entry("b1"))["allowed"])
+                spent = self.allowance(stamped, decision(D1, choice), True, entry("b1", "b2"))
                 self.assertEqual((spent["allowed"], spent["limit"]), (False, True))
 
     def test_an_amended_approach_without_a_positive_limit_allows_nothing(self):
         gov = ra.governing_decision([decision(D1, "different_approach")], "u1")
-        self.assertFalse(ra.retry_allowance([], None, gov, True, budget=(True, ""), runs={})["allowed"])
-        self.assertFalse(ra.retry_allowance([], 0, gov, True, budget=(True, ""), runs={})["allowed"])
+        self.assertFalse(ra.retry_allowance([], None, gov, True, entry=None)["allowed"])
+        self.assertFalse(ra.retry_allowance([], 0, gov, True, entry=None)["allowed"])
 
-    def test_round_charge_an_amended_budget_counts_only_stamped_builds_after_a_rejected_one(self):
-        crashed, stamped = {"outcome": "crashed"}, [build(D1, f"b{n}") for n in range(3)]
-        runs = {b["id"]: [crashed] * 3 for b in stamped}
+    def test_round_charge_allowance_an_amended_budget_counts_only_its_stamped_builds_the_unit_was_charged_for(self):
+        stamped = [build(D1, f"b{n}") for n in range(3)]
         for choice in ra.AMENDMENT_CHOICES:
             with self.subTest(choice=choice):
-                with rejected("b0", "b1"):
-                    spent = self.allowance(stamped, decision(D1, choice), True, runs=runs)
-                    self.assertEqual((spent["allowed"], spent["limit"], spent["decision_id"]), (False, True, D1))
-                    self.assertIn("Retry budget exhausted: 2 of 2 retries used", spent["reason"])
-                    before = [build(D2, "b0"), *stamped[1:]]  # a Build of an earlier decision spends nothing of this one
-                    self.assertTrue(self.allowance(before, decision(D1, choice), True, runs=runs)["allowed"])
-                with rejected("b0"):
-                    self.assertTrue(self.allowance(stamped, decision(D1, choice), True, runs=runs)["allowed"])
-                with mock.patch("factonio.verification.panel.query_decisions_by_name_safe", return_value=None):
-                    unknown = self.allowance(stamped, decision(D1, choice), True, runs=runs)
-                self.assertFalse(unknown["allowed"])
-                self.assertIn("Retry count unknown", unknown["reason"])
+                spent = self.allowance(stamped, decision(D1, choice), True, entry("b0", "b1", "b2"))
+                self.assertEqual((spent["allowed"], spent["limit"], spent["decision_id"]), (False, True, D1))
+                self.assertIn("Retry budget exhausted: 2 of 2 retries used", spent["reason"])
+                before = [build(D2, "b0"), *stamped[1:]]  # a Build of an earlier decision spends nothing of this one
+                self.assertTrue(self.allowance(before, decision(D1, choice), True, entry("b0", "b1", "b2"))["allowed"])
+                self.assertTrue(self.allowance(stamped, decision(D1, choice), True, entry("b0", "b1"))["allowed"])
+
+    def test_round_charge_allowance_holds_without_a_spawn_record(self):
+        """Two Builds of one amended decision with a rejecting Code Check between them spend its limit of 1, whether or
+        not a ``spawn_verify`` row repeats what the board already records."""
+        from factonio import trail
+        from factonio.verification import panel
+
+        stamp = ra.retry_decision_stamp_line(D1)
+        a, v, b = card("t_a", "build", 0, header=stamp), card("t_v", "code", 2), card("t_b", "build", 4, header=stamp)
+        gov = ra.governing_decision([decision(D1, "different_approach")], "u1")
+        with isolated_hermes_home():
+            for spawned in (False, True):
+                if spawned:
+                    trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_a",
+                                       evidence={"verify_code_task_id": "t_v", "unit": "u1"}, result="spawned")
+                for verdict, allowed in (("reject", False), ("pass", True)):
+                    with self.subTest(spawned=spawned, verdict=verdict):
+                        counted = panel.summarize_unit_retries([a, v, b], {"t_v": [run(verdict)]}, max_retries=1)
+                        self.assertIs(ra.retry_allowance([a, b], 1, gov, True, entry=counted["by_unit"]["u1"])["allowed"],
+                                      allowed)
 
     def test_assessment_needs_a_done_newest_build_with_evidence_and_no_unfinished_verify(self):
         done = {"id": "b", "status": " Done "}
@@ -189,9 +215,9 @@ class TestQuickDirectedCore(unittest.TestCase):
 
     def allowance(self, builds: list[dict[str, Any]], choice: str, *, mode: Optional[str] = "quick",
                   rejected: bool = False, why: str = "owner why", amended: bool = False,
-                  runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                  charged: tuple[str, ...] = ()) -> dict[str, Any]:
         gov = {**ra.governing_decision([decision(D1, choice)], "u1"), "why": why}
-        return ra.retry_allowance(builds, 1, gov, amended, budget=(False, "spent"), runs=runs or {}, mode=mode,
+        return ra.retry_allowance(builds, 1, gov, amended, entry=entry(*charged), mode=mode,
                                   newest_rejected=rejected)
 
     def test_quick_decision_effect_and_reason_requirement_per_mode(self):
@@ -224,8 +250,7 @@ class TestQuickDirectedCore(unittest.TestCase):
                 self.assertIn("no new Verify rejection", waiting["reason"])
                 self.assertTrue(self.allowance([build(), one], choice, rejected=True)["allowed"])
                 self.assertFalse(self.allowance([build(), one, build(D2, "x")], choice, rejected=True)["allowed"])
-                with rejected("b1"):
-                    spent = self.allowance([build(), one, two], choice, rejected=True)
+                spent = self.allowance([build(), one, two], choice, rejected=True, charged=("b2",))
                 self.assertEqual((spent["allowed"], spent["limit"], spent["awaiting"]), (False, True, None))
                 self.assertIn("are spent", spent["reason"])
 
@@ -755,6 +780,7 @@ class TestOwnerDecision(unittest.TestCase):
             before = set(_cards())
             spent = _spawn(tools)
             self.assertIs(spent["ok"], False, spent)
+            self.assertEqual(spent["retry_limit"]["decision_id"], decision_id)
             self.assertIn("Retry budget exhausted: 1 of 1 retries used", spent["error"])
             self.assertEqual(set(_cards()), before)
 

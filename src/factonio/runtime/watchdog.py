@@ -31,6 +31,7 @@ from ..foundation.store_kanban import (
     select_list,
     table_columns,
 )
+from ..trail import verify_rows_from_trail
 from ..summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
 from ..verification.panel import classify_phase, parse_unit_slug, summarize_unit_retries
 from ..foundation.vocabulary import scrub_public
@@ -348,11 +349,13 @@ def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict
     A Unit whose cards or Retry count cannot be read contributes nothing (``consecutive_failures`` still applies).
     """
     out: dict[Any, int] = {}
-    for workstream, targets in _blocked_unit_targets(rows).items():
+    blocked = _blocked_unit_targets(rows)
+    verify_rows = verify_rows_from_trail(blocked)
+    for workstream, targets in blocked.items():
         status, tasks, runs = query_workstream_cards(db_path, workstream=workstream, assignee=assignee)
-        by_unit = summarize_unit_retries(tasks, runs)["by_unit"] if status == "ok" else {}
+        by_unit = summarize_unit_retries(tasks, runs, verify_rows=verify_rows)["by_unit"] if status == "ok" else {}
         for task_id, unit in targets:
-            if unit in by_unit and by_unit[unit]["executions"] is not None:
+            if unit in by_unit and by_unit[unit]["retries"] is not None:
                 out[task_id] = by_unit[unit]["retries"]
     return out
 

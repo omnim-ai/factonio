@@ -497,8 +497,8 @@ def insert_task_runs(db: Path, task_id: str, runs: Any) -> None:
 SPECIALIST_STAMP = "- Specialist reviewer: `sec` (role=`{}`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
 
 
-def _verdict(verdict: str, outcome: str = "completed") -> dict[str, Any]:
-    return {"outcome": outcome, "metadata": json.dumps({"verdict": verdict})}
+def _verdict(verdict: Any, outcome: str = "completed", **meta: Any) -> dict[str, Any]:
+    return {"outcome": outcome, "metadata": json.dumps({"verdict": verdict, **meta})}
 
 
 def _fail(card_id: Optional[str], name: str = "mechanical_verify", **row: Any) -> dict[str, Any]:
@@ -509,9 +509,9 @@ class TestUnitRetries(unittest.TestCase):
     """A Retry is a Build Card right after a rejected one, from the board's Cards and a stubbed Decision Trail."""
 
     def setUp(self) -> None:
-        self.trail: dict[str, Any] = {}  # decision name -> its rows (``None``: unreadable)
-        patcher = mock.patch.object(verification, "query_decisions_by_name_safe",
-                                    side_effect=lambda name, *, workstream: self.trail.get(name, []))
+        self.trail: Any = {}  # decision name -> its rows (``None``: an unreadable Trail)
+        patcher = mock.patch.object(verification, "verify_rows_from_trail", side_effect=lambda names: {} if self.trail is None
+                                    else {ws: [r for rows in self.trail.values() for r in rows] for ws in names})
         self.reads = patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -534,9 +534,8 @@ class TestUnitRetries(unittest.TestCase):
             entry = self._unit([_card("a", unit="u", status="running")], {"a": runs}, limit)
             self.assertEqual(entry, {
                 "workstream": "t1", "unit": "u", "card_ids": ["a"], "card_count": 1, "run_count": 12, "executions": 1,
-                "retries": 0, "max_retries": limit, "retries_remaining": limit, "budget_exhausted": False})
+                "charged_ids": [], "next_charged": False, "retries": 0, "max_retries": limit, "retries_remaining": limit, "budget_exhausted": False})
             self.assertEqual(verification.check_unit_retry_budget(entry, limit), (True, ""))
-        self.reads.assert_not_called()  # one Build: nothing to charge, whatever the Trail holds
 
     def test_round_charge_no_build_run_changes_the_budget(self):
         tasks = [_card("a", unit="u", created=1), _card("v", phase="verify-diff", unit="u", created=2),
@@ -548,7 +547,7 @@ class TestUnitRetries(unittest.TestCase):
                 noisy = self._unit(tasks, {"v": [_verdict("reject")], **{b: [run] * 3 for b in "abc"}})
                 self.assertEqual(noisy, {**base, "run_count": 9})
 
-    def test_round_charge_each_board_rejection_charges_the_next_build_once(self):
+    def test_round_charge_evidence_each_board_rejection_charges_the_next_build_once(self):
         specialist = json.dumps(["factonio:verify-specialist"])
         required, advisory = ({"skills": specialist, "body": "- Unit: `u`\n" + SPECIALIST_STAMP.format(role)}
                               for role in ("required", "advisory"))
@@ -558,12 +557,13 @@ class TestUnitRetries(unittest.TestCase):
             "a later pass refunds nothing": ({}, [_verdict("reject"), _verdict("pass")], 1),
             "Panel lane": ({"body": "- Unit: `u`\n- Verification panel: `vp_1` (rigor=`high`, vendor=`x`)\n"},
                            [_verdict("reject")], 1),
-            "required specialist": (required, [_verdict("reject")], 1),
+            "required specialist": (required, [_verdict("reject", reviewer_id="sec")], 1),
             "advisory specialist": (advisory, [_verdict("reject")], 0),
             "unstamped specialist": ({"skills": specialist}, [_verdict("reject")], 0),
             "pass": ({}, [_verdict("pass")], 0), "inconclusive": ({}, [_verdict("inconclusive")], 0),
-            "crashed": ({}, [{"outcome": "crashed"}, None], 0), "pending": ({}, [], 0),
-            "an outcome never overrules a pass": ({}, [_verdict("pass"), {"outcome": "changes_requested"}], 0),
+            "crashed": ({}, [{"outcome": "crashed"}], 0), "pending": ({"status": "running"}, [], 0),
+            "a legacy completed run without a verdict": ({}, [{"outcome": "completed", "metadata": "{}"}], 0),
+            "each run keeps its own rejection": ({}, [{"outcome": "changes_requested"}, _verdict("pass")], 1),
             "other Unit": ({"body": "- Unit: `w`\n"}, [_verdict("reject")], 0),
             "other Workstream": ({"workstream": "t2"}, [_verdict("reject")], 0),
             "not a Verify Card": ({"skills": '["factonio:define"]'}, [_verdict("reject")], 0),
@@ -576,7 +576,7 @@ class TestUnitRetries(unittest.TestCase):
                 self.assertEqual(self._retries([builds[0], verify, again], {"v": runs, "v2": runs}), 0)
                 self.assertEqual(self._retries([builds[0], verify, again, *builds[1:]], {"v": runs, "v2": runs}), charged)
 
-    def test_round_charge_binds_a_verify_card_to_its_parent_build_else_the_newest_before_it(self):
+    def test_round_charge_evidence_binds_a_verify_card_to_its_parent_build_else_the_newest_before_it(self):
         runs = {"v": [_verdict("reject")]}
         a, b, c = (_card(i, unit="u", created=n) for i, n in (("a", 1), ("b", 5), ("c", 9)))
         late = _card("v", phase="verify-diff", unit="u", created=10)
@@ -588,12 +588,12 @@ class TestUnitRetries(unittest.TestCase):
         tied = [{**t, "created_at": 1, "seq": n} for t, n in ((b, 3), (late, 2), (a, 1))]
         self.assertEqual(self._retries(tied, runs), 1)  # one second: the board's insertion order
 
-    def test_round_charge_trail_rejections_charge_the_build_they_name(self):
+    def test_round_charge_evidence_trail_rejections_charge_the_build_they_name(self):
         def spawned(**evidence: Any) -> dict[str, Any]:
             return _fail("a", "spawn_verify", evidence=evidence)
 
-        reviewers = [{"role": "required", "card_id": "s"}, {"role": "advisory", "card_id": "o"}]
-        runs = {i: [_verdict("reject")] for i in ("v", "s", "o")}
+        reviewers = [{"role": "required", "card_id": "s", "id": "sec"}, {"role": "advisory", "card_id": "o", "id": "adv"}]
+        runs = {i: [_verdict("reject", reviewer_id="sec")] for i in ("v", "s", "o")}
         cases: dict[str, tuple[dict[str, Any], int]] = {
             "receipt": (_fail("a"), 1), "legacy receipt": (_fail("a", "deterministic_verify"), 1),
             "passing receipt": (_fail("a", evidence={"status": "pass"}), 0),
@@ -604,6 +604,8 @@ class TestUnitRetries(unittest.TestCase):
             "Panel lane": (spawned(panel_lanes=[{"verify_code_task_id": "p"}, {"verify_behavior_task_id": "v"}]), 1),
             "required specialist": (spawned(specialists={"reviewers": reviewers}), 1),
             "advisory specialist": (spawned(specialists={"reviewers": reviewers[1:]}), 0),
+            "receipt of another Unit": (_fail("a", evidence={"status": "fail", "unit": "w"}), 0),
+            "unstamped receipt": (_fail("a", evidence={"status": "fail"}), 1),
             "passing Check": (spawned(verify_code_task_id="p", status="fail"), 0),
         }
         tasks = [_card(i, unit="u", created=n) for n, i in enumerate("abc", 1)]
@@ -611,7 +613,7 @@ class TestUnitRetries(unittest.TestCase):
             with self.subTest(name):
                 self.trail = {row["decision"]: [row, row]}
                 self.assertEqual(self._retries(tasks, {**runs, "p": [_verdict("pass")]}), charged)
-        self.reads.assert_called_with("deterministic_verify", workstream="t1")
+        self.reads.assert_called_with({"t1"})
 
     def test_round_charge_a_row_without_a_card_binds_by_unit_and_time(self):
         tasks = [_card(i, unit="u", created=n) for i, n in (("a", 100), ("b", 200), ("c", 300))]
@@ -633,29 +635,55 @@ class TestUnitRetries(unittest.TestCase):
         self.assertEqual(self._retries([a, x]), 0)
         self.assertEqual(self._retries([a, x, b], {"x": [{}]}), 2)  # a cancelled Card that ran counts
 
-    def test_round_charge_unreadable_trail_is_unknown_and_refused_never_zero(self):
-        tasks = [_card("a", unit="u", created=1), _card("v", phase="verify-diff", unit="u", created=2),
-                 _card("b", unit="u", created=3), _card("c", unit="u", created=4)]
+    def _assert_unknown(self, tasks: list[dict[str, Any]], runs: Any) -> None:
+        out = verification.summarize_unit_retries(tasks, runs, max_retries=5)
+        entry = out["by_unit"]["u"]
+        for key in ("executions", "retries", "charged_ids", "retries_remaining", "budget_exhausted"):
+            self.assertIsNone(entry[key], key)
+        for key in ("units_with_retries", "total_retries", "total_executions"):
+            self.assertIsNone(out[key], key)
+        self.assertEqual((entry["max_retries"], entry["next_charged"]), (5, False))
+        allowed, why = verification.check_unit_retry_budget(entry, 5)
+        self.assertFalse(allowed)
+        self.assertIn("Retry count unknown", why)
+
+    def test_round_charge_evidence_unreadable_trail_is_unknown_and_refused_never_zero(self):
+        a, v, b, c = (_card("a", unit="u", created=1), _card("v", phase="verify-diff", unit="u", created=2),
+                      _card("b", unit="u", created=3), _card("c", unit="u", created=4))
         runs = {"v": [_verdict("reject")]}
-        broken: list[dict[str, Any]] = [{name: None} for name in ("spawn_verify", "mechanical_verify", "deterministic_verify")]
-        malformed = [_fail(None, ts="not a time"), _fail("b", evidence={}), _fail("b", evidence=None),
-                     _fail(None, ts="1970-01-01T00:00:03Z", evidence={}),
-                     _fail("b", "spawn_verify", evidence={"panel_lanes": ["x"]}),
-                     _fail("b", "spawn_verify", evidence={"specialists": {"reviewers": 7}})]
-        for trail in (*broken, *({row["decision"]: [row]} for row in malformed)):
+        rows = [_fail(None, ts="not a time"), _fail("b", evidence={}), _fail("b", evidence=None), _fail("c", evidence={}),
+                _fail(None, ts="1970-01-01T00:00:03Z", evidence={}),
+                _fail(None, ts="1970-01-01T00:00:03Z", evidence={"status": "fail", "unit": ["u"]}),
+                *(_fail("b", evidence={"status": status}) for status in (["fail"], None, "failed", 1)),
+                *(_fail("b", "spawn_verify", evidence=ev) for ev in (
+                    {"panel_lanes": ["x"]}, {"specialists": {"reviewers": 7}}, {"specialists": [1]},
+                    {"verify_code_task_id": "gone"}))]
+        for trail in (None, *({row["decision"]: [row]} for row in rows)):
             with self.subTest(trail=trail):
                 self.trail = trail
-                out = verification.summarize_unit_retries(tasks, runs, max_retries=5)
-                entry = out["by_unit"]["u"]
-                self.assertEqual({k: entry[k] for k in ("executions", "retries", "max_retries", "retries_remaining",
-                                                        "budget_exhausted")},
-                                 {"executions": None, "retries": 2, "max_retries": 5, "retries_remaining": None,
-                                  "budget_exhausted": None})
-                self.assertEqual((out["total_retries"], out["total_executions"]), (2, 3))
-                allowed, why = verification.check_unit_retry_budget(entry, 5)
-                self.assertFalse(allowed)
-                self.assertIn("Retry count unknown", why)
-                self.assertEqual(self._retries(tasks[:3], runs), 1)  # the board alone decides: the count is known
+                self._assert_unknown([a, v, b, c], runs)
+        self.trail = {"mechanical_verify": [_fail("a", evidence={})]}  # `a` is already rejected: its lost row adds nothing
+        self.assertEqual(self._retries([a, v, b, c], runs), 1)
+
+    def test_round_charge_evidence_an_unreadable_check_is_unknown_even_before_the_next_build(self):
+        required = {"skills": json.dumps(["factonio:verify-specialist"]),
+                    "body": "- Unit: `u`\n" + SPECIALIST_STAMP.format("required")}
+        truncated = {"outcome": "completed", "metadata": '{"verdict":"reject"'}
+        cases: dict[str, tuple[dict[str, Any], list[Any]]] = {
+            "truncated": ({}, [truncated]), "not an object": ({}, [{"outcome": "completed", "metadata": '["reject"]'}]),
+            "no record": ({}, [{"outcome": "completed", "metadata": None}]), "no run": ({}, []), "not a run": ({}, [None]),
+            "a later pass does not explain it": ({}, [truncated, _verdict("pass")]),
+            **{f"verdict {v!r}": ({}, [_verdict(v)]) for v in (None, "", ["reject"], {"x": 1}, True, "rejct")},
+            "another reviewer's result": (required, [_verdict("reject", reviewer_id="other")]),
+        }
+        a, b, c = (_card(i, unit="u", created=n) for i, n in (("a", 1), ("b", 3), ("c", 5)))
+        for name, (card, runs) in cases.items():
+            with self.subTest(name):
+                v = {**_card("v", phase="verify-diff", unit="u", created=2), **card}
+                self._assert_unknown([a, v], {"v": runs})  # the next Build may be a Retry
+                self._assert_unknown([a, v, b, c], {"v": runs})
+                w = _card("w", phase="verify-diff", unit="u", created=2)
+                self.assertEqual(self._retries([a, v, w, b, c], {"v": runs, "w": [_verdict("reject")]}), 1)  # known
 
     def test_repeat_build_cards_unify_per_unit(self):
         tasks = [
@@ -721,7 +749,8 @@ class TestUnitRetries(unittest.TestCase):
         runs = {"a": [{}, {}], "l": [{}, {}, {}], "m": [{}]}
         self.assertEqual(self._retries(tasks[:2], runs), 1)
         self.assertEqual(sorted(unit_executions(tasks, runs)), [1, 1, 2])
-        self.trail = {"spawn_verify": None}
+        self.assertEqual(sorted(unit_executions(tasks[1:], runs)), [1, 1])  # `b` alone reserves nothing
+        self.trail = None
         self.assertEqual(unit_executions(tasks, runs), [1, 1])  # an unknown count is left out, never averaged as zero
 
 

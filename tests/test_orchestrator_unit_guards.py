@@ -336,7 +336,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home, max_retries=5)
             _seed([(i, "[implement] A", WS, "done", None) for i in ("t_a", "t_b")], body=UNIT_STAMP)
-            with mock.patch.object(panel, "query_decisions_by_name_safe", return_value=None), \
+            with mock.patch.object(panel, "verify_rows_from_trail", return_value={}), \
                     self.assertRaisesRegex(ValueError, "Retry count unknown"):
                 spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
             self.assertEqual((set(_tasks()), _rows("spawn_assessment")), ({"t_a", "t_b"}, []))
@@ -580,7 +580,7 @@ class TestUnitStampConflicts(unittest.TestCase):
                                  body="- Unit: `auth`\nDo A", unit="auth")
                 self.assertIs(out.get("ok"), True, out)
                 ids.append(out["task_id"])
-                _reject(out["task_id"])
+                reject_build(out["task_id"], workstream=WS, repo_slug=REPO, unit="auth")
             self.assertEqual({parse_unit_slug(_tasks()[t]["body"]) for t in ids}, {"auth"})
             for body in ("Do A", "- Unit: `other`\n"):
                 out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A4", body=body,

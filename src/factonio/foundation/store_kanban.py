@@ -19,6 +19,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
+from .kanban_links import DEFAULT_CHUNK_SIZE as DEFAULT_CHUNK_SIZE, chunked_in_query as chunked_in_query, load_card_parents
 from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task  # re-export for callers
 from .kanban_subscribe import resolve_calling_session_id as resolve_calling_session_id  # re-export for callers
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
@@ -36,7 +37,6 @@ PathLike = Union[str, Path]
 # is still spelled `tenant`. Factonio names it Workstream everywhere else; only this module translates.
 KANBAN_WORKSTREAM_COLUMN = "tenant"
 WORKSTREAM_SELECT = f"{KANBAN_WORKSTREAM_COLUMN} AS workstream"
-DEFAULT_CHUNK_SIZE = 500  # well under SQLite's historical 999 SQLITE_MAX_VARIABLE_NUMBER
 
 
 def sqlite_idle(path: Path) -> bool:
@@ -161,31 +161,6 @@ def read_task_row(db_path: PathLike, card_id: str, columns: str) -> Optional[dic
     with closing(conn):
         row = conn.execute(f"SELECT {columns} FROM tasks WHERE id = ?", (card_id,)).fetchone()
     return dict(row) if row is not None else None
-
-
-def chunked_in_query(
-    conn: sqlite3.Connection,
-    sql_template: str,
-    ids: Iterable[Any],
-    *,
-    prefix_params: Sequence[Any] = (),
-    suffix_params: Sequence[Any] = (),
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-) -> list[Any]:
-    """Run ``sql_template`` (with one ``{placeholders}`` slot) per chunk of ``ids`` and concatenate rows.
-
-    Bound parameters are ``prefix_params + chunk + suffix_params``. Rows for one id never straddle
-    chunks, so per-id ``ORDER BY`` ordering inside the template is preserved.
-    """
-    values = list(ids)
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be >= 1; got {chunk_size!r}")
-    rows: list[Any] = []
-    for start in range(0, len(values), chunk_size):
-        chunk = values[start:start + chunk_size]
-        sql = sql_template.format(placeholders=",".join("?" for _ in chunk))
-        rows.extend(conn.execute(sql, [*prefix_params, *chunk, *suffix_params]).fetchall())
-    return rows
 
 
 @contextmanager
@@ -889,7 +864,8 @@ def query_workstreams_cards(
     include_card_fields: bool = False,
     known: Optional[KnownCards] = None,
 ) -> tuple[str, dict[str, list[dict[str, Any]]], RunsByTask]:
-    """Every card (archived included, chronological) of each of ``workstreams`` plus one runs map.
+    """Every card (archived included, chronological, with its Kanban ``parents``) of each of ``workstreams`` plus one
+    runs map.
 
     One batch read over Hermes's ``idx_tasks_tenant`` (chunked ``IN``) and one chunked `load_runs_by_task`. A
     supplied ``conn`` is reused and never closed; otherwise `kanban.db` is opened once, strictly read-only.
@@ -941,6 +917,9 @@ def _workstreams_read(
         else:
             tasks = _workstreams_rows(conn, workstreams, assignee, include_card_fields)
         ids = [t["id"] for rows in tasks.values() for t in rows]
+        parents = load_card_parents(conn, ids) if ids else {}
+        for task in (t for rows in tasks.values() for t in rows):
+            task["parents"] = parents.get(task["id"], [])
         missing = [i for i in ids if i not in known]
         runs = load_runs_by_task(conn, missing) if missing else {}
         runs.update((i, known[i][1]) for i in ids if i in known and known[i][1])

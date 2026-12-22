@@ -172,8 +172,9 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     closed_override, tasks, runs = guard_closed_workstream(workstream, board, allow_closed)
     guard_non_code_only(workstream, board, unit, tasks, runs)
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs)
+    entry = limit["entry"] or {"next_charged": False}
     ledger = retry_findings_ledger(workstream, board, unit, tasks, runs,
-                                   retry_number=(limit["entry"] or {}).get("executions") or 0,
+                                   retry_number=entry["executions"] if entry["next_charged"] else 0,
                                    max_retries=resolve_repo_max_retries(repo), repository=str(repo["repo"]))
     decision_id, owed = limit["decision_id"], ledger_open_code_ids(ledger)
     mandatory = mandatory_findings_stamp(owed) if ledger else ""

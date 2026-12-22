@@ -98,6 +98,10 @@ def pr_ref_from_text(task: dict[str, Any]) -> Optional[dict[str, Any]]:
 # --- Unit, Retry and Workstream closure (pure projections; no new tables) --------------------------
 
 
+RETRY_COUNT_UNKNOWN = ("Retry count unknown: the recorded evidence of whether the Unit's Builds were rejected (a Verify Card run or a "
+                       "Decision Trail row) is missing or unreadable")
+
+
 def positive_int(value: Any) -> Optional[int]:
     return value if type(value) is int and value >= 1 else None
 
@@ -107,38 +111,31 @@ def task_run_count(runs_by_task: Mapping[Any, Any], task_id: Any) -> int:
     return len(runs) if isinstance(runs, (list, tuple)) else 0
 
 
-def rejected_builds(cards: Sequence[Mapping[str, Any]], build_ids: Sequence[str]) -> set[Optional[str]]:
-    """The Builds that ``cards`` (Builds and rejecting Verify Cards, oldest first) reject: each Verify Card's newest
-    parent Build (`rounds.unit_rounds`), else the newest Build before it (``None``: it precedes every Build)."""
-    out: set[Optional[str]] = set()
-    newest: Optional[str] = None
-    for card in cards:
-        if str(card["id"]) in build_ids:
-            newest = str(card["id"])
-        else:
-            parents = {str(p) for p in card.get("parents") or ()}
-            out.add(next((b for b in reversed(build_ids) if b in parents), newest))
-    return out
-
-
 def retry_entry(workstream: str, unit: Optional[str], card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int],
-                charges: Optional[int]) -> dict[str, Any]:
-    """One Unit's Retry entry: its free first Build plus ``charges``. ``None`` (unknown) leaves the budget keys ``None``
-    and ``retries`` at its ceiling, every repeat Build, so no reader can show an unknown count as zero."""
-    known = limit if charges is not None else None
-    retries = len(card_ids) - 1 if charges is None else charges
+                charged: Optional[Sequence[str]], *, next_charged: bool = False) -> dict[str, Any]:
+    """One Unit's Retry entry: its free first Build plus its ``charged`` Builds (``charged_ids``, oldest first).
+    ``None`` (unknown) leaves every count and budget key ``None``: no reader can take it for zero or for a spent
+    limit. ``next_charged``: the newest Build is rejected, so one more Build would be a Retry."""
+    retries = None if charged is None else len(charged)
     return {
         "workstream": workstream,
         "unit": unit,
         "card_ids": [str(tid) for tid in card_ids],
         "card_count": len(card_ids),
         "run_count": sum(task_run_count(runs, tid) for tid in card_ids),
-        "executions": None if charges is None else charges + 1,
+        "charged_ids": None if charged is None else list(charged),
+        "next_charged": next_charged,
+        "executions": None if retries is None else retries + 1,
         "retries": retries,
         "max_retries": limit,
-        "retries_remaining": max(0, known - retries) if known is not None else None,
-        "budget_exhausted": retries >= known if known is not None else None,
+        "retries_remaining": max(0, limit - retries) if limit is not None and retries is not None else None,
+        "budget_exhausted": retries >= limit if limit is not None and retries is not None else None,
     }
+
+
+def retry_count_unknown(entry: Optional[Mapping[str, Any]]) -> bool:
+    """Does the Unit have Builds whose Retry count its recorded evidence cannot establish?"""
+    return isinstance(entry, Mapping) and entry.get("executions", -1) is None
 
 
 def counted_cards(tasks: Any, runs_by_task: Mapping[Any, Any]) -> list[Mapping[str, Any]]:
@@ -162,9 +159,9 @@ def check_unit_retry_budget(existing_unit_entry: Optional[Mapping[str, Any]], ma
     """
     if existing_unit_entry is None:
         return True, ""
-    executions = existing_unit_entry.get("executions", -1) if isinstance(existing_unit_entry, Mapping) else -1
-    if executions is None:
-        return False, "Retry count unknown: the Decision Trail evidence of the Unit's rejected Builds is unreadable."
+    if retry_count_unknown(existing_unit_entry):
+        return False, RETRY_COUNT_UNKNOWN
+    executions = existing_unit_entry.get("executions") if isinstance(existing_unit_entry, Mapping) else None
     if type(executions) is not int or executions < 0:
         return False, "Unit retry summary is malformed (executions must be a non-negative integer)."
     if executions == 0:

@@ -27,7 +27,7 @@ from ..verification.findings_ledger import (
     unfinished_verify_cards, unit_builds,
 )
 from ..verification.panel import (
-    card_targets, check_unit_retry_budget, classify_phase_from_card, summarize_unit_retries,
+    card_targets, classify_phase_from_card, summarize_unit_retries,
 )
 from ..verification.retry_assessment import (
     AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PROMISE_APPROVAL_DECISION, PROMISE_APPROVAL_SURFACE,
@@ -108,19 +108,24 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     mode = resolved_mode(workstream, tasks, runs)
     directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
-                              budget=check_unit_retry_budget(entry, limit), runs=runs, mode=mode,
+                              entry=entry, mode=mode,
                               newest_rejected=directed and newest_build_rejected(
                                   builds, newest_round_verdicts(linked_cards(board, tasks), runs, unit=unit),
                                   unfinished_verify_cards(tasks, unit)))
     if verdict["allowed"]:
         return {"entry": entry, "decision_id": verdict["decision_id"],
                 "decision_section": _decision_section(decision, runs, mode) if decision else ""}
-    payload = {"unit": unit, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit,
+    payload = {"unit": unit, "retries_used": _retries_used(entry), "max_retries": limit,
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"]}
     if verdict["limit"]:
         payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode))
     raise RetryLimitReached(_refusal_message(unit, verdict["reason"], payload, directed=directed and not verdict["limit"]),
                             payload)
+
+
+def _retries_used(entry: Optional[Mapping[str, Any]]) -> Optional[int]:
+    """The Unit's Retries so far (``0`` before any Build); ``None`` when its count is unknown."""
+    return 0 if entry is None else entry["retries"]
 
 
 def _refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
@@ -150,8 +155,10 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
                           f"with {OWNER_SURFACES}; nothing proceeds without it",
         "amendment": "a Build waits for the done amendment Card of the owner's decision (`factonio_spawn_amendment`)",
         "none": "no Build follows this decision",
+        "evidence": "restore that record first; an unknown count starts no Build and no assessment",
     }[awaiting]
-    return (f"{unit_label(unit)}: {reason} (retries used: {payload['retries_used']}, max_retries: "
+    used = "unknown" if payload["retries_used"] is None else payload["retries_used"]
+    return (f"{unit_label(unit)}: {reason} (retries used: {used}, max_retries: "
             f"{payload['max_retries']}). No Build Card was created: {nxt}.")
 
 
@@ -335,7 +342,7 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(clean_unit)
     row = {"id": "pending", "decision": RETRY_LIMIT_DECISION, "repo_slug": str(repo["slug"]), "why": clean_why,
            "evidence": {"schema": 1, "workstream": workstream, "unit": clean_unit, "assessment_card_id": card_id,
-                        "choice": choice, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit},
+                        "choice": choice, "retries_used": _retries_used(entry), "max_retries": limit},
            "effect": decision_effect(mode, choice)}
     failures = decision_binding_failures(row, repo=repo, workstream=workstream, unit=clean_unit, tasks=tasks, runs=runs)
     if failures:
@@ -509,7 +516,7 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
     body = render_amendment_card(
         header=header, decision=decision, brief=brief,
         assessment=assessment_metadata(runs.get(decision["assessment_card_id"])) if decision else {},
-        ledger=render_findings_ledger(ledger, retry_number=int((entry or {}).get("retries") or 0), max_retries=limit))
+        ledger=render_findings_ledger(ledger, retry_number=_retries_used(entry), max_retries=limit))
     require_unit_stamp(body, unit, "Generated amendment Card body")
     return body, digest
 

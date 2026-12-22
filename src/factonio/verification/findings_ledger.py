@@ -49,10 +49,10 @@ from ..foundation.vocabulary import (
 )
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
-    FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
+    FULL_SHA_RE, INACTIVE_CARD_STATUSES, card_lane, classify_phase_from_card, contains_holdout_reference,
     deferred_kinds, explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
-from .panel_parts.stamps import card_header_block, parse_specialist_stamp
+from .panel_parts.stamps import card_header_block
 from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
@@ -87,7 +87,6 @@ GROUP_FIXED = "Fixed in earlier rounds (keep fixed)"
 GROUP_HISTORY = "History: a reported id its Card's selected run does not record (no repair owed, never counted or decided)"
 NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or CLI flag that the Specification does "
                           "not ask for.")
-_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 _COMPLETED_STATUSES = ("done", "archived")
 _EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
 _INERT_ESCAPES_RE = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
@@ -98,17 +97,6 @@ _NEW_OR_PRIOR_BLOCKER = "(new, or a blocking prior one reported open)"
 
 
 # --- Cards of one Unit -------------------------------------------------------------------------------------------
-
-
-def card_lane(card: Mapping[str, Any]) -> Optional[str]:
-    """The ledger lane of a Verify Card: ``code``, ``behavior``, ``specialist:<id>`` (required only), else ``None``."""
-    phase = classify_phase_from_card(card)
-    if phase in _LANE_OF_PHASE:
-        return _LANE_OF_PHASE[phase]
-    stamp = parse_specialist_stamp(card.get("body")) if phase == SPECIALIST_PHASE else None
-    if stamp is not None and stamp["role"] == "required":
-        return f"specialist:{stamp['reviewer_id']}"
-    return None
 
 
 def unit_cards(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
@@ -653,13 +641,16 @@ def render_finding_evidence(ledger: Mapping[str, Any], snapshot: Optional[Mappin
             f"- Snapshot: {scope}\n\n" + ("\n\n".join(blocks) or "none") + "\n")
 
 
-def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
+def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: Optional[int], max_retries: Optional[int],
                            snapshot: Optional[Mapping[str, Any]] = None) -> str:
     """The generated ``## Findings Ledger`` section of a Retry Build Card (counts line, then four groups, then the
-    `render_finding_evidence` of every entry)."""
+    `render_finding_evidence` of every entry). ``retry_number`` is the Retry this Card is or follows: ``0`` for a Card
+    no rejection precedes, ``None`` when the Unit's count is unknown."""
     groups = ledger_groups(ledger)
+    retry = "the Retry count is unknown;" if retry_number is None else \
+        f"this is Retry {retry_number} of" if retry_number else "this is not a Retry;"
     counts = (f"Counts: open code {len(groups[GROUP_OPEN_CODE])}, open non-code {len(groups[GROUP_OPEN_NON_CODE])}, "
-              f"fixed {len(groups[GROUP_FIXED])}; this is Retry {retry_number} of max_retries {max_retries}. "
+              f"fixed {len(groups[GROUP_FIXED])}; {retry} max_retries {max_retries}. "
               f"Open advisories (no repair owed): {len(groups[GROUP_OPEN_ADVISORY])}.")
     parts = [
         f"\n{LEDGER_HEADING}\n",

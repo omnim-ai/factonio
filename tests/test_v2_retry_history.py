@@ -480,7 +480,7 @@ class TestThinReads(unittest.TestCase):
         got, seq = load_runs(conn, ["ws-a"])
         self.assertEqual((list(got), seq), (["t_1"], {"t_1": 1}))
         self.assertEqual([(r["outcome"], r["metadata"]) for r in got["t_1"]],
-                         [("crashed", None), ("completed", '{"verdict":"reject"}'), ("reclaimed", None)])
+                         [("crashed", "{}"), ("completed", '{"verdict":"reject","reviewer_id":null}'), ("reclaimed", None)])
         self.assertNotIn("error", got["t_1"][0])
 
     def test_receipt_history_needs_a_lent_connection_and_tolerates_a_store_without_decisions(self):

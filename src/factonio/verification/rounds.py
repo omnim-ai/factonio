@@ -51,15 +51,13 @@ def _is_build(card: Card) -> bool:
         return False
 
 
-def _round_index(card: Card, round_of: Mapping[str, int], builds: Sequence[Card]) -> int:
+def round_owner(card: Card, round_of: Mapping[str, int], builds: Sequence[Card]) -> Optional[int]:
+    """The index in ``builds`` (oldest first, ``round_of`` by id) of the Build a card belongs to: its newest linked
+    parent, else the newest Build created before it (``None``: it precedes every Build)."""
     linked = [round_of[str(p)] for p in card.get("parents") or () if str(p) in round_of]
     if linked:
         return max(linked)
-    index = 0
-    for j, build in enumerate(builds):
-        if card_age_key(build) <= card_age_key(card):
-            index = j
-    return index
+    return max((i for i, build in enumerate(builds) if card_age_key(build) <= card_age_key(card)), default=None)
 
 
 def unit_rounds(cards: Sequence[Card]) -> list[list[Card]]:
@@ -73,7 +71,7 @@ def unit_rounds(cards: Sequence[Card]) -> list[list[Card]]:
     rounds: list[list[Card]] = [[b] for b in builds]
     for card in ordered:
         if not _is_build(card):
-            rounds[_round_index(card, round_of, builds)].append(card)
+            rounds[round_owner(card, round_of, builds) or 0].append(card)
     return rounds
 
 

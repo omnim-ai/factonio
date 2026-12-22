@@ -1216,7 +1216,7 @@ def _build_cards(raw: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
 
 
 @unittest.skipIf(given is None, "Hypothesis is not installed (the property-tests hook runs these)")
-@mock.patch("factonio.verification.panel.query_decisions_by_name_safe", new=lambda *_, **__: [])  # an empty Trail
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestV2WorkstreamProperties(unittest.TestCase):
     if given is not None:
         @settings(max_examples=150, deadline=None, derandomize=True, database=None)

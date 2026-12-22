@@ -26,11 +26,14 @@ _RUN_FIELDS = ("started_at", "ended_at", "outcome", "metadata", "head_sha")
 
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
     """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded and, as its
-    ``metadata``, only the verdict `summarize_unit_retries` reads) and
+    ``metadata``, only what `summarize_unit_retries` reads: the verdict, its reviewer, and unreadable text as is) and
     its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
-    rows = chunked_in_query(conn, "SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, CASE WHEN "
-                            "json_valid(r.metadata) AND json_extract(r.metadata, '$.verdict') IS NOT NULL THEN "
-                            "json_object('verdict', json_extract(r.metadata, '$.verdict')) END, CASE WHEN json_valid(r.metadata) THEN "
+    meta = ("CASE WHEN NOT json_valid(r.metadata) THEN r.metadata "
+            "WHEN json_type(r.metadata) <> 'object' THEN r.metadata WHEN json_type(r.metadata, '$.verdict') IS NOT NULL THEN json_object('verdict', "
+            "json_extract(r.metadata, '$.verdict'), 'reviewer_id', json_extract(r.metadata, '$.reviewer_id')) "
+            "WHEN r.metadata IS NOT NULL THEN '{{}}' END")
+    rows = chunked_in_query(conn, f"SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, {meta}, "
+                            "CASE WHEN json_valid(r.metadata) THEN "
                             "json_extract(r.metadata, '$.head_sha') END FROM tasks t LEFT JOIN task_runs r ON "
                             f"r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
                             "ORDER BY t.rowid, r.id", list(names))
@@ -91,13 +94,14 @@ _NO_REPO: RetryRepo = (None, None, None)
 
 
 def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
-                      repos: dict[str, RetryRepo]) -> dict[str, RetryInputs]:
+                      repos: dict[str, RetryRepo], verify_rows: Optional[trail.VerifyRows] = None
+                      ) -> dict[str, RetryInputs]:
     """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, or more Build
     executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more): the very rows
     `guard_retry_limit` reads (every Card, archived too,
     with its body, Kanban parents and idempotency key; full runs; the Trail rows), in one batch over the lent
     connections. ``repos``: each workstream's registered Repository entry, resolved ``max_retries`` and resolved mode
-    (the snapshot's, start evidence first; ``None``: unknown).
+    (the snapshot's, start evidence first; ``None``: unknown). ``verify_rows``: `trail.verify_rows_from_trail`.
     ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503). A `trail.db` these reads take as absent
     (`watermark.open_trail`) serves no step and no choice: unknown evidence authorizes nothing.
 
@@ -129,5 +133,5 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
             receipts=[r for r in rows[name] if r["decision"] != RETRY_LIMIT_DECISION],
-            mode=repos.get(name, _NO_REPO)[2])
+            mode=repos.get(name, _NO_REPO)[2], verify_rows=verify_rows)
     return out

@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
@@ -25,7 +25,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, validate_unit_slug
 from ..foundation.vocabulary import (
     ARENA_TARGETS, BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, BEHAVIOR_CHECK_MODE_FULL as BEHAVIOR_CHECK_MODE_FULL,
-    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, INACTIVE_CARD_STATUSES, INCONCLUSIVE_VERDICTS, MECHANICAL_VERIFY_DECISIONS,
+    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, INACTIVE_CARD_STATUSES, INCONCLUSIVE_VERDICTS, MECHANICAL_VERIFY_STATUSES,
     PASS_VERDICTS, REJECT_VERDICTS, SPECIALIST_PHASE, VERIFY_PHASES, WORKER_PROFILE, WORKSTREAM_MODES,
     canonical_glossary_phase, canonical_or_legacy, contains_holdout_reference, mechanical_check_failed_flags,
     normalize_card_phase, parse_iso,
@@ -33,6 +33,7 @@ from ..foundation.vocabulary import (
 from ..trail import (
     query_decisions as _trail_query_decisions, query_decisions as query_decisions,
     query_decisions_by_name_safe as query_decisions_by_name_safe, query_decisions_safe as query_decisions_safe,
+    verify_rows_from_trail,
 )
 from .deferred_criteria import (
     deferral_ci_status as deferral_ci_status, deferred_kinds as deferred_kinds, superseded_card_ids,
@@ -41,11 +42,13 @@ from .panel_parts.stamps import (
     ARENA_ROLES as _ARENA_ROLES, ARENA_TAG_RE as _ARENA_TAG_RE, BEHAVIOR_TASK_KEYS as _BEHAVIOR_TASK_KEYS,
     card_header_block as _card_header_block, classify_phase, CODE_TASK_KEYS as _CODE_TASK_KEYS,
     evidence_id as _evidence_id, has_pr_metadata as _has_pr_metadata, KANBAN_UNAVAILABLE as _KANBAN_UNAVAILABLE,
+    mappings,
     mechanical_checks_row_matches as _mechanical_checks_row_matches, MODE_HEADING_HINT as _MODE_HEADING_HINT,
     MODE_HEADINGS as _MODE_HEADINGS,
     MODE_LINE_RE as _MODE_LINE_RE, PANEL_MODEL_RE as _PANEL_MODEL_RE, parse_json_list as parse_json_list,
     parse_panel_tag, parse_specialist_stamp, phase_passed as _phase_passed, REPO_LINE_RE as _REPO_LINE_RE,
-    REPORT_LINE_RE as _REPORT_LINE_RE, status_result as _status_result, UNIT_BARE_RE as _UNIT_BARE_RE, UNIT_STAMP_RE as _UNIT_STAMP_RE,
+    REPORT_LINE_RE as _REPORT_LINE_RE, spawn_verify_members, spawn_verify_readable, status_result as _status_result,
+    UNIT_BARE_RE as _UNIT_BARE_RE, UNIT_STAMP_RE as _UNIT_STAMP_RE,
 )
 from .panel_parts.consensus import (
     collect_lane_evidence as _collect_lane_evidence, group_panels as _group_panels, known_vendor as _known_vendor,
@@ -57,12 +60,15 @@ from .panel_parts.refs import (
     card_pr_key as _card_pr_key, card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
     closure as _closure, counted_cards as _counted_cards, extract_pr_ref,
     merged_keys as _merged_keys, parse_json_dict, parse_json_object_or_none as parse_json_object_or_none,
-    positive_int as _positive_int, pr_ref_from_text, rejected_builds as _rejected_builds, retry_entry as _retry_entry,
+    positive_int as _positive_int, pr_ref_from_text, retry_count_unknown as retry_count_unknown, retry_entry as _retry_entry,
     task_run_count as _run_count,
 )
-from .rounds import board_order
+from .rounds import board_order, round_owner
 
 
+UnitKey = tuple[str, Optional[str]]  # (workstream, Unit slug; ``None``: the implicit Unit)
+_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
+_VERDICTS = PASS_VERDICTS | REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
 # Orchestrator-written stamp of an unpublished local-branch verification target (spawn_verification_pair).
 _LOCAL_TARGET_RE = re.compile(
     r"^- Local branch target: `([^`\n]+)` \(base=`([^`\n]+)`, head=`(" + FULL_SHA_LOWER_PATTERN + r")`\)$", re.MULTILINE
@@ -673,82 +679,130 @@ def expected_panel_lane_ids(
 # --- Unit, Retry and Workstream closure (pure projections; no new tables) --------------------------
 
 
-def _recorded_reject(card: Mapping[str, Any], runs: Any) -> bool:
-    """Did a Verify Card reject: its projected ``verdict`` or any run's explicit one (neither: any run's outcome)?
-    A later pass never takes it back."""
-    listed = [dict(run) for run in (runs if isinstance(runs, (list, tuple)) else ()) if isinstance(run, Mapping)]
-    verdicts = [v for v in (card.get("verdict"), *(_metadata_verdict([run]) for run in listed)) if v]
-    return any(verdict_bucket(v) == "reject" for v in verdicts or [explicit_verify_verdict([run]) for run in listed])
+def card_lane(card: Mapping[str, Any]) -> Optional[str]:
+    """The lane of a Verify Card that governs its round: ``code``, ``behavior``, ``specialist:<id>`` (required only), else
+    ``None``."""
+    phase = classify_phase_from_card(card)
+    if phase in _LANE_OF_PHASE:
+        return _LANE_OF_PHASE[phase]
+    stamp = parse_specialist_stamp(card.get("body")) if phase == SPECIALIST_PHASE else None
+    return f"specialist:{stamp['reviewer_id']}" if stamp is not None and stamp["role"] == "required" else None
 
 
-def _governs_build(card: Mapping[str, Any], phase: str) -> bool:
-    """A built-in Verify Card (a Panel lane too: one rejecting lane rejects its Panel) or a required specialist's."""
-    if phase != SPECIALIST_PHASE:
-        return phase in VERIFY_PHASES
-    stamp = parse_specialist_stamp(card.get("body"))
-    return stamp is not None and stamp["role"] == "required"
+def _run_mark(run: Any, reviewer: Optional[str]) -> Optional[str]:
+    """What one Verify run records: ``reject``, ``unknown`` (unreadable metadata, a verdict no Verdict has, another
+    reviewer's result, or a completed run without a record) or ``None``: no rejection. Metadata without a ``verdict``
+    is a legacy run, never unknown."""
+    if not isinstance(run, Mapping):
+        return "unknown"
+    raw = run.get("metadata")
+    meta = {} if raw is None else parse_json_object_or_none(raw)
+    if meta is None or (raw is None and run.get("outcome") == "completed"):
+        return "unknown"
+    if "verdict" in meta:
+        verdict = meta["verdict"]
+        if not isinstance(verdict, str) or verdict.strip().lower() not in _VERDICTS \
+                or (reviewer is not None and meta.get("reviewer_id") not in (None, reviewer)):
+            return "unknown"
+    return "reject" if verdict_bucket(explicit_verify_verdict([{**run, "metadata": meta}])) == "reject" else None
 
 
-def _spawned_verify_ids(evidence: Mapping[str, Any]) -> list[Any]:
-    """The governing Verify Card ids one ``spawn_verify`` row recorded: the pair, Panel lanes, required specialists."""
-    lanes = [evidence, *(evidence.get("panel_lanes") or ())]
-    reviewers = (evidence.get("specialists") or {}).get("reviewers") or ()
-    return [lane.get(key) for lane in lanes for key in (*_CODE_TASK_KEYS, *_BEHAVIOR_TASK_KEYS)] \
-        + [r.get("card_id") for r in reviewers if r.get("role") == "required"]
+def _check_marks(card: Mapping[str, Any], runs: Any, reviewer: Optional[str]) -> set[Optional[str]]:
+    """The `_run_mark` of every run of a Verify Card (a later pass takes no rejection back) and of its projected
+    ``verdict``; a ``done`` Card with neither has lost its record."""
+    listed, verdict = runs if isinstance(runs, (list, tuple)) else (), verdict_bucket(card.get("verdict"))
+    lost = not listed and verdict is None and _card_status(card) == "done"
+    return {*(_run_mark(run, reviewer) for run in listed), "reject" if verdict == "reject" else "unknown" if lost else None}
 
 
-def _row_rejects(row: Mapping[str, Any], runs: Mapping[Any, Any]) -> bool:
-    """A failed Mechanical Verification receipt, or a ``spawn_verify`` round with a rejecting governing Card;
-    ``ValueError`` for a row whose evidence was lost (malformed JSON decodes as ``{}``)."""
-    evidence = row.get("evidence")
-    if not evidence:
-        raise ValueError("unreadable evidence")
-    if row.get("decision") != "spawn_verify":
-        return evidence.get("status") == "fail"
-    return any(_recorded_reject({}, runs.get(card_id)) for card_id in _spawned_verify_ids(evidence))
+class _Unit:
+    """One Unit's evidence while `summarize_unit_retries` reads it."""
+
+    def __init__(self) -> None:
+        self.builds: dict[str, Mapping[str, Any]] = {}
+        self.checks: dict[str, Mapping[str, Any]] = {}  # every other Card of the Unit
+        self.governing: dict[str, Optional[str]] = {}  # the checks that may reject -> their required reviewer id
+        self.owners: dict[str, set[str]] = {}  # check -> the Builds its ``spawn_verify`` rows name
+        self.rows: list[tuple[dict[str, Any], set[Optional[str]]]] = []  # Trail evidence outside the board's Cards
+
+    def charges(self, runs: Mapping[Any, Any]) -> tuple[Optional[list[str]], bool]:
+        """``(charged Build ids or None when unknown, is the newest Build rejected)``."""
+        checks = [{**self.checks[i], "parents": self.checks[i].get("parents") or ()} for i in self.governing]
+        ordered = board_order([*self.builds.values(), *checks])
+        builds = [c for c in ordered if str(c["id"]) in self.builds]
+        round_of = {str(b["id"]): i for i, b in enumerate(builds)}
+        marks: list[set[Optional[str]]] = [set() for _ in builds]
+        for check in ordered:
+            cid = str(check["id"])
+            if cid in round_of:
+                continue
+            if not round_of.keys() & {str(p) for p in check["parents"]}:
+                check["parents"] = self.owners.get(cid, ())
+            self._mark(marks, round_owner(check, round_of, builds), _check_marks(check, runs.get(check["id"]), self.governing[cid]))
+        for row, found in self.rows:
+            self._mark(marks, round_owner(row, round_of, builds), found)
+        if any("unknown" in m and "reject" not in m for m in marks):
+            return None, False
+        return [str(b["id"]) for b, m in zip(builds[1:], marks, strict=False) if "reject" in m], "reject" in marks[-1]
+
+    @staticmethod
+    def _mark(marks: list[set[Optional[str]]], owner: Optional[int], found: set[Optional[str]]) -> None:
+        if owner is not None:
+            marks[owner] |= found
+
+    def add_row(self, row: Mapping[str, Any], cards: Mapping[str, Any], runs: Mapping[Any, Any]) -> None:
+        """Bind one Trail row of this Unit: a receipt's status, or the Cards a ``spawn_verify`` round recorded."""
+        ev, build = row.get("evidence"), str(row.get("card_id") or "")
+        at = {"parents": [build]} if build else {"created_at": parse_iso(str(row.get("ts"))).timestamp()}
+        if not isinstance(ev, Mapping) or not ev or (row.get("decision") == "spawn_verify" and not spawn_verify_readable(ev)):
+            self.rows.append((at, {"unknown"}))
+        elif row.get("decision") != "spawn_verify":
+            status = ev.get("status")
+            known = isinstance(status, str) and status in MECHANICAL_VERIFY_STATUSES
+            self.rows.append((at, {None if known and status != "fail" else "reject" if known else "unknown"}))
+        else:
+            for cid, entry in spawn_verify_members(ev).items():
+                if entry is not None and entry.get("role") != "required":
+                    continue
+                reviewer = None if entry is None else str(entry.get("id"))
+                if cid in cards and cid not in self.checks and _card_unit(cards[cid]) is None:
+                    self.checks[cid] = cards[cid]  # unstamped: the row scopes it; another Unit's stamp wins over the row
+                if cid in self.checks:
+                    self.governing.setdefault(cid, reviewer)
+                    self.owners.setdefault(cid, set()).update([build] if build else ())
+                elif cid not in cards:  # not among the Cards read: its runs decide, else its record is lost
+                    self.rows.append((at, _check_marks({}, runs[cid], reviewer) if cid in runs else {"unknown"}))
 
 
-def _row_build(row: Mapping[str, Any], builds: list[dict[str, Any]], unit: Optional[str]) -> Optional[str]:
-    """The Build a Trail row verified: its recorded ``card_id``, else (none recorded) its Unit's newest Build then."""
-    if row.get("card_id"):
-        return str(row["card_id"])
-    if row.get("evidence") and row["evidence"].get("unit") != unit:
-        return None
-    at = parse_iso(str(row.get("ts"))).timestamp()
-    return next((str(b["id"]) for b in reversed(builds) if (b.get("created_at") or 0) <= at), None)
-
-
-def _verify_rows(workstream: str) -> Optional[list[dict[str, Any]]]:
-    """The Workstream's ``spawn_verify`` and Mechanical Verification rows; ``None`` when `trail.db` is unreadable."""
-    out: list[dict[str, Any]] = []
-    for name in ("spawn_verify", *MECHANICAL_VERIFY_DECISIONS):
-        rows = query_decisions_by_name_safe(name, workstream=workstream or None)
+def _bind_rows(units: Mapping[UnitKey, _Unit], verify_rows: Mapping[str, Sequence[Mapping[str, Any]]],
+               cards: Mapping[str, Any], runs: Mapping[Any, Any]) -> set[UnitKey]:
+    """Give each Trail row to the Unit of the Build it names, else (none named) of its Unit stamp, never against a
+    stamp of another Unit. Returns the Units whose Trail evidence is unreadable as a whole."""
+    of_build = {cid: key for key, unit in units.items() for cid in unit.builds}
+    by_workstream: dict[str, list[UnitKey]] = {}
+    for key in units:
+        by_workstream.setdefault(key[0], []).append(key)
+    unknown: set[UnitKey] = set()
+    for workstream, keys in by_workstream.items():
+        rows = verify_rows.get(workstream) if workstream else ()
         if rows is None:
-            return None
-        out += rows
-    return out
-
-
-def _retry_charges(cards: list[dict[str, Any]], build_ids: list[str], runs: Mapping[Any, Any], workstream: str,
-                   unit: Optional[str]) -> Optional[int]:
-    """How many Builds follow a rejected one; ``None`` when the Trail that decides is unreadable. ``cards`` are the
-    Unit's Builds and rejecting Verify Cards, oldest first; the Trail is read only for what they leave open."""
-    builds = [c for c in cards if str(c["id"]) in build_ids]
-    followed = {str(b["id"]) for b in builds[:-1]}
-    rejected = _rejected_builds(cards, build_ids) & followed
-    if rejected == followed:
-        return len(rejected)
-    rows = _verify_rows(workstream)
-    if rows is None:
-        return None
-    try:
-        for row in rows:
-            build = _row_build(row, builds, unit)
-            if build in followed and build not in rejected and _row_rejects(row, runs):
-                rejected.add(build)
-    except (AttributeError, TypeError, ValueError):  # a malformed row that may reject one of these Builds
-        return None
-    return len(rejected)
+            unknown.update(keys)
+        for row in rows or ():
+            ev, build = row.get("evidence"), str(row.get("card_id") or "")
+            stamp = ev.get("unit") if isinstance(ev, Mapping) else None
+            scoped = bool(ev) and (stamp is None or isinstance(stamp, str))
+            if build:
+                named = of_build.get(build)
+                targets = [] if named is None or (isinstance(stamp, str) and stamp != named[1]) else [named]
+            else:  # a row whose own scope is unreadable may be any Unit's
+                targets = [k for k in ([(workstream, stamp)] if scoped else keys) if k in units]
+                row = row if scoped else {**row, "evidence": None}
+            for key in targets:
+                try:
+                    units[key].add_row(row, cards, runs)
+                except ValueError:  # its time cannot place it
+                    unknown.add(key)
+    return unknown
 
 
 def summarize_unit_retries(
@@ -757,16 +811,20 @@ def summarize_unit_retries(
     *,
     max_retries: Optional[int] = None,
     implicit_unit: bool = False,
+    verify_rows: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
 ) -> dict[str, Any]:
     """Unified `Retry` accounting: the Build cards of one ``(workstream, unit)`` that follow a rejected Build card.
 
     Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one Unit per
     ``(workstream, unit)``. The first Build is free; each later one is one Retry only when the Build card right before
-    it has a recorded rejection (`_retry_charges`: a rejecting Verify Verdict, Panel lane or required specialist, or a
-    failed Mechanical Verification receipt, from ``tasks`` and the Decision Trail). Runs, crashes, handoffs and
-    interruptions never count (``run_count`` stays raw) and a later pass refunds nothing. ``executions`` is
-    ``retries + 1``, budgeted against a positive-int ``max_retries`` (else ``None``); an unreadable Trail makes it
-    ``None``: unknown (`retry_entry`). ``by_unit`` is keyed by slug when every Unit shares one
+    it has a recorded rejection: a rejecting Verify Verdict, Panel lane or required specialist, or a failed Mechanical
+    Verification receipt, from ``tasks`` (every Card of the Workstreams, with its Kanban ``parents``) and
+    ``verify_rows`` (`trail.verify_rows_from_trail` of them; ``None``: read here, once). Each check rejects one Build:
+    its parent, else the Build its ``spawn_verify`` row names, else the newest before it (`rounds.round_owner`). Runs,
+    crashes, handoffs and interruptions never count (``run_count`` stays raw) and a later pass refunds nothing.
+    ``executions`` is ``retries + 1``, budgeted against a positive-int ``max_retries`` (else ``None``). Missing or
+    unreadable evidence that no recorded rejection of the same Build outweighs makes the Unit's counts, and the
+    totals, ``None``: unknown (`retry_entry`). ``by_unit`` is keyed by slug when every Unit shares one
     workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own ``max(0, runs - 1)``.
     Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order. ``implicit_unit``
     also groups unstamped Build cards into their workstream's implicit Unit (``unit: None``); stamped Units are
@@ -774,36 +832,39 @@ def summarize_unit_retries(
     """
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     limit = _positive_int(max_retries)
-    groups: dict[tuple[str, Optional[str]], dict[Any, None]] = {}  # distinct Build ids, input order
-    rounds: dict[tuple[str, Optional[str]], list[Mapping[str, Any]]] = {}  # those Builds and rejecting Verify cards
-    by_card: dict[str, int] = {}
-    for task in _counted_cards(tasks, runs):
-        by_card[str(task["id"])] = max(0, _run_count(runs, task["id"]) - 1)
-        phase, unit = classify_phase_from_card(task), _card_unit(task)
-        if unit is None and implicit_unit is not True:
+    units: dict[UnitKey, _Unit] = {}
+    cards = {str(t["id"]): t for t in _counted_cards(tasks, runs)}
+    for cid, task in cards.items():
+        key = (str(task.get("workstream") or ""), _card_unit(task))
+        if key[1] is None and implicit_unit is not True:
             continue
-        key = (str(task.get("workstream") or ""), unit)
-        if phase == "build" and task["id"] not in groups.setdefault(key, {}):
-            groups[key][task["id"]] = None
-            rounds.setdefault(key, []).append(task)
-        elif _governs_build(task, phase) and _recorded_reject(task, runs.get(task["id"])):
-            rounds.setdefault(key, []).append(task)
-    single_workstream = len({workstream for workstream, _ in groups}) <= 1
-    by_unit: dict[Any, dict[str, Any]] = {
-        (unit if single_workstream else (workstream, unit)): _retry_entry(
-            workstream, unit, list(ids), runs, limit,
-            _retry_charges(board_order(rounds[(workstream, unit)]), [str(i) for i in ids], runs, workstream, unit))
-        for (workstream, unit), ids in groups.items()
-    }
-    entries = list(by_unit.values())
+        unit = units.setdefault(key, _Unit())
+        if classify_phase_from_card(task) == "build":
+            unit.builds[cid] = task
+        else:
+            unit.checks[cid] = task
+            lane = card_lane(task)
+            if lane is not None:
+                unit.governing[cid] = lane.partition(":")[2] or None
+    units = {key: unit for key, unit in units.items() if unit.builds}
+    rows = verify_rows_from_trail({ws for ws, _ in units}) if verify_rows is None else verify_rows
+    unknown = _bind_rows(units, rows, {str(t.get("id")): t for t in mappings(tasks)}, runs)
+    single_workstream = len({workstream for workstream, _ in units}) <= 1
+    by_unit: dict[Any, dict[str, Any]] = {}
+    for (workstream, slug), unit in units.items():
+        charged, rejected = (None, False) if (workstream, slug) in unknown else unit.charges(runs)
+        by_unit[slug if single_workstream else (workstream, slug)] = _retry_entry(
+            workstream, slug, [b["id"] for b in unit.builds.values()], runs, limit, charged, next_charged=rejected)
+    retries = [e["retries"] for e in by_unit.values()]
+    known = None not in retries
     return {
         "max_retries": limit,
         "by_unit": by_unit,
-        "by_card": by_card,
-        "units_total": len(entries),
-        "units_with_retries": sum(1 for e in entries if e["retries"] > 0),
-        "total_retries": sum(e["retries"] for e in entries),
-        "total_executions": sum(e["retries"] + 1 for e in entries),
+        "by_card": {cid: max(0, _run_count(runs, task["id"]) - 1) for cid, task in cards.items()},
+        "units_total": len(retries),
+        "units_with_retries": sum(1 for n in retries if n > 0) if known else None,
+        "total_retries": sum(retries) if known else None,
+        "total_executions": sum(retries) + len(retries) if known else None,
     }
 
 

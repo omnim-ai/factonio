@@ -11,7 +11,7 @@ from functools import partial
 from typing import Any, Callable, Iterable, Mapping, Optional, Pattern
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
-from ..verification.panel import (card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode,
+from ..verification.panel import (card_targets, parse_json_object_or_none, parse_unit_slug, parse_workstream_mode,
                                   unit_slug_anywhere)
 from ..verification.panel_parts.stamps import REPO_LINE_RE, UNIT_BARE_RE, UNIT_STAMP_RE, card_header_block, classify_phase
 from .workstream_summary.core import barrier_str
@@ -102,13 +102,15 @@ def with_units(rows: list[dict[str, Any]], memo: Optional[CardMemo]) -> list[dic
 
 
 def decoded_metadata(run_id: Any, raw: Any, memo: Optional[CardMemo]) -> Any:
-    """`parse_json_dict` of run ``run_id``'s ``metadata`` ``raw``, decoded once per run per read (read-only)."""
-    return _once(memo, ("metadata", run_id), partial(parse_json_dict, raw))
+    """The object run ``run_id``'s ``metadata`` ``raw`` holds, decoded once per run per read (read-only); ``raw`` itself
+    when it holds none, so a missing or unreadable record never reads as an empty one."""
+    decoded = _once(memo, ("metadata", run_id), partial(parse_json_object_or_none, raw))
+    return raw if decoded is None else decoded
 
 
 def decode_run_metadata(runs_by_task: dict[str, list[dict[str, Any]]], memo: Optional[CardMemo] = None
                         ) -> dict[str, list[dict[str, Any]]]:
-    """Replace each run's ``metadata`` JSON text by its `parse_json_dict` value, decoded once per run per read (every
+    """Replace each run's ``metadata`` JSON text by its `decoded_metadata`, decoded once per run per read (every
     reader parses it through `parse_json_dict`, which returns a dict as-is); the decoded dicts are read-only."""
     for runs in runs_by_task.values():
         for run in runs:
