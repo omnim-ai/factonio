@@ -383,18 +383,20 @@ def judged(attempt: dict[str, Any], controls: dict[str, Any]) -> dict[str, Any]:
     return attempt
 
 
-def measure_size(size: int, args: argparse.Namespace, code: dict[str, Path], root: Path) -> dict[str, Any]:
+def measure_size(size: int, args: argparse.Namespace, code: dict[str, Path], root: Path, out: dict[str, Any]) -> None:
+    """Fill ``out`` as the results arrive, so a later setup failure loses no attempt."""
     image = new_home(root / f"seed-{size}")
     seeder = code.get("base", code["head"])
     seeded = required(spawn(seeder, image, "_seed", "--size", str(size), "--seed", str(args.seed)), "seeding")
     before = image_digest(image)
     controls: dict[str, Any] = {}
+    attempts: list[dict[str, Any]] = []
+    out.update(size=size, input=seeded, image_sha256=before, controls=controls, attempts=attempts)
     for side, tree in code.items():
         home = root / "trial"
         shutil.copytree(image, home)
         controls[side] = required(spawn(tree, home, "_control", "--expected", json.dumps(seeded)), f"{side} control")
         shutil.rmtree(home)
-    attempts = []
     for index in range(-1, args.samples):  # -1: the recorded warmup
         order = list(code) if index % 2 == 0 else list(reversed(code))
         for case in CASES:
@@ -403,8 +405,7 @@ def measure_size(size: int, args: argparse.Namespace, code: dict[str, Path], roo
                     attempts.append({"size": size, "sample": index, "warmup": index < 0, "position": position,
                                      **judged(found, controls)})
         print(f"size {size}: sample {index + 1}/{args.samples}", file=sys.stderr, flush=True)
-    return {"size": size, "input": seeded, "image_sha256": before, "image_untouched": image_digest(image) == before,
-            "controls": controls, "parity": parity(controls), "attempts": attempts, "summary": summarize(attempts)}
+    out.update(image_untouched=image_digest(image) == before, parity=parity(controls), summary=summarize(attempts))
 
 
 def parity(controls: dict[str, Any]) -> Optional[dict[str, bool]]:
@@ -464,23 +465,24 @@ def environment() -> dict[str, Any]:
             "worker": "HERMES_KANBAN_TASK" in os.environ, "deadline_s": DEADLINE_S, **host_state()}
 
 
-def steady(args: argparse.Namespace) -> dict[str, Any]:
+def steady(args: argparse.Namespace, report: dict[str, Any]) -> None:
     shas = {side: git("rev-parse", "--verify", f"{ref}^{{commit}}")
             for side, ref in (("base", args.base), ("head", args.head)) if ref}
-    report: dict[str, Any] = {"schema_version": 1, "command": "steady", "revisions": shas, "seed": args.seed,
-                              "samples": args.samples, "environment": environment(), "sizes": []}
+    report.update(revisions=shas, seed=args.seed, samples=args.samples, environment=environment(), sizes=[])
     memory = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None  # fsync would dominate seeding on disk
     with tempfile.TemporaryDirectory(prefix="factonio-bench-", dir=memory) as tmp:
         root = Path(tmp)
         code = {side: export(sha, root / f"code-{side}") for side, sha in shas.items()}
-        report["sizes"] = [measure_size(size, args, code, root) for size in args.sizes]
+        for size in args.sizes:
+            report["sizes"].append({})
+            measure_size(size, args, code, root, report["sizes"][-1])
     report["environment_after"] = host_state()
-    return report
 
 
 def write_private(path: Path, report: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
+        os.fchmod(out.fileno(), 0o600)  # an existing file keeps its own mode through `os.open`
         json.dump(report, out, indent=1)
 
 
@@ -517,10 +519,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if None in (args.head, args.sizes, args.out):
         options.error("steady requires --head, --sizes and --out")
+    report: dict[str, Any] = {"schema_version": 1, "command": "steady"}
     try:
-        report = steady(args)
-    except SetupError as exc:
-        write_private(args.out, {"schema_version": 1, "command": "steady", "setup_error": str(exc)})
+        steady(args, report)
+    except (SetupError, OSError) as exc:
+        write_private(args.out, {**report, "setup_error": f"{type(exc).__name__}: {exc}"})
         print(f"bench_scope: {exc}", file=sys.stderr)
         return 1
     write_private(args.out, report)

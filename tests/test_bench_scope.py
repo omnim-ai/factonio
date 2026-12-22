@@ -151,12 +151,27 @@ class TestParent(unittest.TestCase):
     def test_an_unknown_revision_reports_the_setup_error_privately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
             out = Path(tmp) / "r.json"
+            out.write_text("old")
+            out.chmod(0o644)
             self.assertEqual(bench.main(["steady", "--head", "no-such-ref", "--sizes", "4", "--out", str(out)]), 1)
             self.assertIn("rev-parse", json.loads(out.read_text())["setup_error"])
             self.assertEqual(out.stat().st_mode & 0o777, 0o600)
             for bad in (["--sizes", "0", "--head", "HEAD"], ["--sizes", "4"]):
                 with self.assertRaises(SystemExit):
                     bench.main(["steady", *bad, "--out", str(out)])
+
+    def test_a_full_disk_is_a_setup_error_that_keeps_the_attempts_already_made(self) -> None:
+        made = [_attempt("head", -1, digest="a")]
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(bench, "export", return_value=Path(tmp)), mock.patch.object(bench.shutil, "copytree"), \
+                mock.patch.object(bench.shutil, "rmtree"), mock.patch.object(bench, "CASES", {"inbox": ("inbox",)}), \
+                mock.patch.object(bench, "spawn", return_value={"bodies": {"inbox": {"digest": "a"}}}), \
+                mock.patch.object(bench, "sample", side_effect=[made, OSError(28, "No space left on device")]):
+            out = Path(tmp) / "r.json"
+            self.assertEqual(bench.main(["steady", "--head", "HEAD", "--sizes", "4", "--out", str(out)]), 1)
+            report = json.loads(out.read_text())
+        self.assertIn("No space left", report["setup_error"])
+        self.assertEqual([a["outcome"] for a in report["sizes"][0]["attempts"]], ["ok"])
 
     def test_a_paired_run_alternates_the_revisions_over_one_untouched_seed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bench, "CASES", {"pair": bench.CASES["pair"]}), \
