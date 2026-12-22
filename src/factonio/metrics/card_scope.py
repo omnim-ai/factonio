@@ -192,13 +192,26 @@ def verdict_counts(cards: Iterable[Mapping[str, Any]]) -> dict[str, tuple[int, i
     return out
 
 
+def _readable(title: Any, skills: Any) -> bool:
+    """Can a Card that matched no phase be believed to be none: a title that says something and skills that are a list?"""
+    try:
+        listed = skills is None or isinstance(skills, list) or isinstance(json.loads(skills), list)
+    except (TypeError, ValueError):
+        return False
+    return listed and any(ch.isalnum() for ch in str(title or ""))
+
+
 def build_parents(conn: sqlite3.Connection, tasks: Iterable[Mapping[str, Any]], parents: Mapping[str, list[str]]
-                  ) -> dict[str, list[str]]:
-    """``parents`` (`load_card_parents` of the snapshot ``tasks``) narrowed to Build Cards of any Unit or Workstream: a
-    parent outside the snapshot is classified from its own row, and one without a row counts (unknown, so it never
-    proves another parent is the only Build)."""
-    phases = {str(t["id"]): classify_phase_from_card(t) for t in tasks}
+                  ) -> dict[str, dict[str, list[str]]]:
+    """``parents`` (`load_card_parents` of the snapshot ``tasks``) narrowed, per child, to ``build_parents``, the Build
+    Cards of any Unit or Workstream, and ``unread_parents``, those whose own row is gone or too damaged to say what they
+    are (in both: an unknown parent never proves another one is the only Build, and is no readable second Build)."""
+    phases = {str(t["id"]): (classify_phase_from_card(t), t.get("title"), t.get("skills")) for t in tasks}
     outside = sorted({p for found in parents.values() for p in found if p not in phases})
     for row in chunked_in_query(conn, "SELECT id, title, skills FROM tasks WHERE id IN ({placeholders})", outside):
-        phases[str(row["id"])] = classify_phase({"title": row["title"], "skills": row["skills"]})
-    return {child: [p for p in found if phases.get(p, "build") == "build"] for child, found in parents.items()}
+        fields = {"title": row["title"], "skills": row["skills"]}
+        phases[str(row["id"])] = (classify_phase(fields), row["title"], row["skills"])
+    unread = {p for found in parents.values() for p in found
+              if p not in phases or phases[p][0] == "other" and not _readable(*phases[p][1:])}
+    return {child: {"build_parents": [p for p in found if p in unread or phases[p][0] == "build"],
+                    "unread_parents": [p for p in found if p in unread]} for child, found in parents.items()}

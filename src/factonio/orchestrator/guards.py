@@ -188,7 +188,7 @@ def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict
     except sqlite3.Error as exc:
         raise RetryStoreUnavailable(
             f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
-    return [{**t, "parents": parents.get(str(t["id"]), []), "build_parents": builds.get(str(t["id"]), [])}
+    return [{**t, "parents": parents.get(str(t["id"]), []), "build_parents": [], **builds.get(str(t["id"]), {})}
             for t in tasks]
 
 

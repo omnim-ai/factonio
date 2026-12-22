@@ -213,8 +213,9 @@ class _Rounds:
     def unreadable(self, card: Mapping[str, Any]) -> bool:
         """A ``done`` Card without any run row lost its completing record (archived without a run never completed,
         and a cancelled, reclaimed or rerun newest run settles nothing); else its completing run does not decode or
-        reported nothing (`reported`): an empty report is no completion evidence and never revives an older one."""
-        if card.get("lost") or str(card.get("status") or "").strip().lower() == "done" and not self.runs.get(card["id"]):
+        reported nothing (`reported`): an empty report is no completion evidence and never revives an older one. So is
+        a review one of whose parents cannot be read: which Build it judged is unknown."""
+        if card.get("lost") or card.get("phase") != "build" and card.get("unread_parents") or str(card.get("status") or "").strip().lower() == "done" and not self.runs.get(card["id"]):
             return True
         run, meta = self.final(card)
         listed = self.runs.get(card["id"])

@@ -190,7 +190,7 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
     out = {}
     for name in wanted:
-        mine = [{**t, "parents": parents.get(str(t["id"]), []), "build_parents": builds.get(str(t["id"]), [])}
+        mine = [{**t, "parents": parents.get(str(t["id"]), []), "build_parents": [], **builds.get(str(t["id"]), {})}
                 for t in tasks.get(name, [])]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,

@@ -15,12 +15,12 @@ from unittest import mock
 from tests import test_retry_limit as trl
 from tests._env import isolated_hermes_home
 from tests.retry_authorization_cases import WS, _changed, _early, _rejected
-from tests.retry_repeat_evidence_cases import _effects, _owner_step, _record_sql
+from tests.retry_repeat_evidence_cases import _effects, _owner_step, _record_sql, _update
 from tests.retry_transition_cases import DIRECTION, OTHER_REPAIR, _decision_row, _directed, _post, _run_as, _Transitions
-from tests.test_findings_ledger import REPO, SHA3, _register, _seed, run
+from tests.test_findings_ledger import REPO, SHA3, _register, _seed, card, run
 from tests.test_orchestrator_unit_guards import _tools
 from tests.test_retry_limit import (
-    DIAGNOSIS, REOPENED, _cards, _complete, _full_fix, _rows, _run_cli, _spawn, amendment_card, repeat_board,
+    DIAGNOSIS, REOPENED, _cards, _complete, _db, _full_fix, _rows, _run_cli, _spawn, amendment_card, repeat_board,
 )
 
 OWN = "decision = 'complete_assessment' AND card_id = ?"
@@ -299,6 +299,60 @@ class TestEarlyAssessmentReadAndSpendAgree(_Transitions):
             trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-svc", phase="verify", result="spawned", evidence={
                 "panel_id": "vp_r2", "panel_lanes": [{"verify_code_task_id": cid} for cid in ("t_v2", "t_gone")]})
             self.step(builds=0, decisions=0, assessments=0, phase="member_lost")
+
+    def test_early_assessment_a_review_with_an_unreadable_parent_freezes_and_a_readable_one_does_not(self):
+        parents = {"damaged": ({"title": "?", "skills": "[]"}, False), "blank": ({"title": "", "skills": None}, False),
+                   "another Card": ({"title": "Release notes", "skills": "[]"}, True)}
+        for name, (cols, readable) in parents.items():
+            with self.subTest(parent=name), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                repeat_board(REOPENED)
+                _seed([card("t_other", "build", 0, unit="other")], {"t_other": [run(head_sha=trl.SHA1)]})
+                with contextlib.closing(_db()) as conn, conn:
+                    conn.execute("INSERT INTO task_links(parent_id, child_id) VALUES ('t_other', 't_v2')")
+                _update("t_other", **cols)
+                self.step(builds=0, decisions=0, assessments=int(readable), phase="extra_parent", parent=name)
+
+    def test_early_assessment_the_very_evidence_of_a_stop_is_bound(self):
+        with isolated_hermes_home() as home:  # a rerun without a Verdict never stands in for the rejection
+            _register(home, max_retries=1)
+            repeat_board(REOPENED)
+            _complete("t_v2", {"head_sha": trl.SHA2})
+            aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+            _complete(aid, _full_fix(aid))
+            with contextlib.closing(_db()) as conn, conn:
+                conn.execute("DELETE FROM task_runs WHERE task_id = 't_v2' AND json_extract(metadata, '$.verdict') IS NOT NULL")
+            self.assertNotEqual(_post(aid), 201)
+            self.step(builds=0, decisions=0, phase="rejection_lost")
+
+        from factonio import trail
+
+        for lost in (False, True):
+            with self.subTest(receipt_lost=lost), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                tasks, runs = trl.repeat_round(REOPENED)
+                _seed(tasks[:3], runs)
+                trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2", why="mv",
+                                   result="fail", evidence={"status": "fail", "public_errors": ["lint failed"], "unit": "u1",
+                                                            "head_sha": trl.SHA2})
+                aid = str(_spawn(_tools())["retry_limit"]["assessment_task_id"])
+                _complete(aid, _full_fix(aid))
+                if lost:
+                    _record_sql("DELETE FROM decisions WHERE decision = 'mechanical_verify'")
+                self.assertEqual(_post(aid) == 201, not lost)
+                self.step(builds=int(not lost), decisions=int(not lost), ok=not lost, phase="receipt", lost=lost)
+
+    def test_early_assessment_a_lost_or_moved_answer_never_reopens_its_question(self):
+        damage = {"lost": "DELETE FROM decisions WHERE decision = 'retry_limit_decision'",
+                  "moved": "UPDATE decisions SET workstream = 'elsewhere', card_id = 't_unrelated' "
+                           "WHERE decision = 'retry_limit_decision'"}
+        for name, sql in damage.items():
+            with self.subTest(answer=name), isolated_hermes_home() as home:
+                _register(home, max_retries=9)
+                aid = _early(answer="complete_fix")
+                _record_sql(sql)
+                self.assertEqual((_owner_step()[2], _post(aid, "verification_problem")), ([], 409))
+                self.step(builds=0, decisions=0, phase="answer_damaged", answer=name)
 
     def test_early_assessment_an_unreadable_board_makes_the_completion_wait(self):
         from factonio.foundation.store_kanban import resolve_kanban_db_path
