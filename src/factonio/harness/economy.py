@@ -509,13 +509,15 @@ def _public_finding(ob: Obligation, finding: Finding) -> dict[str, Any]:
 def _attempt_rows(policy: _Policy, name: str, side: _Side, names: Names) -> list[dict[str, Any]]:
     """Every distinct attempt in order, uncredited ones included with the reason."""
     rows: list[dict[str, Any]] = []
-    ended: dict[Optional[str], float] = {}
+    ended: dict[Optional[str], tuple[float, bool]] = {}
     for position, attempt in enumerate(side.attempts, 1):
         cost, span = measure([attempt], names, whole=True), window(attempt)
         before = ended.get(attempt.scope)
-        delay = None if span is None or before is None or span.start < before else span.start - before
+        delay = None
+        if span is not None and before is not None and span.utc == before[1] and span.start >= before[0]:
+            delay = span.start - before[0]
         if span is not None:
-            ended[attempt.scope] = span.end
+            ended[attempt.scope] = (span.end, span.utc)
         rows.append({
             "side": name, "attempt": attempt.number, "scope": attempt.scope,
             "receipt": public_receipt(attempt, position), "outcome": attempt.status,

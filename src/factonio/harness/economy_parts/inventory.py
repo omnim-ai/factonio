@@ -159,7 +159,7 @@ def github_inventory(workflow: str, doc: Optional[Mapping[Any, Any]]) -> Discove
     jobs = doc.get("jobs") if doc is not None else None
     if doc is None or not isinstance(jobs, Mapping):
         return Discovery([], [gap("workflow_unreadable")])
-    out, label = Discovery([], []), public_name(workflow) or WITHHELD
+    out, label = Discovery([], []), public_name(workflow)
     events: list[tuple[Optional[str], bool]] = [*_events(doc)] or [(None, False)]
     for (key, job), (event, filtered) in itertools.product(jobs.items(), events):
         if not isinstance(job, Mapping):
@@ -168,9 +168,9 @@ def github_inventory(workflow: str, doc: Optional[Mapping[Any, Any]]) -> Discove
         strategy = job.get("strategy")
         shards = _matrix(strategy.get("matrix") if isinstance(strategy, Mapping) else strategy)
         scope = _EVENT_SCOPES.get(event or "")
-        codes = [*_github_codes(job, filtered, shards, scope), *([] if name else ["name_withheld"])]
-        _emit_shards(out, shards, codes, source=label, alias=name or _alias("job", key), event=event,
-                     job=name or WITHHELD, workflow=label, scope=scope,
+        codes = [*_github_codes(job, filtered, shards, scope), *([] if name and label else ["name_withheld"])]
+        _emit_shards(out, shards, codes, source=label or _alias("workflow", workflow), alias=name or _alias("job", key), event=event,
+                     job=name or WITHHELD, workflow=label or WITHHELD, scope=scope,
                      required=False if job.get("continue-on-error") is True else None)
     return out
 

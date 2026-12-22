@@ -97,7 +97,7 @@ def _job_charge(attempt: Attempt, job: Job, names: Names) -> tuple[Optional[_Cha
         return None, not job.bad_time
     if job.parent is not None:
         return None, included(attempt, job)
-    if job.span is None or not job.allocated:
+    if job.span is None or not job.allocated or job.bad_time:
         return None, False
     return _Charge(job.span, job.runner, _marks(attempt, job, job.span), job.uid, job_label(attempt, job, names),
                    attempt), True
@@ -106,7 +106,8 @@ def _job_charge(attempt: Attempt, job: Job, names: Names) -> tuple[Optional[_Cha
 def _charges(attempt: Attempt, names: Names) -> tuple[list[_Charge], bool]:
     """The runner allocations of one attempt: its one runner when it names one (its jobs are then child spans)."""
     if attempt.runner is not None:
-        if attempt.span is None or not all(_inside(job, attempt.span, attempt.runner) for job in attempt.jobs):
+        disputed = "invalid_measurement" in attempt.notes
+        if attempt.span is None or disputed or not all(_inside(j, attempt.span, attempt.runner) for j in attempt.jobs):
             return [], False
         mark = frozenset([canonical(["attempt", attempt.execution, attempt.span])])
         return [_Charge(attempt.span, attempt.runner, mark, None, "session", attempt)], True

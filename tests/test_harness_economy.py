@@ -1154,6 +1154,23 @@ class TestComparability(unittest.TestCase):
         self.assertIsNone(report(change=both(
             put(LINT + "runner_id", "a"), again(job={"runner_id": "b"})))["delivery"]["runner_ms"]["delta"])
 
+    def test_one_unusable_record_of_a_time_disputes_the_others(self) -> None:
+        found = report(change=again(job={"start_ms": "soon"}))
+        self.assertEqual(deltas(found), [None, -3000, None, -3000])
+        self.assertEqual(found["delivery"]["runner_ms"]["partial"]["proposed"], 6000)
+        session = both(put(ATTEMPT + "runner_id", "host"), put(ATTEMPT + "start_ms", 0), put(ATTEMPT + "end_ms", 6000))
+        self.assertEqual(report(change=both(session, again()))["delivery"]["runner_ms"]["proposed"], 6000)
+        self.assertIsNone(report(change=both(session, again(start_ms="soon")))["delivery"]["runner_ms"]["proposed"])
+
+    def test_a_retry_delay_needs_one_timeline(self) -> None:
+        def stamped(doc: Doc) -> None:
+            last = doc["proposed"]["attempts"][2]
+            last.update(triggered_ms=None, created_at="2026-01-01T00:00:00Z")
+            for job in last["jobs"]:
+                job.update(start_ms=None, end_ms=None, started_at="2026-01-01T00:00:01Z", completed_at="2026-01-01T00:00:06Z")
+        rows = [a["retry_delay_ms"] for a in report("retry", stamped)["attempts"] if a["side"] == "proposed"]
+        self.assertEqual(rows, [None, 0, None])
+
     def test_two_equal_jobs_of_one_attempt_are_two_charges(self) -> None:
         twin = {"id": "twin", "name": "lint", "outcome": "passed", "start_ms": 0, "end_ms": 6000}
         found = report(change=lambda d: d["proposed"]["attempts"][0]["jobs"].append(twin))
@@ -1219,6 +1236,14 @@ class TestPublicIdentity(unittest.TestCase):
         hooks = [{"name": "/x"}, {"name": "/y"}]
         self.assertEqual({r["id"] for r in inventory.harness_inventory(hooks).rows},
                          {r["id"] for r in inventory.harness_inventory(hooks[::-1]).rows})
+
+    def test_withheld_workflows_keep_distinct_rows(self) -> None:
+        doc = {"on": "push", "jobs": {"tests": {}}}
+        parts = [inventory.github_inventory(name, doc) for name in ("unit..yml", "lint..yml")]
+        rows = [r for part in parts for r in part.rows]
+        self.assertEqual((len({r["id"] for r in rows}), {r["workflow"] for r in rows}), (2, {"[withheld]"}))
+        self.assertTrue(all("name_withheld" in {g["code"] for g in part.gaps} for part in parts))
+        self.assertNotIn("..yml", json.dumps(parts))
 
     def test_a_gitlab_stage_survives_into_the_report(self) -> None:
         out = inventory.gitlab_inventory({"lint": {"stage": "build", "script": "PRIVATE"}, "b": {"script": "x"},
