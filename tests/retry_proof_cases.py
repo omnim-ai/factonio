@@ -254,8 +254,76 @@ class TestEarlyAssessmentExactRepair(_Transitions):
             self.assertIn(f"Owner's direction: {LITERAL}\n", _cards()[built]["body"])
 
 
+class TestEarlyAssessmentReadAndSpendAgree(_Transitions):
+    """What an owner is shown, what is recorded and what is spent all rest on the records as they are at that moment."""
+
+    def test_early_assessment_a_record_lost_while_the_build_is_prepared_spends_nothing(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            aid = _early(answer="complete_fix")
+
+            def lose(_session: Any) -> None:
+                _record_sql(f"DELETE FROM decisions WHERE {OWN}", aid)
+            with mock.patch("factonio.orchestrator.build.resolve_calling_session_id", side_effect=lose):
+                self.step(builds=0, decisions=1, phase="lost_while_preparing")
+
+    def test_early_assessment_a_warm_view_drops_the_choices_of_an_edited_result(self):
+        from tests.test_v2_retry_limit import API, _Api
+
+        def choices() -> int:
+            units = api.client.get(f"{API}/v2/workstreams/{WS}").json()["units"]  # no cache is cleared
+            return sum(bool(a["pins"].get("choice")) and bool(a.get("enabled")) for a in units[0]["actions"])
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            aid, api = _early(), _Api()
+            self.assertEqual(choices(), 4)
+            with _changed(aid, lambda m: {**m, "recommendation": "Another approach"}):
+                self.assertEqual(choices(), 0)
+            self.assertEqual(choices(), 4)
+
+    def test_early_assessment_a_result_hermes_would_store_redacted_is_refused_first(self):
+        from factonio.entrypoints import agent_tools_retry as hooks
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            aid = _stop()
+            meta = {**_full_fix(aid), **DIAGNOSIS}
+            with mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": aid}):
+                with mock.patch.object(hooks, "_as_stored", lambda m: {**m, "recommendation": "[REDACTED]"}):
+                    refused = hooks.assessment_handoff_directive({"metadata": meta})
+                self.assertIn("redacts as a secret", (refused or {}).get("message", ""))
+                self.assertIsNone(hooks.assessment_handoff_directive({"metadata": meta}))
+
+    def test_early_assessment_an_unreadable_registry_is_unavailable_also_while_settling(self):
+        from factonio.orchestrator import retry_limit
+        from tests.test_retry_episodes import _answer, _pins
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            aid = _early()
+            registry, pins = home / "plugin-data" / "factonio" / "repos.json", _pins(aid)
+            kept = registry.read_bytes()
+
+            def fail(*_args: Any, **_kw: Any) -> None:
+                registry.write_text("{", encoding="utf-8")
+                raise retry_limit.RetryStoreUnavailable("storage unavailable")
+            with mock.patch.object(retry_limit, "record_dashboard_decision", side_effect=fail):
+                self.assertEqual(_answer(pins), 503)
+            registry.write_bytes(kept)
+            self.answered_once(aid, case="registry_restored")
+
+    def test_early_assessment_an_uninspectable_holdout_directory_is_unknown_not_empty(self):
+        from factonio.metrics import scenario_names
+
+        with isolated_hermes_home():
+            self.assertEqual(scenario_names.restricted_scenario_names(WS), [])
+            with mock.patch("os.lstat", side_effect=PermissionError("not searchable")):
+                self.assertIsNone(scenario_names.restricted_scenario_names(WS))
+
+
 def _cases() -> tuple[type, ...]:
-    return (TestEarlyAssessmentCompletionProof, TestEarlyAssessmentStillGoverning, TestEarlyAssessmentExactRepair)
+    return (TestEarlyAssessmentCompletionProof, TestEarlyAssessmentStillGoverning, TestEarlyAssessmentExactRepair,
+            TestEarlyAssessmentReadAndSpendAgree)
 
 
 if __name__ == "__main__":
