@@ -23,6 +23,7 @@
   "tests.test_absorbed_stack_readback.TestSettlementSafety": 43.3,
   "tests.test_architecture_invariants": 200.4,
   "tests.test_arena": 35.2,
+  "tests.test_bench_discovery": 8.0,
   "tests.test_build_progress": 34.3,
   "tests.test_cache_gc": 6.2,
   "tests.test_cli_and_tools": 136.4,
