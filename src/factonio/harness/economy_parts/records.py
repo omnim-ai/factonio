@@ -179,6 +179,18 @@ def instant(raw: Mapping[str, Any], ms_key: str, iso_key: str) -> Instant:
     return Instant(None, utc, True) if len(given) > 1 or value is None else Instant(float(value), utc)
 
 
+def stated_points(raw: Mapping[str, Any], ms_key: str, iso_key: str) -> frozenset[Instant]:
+    """Every usable time stated under either key. When both are, no instant is known, yet each still limits what is on
+    its own timeline: they are marked ``bad``, as one of them is no sign of work on another timeline."""
+    given = points(instant({ms_key: raw.get(ms_key)}, ms_key, iso_key), instant({iso_key: raw.get(iso_key)}, ms_key, iso_key))
+    return frozenset(point._replace(bad=True) for point in given) if len(given) > 1 else given
+
+
+def bounds_of(raw: Mapping[str, Any]) -> tuple[frozenset[Instant], frozenset[Instant]]:
+    """Every start and every end a job or attempt states."""
+    return stated_points(raw, "start_ms", "started_at"), stated_points(raw, "end_ms", "completed_at")
+
+
 class Interval(NamedTuple):
     start: float
     end: float
@@ -269,6 +281,8 @@ class Job:
     reused: bool = False  # this attempt only lists it again
     restated: bool = False  # and reports nothing of it that the first attempt to list it does not
     unbound: bool = False  # an attempt it rests on proves nothing
+    unconfirmed: bool = False  # only records whose own context is unknown state it: no known charge
+    untriggered: bool = False  # the attempt that ran it does not say which event triggered it
     halted: bool = False  # its attempt was cancelled
     finished: bool = False  # an attempt that lists it ran to its end
 
@@ -357,7 +371,7 @@ def points(*given: Instant) -> frozenset[Instant]:
 def read_job(raw: Mapping[str, Any], scope: Optional[str]) -> Job:
     """One job record as stated, made for ``scope``: `reconcile` settles it with every other record of the same job."""
     status, reason = status_of(raw)
-    start, end = ends_of(raw)
+    (start, end), (starts, ends) = ends_of(raw), bounds_of(raw)
     cases, case_reason = _read_cases(raw)
     identity = tuple(claim(raw.get(key)) for key in ("workflow", "name", "shard", "target"))
     named = [claim(raw.get(key)) for key in ("id", "parent", "runner_id")]
@@ -367,7 +381,7 @@ def read_job(raw: Mapping[str, Any], scope: Optional[str]) -> Job:
     checks = ((unreadable, "quarantine_unreadable"), (None in detail.values(), "detail_unreadable"))
     return Job(identity, uid, parent, runner, status, reason, start, end,
                not {INVALID, UNKNOWN} & {*named}, cases, quarantined, case_reason, detail,
-               frozenset([identity]), frozenset([] if scope is None else [scope]), points(start), points(end),
+               frozenset([identity]), frozenset([] if scope is None else [scope]), starts, ends,
                _faults(status, cases, quarantined), claim(raw.get("run_attempt")),
                tuple(note for found, note in checks if found))
 
@@ -424,6 +438,8 @@ class Obligation:
     conditional: bool
     ruled_by: Optional[str]
     change: Optional[str] = None
+    contested: bool = False  # another row asks for the same job on another event
+    restaged: bool = False  # it is the prior row's very job asked for at another stage, which no record tells apart
 
     @property
     def owed(self) -> bool:
@@ -510,13 +526,36 @@ def _added_label(label: str, taken: set[str]) -> str:
     return next(name for name in names if name not in taken)
 
 
-def read_obligations(prior: Mapping[str, Mapping[str, Any]],
-                     head: Mapping[str, Mapping[str, Any]]) -> list[Obligation]:
-    """Every prior obligation plus what only ``head`` asks for (``added``), in id order."""
+def _alike(one_part: Optional[str], other: Optional[str]) -> bool:
+    return one_part is None or other is None or one_part == other
+
+
+def _related(obligations: Iterable[Obligation]) -> list[Obligation]:
+    """``obligations`` marked where one execution could be taken for the work of two of them that it cannot both be."""
+    rows = list(obligations)
+    groups: dict[str, list[Obligation]] = {}
+    for ob in rows:
+        if ob.problem is None:
+            groups.setdefault(canonical([ob.scope, ob.identity[1:]]), []).append(ob)
+
+    def mark(ob: Obligation) -> Obligation:
+        peers = [other for other in groups.get(canonical([ob.scope, ob.identity[1:]]), ()) if _alike(ob.identity[0], other.identity[0])]
+        return dataclasses.replace(
+            ob, contested=ob.problem is None and any(not _alike(ob.trigger, other.trigger) for other in peers),
+            restaged=ob.change is not None and any(other.origin == ob.origin and other.change is None and other.stage != ob.stage
+                                                   and _alike(ob.trigger, other.trigger) for other in peers))
+    return [mark(ob) for ob in rows]
+
+
+def read_obligations(prior: Mapping[str, Mapping[str, Any]], head: Mapping[str, Mapping[str, Any]],
+                     private: frozenset[str] = frozenset()) -> list[Obligation]:
+    """Every prior obligation plus what only ``head`` asks for (``added``), in id order; an id that is one of the
+    ``private`` names is not shown."""
     merged, out = {**head, **prior}, []
     taken = set(merged)
     for index, key in enumerate(sorted(merged), 1):
-        label = public_name(key) or f"obligation#{index}"
+        label = None if key in private else public_name(key)
+        label = label or f"obligation#{index}"
         out.append(read_obligation(merged[key], label, None if key in prior else "added"))
         if key not in prior or key not in head:
             continue
@@ -524,4 +563,4 @@ def read_obligations(prior: Mapping[str, Mapping[str, Any]],
         if added is not None:
             taken.add(added.label)
             out.append(added)
-    return out
+    return _related(out)

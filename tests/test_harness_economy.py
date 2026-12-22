@@ -352,7 +352,8 @@ class TestProtection(unittest.TestCase):
         ):
             found = report(change=head(change))
             self.assertEqual(found["inventory_changes"], expected)
-            self.assertEqual((found["protection"], deltas(found)), ("intact", [None] * 4))
+            moved = len(expected) > 1  # no run is known to be the one of the new stage
+            self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence" if moved else "intact", [None] * 4))
             self.assertIn("inventory_changed", codes(found, None))
         added = report(change=head(lambda rows: rows.append({**rows[1], "id": "new", "job": "new"})))
         self.assertEqual(added["inventory_changes"], [{"obligation": "new", "change": "added"}])

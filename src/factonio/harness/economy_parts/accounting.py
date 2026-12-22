@@ -8,6 +8,7 @@ subtotal is only ever partial); child spans, waits and repeated references are n
 
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 from .evidence import SURE, UNPLACED, Attempt, Finding, answers, attempt_order, matches
@@ -118,7 +119,7 @@ def _work(rows: Sequence[Listing], owners: Mapping[str, Attempt], names: Names) 
     owner = owners.get(job.ran_by, lead)
     teller, shown = next(((a, j) for a, j in rows if a is owner), (lead, job))  # the round that ran it may not list it
     spans = {j.span for j in peers if j.span is not None}
-    sound = len(spans) == 1 and all(j.allocated and not j.bad_time for j in peers)
+    sound = len(spans) == 1 and all(j.allocated and not (j.bad_time or j.unconfirmed) for j in peers)
     parents = {j.parent for j in peers if j.parent is not None}
     free = all(j.span is None and not j.bad_time and j.status in _FREE for j in peers)
     session = canonical(["session", owner.order]) if owner.runner is not None and job.ran_by else None
@@ -155,7 +156,7 @@ def allocate(attempts: Sequence[Attempt], names: Names) -> Allocation:
     loose = frozenset(key for key, work in works.items() if work.parent is not None and _cover_of(work, works, works.keys()) is None)
     works.update({work.key: work for work in map(_session, (a for a in attempts if not a.foreign)) if work is not None})
     unknown = frozenset(a.order for a in attempts if a.runner is None and (
-        a.partial or "allocation_unresolved" in a.notes or not a.jobs))
+        a.partial or "allocation_unresolved" in a.notes or not a.shown))
     return Allocation(works, unknown, loose)
 
 
@@ -217,6 +218,11 @@ class _Window(NamedTuple):
     utc: bool
 
 
+def _comparable(points: Iterable[Instant], utc: bool) -> list[Instant]:
+    """``points`` without the other-timeline half of any that is stated on both."""
+    return [p for p in points if p.utc == utc or not p.bad]
+
+
 def _final(attempt: Attempt) -> tuple[Optional[float], Optional[bool]]:
     """The attempt's final result: its own completion, else its last job end when every job it ran has one. Nothing any
     record of it or of its jobs states, disputed or not, may be later."""
@@ -227,15 +233,15 @@ def _final(attempt: Attempt) -> tuple[Optional[float], Optional[bool]]:
     if attempt.completed.bad or not (stated or ends and known):
         return None, None
     final = attempt.completed if stated else max(ends)
-    points = [point for holder in (attempt.bounds, *((job.starts, job.ends) for job in attempt.jobs)) for some in holder for point in some]
-    late = any(p.utc != final.utc or (p.ms or 0) > (final.ms or 0) for p in points)
+    points = [point for holder in (attempt.bounds, *((job.starts, job.ends) for job in attempt.shown)) for some in holder for point in some]
+    late = any(p.utc != final.utc or (p.ms or 0) > (final.ms or 0) for p in _comparable(points, final.utc))
     return (None, None) if late else (final.ms, final.utc)
 
 
 def _before(starts: Iterable[Instant], ends: Iterable[Instant], trigger: Instant) -> bool:
     """Is this work reported to have begun before ``trigger``, or on another timeline? Work of unknown start that was
     over by then had begun."""
-    begun, over, moment = list(starts), list(ends), trigger.ms or 0
+    begun, over, moment = _comparable(starts, trigger.utc), _comparable(ends, trigger.utc), trigger.ms or 0
     if any(p.utc != trigger.utc for p in (*begun, *over)):
         return True
     return any((p.ms or 0) < moment for p in (*begun, *over)) or not begun and any(p.ms == moment for p in over)
@@ -254,9 +260,9 @@ def window(attempt: Attempt) -> Optional[_Window]:
     start = attempt.triggered
     if start.ms is None or end is None or utc is None or start.utc != utc or start.ms > end:
         return None
-    if _before(*attempt.bounds, start) or any(_unexplained(attempt, job) for job in attempt.jobs):
+    if _before(*attempt.bounds, start) or any(_unexplained(attempt, job) for job in attempt.shown):
         return None
-    if start.ms == end and not attempt.bounds[0] and not any(job.starts for job in attempt.jobs):
+    if start.ms == end and not attempt.bounds[0] and not any(job.starts for job in attempt.shown):
         return None  # no work is known to have begun, so nothing shows that it took no time
     return _Window(start.ms, end, utc)
 
@@ -470,6 +476,8 @@ def public_waits(job: Job) -> dict[str, Any]:
     return {key: shown_ms(job.detail[key]) for key in (*WAIT_KEYS, "batch") if job.detail.get(key) is not None}
 
 
-def public_receipt(attempt: Attempt, position: int) -> str:
-    shown = (public_name(receipt) for receipt in sorted(attempt.source.receipts))
+def public_receipt(attempt: Attempt, position: int, private: frozenset[str]) -> str:
+    """The receipt id, unless it holds one of the ``private`` names as a word of its own."""
+    words = [re.compile(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])") for name in private]
+    shown = (public_name(receipt) for receipt in sorted(attempt.source.receipts) if not any(word.search(receipt) for word in words))
     return next((name for name in shown if name is not None), None) or f"receipt#{position}"

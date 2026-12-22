@@ -157,10 +157,12 @@ def _all_history(group: Sequence[Attempt]) -> bool:
 
 
 def _merged_reasons(group: Sequence[Attempt], donors: Sequence[Attempt], claimed: frozenset[str]) -> set[str]:
-    """Every contradiction any record shows, plus each missing fact that no other donor supplies."""
+    """Every contradiction any record shows, plus each missing fact that no donor supplies. Where every record says
+    that some of its context is unknown there is none: two of them do not vouch for each other."""
     kept = {r for a in group for r in a.reasons if r not in a.unstated} | {
-        r for a in donors for r in a.unstated if all(r in b.reasons for b in donors)}
-    targets = _union(group, lambda a: a.targets)
+        r for a in donors for r in a.unstated if not any(b.donor and r not in b.reasons for b in donors)}
+    named = frozenset({NUMBERED, BRANCHED})
+    targets = _union(group, lambda a: a.targets - named) | _union(donors, lambda a: a.targets & named)
     modes = targets - {NUMBERED, BRANCHED, BRANCH_OWED}
     unnamed = "pr" in modes and NUMBERED not in targets or BRANCH_OWED in targets and BRANCHED not in targets
     unsure = INVALID in modes or len(modes) > 1 or unnamed
@@ -446,10 +448,11 @@ def coalesce(records: Iterable[Attempt]) -> Ledger:
         executions += _index(_Peers(attempts, rows))
     times: dict[int, list[tuple[Instant, Instant]]] = {}
     for execution in executions:
-        at = execution.seen[0].at
-        if execution.origin == at or execution.ran_in is None:
-            jobs = [s.job for s in execution.seen if s.at == at]
-            times.setdefault(at, []).append((_same_instant([j.start for j in jobs]), _same_instant([j.end for j in jobs])))
+        first = execution.seen[0].at
+        ran = first if execution.ran_in is None else execution.origin
+        if ran is not None and attempts[ran].foreign == attempts[first].foreign:
+            jobs = [s.job for s in execution.seen if s.at == first]
+            times.setdefault(ran, []).append((_same_instant([j.start for j in jobs]), _same_instant([j.end for j in jobs])))
     attempts = _with_lanes([dataclasses.replace(a, own_times=tuple(times.get(at, ()))) for at, a in enumerate(attempts)])
     return Ledger(_reconciled(attempts), tuple(executions))
 
@@ -559,6 +562,7 @@ def settle(ledger: Ledger, others: Optional[Ledger]) -> tuple[Attempt, ...]:
                 for a in ledger.attempts]
     jobs: dict[int, list[Job]] = {}
     asides: dict[int, list[Job]] = {}
+    unlisted: dict[int, list[Job]] = {}
     for execution in ledger.executions:
         views: dict[tuple[int, frozenset[str]], Job] = {}
         for at in dict.fromkeys(s.at for s in execution.seen):
@@ -568,10 +572,26 @@ def settle(ledger: Ledger, others: Optional[Ledger]) -> tuple[Attempt, ...]:
                 if key not in views:
                     views[key] = _view(execution, at, scope, attempts)
                 (asides if position else jobs).setdefault(at, []).append(_placed(execution, at, views[key], attempts))
+        late = _late(execution, attempts)
+        if late is not None and execution.origin is not None:
+            unlisted.setdefault(execution.origin, []).append(late)
     failing = _failing(ledger.executions, jobs, attempts)
-    settled = [dataclasses.replace(a, explained=at in failing, jobs=tuple(sorted(jobs.get(at, ()), key=_job_order)), asides=tuple(asides.get(at, ())))
+    settled = [dataclasses.replace(a, explained=at in failing, jobs=tuple(sorted(jobs.get(at, ()), key=_job_order)), asides=tuple(asides.get(at, ())),
+                                   unlisted=tuple(sorted(unlisted.get(at, ()), key=_job_order)))
                for at, a in enumerate(attempts)]
     return tuple(sorted(settled, key=attempt_order))
+
+
+def _late(execution: Execution, attempts: Sequence[Attempt]) -> Optional[Job]:
+    """The job as the attempt that ran it but does not list it is known by: what the first attempts to list it state."""
+    origin, listed = execution.origin, [at for at in dict.fromkeys(s.at for s in execution.seen) if not attempts[at].foreign]
+    if origin is None or not listed or attempts[origin].foreign or any(s.at == origin for s in execution.seen):
+        return None
+    at = next((at for at in listed if attempts[at].credited), listed[0])
+    scopes = {s.job.scopes for s in execution.seen if s.at == at}
+    scope = min(scopes, key=lambda found: (found != {attempts[at].scope}, sorted(found)))
+    job = _placed(execution, origin, _view(execution, at, scope, attempts), attempts)
+    return dataclasses.replace(job, restated=not attempts[at].credited)
 
 
 def _failing(executions: Sequence[Execution], jobs: Mapping[int, Sequence[Job]], attempts: Sequence[Attempt]) -> set[int]:
@@ -613,7 +633,7 @@ def _view(execution: Execution, at: int, scope: frozenset[str], attempts: Sequen
         merged = dataclasses.replace(merged, allocated=False)
     if moved or "conflicting_evidence" in results or execution.ran_in is None:
         merged = dataclasses.replace(merged, status="unknown", reason="relisted_conflict")
-    return dataclasses.replace(merged, scopes=scope, unbound=not trusted)
+    return dataclasses.replace(merged, scopes=scope, unbound=not trusted, unconfirmed=not trusted)
 
 
 def _ended(attempt: Attempt) -> bool:
@@ -622,8 +642,8 @@ def _ended(attempt: Attempt) -> bool:
 
 
 def _placed(execution: Execution, at: int, view: Job, attempts: Sequence[Attempt]) -> Job:
-    """``view`` in the round that ran it. It is ``unbound`` when that round, or the first attempt that listed it, earns
-    no credit: a later wrapper lends it no other context."""
+    """``view`` in the round that ran it. It is ``unbound`` when that round was not supplied, or when it or the first
+    attempt that listed the job earns no credit: a later wrapper lends it no other context, and no number."""
     first, origin, listed = execution.seen[0].at, execution.origin, {s.at for s in execution.seen}
     ran = attempts[first if origin is None else origin]
     place, number, by = ran.place, ran.number, ran.order
@@ -632,14 +652,15 @@ def _placed(execution: Execution, at: int, view: Job, attempts: Sequence[Attempt
     elif origin is None:  # the round that ran it was not supplied
         order = 0 if ran.source.run is None else ran.source.run[1]
         place = UNPLACED if place == UNPLACED else max(place - order + execution.ran_in, 0)
-        number, by = (None if place == UNPLACED else place), ""
+        number, by = None, ""
     reused = at != (first if execution.ran_in is None else origin)
     told = {of: {canonical([s.job.status, s.job.reason, s.job.case_reason, _case_items(s.job), sorted(s.job.quarantined)])
                  for s in execution.seen if s.at == of} for of in (at, first)}
-    earlier = [attempts[i] for i in {first, first if origin is None else origin}]
+    others = {first, first if origin is None else origin} - {at}
     return dataclasses.replace(
         view, execution=execution.key, ran_by=by, place=place, number=number, reused=reused, restated=at != first and told[at] <= told[first],
-        unbound=view.unbound or at != first and any(not a.credited for a in earlier),
+        unbound=view.unbound or origin is None and execution.ran_in is not None or any(not attempts[i].credited for i in others),
+        untriggered=ran.trigger is None,
         halted=origin is not None and ran.stated[0] == "cancelled",
         finished=any(_ended(attempts[i]) for i in listed if not attempts[i].foreign))
 
