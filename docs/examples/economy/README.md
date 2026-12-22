@@ -42,13 +42,16 @@ Where results come from:
   and `completed_at` into `jobs`. An `id` stands for one physical job: two runs that claim it prove nothing. Set `name` to
   the obligation's `job`, and `shard` to its `shard`. A run has one `workflow`, `trigger` and `scope`: records of it that
   disagree prove nothing. A rerun may list the jobs it kept from an earlier attempt of the run: they count and cost once,
-  and earn credit only if that attempt does.
+  in the round that ran them, and earn credit only if that attempt does. Listing an old pass again never replaces newer
+  work, and a listing from another context fills in nothing.
 - **JUnit XML.** Put the literal XML text in the job's `junit_xml`. Cases match on `classname` and `name`, one by one.
   A `status` or `result` attribute that says a case failed or did not run counts. A case with parameters is shown as
   `case#1`, because a parameter may hold private data. Only a `testcase` directly in a `testsuite` is a result, and one
-  with a `flakyFailure`, `rerunFailure` or similar child is not a clean pass.
+  with a `flakyFailure`, `rerunFailure` or similar child is not a clean pass. Nor is any clean row in a suite whose
+  `failures`, `errors`, `skipped` or `disabled` totals say more than its rows show.
 - **Mechanical Verification receipts.** Put the receipt in the attempt's `receipt`. It is always `handoff` evidence, and
-  its own Repository, Change and result count. Hook durations explain time without measuring a runner. If one runner held
+  its own Repository, Change, base and result count: for a `change` that is a branch name, a `local` receipt must name
+  that `branch`. Jobs beside it keep their own scope. Hook durations explain time without measuring a runner. If one runner held
   the whole session, give the attempt a `runner_id` with `start_ms` and `end_ms`.
 - **Commands.** Give a job an `exit_code`, with times if you have them.
 
@@ -64,7 +67,11 @@ crossing it changes nothing else.
 
 - `protection` is `intact`, `failed` or `insufficient_evidence`; `cause` and `next_action` say why and what to do.
 - `attempts[].findings` and `history` keep what each attempt did not pass, even after a clean rerun or under a green job.
-- An obligation whose head version asks for more under the same `id` gets a second row, `<id>:added`, for the new part.
+- An obligation whose head version asks for more under the same `id` gets a second row, `<id>:added`, for the new part
+  (`<id>:added2` if that id is taken). A prior exclusion covers it only for the same job, stage and trigger.
+- `history` counts the attempts supplied; `retries` also counts those the numbering shows are missing. Without the first
+  one, `first_outcome` is `unknown`. `retry_delay_ms` runs from the end of one round to the first trigger of the next.
 - `recurring` is the last clean run of the whole owed plan. `delivery` is every observed attempt, reruns included.
+  Runs that share a scope and `attempt` number are one round, timed from its first trigger to its last result.
 - `runner_ms` adds the time runners were held; `elapsed_ms` is trigger to final result. `delta` is proposal minus baseline,
   and `null` with a `reason` when the two are not comparable. An unknown value is `null`, never zero.

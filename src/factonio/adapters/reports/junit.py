@@ -1,12 +1,13 @@
 """JUnit XML Report Parser (``junit``): metrics are recomputed from every ``<testcase>`` at any depth under a
-``<testsuites>`` / ``<testsuite>`` root (suite-level count attributes are ignored); failed and errored testcases are
-the actionable findings. expat reads the bytes with a fail-closed handler on every DOCTYPE, entity declaration and
+``<testsuites>`` / ``<testsuite>`` root (suite-level count attributes never enter a metric; `JunitReportParser.cases`
+only checks its passes against them); failed and errored testcases are the actionable findings. expat reads the bytes with a fail-closed handler on every DOCTYPE, entity declaration and
 external entity reference, so no entity is ever expanded or fetched (no XXE, no billion laughs)."""
 
 from __future__ import annotations
 
 import heapq
 import re
+from collections import Counter
 from typing import Any, NoReturn, Optional
 from xml.parsers import expat
 
@@ -29,6 +30,7 @@ RERUNS = frozenset({"flakyFailure", "flakyError", "rerunFailure", "rerunError", 
 _ROWS: dict[str, tuple[str, ...]] = {"testsuites": ("testsuite",), "testsuite": ("testsuite", "testcase")}
 _RAN = frozenset({"", "run", "completed", "passed", "pass", "success", "successful", "ok"})
 _LINE = re.compile(r"[0-9]+")
+_TOTAL = re.compile(r"[0-9]{1,9}")
 
 
 def _reject_dtd(*_: Any) -> NoReturn:
@@ -59,14 +61,21 @@ class _Testcase:
     def outcome(self) -> str:
         return next((tag for tag in OUTCOMES if tag in self.messages), "passed")
 
+    def words(self) -> set[str]:
+        return {value.strip().lower() for key, value in self.attrs.items() if _local(key) in ("status", "result")}
+
+    def adverse(self) -> set[str]:
+        """Everything but a pass that a child or an attribute states of this case."""
+        return {*(tag for tag in OUTCOMES if tag in self.messages),
+                *(outcome for outcome, known in _STATED if self.words() & known),
+                *("flaky" for tag in self.messages if tag in RERUNS)}
+
     def stated_outcome(self) -> str:
         """`outcome`, or worse when an attribute says the case failed or did not run or the report records an earlier
         failure of it (``flaky``); ``unknown`` for a status no reader understands."""
-        words = {value.strip().lower() for key, value in self.attrs.items() if _local(key) in ("status", "result")}
-        found = {self.outcome(), *(outcome for outcome, known in _STATED if words & known),
-                 *("flaky" for tag in self.messages if tag in RERUNS)}
+        found = self.adverse()
         worst = next((outcome for outcome in _WORST if outcome in found), None)
-        return worst or ("passed" if words <= _RAN else "unknown")
+        return worst or ("passed" if self.words() <= _RAN else "unknown")
 
     def label(self, outcome: str) -> str:
         name = ".".join(part for part in (self.attrs.get("classname"), self.attrs.get("name")) if part)
@@ -121,14 +130,40 @@ class _Collector:
         return findings
 
 
+def _total(attrs: dict[str, str], *names: str) -> float:
+    """The sum of a suite's count attributes ``names``; an unusable count is more than any rows can explain."""
+    given = [value.strip() for key, value in attrs.items() if _local(key) in names and value.strip()]
+    return sum(int(value) if _TOTAL.fullmatch(value) else float("inf") for value in given)
+
+
+class _Suite:
+    """What an open suite states of its cases, against what its rows show: failed or errored, and not executed."""
+
+    __slots__ = ("first", "seen", "stated")
+
+    def __init__(self, first: int, attrs: dict[str, str]) -> None:
+        self.first = first  # the index of its first row
+        self.stated = (_total(attrs, "failures", "errors"), _total(attrs, "skipped", "disabled"))
+        self.seen = [0.0, 0.0]
+
+    def add(self, *counts: float) -> None:
+        self.seen = [seen + count for seen, count in zip(self.seen, counts, strict=True)]
+
+    def explained(self) -> bool:
+        return all(stated <= seen for stated, seen in zip(self.stated, self.seen, strict=True))
+
+
 class _CaseReader:
     """expat element handlers for `JunitReportParser.cases`: a row is a testcase directly in a suite of the root's own
-    namespace. A child that takes a pass away counts under any prefix or namespace."""
+    namespace. A child that takes a pass away counts under any prefix or namespace. A suite whose totals state more
+    failed or unexecuted cases than its rows and inner suites show takes the pass away from every clean row in it."""
 
     def __init__(self) -> None:
         self.path: list[str] = []  # the role of each open element, "" for one that holds no rows
         self.space = ""
         self.rows: list[_Testcase] = []
+        self.suites: list[_Suite] = []
+        self.doubted: list[tuple[int, int]] = []  # row ranges of the suites whose totals contradict their rows
 
     def start(self, name: str, attrs: dict[str, str]) -> None:
         space, _, local = name.rpartition(" ")
@@ -136,17 +171,42 @@ class _CaseReader:
             if local not in ROOTS:
                 raise ReportParseError(f"junit report root must be one of {', '.join(ROOTS)}")
             self.space = space
-            self.path.append(local)
+            self._open(local, attrs)
             return
         parent = self.path[-1]
         if parent == "testcase" and (local in OUTCOMES or local in RERUNS):
             self.rows[-1].messages.setdefault(local, attrs.get("message"))
-        self.path.append(local if space == self.space and local in _ROWS.get(parent, ()) else "")
-        if self.path[-1] == "testcase":
+        self._open(local if space == self.space and local in _ROWS.get(parent, ()) else "", attrs)
+
+    def _open(self, role: str, attrs: dict[str, str]) -> None:
+        self.path.append(role)
+        if role == "testcase":
             self.rows.append(_Testcase(len(self.rows) + 1, attrs))
+        elif role:
+            self.suites.append(_Suite(len(self.rows), attrs))
 
     def end(self, _name: str) -> None:
-        self.path.pop()
+        role = self.path.pop()
+        if role == "testcase":
+            found = self.rows[-1].adverse()
+            self.suites[-1].add(len(found & {"error", "failure", "flaky"}), bool(found & {"skipped", "not_run"}))
+        elif role:
+            suite = self.suites.pop()
+            if not suite.explained():
+                self.doubted.append((suite.first, len(self.rows)))
+            if self.suites:  # an outer total that only repeats this one is explained by it
+                self.suites[-1].add(*map(max, suite.stated, suite.seen))
+
+    def results(self) -> tuple[ReportCase, ...]:
+        edges = Counter(first for first, _ in self.doubted)
+        edges.subtract(end for _, end in self.doubted)
+        rows, depth = [], 0
+        for index, case in enumerate(self.rows):
+            depth += edges[index]
+            outcome = case.stated_outcome()
+            rows.append((case.attrs.get("classname"), case.attrs.get("name"),
+                         "contradicted" if depth and outcome == "passed" else outcome))
+        return tuple(rows)
 
 
 def _walk(data: bytes, max_bytes: int, handlers: _Collector | _CaseReader, separator: Optional[str] = None) -> None:
@@ -196,7 +256,8 @@ class JunitReportParser:
         return collector.findings().summary(self.id, metrics)
 
     def cases(self, data: bytes) -> tuple[ReportCase, ...]:
-        """Every result row in document order (`ports.CaseReportParser`), names raw and never joined for display."""
+        """Every result row in document order (`ports.CaseReportParser`), names raw and never joined for display. A
+        pass that its suite's own totals contradict reads ``contradicted``."""
         reader = _CaseReader()
         _walk(data, self.max_bytes, reader, " ")
-        return tuple((case.attrs.get("classname"), case.attrs.get("name"), case.stated_outcome()) for case in reader.rows)
+        return reader.results()

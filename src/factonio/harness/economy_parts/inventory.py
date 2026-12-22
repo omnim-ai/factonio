@@ -18,6 +18,7 @@ _EVENT_SCOPES = {"pull_request": "pr", "pull_request_target": "pr", "merge_group
                  "release": "release"}
 _EVENT_RE = re.compile(r"[a-z][a-z_]{0,39}")
 _FILTERS = ("paths", "paths-ignore", "branches", "branches-ignore", "tags", "tags-ignore", "types")
+_ALWAYS = frozenset({"always()", "success()", "true"})
 _GITLAB_WORK = ("script", "run", "trigger", "extends")
 _GITLAB_CONDITIONS = ("rules", "only", "except", "when", "extends")
 
@@ -123,8 +124,14 @@ def _matrix(matrix: Any) -> Optional[list[Optional[str]]]:
     return [",".join(f"{n}={v}" for n, v in zip(names, combo, strict=True)) for combo in combos]
 
 
+def _conditional_step(steps: Any) -> bool:
+    """Does any step run under a condition other than one that always holds? The job can then pass without it."""
+    listed = [step for step in steps if isinstance(step, Mapping)] if isinstance(steps, list) else []
+    return any("if" in step and str(step["if"]).lower().strip("${} ") not in _ALWAYS for step in listed)
+
+
 def _github_codes(job: Mapping[Any, Any], filtered: bool, shards: Any, scope: Optional[str]) -> list[str]:
-    checks = ((scope is None, "scope_unresolved"), (filtered or "if" in job, "condition_unresolved"),
+    checks = ((scope is None, "scope_unresolved"), (filtered or "if" in job or _conditional_step(job.get("steps")), "condition_unresolved"),
               (shards is None, "matrix_unresolved"), ("uses" in job, "reusable_workflow"),
               (job.get("continue-on-error") is not True, "required_unknown"))
     return [code for bad, code in checks if bad]

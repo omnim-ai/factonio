@@ -12,7 +12,7 @@ import unittest
 from typing import Any, Callable, Optional
 
 from tests.test_harness_economy import (
-    ATTEMPT, DOCS, LINT, PROPOSED_XML, Doc, again, both, codes, deltas, metrics, owe, put, report, rerun, row, suite,
+    ATTEMPT, DOCS, LINT, PROPOSED_XML, Doc, Refusing, again, both, codes, deltas, metrics, owe, put, report, rerun, row, suite,
 )
 from factonio.foundation.registries import REPORT_PARSER_REGISTRY
 from factonio.harness.economy_parts import inventory
@@ -31,15 +31,6 @@ def relist(**first: Any) -> Callable[[Doc], None]:
 def retest(index: int = 0, **job: Any) -> Callable[[Doc], None]:
     """Really run one job again in a second attempt."""
     return again(**SECOND, jobs=(index,), job={**FRESH, **job})
-
-
-class Refusing(unittest.TestCase):
-    def refused(self, change: Callable[[Doc], Any], code: Optional[str] = None, name: str = "normal") -> Doc:
-        found = report(name, change)
-        self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), code)
-        if code is not None:
-            self.assertIn(code, codes(found))
-        return found
 
 
 class TestExclusiveEvidence(Refusing):
@@ -502,7 +493,378 @@ class TestStrictCases(Refusing):
         self.assertEqual((report_words["passed"], report_words["failures"]), (2, 0))  # the report gate keeps its own contract
 
 
+def third(**fields: Any) -> Callable[[Doc], None]:
+    """List both jobs of the first attempt again, unchanged, in a third attempt."""
+    return again(**{"attempt": 3, "run_attempt": 3, "receipt_id": "3", "triggered_ms": 8000, "completed_ms": 8500, **fields})
+
+
+class TestPhysicalOrder(Refusing):
+    """Work is judged in the round that ran it, with the facts its own context states."""
+
+    RED, SKIP = TestGoverningEvidence.RED, TestGoverningEvidence.SKIP
+
+    def test_an_old_pass_listed_again_does_not_supersede_newer_work(self) -> None:
+        failed = report(change=both(retest(junit_xml=self.RED), third()))
+        self.assertEqual((failed["protection"], row(failed, "unit-tests")["proposed"], deltas(failed)), ("failed", "failed", [None] * 4))
+        self.assertEqual((failed["history"][1]["failed"], failed["history"][1]["final_outcome"]), (1, "failed"))
+        for job in ({"junit_xml": self.SKIP}, {"quarantined_cases": [{"classname": "Suite", "name": "A"}]}, {"junit_xml": "<"}):
+            found = self.refused(both(retest(**job), third()))
+            self.assertNotEqual(row(found, "unit-tests")["proposed"], "passed")
+        self.refused(both(retest(1, outcome="skipped"), third(jobs=(1,))), "skipped")
+        self.assertEqual(report(change=both(retest(1, outcome="cancelled"), third()))["protection"], "intact")
+
+        def recovered(doc: Doc) -> None:
+            both(retest(junit_xml=self.RED), third())(doc)
+            for name, job in zip("tl", doc["proposed"]["attempts"][2]["jobs"], strict=True):
+                job.update(id=f"3-{name}", start_ms=8000, end_ms=8500)
+        found = report(change=recovered)
+        self.assertEqual((found["protection"], found["history"][1]["final_outcome"]), ("intact", "passed"))
+
+    def test_an_unsettled_newer_attempt_outlives_a_later_listing(self) -> None:
+        extra = {"id": "x", "name": "extra", "outcome": "passed", "start_ms": 6000, "end_ms": 7000}
+        doubtful = both(retest(1), put("proposed.attempts.1.jobs", [extra]), put("proposed.attempts.1.outcome", "failed"))
+        self.refused(doubtful, "unattributed_failure")
+        self.refused(both(doubtful, third()), "unattributed_failure")
+
+    def test_no_listing_of_another_context_fills_a_blank(self) -> None:
+        inputs = DOCS["normal"]["proposed"]["inputs"]
+        blanks = (PROPOSED_XML, LINT + "outcome")
+        for donor in ({"repository": "different/repo"}, {"change": 88}, {"pr_number": 88}, {"head_sha": OTHER}, {"base_sha": OTHER},
+                      {"inputs": {**inputs, "plan": "other"}}, {"inputs": {"plan": "other"}}, {"runner_profile": "mac"},
+                      {"policy_version": "v2"}, {"context": None}, {"receipt": {"journey_base_sha": OTHER}}):
+            for blank in blanks:
+                for renamed in ([], [put("proposed.attempts.1.jobs.0.id", "b"), put("proposed.attempts.1.jobs.1.id", "c")]):
+                    self.refused(both(again(**SECOND, completed_ms=6500, **donor), *renamed, put(blank, None)))
+        for blank in blanks:
+            self.assertEqual(report(change=both(relist(), put(blank, None)))["protection"], "intact")
+
+        def shared(doc: Doc) -> None:  # the donor loses its credit only against the other side
+            both(relist(), put(PROPOSED_XML, None))(doc)
+            doc["baseline"]["attempts"][0]["receipt_id"] = "retry"
+        self.refused(shared, "shared_execution")
+        named = both(put("policy.obligations.1.workflow", "ci.yml"), put("baseline.attempts.0.workflow", "ci.yml"))
+        self.refused(both(named, again(**SECOND, completed_ms=6500, base_sha=OTHER, workflow="ci.yml")), "no_evidence")
+        self.assertEqual(report(change=both(named, again(**SECOND, completed_ms=6500, workflow="ci.yml")))["protection"], "intact")
+
+    def test_an_unbound_listing_can_still_contradict(self) -> None:
+        stale = again(**SECOND, completed_ms=6500, base_sha=OTHER, jobs=(1, 0), job={"junit_xml": self.RED})
+        self.refused(stale, "relisted_conflict")
+        foreign = again(**SECOND, completed_ms=6500, change=88, jobs=(1, 0), job={"junit_xml": self.RED})
+        self.assertEqual(report(change=foreign)["protection"], "intact")
+
+    def test_a_record_of_another_change_never_erases_or_lends_a_result(self) -> None:
+        def twin(doc: Doc) -> None:
+            doc["proposed"]["attempts"].append({**copy.deepcopy(doc["proposed"]["attempts"][-1]), "change": 88})
+        self.refused(both(retest(junit_xml=self.RED), twin), "unbound_failure")
+        self.refused(both(retest(junit_xml=self.SKIP), twin), "unbound_result")
+        self.refused(twin, "mixed_executions")
+        self.refused(both(put(ATTEMPT + "run_id", None), twin), "mixed_executions")
+
+        def stale(**fields: Any) -> Callable[[Doc], None]:
+            return lambda d: d["proposed"]["attempts"].append({**copy.deepcopy(d["proposed"]["attempts"][-1]), **fields})
+        for fields in ({"head_sha": OTHER}, {"base_sha": OTHER}, {"runner_profile": "mac"}):  # the same execution in two contexts
+            self.refused(both(retest(junit_xml=self.RED), stale(**fields)), "unbound_failure")
+            for job in ({"junit_xml": self.SKIP}, {"outcome": "skipped"}):
+                self.refused(both(retest(**job), stale(**fields)), "unbound_result")
+            lent = both(retest(junit_xml=None), stale(**fields), put("proposed.attempts.2.jobs.0.junit_xml", suite(("A", "passed"), ("B", "passed"))))
+            self.refused(lent, "unbound_result")
+            clash = both(retest(junit_xml=None, outcome="skipped"), stale(**fields), put("proposed.attempts.2.jobs.0.outcome", "passed"))
+            self.refused(clash, "unbound_result")
+            stopped = both(retest(outcome=None), stale(**fields), put("proposed.attempts.2.jobs.0.outcome", "cancelled"))
+            self.refused(stopped, "unbound_result")
+            self.assertEqual(report(change=both(retest(junit_xml=self.SKIP), put("proposed.attempts.1.head_sha", OTHER)))["protection"], "intact")
+        between = both(again(**SECOND, completed_ms=6500, change=88), third())
+        self.assertEqual(report(change=between)["protection"], "intact")
+
+    def test_a_job_under_two_names_is_disputed_for_both(self) -> None:
+        for alias in ("aaa", "zzz", "lint"):
+            for xml in (self.RED, self.SKIP):
+                def twice(doc: Doc, alias: str = alias, xml: str = xml) -> None:
+                    retest(junit_xml=xml)(doc)
+                    jobs = doc["proposed"]["attempts"][1]["jobs"]
+                    jobs.append({**jobs[0], "name": alias})
+                found = report(change=twice)
+                self.assertEqual((found["protection"], deltas(found)),
+                                 ("failed" if xml == self.RED else "insufficient_evidence", [None] * 4), alias)
+                self.assertEqual(found["history"][1]["failed"], int(xml == self.RED))
+                self.assertNotEqual(row(found, "static-checks")["proposed"], "passed" if alias == "lint" else "failed")
+        self.assertEqual(report(change=both(retest(), lambda d: d["proposed"]["attempts"][1]["jobs"].append(
+            copy.deepcopy(d["proposed"]["attempts"][1]["jobs"][0]))))["protection"], "intact")
+
+    def test_an_attempt_without_a_number_keeps_its_place(self) -> None:
+        lost = put("proposed.attempts.1.attempt", None)
+        for xml, code, first in ((self.RED, "unbound_failure", 1), (self.SKIP, "unbound_result", 0)):
+            found = self.refused(both(retest(junit_xml=xml), lost), code)
+            history = found["history"][1]
+            self.assertEqual([history[k] for k in ("first_outcome", "attempts", "retries", "failed")], ["passed", 2, 1, first])
+            self.assertNotEqual(history["final_outcome"], "passed")
+            elsewhere = both(retest(junit_xml=xml), lost, put("proposed.attempts.1.run_id", "other"), put("proposed.attempts.1.run_attempt", 1))
+            unordered = self.refused(elsewhere, code)["history"][1]
+            self.assertEqual((unordered["first_outcome"], unordered["final_outcome"]), ("unknown", "unknown"))
+        first = both(put(PROPOSED_XML, self.RED), put(ATTEMPT + "attempt", None), lambda d: d["proposed"]["attempts"].append(rerun()))
+        found = report(change=first)
+        self.assertEqual((found["protection"], found["history"][1]["first_outcome"]), ("intact", "failed"))
+        self.assertEqual(deltas(found)[2:], [None, None])
+        alone = report(change=put(ATTEMPT + "attempt", None))
+        self.assertEqual((alone["protection"], alone["history"][1]["first_outcome"]), ("insufficient_evidence", "passed"))
+
+    def test_an_interruption_takes_back_nothing_that_was_reported(self) -> None:
+        listed = [{"classname": "Suite", "name": "A"}]
+        twice = suite(("A", "passed"), ("A", "passed"), ("B", "passed"))
+        for job in ({"junit_xml": self.SKIP}, {"quarantined_cases": listed}, {"quarantined_cases": listed, "junit_xml": None},
+                    {"junit_xml": "<"}, {"junit_xml": twice}, {"quarantined_cases": [True]}):
+            for state in ({"outcome": "cancelled"}, {"outcome": None}, {"outcome": None, "end_ms": None}, {"outcome": "not_run"}):
+                for whole in ({}, {"outcome": "cancelled"}, {"completed_ms": 8000}):
+                    self.refused(both(retest(**{**job, **state}), lambda d, whole=whole: d["proposed"]["attempts"][1].update(whole)))
+        for bare in ({"junit_xml": None}, {"junit_xml": "<testsuite/>"}, {"junit_xml": suite(("B", "passed"))}):
+            self.assertEqual(report(change=retest(outcome="cancelled", **bare))["protection"], "intact", bare)
+
+    def test_only_work_made_for_a_scope_answers_for_it(self) -> None:
+        def handoff(doc: Doc) -> None:
+            for ob in doc["policy"]["obligations"]:
+                ob["scope"] = "handoff"
+            doc["baseline"]["attempts"][0]["scope"] = "handoff"
+            doc["baseline"]["coverage"]["local"] = doc["proposed"]["coverage"]["local"] = "complete"
+        for own in ([], [put(ATTEMPT + "jobs.0.scope", "pr"), put(LINT + "scope", "pr")]):
+            self.refused(both(handoff, *own, again(scope="handoff", jobs=(0,)), put("proposed.attempts.1.jobs", [])), "scope_conflict")
+            self.refused(both(handoff, *own, put(ATTEMPT + "receipt", {"status": "pass"})), "local_evidence_only")
+        local = both(handoff, put(ATTEMPT + "scope", "handoff"))
+        self.assertEqual(deltas(report(change=local)), [2000, -3000, 2000, -3000])
+        self.assertEqual(report(change=both(local, put(ATTEMPT + "receipt", {"status": "pass"})))["protection"], "intact")
+        self.assertEqual(report(change=both(handoff, again(scope="handoff")))["protection"], "intact")
+
+
+class TestReceipts(Refusing):
+    def hook(self, change: Any = 42, row: Optional[Doc] = None, **fields: Any) -> Callable[[Doc], None]:
+        def apply(doc: Doc) -> None:
+            doc["change"] = change
+            attempt = doc["proposed"]["attempts"][0]
+            del attempt["jobs"]
+            attempt["receipt"] = {"status": "pass", "hook_results": [{"name": "check", "ok": True, **(row or {})}], **fields}
+        return apply
+
+    def test_nested_checks_only_take_away(self) -> None:
+        for nested in ({"status": "failed"}, {"status": "fail"}, {"status": "error"}, {"status": "ERROR"}, {"status": "cancelled"},
+                       {"status": "skipped"}, {"status": "odd"}, {"status": 0}, {"ok": False}, {"ok": "false"}, "failed", []):
+            found = self.refused(self.hook(mechanical_checks=nested), None, "command-only")
+            self.assertLessEqual({"conflicting_evidence"}, codes(found), nested)
+        for nested in (None, {}, {"status": "pass"}, {"status": None, "ok": True}, {"status": "pass", "hooks_ok": True}):
+            self.assertEqual(report("command-only", self.hook(mechanical_checks=nested))["protection"], "intact", nested)
+        failed = self.refused(self.hook(status="fail", mechanical_checks={"status": "pass", "ok": True}), "unattributed_failure", "command-only")
+        self.assertEqual(failed["history"][-1]["first_outcome"], "failed")
+
+    def test_a_local_receipt_is_bound_to_its_branch_and_measured_base(self) -> None:
+        local: Doc = {"target_mode": "local", "branch": "feat"}
+        for change, fields in (("feat", local), (42, local), ("feat", {}), ("feat", {**local, "journey_base_sha": "b" * 40})):
+            self.assertEqual(report("command-only", self.hook(change, **fields))["protection"], "intact", fields)
+        for branch, code in (("other", "other_change"), (7, "other_change"), (None, "receipt_target_unverified")):
+            self.refused(self.hook("feat", **{**local, "branch": branch}), code, "command-only")
+        for base, code in ((OTHER, "base_sha_mismatch"), ("main", "base_sha_invalid")):
+            self.refused(self.hook("feat", **local, journey_base_sha=base), code, "command-only")
+        self.refused(self.hook(base_sha="b" * 40, journey_base_sha=OTHER), "mixed_executions", "command-only")
+
+    def test_the_verdict_of_a_hook_outranks_the_exit_of_its_command(self) -> None:
+        gated = {"ok": False, "exit_code": 0, "report_violations": ["error_count 2 exceeds max_error_count 0"]}
+        found = report("command-only", self.hook(row=gated, status="fail"))
+        self.assertEqual((found["protection"], row(found, "command:check")["proposed"]), ("failed", "failed"))
+        self.assertNotIn("max_error_count", json.dumps(found))
+        self.assertFalse({"conflicting_evidence", "unattributed_failure"} & codes(found))
+        self.refused(self.hook(row={"exit_code": 1}), "conflicting_evidence", "command-only")
+
+
+class TestSuiteTotals(Refusing):
+    ROWS = "<testcase classname='Suite' name='A'/><testcase classname='Suite' name='B'/>"
+
+    def test_totals_that_contradict_the_rows_leave_no_pass(self) -> None:
+        for total in ("skipped='2'", "failures='2'", "errors='2'", "disabled='2'", "skipped='1'", "failures='-1'", "errors='two'",
+                      "skipped='9999999999'", "x:failures='1' xmlns:x='u'"):
+            for xml in (f"<testsuite tests='2' {total}>{self.ROWS}</testsuite>",
+                        f"<testsuites tests='2' {total}><testsuite>{self.ROWS}</testsuite></testsuites>"):
+                found = self.refused(put(PROPOSED_XML, xml), "case_totals_conflict")
+                self.assertEqual([c["proposed"] for c in row(found, "unit-tests")["cases"]], ["unknown"] * 2)
+                self.assertEqual(deltas(report(change=put("baseline.attempts.0.jobs.0.junit_xml", xml))), [None] * 4)
+                retried = report(change=both(put(PROPOSED_XML, xml), lambda d: d["proposed"]["attempts"].append(rerun())))
+                self.assertEqual((retried["protection"], retried["history"][1]["first_outcome"]), ("intact", "unknown"))
+                self.assertIn("superseded_result", codes(retried))
+                self.refused(both(retest(junit_xml=xml, outcome="cancelled")), None)
+
+    def test_totals_the_rows_explain_change_nothing(self) -> None:
+        other = "<testcase classname='Suite' name='C'>{}</testcase>"
+        for total, child in (("skipped='0' failures='0' errors='' disabled=' 0 '", ""), ("skipped='1'", "<skipped/>"), ("disabled='1'", "<skipped/>"),
+                             ("failures='1'", "<failure/>"), ("failures='1'", "<error/>"), ("errors='1' failures='1'", "<failure/><error/>"),
+                             ("failures='1'", "<flakyFailure/>"), ("tests='9'", "")):
+            inner = f"<testsuite {total}>{self.ROWS}{other.format(child)}</testsuite>"
+            for xml in (inner, f"<testsuites {total}>{inner}</testsuites>"):
+                self.assertEqual(report(change=put(PROPOSED_XML, xml))["protection"], "intact", xml)
+        short = f"<testsuite failures='1' errors='1'>{self.ROWS}{other.format('<failure/>')}</testsuite>"
+        self.refused(put(PROPOSED_XML, short), "case_totals_conflict")
+        red = report(change=put(PROPOSED_XML, suite(("A", "failed"), ("B", "passed")).replace("<testsuite>", "<testsuite skipped='1'>")))
+        self.assertEqual((red["protection"], [c["proposed"] for c in row(red, "unit-tests")["cases"]]), ("failed", ["failed", "unknown"]))
+
+    def test_a_contradiction_stays_in_its_own_suite(self) -> None:
+        other = "<testsuite skipped='2'><testcase classname='Other' name='C'/></testsuite>"
+        for pair in (f"<testsuite>{self.ROWS}</testsuite>{other}", f"{other}<testsuite>{self.ROWS}</testsuite>"):
+            self.assertEqual(report(change=put(PROPOSED_XML, f"<testsuites skipped='2'>{pair}</testsuites>"))["protection"], "intact")
+            self.refused(put(PROPOSED_XML, f"<testsuites skipped='3'>{pair}</testsuites>"), "case_totals_conflict")
+
+
+class TestAddedWork(Refusing):
+    def head(self, index: int, **fields: Any) -> Callable[[Doc], None]:
+        def change(doc: Doc) -> None:
+            doc["proposed"]["inventory"] = copy.deepcopy(doc["policy"]["obligations"])
+            doc["proposed"]["inventory"][index].update(fields)
+        return change
+
+    def test_a_prior_rule_covers_no_other_work_under_its_id(self) -> None:
+        rule = both(put("policy.rules", [DOCS_RULE]), put("proposed.facts", {"docs": True}))
+        cases = [*DOCS["normal"]["policy"]["obligations"][0]["cases"], {"classname": "Suite", "name": "C"}]
+        for fields in ({"job": "other"}, {"job": "other", "scope": "release"}, {"scope": "release"}, {"trigger": "push"}, {"shard": "1/2"},
+                       {"stage": "late", "cases": cases}):
+            for gone in ([], [lambda d: d["proposed"]["attempts"][0]["jobs"].pop(0)]):
+                found = report(change=both(rule, self.head(0, **fields), *gone))
+                self.assertEqual((row(found, "unit-tests:added")["proposed"], found["protection"]), ("unknown", "insufficient_evidence"), fields)
+        absent = both(rule, lambda d: d["proposed"]["attempts"][0]["jobs"].pop(0))
+        for change in (absent, both(absent, self.head(0, cases=cases))):
+            found = report(change=change)
+            self.assertEqual(({o["proposed"] for o in found["obligations"]}, found["protection"]), ({"not_applicable", "passed"}, "intact"))
+        ghost = put("policy.rules", [{**DOCS_RULE, "obligation": "ghost"}])
+        new = lambda d: d["proposed"]["inventory"].append({**d["policy"]["obligations"][1], "id": "ghost", "job": "ghost"})
+        found = report(change=both(rule, ghost, self.head(0), new))
+        self.assertEqual((row(found, "ghost")["proposed"], found["protection"]), ("unknown", "insufficient_evidence"))
+
+    def test_an_added_row_has_an_id_of_its_own(self) -> None:
+        def failing(first: str) -> Doc:
+            def change(doc: Doc) -> None:
+                lint = doc["policy"]["obligations"][1]
+                doc["policy"]["obligations"] = [lint, {**lint, "id": "static-checks:added", "job": "tests"}]
+                self.head(0, job="extra")(doc)
+                attempt = doc["proposed"]["attempts"][0]
+                second = rerun()
+                second["jobs"].append({**second["jobs"][1], "id": "x-again", "name": "extra"})
+                for job in (*attempt["jobs"], *second["jobs"]):
+                    job.pop("junit_xml", None)
+                attempt.update(outcome=None, jobs=[{**attempt["jobs"][0], "name": first, "outcome": "failed"}])
+                doc["proposed"]["attempts"].append(second)
+            return report(change=change)
+        tests, extra = failing("tests"), failing("extra")
+        self.assertEqual([o["id"] for o in tests["obligations"]], ["static-checks", "static-checks:added2", "static-checks:added"])
+        self.assertEqual([found["attempts"][1]["findings"][0]["obligation"] for found in (tests, extra)],
+                         ["static-checks:added", "static-checks:added2"])
+        self.assertEqual([found["attempts"][1]["jobs"][0]["job"] for found in (tests, extra)],
+                         ["static-checks:added", "static-checks:added2"])
+
+    def test_a_rule_does_not_excuse_a_job_that_reported_cases(self) -> None:
+        def change(xml: str) -> Callable[[Doc], None]:
+            return both(put("policy.rules", [DOCS_RULE]), put("proposed.facts", {"docs": True}), put("baseline.facts", {"docs": True}),
+                        lambda d: d["baseline"]["attempts"][0]["jobs"].pop(0), put(ATTEMPT + "jobs.0.outcome", "skipped"), put(PROPOSED_XML, xml))
+        for xml in (suite(("A", "failed"), ("A", "passed")), suite(("C", "passed")), "<"):
+            self.assertEqual(self.refused(change(xml))["history"][-1]["first_outcome"] in ("failed", "skipped", "unknown"), True)
+        self.assertEqual(self.refused(change(suite(("A", "failed"), ("A", "passed"))))["history"][-1]["failed"], 1)
+        self.assertEqual(report(change=change("<testsuite/>"))["protection"], "intact")
+
+
+class TestRounds(Refusing):
+    """Totals and times that belong to one round, one allocation or one missing attempt."""
+
+    def test_a_missing_beginning_is_not_a_clean_first_attempt(self) -> None:
+        def history(*kept: int, **fields: Any) -> list[Any]:
+            def change(doc: Doc) -> None:
+                doc["proposed"]["attempts"] = [{**doc["proposed"]["attempts"][i], **fields} for i in kept]
+            found = report("retry", change)["history"][1]
+            return [found[k] for k in ("first_outcome", "final_outcome", "attempts", "retries")]
+        self.assertEqual([history(0, 1, 2), history(2), history(1, 2), history(0, 2)],
+                         [["failed", "passed", 3, 2], ["unknown", "passed", 1, 2], ["unknown", "passed", 2, 2], ["failed", "passed", 2, 2]])
+        self.assertEqual(history(2, attempt=1), ["unknown", "passed", 1, 2])
+        self.assertEqual(history(2, attempt=2, run_attempt=2), ["unknown", "passed", 1, 1])
+        gone = report("retry", lambda d: d["proposed"]["attempts"].pop(1))
+        self.assertEqual([a["retry_delay_ms"] for a in gone["attempts"][1:]], [None, None])
+
+    def test_one_job_has_one_parent_in_every_listing(self) -> None:
+        def cost(*where: int, rename: bool = False) -> list[Any]:
+            def change(doc: Doc) -> None:
+                relist()(doc)
+                for at in where:
+                    doc["proposed"]["attempts"][at]["jobs"][0]["parent"] = "200-lint"
+                if rename:
+                    for job in doc["proposed"]["attempts"][1]["jobs"]:
+                        job["id"] += "-b"
+            found = report(change=change)
+            return [found[view]["runner_ms"]["proposed"] for view in ("recurring", "delivery")]
+        self.assertEqual([cost(0), cost(1), cost(0, 1), cost(0, rename=True), cost()], [[6000, 6000]] * 4 + [[12000, 12000]])
+        clash = both(relist(), put(ATTEMPT + "jobs.0.parent", "200-lint"), put("proposed.attempts.1.jobs.0.parent", "other"))
+        self.assertIsNone(report(change=clash)["delivery"]["runner_ms"]["proposed"])
+        for field, value in (("parent", "200-lint"), ("runner_id", "r")):
+            stale = both(again(**SECOND, completed_ms=6500, base_sha=OTHER), put(f"proposed.attempts.1.jobs.0.{field}", value))
+            self.assertIsNone(report(change=stale)["recurring"]["runner_ms"]["proposed"], field)
+
+    def test_a_copy_without_a_job_id_is_no_further_charge(self) -> None:
+        found = report(change=again(jobs=(1, 0), job={"id": None}))
+        self.assertEqual((found["protection"], deltas(found)), ("intact", [2000, -3000, 2000, -3000]))
+        self.refused(again(jobs=(1, 0), job={"id": None, "outcome": "failed"}), "conflicting_evidence")
+        twin = report(change=lambda d: d["proposed"]["attempts"][0]["jobs"].append({**d["proposed"]["attempts"][0]["jobs"][1], "id": None}))
+        self.assertEqual((twin["delivery"]["runner_ms"]["proposed"], twin["delivery"]["runner_ms"]["partial"]["proposed"]), (None, 12000))
+
+        def two(doc: Doc) -> None:
+            jobs = doc["proposed"]["attempts"][0]["jobs"]
+            jobs.append({**jobs[1], "id": "twin"})
+            again(jobs=(1,), job={"id": None})(doc)
+        self.assertIsNone(report(change=two)["delivery"]["runner_ms"]["proposed"])
+
+    def test_no_result_precedes_the_end_of_its_own_allocation(self) -> None:
+        def feedback(**fields: Any) -> Any:
+            def change(doc: Doc) -> None:
+                attempt = doc["proposed"]["attempts"][0]
+                attempt.update(fields)
+                for job in attempt["jobs"]:
+                    del job["start_ms"], job["end_ms"]
+            return report(change=change)["delivery"]["elapsed_ms"]["proposed"]
+        session: Doc = {"runner_id": "r", "start_ms": 0, "end_ms": 6000}
+        self.assertEqual([feedback(**session, completed_ms=end) for end in (1, 5999, 6000, 6500)], [None, None, 6000, 6500])
+        self.assertIsNone(feedback(**{**session, "start_ms": 1000}, completed_ms=1))
+        self.assertIsNone(feedback(start_ms=9000, end_ms=10000, completed_ms=1))
+        self.assertIsNone(report(change=put(ATTEMPT + "start_ms", 7000))["delivery"]["elapsed_ms"]["proposed"])
+
+    def test_runs_of_one_round_share_its_feedback_and_wait_on_no_retry(self) -> None:
+        def split(start: int) -> Callable[[Doc], None]:
+            def change(doc: Doc) -> None:
+                for name in ("baseline", "proposed"):
+                    first = doc[name]["attempts"][0]
+                    doc[name]["attempts"].append({**copy.deepcopy(first), "run_id": name + "-b", "receipt_id": name + "-b", "jobs": [first["jobs"].pop()]})
+                one, two = doc["proposed"]["attempts"]
+                one["jobs"][0]["end_ms"] = 1000
+                two["triggered_ms"] = two["jobs"][0]["start_ms"] = start
+            return change
+        for start, runner in ((5000, 2000), (0, 7000)):
+            found = report(change=split(start))
+            self.assertEqual(metrics(found, "recurring")[1:6:3], (runner, 6000))
+            self.assertEqual(deltas(found)[1::2], [-3000, -3000])
+            self.assertEqual([a["retry_delay_ms"] for a in found["attempts"]], [None] * 4)
+
+        def retried(doc: Doc) -> None:
+            split(5000)(doc)
+            for index, attempt in enumerate(copy.deepcopy(doc["proposed"]["attempts"])):
+                attempt.update(attempt=2, run_attempt=2, receipt_id=f"r{index}", triggered_ms=7000 + index)
+                attempt["jobs"][0].update(id=f"r{index}", start_ms=7000 + index, end_ms=9000)
+                doc["proposed"]["attempts"].append(attempt)
+        found = report(change=retried)
+        self.assertEqual([a["retry_delay_ms"] for a in found["attempts"] if a["attempt"] == 2], [1000, None])
+
+
 class TestInventoryNames(unittest.TestCase):
+    def test_a_conditional_step_is_an_unresolved_condition(self) -> None:
+        def conditional(*steps: Any, **job: Any) -> bool:
+            doc = {"on": "push", "jobs": {"test": {"steps": list(steps), **job}}}
+            found = inventory.summarize([inventory.github_inventory("ci.yml", doc)])
+            self.assertNotIn("zebra", json.dumps(found))
+            self.assertEqual("condition" in found["inventory"][0], "condition_unresolved" in {g["code"] for g in found["gaps"]})
+            return "condition" in found["inventory"][0]
+        for value in ("github.zebra", "failure()", "${{ always() && github.zebra }}", False, None):
+            self.assertTrue(conditional({"uses": "x"}, {"run": "check", "if": value}), value)
+        for value in ("always()", "${{ always() }}", "${{success()}}", True):
+            self.assertFalse(conditional({"run": "check", "if": value}), value)
+        self.assertFalse(conditional({"run": "check"}, "odd"))
+        self.assertFalse(conditional(steps=None))
+
     def test_free_text_job_and_stage_names_are_never_shown(self) -> None:
         for name in ("run python /home/zebra/x.py", "unit (zebra)", "zebra words", "a/zebra", "zebra@example.org"):
             found = inventory.summarize([inventory.gitlab_inventory({name: {"script": "x", "stage": name}, "lint": {"script": "x", "stage": "build"}}),

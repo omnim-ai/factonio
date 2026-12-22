@@ -14,11 +14,11 @@ from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.validators import full_sha_or_none
 from .economy_parts.accounting import (
-    METRICS, UNAVAILABLE, VIEWS, Cost, Names, compare, included, job_label, label_names, limit_row, measure,
-    public_contributors, public_receipt, public_waits, representative, window,
+    METRICS, UNAVAILABLE, VIEWS, Cost, Names, compare, group_obligations_by_job, included, job_label, label_names,
+    limit_row, measure, public_contributors, public_receipt, public_waits, representative, retry_delays,
 )
 from .economy_parts.evidence import (
-    Attempt, Finding, dimension, dimension_difference, dimension_differences, doubt, excusable, judge, observed,
+    UNPLACED, Attempt, Finding, dimension, dimension_difference, dimension_differences, doubt, excusable, judge, observed,
     read_attempt,
 )
 from .economy_parts.reconcile import coalesce, disordered, refuse_shared
@@ -44,12 +44,15 @@ _TEXT = {
     "case_quarantined": "a required case is quarantined",
     "case_failed_quarantined": "it failed and is also quarantined; the failure stands",
     "case_status_unsupported": "the report gives this case a status that is not understood",
+    "case_totals_conflict": "its suite's own totals say more cases failed or did not run than it lists, so no pass in it counts",
     "case_rerun": "the report records an earlier failure of this case beside its last result, so it is no clean pass",
     "quarantine_unreadable": "a quarantine list has unusable entries, so a listed case may read as a pass",
     "superseded_result": "an earlier attempt reported success although this did not pass; that first result stays on record",
     "conflicting_evidence": "records of the same work disagree",
     "ambiguous_evidence": "more than one job answers this check",
     "unbound_failure": "a failure was reported that is not bound to this head and context",
+    "unbound_result": "a result that is no pass was reported, although its place or context is not settled",
+    "attempt_unresolved": "it has no usable attempt number",
     "excluded_without_rule": "it was reported as not applicable without a verified prior rule",
     "exclusion_unverified": "an exclusion rule does not match the policy version, comparison base or recorded facts",
     "result_not_reported": "a record exists without a usable result",
@@ -193,7 +196,8 @@ def _envelope(document: Any) -> tuple[Mapping[str, Any], dict[str, str], dict[st
     sides = {"proposed": _check_side(doc.get("proposed"), "proposed")}
     if doc.get("baseline") is not None:
         sides["baseline"] = _check_side(doc["baseline"], "baseline")
-    return doc, {"repository": str(repository), "change": str(change)}, sides
+    named = {} if str(change).isdigit() else {"branch": str(change)}
+    return doc, {"repository": str(repository), "change": str(change), **named}, sides
 
 
 def _inventory_change(prior: Obligation, head: Optional[Obligation]) -> str:
@@ -282,10 +286,8 @@ def _overlap(one: Obligation, two: Obligation) -> bool:
 
 def _ambiguous(obligations: Sequence[Obligation]) -> frozenset[str]:
     """Obligations another one overlaps: one execution cannot discharge two of them."""
-    alike: dict[str, list[Obligation]] = {}
-    for ob in obligations:
-        alike.setdefault(canonical([ob.scope, ob.identity[1:]]), []).append(ob)
-    return frozenset(ob.raw_id for group in alike.values() for ob in group if any(_overlap(ob, other) for other in group))
+    groups = group_obligations_by_job(obligations).values()
+    return frozenset(ob.raw_id for group in groups for ob in group if any(_overlap(ob, other) for other in group))
 
 
 def _judge_side(policy: _Policy, side: Mapping[str, Any], attempts: Sequence[Attempt], base: Optional[str],
@@ -296,12 +298,12 @@ def _judge_side(policy: _Policy, side: Mapping[str, Any], attempts: Sequence[Att
     usable = [a for a in attempts if version_ok]
     found = {}
     for ob in policy.obligations:
-        finding = judge(ob, usable, held.get(ob.origin))
+        finding = judge(ob, usable, None if ob.ruled_by is None else held.get(ob.ruled_by))
         if ob.raw_id in repeated and finding.status == "passed":
-            finding = Finding("unknown", "obligation_repeated", finding.attempt)
+            finding = Finding("unknown", "obligation_repeated", finding.attempt, ran=finding.ran)
         elif finding.reason == "no_evidence" and not version_ok:
             finding = finding._replace(reason="policy_version_mismatch")
-        elif finding.reason == "no_evidence" and ob.origin in unverified:
+        elif finding.reason == "no_evidence" and ob.ruled_by in unverified:
             finding = finding._replace(reason="exclusion_unverified")
         found[ob.raw_id] = finding
     return found
@@ -323,10 +325,11 @@ def _read_sides(raw: Mapping[str, Mapping[str, Any]], subject: Mapping[str, str]
 
 
 def _latest(attempts: Sequence[Attempt]) -> list[Attempt]:
-    """The last attempt number of each scope that completed any work: its result governs what the scope shows."""
+    """The last attempt number of each scope that completed any work of its own, and any later one that only lists work
+    again: their results govern what the scope shows."""
     current = [a for a in attempts if a.credited and (a.ran or a.status not in ("cancelled", "not_run"))]
-    last = {a.scope: a.number for a in current}
-    return [a for a in current if last[a.scope] == a.number]
+    last = {a.scope: a.place for a in current if not a.relisted}
+    return [a for a in current if a.place >= last.get(a.scope, 0)]
 
 
 def _doubts(side: _Side, relied_on: Iterable[Finding]) -> list[str]:
@@ -415,16 +418,20 @@ def _local_attempts(side: _Side) -> list[Attempt]:
     return [a for a in side.attempts if "other_change" not in a.reasons]
 
 
-def _attempts_missing(side: _Side) -> bool:
-    """A numbering hole (attempt 2 without 1, per scope or per run) shows work this evidence leaves out."""
+def _numbering(attempts: Iterable[Attempt]) -> dict[str, set[int]]:
+    """The attempt numbers seen per scope and per run. A hole (2 without 1) shows work this evidence leaves out."""
     series: dict[str, set[int]] = {}
-    for attempt in _local_attempts(side):
+    for attempt in attempts:
         if attempt.number is not None and attempt.scope is not None:
             series.setdefault(f"scope:{attempt.scope}", set()).add(attempt.number)
         run = attempt.execution.run
         if run is not None:
             series.setdefault(f"run:{run[0]}", set()).add(run[1])
-    return any(len(numbers) != max(numbers) for numbers in series.values())
+    return series
+
+
+def _attempts_missing(side: _Side) -> bool:
+    return any(len(numbers) != max(numbers) for numbers in _numbering(_local_attempts(side)).values())
 
 
 def _delivery(side: _Side, names: Names) -> Cost:
@@ -498,17 +505,26 @@ def _obligation_gaps(ob: Obligation, name: str, finding: Finding) -> Iterable[di
         yield _gap("command_precision", name, obligation=ob.label)
 
 
-def _adverse(policy: _Policy, name: str, side: _Side, attempt: Attempt) -> list[tuple[Obligation, Finding]]:
-    """The owed checks this one attempt answered without a pass, whatever its own outcome, a later rerun or a later
-    exclusion says; an exclusion covers only work this attempt left out."""
-    rows = []
+def _answered(policy: _Policy, name: str, attempt: Attempt) -> Iterable[tuple[Obligation, Finding]]:
+    """The owed checks this one attempt answered, credit aside."""
     for ob in policy.obligations:
         due = ob.owed and ob.problem is None and ob.scope in attempt.claimed and (ob.change is None or name == "proposed")
         found = observed(ob, attempt) if due else None
-        excused = found is not None and side.findings[ob.raw_id].status == "not_applicable" and excusable(found)
-        if found is not None and found.status != "passed" and not excused:
-            rows.append((ob, found))
-    return rows
+        if found is not None:
+            yield ob, found
+
+
+def _adverse(policy: _Policy, name: str, side: _Side, attempt: Attempt) -> list[tuple[Obligation, Finding]]:
+    """The owed checks this one attempt answered without a pass, whatever its own outcome, a later rerun or a later
+    exclusion says; an exclusion covers only work this attempt left out."""
+    return [(ob, found) for ob, found in _answered(policy, name, attempt) if found.status != "passed"
+            and not (side.findings[ob.raw_id].status == "not_applicable" and excusable(found))]
+
+
+def _outlived(policy: _Policy, name: str, side: _Side, attempt: Attempt) -> list[str]:
+    """How the checks stand whose older work this attempt only lists again, although newer work had answered them."""
+    standing = ((found, side.findings[ob.raw_id]) for ob, found in _answered(policy, name, attempt))
+    return [now.status for found, now in standing if found.ran < now.ran <= attempt.place and now.status not in _SETTLED]
 
 
 def _notes(attempt: Attempt) -> list[str]:
@@ -525,7 +541,7 @@ def _attempt_gaps(policy: _Policy, name: str, side: _Side) -> Iterable[dict[str,
     for attempt in side.attempts:
         yield from (_gap(code, name, attempt=attempt.number, scope=attempt.scope) for code in _notes(attempt))
         for ob, _ in _adverse(policy, name, side, attempt) if attempt.status == "passed" else []:
-            if (side.findings[ob.raw_id].attempt or 0) > (attempt.number or 0):
+            if side.findings[ob.raw_id].ran > attempt.place:
                 yield _gap("superseded_result", name, obligation=ob.label, attempt=attempt.number)
     yield from (_gap("attempt_unreadable", name) for _ in range(min(side.unreadable, 1)))
     if _attempts_missing(side):
@@ -561,22 +577,16 @@ def _public_finding(ob: Obligation, finding: Finding) -> dict[str, Any]:
 def _attempt_rows(policy: _Policy, name: str, side: _Side, names: Names) -> list[dict[str, Any]]:
     """Every distinct attempt in order, uncredited ones included with the reason."""
     rows: list[dict[str, Any]] = []
-    ended: dict[Optional[str], tuple[float, bool]] = {}
+    delays = retry_delays(side.attempts)
     for position, attempt in enumerate(side.attempts, 1):
-        cost, span = measure([attempt], names, whole=True), window(attempt)
-        before = ended.get(attempt.scope)
-        delay = None
-        if span is not None and before is not None and span.utc == before[1] and span.start >= before[0]:
-            delay = span.start - before[0]
-        if span is not None:
-            ended[attempt.scope] = (span.end, span.utc)
+        cost = measure([attempt], names, whole=True)
         rows.append({
             "side": name, "attempt": attempt.number, "scope": attempt.scope,
             "receipt": public_receipt(attempt, position), "outcome": attempt.status,
             "cancel_reason": attempt.cancel_reason or ("unstated" if attempt.status == "cancelled" else None),
             "credited": attempt.credited, "history_only": attempt.history, "reasons": list(attempt.reasons),
             "references": attempt.references, "runner_ms": shown_ms(cost.runner), "elapsed_ms": shown_ms(cost.elapsed),
-            "retry_delay_ms": shown_ms(delay),
+            "retry_delay_ms": shown_ms(delays.get(position - 1)),
             "findings": [_public_finding(ob, found) for ob, found in _adverse(policy, name, side, attempt)],
             "jobs": [{"job": job_label(attempt, job, names), "shard": public_shard(job.identity[2]),
                       "outcome": job.status, "child": job.parent is not None,
@@ -585,24 +595,38 @@ def _attempt_rows(policy: _Policy, name: str, side: _Side, names: Names) -> list
     return rows
 
 
+def _rounds(policy: _Policy, name: str, side: _Side, mine: Sequence[Attempt]) -> dict[int, tuple[list[str], list[str]]]:
+    """What came first and what came last in each round of one scope."""
+    rounds: dict[int, tuple[list[str], list[str]]] = {}
+    for a in mine:
+        adverse = [found for _, found in _adverse(policy, name, side, a)]
+        early, late = rounds.setdefault(a.place, ([], []))
+        late += [a.status, *(found.status for found in adverse), *_outlived(policy, name, side, a)]
+        early += [a.status, *("failed" if found.earlier_failure else found.status for found in adverse)]
+    return rounds
+
+
 def _history(policy: _Policy, name: str, side: _Side) -> list[dict[str, Any]]:
     """First outcome and reruns per scope: neither recovery, nor a green parent, nor a retry inside a report rewrites
-    them. A round is a failure when anything in it first failed."""
+    them. A round is a failure when anything in it first failed. ``attempts`` counts what was supplied; ``retries`` also
+    counts what the numbering shows is missing, and a missing beginning leaves the first outcome unknown."""
     rows = []
     for scope in SCOPES:
-        rounds: dict[int, tuple[list[str], list[str]]] = {}  # what came first and what came last
         mine = [a for a in _local_attempts(side) if a.scope == scope]
-        for a in (a for a in mine if a.number is not None):
-            adverse = [found for _, found in _adverse(policy, name, side, a)]
-            early, late = rounds.setdefault(a.number or 0, ([], []))
-            late += [a.status, *(found.status for found in adverse)]
-            early += [a.status, *("failed" if found.earlier_failure else found.status for found in adverse)]
-        if rounds:
-            begun, ended = ([min(rounds[number][at], key=_WORST.index) for number in sorted(rounds)] for at in (0, 1))
-            first, final = ("unknown", "unknown") if disordered(mine) else (begun[0], ended[-1])
-            rows.append({"side": name, "scope": scope, "first_outcome": first, "final_outcome": final,
-                         "attempts": len(begun), "retries": len(begun) - 1, "failed": begun.count("failed"),
-                         "cancelled": begun.count("cancelled")})
+        rounds = _rounds(policy, name, side, mine)
+        if not rounds:
+            continue
+        begun, ended = ([min(rounds[place][at], key=_WORST.index) for place in sorted(rounds)] for at in (0, 1))
+        numbering = _numbering(mine)
+        lost = {key: max(numbers) - len(numbers) for key, numbers in numbering.items()}
+        missing = max(lost.pop(f"scope:{scope}", 0), sum(lost.values()))
+        cut = any(1 not in numbers for key, numbers in numbering.items() if key.startswith("run:"))
+        first = "unknown" if min(rounds) > 1 or cut and begun[0] != "failed" else begun[0]
+        unordered = disordered(mine) or UNPLACED in rounds
+        rows.append({"side": name, "scope": scope, "first_outcome": "unknown" if unordered else first,
+                     "final_outcome": "unknown" if unordered else ended[-1],
+                     "attempts": len(begun), "retries": len(begun) - 1 + missing, "failed": begun.count("failed"),
+                     "cancelled": begun.count("cancelled")})
     return rows
 
 

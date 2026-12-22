@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
-from .evidence import Attempt, attempt_order, judge, matches
+from .evidence import UNPLACED, Attempt, attempt_order, judge, matches
 from .records import WAIT_KEYS, Instant, Interval, Job, Obligation, canonical, milliseconds, public_name, shown_ms
 
 Names = Mapping[str, Sequence[Obligation]]  # the readable obligations of each (scope, job, shard, target)
@@ -48,18 +48,23 @@ class _Charge(NamedTuple):
     attempt: Attempt
 
 
-def label_names(obligations: Iterable[Obligation]) -> Names:
+def group_obligations_by_job(obligations: Iterable[Obligation]) -> Names:
+    """``obligations`` by the scope, job, shard and target they name."""
     found: dict[str, list[Obligation]] = {}
     for ob in obligations:
-        if ob.problem is None:
-            found.setdefault(canonical([ob.scope, ob.identity[1:]]), []).append(ob)
+        found.setdefault(canonical([ob.scope, ob.identity[1:]]), []).append(ob)
     return found
+
+
+def label_names(obligations: Iterable[Obligation]) -> Names:
+    return group_obligations_by_job(ob for ob in obligations if ob.problem is None)
 
 
 def job_label(attempt: Attempt, job: Job, names: Names) -> str:
     """The public obligation(s) a job answers, else its opaque position: raw job names never reach a report."""
-    known = {ob.label for ob in names.get(canonical([attempt.scope, job.identity[1:]]), ())
-             if matches(ob.identity, job.identity) and (not attempt.trigger or ob.trigger in (None, attempt.trigger))}
+    scopes = {attempt.scope} if attempt.scope in job.scopes else job.scopes
+    known = {ob.label for scope in scopes for name in job.names for ob in names.get(canonical([scope, name[1:]]), ())
+             if matches(ob.identity, name) and (not attempt.trigger or ob.trigger in (None, attempt.trigger))}
     return "+".join(sorted(known)) or f"job#{attempt.jobs.index(job) + 1}"
 
 
@@ -150,17 +155,18 @@ class _Window(NamedTuple):
 
 
 def _final(attempt: Attempt) -> tuple[Optional[float], Optional[bool]]:
-    """The attempt's final result: its own completion, else its last job end when every job that ran has one."""
-    ends = [(job.end.ms, job.end.utc) for job in attempt.jobs if job.end.ms is not None]
+    """The attempt's final result: its own completion, else its last job end when every job that ran has one. Nothing
+    it measured, its own allocation included, may be later."""
+    ends = [job.end for job in attempt.jobs if job.end.ms is not None]
     known = not attempt.partial and all(job.end.ms is not None or (job.status in _FREE and not job.end.bad)
                                         for job in attempt.jobs)
-    if attempt.completed.ms is not None:
-        known_times = (p for job in attempt.jobs for p in (job.start, job.end) if p.ms is not None)
-        late = any(p.utc != attempt.completed.utc or (p.ms or 0) > attempt.completed.ms for p in known_times)
-        return (None, None) if late else (attempt.completed.ms, attempt.completed.utc)
-    if attempt.completed.bad or not ends or not known or len({utc for _, utc in ends}) > 1:
+    stated = attempt.completed.ms is not None
+    if attempt.completed.bad or not (stated or ends and known):
         return None, None
-    return max(ends)
+    final = attempt.completed if stated else max(ends)
+    points = (attempt.start, attempt.end, *(p for job in attempt.jobs for p in (job.start, job.end)))
+    late = any(p.utc != final.utc or p.ms > (final.ms or 0) for p in points if p.ms is not None)
+    return (None, None) if late else (final.ms, final.utc)
 
 
 def _before(start: Instant, end: Instant, trigger: Instant) -> bool:
@@ -200,10 +206,33 @@ def _covered(windows: Sequence[_Window]) -> float:
     return total
 
 
+def _joined(windows: Sequence[Optional[_Window]]) -> Optional[_Window]:
+    """From the first trigger to the last result of ``windows``; ``None`` unless all are known on one timeline."""
+    known = [w for w in windows if w is not None]
+    if not known or len(known) != len(windows) or len({w.utc for w in known}) > 1:
+        return None
+    return _Window(min(w.start for w in known), max(w.end for w in known), known[0].utc)
+
+
+def retry_delays(attempts: Sequence[Attempt]) -> dict[int, float]:
+    """By position in ``attempts``: how long after the end of the round before it a round of the same scope was first
+    triggered. Runs of one round wait on no retry, and a missing round leaves the delay unknown."""
+    rounds: dict[tuple[Optional[str], int], list[tuple[int, Optional[_Window]]]] = {}
+    for position, attempt in enumerate(attempts):
+        if attempt.scope is not None and attempt.place != UNPLACED and "other_change" not in attempt.reasons:
+            rounds.setdefault((attempt.scope, attempt.place), []).append((position, window(attempt)))
+    delays = {}
+    for (scope, place), rows in rounds.items():
+        now, before = (_joined([span for _, span in found]) for found in (rows, rounds.get((scope, place - 1), [])))
+        if now is not None and before is not None and now.utc == before.utc and now.start >= before.end:
+            delays.update({at: now.start - before.end for at, span in rows if span is not None and span.start == now.start})
+    return delays
+
+
 def _elapsed(attempts: Sequence[Attempt], whole: bool) -> tuple[Optional[float], Optional[str]]:
-    """Feedback time: trigger to final result over ``whole`` deliveries (delays between attempts included), else the
-    time some run of the representative plan was pending (nothing between its scopes is suite time). A run that only
-    lists part of the plan again was never triggered for the whole of it."""
+    """Feedback time: trigger to final result over ``whole`` deliveries (delays between attempts included), else over the
+    representative round of each scope (nothing between scopes is suite time). A run that only lists part of the plan
+    again was never triggered for the whole of it."""
     if not whole and any(job.earlier and job.status not in _FREE for a in attempts for job in a.jobs):
         return None, "partial_rerun"
     found = [window(a) for a in attempts]
@@ -212,7 +241,10 @@ def _elapsed(attempts: Sequence[Attempt], whole: bool) -> tuple[Optional[float],
         return None, "feedback_unknown"
     if len({w.utc for w in known}) > 1:
         return None, "mixed_timelines"
-    return (max(w.end for w in known) - min(w.start for w in known) if whole else _covered(known)), None
+    rounds: dict[Optional[str], list[_Window]] = {}
+    for attempt, span in zip(attempts, known, strict=True):
+        rounds.setdefault(None if whole else attempt.scope, []).append(span)
+    return _covered([joined for joined in map(_joined, rounds.values()) if joined is not None]), None
 
 
 def measure(attempts: Sequence[Attempt], names: Names, *, whole: bool,

@@ -781,15 +781,19 @@ def rerun() -> Doc:
     return second
 
 
-class TestContradictions(unittest.TestCase):
-    """Evidence that contradicts itself or names someone else's work proves nothing and never earns a delta."""
+class Refusing(unittest.TestCase):
+    """The one contract of evidence that must earn nothing, shared with `tests.test_harness_economy_evidence`."""
 
-    def refused(self, change: Callable[[Doc], Any], code: Optional[str], name: str = "normal") -> Doc:
+    def refused(self, change: Callable[[Doc], Any], code: Optional[str] = None, name: str = "normal") -> Doc:
         found = report(name, change)
         self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), code)
         if code is not None:
             self.assertIn(code, codes(found))
         return found
+
+
+class TestContradictions(Refusing):
+    """Evidence that contradicts itself or names someone else's work proves nothing and never earns a delta."""
 
     def test_a_run_answers_only_for_the_trigger_it_records(self) -> None:
         for ob in (0, 1):
@@ -1083,7 +1087,9 @@ class TestCaseHistory(unittest.TestCase):
         for attrs, status in (("status='notrun' result='suppressed' time='0'", "not_run"), ("status='skipped'", "skipped"),
                               ("status='failed'", "failed"), ("result='Error'", "failed"), ("status='odd'", "unknown"),
                               ("status='run' result='completed'", "passed"), ("status=' Passed '", "passed")):
-            xml = f"<testsuite disabled='1'><testcase classname='Suite' name='A' {attrs}/><testcase classname='Suite' name='B'/></testsuite>"
+            disabled = int(status == "not_run")  # totals that contradict the rows are a case of their own
+            xml = (f"<testsuite disabled='{disabled}'><testcase classname='Suite' name='A' {attrs}/>"
+                   "<testcase classname='Suite' name='B'/></testsuite>")
             for side in ("baseline", "proposed"):
                 found = report(change=put(f"{side}.attempts.0.jobs.0.junit_xml", xml))
                 self.assertEqual(row(found, "unit-tests")["cases"][0][side], status, attrs)

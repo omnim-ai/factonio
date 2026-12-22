@@ -7,6 +7,7 @@ guess, and no raw name, message or document reaches a report except through `pub
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import re
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, TypeVar
@@ -50,6 +51,8 @@ MAX_NAME = 120
 INVALID = "\0"
 # A case that passed only after a failure recorded inside the same report.
 FLAKY = "flaky"
+# A case listed as clean in a suite whose own totals say more cases failed or did not run than it lists.
+CONTRADICTED = "contradicted"
 _SHARD_RE = re.compile(r"[0-9]{1,4}/[0-9]{1,4}")
 _PRIVATE_WORD_RE = re.compile(r"scenario|fixture|secret|passw|credential", re.IGNORECASE)
 
@@ -202,8 +205,10 @@ Identity = tuple[Optional[str], ...]
 @dataclasses.dataclass(frozen=True)
 class Job:
     """One observed job. ``allocated`` is False when the runner, parent or id it names is unusable or disputed.
-    ``detail`` explains its time and never adds to it; ``None`` there marks one that is not shown. ``earlier`` are
-    the run attempts that already listed this job, so this one did not run it; ``unbound`` when any of them proves nothing."""
+    ``detail`` explains its time and never adds to it; ``None`` there marks one that is not shown. ``names`` holds every
+    identity its records state, ``scopes`` every scope they were made for. ``earlier`` are the attempts (by ``order``)
+    that already listed this job, so this one did not run it: ``origin`` is the round that did, and ``unbound`` says that
+    one of them proves nothing."""
 
     identity: Identity
     uid: Optional[str]
@@ -218,8 +223,11 @@ class Job:
     quarantined: frozenset[CaseKey]
     case_reason: Optional[str]
     detail: Mapping[str, Optional[float]]
+    names: frozenset[Identity]
+    scopes: frozenset[str]
     notes: tuple[str, ...] = ()
-    earlier: tuple[int, ...] = ()
+    earlier: tuple[str, ...] = ()
+    origin: Optional[int] = None
     unbound: bool = False
     marks: frozenset[str] = frozenset()  # every id this physical job is listed under
 
@@ -262,7 +270,7 @@ def _read_cases(raw: Mapping[str, Any]) -> tuple[Optional[CaseResults], Optional
     for classname, name, outcome in rows:
         if name is not None:
             key = (classname or "", name)
-            found[key] = (*found.get(key, ()), FLAKY if outcome == FLAKY else _word_status(outcome))
+            found[key] = (*found.get(key, ()), outcome if outcome in (FLAKY, CONTRADICTED) else _word_status(outcome))
     return found, None
 
 
@@ -293,8 +301,8 @@ def _detail(raw: Mapping[str, Any], start: Instant) -> dict[str, Optional[float]
     return found
 
 
-def read_job(raw: Mapping[str, Any]) -> Job:
-    """One job record as stated: `reconcile` settles it with every other record of the same job."""
+def read_job(raw: Mapping[str, Any], scope: Optional[str]) -> Job:
+    """One job record as stated, made for ``scope``: `reconcile` settles it with every other record of the same job."""
     status, reason = status_of(raw)
     start, end = ends_of(raw)
     cases, case_reason = _read_cases(raw)
@@ -305,6 +313,7 @@ def read_job(raw: Mapping[str, Any]) -> Job:
     checks = ((unreadable, "quarantine_unreadable"), (None in detail.values(), "detail_unreadable"))
     return Job(identity, usable(uid), usable(parent), usable(runner), status, reason, start, end,
                INVALID not in (uid, parent, runner), cases, quarantined, case_reason, detail,
+               frozenset([identity]), frozenset([] if scope is None else [scope]),
                tuple(note for found, note in checks if found))
 
 
@@ -315,12 +324,17 @@ _HOOK_FACTS = (*_OUTCOME_READERS, "head_sha", "base_sha", "policy_version", "run
 
 
 def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The raw jobs of a Mechanical Verification receipt: hook wall times explain, they never measure a runner."""
+    """The raw jobs of a Mechanical Verification receipt: hook wall times explain, they never measure a runner. ``ok`` is
+    the verdict of the whole hook (its report gate and reruns too), so a clean exit of its command does not dispute it."""
     def rows(key: str) -> list[Any]:
         value = receipt.get(key)
         return value if isinstance(value, list) else []
 
-    jobs = [{"name": r.get("name"), **{k: r[k] for k in _HOOK_FACTS if k in r}}
+    def stated(row: Mapping[str, Any]) -> dict[str, Any]:
+        gated = row.get("ok") is False and _exit_status(row.get("exit_code")) == "passed"
+        return {k: row[k] for k in _HOOK_FACTS if k in row and not (gated and k == "exit_code")}
+
+    jobs = [{"name": r.get("name"), **stated(r)}
             for r in (*rows("hook_results"), *rows("optional_hook_results")) if isinstance(r, Mapping)]
     jobs += [{"name": name, "outcome": "not_run"} for name in rows("not_run_hooks")]
     seen = {canonical(job["name"]) for job in jobs}
@@ -337,7 +351,8 @@ class Case:
 @dataclasses.dataclass(frozen=True)
 class Obligation:
     """One owed or optional check. ``origin`` is the declared id: what a head newly asks under a prior id is a row of
-    its own with that same origin."""
+    its own with that same origin. ``ruled_by`` is the prior id whose exclusion rules cover it: none for work that the
+    prior inventory did not hold."""
 
     raw_id: str
     origin: str
@@ -352,6 +367,7 @@ class Obligation:
     cases: tuple[Case, ...]
     problem: Optional[str]
     conditional: bool
+    ruled_by: Optional[str]
     change: Optional[str] = None
 
     @property
@@ -405,7 +421,8 @@ def read_obligation(raw: Mapping[str, Any], label: str, change: Optional[str] = 
     return Obligation(raw["id"], raw["id"], label, _member(raw.get("source"), SOURCES), trigger,
                       read_scope(stage) or text_or_none(stage), scope,
                       required if isinstance(required, bool) else None, level, identity, cases or (),
-                      _problem(scope, trigger, identity, level, cases), raw.get("condition") == "unresolved", change)
+                      _problem(scope, trigger, identity, level, cases), raw.get("condition") == "unresolved",
+                      raw["id"] if change is None else None, change)
 
 
 def usable_rows(rows: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
@@ -416,9 +433,10 @@ def usable_rows(rows: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
     return found
 
 
-def _newly_owed(prior: Obligation, head: Obligation) -> Optional[Obligation]:
+def _newly_owed(prior: Obligation, head: Obligation, label: str) -> Optional[Obligation]:
     """What the head asks for under a prior id beyond the prior row: its new cases, or all of it when it names other
-    work or cannot be read. ``None`` when nothing is added; what it drops stays owed by the prior row."""
+    work or cannot be read. ``None`` when nothing is added; what it drops stays owed by the prior row. Prior rules cover
+    it only as part of the very job, stage and trigger they were made for."""
     def work(ob: Obligation) -> tuple[Any, ...]:
         return ob.scope, ob.trigger, ob.identity, ob.owed, ob.problem
 
@@ -426,17 +444,29 @@ def _newly_owed(prior: Obligation, head: Obligation) -> Optional[Obligation]:
     cases = tuple(case for case in head.cases if case.key not in known) if work(prior) == work(head) else head.cases
     if not head.owed or (work(prior) == work(head) and not cases):
         return None
-    return dataclasses.replace(head, raw_id=f"{prior.raw_id}\0added", label=f"{prior.label}:added", cases=cases,
-                               change="added")
+    same_place = (prior.scope, prior.stage, prior.trigger, prior.identity) == (head.scope, head.stage, head.trigger, head.identity)
+    return dataclasses.replace(head, raw_id=f"{prior.raw_id}\0added", label=label, cases=cases, change="added",
+                               ruled_by=prior.raw_id if same_place else None)
+
+
+def _added_label(label: str, taken: set[str]) -> str:
+    """A public id for an added row that no declared id and no other added row has."""
+    names = (f"{label}:added{suffix}" for suffix in itertools.chain([""], itertools.count(2)))
+    return next(name for name in names if name not in taken)
 
 
 def read_obligations(prior: Mapping[str, Mapping[str, Any]],
                      head: Mapping[str, Mapping[str, Any]]) -> list[Obligation]:
     """Every prior obligation plus what only ``head`` asks for (``added``), in id order."""
     merged, out = {**head, **prior}, []
+    taken = set(merged)
     for index, key in enumerate(sorted(merged), 1):
         label = public_name(key) or f"obligation#{index}"
         out.append(read_obligation(merged[key], label, None if key in prior else "added"))
-        added = _newly_owed(out[-1], read_obligation(head[key], label)) if key in prior and key in head else None
-        out += [] if added is None else [added]
+        if key not in prior or key not in head:
+            continue
+        added = _newly_owed(out[-1], read_obligation(head[key], label), _added_label(label, taken))
+        if added is not None:
+            taken.add(added.label)
+            out.append(added)
     return out
