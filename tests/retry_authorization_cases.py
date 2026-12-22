@@ -26,7 +26,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification import recurrence as rec  # noqa: E402
 from tests import test_retry_limit as trl  # noqa: E402
 from tests.retry_repeat_evidence_cases import (  # noqa: E402
-    GHE, GOVERNING, LANES, MODES, VIAS, _effects, _metadata, _owner_step, _record_sql, _restore, _summary, _update, _via,
+    GHE, GOVERNING, LANES, MODES, _effects, _metadata, _owner_step, _record_sql, _restore, _summary, _update, _via,
 )
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _tools  # noqa: E402
@@ -107,12 +107,9 @@ class _Case(unittest.TestCase):
                          (builds, decisions, assessments), out)
         return out
 
-
-class TestEarlyAssessmentExactGrant(_Case):
-    """An answer grants exactly the run and result it approved, once, and only while that proof can be read."""
-
-    def test_early_assessment_governing_damage_after_the_answer_spends_nothing_until_restored(self):
-        for lane, second, prs, damaged in itertools.product(LANES, VIAS, MODES, GOVERNING):
+    def governing_damage_after_the_answer(self, second: Any) -> None:
+        """Each governing run damaged between the answer and its Build, then restored; ``second``: the link type."""
+        for lane, prs, damaged in itertools.product(LANES, MODES, GOVERNING):
             facts = {"lane": lane, "via": _via(second), "local": prs[0] is None, "damaged": damaged}
             with self.subTest(**facts), isolated_hermes_home() as home:
                 _register(home, max_retries=9)
@@ -123,6 +120,13 @@ class TestEarlyAssessmentExactGrant(_Case):
                     self.step(builds=0, decisions=1, phase="answered_damaged", **facts)
                     self.assertEqual(_owner_step()[2], [])
                 self.step(builds=1, decisions=1, ok=True, phase="answered_restored", **facts)
+
+
+class TestEarlyAssessmentExactGrant(_Case):
+    """An answer grants exactly the run and result it approved, once, and only while that proof can be read."""
+
+    def test_early_assessment_governing_damage_after_the_answer_spends_nothing_until_restored(self):
+        self.governing_damage_after_the_answer(REOPENED)
 
     def test_early_assessment_a_spent_repair_is_never_refunded_by_a_damaged_result(self):
         for lane, (name, edit) in itertools.product(LANES, RESULT_DAMAGE.items()):

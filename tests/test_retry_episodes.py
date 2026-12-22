@@ -1,6 +1,7 @@
 """`early_assessment` regressions of an episode whose identity, scope, classification, creation proof, counts, target or
 allowance is damaged, foreign or replaced (Unit 4, `d_3f5cfb4575f2`), over persisted boards through the public interfaces
-only. `tests.test_verify_reports` loads them beside `tests.retry_transition_cases`; names of restricted files are synthetic.
+only. Names of restricted files are synthetic. A module of its own, so the suite runs it beside `tests.test_verify_reports`;
+that module's ``-k early_assessment`` filter (Unit 4's public command) loads these cases too.
 
 The module runs unchanged on the failed candidate ``78dc56f3`` as the red control: it uses only fixtures and interfaces
 that revision ships.
@@ -241,6 +242,9 @@ class TestEarlyAssessmentDurableEpisode(_Transitions):
 
 class TestEarlyAssessmentServedRepair(_Transitions):
     """The owner approves the repair that was served, for the Build that was assessed, in this Repository."""
+
+    def test_early_assessment_governing_damage_after_the_answer_to_a_linked_sibling_spends_nothing_until_restored(self):
+        self.governing_damage_after_the_answer(trl.LINKED)
 
     def test_early_assessment_a_result_changed_after_it_was_served_is_not_what_the_owner_confirmed(self):
         from tests.test_v2_retry_limit import _Api

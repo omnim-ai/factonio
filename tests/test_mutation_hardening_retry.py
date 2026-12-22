@@ -335,6 +335,13 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
         self.assertEqual(rec._moved_build([{"card_id": "t_b1", "run_id": "10"}],
                                           rec._Rounds(*repeat_round(REOPENED), "u1", SCOPE)), "")  # a later Build is the newest
 
+    def test_a_recommendation_recorded_as_the_why_withholds_a_restricted_name(self):
+        def why(hidden: Any, *, dashboard: bool = True, typed: Optional[str] = None) -> Optional[str]:
+            return ra.decision_why(None, "complete_fix", typed, {"recommendation": " fix X_NAME.md "}, "t_as", dashboard, hidden)
+        self.assertEqual([why(()), why(["OTHER.md"]), why(["x_name.md"]), why(None)],
+                         ["fix X_NAME.md", "fix X_NAME.md", ra.WITHHELD_BARRIER, ra.WITHHELD_BARRIER])
+        self.assertEqual(why(None, dashboard=False, typed="my own words"), "my own words")
+
     def test_a_grant_waits_for_an_unfinished_verify_card_without_being_spent(self):
         tasks, runs = repeat_round(REOPENED)
         late = {**card("t_v3", "code", 6, status="running"), "parents": ("t_b2",)}
