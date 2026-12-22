@@ -1077,6 +1077,30 @@ class HttpTests(_Home):
             with self.subTest(path, always=True), moving(99):
                 self.assertStatus(self.get(path), 503, "store_unavailable")
 
+    def test_snapshot_consistency_http_item_detail_rechecks_after_its_last_part_is_built(self) -> None:
+        item, rid, real = self.get("/v2/inbox").json()["items"][0]["id"], self.rids[0], dr.read_request
+
+        def moving(times: int) -> Any:
+            left = [times]
+
+            def read(*args: Any) -> Any:
+                out = real(*args)
+                if left[0]:  # history moves once both the item and the full request were read
+                    left[0] -= 1
+                    held = self.live()[item]
+                    dr.propose(held.slot, {**held.facts, "why": f"Changed {len(ledger_rows(self.home))}."}, held.proposal)
+                return out
+
+            return mock.patch.object(dr, "read_request", side_effect=read)
+
+        with moving(1):
+            res = self.get(f"/v2/inbox/{item}")
+        self.assertStatus(res, 200)
+        now = self.get(f"/v2/decision-requests/{rid}").json()["request"]["version"]
+        self.assertEqual((res.json()["item"]["request"]["version"], res.json()["request"]["version"]), (now, now))
+        with moving(99):
+            self.assertStatus(self.get(f"/v2/inbox/{item}"), 503, "store_unavailable")
+
     def test_snapshot_consistency_http_a_governing_record_that_moves_is_reread_or_unavailable(self) -> None:
         marks = iter(range(10 ** 6))
         with mock.patch.object(records, "read_mark", side_effect=lambda: records.Mark(("k", next(marks)), 0, (), ())):
@@ -1355,6 +1379,25 @@ class GenerationTests(_RealStores):
             sources.harness_link(home, "ws-h2")  # one more link to a grant that already waits
             sources.trigger()
             self.assertEqual((self.rows(home), self.one("harness_grant").quiet), (rows, True))
+
+    def test_lifecycle_generation_a_retired_round_that_returns_unchanged_needs_a_fresh_review(self) -> None:
+        with sources.ti._home() as home:
+            sources.rejection(home)
+            sources.trigger()
+            first = self.one("countersign")
+            shown = self.shown(first.id)
+            sources.newer_build(home)
+            sources.trigger()
+            self.assertEqual(self.states(), [])
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+                conn.execute("DELETE FROM tasks WHERE id = 't_retry'")  # the Retry never ran: the same round waits again
+            memo.clear()
+            self.assertEqual(self.refused(first.id, shown, "defer", "late-key-0001"), "stale_snapshot")
+            sources.trigger()
+            again = self.one("countersign")
+            self.assertEqual((again.id, again.revision, again.status), (first.id, 2, "pending"))
+            self.assertEqual(again.evidence["generation"], first.evidence["generation"])
+            self.assertEqual(self.refused(first.id, shown, "defer", "late-key-0002"), "stale_snapshot")
 
     def test_lifecycle_generation_a_legacy_message_or_another_repository_proves_no_question(self) -> None:
         with sources.ti._home() as home:
