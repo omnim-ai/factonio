@@ -6,8 +6,6 @@ license: MIT
 
 # Factonio Build Phase
 
-Deliver one scoped, tested Change for Verify.
-
 ## When to Use
 
 - `[build]` (legacy `[implement]`) Kanban Cards and Verify Retries.
@@ -23,8 +21,6 @@ Deliver one scoped, tested Change for Verify.
 
 ### 1. Orient in the Worktree
 
-The Unit, `spec.md` and `AGENTS.md`/contributing guides define the bar.
-
 **Brownfield/external Repositories:** the target Repository's `AGENTS.md`, contributing guides, and idioms govern; apply Pure Core vs Thin Shell, DB-level constraints, and git `-z` plumbing only where relevant to the diff and stack, never Factonio-internal conventions over idiomatic Rails, Django, React, Go, or Rust.
 
 **Complete, in-scope change:** the change reaches every affected caller, test, fixture, config and export, breaks nothing users rely on, and adds nothing unrequested.
@@ -33,7 +29,7 @@ The Unit, `spec.md` and `AGENTS.md`/contributing guides define the bar.
 
 ### 1b. Crash-Pickup Protocol
 
-On a Retry, know what exists (comments, local/remote branch, open PR; forge: `gh pr list --head <branch>`) first.
+On a Retry, first check comments, branches and any open PR (forge: `gh pr list --head <branch>`).
 
 - **Resume** when state is coherent (builds, tests run, PR matches); never open a second PR.
 - **Cold-restart** when state is corrupted or circular: comment why, reset to `origin/<base>`, redo, reuse the PR (`--force-with-lease`).
@@ -44,17 +40,17 @@ Rules: **Idempotency** (check before creating); **Minimize Reader Load** (result
 
 New behavior has tests that fail without it; the full suite passes at the head.
 
-**Smallest-complete-change ladder** (prefer the lowest rung that fully works): (1) skip if unnecessary, (2) reuse a Repository helper/component/pattern, (3) stdlib/platform feature unless the Repository has its own, (4) installed dependency, (5) one readable line, (6) minimum working code.
+**Smallest-complete-change ladder** (lowest working rung): (1) skip if unnecessary, (2) reuse a Repository helper/component/pattern, (3) stdlib/platform feature, (4) installed dependency, (5) one readable line, (6) minimum working code.
 
 **Minimal diff & root-cause discipline:** no unrequested abstractions, wrappers, options, config or speculative boilerplate; deletion beats addition; bugs get one root-cause fix in shared code covering every caller; moved/merged code keeps error handling and validation.
 
 **Never-cut safety floor:** never cut trust-boundary validation, data-loss error handling, security, accessibility, tests for new non-trivial logic, or anything required by the Specification/Unit.
 
-**Bug regression test:** when the Card has `## Failing Bug Regression Test (from define)`, the linked `repro/` test lands verbatim in the Repository test suite, proven base-fail / PR-pass (e.g. `hermes factonio harness prove-red`), and the fix never weakens its assertions.
+**Bug regression test:** when the Card has `## Failing Bug Regression Test (from define)`, the linked `repro/` test lands verbatim in the test suite, proven base-fail / PR-pass (e.g. `hermes factonio harness prove-red`), and the fix never weakens its assertions.
 
 ### 2a. Pre-PR Verification Contract
 
-- **Pure Core vs Thin Shell:** decisions (validation, policy, state transitions) live in the pure core; adapters (CLI, HTTP, UI, DB, filesystem) only gather inputs, call the core and render. No shadow policy in adapters; never port or mirror backend domain rules into frontend/UI code: derived state and action eligibility come from the API.
+- **Pure Core vs Thin Shell:** decisions (validation, policy, state transitions) live in the pure core; adapters only gather inputs, call the core and render. No shadow policy in adapters; never port or mirror backend domain rules into frontend/UI code: derived state and action eligibility come from the API.
 - **DB/Schema invariants:** constraints, types, or one canonical validator; idempotent migrations.
 - **Gate & ratchet integrity:** never loosen baselines, thresholds, budgets, ratchets, lint rules, or `.factonio/` hooks to turn a check green; fix the code or get explicit Specification authorization.
 - **Journey contracts:** never edit one, its `probe` or `fixtures` (no Specification authorizes it); block `needs_input` instead.
@@ -77,7 +73,7 @@ The diff against `origin/<base>` is clean:
 
 - **Strip comment bloat:** delete narration, debugging history and dead-workaround comments; keep non-obvious *why*.
 - **Visible limitations:** each deliberate shortcut states its limit and when to upgrade (suggested: a `shortcut: <the limit>, <when to upgrade>` comment, also under Tradeoffs).
-- **No unjustified suppressions:** remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests and widened `except`/`catch` unless each has a justification.
+- **No unjustified suppressions:** remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests and widened `except`/`catch` unless justified.
 - **Behavioral tests:** assert observable behavior, not helper calls.
 - **Small verifiable commits:** prefer commits that build, pass and do one thing; moves apart from behavior.
 - **Test placement (suggested):** the owning domain suite and shared fixtures, each rule tested once at its lowest layer (pure core); only a `spec.md`/`repro/` destination binds.
@@ -89,10 +85,10 @@ When the Card lists `Target base branch` (often with `Stack parent Change`), use
 
 ### 2d. Local-Only Delivery (`publish_policy: ask`)
 
-With `Publish policy: ask`, nothing leaves this machine unapproved:
+Nothing leaves this machine unapproved:
 
 - Commit locally, run local checks; **NEVER run `git push` or `gh pr create`** (or `glab mr create`, `factonio_publish_change`).
-- Put the PR title and a concise briefing in metadata: `branch`, `base_branch`, `head_sha` (full `git rev-parse HEAD`), `pr_title`, and `pr_body`.
+- Put a concise briefing in metadata: `branch`, `base_branch`, `head_sha` (full `git rev-parse HEAD`), `pr_title`, and `pr_body`.
 - **Local-only Retries:** commit fixes on the same branch (no push), re-run checks, report the new `head_sha`; never rewrite history verifiers saw unless asked.
 
 ### 3. Publish or Update the Pull Request
@@ -101,12 +97,12 @@ Skip for `publish_policy: ask` (§2d).
 
 1. Commit intended files; `git push -u origin HEAD`.
 2. If no Change exists, `gh pr create --repo <owner/repo> --base <base> --title "<title>" --body-file <briefing.md>` (GitLab: Card's `glab mr create`); on a Retry push the same branch, comment what changed.
-3. Report the number, URL and exact `head_sha` (e.g. `factonio_change_gate(repo, change_id)`).
+3. Report the number, URL and exact `head_sha` (`factonio_change_gate`).
 4. **Never sleep-poll pending CI:** complete once pushed. On a CI-fix Retry, read `gh run view <id> --log-failed` (GitLab: `glab ci trace`), fix, push, complete.
 
 #### PR Briefing Template (suggested)
 
-Concise for one reviewer pass (e.g. **at most 40 lines**); a Repository template wins.
+Concise (e.g. **at most 40 lines**); a Repository template wins.
 
 ```markdown
 ## Why
@@ -116,9 +112,9 @@ Concise for one reviewer pass (e.g. **at most 40 lines**); a Repository template
 ## Scope
 <non-goals>
 ## Tradeoffs
-- <losing alternative; known limit; residual risk>
+- <alternatives; limits; residual risk>
 ## Blast Radius
-<callers, schemas, wire formats; why safe>
+<consumers; why safe>
 ## Verification
 - `<exact command>` -> <outcome>
 - Skipped / not checked: <what and why>
@@ -142,7 +138,7 @@ Bucket every unresolved thread and reply:
 
 ### 3c. Retry Outcome (Findings Ledger)
 
-A Retry Card's `## Findings Ledger` is evidence, not a patch: fix each `Open: fix in this Change` cause (each with a test or a stated proof) for its whole affected class, sparing valid exceptions; keep `Fixed in earlier rounds (keep fixed)` fixed. Report `corrections` for each `- Mandatory findings:` id. The method is yours.
+A Retry Card's `## Findings Ledger` is evidence, not a patch: recover each guarantee from `spec.md` and the safe facts (vet intact probes; never rebuild masked or partial ones: check independently or state the gap); fix each `Open: fix in this Change` cause (each with a test or a stated proof) for its whole affected class, interacting states included, sparing valid exceptions (proof: original, related case, valid control, or limits; reviewed, run or observed); keep `Fixed in earlier rounds (keep fixed)` fixed. Report `corrections` for each `- Mandatory findings:` id. The method is yours.
 
 ### 4. Complete the Card
 

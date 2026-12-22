@@ -10,10 +10,10 @@ import re
 import shlex
 from typing import Any, Mapping
 
+from ..foundation.vocabulary import FORMAL_STARTER_BACKENDS as FORMAL_STARTER_BACKENDS
 from ..verification.formal import is_identifier
 
 FORMAL_STARTER_STACKS: tuple[str, ...] = ("python", "js_ts", "go", "rust")
-FORMAL_STARTER_BACKENDS: tuple[str, ...] = ("quint", "tlc")
 DEFAULT_STARTER_BACKEND = "quint"
 EMITTER_EXT: dict[str, str] = {"python": "py", "js_ts": "mjs", "go": "go", "rust": "rs"}
 DEFAULT_STARTER_NAME = "state_machine"

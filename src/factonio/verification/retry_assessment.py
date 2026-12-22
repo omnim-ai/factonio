@@ -39,7 +39,10 @@ import re
 import shlex
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import ASSESS_PHASE, REJECT_VERDICTS, contains_holdout_reference
+from ..foundation.vocabulary import (
+    AMENDMENT_REASONS as AMENDMENT_REASONS, ASSESS_PHASE, REJECT_VERDICTS, RETRY_OUTCOMES as OUTCOMES,
+    contains_holdout_reference,
+)
 from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
 from .panel import (
     check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
@@ -50,7 +53,6 @@ from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 RETRY_LIMIT_DECISION = "retry_limit_decision"
-OUTCOMES: tuple[str, ...] = ("complete_fix", "different_approach", "spec_conflict", "verification_problem")
 AMENDMENT_CHOICES: tuple[str, ...] = ("different_approach", "spec_conflict")
 # Workstream modes without an amendable Define contract: there the owner's reason directs the next Build instead.
 OWNER_DIRECTED_MODES: tuple[str, ...] = ("quick",)
@@ -64,7 +66,6 @@ _RETRY_DECISION_RE = re.compile(rf"^- Retry decision: `({_DECISION_ID})`[ \t]*$"
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _ENTRY_ID_RE = re.compile(r"^- `([^`\n]+)` \(lane `", re.MULTILINE)
 _WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
-AMENDMENT_REASONS: tuple[str, ...] = ("approach", "spec_conflict", "scenario_fix")
 DIGEST_REASONS: tuple[str, ...] = ("approach", "scenario_fix")
 _REASON_CHOICE = {"approach": "different_approach", "spec_conflict": "spec_conflict"}
 _AMENDMENT_REASON_RE = re.compile(rf"^- Amendment: `({'|'.join(AMENDMENT_REASONS)})`[ \t]*$", re.MULTILINE)

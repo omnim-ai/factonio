@@ -10,12 +10,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from ..config.config import in_worker_context, is_worker_profile
-from ..orchestrator.retry_limit import (
-    OWNER_SURFACES, load_assessment_card, record_retry_decision, spawn_amendment, validate_retry_decision,
-)
-from ..verification.retry_assessment import (
-    AMENDMENT_REASONS, OUTCOMES, assessment_handoff_failures, ledger_open_code_ids,
-)
+from ..foundation.vocabulary import AMENDMENT_REASONS, RETRY_OUTCOMES
 from .agent_tools_common import completion_metadata, ToolSpec, UNIT_SCHEMA
 from .agent_tools_policy import approve_directive, decide_policy_gate, registered_entry
 
@@ -36,7 +31,7 @@ RECORD_RETRY_DECISION_PARAMETERS: dict[str, Any] = {
         "workstream": {"type": "string", "description": "Workstream slug."},
         "unit": {**UNIT_SCHEMA, "description": "Unit slug; omit for the Workstream's implicit Unit."},
         "assessment_card_id": {"type": "string", "description": "The Unit's newest, done assessment Card id."},
-        "choice": {"type": "string", "enum": list(OUTCOMES), "description": "The owner's choice."},
+        "choice": {"type": "string", "enum": list(RETRY_OUTCOMES), "description": "The owner's choice."},
         "why": {"type": "string", "description": (
             "The owner's own reason, recorded on the Decision Trail; in a quick Workstream it directs the next Build "
             "under different_approach / spec_conflict.")},
@@ -73,6 +68,8 @@ def _block_reason(is_worker: bool, decision: str) -> str:
 
 def _validated(args: Mapping[str, Any]) -> tuple[Optional[str], str]:
     """``(refusal, effect)``: the recorder's refusal (``None``: it would record) and the choice's effect."""
+    from ..orchestrator.retry_limit import validate_retry_decision
+
     try:
         row = validate_retry_decision(args["repo"], args["workstream"], args.get("unit"), args["assessment_card_id"],
                                       args["choice"], args["why"])
@@ -86,6 +83,8 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
     """``pre_tool_call`` directive: ``block`` in workers, whenever no human can approve and for a decision that does
     not bind to its assessment Card (`validate_retry_decision`), else ``approve`` with a non-authorizing pending
     escalation (``register``) for exactly these arguments (the tool always asks)."""
+    from ..orchestrator.retry_limit import OWNER_SURFACES
+
     is_worker = is_worker_profile(ctx)
     decision = decide_policy_gate(is_worker=is_worker, policy="ask", approvals_off=approvals_off, yolo=yolo,
                                   interactive_human=interactive_human)
@@ -102,6 +101,8 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
 
 def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any, ...]], bool]) -> dict[str, Any]:
     """The tool handler: refuse workers, then record only what a consumed one-shot human approval names."""
+    from ..orchestrator.retry_limit import OWNER_SURFACES, record_retry_decision
+
     if in_worker_context():
         raise PermissionError(f"{RECORD_RETRY_DECISION} is owner-only and refused in workers; the owner uses "
                               f"{OWNER_SURFACES}.")
@@ -116,6 +117,9 @@ def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any,
 def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own assessment Card: block until its
     metadata holds a valid outcome (`retry_assessment.assessment_handoff_failures`); ``None`` for any other Card."""
+    from ..orchestrator.retry_limit import load_assessment_card
+    from ..verification.retry_assessment import assessment_handoff_failures, ledger_open_code_ids
+
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_assessment_card(card_id) if card_id else None
     if card is None:
@@ -148,6 +152,8 @@ _SPAWN_AMENDMENT_PARAMETERS: dict[str, Any] = {
 
 
 def _tool_spawn_amendment(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator.retry_limit import spawn_amendment
+
     return spawn_amendment(args.get("repo"), args.get("workstream"), args.get("unit"), args.get("reason"),
                            args.get("brief"), idempotency_key=args.get("idempotency_key"),
                            session_id=kwargs.get("session_id"))

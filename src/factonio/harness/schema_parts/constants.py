@@ -8,7 +8,6 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
-
 VERIFY_MD_NAME = "verify.md"
 
 
@@ -92,7 +91,6 @@ MAX_DEPTH = 8
 MAX_OUTPUT_CHARS = 4000
 
 
-DEFAULT_HOOK_TIMEOUT = 120
 
 
 MAX_HOOK_TIMEOUT = 3600

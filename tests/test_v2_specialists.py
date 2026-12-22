@@ -180,7 +180,7 @@ class TestUnitReview(_Home):
         self.assertEqual({r["id"]: r["findings"] for r in earlier["reviewers"]},
                          {"sdk": [], "maint": ["late duplication note"]})
 
-    def test_reviews_read_the_lent_snapshots_once_per_repository_and_workstream(self):
+    def test_reviews_read_the_lent_snapshots_once_per_repository(self):
         from factonio.repos import specialist_gate as sg
 
         cards = lg._round(POLICY)
@@ -481,7 +481,7 @@ class TestCrossWorkstreamRoster(_Home):
         return unit["specialist_review"]
 
     def test_index_covers_exactly_the_rostered_and_linked_targets_of_a_repository(self):
-        from factonio.repos.specialist_gate import RosterIndex, index_rosters
+        from factonio.repos.roster_index import RosterIndex, index_rosters
 
         keys = ("acme-sample", "acme/sample", "acme/sample")
         index = index_rosters([
@@ -501,6 +501,7 @@ class TestCrossWorkstreamRoster(_Home):
     def test_kept_index_is_extended_reused_or_rebuilt_when_its_row_changed(self):
         from factonio.projections import specialists
         from factonio.repos import specialist_gate as sg
+        from factonio.repos.roster_index import RosterIndex
 
         conn = sqlite3.connect(":memory:")
         conn.execute("CREATE TABLE decisions (repo_slug TEXT, decision TEXT, result TEXT, evidence_json TEXT)")
@@ -521,8 +522,276 @@ class TestCrossWorkstreamRoster(_Home):
         self.assertEqual([c.kwargs["after"] for c in read.call_args_list], [0, 1, 0])
         self.assertEqual({t for _, t in grown.rostered}, {("pr", 1), ("pr", 2)})
         self.assertEqual(fresh, grown)
-        self.assertEqual(sg.roster_index(None, upto=9), sg.RosterIndex())
-        self.assertEqual(sg.roster_index(sqlite3.connect(":memory:"), upto=9), sg.RosterIndex())
+        self.assertEqual(sg.roster_index(None, upto=9), RosterIndex())
+        self.assertEqual(sg.roster_index(sqlite3.connect(":memory:"), upto=9), RosterIndex())
+
+
+class TestColdBatch(_Home):
+    """One cold scope decides every workstream's reviews in one batch: each Repository's history is read and indexed
+    once however many workstreams, Units or rows it has, and each view equals the one its own read serves."""
+
+    OTHER_REPO, OTHER_SLUG = "acme/second", "acme-second"
+
+    def _register_second(self) -> None:
+        from factonio.config.config import list_repos, save_repos_store
+
+        repos = list_repos()
+        save_repos_store({**repos, self.OTHER_SLUG: {**repos["acme-sample"], "slug": self.OTHER_SLUG,
+                                                     "repo": self.OTHER_REPO}})
+
+    def _cards(self, workstream: str, rows: list[dict[str, Any]]) -> None:
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", workstream, rows)
+
+    def _land(self, workstream: str, pr: int, repo: str, slug: str) -> None:
+        """A merged landing recording the Change's newest round."""
+        from factonio import trail
+
+        trail.log_decision("land_change", workstream=workstream, repo_slug=slug, phase="merge", why="merged",
+                           result="merged", evidence={
+                               "change_id": pr, "repo": repo, "head_sha": SHA, "specialist_review": {
+                                   "state": "pass", "round_id": lg._round_id(), "policy_revision": lg._revision(POLICY)}})
+
+    def _seed(self, workstreams: range, rounds: int = 1) -> None:
+        """One Unit per workstream: both Repositories reuse the Change numbers, every third Change has landed."""
+        for n in workstreams:
+            repo, slug = ((lg.REPO, "acme-sample"), (self.OTHER_REPO, self.OTHER_SLUG))[n % 2]
+            name, pr = f"t-many-{n}", 100 + n // 2
+            build = _build(pr=pr)
+            self._cards(name, [{**build, "id": f"t_many{n}", "meta": {**build["meta"], "repo": repo}}])
+            for _ in range(rounds):
+                lg._finish(lg._round(POLICY, pr=pr, repo=repo, slug=slug, workstream=name)["sdk"], "pass", "sdk")
+            if n % 3 == 0:
+                self._land(name, pr, repo, slug)
+
+    @contextlib.contextmanager
+    def _work(self) -> Iterator[dict[str, list[Any]]]:
+        """Every specialist history statement `trail.db` runs, every index build and every pass over its rows."""
+        from factonio.repos import specialist_gate as sg
+
+        seen: dict[str, list[Any]] = {"rounds": [], "landings": [], "builds": [], "passes": [], "parsed": [], "cards": []}
+
+        class Rows(list[Any]):
+            def __iter__(self) -> Iterator[Any]:
+                seen["passes"].append(len(self))
+                return super().__iter__()
+
+        def read(family: str, real: Any, entry_at: int) -> Any:
+            def call(*args: Any) -> Any:
+                seen[family].append(args[entry_at]["repo"])
+                return Rows(real(*args))
+            return call
+
+        class Rounds(sg.RepoRounds):
+            def __init__(self, rows: Any) -> None:
+                seen["builds"].append(len(rows))
+                super().__init__(rows)
+
+        def parse(value: Any, real: Any = sg.parse_roster) -> Any:
+            seen["parsed"].append(value)
+            return real(value)
+
+        def cards(conn: Any, ids: list[str], real: Any = sg._card_rows) -> Any:
+            seen["cards"].append(ids)
+            return real(conn, ids)
+
+        with mock.patch.object(sg, "_query_rows", read("rounds", sg._query_rows, 1)), \
+                mock.patch.object(sg, "_landing_rows", read("landings", sg._landing_rows, 0)), \
+                mock.patch.object(sg, "RepoRounds", Rounds), mock.patch.object(sg, "parse_roster", parse), \
+                mock.patch.object(sg, "_card_rows", cards):
+            yield seen
+
+    def test_a_cold_scope_reads_and_indexes_each_repository_once_as_workstreams_and_history_grow(self):
+        self._register_second()
+        both = sorted([lg.REPO, self.OTHER_REPO])
+        for workstreams, rounds in ((range(4), 1), (range(4, 12), 1), (range(12, 14), 6)):
+            self._seed(workstreams, rounds)
+            memo.clear()
+            sp._RECORDS.clear()
+            with self._work() as cold:
+                projected, views = fx._grain_read()
+            self.assertEqual(len(projected), workstreams.stop + 1)  # with the fixture's own workstream
+            self.assertEqual((sorted(cold["rounds"]), sorted(cold["landings"])), (both, both), workstreams)
+            self.assertEqual((len(cold["builds"]), len(cold["passes"])), (2, 4))  # one pass per Repository and family
+            self.assertLessEqual(len(cold["parsed"]), sum(cold["builds"]))
+            [ids] = cold["cards"]
+            self.assertEqual(len(ids), len(set(ids)))
+            with self._work() as warm:
+                self.assertEqual(fx._grain_read(), ([], views))
+            self.assertEqual((sorted(warm["rounds"]), sorted(warm["landings"]), len(warm["cards"])), (both, both, 1))
+
+    def test_a_partly_warm_scope_reads_once_to_revalidate_and_once_to_project(self):
+        from factonio import trail
+
+        self._register_second()
+        self._seed(range(12))
+        memo.clear()
+        fx._grain_read()
+        moved = [f"t-many-{n}" for n in range(6)]
+        for name in moved:
+            trail.log_decision("owner_note", workstream=name, why="re-keys this view alone")
+        with self._work() as work:
+            projected, _ = fx._grain_read()
+        self.assertEqual(projected, moved)
+        self.assertEqual((sorted(set(work["rounds"])), len(work["rounds"])), (sorted([lg.REPO, self.OTHER_REPO]), 4))
+        self.assertEqual((len(work["landings"]), len(work["cards"])), (4, 2))
+
+    def test_every_view_of_a_batch_equals_its_own_read_and_the_gate(self):
+        from tests import test_projection_store as ps
+
+        self._register_second()
+        self._seed(range(6))
+        lg._finish(lg._round(POLICY, workstream="t-elsewhere")["sdk"], "reject", "sdk",
+                   findings=[f"see {self.home}/notes", "removed Client.close"])  # recorded outside every listed Unit
+        self._cards("t-same", [{**_build(), "id": "t_same"}])  # the same Unit key at the same pins
+        self._cards("t-moved", [{**_build(head=OTHER), "id": "t_moved"}])  # the same Unit key at another head
+        memo.clear()
+        batch = fx._grain_read()[1]
+        ps._restart()
+        self.assertEqual(fx._grain_read()[1], batch)
+        for name, view in batch.items():
+            memo.clear()
+            sp._RECORDS.clear()
+            [(alone, _)] = fx.ws.load_scope(None, only=name).views
+            self.assertEqual(view, alone, name)
+        reviews = {name: batch[name]["units"][0]["specialist_review"] for name in (WS, "t-same", "t-moved")}
+        gate = lg._review({"pr_number": 21})
+        self.assertEqual((reviews[WS]["round"]["id"], reviews[WS]["state"], reviews[WS]["reason"]),
+                         (gate["round"]["id"], gate["state"], gate["reason"]))
+        self.assertEqual(reviews[WS], reviews["t-same"])
+        self.assertEqual(reviews[WS]["reviewers"][0]["findings"], ["[redacted]", "removed Client.close"])
+        self.assertEqual([a["pins"]["expected_head_sha"] for a in reviews[WS]["actions"]], [SHA])
+        self.assertEqual((reviews["t-moved"]["head_sha"], reviews["t-moved"]["base_branch"],
+                          reviews["t-moved"]["actions"]), (OTHER, None, []))
+        landed = batch["t-many-0"]["units"][0]["specialist_review"]
+        self.assertEqual((landed["state"], landed["round"]["pr_number"], landed["actions"]), ("pass", 100, []))
+        twin = batch["t-many-1"]["units"][0]["specialist_review"]  # the same Change number in the other Repository
+        self.assertNotEqual(twin["round"]["id"], landed["round"]["id"])
+
+    def _archived_round(self, pr: int) -> str:
+        """An archived Workstream's passed round of Change ``pr``: its ``sdk`` Card, on no listed Workstream."""
+        cards = lg._round(POLICY, pr=pr, workstream="t-gone")
+        lg._finish(cards["sdk"], "pass", "sdk")
+        with contextlib.closing(sqlite3.connect(self.home / "kanban.db")) as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'archived' WHERE id IN (?, ?)", (cards["sdk"], cards["maint"]))
+        return cards["sdk"]
+
+    @contextlib.contextmanager
+    def _undecodable(self, table: str, column: str, key: str, cards: list[str]) -> Iterator[None]:
+        """``column`` of the ``cards``' rows is not valid UTF-8 inside the block."""
+        marks = ", ".join("?" * len(cards))
+        with contextlib.closing(sqlite3.connect(self.home / "kanban.db")) as conn:
+            saved = conn.execute(f"SELECT {column}, {key} FROM {table} WHERE {key} IN ({marks})", cards).fetchall()
+            self.assertEqual(len(saved), len(cards))
+            with conn:
+                conn.execute(f"UPDATE {table} SET {column} = CAST(X'7BFF7D' AS TEXT) WHERE {key} IN ({marks})", cards)
+            yield
+            with conn:
+                conn.executemany(f"UPDATE {table} SET {column} = ? WHERE {key} = ?", saved)
+
+    def test_an_unreadable_card_blocks_only_the_workstreams_whose_rounds_roster_it(self):
+        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=[f"see {self.home}/notes", "removed Client.close"])
+        for name, pr in (("t-other", 22), ("t-landed", 23), ("t-landed-other", 24)):
+            self._cards(name, [{**_build(pr=pr), "id": f"t_own{pr}"}])
+        _snapshot(pr=22)
+        lg._finish(lg._round(POLICY, pr=23, workstream="t-landed")["sdk"], "pass", "sdk")
+        self._land("t-landed", 23, lg.REPO, "acme-sample")
+        live = self._archived_round(22)
+        landed = self._archived_round(24)
+        self._land("t-landed-other", 24, lg.REPO, "acme-sample")
+
+        def read(clear: bool = True) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+            if clear:
+                memo.clear()
+                sp._RECORDS.clear()
+            with self._work() as work:
+                views = fx._grain_read()[1]
+            return {name: view["units"][0]["specialist_review"] for name, view in views.items()}, work
+
+        healthy, work = read()
+        self.assertEqual({n: r["state"] for n, r in healthy.items()},
+                         {WS: "blocked", "t-other": "blocked", "t-landed": "pass", "t-landed-other": "pass"})
+        self.assertIn("sdk is crashed", healthy["t-other"]["reason"])  # an archived Card is readable, without a result
+        self.assertEqual(len(work["cards"]), 1)
+        self.assertEqual([a["kind"] for a in healthy[WS]["actions"]], ["countersign_specialists"])
+        self.assertEqual(healthy[WS]["reviewers"][0]["findings"], ["[redacted]", "removed Client.close"])
+        for cards, hit in (([live], {"t-other"}), ([landed], {"t-landed-other"}),
+                           ([live, landed], {"t-other", "t-landed-other"})):
+            for column in (("task_runs", "metadata", "task_id"), ("tasks", "body", "id")):
+                with self.subTest(hit=hit, column=column), self._undecodable(*column, cards):
+                    served, work = read()
+                    self.assertEqual({n for n in healthy if served[n] != healthy[n]}, hit)
+                    for name in hit:
+                        self.assertEqual((served[name]["state"], served[name]["actions"]), ("blocked", []))
+                        self.assertIn("kanban.db could not be read", served[name]["reason"])
+                    self.assertEqual((len(work["rounds"]), len(work["landings"]), len(work["builds"])), (1, 1, 1))
+                    self.assertEqual(len(work["cards"]), 1 + len(healthy))  # the batch, then each workstream's own
+                    self.assertEqual(read(clear=False)[0], served)
+                    self.assertEqual([i["workstream"] for i in self._inbox()], [WS])
+                    for name in healthy:
+                        [detail] = self._client().get(f"{API}/v2/workstreams/{name}").json()["units"]
+                        self.assertEqual(detail["specialist_review"], served[name], name)
+            self.assertEqual(read()[0], healthy)
+
+    def test_spellings_share_one_read_only_when_they_name_the_same_rows(self):
+        from contextlib import closing
+
+        from factonio.config.config import list_repos
+        from factonio.repos import specialist_gate as sg
+        from factonio.trail.store import query_trail_ro, resolve_db_path
+
+        lg._round(POLICY, pr=7, slug="Other/Repo", repo="Other/Repo", ids={})
+        lg._round(POLICY, pr=8, slug="other/repo", repo="other/repo", ids={})
+        specs = ["Other/Repo", "other/repo", "acme-sample", "ACME/Sample", "https://github.com/acme/sample.git"]
+        requests = {f"{spec} {pr}": {"repo": spec, "target": {"pr_number": pr}, "live_head": SHA, "target_base": "main"}
+                    for spec in specs for pr in (7, 8)}
+        alone = {k: sg.specialist_review(r["repo"], r["target"], live_head=SHA, target_base="main")
+                 for k, r in requests.items()}
+        for order in (list(requests), list(reversed(requests))):
+            with closing(query_trail_ro(resolve_db_path(None))) as conn, self._work() as work:
+                batch = sg.specialist_reviews({k: requests[k] for k in order}, list_repos(), trail_conn=conn,
+                                              kanban_conn=None)
+            self.assertEqual(batch, alone)
+            self.assertEqual(sorted(work["rounds"]), ["Other/Repo", "acme/sample", "other/repo"])
+        self.assertIsNone(batch["other/repo 7"]["round"])  # recorded under a spelling its own gate never reads
+
+    def test_without_a_policy_or_roster_a_cold_scope_reads_no_history(self):
+        from tests._repo_fixtures import _set_repo_field
+
+        _set_repo_field("acme-sample", specialist_reviewers=[])
+        for n in range(4):
+            self._cards(f"t-plain-{n}", [{**_build(pr=60 + n), "id": f"t_plain{n}"}])
+        memo.clear()
+        with self._work() as work:
+            projected, _ = fx._grain_read()
+        self.assertEqual((len(projected), {k: v for k, v in work.items() if v}), (5, {}))
+        lg._round(POLICY, pr=62, ids={}, workstream="t-elsewhere")  # only the workstream on that Change gains a review
+        with self._work() as work:
+            projected, views = fx._grain_read()
+        self.assertEqual((projected, work["rounds"]), (["t-plain-2"], [lg.REPO]))
+        self.assertEqual([n for n, v in views.items() if v["units"][0]["specialist_review"]], ["t-plain-2"])
+
+    def test_roster_and_landing_lookups_never_rescan_their_rows_per_target(self):
+        from factonio.repos import specialist_gate as sg
+        from factonio.repos.roster_index import RosterIndex
+
+        passes: list[int] = []
+
+        class Entries(frozenset[Any]):
+            def __iter__(self) -> Iterator[Any]:
+                passes.append(len(self))
+                return super().__iter__()
+
+        index = RosterIndex(Entries(("r", ("branch", f"b{n}")) for n in range(50)),
+                            Entries(("R", n, f"b{n}") for n in range(60)))
+        passes.clear()
+        covered = [n for n in range(70) if index.covers(("r", "R", "r"), {"pr_number": n})]
+        self.assertEqual((covered, passes), (list(range(50)), [60]))
+        rows = [{"evidence": ev} for ev in ({"change_id": True, "n": 0}, {"change_id": [1]}, {"change_id": 1.0}, {},
+                                            {"change_id": 1, "n": 1}, {"change_id": 1, "n": 2}, {"change_id": "1", "n": 3})]
+        landings = sg._landing_index(rows)
+        self.assertEqual([sg._landing(t, landings).get("n") for t in ({"pr_number": 1}, {"branch": "1"}, {"pr_number": 2})],
+                         [1, 3, None])
+        self.assertEqual(sg._landing({"pr_number": 1}, None), {})
 
 
 class TestLandedReview(_Home):

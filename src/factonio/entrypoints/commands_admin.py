@@ -8,28 +8,14 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from ..arena.arena import ARENA_TARGETS, evaluate_arena, spawn_arena
-from ..evals.eval_skills import add_eval_arguments, run_eval_cli
-from ..repos.cache_gc import SELECTORS as CACHE_SELECTORS, cache_status, prune_caches
-from ..metrics import RANGE_SECONDS, capture_metrics_snapshot, compute_metrics, default_kanban_db_path
-from ..repos import RepoNotFoundError
-from ..runtime.otlp_sinks import WorkstreamExport, export_traces_url, export_workstreams, write_export_file
-from ..trail import (
-    RECALL_DEFAULT_LIMIT,
-    audit_trail_evidence,
-    recall_decisions,
-    render_recall_markdown,
-    render_recall_text,
-    render_trail_audit_markdown,
-    render_trail_audit_text,
-    metrics_history_payload,
-    render_metric_snapshots_text,
-    render_trail_text,
-)
-from ..foundation.vocabulary import StateUnknown, canonical_glossary_phase
+from ..evals.eval_args import add_eval_arguments
+from ..foundation.vocabulary import ARENA_TARGETS, RANGE_SECONDS, StateUnknown, canonical_glossary_phase
 from .commands_common import bound, emit_error_and_exit, emit_json, exit_unless
+
+if TYPE_CHECKING:
+    from ..runtime.otlp_sinks import WorkstreamExport
 
 
 def _rate(value: Any) -> str:
@@ -67,6 +53,8 @@ def _print_metrics(m: dict[str, Any]) -> None:
 
 
 def _print_history(payload: dict[str, Any]) -> None:
+    from ..trail import render_metric_snapshots_text
+
     s = payload["summary"]
     by_source = " ".join(f"{k}={v}" for k, v in s["by_source"].items()) or "-"
     print(f"Metric snapshots: total={s['total']} (showing {len(payload['snapshots'])}) sources: {by_source}")
@@ -74,6 +62,8 @@ def _print_history(payload: dict[str, Any]) -> None:
 
 
 def _metrics_history_or_fail(args: Any, as_json: bool) -> dict[str, Any]:
+    from ..trail import metrics_history_payload
+
     try:
         return metrics_history_payload(
             workstream=args.workstream,
@@ -89,6 +79,8 @@ def _metrics_history_or_fail(args: Any, as_json: bool) -> dict[str, Any]:
 
 
 def _capture_manual_snapshot(args: Any, as_json: bool) -> dict[str, Any]:
+    from ..metrics import capture_metrics_snapshot
+
     snapshot = capture_metrics_snapshot(
         source="manual",
         range_key=args.range_key or "all",
@@ -115,6 +107,8 @@ def _emit_metrics_history(args: Any, as_json: bool, snapshot: Optional[dict[str,
 
 
 def _emit_metrics_snapshot(snapshot: dict[str, Any], as_json: bool) -> None:
+    from ..trail import render_metric_snapshots_text
+
     if as_json:
         emit_json({"ok": True, "snapshot": snapshot})
         return
@@ -124,6 +118,8 @@ def _emit_metrics_snapshot(snapshot: dict[str, Any], as_json: bool) -> None:
 
 def handle_metrics(args: Any, as_json: bool, plugin_dir: Path) -> None:
     """`hermes factonio metrics`: live KPIs, `--snapshot` capture, and/or `--history` time series."""
+    from ..metrics import compute_metrics, default_kanban_db_path
+
     if not 1 <= int(args.limit) <= 1000:
         emit_error_and_exit("--limit must be between 1 and 1000", as_json)
     snapshot = _capture_manual_snapshot(args, as_json) if args.snapshot else None
@@ -168,6 +164,8 @@ def _print_arena(action: str, res: dict[str, Any]) -> None:
 
 
 def _run_arena(args: Any) -> dict[str, Any]:
+    from ..arena.arena import evaluate_arena, spawn_arena
+
     if args.action == "spawn":
         if not args.repo or not args.request:
             raise ValueError("arena spawn needs a repo and --request")
@@ -285,6 +283,9 @@ def build_cache_parser(p: Any) -> Any:
 
 
 def handle_cache(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos.cache_gc import SELECTORS as CACHE_SELECTORS, cache_status, prune_caches
+    from ..repos import RepoNotFoundError
+
     selectors = [s for s in CACHE_SELECTORS if getattr(args, s, False)]
     if args.action == "prune" and not selectors:
         message = "cache prune needs at least one of --deps, --orphans, --work, --tool-caches"
@@ -390,6 +391,8 @@ def emit_rendered(data: Any, as_json: bool, markdown: bool, render_md: Callable,
 
 
 def handle_trail_recall(args: Any, as_json: bool) -> None:
+    from ..trail import RECALL_DEFAULT_LIMIT, recall_decisions, render_recall_markdown, render_recall_text
+
     if getattr(args, "audit", False):
         emit_error_and_exit("--recall and --audit are mutually exclusive", as_json)
     recall = recall_decisions(
@@ -403,12 +406,16 @@ def handle_trail_recall(args: Any, as_json: bool) -> None:
 
 
 def handle_trail_audit(args: Any, as_json: bool) -> None:
+    from ..trail import audit_trail_evidence, render_trail_audit_markdown, render_trail_audit_text
+
     audit = audit_trail_evidence(workstream=args.workstream, repo=args.repo, phase=args.phase, card_id=args.card_id)
     emit_rendered(audit, as_json, args.markdown, render_trail_audit_markdown, render_trail_audit_text)
     exit_unless(audit.get("clean"))
 
 
 def render_trail_summary_text(payload: dict[str, Any]) -> str:
+    from ..trail import render_trail_text
+
     summary = payload["summary"]
     return (
         f"Decision trail: total={summary['total']} active={summary['active']} "
@@ -425,6 +432,8 @@ NOT_EXPORT_FLAGS = (("audit", "--audit"), ("recall", "--recall"), ("query", "--q
 def collect_trail_export(args: Any) -> tuple[list[WorkstreamExport], Optional[str], Optional[str]]:
     """The exports, the ``--out`` path written and the ``--send`` URL; ``ValueError`` / ``OSError`` /
     ``sqlite3.Error`` before anything is written or sent (no matching Workstream, corrupt store, bad ``--out``)."""
+    from ..runtime.otlp_sinks import export_traces_url, export_workstreams, write_export_file
+
     url = export_traces_url() if args.send else None
     exports = export_workstreams(workstream=args.workstream or None, repo=args.repo or None)
     if not exports:
@@ -498,6 +507,8 @@ def build_eval_parser(p: Any) -> Any:
 
 
 def handle_eval(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..evals.eval_skills import run_eval_cli
+
     code = run_eval_cli(args)
     if code:
         sys.exit(code)

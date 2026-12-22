@@ -452,11 +452,10 @@ class TestPausedWorkerPushGuard(unittest.TestCase):
 
     def test_unknown_state_or_any_guard_error_blocks(self):
         from factonio import trail
-        from factonio.entrypoints import agent_tools
 
         push = ("terminal", {"command": "git push"})
-        with _worker_env(self.card), mock.patch.object(agent_tools, "forge_write_intent",
-                                                       side_effect=RuntimeError("boom")):
+        with _worker_env(self.card), mock.patch("factonio.verification.pause.forge_write_intent",
+                                                side_effect=RuntimeError("boom")):
             self.assertIn("push guard failed closed: boom", self._block(*push))
         with _worker_env(self.card):
             trail.trail_db_path().unlink()

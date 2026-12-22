@@ -7,8 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config.config import in_worker_context
-from ..orchestrator.retry_limit import record_promise_approval, record_retry_decision
-from ..verification.retry_assessment import OUTCOMES
+from ..foundation.vocabulary import RETRY_OUTCOMES
 from .commands_common import emit_error_and_exit, emit_json
 
 # What the recorded decision allows next, by its `retry_assessment.decision_effect`.
@@ -29,7 +28,7 @@ def build_retry_decision_parser(p: Any) -> Any:
                         help="The Unit's newest assessment Card, done with a valid outcome (with --choice).")
     target.add_argument("--approve-promise", metavar="CARD_ID",
                         help="Instead: approve the promise change of this one digest-stamped Define amendment Card.")
-    p.add_argument("--choice", default=None, choices=OUTCOMES, help="The owner's one decision (with --assessment).")
+    p.add_argument("--choice", default=None, choices=RETRY_OUTCOMES, help="The owner's one decision (with --assessment).")
     p.add_argument("--why", required=True, help=(
         "The owner's reason (recorded on the Decision Trail). In a quick Workstream, different_approach and "
         "spec_conflict need no Specification amendment: this reason is the binding direction of the next Build."))
@@ -38,6 +37,8 @@ def build_retry_decision_parser(p: Any) -> Any:
 
 
 def _record(args: Any) -> dict[str, Any]:
+    from ..orchestrator.retry_limit import record_promise_approval, record_retry_decision
+
     if args.approve_promise is not None:
         if args.choice is not None:
             raise ValueError("--approve-promise takes no --choice; nothing was recorded")

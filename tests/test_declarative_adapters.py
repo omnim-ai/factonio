@@ -190,7 +190,7 @@ class TestToolSpecRegistry(unittest.TestCase):
         auto = mock.patch("factonio.entrypoints.agent_tools.effective_tool_policy", return_value="auto")  # merge/publish gate
         for attr, tool, args in cases:
             with self.subTest(attr=attr), isolated_hermes_home(), auto, \
-                    mock.patch(f"factonio.entrypoints.agent_tools.{attr}", return_value={"ok": True, "seam": attr}) as fake:
+                    mock.patch(f"factonio.repos.{attr}", return_value={"ok": True, "seam": attr}) as fake:
                 self.assertEqual(json.loads(tools[tool](args)), {"ok": True, "seam": attr})
                 self.assertEqual(fake.call_count, 1)
 
