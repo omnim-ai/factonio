@@ -119,18 +119,18 @@ def assessment_proofs(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlit
                      and built.get((str(r[0]), parse_unit_slug(r[4])), 0) < int(r[1])})
     if not asking:
         return dict.fromkeys(assessed.values(), "")
-    digests, ids = {n: hashlib.sha256() for n in asking}, list[str]()
+    digests, ids = {n: hashlib.sha256() for n in asking}, {n: set[str]() for n in asking}
     for sql in (f"SELECT {ws}, t.id, t.rowid, t.title, t.body, t.status, t.skills, t.idempotency_key FROM tasks t WHERE {ws} "
                 "IN ({placeholders}) ORDER BY t.rowid",
                 f"SELECT {ws}, r.task_id, r.id, r.profile, r.status, r.outcome, r.metadata FROM tasks t JOIN task_runs r ON "
                 f"r.task_id = t.id WHERE {ws} IN ({{placeholders}}) ORDER BY r.id"):
         for row in chunked_in_query(kconn, sql, asking):
             digests[str(row[0])].update(repr(tuple(row)).encode("utf-8", "replace"))
-            ids.append(str(row[1]))
-    links = sorted(load_card_parents(kconn, sorted(set(ids)), strict=True).items())
+            ids[str(row[0])].add(str(row[1]))
+    links = load_card_parents(kconn, sorted(set().union(*ids.values())), strict=True)
     rows = _retry_trail(tconn, asking, {c: n for c, n in assessed.items() if n in digests}) or {}
     for n in asking:
-        digests[n].update(repr((links, rows.get(n), restricted_scenario_names(n))).encode("utf-8", "replace"))
+        digests[n].update(repr((sorted((c, found) for c, found in links.items() if c in ids[n]), rows.get(n), restricted_scenario_names(n))).encode("utf-8", "replace"))
     return {n: digests[n].hexdigest() if n in digests else "" for n in assessed.values()}
 
 

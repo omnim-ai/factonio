@@ -24,7 +24,7 @@ from ..verification.rounds import (
     ASSESSMENT_CONTRACT, COMPLETE_ASSESSMENT, COMPLETION_ACTOR, COMPLETION_RESULT, completion_terms, run_problem,
 )
 from .common import facade
-from .guards import spawn_records
+from .guards import RetryStoreUnavailable, spawn_records
 
 _LOG = logging.getLogger("factonio.assessment_completion")
 
@@ -39,7 +39,9 @@ def report_assessment_result(card_id: str, metadata: Any, db_path: Path) -> None
     if card is None:
         return
     workstream = str(card["workstream"])
-    _, _, runs = query_workstream_cards(db_path, workstream=workstream)
+    status, _, runs = query_workstream_cards(db_path, workstream=workstream)
+    if status != "ok":  # never an absent run: the completion waits
+        raise RetryStoreUnavailable(f"kanban.db is {status}; the assessment result cannot be recorded, retry kanban_complete.")
     listed, rows = runs.get(card_id) or [], spawn_records(workstream, [card_id])
     if not newer_contract(card, rows) or not listed or listed[-1].get("outcome") is not None:
         return

@@ -134,7 +134,7 @@ def _text(value: Any, cap: int, roots: Sequence[str], hidden: Optional[Collectio
         return HOLDOUT_REDACTED, False
     shown = served_text(folded if typed else barrier_text(folded), cap, roots) or HOLDOUT_REDACTED
     exact = value.strip()  # shown as it is recorded when it is one line: its spaces can be part of the repair
-    return exact if shown == folded and exact.isprintable() else shown, len(folded) > cap
+    return exact if shown == folded and exact.isprintable() and len(exact) <= cap else shown, len(folded) > cap
 
 
 class _Ctx(NamedTuple):

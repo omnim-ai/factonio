@@ -281,6 +281,44 @@ class TestEarlyAssessmentReadAndSpendAgree(_Transitions):
                 self.assertEqual(choices(), 0)
             self.assertEqual(choices(), 4)
 
+    def test_early_assessment_a_recorded_run_that_now_contradicts_itself_freezes_its_grant(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            _early(answer="complete_fix")
+            with _run_as("t_v1", status="failed"):
+                self.step(builds=0, decisions=1, phase="source_contradicted")
+            self.step(builds=1, decisions=1, ok=True, phase="source_restored")
+
+    def test_early_assessment_a_lost_panel_member_starts_no_build_while_budget_is_left(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            repeat_board({**REOPENED, "prior_findings": [], "findings": [dict(trl.UNRELATED)]},
+                         header=trl.PANEL.format("r2", "openai"))
+            trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-svc", phase="verify", result="spawned", evidence={
+                "panel_id": "vp_r2", "panel_lanes": [{"verify_code_task_id": cid} for cid in ("t_v2", "t_gone")]})
+            self.step(builds=0, decisions=0, assessments=0, phase="member_lost")
+
+    def test_early_assessment_an_unreadable_board_makes_the_completion_wait(self):
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.orchestrator import assessment_completion as completion
+        from factonio.orchestrator.guards import RetryStoreUnavailable
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=9)
+            aid = _stop()
+            with mock.patch.object(completion, "query_workstream_cards", return_value=("unreadable", [], {})), \
+                    self.assertRaises(RetryStoreUnavailable):
+                completion.report_assessment_result(aid, {**_full_fix(aid), **DIAGNOSIS}, resolve_kanban_db_path())
+
+    def test_early_assessment_a_served_term_never_exceeds_its_cap(self):
+        from factonio.projections import retry_limit as view
+
+        text, cut = view._text("a" + " " * 10_000 + "b", 80, (), ())
+        self.assertEqual((text, cut), ("a b", False))
+        self.assertEqual(view._text(LITERAL, 80, (), ()), (LITERAL, False))
+
     def test_early_assessment_a_result_hermes_would_store_redacted_is_refused_first(self):
         from factonio.entrypoints import agent_tools_retry as hooks
 

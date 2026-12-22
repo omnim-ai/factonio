@@ -505,7 +505,7 @@ def _unit_evidence(rounds: _Rounds, tasks: Any, unit: Optional[str], unfinished:
     claims it."""
     evidence, newest = _evidence(rounds, tasks, unit, unfinished), rounds.newest() if unit_builds(tasks, unit) else []
     bad = tuple(dict.fromkeys([*evidence.unreadable, *(
-        str(c["id"]) for c in newest if rounds.final(c)[1] is None
+        str(c["id"]) for c in newest if rounds.final(c)[1] is None or c.get("lost")
         or rounds.unreadable(c) and (required or c.get("phase") != "build" and bool(rounds.runs.get(c["id"])))
         or required and rounds.final(c)[0] is None and str(c.get("status") or "").strip().lower() == "done")]))
     if bad:
@@ -529,7 +529,7 @@ def damaged_records(records: Any, rounds: _Rounds) -> list[str]:
         card = cards.get(str(r.get("card_id")))
         run = None if card is None else next((x for x in rounds.runs.get(card["id"]) or ()
                                               if str(x.get("id")) == r.get("run_id")), None)
-        if card is None or run is None or record_of(card, run, rounds.build_parents(card)) != r:
+        if card is None or run is None or contradicted(run) or record_of(card, run, rounds.build_parents(card)) != r:
             out.append(str(r.get("card_id")))
     return out
 
