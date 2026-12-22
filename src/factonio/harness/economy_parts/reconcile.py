@@ -8,11 +8,10 @@ A contradiction withdraws credit or a measurement, never picks a winner, and nev
 from __future__ import annotations
 
 import dataclasses
-from collections import Counter
 from typing import Any, Callable, Hashable, Iterable, Mapping, NamedTuple, Optional, Sequence, TypeVar
 
 from .evidence import EARLIER_HEAD, OTHER_CHANGE, UNSETTLED, Attempt, Result, Source, attempt_order
-from .intake import DIMENSIONS, Expected, Intake, Raw, admit, as_object, expected, listed_jobs, row_claims, unreadable
+from .intake import DIMENSIONS, Enclosing, Expected, Intake, Raw, admit, as_object, expected, listed_jobs, row_claims, unreadable
 from .records import (
     CANCEL_REASONS, DISPUTED, OBJECT, Identity, Instant, Job, attempt_number, bounds_of, canonical, claim, ends_of, instant, one, ordered,
     positive_time, read_job, receipt_jobs, stated_points, status_of, usable,
@@ -25,6 +24,9 @@ Slot = tuple[Optional[str], ...]  # a job id, else job, shard and target
 _RECEIPT_CHECKS = ("ok", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync")
 CONFLICTING = "conflicting_records"
 RELISTED = "relisted_conflict"
+RENAMED = "job_renamed"
+# Disputes over whose work a round is, unlike those over its order or time: it is charged to and failed by nobody.
+_OWNERLESS = frozenset({"scope_conflict", "trigger_conflict", "workflow_conflict", CONFLICTING, "shared_receipt", "shared_execution"})
 
 
 class Pointer(NamedTuple):
@@ -206,16 +208,18 @@ def _round(group: Sequence[Intake], side: Expected) -> Round:
                                         *(read_job(job, workflow, hook=True) for job in receipt_jobs(as_object(record.raw.get("receipt"))))] for record in group]
     pointers = [] if first.mixed else [Pointer(attempt_number(job["run_attempt"]) or 0, read_job(job, workflow), row_claims(job, record.scope))
                                        for record in group for at, job in enumerate(listed_jobs(record.raw)) if at in record.pointers]
+    own = tuple(_own_jobs(listings))
+    renamed = any(len({name[1:] for name in job.names}) > 1 for job in own)  # no later round settles which job that was
     notes = ((len(group) > 1, "repeated_reference"), (clash or runner is not None and usable(runner) is None, "allocation_unresolved"))
     attempt = Attempt(
         order=first.order, source=Source(first.run, first.round, receipts), number=number, scope=first.scope, values=values,
         stated=("unknown", None) if first.mixed else merged_result([_stated_result(raw) for raw in raws]),
-        cancel_reason=next(iter(cancel)) if len(cancel) == 1 else None, jobs=tuple(_own_jobs(listings)), runner=usable(runner), start=start, end=end,
+        cancel_reason=next(iter(cancel)) if len(cancel) == 1 else None, jobs=own, runner=usable(runner), start=start, end=end,
         triggered=_same_instant([instant(raw, "triggered_ms", "created_at") for raw in raws]), completed=DISPUTED if end.bad else completed,
         bounds=(_union(bounds, lambda both: both[0]), _union(bounds, lambda both: both[1])),
         triggers_at=_union(raws, lambda raw: stated_points(raw, "triggered_ms", "created_at")),
         completed_at=_union(raws, lambda raw: stated_points(raw, "completed_ms", "completed_at")),
-        reasons=tuple(sorted({*faults, *context})), partial=any(map(unreadable, raws)),
+        reasons=tuple(sorted({*faults, *context, *([RENAMED] if renamed else [])})), partial=any(map(unreadable, raws)),
         attributed=all(record.attributable for record in group) and not torn and "head_sha" in values,
         worked=any(map(positive_time, raws)) or any(positive_time(receipt) or any(bounds_of(receipt)) for receipt in (as_object(raw.get("receipt")) for raw in raws)),
         notes=tuple(note for found, note in notes if found), references=len(group))
@@ -232,10 +236,7 @@ def _rounds(records: Sequence[Intake], side: Expected) -> list[Round]:
     groups: dict[str, list[Intake]] = {}
     for record in records:
         groups.setdefault(canonical([record.run, record.round] if record.numbered and not record.faults else record.order), []).append(record)
-    claims = Counter((group[0].run, group[0].round) for group in groups.values() if group[0].numbered)
-    # a record that fails a check beside others of its round may only tell of the same work: it is no charge of its own
-    return [row if not group[0].faults or claims[group[0].run, group[0].round] < 2 else row._replace(attempt=dataclasses.replace(row.attempt, attributed=False))
-            for group in groups.values() for row in [_round(group, side)]]
+    return [_round(group, side) for group in groups.values()]
 
 
 # --- the rounds against each other -------------------------------------------------------------------------------------
@@ -251,7 +252,8 @@ def _by_run(attempts: Iterable[Attempt]) -> dict[str, list[Attempt]]:
 
 
 def _flagged(attempt: Attempt, *reasons: str) -> Attempt:
-    return dataclasses.replace(attempt, reasons=tuple(sorted({*attempt.reasons, *reasons}))) if reasons else attempt
+    return dataclasses.replace(attempt, reasons=tuple(sorted({*attempt.reasons, *reasons})),
+                               attributed=attempt.attributed and _OWNERLESS.isdisjoint(reasons)) if reasons else attempt
 
 
 def _links(attempt: Attempt) -> frozenset[Link]:
@@ -278,17 +280,21 @@ class _Clock(NamedTuple):
     opened: Optional[float]  # its trigger, else its first known start
     first: Optional[float]  # its earliest known moment
     finished: Optional[float]
+    began: Optional[float]  # its last known start of any work
+    last: Optional[float]  # its latest known moment, be it only a start
+
+
+def _known(utc: bool, *groups: Iterable[Instant]) -> list[float]:
+    return [p.ms for points in groups for p in points if p.ms is not None and p.utc == utc]
 
 
 def _clock(attempt: Attempt, utc: bool) -> _Clock:
-    def known(*groups: Iterable[Instant]) -> list[float]:
-        return [p.ms for points in groups for p in points if p.ms is not None and p.utc == utc]
-
-    trigger = known(attempt.triggers_at)
-    starts = known(attempt.bounds[0], *(job.starts for job in attempt.own))
-    ends = known(attempt.bounds[1], attempt.completed_at, *(job.ends for job in attempt.own))
-    return _Clock(max(trigger, default=None), min(trigger or starts, default=None),
-                  min([*trigger, *starts, *ends], default=None), max(ends, default=None))
+    trigger = _known(utc, attempt.triggers_at)
+    starts = _known(utc, attempt.bounds[0], *(job.starts for job in attempt.own))
+    ends = _known(utc, attempt.bounds[1], attempt.completed_at, *(job.ends for job in attempt.own))
+    every = [*trigger, *starts, *ends]
+    return _Clock(max(trigger, default=None), min(trigger or starts, default=None), min(every, default=None), max(ends, default=None),
+                  max(starts, default=None), max(every, default=None))
 
 
 def _came_first(later: _Clock, earlier: _Clock) -> bool:
@@ -297,6 +303,8 @@ def _came_first(later: _Clock, earlier: _Clock) -> bool:
         return True
     if later.finished is None:
         return False
+    if earlier.began is not None and later.finished < earlier.began:
+        return True  # some work of the earlier one began only once the later one was over
     if earlier.trigger is None and earlier.opened is not None and later.finished <= earlier.opened:
         return later.opened is None or later.opened < earlier.opened
     unplaced = None in (later.opened, earlier.opened) or (later.trigger is None and earlier.trigger is None)
@@ -310,7 +318,7 @@ def _overlapping(peers: Sequence[Attempt]) -> bool:
         for clock in (_clock(a, utc) for a in peers):
             if clock.first is not None and clock.first < over:
                 return True
-            over = max(over, clock.finished if clock.finished is not None else over)
+            over = max(over, clock.last if clock.last is not None else over)
     return False
 
 
@@ -353,13 +361,24 @@ def _apart(told: Instant, known: Instant) -> bool:
     return told.bad and not known.bad or None not in (told.ms, known.ms) and told != known
 
 
-def _misplaced(told: Instant, known: Instant, ran: Attempt, lister: Attempt) -> bool:
-    """Is a time that only the listing states impossible for the round that ran the job, before it began or after the
-    round that lists it did?"""
-    if known.ms is not None or known.bad or told.ms is None:
+def _misplaced(told: Job, job: Job, ran: Attempt, peers: Iterable[Attempt]) -> bool:
+    """Is a time that only the listing states impossible for ``job``? It must agree with the other end of it, lie within
+    the round ``ran`` that ran it, and be after every earlier and before every later one of the ``peers`` of its run."""
+    pairs = ((told.start, job.start), (told.end, job.end))
+    added = [new for new, known in pairs if known.ms is None and not known.bad and new.ms is not None]
+    if not added:
         return False
-    begun, over = _clock(ran, told.utc).trigger, _clock(lister, told.utc).first
-    return begun is not None and told.ms < begun or over is not None and told.ms > over
+    start, end = (known if known.ms is not None or known.bad else new for new, known in pairs)
+    if None not in (start.ms, end.ms) and start.utc == end.utc and (end.ms or 0) < (start.ms or 0):
+        return True
+    here = ran.source.round or 0
+    for point in added:
+        clocks = [(peer.source.round or 0, _clock(peer, point.utc)) for peer in peers]
+        since = [*_known(point.utc, ran.triggers_at, ran.bounds[0]), *(c.last for at, c in clocks if at < here and c.last is not None)]
+        until = [*_known(point.utc, ran.completed_at, ran.bounds[1]), *(c.first for at, c in clocks if at > here and c.first is not None)]
+        if (point.ms or 0) < max(since, default=float("-inf")) or (point.ms or 0) > min(until, default=float("inf")):
+            return True
+    return False
 
 
 def _strays(pointer: Pointer, *known: Attempt) -> bool:
@@ -368,7 +387,7 @@ def _strays(pointer: Pointer, *known: Attempt) -> bool:
     return any(value != context.get(name, value) for name, value in pointer.claims.items())
 
 
-def _contradicts(pointer: Pointer, ran: Attempt, job: Job, lister: Attempt) -> bool:
+def _contradicts(pointer: Pointer, ran: Attempt, job: Job, lister: Attempt, peers: Iterable[Attempt]) -> bool:
     """Does the listing say anything of ``job`` that the round that ran it does not bear out? A pass or a time only the
     listing states is no contradiction, but supplies nothing either; anything adverse is one."""
     told = pointer.job
@@ -381,7 +400,7 @@ def _contradicts(pointer: Pointer, ran: Attempt, job: Job, lister: Attempt) -> b
     ran_after_all = job.status == "not_run" and told.signalled and not job.signalled
     unread = "quarantine_unreadable" in told.notes and "quarantine_unreadable" not in job.notes
     return any((status, cases, named, held, _strays(pointer, ran, lister), timed, ran_after_all, unread, bool(told.faults - job.faults),
-                *(_apart(*ends) or _misplaced(*ends, ran, lister) for ends in ((told.start, job.start), (told.end, job.end)))))
+                _apart(told.start, job.start), _apart(told.end, job.end), _misplaced(told, job, ran, peers)))
 
 
 def _disputed(job: Job, told: Iterable[Job]) -> Job:
@@ -394,6 +413,7 @@ def _pointed(rounds: Sequence[Round]) -> list[Attempt]:
     """The attempts with every pointer checked against its original and shown as that."""
     homes = {(a.source.run, a.source.round): at for at, (a, _) in enumerate(rounds) if not a.unsound}
     attempts = [a for a, _ in rounds]
+    runs = _by_run(a for a in attempts if not a.unsound)
     wrong: dict[tuple[int, Optional[str]], list[Job]] = {}
     liars: set[int] = set()
     shown: dict[int, dict[str, tuple[Optional[int], Job]]] = {}
@@ -405,7 +425,7 @@ def _pointed(rounds: Sequence[Round]) -> list[Attempt]:
             shown.setdefault(at, {})[canonical([pointer.round, uid])] = (None if ran is None else home, pointer.job if ran is None else ran)
             if ran is None and _strays(pointer, attempt):  # nothing vouches for its context, so only that of the listing could
                 liars.add(at)
-            elif home is not None and ran is not None and not attempt.unsound and _contradicts(pointer, attempts[home], ran, attempt):
+            elif home is not None and ran is not None and not attempt.unsound and _contradicts(pointer, attempts[home], ran, attempt, runs[attempt.source.run or ""]):
                 wrong.setdefault((home, uid), []).append(pointer.job)
                 liars.add(at)
     own = [tuple(_disputed(job, wrong[at, job.uid]) if (at, job.uid) in wrong else job for job in a.jobs) for at, a in enumerate(attempts)]
@@ -428,9 +448,9 @@ def _identified(attempt: Attempt) -> Attempt:
         parent=job.parent and canonical([origin, job.parent])) for job in attempt.jobs))
 
 
-def read_side(records: Iterable[Raw], side: Raw, subject: Mapping[str, str]) -> list[Attempt]:
+def read_side(records: Iterable[Raw], side: Raw, subject: Mapping[str, str], around: Enclosing) -> list[Attempt]:
     """The attempts of one side, each round once, settled among themselves."""
-    rounds = _reconciled(_rounds(admit(records, side, subject), expected(side)))
+    rounds = _reconciled(_rounds(admit(records, side, subject, around), expected(side)))
     return _pointed([row._replace(attempt=_identified(row.attempt), pointers=tuple(
         p._replace(job=dataclasses.replace(p.job, parent=p.job.parent and canonical([[row.attempt.source.run, p.round], p.job.parent]))) for p in row.pointers))
         for row in rounds])

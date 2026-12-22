@@ -326,7 +326,10 @@ class TestGoverningEvidence(Refusing):
             for index in (0, 1):
                 self.refused(both(retest(index), put(ATTEMPT + field, value)), code)
             whole = both(put(ATTEMPT + field, value), lambda d: d["proposed"]["attempts"].append({**rerun(), "ok": None, "outcome": "passed"}))
-            self.assertEqual(report(change=whole)["protection"], "intact", value)
+            if code == "execution_conflict":  # work said not to have run although it did stays open, whatever came later
+                self.refused(whole, code)
+            else:
+                self.assertEqual(report(change=whole)["protection"], "intact", value)
 
     def test_no_repetition_settles_an_unreadable_or_disputed_statement(self) -> None:
         self.refused(again(outcome="neutral"), "conflicting_evidence")
@@ -639,7 +642,9 @@ class TestPhysicalOrder(Refusing):
                     jobs.append({**jobs[0], "name": alias})
                 found = report(change=twice)
                 self.assertEqual((found["protection"], deltas(found)),
-                                 ("failed" if xml == self.RED else "insufficient_evidence", [None] * 4), alias)
+                                 ("insufficient_evidence", [None] * 4), alias)
+                self.assertIn("job_renamed", codes(found))
+                self.refused(both(twice, lambda d: d["proposed"]["attempts"].append({**rerun(), "attempt": 3, "run_attempt": 3, "triggered_ms": 8000})), "job_renamed")
                 self.assertEqual(found["history"][1]["failed"], int(xml == self.RED))
                 self.assertNotEqual(row(found, "static-checks")["proposed"], "passed" if alias == "lint" else "failed")
         self.assertEqual(report(change=both(retest(), lambda d: d["proposed"]["attempts"][1]["jobs"].append(
@@ -647,17 +652,18 @@ class TestPhysicalOrder(Refusing):
 
     def test_an_attempt_without_a_number_keeps_its_place(self) -> None:
         lost = put("proposed.attempts.1.attempt", None)
-        for xml, code, first in ((self.RED, "unbound_failure", 1), (self.SKIP, "unbound_result", 0)):
+        self.assertEqual(report(change=retest(junit_xml=self.RED))["history"][1]["failed"], 1)
+        for xml, code in ((self.RED, "unbound_failure"), (self.SKIP, "unbound_result")):
             found = self.refused(both(retest(junit_xml=xml), lost), code)
             history = found["history"][1]
-            self.assertEqual([history[k] for k in ("first_outcome", "attempts", "retries", "failed")], ["unknown", 2, 1, first])
+            self.assertEqual([history[k] for k in ("first_outcome", "attempts", "retries", "failed")], ["unknown", 2, 1, 0])
             self.assertNotEqual(history["final_outcome"], "passed")
             elsewhere = both(retest(junit_xml=xml), lost, put("proposed.attempts.1.run_id", "other"), put("proposed.attempts.1.run_attempt", 1))
             unordered = self.refused(elsewhere, code)["history"][1]
             self.assertEqual((unordered["first_outcome"], unordered["final_outcome"]), ("unknown", "unknown"))
         first = both(put(PROPOSED_XML, self.RED), put(ATTEMPT + "attempt", None), lambda d: d["proposed"]["attempts"].append(rerun()))
         found = report(change=first)
-        self.assertEqual((found["protection"], found["history"][1]["failed"]), ("insufficient_evidence", 1))
+        self.assertEqual((found["protection"], found["history"][1]["failed"]), ("insufficient_evidence", 0))
         self.assertEqual(deltas(found)[2:], [None, None])
         alone = report(change=put(ATTEMPT + "attempt", None))
         self.assertEqual((alone["protection"], alone["history"][1]["first_outcome"]), ("insufficient_evidence", "unknown"))
@@ -1647,7 +1653,7 @@ class TestUnverifiedPeers(Refusing):
             self.assertEqual((row(found, "unit-tests")["proposed"], found["history"][1]["final_outcome"]), ("unknown", "unknown"), jobs)
             self.refused(both(lost, third()))
             clean = report(change=both(lost, lambda d: d["proposed"]["attempts"].append({**rerun(), "attempt": 3, "run_attempt": 3})))
-            whole = jobs in ([], [{}])  # what cannot be read may be anything, whatever came later
+            whole = jobs == []  # what cannot be read or has no name may be anything, whatever came later
             self.assertEqual(clean["protection"], "intact" if whole else "insufficient_evidence", jobs)
             for fields in ({"head_sha": OTHER}, {"base_sha": OTHER}, {"change": 7, "run_id": "p", "run_attempt": 1}, {"scope": "push", "trigger": "push", "run_id": "p", "run_attempt": 1}):
                 other = report(change=both(lost, lambda d, f=fields: d["proposed"]["attempts"][1].update(f)))

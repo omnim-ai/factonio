@@ -28,8 +28,7 @@ _LABEL_RE = re.compile(r"run-([1-9][0-9]{0,18})")
 _NOT_POSITIVE_RE = re.compile(r"\s*(?:[+-]?0*|-[0-9]+)\s*")
 _SUBJECT = ("repository", "change", "branch")
 _EVENT = ("trigger", "workflow")
-# Faults that leave out some work of an attempt or its place among the others, but no doubt whose work the rest is.
-_INCOMPLETE = frozenset({"job_unreadable", "attempt_unresolved"})
+_RUN = ("run_id", "run_attempt")
 
 Raw = Mapping[str, Any]
 Run = tuple[str, int]  # a provider run and the round of it
@@ -57,7 +56,8 @@ class Intake(NamedTuple):
 
     @property
     def attributable(self) -> bool:
-        return not (self.foreign or self.faults - _INCOMPLETE)
+        """Is it known to be work of this Change? One that fails any check is not: its failure and cost are nobody's."""
+        return not (self.foreign or self.faults)
 
 
 # --- what one record says under one key --------------------------------------------------------------------------------
@@ -93,10 +93,14 @@ def _run_claim(value: Any) -> str:
     return INVALID
 
 
+def _round_claim(value: Any) -> str:
+    return UNKNOWN if value is None or is_placeholder(value) else INVALID if attempt_number(value) is None else str(value)
+
+
 _READERS: Mapping[str, Mapping[str, Callable[[Any], str]]] = {
     "repository": {"repository": text_claim, "repo": text_claim}, "change": {"change": _change_claim, "pr_number": _number_claim},
     "branch": {"branch": text_claim}, "trigger": {"trigger": text_claim}, "workflow": {"workflow": text_claim},
-    "scope": {"scope": _scope_claim}, "run": {"run_id": _run_claim},
+    "scope": {"scope": _scope_claim}, "run_id": {"run_id": _run_claim}, "run_attempt": {"run_attempt": _round_claim},
 }
 
 
@@ -186,7 +190,7 @@ def unreadable(raw: Raw) -> bool:
     if isinstance(receipt, OBJECT):
         listed += [receipt.get(key) for key in RECEIPT_ROWS]
         names = receipt.get("not_run_hooks")
-        listed.append([{} if text_or_none(n) else None for n in names] if isinstance(names, list) else names)
+        listed.append([{} if usable(text_claim(n)) else None for n in names] if isinstance(names, list) else names)
     elif receipt is not None:
         return True
     return any(rows is not None and not (isinstance(rows, list) and all(isinstance(row, OBJECT) for row in rows))
@@ -238,11 +242,13 @@ def _subject(holders: _Holders, subject: Mapping[str, str]) -> tuple[dict[str, s
 
 
 def _target_fault(receipt: Raw, subject: Mapping[str, str]) -> bool:
-    """Does a receipt leave open which Change it verified, by the name its own target mode uses?"""
+    """Does a receipt leave open which Change it verified, by the name its own target mode uses? A local one verified a
+    branch, so it is of no numbered Change, whatever number it also states."""
     if "target_mode" not in receipt:
         return False
-    key = "branch" if receipt["target_mode"] == "local" and "branch" in subject else "pr_number"
-    return receipt["target_mode"] not in ("pr", "local") or key not in receipt or usable(_READERS["branch" if key == "branch" else "change"][key](receipt[key])) is None
+    if receipt["target_mode"] == "local":
+        return "branch" not in subject or usable(text_claim(receipt.get("branch"))) is None
+    return receipt["target_mode"] != "pr" or usable(_number_claim(receipt.get("pr_number"))) is None
 
 
 class _Context(NamedTuple):
@@ -275,8 +281,6 @@ def _context(raw: Raw, own: Sequence[Raw], side: Expected, subject: Mapping[str,
             values[name] = told.value
         elif told.partial is not None:
             partial[name] = told.partial
-    stated = {"scope": scope, **{name: values.get(name) for name in _EVENT}}
-    faults |= {f"{name}_conflict" for name, value in stated.items() if not foreign and None not in (value, side(name, None)) and value != side(name, None)}
     return _Context(scope, values, partial, foreign, faults)
 
 
@@ -299,14 +303,34 @@ def claim_faults(holder: Raw, names: Iterable[str], known: Mapping[str, str]) ->
     return found
 
 
-def input_faults(document: Raw, subject: Mapping[str, str]) -> list[str]:
-    """Why the Repository and Change the input selects are no usable subject for anything to inherit."""
-    return claim_faults(document, [name for name in _SUBJECT if name in subject], subject)
+def _claimed(subject: Mapping[str, str]) -> list[str]:
+    return [*(name for name in _SUBJECT if name in subject), *_EVENT, "scope", *_RUN, "head_sha", "base_sha"]
+
+
+def input_faults(document: Raw, subject: Mapping[str, str], proposed: Raw) -> list[str]:
+    """What the input itself states that is unusable or that is not what it selects and its proposal states."""
+    alone = _Holders([proposed], [], [])
+    told = {name: _told(name, alone, None).value for name in _claimed(subject) if name not in _SUBJECT}
+    return claim_faults(document, _claimed(subject), {**{name: value for name, value in told.items() if value is not None}, **subject})
 
 
 def side_faults(side: Raw, subject: Mapping[str, str]) -> list[str]:
     """Why the context a side states is none that its attempts may refer to."""
-    return claim_faults(side, [*(name for name in _SUBJECT if name in subject), *_EVENT, "scope", "head_sha", "base_sha"], subject)
+    return claim_faults(side, _claimed(subject), subject)
+
+
+class Enclosing(NamedTuple):
+    """What encloses the attempts of a side. It supplies them nothing, but none of them may contradict it."""
+
+    claims: Mapping[str, frozenset[str]]  # every usable scope, event, run and round stated there
+    faults: frozenset[str]  # why the Repository or Change stated there is none that work can be booked to
+
+
+def enclosing(holders: Iterable[Raw], subject: Mapping[str, str], faults: Iterable[str]) -> Enclosing:
+    """The claims of ``holders`` (the side, and for the proposal the input), of which ``faults`` are known."""
+    rows = list(holders)
+    claims = {name: frozenset(v for row in rows for v in _context_claims(row, name, None)) - {INVALID, UNKNOWN} for name in ("scope", *_EVENT, *_RUN)}
+    return Enclosing(claims, frozenset(why for why in faults if why.startswith(_SUBJECT)))
 
 
 # --- where the work of one attempt comes from --------------------------------------------------------------------------
@@ -321,12 +345,20 @@ def _rounds(rows: Iterable[Raw]) -> list[Optional[int]]:
     return [attempt_number(row["run_attempt"]) for row in rows if "run_attempt" in row]
 
 
-def _origin(raw: Raw) -> tuple[Optional[str], Optional[int], frozenset[int], set[str]]:
-    """``(run, round, pointers, faults)``. Its round is what the attempt or its receipt says, never what a job does. A job
+class _Origin(NamedTuple):
+    run: Optional[str]
+    round: Optional[int]
+    pointers: frozenset[int]
+    faults: set[str]
+    said: Mapping[str, set[str]]  # every run and round it or, where it is silent, its rows state
+
+
+def _origin(raw: Raw) -> _Origin:
+    """Where the work of an attempt comes from. Its round is what the attempt or its receipt says, never what a job does. A job
     of an earlier round is only pointed to; one of a later round, or of an unclear one, has no origin."""
     receipt, jobs = as_object(raw.get("receipt")), listed_jobs(raw)
     hooks = _hooks(receipt, RECEIPT_ROWS)
-    told = _told("run", _Holders([raw, receipt], jobs, hooks), None)
+    told = _told("run_id", _Holders([raw, receipt], jobs, hooks), None)
     own, nested = _rounds((raw, receipt)), _rounds(hooks)
     listed = [attempt_number(job.get("run_attempt")) for job in jobs]
     bad = None in (*own, *nested, *_rounds(jobs))
@@ -337,21 +369,26 @@ def _origin(raw: Raw) -> tuple[Optional[str], Optional[int], frozenset[int], set
     checks = ((bad or bool(told.faults - {MIXED}) or receipt_id in (INVALID, UNKNOWN), "execution_invalid"), (MIXED in told.faults, MIXED),
               (unclear, UNRESOLVED_ORIGIN), (told.value is None and not told.faults and receipt_id is None, "execution_unidentified"))
     pointers = frozenset(i for i, at in enumerate(listed) if at is not None and now is not None and at < now)
-    return told.value, now, pointers, {why for found, why in checks if found}
+    run = told.value or told.partial
+    said = {"run_id": set() if run is None else {run}, "run_attempt": {str(at) for at in {*own} - {None} or others}}
+    return _Origin(told.value, now, pointers, {why for found, why in checks if found}, said)
 
 
 def _unidentified(job: Raw) -> bool:
-    """Does a job state an id, shard or target that is not usable? Leaving one out says something else than that."""
-    return any(claim_of(job, key) in (INVALID, UNKNOWN) for key in ("id", "shard", "target"))
+    """Has a job no usable name, or an id, shard or target that is not? Leaving out one of those says something else."""
+    return usable(claim_of(job, "name")) is None or any(claim_of(job, key) in (INVALID, UNKNOWN) for key in ("id", "shard", "target"))
 
 
-def _vet(raw: Raw, side: Expected, subject: Mapping[str, str]) -> Intake:
-    run, now, pointers, unclear = _origin(raw)
+def _vet(raw: Raw, side: Expected, subject: Mapping[str, str], around: Enclosing) -> Intake:
+    run, now, pointers, unclear, said = _origin(raw)
     jobs = listed_jobs(raw)
     found = _context(raw, [job for at, job in enumerate(jobs) if at not in pointers], side, subject)
     checks = ((attempt_number(raw.get("attempt")) is None, "attempt_unresolved"), (unreadable(raw), "job_unreadable"),
-              (any(map(_unidentified, jobs)), "job_identity_invalid"))
-    faults = {*found.faults, *unclear, *(why for bad, why in checks if bad), *(why for at in pointers for why in _reference_faults(jobs[at], found.scope))}
+              (any(map(_unidentified, (*jobs, *_hooks(as_object(raw.get("receipt")), RECEIPT_ROWS)))), "job_identity_invalid"))
+    context = {"scope": found.scope, **{name: found.values.get(name) for name in _EVENT}}
+    stated: dict[str, set[str]] = {**said, **{name: {value} for name, value in context.items() if value is not None}}
+    apart = {f"{name}_conflict" for name, values in stated.items() if not found.foreign and values and around.claims[name] - values}
+    faults = {*found.faults, *unclear, *apart, *around.faults, *(why for bad, why in checks if bad), *(why for at in pointers for why in _reference_faults(jobs[at], found.scope))}
     return Intake(raw, canonical(order_free(raw)), found.scope, found.values, found.partial, run, now, found.foreign, frozenset(faults),
                   all(map(_is_numbered, (raw, *jobs))), pointers)
 
@@ -399,10 +436,11 @@ def _linked(records: Sequence[Intake]) -> list[Intake]:
     return [r._replace(faults=r.faults | {*faults(r)}) for r in records]
 
 
-def admit(records: Iterable[Raw], side: Raw, subject: Mapping[str, str]) -> list[Intake]:
+def admit(records: Iterable[Raw], side: Raw, subject: Mapping[str, str], around: Enclosing) -> list[Intake]:
     """Every attempt of ``side`` in a stable order, each with all it fails."""
     wanted = expected(side)
-    found = sorted((_vet(raw, wanted, subject) for raw in records), key=lambda r: r.order)
+    found = sorted((_vet(raw, wanted, subject, around) for raw in records), key=lambda r: r.order)
     several = not _apart(list({r.order: r for r in found}.values()))
-    found = [r._replace(faults=r.faults | {UNNUMBERED}) if not r.numbered and (several or _is_retry(r.raw)) else r for r in found]
+    later = bool(around.claims["run_attempt"] - {"1"})  # what encloses them says it is a retry, but gives no attempt its number
+    found = [r._replace(faults=r.faults | {UNNUMBERED}) if not r.numbered and (several or later or _is_retry(r.raw)) else r for r in found]
     return _linked(found)

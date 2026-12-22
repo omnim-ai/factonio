@@ -137,14 +137,15 @@ def _total(attrs: dict[str, str], *names: str) -> float:
 
 
 class _Suite:
-    """What an open suite states of its cases, against what its rows show: failed or errored, and not executed."""
+    """What an open suite states of its cases, against what its rows show: failures and errors together, each of them
+    alone, and not executed. One case that both failed and errored is one of each, never two of either."""
 
     __slots__ = ("first", "seen", "stated")
 
     def __init__(self, first: int, attrs: dict[str, str]) -> None:
         self.first = first  # the index of its first row
-        self.stated = (_total(attrs, "failures", "errors"), _total(attrs, "skipped", "disabled"))
-        self.seen = [0.0, 0.0]
+        self.stated = (_total(attrs, "failures", "errors"), _total(attrs, "failures"), _total(attrs, "errors"), _total(attrs, "skipped", "disabled"))
+        self.seen = [0.0] * len(self.stated)
 
     def add(self, *counts: float) -> None:
         self.seen = [seen + count for seen, count in zip(self.seen, counts, strict=True)]
@@ -189,7 +190,8 @@ class _CaseReader:
         role = self.path.pop()
         if role == "testcase":
             found = self.rows[-1].adverse()
-            self.suites[-1].add(len(found & {"error", "failure", "flaky"}), bool(found & {"skipped", "not_run"}))
+            kinds, bad = len(found & {"error", "failure"}), bool(found & {"error", "failure", "flaky"})
+            self.suites[-1].add(max(kinds, bad), bad, bad, bool(found & {"skipped", "not_run"}))
         elif role:
             suite = self.suites.pop()
             if not suite.explained():

@@ -12,6 +12,7 @@ import itertools
 import json
 import re
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import Any, Iterable, NamedTuple, Optional, Sequence, TypeVar
 
 from ...foundation.ports import CaseReportParser, ReportParseError, is_finite_number
@@ -53,7 +54,11 @@ MAX_NAME = 120
 INVALID = "\0"
 # One whose record says that it is not known: no default and no other fact of that record stands in for it.
 UNKNOWN = "\0unknown"
-_PLACEHOLDERS = frozenset({"unknown", "none", "null", "n/a", "tbd"})
+# What stands for no value once any brackets or marks around it are gone; "" is one made of such marks alone.
+_PLACEHOLDERS = frozenset({"", "unknown", "none", "null", "nil", "undefined", "n/a", "na", "tbd", "tba", "missing", "unset", "unspecified"})
+_AROUND_RE = re.compile(r"^[\W_]+|[\W_]+$")
+# Letters, marks and symbols that count as printable and show nothing: fillers, joiners and variation selectors.
+_BLANK_RE = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
 MAX_DEPTH = 64
 # A case that passed only after a failure recorded inside the same report.
 FLAKY = "flaky"
@@ -161,9 +166,16 @@ def public_shard(value: Optional[str], private: Private = NO_BRANCHES) -> Option
     return value if value is not None and value not in private and _SHARD_RE.fullmatch(value) else shown_name(value, private)
 
 
+def _visible(value: str) -> str:
+    """What a reader sees of ``value``: no control, format or zero-width characters, and no blanks around it."""
+    if value.isascii() and value.isprintable():
+        return value.strip()
+    return _BLANK_RE.sub("", "".join(c for c in value if c.isprintable())).strip()
+
+
 def text_or_none(value: Any) -> Optional[str]:
-    """A usable identity string: non-blank and free of NUL; anything else is absent, never coerced."""
-    return value if isinstance(value, str) and value.strip() and "\0" not in value else None
+    """A usable identity string: something visible and free of NUL; anything else is absent, never coerced."""
+    return value if isinstance(value, str) and "\0" not in value and _visible(value) else None
 
 
 def identifier(value: Any) -> Optional[str]:
@@ -173,8 +185,14 @@ def identifier(value: Any) -> Optional[str]:
     return str(value) if type(value) is int else text_or_none(value) or INVALID
 
 
+@lru_cache(maxsize=1024)  # one input states the same few identities over and over
+def _names_nothing(value: str) -> bool:
+    shown = _visible(value)
+    return bool(shown) and _AROUND_RE.sub("", shown).lower() in _PLACEHOLDERS
+
+
 def is_placeholder(value: Any) -> bool:
-    return isinstance(value, str) and value.strip().lower() in _PLACEHOLDERS
+    return isinstance(value, str) and _names_nothing(value)
 
 
 def claim(value: Any) -> Optional[str]:
@@ -201,10 +219,13 @@ def milliseconds(value: Any) -> Optional[float]:
     return value if is_finite_number(value) and 0 <= value <= MAX_MS else None
 
 
+SHOWN_DIGITS = 3  # decimals of a ms
+
+
 def shown_ms(value: Optional[float]) -> Optional[float]:
     if value is None:
         return None
-    rounded = round(value, 3)
+    rounded = round(value, SHOWN_DIGITS)
     return int(rounded) if rounded == int(rounded) else rounded
 
 
@@ -291,6 +312,11 @@ def status_of(raw: Mapping[str, Any]) -> tuple[str, Optional[str]]:
     return status, "result_unrecognized" if status == "unknown" else None
 
 
+def _says_failed(raw: Mapping[str, Any]) -> bool:
+    """Does any outcome field report a failure, whatever the others say?"""
+    return any(read(raw[key]) == "failed" for key, read in _OUTCOME_READERS.items() if raw.get(key) is not None)
+
+
 CaseKey = tuple[str, str]
 CaseResults = Mapping[CaseKey, tuple[str, ...]]
 Identity = tuple[Optional[str], ...]
@@ -364,7 +390,8 @@ def _quarantined(raw: Mapping[str, Any]) -> tuple[frozenset[CaseKey], bool]:
 
 
 def _read_cases(raw: Mapping[str, Any]) -> tuple[Optional[CaseResults], Optional[str]]:
-    """``(outcomes by structured case name, reason)`` of a job's literal ``junit_xml``."""
+    """``(outcomes by structured case name, reason)`` of a job's literal ``junit_xml``. A row without a name is no owed
+    case, but still shows that something ran and what came of it."""
     text = raw.get("junit_xml")
     if text is None:
         return None, "case_evidence_missing"
@@ -377,9 +404,8 @@ def _read_cases(raw: Mapping[str, Any]) -> tuple[Optional[CaseResults], Optional
         return None, "case_evidence_invalid"
     found: dict[CaseKey, tuple[str, ...]] = {}
     for classname, name, outcome in rows:
-        if name is not None:
-            key = (classname or "", name)
-            found[key] = (*found.get(key, ()), outcome if outcome in (FLAKY, CONTRADICTED) else _word_status(outcome))
+        key = (classname or "", name or "")
+        found[key] = (*found.get(key, ()), outcome if outcome in (FLAKY, CONTRADICTED) else _word_status(outcome))
     return found, None
 
 
@@ -410,12 +436,12 @@ def _detail(raw: Mapping[str, Any], start: Instant) -> dict[str, Optional[float]
     return found
 
 
-def _faults(status: str, cases: Optional[CaseResults], quarantined: frozenset[CaseKey]) -> frozenset[Fault]:
+def _faults(failed: bool, cases: Optional[CaseResults], quarantined: frozenset[CaseKey]) -> frozenset[Fault]:
     """Every adverse result one record states, case by case."""
     found: set[Fault] = {(key, "failed" if word in ("failed", FLAKY) else word)
                          for key, words in (cases or {}).items() for word in words if word not in ("passed", CONTRADICTED)}
     found |= {(key, "quarantined") for key in quarantined}
-    return frozenset(found | ({(None, "failed")} if status == "failed" else set()))
+    return frozenset(found | ({(None, "failed")} if failed else set()))
 
 
 def points(*given: Instant) -> frozenset[Instant]:
@@ -444,7 +470,7 @@ def read_job(raw: Mapping[str, Any], workflow: Optional[str] = None, hook: bool 
     checks = ((unreadable, "quarantine_unreadable"), (None in detail.values(), "detail_unreadable"))
     return Job(identity, uid, parent, runner, status, reason, start, end,
                not {INVALID, UNKNOWN} & {*named}, cases, quarantined, case_reason, detail,
-               frozenset([identity]), starts, ends, _faults(status, cases, quarantined), positive_time(raw), hook,
+               frozenset([identity]), starts, ends, _faults(_says_failed(raw), cases, quarantined), positive_time(raw), hook,
                notes=tuple(note for found, note in checks if found))
 
 
@@ -458,7 +484,8 @@ _HOOK_FACTS = (*_OUTCOME_READERS, "head_sha", "base_sha", "journey_base_sha", "p
 
 def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The raw jobs of a Mechanical Verification receipt: hook wall times explain, they never measure a runner. ``ok`` is
-    the verdict of the whole hook (its report gate and reruns too), so a clean exit of its command does not dispute it."""
+    the verdict of the whole hook (its report gate and reruns too), so a clean exit of its command does not dispute it. A
+    pass of an optional hook, or of one of another kind, is none of the required hook that has the same name."""
     def rows(key: str) -> list[Any]:
         value = receipt.get(key)
         return value if isinstance(value, list) else []
@@ -467,8 +494,18 @@ def receipt_jobs(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
         gated = row.get("ok") is False and _exit_status(row.get("exit_code")) == "passed"
         return {k: row[k] for k in _HOOK_FACTS if k in row and not (gated and k == "exit_code")}
 
-    jobs = [{"name": r.get("name"), **stated(r)}
-            for r in (*rows("hook_results"), *rows("optional_hook_results")) if isinstance(r, OBJECT)]
+    kinds: dict[str, list[Any]] = {}
+    for hook in rows("required_hooks"):
+        if isinstance(hook, OBJECT) and hook.get("optional") is not True:
+            kinds.setdefault(canonical(hook.get("name")), []).append(hook.get("kind"))
+
+    def result(row: Mapping[str, Any], optional: bool) -> dict[str, Any]:
+        facts, wanted = stated(row), kinds.get(canonical(row.get("name")), [])
+        other = optional or row.get("optional") is True or "kind" in row and None not in wanted and row["kind"] not in wanted
+        lent = bool(wanted) and other and status_of(facts)[0] == "passed"
+        return {"name": row.get("name"), **{k: v for k, v in facts.items() if not (lent and k in _OUTCOME_READERS)}}
+
+    jobs = [result(r, key == "optional_hook_results") for key in RECEIPT_ROWS[1:] for r in rows(key) if isinstance(r, OBJECT)]
     jobs += [{"name": name, "outcome": "not_run"} for name in rows("not_run_hooks")]
     seen = {canonical(job["name"]) for job in jobs}
     declared = [r.get("name") for r in rows("required_hooks") if isinstance(r, OBJECT)]
@@ -562,9 +599,9 @@ def read_obligation(raw: Mapping[str, Any], label: str, private: Private = NO_BR
 
 def usable_rows(rows: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
     """The obligation entries with a usable id, by id; a repeated id is ambiguous, so the whole input is refused."""
-    usable = [r for r in rows if isinstance(r, OBJECT) and text_or_none(r.get("id")) is not None]
-    found = {r["id"]: r for r in usable}
-    require(len(found) == len(usable), "obligation ids must be unique")
+    named = [r for r in rows if isinstance(r, OBJECT) and usable(text_claim(r.get("id"))) is not None]
+    found = {r["id"]: r for r in named}
+    require(len(found) == len(named), "obligation ids must be unique")
     return found
 
 

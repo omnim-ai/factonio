@@ -8,11 +8,12 @@ subtotal is only ever partial); child spans, waits and repeated references are n
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
 from .evidence import SURE, UNPLACED, Attempt, Finding, answers, attempt_order, matches
-from .records import WAIT_KEYS, Instant, Interval, Job, Names, Obligation, Private, canonical, milliseconds, public_name, shown_ms
+from .records import SHOWN_DIGITS, WAIT_KEYS, Instant, Interval, Job, Names, Obligation, Private, canonical, milliseconds, public_name, shown_ms
 
 VIEWS: tuple[str, ...] = ("recurring", "delivery")
 METRICS: tuple[str, ...] = ("runner_ms", "elapsed_ms")
@@ -112,8 +113,14 @@ def allocate(attempts: Sequence[Attempt], names: Names) -> Allocation:
                                  None if a.runner is None else _session_key(a), job.status in _FREE and not job.signalled) for a in mine for job in a.own}
     loose = frozenset(key for key, work in works.items() if work.parent is not None and _cover_of(work, works, works.keys()) is None)
     works.update({work.key: work for work in map(_session, mine) if work is not None})
-    unknown = frozenset(a.order for a in mine if a.runner is None and (a.partial or a.mixed or "allocation_unresolved" in a.notes or not a.own))
+    unknown = frozenset(a.order for a in mine if a.runner is None and (a.partial or a.mixed or "allocation_unresolved" in a.notes or not a.own
+                                                                        or _untimed(a)))
     return Allocation(works, unknown, loose)
+
+
+def _untimed(attempt: Attempt) -> bool:
+    """Did an attempt that says it never ran show that it did, without a job that accounts for it? That is not known to be free."""
+    return attempt.stated[0] == "not_run" and attempt.signalled and all(job.status in _FREE and not job.signalled for job in attempt.own)
 
 
 def _cover_of(work: Work, works: Mapping[str, Work], chosen: Iterable[str]) -> Optional[str]:
@@ -137,7 +144,8 @@ def _uncovered(start: float, end: float, until: float) -> tuple[float, float]:
 
 def bill(allocation: Allocation, chosen: frozenset[str]) -> Bill:
     """What the ``chosen`` works add up to: time one named runner already spent is not charged twice, and spans of one
-    runner on clocks that cannot be compared are not known to be apart."""
+    runner on clocks that cannot be compared are not known to be apart. Each share has the precision it is shown with, so
+    that every total is the sum of what is shown of it."""
     paying, unknown = [], []
     for work in (allocation.works[key] for key in sorted(chosen)):
         if work.free or work.session in chosen:
@@ -159,7 +167,7 @@ def bill(allocation: Allocation, chosen: frozenset[str]) -> Bill:
             continue
         key = ("runner", work.runner) if work.runner is not None else ("work", work.key)
         added, until[key] = _uncovered(span.start, span.end, until.get(key, 0))
-        slices.append((work, added))
+        slices.append((work, round(added, SHOWN_DIGITS)))
     return Bill(tuple(slices), tuple(unknown))
 
 
@@ -306,6 +314,7 @@ class Plan(NamedTuple):
     rounds: tuple[tuple[Attempt, ...], ...]
     known: bool  # every work of its attempts is known
     rerun: bool  # a later round of the same run completed it, or only listed it again
+    repeated: bool = False  # several runs of one round each did the same owed work, so together they are no single execution
 
 
 def _began(due: Sequence[Obligation], works: Sequence[Work], latest: int) -> Optional[int]:
@@ -345,7 +354,7 @@ def _scope_plan(scope: str, due: Sequence[Obligation], standing: Mapping[str, Fi
     chosen |= sessions
     measured = not any(_mixed(key, chosen, allocation) for key in sessions)
     return Plan(chosen, (tuple(first),), measured and not allocation.open & ran,
-                last > start or any(a in after and a.status == "passed" for a in later))
+                last > start or any(a in after and a.status == "passed" for a in later), any(len(standing[ob.raw_id].work) > 1 for ob in due))
 
 
 def _sessions(chosen: frozenset[str], allocation: Allocation) -> frozenset[str]:
@@ -373,11 +382,11 @@ def _work_name(work: Work) -> str:
     return canonical([work.owner.source.run or [work.owner.order], None if work.job is None else [work.job.identity[1:]]])
 
 
-def executed_work(plan: Plan, allocation: Allocation) -> frozenset[str]:
-    """What the jobs ``plan`` measures are, owed or not: it must match on both sides, also where the policy leaves the
+def executed_work(plan: Plan, allocation: Allocation) -> Counter[str]:
+    """What the jobs ``plan`` measures are, owed or not, and how often each ran: it must match on both sides, also where the policy leaves the
     workflow or event of a check open."""
     works = (allocation.works[key] for key in plan.works)
-    return frozenset(canonical([work.owner.scope, work.owner.values.get("workflow"), work.owner.trigger, work.job.identity[1:]]) for work in works if work.job is not None)
+    return Counter(canonical([work.owner.scope, work.owner.values.get("workflow"), work.owner.trigger, work.job.identity[1:]]) for work in works if work.job is not None)
 
 
 def _rest_of_plan(core: Sequence[Work], works: Sequence[Work]) -> frozenset[str]:
@@ -402,13 +411,15 @@ def representative(owed: Sequence[Obligation], standing: Mapping[str, Finding], 
     if len(plans) != len(found) or not plans:
         return None
     return Plan(frozenset().union(*(p.works for p in plans)), tuple(r for p in plans for r in p.rounds), all(p.known for p in plans),
-                any(p.rerun for p in plans))
+                any(p.rerun for p in plans), any(p.repeated for p in plans))
 
 
 def recurring(plan: Optional[Plan], allocation: Allocation) -> Cost:
     """The `Cost` of ``plan``. No single feedback time covers one that a later round completed."""
     if plan is None:
         return UNAVAILABLE
+    if plan.repeated:
+        return UNAVAILABLE._replace(runner_reason="plan_repeated", elapsed_reason="plan_repeated")
     return _cost(bill(allocation, plan.works), plan.known, (None, "partial_rerun") if plan.rerun else _elapsed(plan.rounds, plan.works))
 
 

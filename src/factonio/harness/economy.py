@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
@@ -18,8 +19,10 @@ from .economy_parts.accounting import (
     METRICS, UNAVAILABLE, VIEWS, Allocation, Cost, Plan, allocate, attempt_costs, compare, delivery, executed_work, job_label,
     limit_row, observed_scopes, public_contributors, public_receipt, public_waits, recurring, representative, retry_delays,
 )
-from .economy_parts.evidence import SURE, UNPLACED, Attempt, Finding, answers, doubt, excusable, judge, reported_by
-from .economy_parts.intake import dimension, input_faults, side_faults
+from .economy_parts.evidence import (
+    EXECUTION_CONFLICT, SURE, UNPLACED, Attempt, Finding, answers, doubt, excusable, judge, ran_unsaid, reported_by,
+)
+from .economy_parts.intake import dimension, enclosing, input_faults, side_faults
 from .economy_parts.reconcile import disordered, read_side, settle
 from .economy_parts.records import (
     INPUT_KEYS, LEVELS, SCHEMA_VERSION, SCOPES, SIDES, WITHHELD, EconomyInputError as EconomyInputError, Job, Names,
@@ -71,6 +74,8 @@ _TEXT = {
     "trigger_conflict": "records of this one side or run claim different triggers",
     "workflow_conflict": "records of this one side or run claim different workflows",
     "obligation_repeated": "another obligation can be answered by the same execution, which cannot prove both",
+    "job_renamed": "one job id is given to jobs of different names, so which of them it was is not known",
+    "job_identity_invalid": "a job or hook has no usable name, or states an id, shard or target that is not usable",
     "relisted_conflict": "attempts of one run state different facts about this one job",
     "partial_rerun": "its last clean run lists again work of an earlier attempt, so no feedback time covers the whole plan",
     "unresolved_scope": "its scope is not resolved",
@@ -111,6 +116,8 @@ _TEXT = {
     "repository_conflict": "it is stated to be more than one Repository",
     "change_conflict": "it is stated to be more than one Change",
     "branch_conflict": "it is stated to be more than one branch",
+    "run_id_conflict": "it is stated to be of more than one run",
+    "run_attempt_conflict": "it is stated to be more than one round of its run",
     "head_sha_conflict": "it is stated to have more than one head",
     "base_sha_conflict": "it is stated to have more than one base",
     "baseline_missing": "no baseline was supplied",
@@ -123,6 +130,7 @@ _TEXT = {
     "run_not_passed": "its last run did not pass, so its cost is not an efficiency result",
     "delivery_context_mixed": "some delivery work ran in a different or unverified context",
     "no_complete_run": "no single clean run covers the whole owed plan",
+    "plan_repeated": "several runs of one round did the same owed work, so none of them alone stands for the plan",
     "runner_time_unknown": "runner time is not fully measured",
     "feedback_unknown": "the trigger or the final result has no usable time",
     "mixed_timelines": "its times are not on one timeline",
@@ -204,9 +212,6 @@ def _mapping(value: Any, what: str) -> Mapping[str, Any]:
 
 def _check_side(raw: Any, name: str) -> Mapping[str, Any]:
     side = _mapping(raw, name)
-    for key in ("head_sha", "base_sha"):
-        require(side.get(key) is None or full_sha_or_none(side[key]) is not None,
-                f"{name}.{key} must be a full commit SHA or null")
     _list(side, "attempts", f"{name}.attempts")
     return side
 
@@ -218,9 +223,10 @@ def _envelope(document: Any) -> tuple[Mapping[str, Any], dict[str, str], dict[st
     version = doc.get("schema_version")
     require(type(version) is int and version == SCHEMA_VERSION, f"schema_version must be {SCHEMA_VERSION}")
     repository, change = doc.get("repository"), doc.get("change")
-    require(isinstance(repository, str) and _REPOSITORY_RE.fullmatch(repository) is not None,
+    # a name that only stands for none, or shows nothing, can be read: it is a gap of the evidence, not of the format
+    require(isinstance(repository, str) and (_REPOSITORY_RE.fullmatch(repository) is not None or bool(repository.strip()) and usable(text_claim(repository)) is None),
             "repository must be owner/name")
-    require(type(change) is int and change > 0 or text_or_none(change) is not None,
+    require(type(change) is int and change > 0 or isinstance(change, str) and bool(change.strip()),
             "change must be a positive number or a non-empty string")
     for key in ("workstream", "unit"):
         require(doc.get(key) is None or text_or_none(doc[key]) is not None, f"{key} must be a non-empty string")
@@ -287,7 +293,7 @@ def _read_policy(raw: Mapping[str, Any], proposed: Mapping[str, Any], private: P
     frozen = {"version": raw.get("version"), "obligations": sorted(map(_by_cases, listed), key=canonical),
               "rules": sorted(raw["rules"], key=canonical)}
     fingerprint = hashlib.sha256(canonical(frozen).encode("utf-8")).hexdigest()
-    version = text_or_none(raw.get("version"))
+    version = usable(text_claim(raw.get("version")))
     changes = _changes(prior, head, obligations)
     checks = ((version is None, "policy_version_unverified"),
               (raw.get("complete") is not None and raw["complete"] is not True or len(prior) != len(listed), "inventory_incomplete"),
@@ -302,24 +308,35 @@ def _rule_holds(rule: Mapping[str, Any], policy: _Policy, base: Optional[str], f
     """Does this exclusion apply? ``None`` when it cannot be shown to be a prior rule on recorded facts."""
     when = rule.get("when")
     prior = (policy.version is not None and rule.get("version") == policy.version and base is not None
-             and full_sha_or_none(rule.get("base_sha")) == base and text_or_none(rule.get("id")) is not None)
+             and full_sha_or_none(rule.get("base_sha")) == base and usable(text_claim(rule.get("id"))) is not None)
     if not prior or not isinstance(when, Mapping) or not when or not isinstance(facts, Mapping):
         return None
-    if any(facts.get(key) is None for key in when):
+    if any(facts.get(key) is None or is_placeholder(facts[key]) for key in when):
         return None
     return all(canonical(facts[key]) == canonical(value) for key, value in when.items())
 
 
-def _exclusions(policy: _Policy, side: Mapping[str, Any],
+def _event_disputed(side: Mapping[str, Any], attempts: Sequence[Attempt], scope: Optional[str]) -> bool:
+    """Do the recorded facts name another event than the side or its attempts do, those of ``scope`` where it has any?"""
+    facts = side.get("facts")
+    if not isinstance(facts, Mapping) or "trigger" not in facts:
+        return False
+    fact, stated = usable(text_claim(facts["trigger"])), usable(text_claim(side["trigger"])) if "trigger" in side else None
+    known = [(a.scope, a.trigger) for a in attempts if a.trigger is not None and not a.foreign]
+    ran = {trigger for of, trigger in known if of == scope} or {trigger for _, trigger in known}
+    return fact is None or stated not in (None, fact) or bool(ran) and fact not in ran
+
+
+def _exclusions(policy: _Policy, side: Mapping[str, Any], attempts: Sequence[Attempt],
                 base: Optional[str]) -> tuple[dict[str, str], frozenset[str]]:
     """``(verified rule reference by obligation id, obligation ids with an unverifiable rule)`` on one side."""
     held: dict[str, str] = {}
-    unverified = set()
+    unverified, scopes = set(), {ob.raw_id: ob.scope for ob in policy.obligations}
     for rule in sorted((r for r in policy.rules if isinstance(r, Mapping)), key=canonical):
         target = rule.get("obligation")
         if not isinstance(target, str):
             continue
-        holds = _rule_holds(rule, policy, base, side.get("facts"))
+        holds = None if _event_disputed(side, attempts, scopes.get(target)) else _rule_holds(rule, policy, base, side.get("facts"))
         if holds is None:
             unverified.add(target)
         elif holds:
@@ -343,7 +360,7 @@ def _ambiguous(obligations: Sequence[Obligation]) -> frozenset[str]:
 
 def _judge_side(policy: _Policy, side: Mapping[str, Any], attempts: Sequence[Attempt], base: Optional[str],
                 added: bool) -> dict[str, Finding]:
-    held, unverified = _exclusions(policy, side, base)
+    held, unverified = _exclusions(policy, side, attempts, base)
     repeated = _ambiguous([ob for ob in policy.obligations if added or ob.change is None])
     version_ok = policy.version is not None and dimension(side, "policy_version", None) == policy.version
     usable = [a for a in attempts if version_ok]
@@ -360,21 +377,23 @@ def _judge_side(policy: _Policy, side: Mapping[str, Any], attempts: Sequence[Att
     return found
 
 
-def _read_sides(raw: Mapping[str, Mapping[str, Any]], subject: Mapping[str, str], policy: _Policy) -> dict[str, _Side]:
+def _read_sides(raw: Mapping[str, Mapping[str, Any]], document: Mapping[str, Any], subject: Mapping[str, str], policy: _Policy) -> dict[str, _Side]:
     """Each side in four steps: index what its records state, settle every physical job once, judge what is owed, and
     allocate the runner time that both views and every attempt row then share."""
-    read, unreadable, names = {}, {}, label_names(policy.obligations)
+    read, unreadable, faults, names = {}, {}, {}, label_names(policy.obligations)
     for name, side in raw.items():
         rows = [a if isinstance(a, Mapping) else {} for a in side["attempts"]]  # an unreadable one is still one of unknown place
         unreadable[name] = sum(not isinstance(a, Mapping) for a in side["attempts"])
-        read[name] = read_side(rows, side, subject)
+        faults[name] = side_faults(side, subject)
+        around = [side, document] if name == "proposed" else [side]  # the input states the context of what it proposes
+        read[name] = read_side(rows, side, subject, enclosing(around, subject, [*faults[name], *policy.problems]))
     base = dimension(raw["proposed"], "base_sha", None)
     out = {}
     for name, side in raw.items():
         attempts = settle(read[name], read.get(next(s for s in SIDES if s != name), []))
         findings = _judge_side(policy, side, attempts, base, name == "proposed")
         found = _Side(side, attempts, unreadable[name], findings, allocate(attempts, names), None,
-                      {a.order: _adverse(policy, name, findings, a) for a in attempts}, side_faults(side, subject))
+                      {a.order: _adverse(policy, name, findings, a) for a in attempts}, faults[name])
         owed = [ob for ob in policy.obligations if ob.change is None and _work(ob, found)]
         out[name] = found._replace(plan=representative(owed, findings, attempts, found.allocation))
     return out
@@ -389,11 +408,12 @@ def _latest(attempts: Sequence[Attempt]) -> list[Attempt]:
 
 def _doubts(side: _Side, relied_on: Iterable[Obligation]) -> list[str]:
     """What is unsettled in the last attempts, in any earlier one a result still rests on and in any one after that: no
-    later attempt settles what it did not run itself."""
+    later attempt settles what it did not run itself. Work that is said not to have run although it did stays open."""
     found = [(ob, side.findings[ob.raw_id]) for ob in relied_on]
     after = [a for a in side.attempts if a.credited and any(
         ob.scope == a.scope and f.work and f.ran < a.place and (a.trigger is None or ob.trigger in (None, a.trigger)) for ob, f in found)]
-    return [why for why in (*map(doubt, _latest(side.attempts)), *(f.doubt for _, f in found), *map(doubt, after)) if why is not None]
+    denied = [EXECUTION_CONFLICT for a in _local_attempts(side) if ran_unsaid(a)]
+    return [why for why in (*map(doubt, _latest(side.attempts)), *(f.doubt for _, f in found), *map(doubt, after), *denied) if why is not None]
 
 
 def _unsound(side: _Side) -> bool:
@@ -439,8 +459,8 @@ def _work_changed(policy: _Policy, before: _Side, after: _Side, view: str) -> bo
     return any(ran(before, ob) != ran(after, ob) for ob in prior if not ob.owed)
 
 
-def _executed(side: _Side) -> frozenset[str]:
-    return frozenset() if side.plan is None else executed_work(side.plan, side.allocation)
+def _executed(side: _Side) -> Counter[str]:
+    return Counter() if side.plan is None else executed_work(side.plan, side.allocation)
 
 
 def _drift(policy: _Policy, sides: Mapping[str, _Side], view: str) -> list[str]:
@@ -478,10 +498,11 @@ def _context_drift(sides: Mapping[str, _Side]) -> list[str]:
 def _view_drift(policy: _Policy, sides: Mapping[str, _Side], view: str, context: Sequence[str]) -> list[str]:
     """Every reason, results of the proposal aside, why ``view`` cannot be compared."""
     codes = [*_drift(policy, sides, view), *context, *_runner_drift(policy, sides, view)]
+    scopes = {ob.scope for ob in policy.obligations if ob.owed} if view == "recurring" else {*SCOPES}
+    unclean = [name for name in SIDES if name in sides and (view == "delivery" and any(a.status != "passed" for a in _latest(sides[name].attempts)) or any(
+        _left_open(policy, sides[name], scope) for scope in SCOPES if scope in scopes))]
     if view == "recurring":
-        return codes
-    unclean = [name for name in SIDES if name in sides and (any(a.status != "passed" for a in _latest(sides[name].attempts)) or any(
-        _unexplained(policy, sides[name], scope) for scope in SCOPES))]
+        return codes + [f"{name}_run_not_passed" for name in unclean]
     return codes + _mixed_delivery(sides) + [f"{name}_run_not_passed" for name in unclean]
 
 
@@ -601,7 +622,7 @@ def _notes(side: _Side, attempt: Attempt) -> list[str]:
     checks = ((why is not None, str(why)), (attempt.bad_time or attempt.triggered.bad or attempt.completed.bad
                or any(job.bad_time for job in attempt.own), "invalid_measurement"),
               (not all(job.allocated for job in attempt.own), "allocation_unresolved"),
-              (any(job.execution in side.allocation.loose for job in attempt.own), "child_unresolved"))
+              (any(job.execution in side.allocation.loose for job in attempt.own), "child_unresolved"), (ran_unsaid(attempt), EXECUTION_CONFLICT))
     return [*attempt.reasons, *attempt.notes, *(note for job in attempt.own for note in job.notes),
             *(code for found, code in checks if found)]
 
@@ -678,14 +699,35 @@ def _attempt_rows(policy: _Policy, name: str, side: _Side, names: Names) -> list
     return rows
 
 
-def _unexplained(policy: _Policy, side: _Side, scope: str) -> bool:
-    """Is the last result of some job of ``scope`` a failure that the policy does not call optional? A green parent does
-    not hide it, nor does a pass of the same round, and only a completed rerun of that job settles it."""
+def _verdict(job: Job) -> str:
+    """What a job leaves behind. A failure that something else said of the very same job disputes is unsettled, not gone."""
+    if job.status == "failed" or not job.faults and job.reason != "conflicting_evidence":
+        return job.status
+    red = any("failed" in words for words in (job.cases or {}).values())
+    return "unknown" if red or job.reason == "conflicting_evidence" else job.status
+
+
+def _first_failed(policy: _Policy, attempt: Attempt) -> bool:
+    """Did anything the policy does not call optional fail in this attempt at first, owed or not?"""
+    return any(word == "failed" for job in attempt.own if not _optional(policy, attempt, job) for _, word in job.faults)
+
+
+def _optional(policy: _Policy, attempt: Attempt, job: Job) -> bool:
+    return any(ob.required is False and answers(ob, attempt, job) == SURE for ob in policy.obligations)
+
+
+def _left_open(policy: _Policy, side: _Side, scope: str) -> Optional[str]:
+    """``failed`` or ``unknown`` when that is the last result of some job of ``scope`` that the policy does not call
+    optional. A green parent does not hide it, nor does a pass of the same round, and only a completed rerun of that job
+    settles it."""
     last: dict[str, tuple[Attempt, Job]] = {}
-    done = [(a, job) for a in side.attempts if a.credited and a.scope == scope for job in a.own if job.status in ("passed", "failed")]
-    for a, job in sorted(done, key=lambda row: (row[0].place, row[1].status == "failed")):
+    order = ("passed", "unknown", "failed")
+    done = [(a, job) for a in side.attempts if a.credited and a.scope == scope for job in a.own
+            if job.status in ("passed", "failed") or job.reason == "conflicting_evidence"]
+    for a, job in sorted(done, key=lambda row: (row[0].place, order.index(_verdict(row[1])))):
         last[canonical([a.values.get("workflow"), a.trigger, job.identity[1:]])] = (a, job)
-    return any(job.status == "failed" and not any(ob.required is False and answers(ob, a, job) == SURE for ob in policy.obligations) for a, job in last.values())
+    found = {_verdict(job) for a, job in last.values() if not _optional(policy, a, job)}
+    return next((word for word in ("failed", "unknown") if word in found), None)
 
 
 def _rounds(policy: _Policy, name: str, side: _Side, scope: str) -> dict[int, tuple[list[str], list[str]]]:
@@ -697,8 +739,10 @@ def _rounds(policy: _Policy, name: str, side: _Side, scope: str) -> dict[int, tu
         found = [finding for result in side.adverse[a.order] for _, finding in result]
         late += [a.status, *(f.status for f in found), *_outlived(policy, name, side, a)] if a.attributed else ["unknown"]
         early += [a.status, *("failed" if f.earlier_failure else f.status for f in found)] if a.attributed else ["unknown"]
-    if rounds and _unexplained(policy, side, scope):
-        rounds[max(rounds)][1].append("failed")
+        early += ["failed"] if a.attributed and _first_failed(policy, a) else []
+    left = _left_open(policy, side, scope)
+    if rounds and left is not None:
+        rounds[max(rounds)][1].append(left)
     return rounds
 
 
@@ -717,7 +761,7 @@ def _history(policy: _Policy, name: str, side: _Side) -> list[dict[str, Any]]:
         lost = {key: max(numbers) - len(numbers) for key, numbers in numbering.items()}
         missing = max(lost.pop(f"scope:{scope}", 0), sum(lost.values()))
         cut = any(1 not in numbers for key, numbers in numbering.items() if key.startswith("run:"))
-        first = "unknown" if min(rounds) > 1 or cut and begun[0] != "failed" else begun[0]
+        first = "unknown" if min(rounds) > 1 or cut else begun[0]
         unordered = disordered(mine) or UNPLACED in rounds
         rows.append({"side": name, "scope": scope, "first_outcome": "unknown" if unordered else first,
                      "final_outcome": "unknown" if unordered else ended[-1],
@@ -784,8 +828,8 @@ def _comparison(subject: Mapping[str, str], doc: Mapping[str, Any], sides: Mappi
     profiles = profile if isinstance(profile, Mapping) else dict.fromkeys(SCOPES, profile)
     return {
         "frozen": True, "provenance": kind if kind in ("observed", "synthetic") else "unstated",
-        "repository": subject["repository"] if public_name(subject["repository"].replace("/", ".")) and subject["repository"] not in policy.private else WITHHELD,
-        "change": WITHHELD if any(code.startswith("change_") for code in input_faults(doc, subject)) else opaque("branch", subject["branch"]) if "branch" in subject else subject["change"], "workstream": shown_name(doc.get("workstream"), policy.private), "unit": shown_name(doc.get("unit"), policy.private),
+        "repository": subject["repository"] if not any(code.startswith("repository_") for code in policy.problems) and public_name(subject["repository"].replace("/", ".")) and subject["repository"] not in policy.private else WITHHELD,
+        "change": WITHHELD if any(code.startswith("change_") for code in policy.problems) else opaque("branch", subject["branch"]) if "branch" in subject else subject["change"], "workstream": shown_name(doc.get("workstream"), policy.private), "unit": shown_name(doc.get("unit"), policy.private),
         "head_sha": dimension(proposed, "head_sha", None), "base_sha": dimension(proposed, "base_sha", None),
         "policy_version": shown_name(policy.version, policy.private), "policy_fingerprint": policy.fingerprint,
         "runner_profiles": {scope: shown_name(text_or_none(profiles.get(scope)), policy.private) for scope in SCOPES
@@ -811,8 +855,8 @@ def _stated_coverage(side: Mapping[str, Any]) -> dict[str, str]:
 def evaluate_economy(document: Any) -> dict[str, Any]:
     """The v1 report of one frozen v1 input; `EconomyInputError` when the envelope itself is not usable."""
     doc, subject, raw = _envelope(document)
-    policy = _read_policy(doc["policy"], raw["proposed"], _branches(subject, doc), input_faults(doc, subject))
-    sides = _read_sides(raw, subject, policy)
+    policy = _read_policy(doc["policy"], raw["proposed"], _branches(subject, doc), input_faults(doc, subject, raw["proposed"]))
+    sides = _read_sides(raw, doc, subject, policy)
     protection = _protection(policy, sides["proposed"], True)
     before = _protection(policy, sides["baseline"], False) if "baseline" in sides else "intact"
     unsound = [name for name in SIDES if name in sides and _unsound(sides[name])]

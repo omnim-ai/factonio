@@ -1057,7 +1057,8 @@ class TestContradictions(Refusing):
     def test_unreadable_records_are_gaps(self) -> None:
         found = report(change=lambda d: d["proposed"]["attempts"][0]["jobs"].append(None))
         self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4))
-        self.assertEqual(found["delivery"]["runner_ms"]["partial"]["proposed"], 12000)
+        self.assertEqual((found["delivery"]["runner_ms"]["partial"]["proposed"], found["attempts"][-1]["runner_ms"]), (0, None))  # it is nobody's charge
+        self.assertEqual(report()["attempts"][-1]["runner_ms"], 12000)
         self.assertIn("job_unreadable", codes(found))
         for value in ("x", {"required_hooks": [1]}, {"hook_results": {}}, {"not_run_hooks": [4]}, {"not_run_hooks": "x"}):
             self.assertIn("job_unreadable", codes(report("command-only", put(ATTEMPT + "receipt", value))))
@@ -1571,7 +1572,7 @@ class TestEnvelopeAndRedaction(unittest.TestCase):
                        put("repository", "project"), put("repository", 5), put("change", None), put("change", True),
                        put("change", 0), put("change", " "), put("policy", []), put("policy.obligations", {}),
                        put("policy.rules", None), put("policy.limits", {}), put("proposed", None), put("baseline", []),
-                       put("proposed.attempts", None), put("proposed.head_sha", "abc1234"), put("proposed.base_sha", 7),
+                       put("proposed.attempts", None),
                        put("proposed.inventory", {}), put("unit", ""),
                        lambda d: d["policy"]["obligations"].append(d["policy"]["obligations"][0])):
             with self.assertRaises(EconomyInputError):

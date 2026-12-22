@@ -143,13 +143,21 @@ def _elsewhere(why: str) -> bool:
     return why == EARLIER_HEAD or why.endswith("_mismatch")
 
 
+EXECUTION_CONFLICT = "execution_conflict"
+
+
+def ran_unsaid(attempt: Attempt) -> bool:
+    """Does the attempt or a job of it say that it did not run, and show that it did? No later round settles what that was."""
+    idle = attempt.stated[0] in _NOT_EXECUTED and attempt.ran or attempt.stated[0] == "not_run" and attempt.signalled
+    return idle or any(job.status == "not_run" and job.signalled for job in attempt.own)
+
+
 def doubt(attempt: Attempt) -> Optional[str]:
     """Why the attempt's own result cannot be relied on although it is bound, or ``None``."""
     if attempt.stated[1] in UNSETTLED:
         return attempt.stated[1]
-    idle = attempt.stated[0] in _NOT_EXECUTED and attempt.ran or attempt.stated[0] == "not_run" and attempt.signalled
-    if idle or any(job.status == "not_run" and job.signalled for job in attempt.own):
-        return "execution_conflict"
+    if ran_unsaid(attempt):
+        return EXECUTION_CONFLICT
     if attempt.status == "failed" and not attempt.explained:
         return "unattributed_failure"
     return None
@@ -239,7 +247,7 @@ def _plain(attempt: Attempt, job: Job, precision: Optional[str]) -> Finding:
     if job.status == "cancelled":
         return Finding("unknown", "cancelled", precision=precision, interrupted=True)
     if job.status == "not_run":
-        return Finding("unknown", "execution_conflict", precision=precision) if job.signalled else Finding(
+        return Finding("unknown", EXECUTION_CONFLICT, precision=precision) if job.signalled else Finding(
             "not_run", job.reason or "not_run", precision=precision, interrupted=True)
     if job.reason == "result_not_reported":
         over = bool(job.ends) or job.end.bad or job.cases is not None

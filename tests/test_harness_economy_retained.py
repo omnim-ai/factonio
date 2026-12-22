@@ -767,5 +767,312 @@ class TestSameWork(Refusing):
             self.assertEqual(report(change=apart)["history"][-1]["final_outcome"], "failed")
 
 
+SILENT = ("<unknown>", "\u200b", "\ufeff", "[None]", "<n/a>", "missing", "-", "unk\u200bnown")
+
+
+class TestNamesOfNothing(Refusing):
+    """A placeholder or a name nobody can see identifies nothing, even when both sides and the policy share it."""
+
+    def everywhere(self, value: str, *places: str) -> Change:
+        """``value`` at the dotted ``places``; ``*`` stands for both sides and for every attempt or job of one."""
+        def change(doc: Doc) -> None:
+            for place in places:
+                nodes: list[Any] = [doc]
+                *parents, leaf = place.split(".")
+                for part in parents:
+                    nodes = [found for node in nodes for found in ([node["baseline"], node["proposed"]] if node is doc and part == "*" else node if part == "*" else
+                                                                   [node[int(part) if part.isdigit() else part]])]
+                for node in nodes:
+                    node[leaf] = value
+        return change
+
+    def test_no_shared_placeholder_binds_a_check_to_its_work(self) -> None:
+        jobs = "*.attempts.*.jobs.1."
+        shared = (("policy.obligations.*.trigger", "*.attempts.*.trigger"), ("policy.obligations.*.workflow", "*.attempts.*.workflow"), ("*.attempts.*.workflow",),
+                  ("policy.obligations.1.job", jobs + "name"), ("policy.obligations.1.shard", jobs + "shard"), ("policy.obligations.1.target", jobs + "target"),
+                  ("*.runner_profile",), ("*.inputs.plan",), ("policy.version", "*.policy_version"))
+        for value, places in itertools.product(SILENT, shared):
+            found = evaluate_economy(example(change=self.everywhere(value, *places)))
+            self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), (value, places))
+            real = evaluate_economy(example(change=self.everywhere("v1", *places)))
+            self.assertEqual((real["protection"], deltas(real)), ("intact", ALL_VALID), places)
+
+    def test_no_single_placeholder_is_an_identity(self) -> None:
+        for value in SILENT:
+            for path, code in (("change", "change_"), ("repository", "repository_"), ("proposed.repo", "repository_"), (ATTEMPT + "receipt_id", "execution_invalid"),
+                               (ATTEMPT + "jobs.0.id", "job_identity_invalid"), ("trigger", "trigger_"), ("proposed.workflow", "workflow_")):
+                found = report(change=put(path, value))
+                self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), (path, value))
+                self.assertTrue(any(gap["code"].startswith(code) for gap in found["gaps"]), (path, value))
+                self.assertEqual(evaluate_economy(example(change=put(path, value))), found)
+        self.assertEqual(report(change=put("repository", "<unknown>"))["comparison"]["repository"], "[withheld]")
+        for real in ("none-such", "unknown-os", "n", "null_check", "a\u0301"):
+            self.assertEqual(deltas(report(change=put(ATTEMPT + "receipt_id", real))), ALL_VALID, real)
+
+    def test_every_job_and_hook_has_a_name(self) -> None:
+        numbers = run_of({"tests": (100, 0, 2000, BAD), "lint": (101, 0, 2000, OK)}, {"tests": (200, 2000, 4000, OK)}, listed={1: ("lint@1",)})
+        idle: Doc = {"id": "idle", "name": "idle", "outcome": "not_run"}
+        for value in (None, "n/a", "<none>", "\u200b", ""):
+            for at, job in ((0, 0), (1, 0), (1, 1)):
+                self.refused(both(numbers, put(f"proposed.attempts.{at}.jobs.{job}.name", value)), "job_identity_invalid")
+            self.refused(lambda d, v=value: attempts(d)[0]["jobs"].append({**idle, "name": v}), "job_identity_invalid")
+            for rows in ("required_hooks", "hook_results"):
+                self.refused(put(f"{ATTEMPT}receipt.{rows}.0.name", value), "job_identity_invalid", "factonio")
+            self.assertIn("job_unreadable", codes(report("factonio", put(ATTEMPT + "receipt.not_run_hooks", [value]))))
+        self.refused(lambda d: attempts(d)[0]["jobs"][1].pop("name"), "job_identity_invalid")
+        self.assertEqual(deltas(report(change=lambda d: attempts(d)[0]["jobs"].append(dict(idle)))), ALL_VALID)
+
+
+class TestEnclosingClaims(Refusing):
+    """What the input or a side states of its attempts is checked against them before any of their work is booked."""
+
+    FIELDS = ("head_sha", "base_sha", "journey_base_sha", "scope", "trigger", "workflow", "run_id", "run_attempt", "repo", "pr_number")
+
+    def numbered(self, side: str = "proposed") -> Change:
+        return lambda d: [holder.update(run_id=997, run_attempt=1) for holder in (attempts(d, side)[0], *attempts(d, side)[0]["jobs"])]
+
+    def test_no_unusable_claim_reads_as_one_left_out(self) -> None:
+        for where, field, value in itertools.product(("", "baseline.", "proposed."), self.FIELDS, (None, "unknown", 1.5)):
+            found = report(change=put(where + field, value))
+            self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), (where, field, value))
+            name = {"journey_base_sha": "base_sha", "repo": "repository", "pr_number": "change"}.get(field, field)
+            self.assertTrue({f"{name}_unverified", f"{name}_invalid"} & codes(found, where[:-1] or None), (where, field, value))
+
+    def test_a_malformed_commit_is_a_gap_and_not_a_format_error(self) -> None:
+        for side, field, value in itertools.product(("baseline", "proposed"), ("head_sha", "base_sha"), ("unknown", "abc1234", 7)):
+            found = report(change=put(f"{side}.{field}", value))
+            self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4))
+            self.assertTrue({f"{field}_unverified", f"{field}_invalid"} & codes(found, side))
+
+    def test_no_attempt_contradicts_what_encloses_it(self) -> None:
+        for where in ("", "proposed."):
+            for field, value, code in (("run_id", 998, "run_id_conflict"), ("run_attempt", 2, "run_attempt_conflict"), ("trigger", "push", "trigger_conflict"), ("scope", "push", "scope_conflict")):
+                self.refused(both(self.numbered(), put(where + field, value)), code)
+            agreed = both(self.numbered(), *(put(where + field, value) for field, value in (
+                ("run_id", 997), ("run_attempt", 1), ("trigger", "pull_request"), ("scope", "pr"), ("head_sha", "c" * 40), ("base_sha", "b" * 40))))
+            self.assertEqual(deltas(report(change=agreed)), ALL_VALID)
+            self.refused(both(put(where + "run_attempt", 2), lambda d: attempts(d)[0].pop("run_attempt")), "run_unnumbered")  # it numbers no attempt
+        for field in ("head_sha", "base_sha", "journey_base_sha"):
+            self.refused(put(field, OTHER))
+        self.assertEqual(deltas(report("retry", put("proposed.run_id", 202))), [2000, -3000, 5000, 0])
+        self.refused(put("proposed.run_attempt", 3), "run_attempt_conflict", "retry")
+
+    def test_work_of_another_subject_is_nobodys_here(self) -> None:
+        failed = put(ATTEMPT + "jobs.0.outcome", "failed")
+        for path, value in (("proposed.repo", "elsewhere/project"), ("proposed.repository", "elsewhere/project"), ("proposed.change", 99), ("pr_number", 7), ("repo", "elsewhere/project")):
+            found = report(change=both(failed, put(path, value)))
+            self.assertEqual((found["protection"], deltas(found)), ("insufficient_evidence", [None] * 4), path)
+            self.assertEqual(({o["proposed"] for o in found["obligations"]}, found["history"][-1]["failed"], found["attempts"][-1]["runner_ms"]), ({"unknown"}, 0, None), path)
+            self.assertFalse([c for c in found["contributors"] if c["side"] == "proposed"], path)
+        for change in (failed, both(failed, put("pr_number", 42), put("proposed.repo", "example/project"))):
+            found = report(change=change)
+            self.assertEqual((found["protection"], found["history"][-1]["failed"], found["attempts"][-1]["runner_ms"]), ("failed", 1, 12000))
+
+
+def receipts(**proposed: Any) -> Change:
+    """Both sides of ``command-only`` as timed handoff receipts of the numbered Change; ``proposed`` updates that receipt."""
+    def change(doc: Doc) -> None:
+        for side, end in (("baseline", 2000), ("proposed", 1000)):
+            first = attempts(doc, side)[0]
+            del first["jobs"]
+            first.update(runner_id="r", triggered_ms=0, start_ms=0, end_ms=end, completed_ms=end)
+            first["receipt"] = {"status": "pass", "target_mode": "pr", "pr_number": 42, "required_hooks": [{"name": "check", "kind": "custom", "optional": False}],
+                                "hook_results": [{"name": "check", "kind": "custom", "ok": True}], **(proposed if side == "proposed" else {})}
+    return change
+
+
+class TestStandIns(Refusing):
+    """Nothing takes the place of the target, the hook or the event that the evidence is about."""
+
+    def test_a_local_receipt_is_of_its_branch_alone(self) -> None:
+        self.assertEqual(deltas(report("command-only", receipts())), [-1000] * 4)
+        for branch, number in itertools.product(("elsewhere", None), (42, None)):
+            self.refused(receipts(target_mode="local", branch=branch, pr_number=number), "receipt_target_unverified", "command-only")
+        self.refused(receipts(target_mode="local"), "receipt_target_unverified", "command-only")
+
+    def test_no_other_hook_passes_for_a_required_one(self) -> None:
+        optional = {"name": "check", "kind": "property_test", "ok": True}
+        for fields in ({"hook_results": []}, {"hook_results": [], "optional_hook_results": [optional]}, {"hook_results": [], "optional_hook_results": [{**optional, "kind": "custom"}]},
+                       {"hook_results": [optional]}, {"hook_results": [{**optional, "kind": "custom", "optional": True}]}):
+            self.assertEqual(row(self.refused(receipts(**fields), name="command-only"), "command:check")["proposed"], "unknown", fields)
+        for fields in ({"hook_results": [{"name": "check", "ok": True}]}, {"required_hooks": [{"name": "check"}], "hook_results": [optional]}, {"optional_hook_results": [optional]}):
+            self.assertEqual(deltas(report("command-only", receipts(**fields))), [-1000] * 4, fields)
+
+    def test_a_fact_the_run_contradicts_excludes_nothing(self) -> None:
+        def ruled(fact: Any, when: Any, *more: Change) -> Change:
+            def change(doc: Doc) -> None:
+                for side in ("baseline", "proposed"):
+                    del attempts(doc, side)[0]["jobs"][1]
+                    doc[side]["facts"] = {"trigger": fact, "docs": True}
+                doc["policy"]["rules"] = [{"id": "r", "version": "v1", "obligation": "static-checks", "base_sha": "b" * 40, "when": when}]
+            return both(change, *more)
+        stated = both(put("baseline.trigger", "pull_request"), put("proposed.trigger", "pull_request"))
+        for when in ({"trigger": "push"}, {"docs": True}):
+            for more in ((), (stated,)):
+                self.assertEqual(row(self.refused(ruled("push", when, *more), "exclusion_unverified"), "static-checks")["proposed"], "unknown")
+        for more in ((), (stated,)):
+            found = report(change=ruled("pull_request", {"trigger": "pull_request"}, *more))
+            self.assertEqual((row(found, "static-checks")["proposed"], deltas(found)), ("not_applicable", [1000] * 4))
+        for fact in (None, [], {}, 7, "unknown"):
+            self.refused(ruled(fact, {"docs": True}), "exclusion_unverified")
+        untold = lambda d: [attempts(d, side)[0].pop("trigger") for side in ("baseline", "proposed")]
+        self.refused(ruled("<unknown>", {"trigger": "<unknown>"}, untold), "exclusion_unverified")
+
+
+class TestDisputedWork(Refusing):
+    """A dispute takes a result away, never the failure that was reported, and books work whose owner is open to nobody."""
+
+    EXTRA: Doc = {"id": "bad", "name": "extra", "start_ms": 0, "end_ms": 1000}
+
+    def last(self, found: Doc) -> tuple[Any, ...]:
+        return tuple(found["history"][-1][key] for key in ("first_outcome", "final_outcome", "failed"))
+
+    def ran(self, *rows: Doc, again_: bool = False) -> Change:
+        """An extra job on both sides: it passed on the baseline, and is as ``rows`` say on the proposal, then rerun clean."""
+        def change(doc: Doc) -> None:
+            attempts(doc, "baseline")[0]["jobs"].append({**self.EXTRA, "outcome": "passed", "id": "b"})
+            attempts(doc)[0]["jobs"] += [{**self.EXTRA, **more} for more in rows]
+            if again_:
+                retry([{**self.EXTRA, "id": "z", "outcome": "passed", "start_ms": 6000, "end_ms": 7000}])(doc)
+        return change
+
+    def test_no_green_parent_hides_a_disputed_failure(self) -> None:
+        red, green = {"outcome": "failed"}, {"outcome": "passed"}
+        case = {**green, "junit_xml": suite(("Z", "failed"))}
+        for rows, final in (((red,), "failed"), ((red, green), "unknown"), (({**red, "ok": True},), "unknown"), ((case,), "unknown")):
+            found = report(change=self.ran(*rows))
+            self.assertEqual((found["protection"], deltas(found), self.last(found)), ("intact", [None] * 4, ("failed", final, 1)), rows)
+            self.assertIn("proposed_run_not_passed", codes(found, None))
+            recovered = report(change=self.ran(*rows, again_=True))
+            self.assertEqual((self.last(recovered), recovered["delivery"]["runner_ms"]["valid"]), (("failed", "passed", 1), True), rows)
+        clean = report(change=self.ran(green))
+        self.assertEqual((deltas(clean), self.last(clean)), (ALL_VALID, ("passed", "passed", 0)))
+        self.assertEqual(self.last(report(change=self.ran({"outcome": "cancelled", "ok": True})))[1:], ("unknown", 0))
+        optional = lambda d: d["policy"]["obligations"].append({"id": "o", "scope": "pr", "trigger": "pull_request", "job": "extra", "required": False})
+        spared = report(change=both(self.ran(red), optional))
+        self.assertEqual((self.last(spared)[2], "proposed_run_not_passed" in codes(spared, None)), (0, False))
+
+    def test_an_execution_of_both_sides_is_charged_to_neither(self) -> None:
+        shared = both(put(LINT + "outcome", "failed"), put(LINT + "id", "100-lint"))
+        found = self.refused(shared, "shared_execution")
+        self.assertEqual(([a["runner_ms"] for a in found["attempts"]], self.last(found)[2], found["contributors"]), ([None, None], 0, []))
+        apart = report(change=put(LINT + "outcome", "failed"))
+        self.assertEqual(([a["runner_ms"] for a in apart["attempts"]], self.last(apart)[2]), ([10000, 12000], 1))
+
+    def test_a_run_of_two_scopes_or_events_is_charged_to_neither(self) -> None:
+        for field in ("scope", "trigger", "workflow"):
+            found = self.refused(both(lambda d: [a.update(workflow="ci") for a in attempts(d)], put(ATTEMPT + field, "push")), f"{field}_conflict", "retry")
+            self.assertEqual(([a["runner_ms"] for a in found["attempts"][1:]], sum(h["failed"] for h in found["history"])), ([None] * 3, 0), field)
+        whole = report("retry")
+        self.assertEqual(([a["runner_ms"] for a in whole["attempts"][1:]], self.last(whole)), ([2000, 1000, 12000], ("failed", "passed", 1)))
+
+    def test_one_job_under_two_names_stays_a_fault(self) -> None:
+        twin = lambda **more: lambda d: attempts(d)[0]["jobs"].append({**attempts(d)[0]["jobs"][0], **more})
+        for more in ({"name": "different"}, {"shard": "2"}, {"target": "x"}):
+            found = self.refused(twin(**more), "job_renamed", "retry")
+            self.assertTrue(found["attempts"][1]["findings"])
+        self.assertEqual(standing(report("retry", twin())), standing(report("retry")))
+
+    def test_an_unseen_first_round_has_no_outcome(self) -> None:
+        second = lambda d: [holder.update(run_id=200, run_attempt=2) for holder in (attempts(d)[0], *attempts(d)[0]["jobs"])]
+        for outcome, failed in (("passed", 0), ("failed", 1)):
+            self.assertEqual(self.last(report(change=both(second, put(LINT + "outcome", outcome)))), ("unknown", outcome, failed))
+        self.assertEqual(self.last(report(change=put(LINT + "outcome", "failed")))[0], "failed")
+
+    def test_work_said_not_to_have_run_stays_open(self) -> None:
+        second = "proposed.attempts.1."
+        extra = lambda **more: put(second + "jobs.1", {"id": "x", "name": "extra", "run_id": 202, "run_attempt": 2, "outcome": "not_run", **more})
+        for signs, charge in (({"start_ms": 2000, "end_ms": 3000}, 2000), ({"execution_ms": 5}, None), ({"junit_xml": "<testsuite><testcase classname='S'><failure/></testcase></testsuite>"}, None)):
+            found = self.refused(extra(**signs), "execution_conflict", "retry")
+            self.assertEqual(found["attempts"][2]["runner_ms"], charge, signs)
+        denied = both(put(second + "outcome", "not_run"), lambda d: attempts(d)[1]["jobs"].pop(0))
+        found = self.refused(both(denied, put(second + "completed_ms", 3000)), "execution_conflict", "retry")
+        self.assertEqual((found["attempts"][2]["runner_ms"], found["delivery"]["runner_ms"]["proposed"]), (None, None))
+        for idle in (extra(), extra(execution_ms=0), denied):
+            self.assertEqual(report("retry", idle)["protection"], "intact")
+
+
+class TestEveryBound(Refusing):
+    """A round lies between those before and after it, by every time that is known of it, and a pointer within its own."""
+
+    def test_a_start_alone_places_a_round(self) -> None:
+        first = ATTEMPT + "jobs.0."
+        lost = lambda d: attempts(d)[0]["jobs"][0].pop("end_ms")
+        self.refused(both(lost, put(first + "start_ms", 10000)), "order_conflict", "retry")
+        self.assertEqual(deltas(report("retry", lost)), [2000, -3000, None, None])
+        apart = lambda d: [holder.update(run_id=a["attempt"], run_attempt=1) for a in attempts(d) for holder in (a, *a["jobs"])]
+        self.refused(both(lost, apart, put(first + "start_ms", 10000)), "order_conflict", "retry")  # nor of attempts that are runs of their own
+        self.assertEqual(report("retry", both(lost, apart))["protection"], "intact")
+
+    def test_a_pointer_fits_every_bound_of_its_original(self) -> None:
+        def pointed(told: Doc, kept: Doc, **wrapper: Any) -> Change:
+            """Round 3 lists the job of round 1 with ``told``; of its times that round itself only knows ``kept``."""
+            def change(doc: Doc) -> None:
+                one, _, three = attempts(doc)
+                job = one["jobs"][0]
+                del job["start_ms"], job["end_ms"]
+                job.update(kept)
+                one.update(wrapper)
+                three["jobs"].append({**copy.deepcopy(job), **told})
+            return change
+        begun, over = {"start_ms": 0}, {"end_ms": 2000}
+        for told, kept, wrapper in (({"end_ms": 1500}, begun, {"completed_ms": 1000}), ({"end_ms": 1500}, begun, {"end_ms": 1000}), ({"end_ms": 2500}, begun, {}),
+                                    ({"end_ms": 1}, {"start_ms": 1000}, {}), ({"start_ms": 1500}, {"end_ms": 1000}, {}), ({"start_ms": 1500, "end_ms": 1000}, {}, {}),
+                                    ({"start_ms": 100}, over, {"start_ms": 500})):
+            self.refused(pointed(told, kept, **wrapper), "relisted_conflict", "retry")
+        for told, kept, wrapper in (({"end_ms": 2000}, begun, {}), ({"end_ms": 1500}, begun, {"completed_ms": 1500}), ({"start_ms": 0}, over, {}), ({}, begun, {})):
+            found, plain = report("retry", pointed(told, kept, **wrapper)), report("retry", both(pointed({}, kept, **wrapper), lambda d: attempts(d)[2]["jobs"].pop()))
+            self.assertEqual(standing(found), standing(plain), (told, kept))
+            self.assertEqual((found["protection"], found["attempts"][1]["runner_ms"]), ("intact", None))
+
+    def test_a_pointer_is_not_before_the_round_that_precedes_its_own(self) -> None:
+        def change(doc: Doc, start: int) -> None:
+            run_of({"tests": (1, 0, 2000, BAD)}, {"tests": (2, 2000, 4000, BAD)}, {"tests": (3, 4000, 6000, OK), "lint": (4, 4000, 6000, OK)}, listed={2: ("tests@2",)})(doc)
+            _, two, three = attempts(doc)
+            del two["triggered_ms"], two["jobs"][0]["start_ms"]
+            next(job for job in three["jobs"] if job["id"] == 2)["start_ms"] = start
+        self.refused(lambda d: change(d, 1000), "relisted_conflict")
+        self.assertEqual(report(change=lambda d: change(d, 2000))["protection"], "intact")
+
+
+class TestConservedCost(Refusing):
+    def test_a_plan_run_twice_is_no_dearer_plan(self) -> None:
+        def runs(doc: Doc, sides: tuple[str, ...]) -> None:
+            for number, side in enumerate(sides, 1):
+                first = attempts(doc, side)[0]
+                for holder in (first, *first["jobs"]):
+                    holder.update(run_id=number, run_attempt=1)
+                second = {**copy.deepcopy(first), "receipt_id": f"{side}-2"}
+                for holder in (second, *second["jobs"]):
+                    holder["run_id"] = 90 + number
+                for job in second["jobs"]:
+                    job["id"] += "-2"
+                attempts(doc, side).append(second)
+        for sides in (("baseline",), ("proposed",)):
+            found = report(change=lambda d, s=sides: runs(d, s))
+            self.assertEqual((found["protection"], deltas(found)[:2]), ("intact", [None, None]), sides)
+            self.assertIn("owed_work_changed", codes(found, None))
+            self.assertIsNotNone(deltas(found)[2])  # what was observed stays comparable
+        twice = report(change=lambda d: runs(d, ("baseline", "proposed")))
+        self.assertEqual((twice["recurring"]["runner_ms"]["reason_codes"], deltas(twice)), (["baseline_plan_repeated", "proposed_plan_repeated"], [None, None, 4000, -3000]))
+        self.assertEqual(deltas(report(change=lambda d: attempts(d, "baseline").append(copy.deepcopy(attempts(d, "baseline")[0])))), ALL_VALID)
+
+    def test_shown_shares_add_up_to_the_shown_total(self) -> None:
+        rng = random.Random(15)
+        for ends in ((1999.9996, 2999.9996), *((2000 - rng.random(), 3000 - rng.random()) for _ in range(8))):
+            found = report("retry", both(put(ATTEMPT + "jobs.0.end_ms", ends[0]), put("proposed.attempts.1.jobs.0.end_ms", ends[1])))
+            total = found["delivery"]["runner_ms"]["proposed"]
+            for shares in ([a["runner_ms"] for a in found["attempts"][1:]], [c["runner_ms"] for c in found["contributors"] if (c["view"], c["side"]) == ("delivery", "proposed")]):
+                self.assertEqual(round(sum(shares) * 1000), round(total * 1000), ends)
+        self.assertEqual(report("retry")["delivery"]["runner_ms"]["proposed"], 15000)
+
+    def test_one_case_explains_one_failure(self) -> None:
+        rows = "<testcase classname='Suite' name='A'/><testcase classname='Suite' name='B'/><testcase classname='Suite' name='C'>{}</testcase>"
+        for totals, child, fits in (("failures='2'", "<failure/><flakyFailure/>", False), ("failures='2'", "<failure/><error/>", False), ("errors='2'", "<failure/><error/>", False),
+                                    ("failures='1' errors='1'", "<failure/><error/>", True), ("failures='1'", "<failure/><flakyFailure/>", True)):
+            found = report(change=put(PROPOSED_XML, f"<testsuite tests='3' {totals}>{rows.format(child)}</testsuite>"))
+            self.assertEqual((found["protection"], "case_totals_conflict" in codes(found)), ("intact", False) if fits else ("insufficient_evidence", True), (totals, child))
+
+
 if __name__ == "__main__":
     unittest.main()
