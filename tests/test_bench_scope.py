@@ -163,8 +163,9 @@ class TestParent(unittest.TestCase):
     def test_a_full_disk_is_a_setup_error_that_keeps_the_attempts_already_made(self) -> None:
         made = [_attempt("head", -1, digest="a")]
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), \
-                mock.patch.object(bench, "export", return_value=Path(tmp)), mock.patch.object(bench.shutil, "copytree"), \
-                mock.patch.object(bench.shutil, "rmtree"), mock.patch.object(bench, "CASES", {"inbox": ("inbox",)}), \
+                mock.patch.object(bench, "export", return_value=Path(tmp)), \
+                mock.patch.object(bench.shutil, "copytree", side_effect=lambda _image, home: home.mkdir()), \
+                mock.patch.object(bench, "CASES", {"inbox": ("inbox",)}), \
                 mock.patch.object(bench, "spawn", return_value={"bodies": {"inbox": {"digest": "a"}}}), \
                 mock.patch.object(bench, "sample", side_effect=[made, OSError(28, "No space left on device")]):
             out = Path(tmp) / "r.json"
