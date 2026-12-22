@@ -35,6 +35,7 @@ from dataclasses import dataclass as dataclass
 from datetime import datetime as datetime, timedelta as timedelta, timezone as timezone
 from pathlib import Path as Path
 from typing import (
+    TYPE_CHECKING,
     Any as Any,
     Callable as Callable,
     Iterable as Iterable,
@@ -45,147 +46,188 @@ from typing import (
     Union as Union,
 )
 
-from ..config.config import (
-    PLUGIN_ID as PLUGIN_ID,
-    WORKSTREAM_MODES as WORKSTREAM_MODES,
-    get_root_hermes_home_path as get_root_hermes_home_path,
-)
-from ..foundation.validators import normalize_repo as normalize_repo
-from ..foundation.vocabulary import (  # re-exports: barrier helpers and trail vocabularies live in `vocabulary`
-    AUDIT_FINDING_KINDS as AUDIT_FINDING_KINDS,
-    GATE_LOOSENING_TOKENS as GATE_LOOSENING_TOKENS,
-    HOLDOUT_RE as HOLDOUT_RE,
-    HOLDOUT_REDACTED as HOLDOUT_REDACTED,
-    RECALL_CATEGORIES as RECALL_CATEGORIES,
-    TRAIL_PHASES as TRAIL_PHASES,
-    TRAIL_SIGNALS as TRAIL_SIGNALS,
-    contains_holdout_reference as contains_holdout_reference,
-    fold_text as fold_text,
-    fold_text_plain as fold_text_plain,
-    has_holdout_reference as has_holdout_reference,
-    norm_token_text as norm_token_text,
-    redact_holdout_text as redact_holdout_text,
-    scrub_loosening_hints as scrub_loosening_hints,
-    scrub_public as scrub_public,
-)
-from .audit import audit_trail_evidence as audit_trail_evidence
-from .decisions import (
-    MAX_QUERY_CHARS as MAX_QUERY_CHARS,
-    DecisionNotFoundError as DecisionNotFoundError,
-    IdempotencyConflictError as IdempotencyConflictError,
-    RESERVED_SYSTEM_DECISIONS as RESERVED_SYSTEM_DECISIONS,
-    add_written_listener as add_written_listener,
-    mechanical_verify_from_trail as mechanical_verify_from_trail,
-    find_active_spawn_verify as find_active_spawn_verify,
-    find_mechanical_verify_receipt as find_mechanical_verify_receipt,
-    get_decision as get_decision,
-    governing_decisions_from_trail as governing_decisions_from_trail,
-    log_decision as log_decision,
-    log_decision_idempotent as log_decision_idempotent,
-    log_decision_once as log_decision_once,
-    logger as logger,
-    merged_prs_from_trail as merged_prs_from_trail,
-    new_decision_id as new_decision_id,
-    published_changes_from_trail as published_changes_from_trail,
-    query_decisions as query_decisions,
-    query_decisions_by_name as query_decisions_by_name,
-    query_decisions_by_name_safe as query_decisions_by_name_safe,
-    query_decisions_in_append_order as query_decisions_in_append_order,
-    query_decisions_safe as query_decisions_safe,
-    receipt_history_from_trail as receipt_history_from_trail,
-    record_transition as record_transition,
-    summarize_trail as summarize_trail,
-    trail_payload as trail_payload,
-    validate_user_decision as validate_user_decision,
-    workstream_modes_from_trail as workstream_modes_from_trail,
-    workstream_repos_from_trail as workstream_repos_from_trail,
-)
-from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
-from .retry_decided import (
-    query_retry_decisions as query_retry_decisions, retry_decided_id as retry_decided_id,
-    retry_decided_locked as retry_decided_locked, serve_result as serve_result, served_result as served_result,
-)
+# Eager: importing this submodule rebinds its name on the package, which a deferred function would lose.
 from .design_decided import design_decided as design_decided
-from .gate_snapshots import (
-    MAX_GATE_CHECKS as MAX_GATE_CHECKS,
-    PENDING_TTL_S as PENDING_TTL_S,
-    TERMINAL_TTL_S as TERMINAL_TTL_S,
-    capture_gate_snapshot as capture_gate_snapshot,
-    gate_snapshot_tokens as gate_snapshot_tokens,
-    gate_snapshots_dir as gate_snapshots_dir,
-    is_gate_snapshot_due as is_gate_snapshot_due,
-    public_gate_snapshot as public_gate_snapshot,
-    read_gate_snapshot as read_gate_snapshot,
-    read_gate_snapshots_for_targets as read_gate_snapshots_for_targets,
-    write_gate_snapshot as write_gate_snapshot,
-)
-from .live_progress import (
-    LiveCheckTracker as LiveCheckTracker,
-    merge_live_gates as merge_live_gates,
-    read_live_check_progress as read_live_check_progress,
-)
-from .loosening_acceptance import journey_acceptances as journey_acceptances
-from .recall import (
-    RECALL_DEFAULT_LIMIT as RECALL_DEFAULT_LIMIT,
-    RECALL_MAX_LIMIT as RECALL_MAX_LIMIT,
-    recall_decisions as recall_decisions,
-)
-from .render import (
-    render_metric_snapshots_text as render_metric_snapshots_text,
-    render_recall_markdown as render_recall_markdown,
-    render_recall_text as render_recall_text,
-    render_trail_audit_markdown as render_trail_audit_markdown,
-    render_trail_audit_text as render_trail_audit_text,
-    render_trail_markdown as render_trail_markdown,
-    render_trail_text as render_trail_text,
-)
-from .snapshots import (
-    flatten_metrics as flatten_metrics,
-    metrics_history_payload as metrics_history_payload,
-    query_metric_snapshots as query_metric_snapshots,
-    record_metric_snapshot as record_metric_snapshot,
-    resolve_since as resolve_since,
-    summarize_metric_snapshots as summarize_metric_snapshots,
-)
-from .store import (
-    BEST_EFFORT_BUDGET_S as BEST_EFFORT_BUDGET_S,
-    DEFAULT_LIMIT as DEFAULT_LIMIT,
-    MAX_LIMIT as MAX_LIMIT,
-    SCHEMA_VERSION as SCHEMA_VERSION,
-    SNAPSHOT_COLUMNS as SNAPSHOT_COLUMNS,
-    SNAPSHOT_KPI_COLUMNS as SNAPSHOT_KPI_COLUMNS,
-    best_effort as best_effort,
-    read_trail_snapshot as read_trail_snapshot,
-    trail_db_path as trail_db_path,
-    trail_writable as trail_writable,
-    workstream_column as workstream_column,
-)
+from ..foundation.lazy_exports import lazy_exports
 
-from . import store as _store
+if TYPE_CHECKING:
+    from ..config.config import (
+        PLUGIN_ID as PLUGIN_ID,
+        WORKSTREAM_MODES as WORKSTREAM_MODES,
+        get_root_hermes_home_path as get_root_hermes_home_path,
+    )
+    from ..foundation.validators import normalize_repo as normalize_repo
+    from ..foundation.vocabulary import (  # re-exports: barrier helpers and trail vocabularies live in `vocabulary`
+        AUDIT_FINDING_KINDS as AUDIT_FINDING_KINDS,
+        GATE_LOOSENING_TOKENS as GATE_LOOSENING_TOKENS,
+        HOLDOUT_RE as HOLDOUT_RE,
+        HOLDOUT_REDACTED as HOLDOUT_REDACTED,
+        RECALL_CATEGORIES as RECALL_CATEGORIES,
+        TRAIL_PHASES as TRAIL_PHASES,
+        TRAIL_SIGNALS as TRAIL_SIGNALS,
+        contains_holdout_reference as contains_holdout_reference,
+        fold_text as fold_text,
+        fold_text_plain as fold_text_plain,
+        has_holdout_reference as has_holdout_reference,
+        norm_token_text as norm_token_text,
+        redact_holdout_text as redact_holdout_text,
+        scrub_loosening_hints as scrub_loosening_hints,
+        scrub_public as scrub_public,
+    )
+    from .audit import audit_trail_evidence as audit_trail_evidence
+    from .decisions import (
+        MAX_QUERY_CHARS as MAX_QUERY_CHARS,
+        DecisionNotFoundError as DecisionNotFoundError,
+        IdempotencyConflictError as IdempotencyConflictError,
+        RESERVED_SYSTEM_DECISIONS as RESERVED_SYSTEM_DECISIONS,
+        add_written_listener as add_written_listener,
+        mechanical_verify_from_trail as mechanical_verify_from_trail,
+        find_active_spawn_verify as find_active_spawn_verify,
+        find_mechanical_verify_receipt as find_mechanical_verify_receipt,
+        get_decision as get_decision,
+        governing_decisions_from_trail as governing_decisions_from_trail,
+        log_decision as log_decision,
+        log_decision_idempotent as log_decision_idempotent,
+        log_decision_once as log_decision_once,
+        logger as logger,
+        merged_prs_from_trail as merged_prs_from_trail,
+        new_decision_id as new_decision_id,
+        published_changes_from_trail as published_changes_from_trail,
+        query_decisions as query_decisions,
+        query_decisions_by_name as query_decisions_by_name,
+        query_decisions_by_name_safe as query_decisions_by_name_safe,
+        query_decisions_in_append_order as query_decisions_in_append_order,
+        query_decisions_safe as query_decisions_safe,
+        receipt_history_from_trail as receipt_history_from_trail,
+        record_transition as record_transition,
+        summarize_trail as summarize_trail,
+        trail_payload as trail_payload,
+        validate_user_decision as validate_user_decision,
+        workstream_modes_from_trail as workstream_modes_from_trail,
+        workstream_repos_from_trail as workstream_repos_from_trail,
+    )
+    from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
+    from .retry_decided import (
+        query_retry_decisions as query_retry_decisions, retry_decided_id as retry_decided_id,
+        retry_decided_locked as retry_decided_locked, serve_result as serve_result, served_result as served_result,
+    )
+    from .gate_snapshots import (
+        MAX_GATE_CHECKS as MAX_GATE_CHECKS,
+        PENDING_TTL_S as PENDING_TTL_S,
+        TERMINAL_TTL_S as TERMINAL_TTL_S,
+        capture_gate_snapshot as capture_gate_snapshot,
+        gate_snapshot_tokens as gate_snapshot_tokens,
+        gate_snapshots_dir as gate_snapshots_dir,
+        is_gate_snapshot_due as is_gate_snapshot_due,
+        public_gate_snapshot as public_gate_snapshot,
+        read_gate_snapshot as read_gate_snapshot,
+        read_gate_snapshots_for_targets as read_gate_snapshots_for_targets,
+        write_gate_snapshot as write_gate_snapshot,
+    )
+    from .live_progress import (
+        LiveCheckTracker as LiveCheckTracker,
+        merge_live_gates as merge_live_gates,
+        read_live_check_progress as read_live_check_progress,
+    )
+    from .loosening_acceptance import journey_acceptances as journey_acceptances
+    from .recall import (
+        RECALL_DEFAULT_LIMIT as RECALL_DEFAULT_LIMIT,
+        RECALL_MAX_LIMIT as RECALL_MAX_LIMIT,
+        recall_decisions as recall_decisions,
+    )
+    from .render import (
+        render_metric_snapshots_text as render_metric_snapshots_text,
+        render_recall_markdown as render_recall_markdown,
+        render_recall_text as render_recall_text,
+        render_trail_audit_markdown as render_trail_audit_markdown,
+        render_trail_audit_text as render_trail_audit_text,
+        render_trail_markdown as render_trail_markdown,
+        render_trail_text as render_trail_text,
+    )
+    from .snapshots import (
+        flatten_metrics as flatten_metrics,
+        metrics_history_payload as metrics_history_payload,
+        query_metric_snapshots as query_metric_snapshots,
+        record_metric_snapshot as record_metric_snapshot,
+        resolve_since as resolve_since,
+        summarize_metric_snapshots as summarize_metric_snapshots,
+    )
+    from .store import (
+        BEST_EFFORT_BUDGET_S as BEST_EFFORT_BUDGET_S,
+        DEFAULT_LIMIT as DEFAULT_LIMIT,
+        MAX_LIMIT as MAX_LIMIT,
+        SCHEMA_VERSION as SCHEMA_VERSION,
+        SNAPSHOT_COLUMNS as SNAPSHOT_COLUMNS,
+        SNAPSHOT_KPI_COLUMNS as SNAPSHOT_KPI_COLUMNS,
+        best_effort as best_effort,
+        read_trail_snapshot as read_trail_snapshot,
+        trail_db_path as trail_db_path,
+        trail_writable as trail_writable,
+        workstream_column as workstream_column,
+    )
 
-fcntl = _store.fcntl
+    from . import store as _store
 
-# Patchable seams and legacy private names (tests and older callers reach them through `trail`).
-_BUSY_TIMEOUT_MS = _store.BUSY_TIMEOUT_MS
-_DURABLE_DEADLINE_S = _store.DURABLE_DEADLINE_S
-_RETRY_ATTEMPTS = _store.RETRY_ATTEMPTS
-_INIT_LOCK = _store.INIT_LOCK
-_SCHEMA_SQL = _store.SCHEMA_SQL
-_MIGRATION_V2_SQL = _store.MIGRATION_V2_SQL
-_connect = _store.connect
-_open = _store.open_store
-_open_trail_ro = _store.open_trail_ro
-_iso = _store.iso
-_now_iso = _store.now_iso
-_parse_iso = _store.parse_iso
-_GATE_LOOSENING_TOKENS = GATE_LOOSENING_TOKENS
-_norm_token_text = norm_token_text
-_HOLDOUT_RE = HOLDOUT_RE
-_HOLDOUT_REDACTED = HOLDOUT_REDACTED
-_recall_fold = fold_text
-_recall_fold_plain = fold_text_plain
-_recall_has_holdout = has_holdout_reference
-_recall_redact_text = redact_holdout_text
+    fcntl = _store.fcntl
+
+    # Patchable seams and legacy private names (tests and older callers reach them through `trail`).
+    _BUSY_TIMEOUT_MS = _store.BUSY_TIMEOUT_MS
+    _DURABLE_DEADLINE_S = _store.DURABLE_DEADLINE_S
+    _RETRY_ATTEMPTS = _store.RETRY_ATTEMPTS
+    _INIT_LOCK = _store.INIT_LOCK
+    _SCHEMA_SQL = _store.SCHEMA_SQL
+    _MIGRATION_V2_SQL = _store.MIGRATION_V2_SQL
+    _connect = _store.connect
+    _open = _store.open_store
+    _open_trail_ro = _store.open_trail_ro
+    _iso = _store.iso
+    _now_iso = _store.now_iso
+    _parse_iso = _store.parse_iso
+    _GATE_LOOSENING_TOKENS = GATE_LOOSENING_TOKENS
+    _norm_token_text = norm_token_text
+    _HOLDOUT_RE = HOLDOUT_RE
+    _HOLDOUT_REDACTED = HOLDOUT_REDACTED
+    _recall_fold = fold_text
+    _recall_fold_plain = fold_text_plain
+    _recall_has_holdout = has_holdout_reference
+    _recall_redact_text = redact_holdout_text
+else:
+    __getattr__ = lazy_exports(globals(), {
+        "..config.config": "PLUGIN_ID WORKSTREAM_MODES get_root_hermes_home_path",
+        "..foundation.validators": "normalize_repo",
+        "..foundation.vocabulary": "AUDIT_FINDING_KINDS GATE_LOOSENING_TOKENS HOLDOUT_RE HOLDOUT_REDACTED "
+        "RECALL_CATEGORIES TRAIL_PHASES TRAIL_SIGNALS contains_holdout_reference fold_text fold_text_plain "
+        "has_holdout_reference norm_token_text redact_holdout_text scrub_loosening_hints scrub_public "
+        "_GATE_LOOSENING_TOKENS=GATE_LOOSENING_TOKENS _norm_token_text=norm_token_text _HOLDOUT_RE=HOLDOUT_RE "
+        "_HOLDOUT_REDACTED=HOLDOUT_REDACTED _recall_fold=fold_text _recall_fold_plain=fold_text_plain "
+        "_recall_has_holdout=has_holdout_reference _recall_redact_text=redact_holdout_text",
+        ".audit": "audit_trail_evidence",
+        ".decisions": "MAX_QUERY_CHARS DecisionNotFoundError IdempotencyConflictError RESERVED_SYSTEM_DECISIONS "
+        "add_written_listener mechanical_verify_from_trail find_active_spawn_verify find_mechanical_verify_receipt "
+        "get_decision governing_decisions_from_trail log_decision log_decision_idempotent log_decision_once logger "
+        "merged_prs_from_trail new_decision_id published_changes_from_trail query_decisions query_decisions_by_name "
+        "query_decisions_by_name_safe query_decisions_in_append_order query_decisions_safe receipt_history_from_trail "
+        "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail "
+        "workstream_repos_from_trail",
+        ".closure_marks": "workstream_closure_marks_from_trail",
+        ".retry_decided": "query_retry_decisions retry_decided_id retry_decided_locked serve_result served_result",
+        ".gate_snapshots": "MAX_GATE_CHECKS PENDING_TTL_S TERMINAL_TTL_S capture_gate_snapshot gate_snapshot_tokens "
+        "gate_snapshots_dir is_gate_snapshot_due public_gate_snapshot read_gate_snapshot "
+        "read_gate_snapshots_for_targets write_gate_snapshot",
+        ".live_progress": "LiveCheckTracker merge_live_gates read_live_check_progress",
+        ".loosening_acceptance": "journey_acceptances",
+        ".recall": "RECALL_DEFAULT_LIMIT RECALL_MAX_LIMIT recall_decisions",
+        ".render": "render_metric_snapshots_text render_recall_markdown render_recall_text render_trail_audit_markdown "
+        "render_trail_audit_text render_trail_markdown render_trail_text",
+        ".snapshots": "flatten_metrics metrics_history_payload query_metric_snapshots record_metric_snapshot "
+        "resolve_since summarize_metric_snapshots",
+        ".store": "BEST_EFFORT_BUDGET_S DEFAULT_LIMIT MAX_LIMIT SCHEMA_VERSION SNAPSHOT_COLUMNS SNAPSHOT_KPI_COLUMNS "
+        "best_effort read_trail_snapshot trail_db_path trail_writable workstream_column _store= fcntl "
+        "_BUSY_TIMEOUT_MS=BUSY_TIMEOUT_MS _DURABLE_DEADLINE_S=DURABLE_DEADLINE_S _RETRY_ATTEMPTS=RETRY_ATTEMPTS "
+        "_INIT_LOCK=INIT_LOCK _SCHEMA_SQL=SCHEMA_SQL _MIGRATION_V2_SQL=MIGRATION_V2_SQL _connect=connect "
+        "_open=open_store _open_trail_ro=open_trail_ro _iso=iso _now_iso=now_iso _parse_iso=parse_iso",
+    })
+
 
 __all__ = [
     "MAX_GATE_CHECKS",

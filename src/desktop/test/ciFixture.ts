@@ -171,10 +171,11 @@ export function mountInspector(s: Server): Mounted {
 export const inspector = (tree: unknown) => {
   const panel = get(tree, byAttr('id', 'fc2-stage-panel'))
   const head = get(tree, hasCls('fc2-insp-head'))
+  const step = get(tree, byAttr('id', 'fc2-step-merge_gate'))
   return {
     badge: text(get(head, hasCls('fc2-badge'))), time: text(find(panel, hasCls('fc2-ci-time'))?.node ?? null), note: text(find(panel, hasCls('fc2-ci-note'))?.node ?? null),
-    cells: findAll(panel, hasCls('fc2-cell')).map(h => normText(h.node)), step: text(get(tree, byAttr('id', 'fc2-step-merge_gate'))),
-    spins: findAll(panel, n => n.props['data-kind'] === 'spin' || hasCls('fc2-spin')(n)).length,
+    cells: findAll(panel, hasCls('fc2-cell')).map(h => normText(h.node)), step: text(step),
+    runningMarks: findAll([step, panel], byAttr('data-glyph', 'running')).length,
     facts: text(find(panel, hasCls('fc2-kv'))?.node ?? null),
   }
 }

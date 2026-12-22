@@ -151,7 +151,7 @@ function SettledPair({ ws, steps, detail, taxonomy, open, onOpen }: SettledProps
 function ActiveRow({ active }: { active: FramingActiveV2 }) {
   return <ul className="fc2-lanes-l fc2-rws-live" aria-label="Framing in progress">
     <li className="fc2-ln" data-phase={active.phase}>
-      <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="spin" label="Running" /></span>
+      <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="running" label="Running" /></span>
       <span key="t" className="fc2-ln-model">{active.label}</span>
       <VendorChip key="v" vendor={active.vendor} model={active.model_short} />
       <CardTime key="time" active={active.active_seconds} anchor={active.anchor_epoch_ms} running />

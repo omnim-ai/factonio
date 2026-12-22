@@ -246,7 +246,7 @@ class TestCappedStackTraversalProbe(unittest.TestCase):
 
 
 # `?scene=cards`' Workstream with Define running (served model metadata) and Design queued: its closed rows' boxes, the
-# model text on the Define row, the visible spinners, then the opened Define detail's models.
+# model text on the Define row, the visible running marks, then the opened Define detail's models.
 FRAMING_WS = "omnim-ai-factonio-assisted-evidence-drafting"
 FRAMING_ROW_JS = r"""(async ws => {
   const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
@@ -257,7 +257,7 @@ FRAMING_ROW_JS = r"""(async ws => {
   const closed = { expanded: define.getAttribute('aria-expanded'), define: box(define), design: box(row('design')),
     parts: ['.fc2-sp-name', '.fc2-sp-word', '.fc2-sp-time'].map(s => box(define.querySelector(s))),
     models: define.querySelectorAll('[data-chip="vendor"], .fc2-ln-model').length, text: define.textContent,
-    spinners: [...sec.querySelectorAll('[data-glyph="spinner"]')].filter(shown).length };
+    running: [...sec.querySelectorAll('[data-glyph="running"]')].filter(shown).length };
   define.click();
   await new Promise(r => setTimeout(r, 300));
   const peek = sec.querySelector('[aria-label="Define detail"]');
@@ -284,7 +284,7 @@ class TestLiveFramingRowInChromium(unittest.TestCase):
         for pane, r in self.rows.items():
             with self.subTest(pane=pane):
                 c = r["closed"]
-                self.assertEqual((c["expanded"], c["models"], c["spinners"]), ("false", 0, 1))
+                self.assertEqual((c["expanded"], c["models"], c["running"]), ("false", 0, 1))
                 self.assertNotIn("claude-opus-5-5", c["text"])
                 self.assertEqual(c["define"]["height"], c["design"]["height"])  # one row height, as the queued Design
                 self.assertLessEqual(c["define"]["height"], 28)

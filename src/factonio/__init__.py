@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from .foundation.platform_support import posix_support_error
 
@@ -17,11 +17,18 @@ logger = logging.getLogger("factonio")
 UNSUPPORTED_PLATFORM_ERROR = posix_support_error(os.name, sys.platform)
 
 if UNSUPPORTED_PLATFORM_ERROR is None:
+    # Everything `register` publishes loads here, so a broken part fails the plugin load. What a callback needs only once
+    # it runs (domain packages, adapters) is imported on that first use; a gate that cannot import its rules refuses.
     from .entrypoints.commands import register_cli
     from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
     from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
-    from .arena.arena import add_evaluate_listener, add_spawn_listener
-    from .summaries import set_plugin_host, set_plugin_llm
+    from .foundation.host_bindings import (
+        ARENA_EVALUATE_LISTENERS,
+        ARENA_SPAWN_LISTENERS,
+        add_listener,
+        set_plugin_host,
+        set_plugin_llm,
+    )
     from .runtime.summary_hooks import (
         on_arena_evaluated,
         on_arena_spawned,
@@ -36,17 +43,36 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
         on_otlp_task_completed,
         on_otlp_worker_exited,
     )
-    from .runtime.watchdog import run_watchdog_tick
     from .metrics.worker_observation import ObservationHooks
     from .repos import worktree_hooks
-    from .orchestrator import pause as workstream_pause
     from .trail import add_written_listener
-    from .adapters import register_builtin_adapters
+    from .foundation.registries import defer_adapters
     from .foundation.store_kanban import register_card_gate, register_forge_gate
 
-    register_builtin_adapters()
-    register_card_gate(workstream_pause.card_refusal, workstream_pause.record_board)
-    register_forge_gate(workstream_pause.forge_refusal)
+    def _load_adapters() -> None:
+        from .adapters import register_builtin_adapters
+
+        register_builtin_adapters()
+
+    # The pause gates fail closed: `store_kanban` turns any error here, a failed import included, into a refusal.
+    def _card_refusal(*args: Any) -> Optional[str]:
+        from .orchestrator import pause as workstream_pause
+
+        return workstream_pause.card_refusal(*args)
+
+    def _record_board(*args: Any) -> None:
+        from .orchestrator import pause as workstream_pause
+
+        workstream_pause.record_board(*args)
+
+    def _forge_refusal(*args: Any) -> Optional[str]:
+        from .orchestrator import pause as workstream_pause
+
+        return workstream_pause.forge_refusal(*args)
+
+    defer_adapters(_load_adapters)
+    register_card_gate(_card_refusal, _record_board)
+    register_forge_gate(_forge_refusal)
 
     PLUGIN_DIR = Path(__file__).resolve().parents[2]
 
@@ -233,6 +259,8 @@ def _register_watchdog(ctx: Any) -> None:
     """In-process Kanban dispatch-tick watchdog."""
 
     def _on_tick(**kwargs: Any) -> None:
+        from .runtime.watchdog import run_watchdog_tick
+
         run_watchdog_tick(
             ctx,
             board=kwargs.get("board"),
@@ -248,8 +276,8 @@ def _register_summary_hooks(ctx: Any) -> None:
     ctx.register_hook("kanban_task_completed", on_task_completed)
     ctx.register_hook("on_kanban_worker_exited", on_worker_exited)
     ctx.register_hook("on_kanban_dispatch_tick", on_dispatch_tick_drain)
-    add_spawn_listener(on_arena_spawned)
-    add_evaluate_listener(on_arena_evaluated)
+    add_listener(ARENA_SPAWN_LISTENERS, on_arena_spawned)
+    add_listener(ARENA_EVALUATE_LISTENERS, on_arena_evaluated)
 
 
 def _register_otlp_hooks(ctx: Any) -> None:

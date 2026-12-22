@@ -1617,7 +1617,7 @@ class TestReadOnlyProbesCleanRename(unittest.TestCase):
         props = {s.name: s for s in agent_tools.TOOL_SPECS}["factonio_bootstrap_verify"].parameters["properties"]
         self.assertIn("run_read_only_probes", props)
         self.assertNotIn("run_cqs", props)
-        with isolated_hermes_home(stores=True), mock.patch.object(agent_tools, "check_harness") as check:
+        with isolated_hermes_home(stores=True), mock.patch("factonio.harness.check_harness") as check:
             tools = _tools()
             for value in (True, False, None):
                 got = _call(tools, "factonio_bootstrap_verify", {"action": "check", "repo": ".", "run_cqs": value})

@@ -38,6 +38,7 @@ from ..verification.panel import (
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     INCONCLUSIVE_VERDICTS,
+    RANGE_SECONDS as RANGE_SECONDS,
     REJECT_VERDICTS,
     SPECIALIST_PHASE,
     VERIFY_PHASES,
@@ -51,14 +52,6 @@ def _facade() -> ModuleType:
     return sys.modules[__name__.rpartition(".")[0]]
 
 
-RANGE_SECONDS: dict[str, Optional[int]] = {
-    "1d": 1 * 86400,
-    "3d": 3 * 86400,
-    "7d": 7 * 86400,
-    "30d": 30 * 86400,
-    "90d": 90 * 86400,
-    "all": None,
-}
 
 
 def percentile(values: list[float], pct: float) -> Optional[float]:

@@ -425,8 +425,9 @@ def run_clocks(page: CdpPipe, base: str, pane: int, wait_ms: int = 2200) -> dict
 
 
 # The whole rail with every stage detail open: rendered strings (text, `title`, `aria-label`) holding a retired word,
-# each Unit's visible stock spinners (`[unit key, served state, spinners]`) and the overflow link's text.
+# each Unit's visible running marks (`[unit key, served state, count]`) and the overflow link's text.
 SWEEP_JS = r"""(async () => {
+  document.documentElement.setAttribute('data-live-motion', '');
   // The shim renderer rebuilds the DOM on each render: query the rail afresh after every click.
   for (let i = 0; i < 40; i++) {
     const shut = document.querySelector('.fc2-rail [data-action="stage"][aria-expanded="false"]');
@@ -438,7 +439,8 @@ SWEEP_JS = r"""(async () => {
   const said = [rail.innerText, ...[...rail.querySelectorAll('[title], [aria-label]')].flatMap(el => [el.getAttribute('title'), el.getAttribute('aria-label')])];
   const shown = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   return { banned: said.filter(t => t && /Failed|Consensus Reject|Review rejection/.test(t)), more: rail.querySelector('.fc2-rail-more')?.textContent.trim() ?? null,
-    units: [...rail.querySelectorAll('li.fc2-u')].map(u => [u.dataset.unit, u.dataset.state, [...u.querySelectorAll('[data-glyph="spinner"]')].filter(shown).length]) };
+    animated: [...document.querySelectorAll('[data-glyph="running"]')].filter(g => g.getAnimations({subtree: true}).length).length,
+    units: [...rail.querySelectorAll('li.fc2-u')].map(u => [u.dataset.unit, u.dataset.state, [...u.querySelectorAll('[data-glyph="running"]')].filter(shown).length]) };
 })()"""
 
 

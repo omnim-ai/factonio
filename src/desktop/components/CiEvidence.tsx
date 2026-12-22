@@ -14,7 +14,7 @@ export type CiShown = CiFreshnessV2['state'] | 'failed' | 'unconfirmed'
 
 export interface CiView {
   readonly shown: CiShown
-  /** Not current evidence: facts read `Last: …` with no live, verdict or spinning glyph. */
+  /** Not current evidence: facts read `Last: …` with no live or verdict glyph. */
   readonly historical: boolean
   /** The compact word for CI-derived status (null: fresh, the served word stands). */
   readonly word: string | null

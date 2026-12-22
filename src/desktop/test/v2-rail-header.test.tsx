@@ -111,7 +111,7 @@ describe('rail unit header and copy', () => {
     expect([head('Decision · Define'), head(null)]).toEqual([['Pick one Recommended: Restart', 'Decision · Define'], ['Pick one Decision · Recommended: Restart', '']])
   })
 
-  test('copy and colour: More in page reads View all in dashboard ↗; rail links, running timers and the spinner never take the green accent', () => {
+  test('copy and colour: More in page reads View all in dashboard ↗; rail links, running timers and the running mark never take the green accent', () => {
     const tree = mountRail({ list: LIST([unit('pr:1', 'Held')], { has_more: true }) }).render()
     const more = get(tree, n => n.type === 'a' && normText(n).startsWith('View all in dashboard'))
     expect([normText(more), more.props['href'], normText(tree).includes('More in page')]).toEqual(['View all in dashboard ↗', '/factonio?tab=work', false])

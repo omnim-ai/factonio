@@ -182,7 +182,7 @@ class TestUpdateCli(unittest.TestCase):
             _register(home)
             run = self._cli()
             merged = {"ok": True, "merged": True, "queued": False, "head_sha": sha.lower(), "method": "rebase"}
-            with mock.patch("factonio.entrypoints.commands.land_change", return_value=merged) as merge:
+            with mock.patch("factonio.repos.land_change", return_value=merged) as merge:
                 code, out, _ = run("land-change", "acme/sample", "7", "--expected-head-sha", sha, "--method", "rebase",
                                    "--keep-branch", "--allow-patch-continuity", "--allow-stacked-merge", "--fetch",
                                    "--workstream", "ten", "--card-id", "t_1")
@@ -194,10 +194,10 @@ class TestUpdateCli(unittest.TestCase):
                 actor="cli",
             )
             refused = {"ok": False, "merged": False, "queued": False, "refused": True, "error": "PR failed merge gate"}
-            with mock.patch("factonio.entrypoints.commands.land_change", return_value=refused):
+            with mock.patch("factonio.repos.land_change", return_value=refused):
                 code, out, _ = run("land-change", "acme/sample", "7", "--expected-head-sha", sha, "--json")
             self.assertEqual((code, json.loads(out)["refused"]), (1, True))
-            with mock.patch("factonio.entrypoints.commands.land_change") as merge:
+            with mock.patch("factonio.repos.land_change") as merge:
                 code, out, _ = run("--json", "land-change", "acme/sample", "7", "--expected-head-sha", "abc123")
                 merge.assert_not_called()
             self.assertEqual(code, 1)
@@ -215,8 +215,8 @@ class TestUpdateCli(unittest.TestCase):
                                  (("countersign", "acme/sample", "7", "--card", "t_1", "--why", "ok", "--confirm"),
                                   "--expected-head-sha"),
                                  ((*base, "--revoke", "d_1", "--why", "ok", "--confirm"), "--revoke")):
-                with self.subTest(argv=argv), mock.patch("factonio.entrypoints.commands.countersign_change") as cs, \
-                        mock.patch("factonio.entrypoints.commands.revoke_countersign") as revoke:
+                with self.subTest(argv=argv), mock.patch("factonio.repos.countersign_change") as cs, \
+                        mock.patch("factonio.repos.revoke_countersign") as revoke:
                     code, out, _ = run("--json", *argv)
                     cs.assert_not_called()
                     revoke.assert_not_called()
@@ -224,7 +224,7 @@ class TestUpdateCli(unittest.TestCase):
                 self.assertIn(needle, json.loads(out)["error"])
             row = {"id": "d_1", "evidence": {"repo": "acme/sample", "change_id": 7, "head_sha": sha.lower()}}
             done = {"ok": True, "countersign": row, "reconciled": None}
-            with mock.patch("factonio.entrypoints.commands.countersign_change", return_value=done) as cs:
+            with mock.patch("factonio.repos.countersign_change", return_value=done) as cs:
                 code, out, _ = run(*base, "--card", "t_2", "--card", "t_1", "--panel", "vp_1", "--why", "risk ok",
                                    "--confirm", "--workstream", "ws")
             self.assertEqual((code, "Countersigned acme/sample#7" in out), (0, True), out)
@@ -233,12 +233,12 @@ class TestUpdateCli(unittest.TestCase):
             from factonio.repos.countersign import CountersignConflictError
 
             conflict = CountersignConflictError("mismatch", {"verify_card_ids": ["t_9"], "panel_id": None})
-            with mock.patch("factonio.entrypoints.commands.countersign_change", side_effect=conflict):
+            with mock.patch("factonio.repos.countersign_change", side_effect=conflict):
                 code, out, _ = run("--json", *base, "--card", "t_1", "--why", "ok", "--confirm")
             self.assertEqual(code, 1)
             self.assertIn("['t_9']", json.loads(out)["error"])
             revoked = {"ok": True, "revoked": {"id": "d_2", "supersedes_id": "d_1"}}
-            with mock.patch("factonio.entrypoints.commands.revoke_countersign", return_value=revoked) as revoke:
+            with mock.patch("factonio.repos.revoke_countersign", return_value=revoked) as revoke:
                 code, out, _ = run("countersign", "acme/sample", "7", "--revoke", "d_1", "--why", "no", "--confirm")
             self.assertEqual((code, "Revoked countersign d_1" in out), (0, True), out)
             revoke.assert_called_once_with("acme/sample", "7", "d_1", why="no", actor="cli")
@@ -919,7 +919,7 @@ class TestHumanCliPrinters(unittest.TestCase):
 
     def _run(self, target: str, result: dict[str, Any], *argv: str) -> tuple[int, str, mock.MagicMock]:
         run = TestUpdateCli._cli()
-        with isolated_hermes_home(), mock.patch(f"factonio.entrypoints.commands.{target}", return_value=result) as stub:
+        with isolated_hermes_home(), mock.patch(target, return_value=result) as stub:
             code, out, _ = run(*argv)
         return code, out, stub
 
@@ -932,7 +932,7 @@ class TestHumanCliPrinters(unittest.TestCase):
             "root_config": {"pending": {"kanban.max_workers": {"current": None, "recommended": 4},
                                         "kanban.mode": {"current": "a", "recommended": "b"}}, "applied": []},
         }
-        code, out, stub = self._run("init_factonio_profile", res, "init", "--workers", "3", "--force-link")
+        code, out, stub = self._run("factonio.setup.profile_setup.init_factonio_profile", res, "init", "--workers", "3", "--force-link")
         self.assertEqual(code, 0)
         self.assertEqual(stub.call_args.kwargs, {"apply_root_config": False, "force_soul": False,
                                                  "max_concurrent_workers": 3, "force_plugin_link": True})
@@ -956,16 +956,16 @@ class TestHumanCliPrinters(unittest.TestCase):
                  ({"pending": {}, "applied": []}, head))
         for root_config, expected in cases:
             with self.subTest(root_config=root_config):
-                code, out, _ = self._run("init_factonio_profile", {**base, "warnings": None,
+                code, out, _ = self._run("factonio.setup.profile_setup.init_factonio_profile", {**base, "warnings": None,
                                                                    "root_config": root_config}, "init")
                 self.assertEqual((code, out.splitlines()), (0, expected))
 
     def test_doctor_prints_every_check_status_and_warnings(self):
         checks = [{"name": "git", "ok": True, "detail": "git 2.47"}, {"name": "gh auth", "ok": False, "detail": "no"}]
-        code, out, _ = self._run("run_doctor", {"ok": False, "checks": checks, "warnings": ["w1", "w2"]}, "doctor")
+        code, out, _ = self._run("factonio.setup.profile_setup.run_doctor", {"ok": False, "checks": checks, "warnings": ["w1", "w2"]}, "doctor")
         self.assertEqual(code, 1)
         self.assertEqual(out, "  [OK  ] git: git 2.47\n  [FAIL] gh auth: no\n\nWarnings:\n  - w1\n  - w2\n")
-        code, out, _ = self._run("run_doctor", {"ok": True, "checks": checks[:1], "warnings": []}, "doctor")
+        code, out, _ = self._run("factonio.setup.profile_setup.run_doctor", {"ok": True, "checks": checks[:1], "warnings": []}, "doctor")
         self.assertEqual((code, out), (0, "  [OK  ] git: git 2.47\n"))
 
     def test_issues_prints_every_triage_line(self):
@@ -982,7 +982,7 @@ class TestHumanCliPrinters(unittest.TestCase):
                "trail_decision_id": "d_123",
                "summary": {"total": 2, "counts": {"stop_the_line": 1, "skipped": 0, "ready": 1},
                            "stop_the_line_outside_filter": [7, 11]}}
-        code, out, stub = self._run("triage_repo_issues", res, "issues", "acme/sample", "--label", "bug")
+        code, out, stub = self._run("factonio.repos.issues.triage_repo_issues", res, "issues", "acme/sample", "--label", "bug")
         self.assertEqual(code, 0)
         self.assertEqual(stub.call_args.args, ("acme/sample",))
         self.assertEqual(stub.call_args.kwargs["labels"], ["bug"])
@@ -1006,7 +1006,7 @@ class TestHumanCliPrinters(unittest.TestCase):
     def test_issues_empty_counts_and_custom_pr_dedup_reason(self):
         res = {"repo": "acme/sample", "issues": [], "pr_dedup_truncated": True, "pr_dedup_reason": "PR listing failed",
                "summary": {"total": 0, "counts": {"ready": 0}}}
-        code, out, _ = self._run("triage_repo_issues", res, "issues", "acme/sample")
+        code, out, _ = self._run("factonio.repos.issues.triage_repo_issues", res, "issues", "acme/sample")
         self.assertEqual((code, out.splitlines()), (0, [
             "Issue intake for acme/sample (read-only): 0 issue(s)",
             "WARNING: PR listing failed; automation is blocked for every issue.",
@@ -1015,23 +1015,23 @@ class TestHumanCliPrinters(unittest.TestCase):
     def test_harness_env_and_setup_print_quoted_exports_and_the_setup_receipt(self):
         env = {"ok": True, "repo": "acme/svc", "approval_key": "repo:acme-svc", "cache_root": "/c",
                "env": {"A_DIR": "/c/a", "B_DIR": "/c/it's here"}, "omitted": {}, "warnings": ["w"]}
-        code, out, stub = self._run("harness_env", env, "harness", "env", "/wt")
+        code, out, stub = self._run("factonio.harness.harness_env", env, "harness", "env", "/wt")
         self.assertEqual((code, stub.call_args.args), (0, ("/wt",)))
         self.assertEqual(out, "export A_DIR='/c/a'\nexport B_DIR='/c/it'\"'\"'s here'\n")
         receipt = {"ran": True, "status": "fail", "ok": False, "exit_code": 2, "timed_out": True, "duration_s": 1.5}
         res = {"ok": False, "repo": "acme/svc", "approval_key": "repo:acme-svc", "setup": receipt,
                "label": "setup_steps[0]", "error": "boom", "warnings": ["w"], "stdout": "o", "stderr": ""}
-        code, out, stub = self._run("harness_setup", res, "harness", "setup", "/wt", "--timeout", "30")
+        code, out, stub = self._run("factonio.harness.harness_setup", res, "harness", "setup", "/wt", "--timeout", "30")
         self.assertEqual((code, stub.call_args.kwargs), (1, {"timeout": 30}))
         self.assertEqual(out.splitlines(), [
             "FAIL: acme/svc setup fail (repo:acme-svc; exit 2, timed out; 1.5s)",
             "  Error: setup_steps[0]: boom", "  Warning: w", "  stdout:", "o"])
         ok = {**res, "ok": True, "setup": {**receipt, "status": "pass", "ok": True, "exit_code": 0, "timed_out": False},
               "error": None, "warnings": []}
-        code, out, stub = self._run("harness_setup", ok, "harness", "setup", "/wt")
+        code, out, stub = self._run("factonio.harness.harness_setup", ok, "harness", "setup", "/wt")
         self.assertEqual((code, stub.call_args.kwargs, out), (0, {"timeout": None},
                                                                "OK: acme/svc setup pass (repo:acme-svc; exit 0; 1.5s)\n"))
-        _, _, stub = self._run("prove_red_before_green", {"repo": "r"}, "harness", "prove-red", "/r", "--base", "b",
+        _, _, stub = self._run("factonio.harness.prove_red_before_green", {"repo": "r"}, "harness", "prove-red", "/r", "--base", "b",
                                "--cmd", "true")
         self.assertEqual(stub.call_args.kwargs["timeout"], 120)  # hook actions keep the hook default
 
@@ -1041,14 +1041,14 @@ class TestHumanCliPrinters(unittest.TestCase):
         res = {"ok": True, "repo": "acme/svc", "severity": "clean", "drifted": False, "base_commit": "b" * 40,
                "recommendations": ["Advisory (non-blocking): 1 likely stateful-core file(s)"],
                "stateful_core": {"gaps": [gap], "covered": [], "waived": []}}
-        code, out, _ = self._run("audit_harness", res, "harness", "audit", "/r")
+        code, out, _ = self._run("factonio.harness.audit_harness", res, "harness", "audit", "/r")
         self.assertEqual((code, out.splitlines()), (0, [
             "CLEAN: acme/svc harness drift (base=bbbbbbbbbbbb)",
             "  stateful_core_gaps: src/job_fsm.py (python): path_token, transition_fn",
             "  -> Advisory (non-blocking): 1 likely stateful-core file(s)",
         ]))
         for block in ({"gaps": []}, None):
-            code, out, _ = self._run("audit_harness", {**res, "recommendations": [], "stateful_core": block},
+            code, out, _ = self._run("factonio.harness.audit_harness", {**res, "recommendations": [], "stateful_core": block},
                                      "harness", "audit", "/r")
             self.assertEqual((code, out), (0, "CLEAN: acme/svc harness drift (base=bbbbbbbbbbbb)\n"))
 
@@ -1169,7 +1169,7 @@ class TestHarnessVerifyModelCli(unittest.TestCase):
     def _run(self, result: Any, *argv: str) -> tuple[int, str, str, mock.MagicMock]:
         run = harness_cli()
         kwargs = {"side_effect": result} if isinstance(result, Exception) else {"return_value": result}
-        with isolated_hermes_home(), mock.patch("factonio.entrypoints.commands.verify_formal_model", **kwargs) as stub:
+        with isolated_hermes_home(), mock.patch("factonio.harness.verify_formal_model", **kwargs) as stub:
             code, out, err = run("harness", "verify-model", "/r", *argv)
         return code, out, err, stub
 
@@ -1628,15 +1628,15 @@ class TestRailHeaderLayoutInChromium(unittest.TestCase):
         wrapped = {(r["font"], r["pane"]) for r in self.rows if r["ws"] == "run-long" and r["name"]["bottom"] - r["name"]["top"] > 20}
         self.assertLessEqual({(f, p) for f in ("host", "Arial") for p in (260, 280, 320, 344)}, wrapped)  # wide panes may fit it
 
-    def test_each_status_reads_its_words_after_one_leading_glyph_and_only_collapsed_running_work_spins_open_children_do(self):
-        spin, x, dot = ([[g, "true", True]] for g in ("spinner", "x", "dot"))
-        want = {"run-short": spin, "run-badge": spin, "run-nounits": spin, "run-long": spin, "wait-badge": [], "attn-long": x, "done-badge": dot}
+    def test_each_status_reads_its_words_after_one_leading_glyph_and_only_collapsed_running_work_has_a_running_mark(self):
+        running, x, check = ([[g, "true", True]] for g in ("running", "x", "check"))
+        want = {"run-short": running, "run-badge": running, "run-nounits": running, "run-long": running, "wait-badge": [], "attn-long": x, "done-badge": check}
         words = {"in_progress": "In progress", "waiting": "Waiting · Between units", "attention": "Attention", "done": "Done"}
-        self.assertEqual({(r["ws"], r["expanded"], json.dumps(r["spinners"]), r["badgeText"], r["nameText"] == r["toggleText"]) for r in self.rows},
-                         {(r["ws"], r["expanded"], json.dumps([] if want[r["ws"]] == spin and r["expanded"] == "true" else want[r["ws"]]), words[r["status"]], True) for r in self.rows})
+        self.assertEqual({(r["ws"], r["expanded"], json.dumps(r["glyphs"]), r["badgeText"], r["nameText"] == r["toggleText"]) for r in self.rows},
+                         {(r["ws"], r["expanded"], json.dumps([] if want[r["ws"]] == running and r["expanded"] == "true" else want[r["ws"]]), words[r["status"]], True) for r in self.rows})
 
     def test_a_served_status_never_squeezes_the_title(self):
-        # Same title, any status: the title row is identical, so a reason or a spinner never takes width from it.
+        # Same title, any status: the title row is identical, so a reason or a glyph never takes width from it.
         names: dict[tuple[str, int, str], set[str]] = {}
         for r in self.rows:
             if r["ws"] in ("run-badge", "wait-badge", "done-badge"):
@@ -1928,7 +1928,7 @@ class TestRailClocksAndGateEvidenceInChromium(unittest.TestCase):
     lanes served stale execution anchors keep their recorded time (a genuine 0s too), folded and open; and failing
     Merge Gate evidence (CI Rejected, Reviews Changes requested, Branch Conflicts) reflows whole, never clipped or
     scrolling sideways, dark and light, from 260px past 560px in the one layout; every scene's rail, all stages open,
-    never says Failed / Consensus Reject / Review rejection and spins only in running units."""
+    never says Failed / Consensus Reject / Review rejection and marks only running units as running."""
 
     PANES = (260, 280, 320, 480, 559, 560, 561)
     SWEEP = ("",) + tuple(f"verify-{n}" for n in ("pending", "running", "pass", "disagreement", "failure", "missing", "plain", "fastpath", "blocked", "stale", "legacy", "local"))
@@ -1980,11 +1980,11 @@ class TestRailClocksAndGateEvidenceInChromium(unittest.TestCase):
                 host = r["rail"]
                 self.assertTrue(all(host["x"] - 0.5 <= c["box"]["x"] and c["box"]["r"] <= host["r"] + 0.5 for c in r["gate_cells"]), r["gate_cells"])
 
-    def test_no_retired_word_and_spinners_only_in_running_units_in_every_scene(self):
+    def test_no_retired_word_and_static_running_marks_only_in_running_units_in_every_scene(self):
         self.assertEqual(len(self.sweep), 2 * 3 * len(self.SWEEP))
         for r in self.sweep:
             with self.subTest(react=r["react"], scene=r["scene"], pane=r["pane"]):
-                self.assertEqual(r["banned"], [])
+                self.assertEqual((r["banned"], r["animated"]), ([], 0))
                 self.assertEqual([u for u in r["units"] if (u[2] > 0) != (u[1] == "running")], [])
                 self.assertEqual(r["more"], "View all in dashboard\u2197" if r["scene"] == "verify-local" else None)
         self.assertTrue(any(u[1] == "running" for r in self.sweep for u in r["units"]))

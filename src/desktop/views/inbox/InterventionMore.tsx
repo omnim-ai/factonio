@@ -122,7 +122,7 @@ const PAGE_BTN = (action: string, label: string, onClick: () => void) =>
 function PriorBlock({ p, typeLabel, older }: { p: InterventionPriorV2; typeLabel: (t: string) => string; older: (() => void) | null }) {
   const what = p.headline ?? p.message
   return <li className="fc2-iv-prior" data-closed={p.closed === null ? 'false' : 'true'}>
-    <p key="s" className="fc2-iv-state">{p.closed === null ? <Tone key="g" tone="muted" kind="ring" /> : <Tone key="g" tone="ok" kind="dot" />}
+    <p key="s" className="fc2-iv-state">{p.closed === null ? <Tone key="g" tone="muted" kind="ring" /> : <Tone key="g" tone="ok" kind="check" />}
       <span key="t">{p.closed === null ? 'Still open' : marked([p.closed.how, createdAgo(p.closed.at_ms)].filter(Boolean).join(' '))}</span></p>
     {what === null ? null : <p key="w" className="fc2-iv-opt-c fc2-iv-pre" data-by="worker">{marked(what, true)}</p>}
     <p key="m" className="fc2-help">{marked([typeLabel(p.type), p.asked_ms === null ? null : `raised ${createdAgo(p.asked_ms) ?? ''}`].filter(Boolean).join(' \u00b7 '))}</p>

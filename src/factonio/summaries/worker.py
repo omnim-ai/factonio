@@ -23,6 +23,10 @@ from types import ModuleType
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import resolve_explicit_summary_model as resolve_explicit_summary_model
+from ..foundation.host_bindings import (
+    get_plugin_host as get_plugin_host, get_plugin_llm as get_plugin_llm, set_plugin_host as set_plugin_host,
+    set_plugin_llm as set_plugin_llm,
+)
 from . import core, store
 
 logger = logging.getLogger(__name__)
@@ -87,35 +91,6 @@ def facade() -> ModuleType:
 
 class PluginLlmUnavailable(RuntimeError):
     """No host ``ctx.llm`` is bound in this process (``register(ctx)`` never ran here)."""
-
-
-_PLUGIN_LLM_LOCK = threading.Lock()
-_PLUGIN_LLM: dict[str, Any] = {"llm": None}
-
-
-def set_plugin_llm(llm: Any) -> None:
-    """Bind the host-owned ``ctx.llm`` facade (``None`` unbinds); called from ``register(ctx)``."""
-    with _PLUGIN_LLM_LOCK:
-        _PLUGIN_LLM["llm"] = llm
-
-
-def get_plugin_llm() -> Any:
-    """The bound ``ctx.llm`` facade, else ``None``."""
-    with _PLUGIN_LLM_LOCK:
-        return _PLUGIN_LLM["llm"]
-
-
-def set_plugin_host(ctx: Any) -> None:
-    """Bind the host plugin context (``None`` unbinds) whose public ``dispatch_tool`` / ``redact_text`` an evidence
-    draft uses; called from ``register(ctx)``."""
-    with _PLUGIN_LLM_LOCK:
-        _PLUGIN_LLM["host"] = ctx
-
-
-def get_plugin_host() -> Any:
-    """The bound host plugin context, else ``None``."""
-    with _PLUGIN_LLM_LOCK:
-        return _PLUGIN_LLM.get("host")
 
 
 def inject_session_notice(key_of: Callable[[], Optional[str]], notice: Callable[[], str]) -> bool:

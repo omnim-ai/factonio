@@ -45,7 +45,9 @@ import json
 import re
 from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import ASSESS_PHASE, contains_holdout_reference, names_any
+from ..foundation.vocabulary import (
+    AMENDMENT_REASONS, ASSESS_PHASE, RETRY_OUTCOMES as OUTCOMES, contains_holdout_reference, names_any,
+)
 from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
 from .panel import (
     check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
@@ -60,7 +62,6 @@ RETRY_LIMIT_DECISION = "retry_limit_decision"
 # 2 pins the assessed run and result (`_pin_failures`); 1 is the original contract, read as it always was.
 DECISION_SCHEMA, DECISION_SCHEMAS = 2, (1, 2)
 _ORIGINAL_TERMS = {"schema", "workstream", "unit", "assessment_card_id", "choice", "retries_used", "max_retries"}
-OUTCOMES: tuple[str, ...] = ("complete_fix", "different_approach", "spec_conflict", "verification_problem")
 AMENDMENT_CHOICES: tuple[str, ...] = ("different_approach", "spec_conflict")
 # Workstream modes without an amendable Define contract: there the owner's reason directs the next Build instead.
 OWNER_DIRECTED_MODES: tuple[str, ...] = ("quick",)
@@ -76,7 +77,6 @@ _ENTRY_ID_RE = re.compile(r"^- `([^`\n]+)` \(lane `", re.MULTILINE)
 DIAGNOSES: tuple[str, ...] = ("overlooked_sibling", "regression", "incomplete_correction", "unclear_contract")
 RECURRENCE_FIELDS: tuple[str, ...] = ("recurrence", "disproof")
 _RESULT_FIELDS = ("outcome", "why", "recommendation", "inventory", "diagnosis", *RECURRENCE_FIELDS)
-AMENDMENT_REASONS: tuple[str, ...] = ("approach", "spec_conflict", "scenario_fix")
 DIGEST_REASONS: tuple[str, ...] = ("approach", "scenario_fix")
 _REASON_CHOICE = {"approach": "different_approach", "spec_conflict": "spec_conflict"}
 _AMENDMENT_REASON_RE = re.compile(rf"^- Amendment: `({'|'.join(AMENDMENT_REASONS)})`[ \t]*$", re.MULTILINE)
