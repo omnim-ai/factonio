@@ -6,12 +6,11 @@ conditions and expressions are never reported, and what cannot be resolved is a 
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import re
 from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
-from .records import WITHHELD, canonical, public_name
+from .records import WITHHELD, opaque as _alias, public_name
 
 MAX_SHARDS = 64
 _EVENT_SCOPES = {"pull_request": "pr", "pull_request_target": "pr", "merge_group": "pr", "push": "push",
@@ -21,6 +20,7 @@ _FILTERS = ("paths", "paths-ignore", "branches", "branches-ignore", "tags", "tag
 _ALWAYS = frozenset({"always()", "success()", "true"})
 _GITLAB_WORK = ("script", "run", "trigger", "extends")
 _GITLAB_CONDITIONS = ("rules", "only", "except", "when", "extends")
+_GITLAB_RULE_CONDITIONS = ("if", "changes", "exists")
 
 _TEXT = {
     "no_checks_found": "no declared check was found; a command can be supplied explicitly",
@@ -46,11 +46,6 @@ class Discovery(NamedTuple):
 def gap(code: str, obligation: Optional[str] = None) -> dict[str, Any]:
     return {"code": code, "obligation": obligation,
             "message": f"{obligation}: {_TEXT[code]}." if obligation else f"{_TEXT[code]}."}
-
-
-def _alias(kind: str, value: Any) -> str:
-    """A stable opaque name for text that is not shown: the same text keeps it wherever it is listed."""
-    return f"{kind}-{hashlib.sha256(canonical(value).encode('utf-8')).hexdigest()[:12]}"
 
 
 def _row(row_id: str, source: str, job: str, **fields: Any) -> dict[str, Any]:
@@ -189,17 +184,32 @@ def _parallel(value: Any) -> Optional[list[Optional[str]]]:
     return [f"{i}/{value}" for i in range(1, value + 1)] if type(value) is int and 0 < value <= MAX_SHARDS else None
 
 
+def _always_runs(workflow: Any) -> bool:
+    """Does a GitLab pipeline start whatever happened? Only when no rule restricts it, or one without any condition is
+    reached before every rule that could keep it from starting."""
+    if workflow is None:
+        return True
+    rules = workflow.get("rules", True) if isinstance(workflow, Mapping) else None
+    for rule in rules if isinstance(rules, list) else []:
+        if not isinstance(rule, Mapping) or rule.get("when", "always") != "always":
+            return False
+        if not any(key in rule for key in _GITLAB_RULE_CONDITIONS):
+            return True
+    return rules is True and not any(key in workflow for key in _GITLAB_CONDITIONS)
+
+
 def gitlab_inventory(doc: Optional[Mapping[Any, Any]]) -> Discovery:
     """One obligation per visible job and parallel index of a simple ``.gitlab-ci.yml``."""
     if doc is None:
         return Discovery([], [gap("workflow_unreadable")])
     out = Discovery([], [gap("external_include")] if "include" in doc else [])
+    conditional = not _always_runs(doc.get("workflow"))
     for key, job in doc.items():
         if not isinstance(job, Mapping) or str(key).startswith(".") or not any(k in job for k in _GITLAB_WORK):
             continue
         name, shards = public_name(key), _parallel(job.get("parallel"))
         advisory = job.get("allow_failure") is True
-        checks = ((any(k in job for k in _GITLAB_CONDITIONS), "condition_unresolved"),
+        checks = ((conditional or any(k in job for k in _GITLAB_CONDITIONS), "condition_unresolved"),
                   (shards is None, "matrix_unresolved"), ("trigger" in job, "reusable_workflow"),
                   (not advisory, "required_unknown"), (name is None, "name_withheld"))
         codes = ["scope_unresolved", *(code for bad, code in checks if bad)]

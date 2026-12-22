@@ -347,7 +347,8 @@ class TestProtection(unittest.TestCase):
             (lambda rows: rows[0]["cases"].pop(), [{"obligation": "unit-tests", "change": "precision_reduced"}]),
             (lambda rows: rows[1].update(level="command"), [{"obligation": "static-checks", "change": "precision_reduced"}]),
             (lambda rows: rows[1].update(required=False), [{"obligation": "static-checks", "change": "requirement_reduced"}]),
-            (lambda rows: rows[1].update(stage="push"), [{"obligation": "static-checks", "change": "changed"}]),
+            (lambda rows: rows[1].update(stage="push"), [{"obligation": "static-checks", "change": "changed"},
+                                                         {"obligation": "static-checks:added", "change": "added"}]),
         ):
             found = report(change=head(change))
             self.assertEqual(found["inventory_changes"], expected)
@@ -719,7 +720,11 @@ class TestAccounting(unittest.TestCase):
                 doc["proposed"]["attempts"].append(again)
             return change
         self.assertEqual(self.costs(rerun(9000), "recurring"), (18000, 9000))
-        self.assertEqual(self.costs(rerun(1, outcome="cancelled"), "recurring"), (12000, 6000))
+        # Protection rests on jobs of a run that was cancelled: no older run is measured in their place.
+        self.assertEqual(self.costs(rerun(1, outcome="cancelled"), "recurring"), (None, None))
+        stopped = both(rerun(1, outcome="cancelled"), lambda d: [job.update(outcome="cancelled", junit_xml=None)
+                                                                 for job in d["proposed"]["attempts"][1]["jobs"]])
+        self.assertEqual(self.costs(stopped, "recurring"), (12000, 6000))
 
         def split(doc: Doc) -> None:
             rerun(10)(doc)
@@ -1330,6 +1335,24 @@ class TestEnvelopeAndRedaction(unittest.TestCase):
         self.assertIn("obligation#", found)
         self.assertIn("case#", found)
 
+    def test_a_branch_is_never_shown(self) -> None:
+        def local(branch: str, change: str) -> Callable[[Doc], None]:
+            def apply(doc: Doc) -> None:
+                doc["change"] = change
+                doc["proposed"]["attempts"][0].pop("jobs")
+                doc["proposed"]["attempts"][0]["receipt"] = {"target_mode": "local", "branch": branch, "status": "pass",
+                                                             "hook_results": [{"name": "check", "ok": True}]}
+            return apply
+        shown = set()
+        for branch in ("customer-rollout", "customer/rollout", "customer_rollout.1"):
+            for found in (report("command-only", local(branch, branch)), report("command-only", put("change", branch))):
+                self.assertEqual(found["protection"], "intact")
+                self.assertNotIn("customer", json.dumps(found))
+                shown.add(found["comparison"]["change"])
+            self.assertIn("other_change", codes(report("command-only", local("other", branch))))
+        self.assertEqual(len(shown), 3)
+        self.assertEqual({report(change=put("change", value))["comparison"]["change"] for value in (42, "42")}, {"42"})
+
     def test_public_names(self) -> None:
         for good in ("Suite.A", "ci:ci.yml:tests[shard=1]:push", "a" * 120, "3_x"):
             self.assertEqual(records.public_name(good), good)
@@ -1374,10 +1397,10 @@ GITHUB = {
 
 
 class TestInventory(unittest.TestCase):
-    def found(self, part: inventory.Discovery) -> tuple[dict[str, Doc], dict[str, set[str]]]:
+    def found(self, part: inventory.Discovery) -> tuple[dict[str, Doc], dict[Optional[str], set[str]]]:
         doc = inventory.summarize([part])
         self.assertNotIn("PRIVATE", json.dumps(doc))
-        gaps: dict[str, set[str]] = {}
+        gaps: dict[Optional[str], set[str]] = {}
         for gap in doc["gaps"]:
             gaps.setdefault(gap["obligation"], set()).add(gap["code"])
         return {r["id"]: r for r in doc["inventory"]}, gaps
@@ -1436,7 +1459,7 @@ class TestInventory(unittest.TestCase):
         self.assertEqual(gaps["ci:gitlab:child:pipeline"],
                          {"scope_unresolved", "condition_unresolved", "reusable_workflow", "required_unknown"})
         self.assertIn("matrix_unresolved", gaps["ci:gitlab:wide:pipeline"])
-        self.assertEqual(gaps[None], {"external_include"})  # type: ignore[index]
+        self.assertEqual(gaps[None], {"external_include"})
 
     def test_harness_and_command_rows_are_valid_obligations(self) -> None:
         hooks = [{"name": "mypy", "command": "PRIVATE"}, {"name": "slow", "optional": True}, {"name": "/PRIVATE"}, 4]
@@ -1482,6 +1505,20 @@ class TestCli(unittest.TestCase):
             code, found = self.run_cli(*argv, "--json")
             self.assertEqual((code, found["error"]["code"]), (2, "invalid_input"))
             self.assertNotIn("PRIVATE", json.dumps(found))
+
+    def test_deep_nesting_is_one_safe_error(self) -> None:
+        def nested(depth: int, where: str) -> bytes:
+            doc = example()
+            holder = {"attempt": doc["proposed"]["attempts"][0], "policy": doc["policy"], "document": doc}[where]
+            holder["extra"] = "DEEP"
+            return json.dumps(doc).replace('"DEEP"', "[" * depth + "0" + "]" * depth).encode()
+        for where in ("attempt", "policy", "document"):
+            self.assertEqual(self.run_cli("report", "-", "--json", stdin=nested(2, where)), (0, report()))
+            for depth in (records.MAX_DEPTH, 600, 100000):
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    code, found = self.run_cli("report", "-", "--json", stdin=nested(depth, where))
+                self.assertEqual((code, found["error"]["code"], errors.getvalue()), (2, "invalid_input", ""))
 
     def test_measure_reads_the_input_again_for_every_sample(self) -> None:
         path = str(EXAMPLES / "normal.json")

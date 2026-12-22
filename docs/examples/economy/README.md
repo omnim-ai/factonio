@@ -34,6 +34,7 @@ fingerprint differences are left as they are, so it reports gaps instead of a co
    `attempt` in the order they ran. A pass without a trigger cannot answer an obligation that names one. Say
    `"context": "side"` only when it really ran with that side's head, base, inputs, runner and policy; otherwise give the
    attempt its own fields. A job or receipt that states another context than its attempt is a contradiction.
+   Leave out what you do not record; a field that says `unknown` never falls back to the side's value.
 5. Run `report`, and keep the input: the same file always gives the same report.
 
 Where results come from:
@@ -71,7 +72,9 @@ crossing it changes nothing else.
   (`<id>:added2` if that id is taken). A prior exclusion covers it only for the same job, stage and trigger.
 - `history` counts the attempts supplied; `retries` also counts those the numbering shows are missing. Without the first
   one, `first_outcome` is `unknown`. `retry_delay_ms` runs from the end of one round to the first trigger of the next.
-- `recurring` is the last clean run of the whole owed plan. `delivery` is every observed attempt, reruns included.
+- `recurring` is the last clean run of the whole owed plan, measured on the very jobs `protection` rests on. `delivery` is
+  every observed attempt, reruns included, and equals the sum of the attempts' `runner_ms` when all of it is known.
+- A job with `reused_from` was only listed again: its time is charged to that earlier attempt.
   Runs that share a scope and `attempt` number are one round, timed from its first trigger to its last result.
 - `runner_ms` adds the time runners were held; `elapsed_ms` is trigger to final result. `delta` is proposal minus baseline,
   and `null` with a `reason` when the two are not comparable. An unknown value is `null`, never zero.

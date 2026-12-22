@@ -7,6 +7,7 @@ guess, and no raw name, message or document reaches a report except through `pub
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import itertools
 import json
 import re
@@ -49,6 +50,10 @@ _CASE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 MAX_NAME = 120
 # An identity value that was supplied but is unusable: it equals no usable one and is never read as absent.
 INVALID = "\0"
+# One whose record says that it is not known: no default and no other fact of that record stands in for it.
+UNKNOWN = "\0unknown"
+_PLACEHOLDERS = frozenset({"unknown", "none", "null", "n/a", "tbd"})
+MAX_DEPTH = 64
 # A case that passed only after a failure recorded inside the same report.
 FLAKY = "flaky"
 # A case listed as clean in a suite whose own totals say more cases failed or did not run than it lists.
@@ -64,6 +69,17 @@ class EconomyInputError(ValueError):
 def require(ok: bool, message: str) -> None:
     if not ok:
         raise EconomyInputError(message)
+
+
+def require_shallow(document: Any) -> None:
+    """Refuse nesting that a recursive reader could fail on, before any of them sees it."""
+    level = [document]
+    for _ in range(MAX_DEPTH):
+        level = [item for node in level if isinstance(node, (Mapping, list))
+                 for item in (node.values() if isinstance(node, Mapping) else node)]
+        if not level:
+            return
+    raise EconomyInputError(f"the input nests deeper than {MAX_DEPTH} levels")
 
 
 def canonical(value: Any) -> str:
@@ -94,6 +110,11 @@ def public_name(value: Any) -> Optional[str]:
     return value
 
 
+def opaque(kind: str, value: Any) -> str:
+    """A stable opaque name for text that is not shown: the same text keeps it wherever it is listed."""
+    return f"{kind}-{hashlib.sha256(canonical(value).encode('utf-8')).hexdigest()[:12]}"
+
+
 def public_shard(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
@@ -112,8 +133,17 @@ def identifier(value: Any) -> Optional[str]:
     return str(value) if type(value) is int else text_or_none(value) or INVALID
 
 
+def is_placeholder(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in _PLACEHOLDERS
+
+
+def claim(value: Any) -> Optional[str]:
+    """What a record says of an identity or binding: ``None`` (absent), `UNKNOWN`, `INVALID` or the value itself."""
+    return UNKNOWN if is_placeholder(value) else identifier(value)
+
+
 def usable(value: Optional[str]) -> Optional[str]:
-    return None if value == INVALID else value
+    return None if value in (INVALID, UNKNOWN) else value
 
 
 def milliseconds(value: Any) -> Optional[float]:
@@ -202,13 +232,15 @@ CaseResults = Mapping[CaseKey, tuple[str, ...]]
 Identity = tuple[Optional[str], ...]
 
 
+Fault = tuple[Optional[CaseKey], str]  # a case (``None`` for the job itself) and what was reported against it
+
+
 @dataclasses.dataclass(frozen=True)
 class Job:
-    """One observed job. ``allocated`` is False when the runner, parent or id it names is unusable or disputed.
-    ``detail`` explains its time and never adds to it; ``None`` there marks one that is not shown. ``names`` holds every
-    identity its records state, ``scopes`` every scope they were made for. ``earlier`` are the attempts (by ``order``)
-    that already listed this job, so this one did not run it: ``origin`` is the round that did, and ``unbound`` says that
-    one of them proves nothing."""
+    """What one record states of a job, or, once `reconcile` has settled it, what one attempt may rely on of that
+    physical job. ``allocated`` is False when the runner, parent or id it names is unusable or disputed. ``detail``
+    explains its time and never adds to it; ``None`` there marks one that is not shown. ``starts``, ``ends`` and
+    ``faults`` keep every time and adverse result any record states, whatever becomes of the time or result itself."""
 
     identity: Identity
     uid: Optional[str]
@@ -223,14 +255,22 @@ class Job:
     quarantined: frozenset[CaseKey]
     case_reason: Optional[str]
     detail: Mapping[str, Optional[float]]
-    names: frozenset[Identity]
-    scopes: frozenset[str]
+    names: frozenset[Identity]  # every identity its records state
+    scopes: frozenset[str]  # the scope it was made for; none while that is unresolved
+    starts: frozenset[Instant]
+    ends: frozenset[Instant]
+    faults: frozenset[Fault]
+    round: Optional[str] = None  # the run attempt it says it ran in
     notes: tuple[str, ...] = ()
-    earlier: tuple[str, ...] = ()
-    origin: Optional[int] = None
-    unbound: bool = False
-    marks: frozenset[str] = frozenset()  # every id this physical job is listed under
-    faults: frozenset[Optional[CaseKey]] = frozenset()  # what any record of it says failed: a case, or ``None`` for the job
+    execution: str = ""  # the physical job, however often and under whatever id it is listed
+    ran_by: str = ""  # the attempt (by ``order``) that ran it, "" when that one was not supplied
+    place: int = 0  # where that attempt stands in its scope
+    number: Optional[int] = None
+    reused: bool = False  # this attempt only lists it again
+    restated: bool = False  # and reports nothing of it that the first attempt to list it does not
+    unbound: bool = False  # an attempt it rests on proves nothing
+    halted: bool = False  # its attempt was cancelled
+    finished: bool = False  # an attempt that lists it ran to its end
 
     @property
     def span(self) -> Optional[Interval]:
@@ -302,19 +342,33 @@ def _detail(raw: Mapping[str, Any], start: Instant) -> dict[str, Optional[float]
     return found
 
 
+def _faults(status: str, cases: Optional[CaseResults], quarantined: frozenset[CaseKey]) -> frozenset[Fault]:
+    """Every adverse result one record states, case by case."""
+    found: set[Fault] = {(key, "failed" if word in ("failed", FLAKY) else word)
+                         for key, words in (cases or {}).items() for word in words if word not in ("passed", CONTRADICTED)}
+    found |= {(key, "quarantined") for key in quarantined}
+    return frozenset(found | ({(None, "failed")} if status == "failed" else set()))
+
+
+def points(*given: Instant) -> frozenset[Instant]:
+    return frozenset(point for point in given if point.ms is not None)
+
+
 def read_job(raw: Mapping[str, Any], scope: Optional[str]) -> Job:
     """One job record as stated, made for ``scope``: `reconcile` settles it with every other record of the same job."""
     status, reason = status_of(raw)
     start, end = ends_of(raw)
     cases, case_reason = _read_cases(raw)
-    identity = tuple(identifier(raw.get(key)) for key in ("workflow", "name", "shard", "target"))
-    uid, parent, runner = (identifier(raw.get(key)) for key in ("id", "parent", "runner_id"))
+    identity = tuple(claim(raw.get(key)) for key in ("workflow", "name", "shard", "target"))
+    named = [claim(raw.get(key)) for key in ("id", "parent", "runner_id")]
+    uid, parent, runner = map(usable, named)
     quarantined, unreadable = _quarantined(raw)
     detail = _detail(raw, start)
     checks = ((unreadable, "quarantine_unreadable"), (None in detail.values(), "detail_unreadable"))
-    return Job(identity, usable(uid), usable(parent), usable(runner), status, reason, start, end,
-               INVALID not in (uid, parent, runner), cases, quarantined, case_reason, detail,
-               frozenset([identity]), frozenset([] if scope is None else [scope]),
+    return Job(identity, uid, parent, runner, status, reason, start, end,
+               not {INVALID, UNKNOWN} & {*named}, cases, quarantined, case_reason, detail,
+               frozenset([identity]), frozenset([] if scope is None else [scope]), points(start), points(end),
+               _faults(status, cases, quarantined), claim(raw.get("run_attempt")),
                tuple(note for found, note in checks if found))
 
 
@@ -405,8 +459,8 @@ def _case_label(joined: str) -> Optional[str]:
 
 def _problem(scope: Optional[str], trigger: Optional[str], identity: Identity, level: Optional[str],
              cases: Optional[tuple[Case, ...]]) -> Optional[str]:
-    checks = ((scope is None, "unresolved_scope"), (trigger == INVALID, "unresolved_trigger"),
-              (identity[1] is None or INVALID in identity, "unresolved_identity"),
+    checks = ((scope is None, "unresolved_scope"), (trigger in (INVALID, UNKNOWN), "unresolved_trigger"),
+              (identity[1] is None or bool({INVALID, UNKNOWN} & {*identity}), "unresolved_identity"),
               (cases is None or level is None or (level == "case") != bool(cases), "unresolved_precision"),
               (level == "target" and identity[3] is None, "unresolved_precision"))
     return next((reason for bad, reason in checks if bad), None)
@@ -416,9 +470,9 @@ def read_obligation(raw: Mapping[str, Any], label: str, change: Optional[str] = 
     cases = _read_case_roster(raw.get("cases"))
     level = _member(raw.get("level", "case" if cases else "job"), LEVELS)
     scope = read_scope(raw.get("scope"))
-    required, trigger = raw.get("required"), identifier(raw.get("trigger"))
+    required, trigger = raw.get("required"), claim(raw.get("trigger"))
     stage = raw.get("stage", raw.get("scope"))
-    identity = tuple(identifier(raw.get(key)) for key in IDENTITY_KEYS)
+    identity = tuple(claim(raw.get(key)) for key in IDENTITY_KEYS)
     return Obligation(raw["id"], raw["id"], label, _member(raw.get("source"), SOURCES), trigger,
                       read_scope(stage) or text_or_none(stage), scope,
                       required if isinstance(required, bool) else None, level, identity, cases or (),
@@ -439,7 +493,7 @@ def _newly_owed(prior: Obligation, head: Obligation, label: str) -> Optional[Obl
     work or cannot be read. ``None`` when nothing is added; what it drops stays owed by the prior row. Prior rules cover
     it only as part of the very job, stage and trigger they were made for."""
     def work(ob: Obligation) -> tuple[Any, ...]:
-        return ob.scope, ob.trigger, ob.identity, ob.owed, ob.problem
+        return ob.scope, ob.stage, ob.trigger, ob.identity, ob.owed, ob.problem
 
     known = {case.key for case in prior.cases}
     cases = tuple(case for case in head.cases if case.key not in known) if work(prior) == work(head) else head.cases
