@@ -19,8 +19,8 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
-from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task  # re-export for callers
-from .kanban_subscribe import resolve_calling_session_id as resolve_calling_session_id  # re-export for callers
+from .kanban_subscribe import (  # re-exports for callers
+    auto_subscribe_task as auto_subscribe_task, resolve_calling_session_id as resolve_calling_session_id)
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import (
     PAUSE_HOLD_KEY_PREFIX,
@@ -40,9 +40,8 @@ DEFAULT_CHUNK_SIZE = 500  # well under SQLite's historical 999 SQLITE_MAX_VARIAB
 
 
 def sqlite_idle(path: Path) -> bool:
-    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and fully checkpointed): only then
-    may a reader open it ``immutable=1``, which takes no lock and never creates either sidecar, so its caller must fail
-    closed when the file changes under the read."""
+    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and checkpointed): only then may a
+    reader open it ``immutable=1`` (no lock, no sidecar created), failing closed when the file changes under it."""
     real = path.resolve()
     return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
 
@@ -57,6 +56,10 @@ def _file_token(path: Path) -> Optional[tuple[int, int, int, int]]:
     except OSError:
         return None
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def file_token(path: Path) -> Optional[tuple[int, int, int, int]]:
+    return _file_token(path)  # identity, size and mtime: ``None`` for a path that cannot be read
 
 
 @contextmanager
@@ -87,9 +90,7 @@ def get_hermes_home_path() -> Path:
 def get_root_hermes_home_path() -> Path:
     """Resolve the root (default) HERMES_HOME even when running inside a named profile."""
     active = get_hermes_home_path()
-    if active.parent.name == "profiles":
-        return active.parent.parent
-    return active
+    return active.parent.parent if active.parent.name == "profiles" else active
 
 
 def current_board() -> str:
@@ -111,9 +112,7 @@ def resolve_kanban_db_path(board: Optional[str] = None) -> Path:
         return Path(kanban_db_path(board=board))
     except Exception:
         pinned = os.environ.get("HERMES_KANBAN_DB", "").strip()
-        if pinned:
-            return Path(pinned)
-        return get_root_hermes_home_path() / "kanban.db"
+        return Path(pinned) if pinned else get_root_hermes_home_path() / "kanban.db"
 
 
 def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = False,

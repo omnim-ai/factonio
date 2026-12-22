@@ -21,15 +21,12 @@ import sqlite3
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Hashable, NamedTuple, Optional, Sequence
 
 from .. import metrics, summaries, trail
 from ..config import config
-from ..foundation.store_kanban import (
-    read_snapshot,
-    resolve_kanban_db_path,
-)
+from ..foundation.store_kanban import resolve_kanban_db_path, sqlite_idle
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
 from ..metrics.workstream_summary import (
@@ -47,8 +44,7 @@ from ..metrics.workstream_summary import (
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..trail import receipt_history_from_trail
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, retry_limit, specialists, store, taxonomy
-from . import unit_history
+from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, retry_limit, specialists, taxonomy, unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, start_whys as _start_whys
@@ -61,8 +57,7 @@ from .watermark import (
     has_table,
     host_roots as host_roots,
     kanban_anchors,
-    open_kanban,
-    open_trail,
+    pinned_stores,
     status_shares_key,
     status_version,
     store_identities,
@@ -71,7 +66,7 @@ from .watermark import (
     watermark_on,
     workstream_maxima,
 )
-from .store_codec import Entry, Header
+from .store_codec import Entry
 from .workstream_grains import (
     FLAGGED,
     GRAINS,
@@ -83,6 +78,7 @@ from .workstream_grains import (
     project_grained as _project_grained,
     restore,
     spec_inputs,
+    store_header,
     stat_token as _stat_token,
 )
 from .workstream_units import (
@@ -146,7 +142,7 @@ STAGE_STATES: tuple[str, ...] = ("pending", "running", "pass", "fail", "warn", "
 SCOPES: tuple[str, ...] = ("global", "session")
 LIST_PARAMS: tuple[str, ...] = ("scope", "session_id", "limit", "before", "status", "repo", "focus_session")
 LIMIT_DEFAULT, LIMIT_MAX = 50, 200
-READ_ATTEMPTS = 3  # an idle store checkpointed under an immutable read is re-read, then fails closed (503)
+READ_ATTEMPTS = 3  # tries to pin both stores (nothing is projected before), then the read fails closed (503)
 _CURSOR_MAX_CHARS = 512
 _LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
 _DONE_STATES = frozenset({"done", "merged", "countersigned"})
@@ -826,20 +822,34 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
     writer or a stale snapshot, and the same read the projection uses), so a live run's start, update, clear or
     expiry re-keys it at once; never the global maxima, so an unrelated workstream's change keeps this one cached.
 
-    An idle store is read ``immutable=1`` (no sidecar file is left behind); when a writer changed it before the reads
-    finished (`StoreChangedError`) the whole read is discarded and redone, up to `READ_ATTEMPTS` times.
+    Both stores are pinned first (`watermark.open_kanban` ``pinned``: an idle one gains no sidecar file), so no commit
+    invalidates a projection; only pinning is retried, up to `READ_ATTEMPTS` times. A detail read (``only``) is read
+    again, once, when an idle store moved meanwhile, so it serves that commit.
 
     shortcut: arena manifests are not in the memo key, so they refresh with the workstream's next card / trail
     change; add them to the watermark if they must be live."""
-    for _ in range(READ_ATTEMPTS - 1):
+    idle = {p: _stat_token(p) for p in map(Path, _store_paths()) if only is not None and sqlite_idle(p)}
+    read = _load_pinned(session_id, only, focus_session, unreadable_trail_absent)
+    if any(_stat_token(p) != token for p, token in idle.items()):
+        read = _load_pinned(session_id, only, focus_session, unreadable_trail_absent)
+    return read
+
+
+def _store_paths() -> tuple[str, str]:
+    return os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path())
+
+
+def _stat_tokens(paths: tuple[str, str]) -> tuple[str, str]:
+    return _stat_token(Path(paths[0])), _stat_token(Path(paths[1]))
+
+
+def _load_pinned(*scope: Any) -> ScopeRead:
+    for _ in range(READ_ATTEMPTS):
         try:
-            return _load_once(session_id, only, focus_session, unreadable_trail_absent)
-        except StoreChangedError:
-            continue
-    try:
-        return _load_once(session_id, only, focus_session, unreadable_trail_absent)
-    except StoreChangedError as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+            return _load_once(*scope)
+        except StoreChangedError as exc:
+            failed = exc
+    raise StoreUnavailableError(STORE_UNAVAILABLE) from failed
 
 
 def _scope_names(kconn: Optional[sqlite3.Connection], session_id: Optional[str], only: Optional[str]) -> list[str]:
@@ -859,15 +869,13 @@ def _scope_extras(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.C
 
 
 def _flagged(tconn: Optional[sqlite3.Connection], registry: Mapping[str, Any], mark: Watermark, path: str,
-             token: str, fresh: Optional[list[Entry]] = None) -> list[dict[str, Any]]:
+             token: Optional[str], fresh: Optional[list[Entry]] = None) -> list[dict[str, Any]]:
     """`ledger.flagged_on`, shared by every read of the same `trail.db` file state and registry (concurrent cold reads
-    compute it once). ``token`` is the store's `_stat_token` taken before it was opened; it is in the version, so a
-    value an immutable read computed while the file changed under it is only ever shared with readers that opened
-    the same, since-changed file (their own `StoreChangedError` discards it). A file that already changed after
-    ``token`` is read unshared. The version also carries the newest row, its anchor and the row count (a deletion
-    below the newest row), the redaction prefixes and the registered slugs. A value this call computed is appended
-    to ``fresh`` (persisted once the read publishes)."""
-    if tconn is None or not has_table(tconn, "decisions") or _stat_token(Path(path)) != token:
+    compute it once). ``token`` is the `_stat_token` proven to be that of ``tconn``'s state (``None``: unproven,
+    read unshared). The version also carries the newest row, its anchor and the row count (a deletion below
+    the newest row), the redaction prefixes and the registered slugs. A value this call computed is appended to
+    ``fresh`` (persisted once the read publishes)."""
+    if tconn is None or not has_table(tconn, "decisions") or token is None:
         return ledger.flagged_on(tconn, registry)
     count = int(tconn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0])
     lin = mark.lineage()
@@ -903,48 +911,43 @@ def _scope_reads(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Co
 
 
 def _scope(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
-           scope_key: tuple[Any, ...], tokens: tuple[str, str]) -> tuple[Any, ...]:
-    """`_scope_reads` of ``scope_key``, memoized by both stores' `_stat_token` taken before they were opened (the
-    `_flagged` rule: a file that already moved since is read unshared, and a value a torn immutable read stored is
-    only ever met by readers of the same since-changed file). Only the plain global scope is stored (one entry);
-    session, focus and single-workstream scopes are only coalesced, so they never evict views."""
-    _, paths, _, session_id, only, focus_session = scope_key
+           scope_key: tuple[Any, ...], tokens: Optional[tuple[str, str]]) -> tuple[Any, ...]:
+    """`_scope_reads` of ``scope_key``, memoized by both stores' proven ``tokens`` (as in `_flagged`). Only the plain
+    global scope is stored (one entry); the others are only coalesced, so they never evict views."""
+    _, _, _, session_id, only, focus_session = scope_key
 
     def read() -> tuple[Any, ...]:
         return _scope_reads(kconn, tconn, mark, session_id, only, focus_session)
 
-    if (session_id, only, focus_session) != (None, None, None) \
-            or (_stat_token(Path(paths[0])), _stat_token(Path(paths[1]))) != tokens:
-        return memo.coalesce(("v2_scope", *scope_key), read)
+    if (session_id, only, focus_session) != (None, None, None) or tokens is None:
+        return _coalesced(("v2_scope", *scope_key), tokens, read)
     scope: tuple[Any, ...] = memo.get_or_compute(("v2_scope", *scope_key[1:]), (mark, tokens), read)
     return scope
 
 
-def _store_header(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection],
-                  identities: tuple[str, str]) -> Optional[Header]:
-    """The persisted-store `Header` of this process and its two stores (schema cookies read inside their snapshots,
-    `store_identities`)."""
-    cookies = tuple(int(c.execute("PRAGMA schema_version").fetchone()[0]) if c is not None else None
-                    for c in (kconn, tconn))
-    return store.header((cookies[0], cookies[1]), identities)
+def _coalesced(key: tuple[Any, ...], tokens: Optional[tuple[str, str]], read: Callable[[], Any]) -> Any:
+    """``read()`` shared by the concurrent reads of the very same store state; alone when that is unproven."""
+    return read() if tokens is None else memo.coalesce((*key, tokens), read)
 
 
 def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Optional[str] = None, unreadable_trail_absent: bool = False) -> ScopeRead:
-    paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
+    paths = _store_paths()
     fresh_views: dict[str, WorkstreamView] = {}
     fresh_extra: list[Entry] = []  # other freshly computed entries persisted with the views
     try:
-        identities, tokens = store_identities(), (_stat_token(Path(paths[0])), _stat_token(Path(paths[1])))
-        token = tokens[1]
+        identities, before = store_identities(), _stat_tokens(paths)
         with memo.Batch[str]() as batch:
-            with open_kanban() as kconn, open_trail(unreadable_trail_absent) as tconn, read_snapshot(kconn), trail.read_trail_snapshot(tconn):
+            with pinned_stores(unreadable_trail_absent) as (kconn, tconn):
+                if store_identities() != identities:
+                    raise StoreChangedError("a store was replaced while it was opened")
+                tokens = before if _stat_tokens(paths) == before else None  # the pinned states', when proven
                 mark = watermark_on(kconn, tconn, identities)
-                head = _store_header(kconn, tconn, identities)
+                head = store_header(kconn, tconn, identities)
                 restore(head)  # once per process and home: persisted entries enter the memo under their stored versions
                 registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
                 roots = host_roots(registry)
                 grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
-                flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra)
+                flagged = _flagged(tconn, registry, mark, paths[1], tokens and tokens[1], fresh_extra)
                 # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
                 scope_key = (mark, paths, roots, session_id, only, focus_session)
                 names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
@@ -976,20 +979,19 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
 
                 batch.claim({**{n: ((VIEW, n), final[n]) for n in names_all},
                              _STATUS_SHARES: (status_shares_key(paths), status_version(mark))}, compute)
-                (running, loose), focus_extras = copy.deepcopy(memo.coalesce(("v2_scope_extras", *scope_key), lambda: (
+                (running, loose), focus_extras = copy.deepcopy(_coalesced(("v2_scope_extras", *scope_key), tokens, lambda: (
                     _scope_extras(kconn, tconn, session_id, only, roots, registry),
                     _scope_extras(kconn, tconn, focus_session, only, roots, registry) if focused is not None else None)))
-            # Both snapshots closed unchanged: written before the batch publishes, so its coalesced readers wait
-            # for the write instead of contending with it (the store never raises). A view whose specialist state
-            # keyed it (``final`` differs from its grain version) is never persisted: only views read where no review
-            # can apply are restored on restart.
+            # Before the batch publishes, so its coalesced readers wait for the write (which never raises) instead of
+            # contending with it. A view whose specialist state keyed it (``final`` differs from its grain version) is
+            # never persisted: only views read where no review can apply are restored on restart.
             persist(head, fresh_views, final, fresh_extra)
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    cached = batch.values  # stored only once both snapshots closed unchanged; waited-on names included
-    for name, done in reviewed.items():  # likewise recorded only from a clean read
+    cached = batch.values  # waited-on names included
+    for name, done in reviewed.items():  # recorded only from a clean read
         specialists.record_reviews(name, grained[name], final[name], done)
     specialists.keep_rosters(lin["ti"], mark.t, lin["ta"], index)  # `lin["ta"]`: `trail_anchor` of ``mark.t``
     focus = None if focused is None or focus_extras is None else \

@@ -13,16 +13,22 @@ persisted cache). Requests are timed from dispatch through the Dashboard route t
 socket). A separate control per revision reads every page, membership and representative details. A request passes when
 it is a complete HTTP 200 whose body equals its revision's control; revisions are compared control to control.
 
+``writes`` runs `bench_scope_writes.PLANS`: such cases with no, one and repeated commits by a separate writer inside each
+read, on idle and active WAL stores. A body passes when it equals an independent
+control of a commit sequence prefix that was current while it was read; the reads after the writer stopped must equal the
+last one. A read its writer missed is an ``invalid_setup``.
+
 A completed report is not a pass, and no deadline is enforced here: a miss is a recorded negative margin. Nothing is
 retried or dropped. Exit 1 means the setup failed; the report then says why.
 
-Usage: ``python3 -B tools/bench_scope.py steady [--base SHA] --head SHA --sizes 32,322 --seed 322 --samples 3 --out F``
+Usage: ``python3 -B tools/bench_scope.py steady|writes [--base SHA] --head SHA --sizes 32,322 --seed 322 --samples 3 --out F``
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -37,12 +43,13 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 from unittest.mock import patch
 from urllib.parse import quote
 
 import bench_discovery
 import bench_scope_seed as workload
+import bench_scope_writes as contention
 from bench_discovery import SetupError, export_revision, positive, resolve_sha, spread
 
 API = "/api/plugins/factonio"
@@ -51,6 +58,7 @@ PATHS = {"inbox": f"/v2/inbox?scope=global&focus_session={FOCUS}",
          "workstreams": f"/v2/workstreams?scope=global&focus_session={FOCUS}"}
 CASES = {"inbox": ("inbox",), "workstreams": ("workstreams",), "pair": ("inbox", "workstreams"),
          "scope": ("scope",), "work": ("work",)}
+COMMANDS = ("steady", "writes")
 DEADLINE_S = 30.0
 CHILD_TIMEOUT_S = 900.0  # a hung child only; a request over the deadline still runs to its end
 
@@ -92,13 +100,13 @@ def client() -> Any:
 
 def timed(name: str, read: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """``read()``'s facts with its wall and process CPU seconds; an exception is a failed attempt."""
-    wall, cpu = time.perf_counter(), time.process_time()
+    started, wall, cpu = time.monotonic(), time.perf_counter(), time.process_time()
     try:
         out = read()
     except Exception as exc:
         out = {"outcome": "error", "error": type(exc).__name__}
     wall, cpu = time.perf_counter() - wall, time.process_time() - cpu
-    return {"request": name, "wall_s": round(wall, 6), "cpu_s": round(cpu, 6),
+    return {"request": name, "started": started, "wall_s": round(wall, 6), "cpu_s": round(cpu, 6),
             "margin_s": round(DEADLINE_S - wall, 6), **out}
 
 
@@ -195,8 +203,9 @@ def work_read() -> dict[str, Any]:
     return {**out, "work": dict(sorted(seen.items()))}
 
 
-def run_case(case: str, phase: str) -> dict[str, Any]:
-    """The attempts of one process: cold then warm in a ``fresh`` one, one read in a ``restart``."""
+def run_case(case: str, phase: str, writes: Optional[str] = None) -> dict[str, Any]:
+    """The attempts of one process: cold then warm in a ``fresh`` one, one read in a ``restart``; with ``writes`` the
+    reads of `bench_scope_writes.STATES` and what each observed."""
     from factonio.projections import store
 
     names = CASES[case]
@@ -206,10 +215,19 @@ def run_case(case: str, phase: str) -> dict[str, Any]:
     def run(name: str) -> dict[str, Any]:
         return timed(name, reads.get(name, lambda: request(http, name)))
 
+    def read() -> list[dict[str, Any]]:
+        return together(names, run) if len(names) > 1 else [run(names[0])]
+
     attempts = []
-    for state in ("cold", "warm") if phase == "fresh" else ("restart",):
-        for found in together(names, run) if len(names) > 1 else [run(names[0])]:
-            attempts.append({"case": case, "state": state, **found})
+    if writes is None:
+        for state in ("cold", "warm") if phase == "fresh" else ("restart",):
+            attempts += [{"case": case, "state": state, **found} for found in read()]
+        return {"attempts": attempts, "cache": dict(store.STATS)}
+    for state, contended in contention.STATES[phase]:
+        beside = contention.sidecars()
+        with contention.observed(state if contended and writes != "none" else None) as seen:
+            found_all = read()
+        attempts += [{"case": case, "state": state, "sidecars": beside, **found, **seen} for found in found_all]
     return {"attempts": attempts, "cache": dict(store.STATS)}
 
 
@@ -260,6 +278,15 @@ def control(expected: dict[str, Any]) -> dict[str, Any]:
             "private_text_withheld": "/home/synthetic" not in json.dumps(details)}}
 
 
+def prefix(step: int, size: int, read: bool) -> dict[str, Any]:
+    """From an empty cache, the digests of the state before commit ``step`` (unless not ``read``); then that commit."""
+    http = client()
+    found = {name: request(http, name) for name in PATHS} | {"work": scope_read()} if read else {}
+    if step < contention.STEPS:
+        contention.apply_step(step, size)
+    return {"digests": {name: body.get("digest") for name, body in found.items()}}
+
+
 def child(args: argparse.Namespace) -> dict[str, Any]:
     home = Path(os.environ["HOME"])
     where = locations(args.code, home)
@@ -267,7 +294,11 @@ def child(args: argparse.Namespace) -> dict[str, Any]:
         return {"locations": where, **workload.seed_home(args.size, args.seed)}
     if args.command == "_control":
         return {"locations": where, **control(json.loads(args.expected))}
-    return {"locations": where, **run_case(args.case, args.phase)}
+    if args.command == "_prefix":
+        return {"locations": where, **prefix(args.step, args.size, not args.skip_read)}
+    if args.command == "_write":
+        return {"locations": where, **contention.write(args.mode, args.writes, args.size)}
+    return {"locations": where, **run_case(args.case, args.phase, args.writes)}
 
 
 # --- parent: revisions, copies, order, report ------------------------------------------------------------------------
@@ -287,11 +318,14 @@ def child_env(code: Path, home: Path) -> dict[str, str]:
             "PYTHONPATH": os.pathsep.join([str(code / "src"), str(code), *inherited])}
 
 
+def argv(code: Path, *args: str) -> list[str]:
+    return [sys.executable, "-B", str(Path(__file__).resolve()), args[0], "--code", str(code), *args[1:]]
+
+
 def spawn(code: Path, home: Path, *args: str) -> dict[str, Any]:
     """One child's JSON; its crash or hang is returned as ``failure``, never raised."""
     try:
-        done = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), args[0], "--code", str(code), *args[1:]],
-                              env=child_env(code, home), cwd=home, capture_output=True, text=True,
+        done = subprocess.run(argv(code, *args), env=child_env(code, home), cwd=home, capture_output=True, text=True,
                               timeout=CHILD_TIMEOUT_S, check=False)
     except subprocess.TimeoutExpired:
         return {"failure": "timeout"}
@@ -339,24 +373,56 @@ def _read(path: str) -> str:
         return ""
 
 
-def failed_attempts(case: str, phase: str, failure: dict[str, Any]) -> list[dict[str, Any]]:
+def failed_attempts(case: str, phase: str, failure: dict[str, Any], writes: Optional[str] = None) -> list[dict[str, Any]]:
     """Every attempt a dead child owed, recorded as failed."""
+    states = ("cold", "warm") if phase == "fresh" else ("restart",)
+    if writes is not None:
+        states = tuple(state for state, _ in contention.STATES[phase])
     return [{"case": case, "state": state, "request": name, "outcome": failure["failure"], "error": failure.get("stderr")}
-            for state in (("cold", "warm") if phase == "fresh" else ("restart",)) for name in CASES[case]]
+            for state in states for name in CASES[case]]
 
 
-def sample(side: str, code: Path, image: Path, case: str, root: Path) -> Iterator[dict[str, Any]]:
+@contextlib.contextmanager
+def writer(code: Path, home: Path, mode: str, writes: str, size: int, commits: list[dict[str, Any]]) -> Iterator[None]:
+    """A ready writer process beside the block, its log added to ``commits`` on leaving. `SetupError` when it dies."""
+    if writes == "none":
+        yield
+        return
+    ready = home / "tmp" / "writes-ready"
+    with tempfile.TemporaryFile("w+") as errors, subprocess.Popen(
+            argv(code, "_write", "--mode", mode, "--writes", writes, "--size", str(size)), env=child_env(code, home), cwd=home,
+            stdout=subprocess.PIPE, stderr=errors, text=True) as process:
+        try:
+            while not ready.exists() and process.poll() is None:
+                time.sleep(0.01)
+            yield
+            for state in contention.BURSTS:  # a reader that died still releases it
+                (home / "tmp" / f"writes-go-{state}").touch()
+            out, _ = process.communicate(timeout=CHILD_TIMEOUT_S)
+        finally:
+            process.kill()
+        if process.returncode:
+            errors.seek(0)
+            raise SetupError(f"the writer failed: {errors.read()[-2000:]}")
+        commits += json.loads(out.splitlines()[-1])["commits"]
+
+
+def sample(side: str, code: Path, image: Path, case: str, root: Path, writes: Optional[str] = None,
+           beside: Callable[[Path], contextlib.AbstractContextManager[Any]] = contextlib.nullcontext
+           ) -> Iterator[dict[str, Any]]:
     """Cold, warm and restarted attempts of ``case`` on one new copy of ``image``. Every copy lives at the same path,
-    so bodies never differ by location. Each phase is yielded before the next starts, so a later failure loses none."""
+    so bodies never differ by location. Each phase is yielded before the next starts, so a later failure loses none.
+    ``writes`` (`run_case`) runs both phases inside ``beside(home)``."""
     home = root / "trial"
     shutil.copytree(image, home)
     try:
-        for phase in ("fresh", "restart"):
-            before = host_state()
-            result = spawn(code, home, "_run", "--case", case, "--phase", phase)
-            found = failed_attempts(case, phase, result) if "failure" in result else result["attempts"]
-            shared = {"side": side, "host": before, "cache": result.get("cache"), "locations": result.get("locations")}
-            yield from ({**attempt, **shared} for attempt in found)
+        with beside(home):
+            for phase in ("fresh", "restart"):
+                before = host_state()
+                result = spawn(code, home, "_run", "--case", case, "--phase", phase, *(["--writes", writes] if writes else []))
+                found = failed_attempts(case, phase, result, writes) if "failure" in result else result["attempts"]
+                shared = {"side": side, "host": before, "cache": result.get("cache"), "locations": result.get("locations")}
+                yield from ({**attempt, **shared} for attempt in found)
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
@@ -370,29 +436,88 @@ def judged(attempt: dict[str, Any], controls: dict[str, Any]) -> dict[str, Any]:
     return attempt
 
 
-def measure_size(size: int, args: argparse.Namespace, code: dict[str, Path], root: Path, out: dict[str, Any]) -> None:
-    """Fill ``out`` as the results arrive, so a later setup failure loses no attempt."""
+def seeded_image(size: int, args: argparse.Namespace, code: dict[str, Path], root: Path, out: dict[str, Any]) -> Path:
+    """One never read image of ``size`` and each revision's `control` of it, recorded in ``out``."""
     image = new_home(root / f"seed-{size}")
     seeder = code.get("base", code["head"])
     seeded = required(spawn(seeder, image, "_seed", "--size", str(size), "--seed", str(args.seed)), "seeding")
-    before = image_digest(image)
-    controls: dict[str, Any] = {}
-    attempts: list[dict[str, Any]] = []
-    out.update(size=size, input=seeded, image_sha256=before, controls=controls, attempts=attempts)
+    out.update(size=size, input=seeded, image_sha256=image_digest(image), controls={}, attempts=[])
     for side, tree in code.items():
         home = root / "trial"
         shutil.copytree(image, home)
-        controls[side] = required(spawn(tree, home, "_control", "--expected", json.dumps(seeded)), f"{side} control")
+        out["controls"][side] = required(spawn(tree, home, "_control", "--expected", json.dumps(seeded)), f"{side} control")
         shutil.rmtree(home)
-    for index in range(-1, args.samples):  # -1: the recorded warmup
+    return image
+
+
+def schedule(code: dict[str, Path], samples: int, items: Iterable[Any], what: str) -> Iterator[tuple[Any, str, dict[str, Any]]]:
+    """``(item, side, attempt labels)`` of a recorded warmup (sample -1), then every sample, alternating which revision
+    goes first."""
+    items = list(items)
+    for index in range(-1, samples):
         order = list(code) if index % 2 == 0 else list(reversed(code))
-        for case in CASES:
+        for item in items:
             for position, side in enumerate(order):
-                for found in sample(side, code[side], image, case, root):
-                    attempts.append({"size": size, "sample": index, "warmup": index < 0, "position": position,
-                                     **judged(found, controls)})
-        print(f"size {size}: sample {index + 1}/{args.samples}", file=sys.stderr, flush=True)
-    out.update(image_untouched=image_digest(image) == before, parity=parity(controls), summary=summarize(attempts))
+                yield item, side, {"sample": index, "warmup": index < 0, "position": position}
+        print(f"{what}: sample {index + 1}/{samples}", file=sys.stderr, flush=True)
+
+
+def measure_size(size: int, args: argparse.Namespace, code: dict[str, Path], root: Path, out: dict[str, Any]) -> None:
+    """Fill ``out`` as the results arrive, so a later setup failure loses no attempt."""
+    image = seeded_image(size, args, code, root, out)
+    controls, attempts = out["controls"], out["attempts"]
+    for case, side, labels in schedule(code, args.samples, CASES, f"size {size}"):
+        for found in sample(side, code[side], image, case, root):
+            attempts.append({"size": size, **labels, **judged(found, controls)})
+    out.update(image_untouched=image_digest(image) == out["image_sha256"], parity=parity(controls),
+               summary=summarize(attempts))
+
+
+def prefix_controls(code: Path, image: Path, root: Path, size: int, *, ends: bool = False) -> list[dict[str, str]]:
+    """The digests before each commit of the sequence and after the last, each read by a new process without a cache from
+    stores nothing else has open (``ends``: only the first and the last are compared, the others only applied)."""
+    home, found = root / "trial", []
+    shutil.copytree(image, home)
+    for step in range(contention.STEPS + 1):
+        shutil.rmtree(home / "cache")
+        (home / "cache").mkdir()
+        inner = ["--skip-read"] if ends and 0 < step < contention.STEPS else []
+        done = required(spawn(code, home, "_prefix", "--step", str(step), "--size", str(size), *inner), f"prefix {step}")
+        found.append(done["digests"])
+    shutil.rmtree(home)
+    return found
+
+
+def write_trial(image: Path, code: Path, root: Path, prefixes: list[dict[str, str]], out: dict[str, Any],
+                labels: dict[str, Any]) -> None:
+    """One `sample` beside its `writer`: judged attempts and the writer's outcome in ``out``, whatever failed after them."""
+    commits: list[dict[str, Any]] = []
+    found: list[dict[str, Any]] = []
+    mode, writes = labels["mode"], labels["writes"]
+    try:
+        for attempt in sample(labels["side"], code, image, labels["case"], root, writes, functools.partial(
+                writer, code, mode=mode, writes=writes, size=labels["size"], commits=commits)):
+            found.append(attempt)
+    finally:
+        out["attempts"] += [{**labels, **contention.judged(a, commits, prefixes, writes)} for a in found]
+        out["writers"].append({**labels, **contention.writer_summary(commits), "log": commits})
+
+
+def measure_writes(size: int, args: argparse.Namespace, code: dict[str, Path], root: Path, out: dict[str, Any]) -> None:
+    """`measure_size` of every `bench_scope_writes.PLANS` entry with its cases."""
+    image = seeded_image(size, args, code, root, out)
+    prefixes = prefix_controls(code["head"], image, root, size)
+    out.update(prefixes=prefixes, writers=[], commits_visible={name: len({p[name] for p in prefixes}) for name in prefixes[0]})
+    if "base" in code:
+        base = prefix_controls(code["base"], image, root, size, ends=True)
+        out["prefix_parity"] = {"first": base[0] == prefixes[0], "last": base[-1] == prefixes[-1]}
+    plans = [(mode, writes, case) for mode, writes, cases in contention.PLANS for case in cases]
+    for (mode, writes, case), side, labels in schedule(code, args.samples, plans, f"writes, size {size}"):
+        write_trial(image, code[side], root, prefixes, out,
+                    {"size": size, "mode": mode, "writes": writes, "case": case, "side": side, **labels})
+    out.update(image_untouched=image_digest(image) == out["image_sha256"], parity=parity(out["controls"]), summary=[
+        {"mode": mode, "writes": writes, **row} for mode, writes, _ in contention.PLANS
+        for row in summarize([a for a in out["attempts"] if (a["mode"], a["writes"]) == (mode, writes)])])
 
 
 def parity(controls: dict[str, Any]) -> Optional[dict[str, bool]]:
@@ -443,7 +568,7 @@ def environment() -> dict[str, Any]:
     import hermes_cli
 
     tools = Path(__file__).parent
-    parts = (__file__, workload.__file__, bench_discovery.__file__, tools / "verify_fixture_store.py",
+    parts = (__file__, workload.__file__, contention.__file__, bench_discovery.__file__, tools / "verify_fixture_store.py",
              tools / "verify_fixture_seed.py")
     probe = hashlib.sha256(b"".join(Path(str(part)).read_bytes() for part in parts)).hexdigest()
     return {"probe_sha256": probe, "host": platform.node(), "platform": platform.platform(), "python": sys.version,
@@ -451,7 +576,8 @@ def environment() -> dict[str, Any]:
             "worker": "HERMES_KANBAN_TASK" in os.environ, "deadline_s": DEADLINE_S, **host_state()}
 
 
-def steady(args: argparse.Namespace, report: dict[str, Any]) -> None:
+def measure(args: argparse.Namespace, report: dict[str, Any]) -> None:
+    """``args.command`` at every size."""
     shas = {side: resolve_sha(ref)
             for side, ref in (("base", args.base), ("head", args.head)) if ref}
     report.update(revisions=shas, seed=args.seed, samples=args.samples, environment=environment(), sizes=[])
@@ -463,7 +589,7 @@ def steady(args: argparse.Namespace, report: dict[str, Any]) -> None:
             export_revision(sha, code[side])
         for size in args.sizes:
             report["sizes"].append({})
-            measure_size(size, args, code, root, report["sizes"][-1])
+            (measure_size if args.command == "steady" else measure_writes)(size, args, code, root, report["sizes"][-1])
     report["environment_after"] = host_state()
 
 
@@ -476,8 +602,8 @@ def write_private(path: Path, report: dict[str, Any]) -> None:
 
 def parser() -> argparse.ArgumentParser:
     out = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    out.add_argument("command", choices=("steady", "_seed", "_control", "_run"), metavar="steady",
-                     help="cold, warm and restarted reads of an unchanging store")
+    out.add_argument("command", choices=(*COMMANDS, "_seed", "_control", "_run", "_prefix", "_write"), metavar="|".join(COMMANDS),
+                     help="cold, warm and restarted reads of an unchanging store, or beside a committing writer")
     out.add_argument("--base", help="revision to compare with (omit for a head-only check)")
     out.add_argument("--head")
     out.add_argument("--sizes", type=lambda text: [positive(n) for n in text.split(",")])
@@ -489,20 +615,24 @@ def parser() -> argparse.ArgumentParser:
     out.add_argument("--expected", help=argparse.SUPPRESS)
     out.add_argument("--case", choices=CASES, help=argparse.SUPPRESS)
     out.add_argument("--phase", choices=("fresh", "restart"), help=argparse.SUPPRESS)
+    out.add_argument("--mode", choices=("idle", "active"), help=argparse.SUPPRESS)
+    out.add_argument("--writes", choices=contention.COMMITS, help=argparse.SUPPRESS)
+    out.add_argument("--step", type=int, help=argparse.SUPPRESS)
+    out.add_argument("--skip-read", action="store_true", help=argparse.SUPPRESS)
     return out
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     options = parser()
     args = options.parse_args(argv)
-    if args.command != "steady":
+    if args.command not in COMMANDS:
         print(json.dumps(child(args)))
         return 0
     if None in (args.head, args.sizes, args.out):
-        options.error("steady requires --head, --sizes and --out")
-    report: dict[str, Any] = {"schema_version": 1, "command": "steady"}
+        options.error(f"{args.command} requires --head, --sizes and --out")
+    report: dict[str, Any] = {"schema_version": 1, "command": args.command}
     try:
-        steady(args, report)
+        measure(args, report)
     except (SetupError, OSError, subprocess.CalledProcessError) as exc:
         write_private(args.out, {**report, "setup_error": f"{type(exc).__name__}: {exc}"})
         print(f"bench_scope: {exc}", file=sys.stderr)

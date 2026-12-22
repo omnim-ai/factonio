@@ -20,7 +20,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Hashable, Iterable, Mapping
+from collections.abc import Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -31,10 +31,12 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     chunked_in_query,
     open_kanban_ro,
+    read_snapshot,
     resolve_kanban_db_path,
     StoreChangedError as StoreChangedError,
     guarded_ro,
 )
+from ..foundation.store_snapshot import snapshot_ro
 from ..foundation.validators import no_duplicate_keys
 from ..harness.approval import APPROVALS_FILE
 from ..trail.store import enrich as enrich, query_trail_ro, trail_db_exists as trail_db_exists
@@ -120,18 +122,21 @@ def read_fingerprints() -> tuple[tuple[str, str], ...]:
     )
 
 
-def open_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+def open_kanban(*, pinned: bool = False) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
     """The active `kanban.db` opened ``mode=ro`` (`guarded_ro`; ``None`` when absent; ``sqlite3.Error`` when
-    unusable or changed under the read)."""
-    return guarded_ro(resolve_kanban_db_path(),
-                      lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable))
+    unusable or changed under the read). ``pinned`` (a read that computes at length): one committed state that no
+    later commit invalidates (`snapshot_ro`)."""
+    return (snapshot_ro if pinned else guarded_ro)(
+        resolve_kanban_db_path(), lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable))
 
 
-def open_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+def open_trail(unreadable_absent: bool = False, *, pinned: bool = False
+               ) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
     """`trail.db` opened ``mode=ro`` (`guarded_ro`; ``None`` when absent; ``OSError`` / ``sqlite3.Error`` when
     unusable or changed under the read). ``unreadable_absent`` (the `/v2` Workstream reads, which then serve
     ``paused: null``) also reads as absent a `trail.db` holding no readable Decision Trail: one that cannot be opened,
-    is not a SQLite database (corrupt) or has no ``decisions`` table (uninitialized or empty)."""
+    is not a SQLite database (corrupt) or has no ``decisions`` table (uninitialized or empty); a held lock is not
+    absence. ``pinned`` as in `open_kanban`."""
     def opener(path: Path, immutable: bool) -> Optional[sqlite3.Connection]:
         if not trail_db_exists(path):
             return None
@@ -144,12 +149,23 @@ def open_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextMan
         try:
             if not unreadable_absent or has_table(conn, "decisions"):
                 return conn
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                conn.close()
+                raise
         conn.close()
         return None
 
-    return guarded_ro(trail.trail_db_path(), opener)
+    return (snapshot_ro if pinned else guarded_ro)(trail.trail_db_path(), opener)
+
+
+@contextlib.contextmanager
+def pinned_stores(unreadable_absent: bool = False
+                  ) -> Iterator[tuple[Optional[sqlite3.Connection], Optional[sqlite3.Connection]]]:
+    """``(kanban.db, trail.db)``: `open_kanban` and `open_trail` ``pinned``, each in one read snapshot."""
+    with open_kanban(pinned=True) as kconn, open_trail(unreadable_absent, pinned=True) as tconn, \
+            read_snapshot(kconn), trail.read_trail_snapshot(tconn):
+        yield kconn, tconn
 
 
 def host_roots(registry: Mapping[str, Any]) -> tuple[str, ...]:

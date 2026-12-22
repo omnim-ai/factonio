@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Iterator
@@ -23,6 +24,7 @@ for _path in (PLUGIN_ROOT / "src", PLUGIN_ROOT / "tools"):
 
 import bench_scope as bench  # noqa: E402
 import bench_scope_seed as workload  # noqa: E402
+import bench_scope_writes as contention  # noqa: E402
 from factonio.projections import memo, specialists  # noqa: E402
 
 SIZE = 16
@@ -319,6 +321,122 @@ class TestParent(unittest.TestCase):
         self.assertEqual((len(size["attempts"]), firsts), (24, {-1: "head", 0: "base"}))
         self.assertEqual([(r["state"], r["request"], r["matched"]["samples"]) for r in size["summary"]],
                          [(s, r, [0]) for s in ("cold", "warm", "restart") for r in ("inbox", "workstreams")])
+
+
+class TestWrites(unittest.TestCase):
+    """Real bursts of the writer beside this process's reads of one seeded home, and how attempts are judged."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.enterClassContext(isolated_hermes_home(fresh=True))
+        home = Path(os.environ["HOME"])
+        (home / "tmp").mkdir()
+        cls.enterClassContext(mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(home / "cache"), "TMPDIR": str(home / "tmp")}))
+        cls.home = home
+        workload.seed_home(SIZE, 322)
+
+    def setUp(self) -> None:
+        memo.clear()
+        specialists._RECORDS.clear()
+
+    def _beside(self, mode: str, writes: str, first: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """``(attempts, commits)`` of both phases beside a writer thread whose sequence starts at step ``first``."""
+        for signal in (self.home / "tmp").glob("writes-*"):
+            signal.unlink()
+        done: list[dict[str, Any]] = []
+        real = contention.apply_step
+
+        def step(n: int, *args: Any) -> str:
+            return real(first + n, *args)
+
+        with mock.patch.object(contention, "apply_step", side_effect=step):
+            writer = threading.Thread(target=lambda: done.append(contention.write(mode, writes, SIZE)), daemon=True)
+            writer.start()
+            contention._wait("ready")
+            attempts = [a for phase in ("fresh", "restart") for a in bench.run_case("workstreams", phase, writes)["attempts"]]
+            writer.join(30)
+        return attempts, done[0]["commits"]
+
+    def test_each_burst_lands_inside_its_read_and_every_body_is_a_committed_prefix(self) -> None:
+        def body() -> str:
+            memo.clear()
+            return str(bench.request(bench.client(), "workstreams")["digest"])
+
+        for first, mode in ((0, "idle"), (3, "active")):
+            with self.subTest(mode=mode):
+                before = body()
+                attempts, commits = self._beside(mode, "one", first)
+                self.assertEqual([(c["burst"], c["store"], c["error"]) for c in commits], [
+                    (state, "trail" if (first + n) % 2 else "board", None) for n, state in enumerate(contention.BURSTS)])
+                self.assertEqual([a["state"] for a in attempts], [s for phase in contention.STATES.values() for s, _ in phase])
+                self.assertEqual([a["outcome"] for a in attempts], ["ok"] * 6)
+                self.assertEqual({a["scope_attempts"] for a in attempts}, {1})
+                self.assertEqual([bool(a["sidecars"]) for a in attempts[:5]], [mode == "active"] * 5)
+                digests = [a["digest"] for a in attempts]
+                self.assertEqual((digests[0], digests[1], digests[3], digests[5]), (before, digests[2], digests[4], body()))
+                self.assertEqual(len(set(digests)), 4)
+                self.assertTrue(all(a["acquired"] <= c["start"] for a, c in zip(attempts[::2], commits, strict=True)))
+
+    def test_a_revision_bump_and_a_failed_commit_are_logged_and_change_no_body(self) -> None:
+        attempts, commits = self._beside("idle", "bump", 0)
+        self.assertEqual({(c["step"], c["store"], c["error"]) for c in commits}, {(None, "trail user_version", None)})
+        self.assertEqual(len({a["digest"] for a in attempts}), 1)
+        with mock.patch.object(contention, "_board_step", side_effect=OSError), \
+                mock.patch.object(contention, "_trail_step", side_effect=OSError):
+            _, commits = self._beside("idle", "one", 0)
+        self.assertEqual(contention.writer_summary(commits),
+                         {"attempted": 3, "committed": 0, "errors": ["OSError"] * 3, "slowest_s": None})
+
+    def test_an_attempt_is_judged_by_the_prefixes_current_while_it_ran(self) -> None:
+        prefixes = [{"inbox": d} for d in "abc"]
+        commits = [{"step": n, "start": at, "end": at + 0.1, "error": None} for n, at in enumerate((2.0, 3.0))]
+
+        def judge(state: str = "cold", digest: str = "a", started: float = 1.0, outcome: str = "ok", writes: str = "one",
+                  projections: Any = ((1.5, 3.5, 4),)) -> tuple[Any, ...]:
+            found = contention.judged({"request": "inbox", "state": state, "digest": digest, "started": started, "wall_s": 3.0,
+                                       "outcome": outcome, "projections": projections, "acquired": started}, commits, prefixes,
+                                      writes)
+            return found["outcome"], found["prefixes"], found["overlap"]
+
+        self.assertEqual(judge(), ("ok", [0], 2))
+        self.assertEqual(judge(digest="c"), ("ok", [2], 2))
+        self.assertEqual(judge(digest="z"), ("wrong", [], 2))
+        self.assertEqual(judge("cold_after", "b", 5.0), ("wrong", [], 0))  # stale once the writer has stopped
+        self.assertEqual(judge("cold_after", "c", 5.0), ("ok", [2], 0))
+        self.assertEqual(judge(projections=((1.0, 1.5, 4),)), ("invalid_setup", [0], 0))
+        self.assertEqual(judge(writes="repeated"), ("invalid_setup", [0], 2))
+        self.assertEqual(judge("warm", writes="repeated", projections=()), ("ok", [0], 2))
+        self.assertEqual(judge(outcome="error"), ("error", [], 2))
+        dead = {"request": "inbox", "state": "cold", "outcome": "timeout"}
+        self.assertEqual(contention.judged(dead, commits, prefixes, "one"), dead)
+
+    def test_a_missing_signal_ends_the_wait(self) -> None:
+        with mock.patch.object(contention, "WAIT_S", 0.0), self.assertRaises(TimeoutError):
+            contention._wait("never")
+
+    def test_a_run_judges_every_attempt_against_controls_of_the_whole_sequence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(contention, "PLANS", (("idle", "one", ("pair",)),)), \
+                mock.patch.object(contention, "STEPS", 3), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            out = Path(tmp) / "r.json"
+            self.assertEqual(bench.main(["writes", "--head", "HEAD", "--base", "HEAD", "--sizes", "8", "--samples", "1", "--out",
+                                         str(out)]), 0)
+            [size] = json.loads(out.read_text())["sizes"]
+        self.assertEqual((size["image_untouched"], size["prefix_parity"]), (True, {"first": True, "last": True}))
+        self.assertEqual(size["commits_visible"]["workstreams"], 4)
+        self.assertEqual((len(size["attempts"]), len(size["writers"])), (48, 4))
+        self.assertLessEqual({a["outcome"] for a in size["attempts"]}, {"ok", "invalid_setup"}, size["attempts"])
+        self.assertEqual({(w["attempted"], w["committed"]) for w in size["writers"]}, {(3, 3)})
+
+    def test_a_writer_that_dies_is_a_setup_error_that_keeps_the_attempts(self) -> None:
+        out: dict[str, Any] = {"attempts": [], "writers": []}
+        labels = {"side": "head", "case": "inbox", "mode": "idle", "writes": "one", "size": 4}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bench, "spawn", return_value={"failure": "error"}), \
+                mock.patch.object(bench, "argv", return_value=[sys.executable, "-c", "raise SystemExit('boom')"]):
+            image = bench.new_home(Path(tmp) / "image")
+            with self.assertRaisesRegex(bench.SetupError, "boom"):
+                bench.write_trial(image, PLUGIN_ROOT, Path(tmp), [], out, labels)
+        self.assertEqual([a["state"] for a in out["attempts"]], [s for phase in contention.STATES.values() for s, _ in phase])
 
 
 if __name__ == "__main__":

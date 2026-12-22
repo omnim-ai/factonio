@@ -264,10 +264,10 @@ def facts(count: int) -> dict[str, Any]:
     from factonio.foundation.store_kanban import resolve_kanban_db_path
     from factonio.trail.store import trail_db_path
 
-    with closing(sqlite3.connect(f"file:{resolve_kanban_db_path()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(f"file:{resolve_kanban_db_path()}?mode=ro&immutable=1", uri=True)) as conn:
         cards = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         focus = conn.execute("SELECT COUNT(DISTINCT tenant) FROM tasks WHERE session_id = ?", (FOCUS,)).fetchone()[0]
-    with closing(sqlite3.connect(f"file:{trail_db_path()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(f"file:{trail_db_path()}?mode=ro&immutable=1", uri=True)) as conn:
         families = {f"{slug}:{decision}": n for slug, decision, n in conn.execute(
             "SELECT repo_slug, decision, COUNT(*) FROM decisions GROUP BY 1, 2 ORDER BY 1, 2")}
     return {"workstreams": count, "cards": cards, "trail_rows": sum(families.values()), "focus": focus,
@@ -275,12 +275,14 @@ def facts(count: int) -> dict[str, Any]:
 
 
 def checkpoint() -> None:
-    """Fold each WAL into its database, so the image is two plain files."""
+    """Two plain files whatever journal the linked SQLite chose: WAL stores, every frame folded in, no sidecar."""
     from factonio.foundation.store_kanban import resolve_kanban_db_path
     from factonio.trail.store import trail_db_path
 
     for path in (resolve_kanban_db_path(), trail_db_path()):
         with closing(sqlite3.connect(path)) as conn:
+            if conn.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
+                raise RuntimeError("a synthetic store could not use a WAL")
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 

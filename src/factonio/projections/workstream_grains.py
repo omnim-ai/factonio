@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import threading
 from pathlib import Path
 from types import MappingProxyType
@@ -218,6 +219,15 @@ def _seed(entries: list[Entry]) -> int:
             items.append((key, entry.version, entry.payload))
         _RACES[0] = max(_RACES[0], races + 1)  # a fresh version never repeats a persisted one
     return unused + len(items) - memo.seed(items)
+
+
+def store_header(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection],
+                  identities: tuple[str, str]) -> Optional[Header]:
+    """The persisted-store `Header` of this process and its two stores (schema cookies read inside their snapshots,
+    `store_identities`)."""
+    cookies = tuple(int(c.execute("PRAGMA schema_version").fetchone()[0]) if c is not None else None
+                    for c in (kconn, tconn))
+    return store.header((cookies[0], cookies[1]), identities)
 
 
 def restore(head: Optional[Header]) -> None:
