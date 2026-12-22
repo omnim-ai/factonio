@@ -22,7 +22,7 @@ from types import ModuleType
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 from ..config.config import infer_model_vendor
-from ..foundation.kanban_links import load_card_parents
+from ..foundation.kanban_links import load_card_parents, read_card_parents
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
@@ -976,7 +976,7 @@ def _thread_card_page(
         parents_by_child: dict[str, list[str]] = {}
         if task_ids:
             runs_by_task = decode_run_metadata(load_runs_by_task(conn, task_ids), memo)
-            parents_by_child = load_card_parents(conn, task_ids)
+            parents_by_child = (read_card_parents if strict else load_card_parents)(conn, task_ids)
             remember_cards(rows, runs_by_task, memo)
         card_modes = _stamp_card_modes(rows, runs_by_task, memo)
         built = _build_thread_cards(rows, runs_by_task, parents_by_child, memo)

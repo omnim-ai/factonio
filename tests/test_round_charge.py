@@ -285,6 +285,13 @@ class TestOneOwner(unittest.TestCase):
         self.assertEqual(counted([self.A, self.B, self.C], {"t_v": [run("pass")]}, *both), {"u1": []})
         self.assertEqual(counted([self.A, self.B, self.C, {**self.V, "parents": ["t_a"]}], self.RUNS, *both), {"u1": ["t_b"]})
 
+    def test_round_charge_evidence_a_round_recorded_without_its_build_binds_by_time_only_a_check_off_the_board(self):
+        unnamed = {**row("", verify_code_task_id="t_v"), "ts": "1970-01-01T00:01:50Z"}  # while `t_a` was the newest
+        self.assertEqual(counted([self.A, self.B], self.RUNS, unnamed), {"u1": ["t_b"]})
+        self.assertEqual(counted([self.A, self.B], {}, unnamed), {"u1": None})
+        self.assertEqual(counted([self.A, self.B, {**self.V, "created_at": 190}], self.RUNS, unnamed), {"u1": []})
+        self.assertEqual(counted([self.A, self.B], self.RUNS, {**unnamed, "ts": "never"}), {"u1": None})
+
     def test_round_charge_evidence_an_unattributable_rejection_is_unknown_never_free(self):
         w1, w2 = fl.card("t_w1", "build", 10, unit="u2"), fl.card("t_w2", "build", 50, unit="u2")
         loose = fl.card("t_v", "code", 20, unit=None)
