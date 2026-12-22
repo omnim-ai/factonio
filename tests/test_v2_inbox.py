@@ -662,6 +662,7 @@ class TestProjectionCacheGrain(unittest.TestCase):
 
 
 @unittest.skipIf(given is None, "Hypothesis is not installed (the property-tests hook runs these)")
+@mock.patch("factonio.verification.panel.verify_rows_from_trail", new=lambda names: {n: [] for n in names})  # an empty Trail
 class TestLaneProperties(unittest.TestCase):
     if given is not None:
         @settings(max_examples=120, deadline=None, derandomize=True, database=None)
