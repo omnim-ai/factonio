@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import json
 import sys
 import unittest
 from typing import Optional
@@ -19,7 +20,8 @@ from factonio.verification import recurrence as rec, retry_assessment as ra, rou
 from factonio.verification.findings_ledger import review_reports  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, WS, card, run  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
-    D1, DIAGNOSIS, LINKED, REOPENED, SCOPE, SIBLING, authority, bound_row, item, prior_header, repeat_round, target_stamp,
+    D1, D2, DIAGNOSIS, F1, LINKED, REOPENED, SCOPE, SIBLING, authority, bound_row, item, prior_header, repeat_round, sealed,
+    target_stamp,
 )
 
 GHE = rounds.ChangeScope(REPO, "github", "github.example.com")
@@ -165,11 +167,9 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
 
     def test_a_pinned_decision_grants_only_the_run_and_result_it_approved(self):
         held = functools.partial(authority, repeat_round(REOPENED), trigger=ra.REPEATED_DEFECT)
-        tasks = held().current or {}
+        body = (held().current or {}).get("body")
         result = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_v1#1")], **DIAGNOSIS}
-        pinned = {"schema": 2, "workstream": WS, "assessment_run_id": 30,
-                  "result_sha256": ra.result_digest(result, tasks.get("body"))}
-        good = held(decisions=[bound_row(**pinned)])
+        good = held(decisions=[sealed(bound_row(workstream=WS), body, result)])
         self.assertEqual((good.stop, good.allowed, good.used, good.limit), (None, True, 0, 1))
         self.assertEqual(good.decision["result"]["inventory"], result["inventory"])
         for name, ev, changed in (("another run", {"assessment_run_id": 29}, {}), ("no run", {"assessment_run_id": None}, {}),
@@ -177,7 +177,7 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
                                   ("edited", {}, {"inventory": [{**item("t_v1#1"), "change": "another repair"}]}),
                                   ("diagnosis lost", {}, {"diagnosis": None}), ("edited why", {}, {"why": "x"})):
             with self.subTest(case=name):
-                bad = held(decisions=[bound_row(**{**pinned, **ev})], **changed)
+                bad = held(decisions=[sealed(bound_row(workstream=WS), body, result, **ev)], **changed)
                 self.assertEqual((bad.stop, bad.allowed), (rec.UNAVAILABLE_EPISODE, False))
                 self.assertNotEqual(bad.problem, "")
 
@@ -198,14 +198,148 @@ class TestRepeatEvidencePureCore(unittest.TestCase):
         self.assertEqual((lost.allowed, lost.stop), (False, rec.UNAVAILABLE_EPISODE))
 
     def test_an_answer_needs_the_governing_runs_its_episode_recorded(self):
-        gone, kept = [{"card_id": "t_v1", "run_id": "99"}], [{"card_id": "t_v1", "run_id": "11"}]
-        key = ra.assessment_idempotency_key(WS, "u1", "t_b2")
-        for where, (records, allowed) in itertools.product(("decision", "creation record"), ((gone, False), (kept, True))):
-            with self.subTest(where=where, allowed=allowed):
-                row = bound_row(workstream=WS, **({"governing": records} if where == "decision" else {}))
-                spawns = [spawned(**REPEATED, idempotency_key=key, governing=records)] if where != "decision" else []
-                got = authority(repeat_round(REOPENED), trigger=ra.REPEATED_DEFECT, decisions=[row], spawns=spawns)
+        board = repeat_round(REOPENED)
+        records = list(authority(board).evidence.records)
+        self.assertEqual({r["card_id"]: r["run_id"] for r in records}, {"t_b1": "10", "t_v1": "11", "t_b2": "12", "t_v2": "13"})
+        gone = [{**r, "run_id": "99"} for r in records]
+        key, body = ra.assessment_idempotency_key(WS, "u1", "t_b2"), (authority(
+            board, trigger=ra.REPEATED_DEFECT).current or {}).get("body")
+        for name, (answered, opened), allowed in (
+                ("whole", (records, records), True), ("no creation record", (records, None), True),
+                ("shortened answer", (records[:1], records), False), ("emptied answer", ([], records), False),
+                ("shortened creation", (records, records[:1]), False), ("both gone", (gone, gone), False),
+                ("no hash", ([{k: r[k] for k in ("card_id", "run_id")} for r in records],) * 2, False),
+                ("lost creation list", (records, "absent"), False)):
+            with self.subTest(case=name):
+                facts = {} if opened == "absent" else {"governing": opened}
+                spawns = [] if opened is None else [spawned(**REPEATED, idempotency_key=key, mandatory=["t_v1#1"], **facts)]
+                row = sealed(bound_row(workstream=WS), body, RESULT, governing=answered)
+                got = authority(board, trigger=ra.REPEATED_DEFECT, decisions=[row], spawns=spawns)
                 self.assertEqual((got.allowed, got.stop), (allowed, None if allowed else rec.UNAVAILABLE_EPISODE))
+
+    def test_every_term_of_an_answer_is_sealed_and_an_original_label_needs_an_original_card(self):
+        body = (authority(repeat_round(REOPENED), trigger=ra.REPEATED_DEFECT).current or {}).get("body")
+        row = sealed(bound_row(workstream=WS), body, RESULT)
+        changes = {"card": {"card_id": "t_x"}, "owner": {"actor": "worker"}, "why": {"why": ""},
+                   **{f"evidence {k}": {"evidence": {**row["evidence"], k: v}} for k, v in (
+                       ("trigger", "retry_limit"), ("effect", "directed_build"), ("choice", "different_approach"),
+                       ("max_retries", 4), ("approval_sha256", None))}}
+        for name, change in changes.items():
+            with self.subTest(changed=name):
+                got = authority(repeat_round(REOPENED), trigger=ra.REPEATED_DEFECT, decisions=[{**row, **change}])
+                self.assertEqual((got.allowed, got.stop), (False, rec.UNAVAILABLE_EPISODE))
+        for label, held_body in (({"effect": "one_build"}, body.replace(ra.TRIGGER_STAMP + "\n", "")), ({}, body)):
+            tasks = [{"id": "t_as", "title": "[assess] u1", "body": held_body}]  # a left-over term, or an early Card
+            self.assertIn("terms its schema does not have", " ".join(ra.decision_binding_failures(
+                bound_row(workstream=WS, **label), repo={"slug": "acme-svc", "repo": REPO}, workstream=WS, unit="u1",
+                tasks=tasks, runs={"t_as": [run(**RESULT)]})))
+        key = ra.assessment_idempotency_key(WS, "u1", "t_b2")  # an ordinary Card opened under the newer contract
+        newer = spawned(trigger=ra.RETRY_LIMIT, idempotency_key=key, mandatory=["t_v1#1"], governing=[])
+        for spawns, allowed in (([newer], False), ([spawned(idempotency_key=key)], True)):
+            got = authority(repeat_round(REOPENED), trigger=ra.RETRY_LIMIT, decisions=[bound_row(workstream=WS)], spawns=spawns)
+            self.assertEqual(got.allowed, allowed)
+
+    def test_each_build_is_charged_to_the_decision_its_creation_recorded(self):
+        def charge(cid: str, did: str = D1, **row: object) -> dict[str, object]:
+            return {"decision": "spawn_build", "card_id": cid, "repo_slug": "acme-svc",
+                    "evidence": {"retry_decision_id": did, "unit": "u1"}, **row}
+        line = ra.retry_decision_stamp_line(D1)
+        for name, stamp, rows, stop in (
+                ("stamped and recorded", line, [charge("t_b3")], None), ("never recorded", line, [], None),
+                ("stamp lost", "", [charge("t_b3")], rec.UNAVAILABLE_EPISODE),
+                ("stamp repeated", line * 2, [], rec.UNAVAILABLE_EPISODE),
+                ("stamp malformed", "- Retry decision: `d_x`\n", [], rec.UNAVAILABLE_EPISODE),
+                ("another decision", ra.retry_decision_stamp_line(D2), [charge("t_b3")], rec.UNAVAILABLE_EPISODE),
+                ("Build gone", line, [charge("t_b3"), charge("t_b4")], rec.UNAVAILABLE_EPISODE),
+                ("another Unit's", line, [charge("t_b4", evidence={"retry_decision_id": D1, "unit": "u2"})], None),
+                ("another Repository's", line, [charge("t_b4", repo_slug="x")], None),
+                ("an older decision's", line, [charge("t_b4", D2)], None), ("an unreadable row", line, ["x"], None),
+                ("older Build, this decision doubled", line, [charge("t_b2")], rec.UNAVAILABLE_EPISODE),
+                ("older Build, older decision lost", line, [charge("t_b2", D2)], None)):
+            with self.subTest(case=name):
+                tasks, runs = repeat_round(REOPENED)
+                tasks += [card("t_b3", "build", 400, header=stamp),
+                          {**card("t_v3", "code", 401, header=target_stamp(7, SHA3, 2)), "parents": ("t_b3",)}]
+                runs = {**runs, "t_b3": [{**run(repo=REPO, pr_number=7, head_sha=SHA3), "id": 40}],
+                        "t_v3": [{**run("reject", [SIBLING], head_sha=SHA3), "id": 41}]}
+                got = authority((tasks, runs), trigger=ra.REPEATED_DEFECT, decisions=[bound_row(workstream=WS)], spawns=rows)
+                self.assertEqual((got.allowed, got.stop), (False, stop))
+
+    def test_only_a_completed_matching_rejection_of_the_newest_build_is_a_new_one(self):
+        def rejected(change: object = None, *, unfinished: tuple[str, ...] = (), **verdict: object) -> bool:
+            tasks, runs = repeat_round({**REOPENED, **verdict})
+            if callable(change):
+                change(tasks, runs)
+            return rec.newest_build_rejected(rec._Rounds(tasks, runs, "u1", SCOPE), tasks, "u1", unfinished)
+        self.assertTrue(rejected())
+        for alias in ("fail", "block", "changes_requested"):
+            self.assertTrue(rejected(verdict=alias))
+        self.assertTrue(rejected(lambda t, _r: t[2].update(status="archived")))  # archiving keeps a completed Build
+        for name, change in {
+                "Build running": lambda t, _r: t[2].update(status="running"),
+                "Build interrupted": lambda _t, r: r["t_b2"][0].update(outcome="reclaimed"),
+                "Verify interrupted": lambda t, r: (t[3].update(status="archived"), r["t_v2"][0].update(outcome="reclaimed")),
+                "unlinked": lambda t, _r: t[3].update(parents=()),
+                "a parent of unknown phase": lambda t, _r: t[3].update(parents=("t_b2", "t_gone")), "two Builds": lambda t, _r: t[3].update(parents=("t_b1", "t_b2")),
+                "stale": lambda _t, r: r["t_v2"][0].update(run("reject", [], head_sha=SHA1)),
+                "no Verify": lambda t, _r: t.pop(3)}.items():
+            with self.subTest(case=name):
+                self.assertFalse(rejected(change))
+        self.assertFalse(rejected(unfinished=("t_v9",)))
+        for verdict in ("pass", "inconclusive"):
+            self.assertFalse(rejected(verdict=verdict))
+
+    def test_the_newest_round_must_decode_whatever_it_links(self):
+        independent = {**LINKED, "findings": [dict(SIBLING)]}
+        for card_id, stop in (("t_b2", rec.UNAVAILABLE_EPISODE), ("t_v2", rec.UNAVAILABLE_EPISODE), ("t_b1", None), ("t_v1", None)):
+            for cap in (1, 9):
+                with self.subTest(card=card_id, cap=cap):
+                    got = authority(_damage(repeat_round(independent, header=prior_header(linkable=None)), card_id), max_retries=cap)
+                    self.assertEqual((got.stop, got.allowed), (stop, stop is None and cap == 9))
+
+    def test_an_unreadable_newer_report_freezes_an_answered_repair(self):
+        body = (authority(repeat_round(REOPENED), trigger=ra.REPEATED_DEFECT).current or {}).get("body")
+        row = sealed(bound_row(workstream=WS), body, RESULT)
+        for meta, allowed in ((json.dumps({"verdict": "pass", "head_sha": SHA2}), True), ("{", False)):
+            tasks, runs = repeat_round(REOPENED)
+            runs["t_v2"] = [*runs["t_v2"], {**run("pass", [], head_sha=SHA2), "id": 99, "metadata": meta}]
+            got = authority((tasks, runs), trigger=ra.REPEATED_DEFECT, decisions=[row])
+            self.assertEqual((got.allowed, got.stop), (allowed, None if allowed else rec.UNAVAILABLE_EPISODE))
+            self.assertEqual("t_v2" in got.problem, not allowed)
+
+    def test_the_assessor_is_told_the_host_only_when_it_is_not_the_forges_own(self):
+        for forge, host, want in (("github", "github.com", "gh pr diff 7"), ("gitlab", "gitlab.com", "glab mr diff 7"),
+                                  ("github", "ghe.example:8443", "GH_HOST=ghe.example:8443 gh pr diff 7"),
+                                  ("gitlab", "gl.example", "GITLAB_HOST=gl.example glab mr diff 7")):
+            got = rec.change_diff_command({"repo": REPO, "number": 7}, None, forge=forge, repo_path="/r",
+                                          default_branch="main", host=host)
+            self.assertTrue(got.startswith(want), (host, got))
+
+    def test_every_rejecting_verdict_word_proves_a_repeat(self):
+        for alias in ("reject", "fail", "block", "changes_requested"):
+            tasks, runs = repeat_round({**REOPENED, "verdict": alias})
+            runs["t_v1"] = [{**run(alias, [F1], head_sha=SHA1), "id": 11}]
+            self.assertEqual(rec.repeat_evidence(tasks, runs, unit="u1", scope=SCOPE).status, rec.REPEAT, alias)
+
+    def test_one_restricted_name_is_hidden_in_every_report(self):
+        tasks, runs = repeat_round(REOPENED)
+        runs["t_b1"] = [{**run(notes="see holdout/u1/SYNTHETIC_NAME.md"), "id": 10}]
+        names = rec.report_names(tasks, runs, "u1", [])
+        self.assertIn("synthetic_name.md", names or ())
+        runs["t_b2"] = [{**runs["t_b2"][0], "metadata": "holdout/u1/SYNTHETIC_CUT.md {"}]  # also a report that is cut
+        self.assertIn("synthetic_cut.md", rec.report_names(tasks, runs, "u1", []) or ())
+        self.assertIsNone(rec.report_names(tasks, runs, "u1", None))
+        self.assertEqual(rec.report_names(tasks, runs, "u2", []), frozenset())
+
+    def test_a_build_under_a_decision_counts_in_its_own_allowance(self):
+        stamped = card("t_b3", "build", 5, header=ra.retry_decision_stamp_line(D1))
+        amend = {"id": D1, "choice": "different_approach"}
+        first = ra.next_build_budget([card("t_b1", "build", 0)], {}, 1, amend, "feature", 2)
+        self.assertEqual(first, f"Build 1 under decision {D1}: 0 of 1 Retries used, 1 remaining (Retry 2 over the Unit's lifetime)")
+        self.assertIn("Build 2 under decision", ra.next_build_budget([stamped], {}, 1, amend, "quick", 3))
+        self.assertIn("1 of 1 Retries used, 0 remaining", ra.next_build_budget([stamped], {}, 1, amend, "quick", 3))
+        self.assertEqual(ra.next_build_budget([], {}, 1, {**amend, "choice": "complete_fix"}, None, 2),
+                         f"the one Build decision {D1} allows (Retry 2 over the Unit's lifetime)")
 
     def test_only_an_earlier_attempts_claims_are_reported_as_not_shown(self):
         claim = [{"finding_ids": ["t_v1#1"], "scope": "OLD", "proof": "OLD"}]
@@ -249,6 +383,7 @@ def spawned(card_id: str = "t_as", slug: str = "acme-svc", **evidence: object) -
 
 KEY = ra.assessment_idempotency_key("ws", "u1", "t_b2")
 REPEATED = {"trigger": ra.REPEATED_DEFECT, "repeats": [{"lane": "code"}]}
+RESULT = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_v1#1")], **DIAGNOSIS}
 
 
 class TestCreationRecordPureCore(unittest.TestCase):
@@ -305,7 +440,7 @@ class TestCreationRecordPureCore(unittest.TestCase):
         key = ra.assessment_idempotency_key(WS, "u1", "t_b2")
         for trigger, recorded in itertools.product((ra.REPEATED_DEFECT, ra.RETRY_LIMIT), (ra.REPEATED_DEFECT, None)):
             with self.subTest(trigger=trigger, recorded=recorded):
-                facts = dict(REPEATED) if recorded else {}
+                facts = {**REPEATED, "mandatory": ["t_v1#1"], "governing": []} if recorded else {}
                 got = authority(repeat_round(REOPENED), trigger=trigger, decisions=[bound_row(workstream=WS)],
                                 spawns=[spawned(**facts, idempotency_key=key)])
                 agrees = (trigger == ra.REPEATED_DEFECT) == bool(recorded)
@@ -391,16 +526,27 @@ class TestTargetScopePureCore(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertEqual(got, (None, None))
 
-    def test_recorded_governing_runs_are_read_by_their_exact_run(self):
-        _, runs = repeat_round(REOPENED)
-        self.assertEqual(rec.unreadable_records([{"card_id": "t_v1", "run_id": "11"}], runs), [])
-        self.assertEqual(rec.unreadable_records([{"card_id": "t_v1", "run_id": "99"}, {"card_id": "t_x", "run_id": "1"}],
-                                                runs), ["t_v1", "t_x"])
-        runs["t_v1"].append({**run("pass", [], head_sha=SHA1), "id": 99})  # a readable newer report is no damage
-        self.assertEqual(rec.unreadable_records([{"card_id": "t_v1", "run_id": "11"}], runs), [])
-        for bad in ("x", {"card_id": "t_v1"}, ["t_v1"], [None]):
+    def test_recorded_governing_runs_are_read_by_their_exact_run_and_content(self):
+        def damaged(records: object, change: object = None) -> list[str]:
+            tasks, runs = repeat_round(REOPENED)
+            if callable(change):
+                change(tasks, runs)
+            return rec.damaged_records(records, rec._Rounds(tasks, runs, "u1", SCOPE))
+        mine = [r for r in authority(repeat_round(REOPENED)).evidence.records if r["card_id"] == "t_v1"]
+        self.assertEqual(damaged(mine), [])
+        self.assertEqual(damaged([{**mine[0], "run_id": "99"}, {**mine[0], "card_id": "t_x"}]), ["t_v1", "t_x"])
+        newer = {**run("pass", [], head_sha=SHA1), "id": 99}
+        self.assertEqual(damaged(mine, lambda _t, r: r["t_v1"].append(newer)), [])  # a newer report is no damage
+        for name, change in {
+                "emptied": lambda _t, r: r["t_v1"][0].update(metadata="{}"), "truncated": lambda _t, r: r["t_v1"][0].update(metadata="{"),
+                "reclaimed": lambda _t, r: r["t_v1"][0].update(outcome="reclaimed"),
+                "retargeted": lambda t, _r: t[1].update(body=t[1]["body"].replace("#7", "#8")),
+                "unlinked": lambda t, _r: t[1].update(parents=())}.items():
+            with self.subTest(case=name):
+                self.assertEqual(damaged(mine, change), ["t_v1"])
+        for bad in (None, "x", {"card_id": "t_v1"}, ["t_v1"], [None]):
             with self.subTest(records=bad):
-                self.assertEqual(len(rec.unreadable_records(bad, runs)), 1)
+                self.assertEqual(len(damaged(bad)), 1)
 
     def test_change_scope_reads_the_registered_forge_and_host(self):
         self.assertEqual(rounds.change_scope({"repo": REPO}), SCOPE)

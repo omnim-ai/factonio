@@ -11,8 +11,8 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Owner-directed Builds** (`decision_effect`): in a Workstream whose resolved mode is ``quick`` (no amendable Define
   contract) ``different_approach`` / ``spec_conflict`` need no amendment: the owner's non-blank why directs each Build
   under the decision (`render_owner_direction`) within the same fresh budget, and each Build after the first needs a
-  new Verify rejection of the newest Build stamped with it (`newest_build_rejected`). Any other or
-  unknown mode keeps the amendment.
+  new Verify rejection of the newest Build stamped with it (`recurrence.newest_build_rejected`). Any other or
+  unknown mode keeps the amendment, and so does a decision approved for one (`decision_mode`).
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
   (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
@@ -20,7 +20,8 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   (`retry_choice_failures`).
 - **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
   assessment Card is stamped for, and only a choice its outcome backs. A `DECISION_SCHEMA` decision also pins the
-  assessed run and result (`result_digest`): only that result is ever validated, rendered or spent (`decided_result`).
+  assessed run and result (`result_digest`), its effect and every other term (`approval_digest`): only that completed
+  result is ever validated, rendered or spent (`decided_result`).
 - **Assessment episode** (`current_assessment`, `creation_agrees`): the newest Build's assessment is a fact, never a
   search result: a keyed Card stamped for another scope or contradicting its append-only creation record, or a key no
   Card holds while the Trail records one, is unknown, never absence. A `TRIGGER_STAMP` Card also owes a diagnosis,
@@ -42,22 +43,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shlex
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import ASSESS_PHASE, REJECT_VERDICTS, contains_holdout_reference
+from ..foundation.vocabulary import ASSESS_PHASE, contains_holdout_reference
 from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
 from .panel import (
     check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
 )
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
-from .rounds import DEFAULT_HOSTS, board_order, completed_round, is_done
+from .rounds import board_order, completed_round
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 RETRY_LIMIT_DECISION = "retry_limit_decision"
 # 2 pins the assessed run and result (`_pin_failures`); 1 is the original contract, read as it always was.
 DECISION_SCHEMA, DECISION_SCHEMAS = 2, (1, 2)
+_ORIGINAL_TERMS = {"schema", "workstream", "unit", "assessment_card_id", "choice", "retries_used", "max_retries"}
 OUTCOMES: tuple[str, ...] = ("complete_fix", "different_approach", "spec_conflict", "verification_problem")
 AMENDMENT_CHOICES: tuple[str, ...] = ("different_approach", "spec_conflict")
 # Workstream modes without an amendable Define contract: there the owner's reason directs the next Build instead.
@@ -122,27 +123,17 @@ def assessment_metadata(runs: Any) -> dict[str, Any]:
     return parse_json_dict(rows[-1].get("metadata")) if rows else {}
 
 
+def completed_result(runs: Any) -> dict[str, Any]:
+    """`assessment_metadata` when the newest run ``completed``, else ``{}``: any other run recorded no result."""
+    rows = [r for r in runs if isinstance(r, Mapping)] if isinstance(runs, (list, tuple)) else []
+    return assessment_metadata(rows[-1:]) if rows and rows[-1].get("outcome") == "completed" else {}
+
+
 def newest_run_id(runs: Any) -> Optional[int]:
     """The id of a Card's newest run (``runs`` oldest first) when it is a positive integer, else ``None``."""
     rows = [r for r in runs if isinstance(r, Mapping)] if isinstance(runs, (list, tuple)) else []
     rid = rows[-1].get("id") if rows else None
     return rid if type(rid) is int and rid > 0 else None
-
-
-def change_diff_command(pr: Optional[Mapping[str, Any]], local: Optional[Mapping[str, Any]], *, forge: str,
-                        repo_path: str, default_branch: str,
-                        host: Optional[str] = None) -> str:
-    """The command printing the cumulative diff of a Build Card's Change (PR / MR, on a
-    non-default ``host`` named to its CLI; else ``git diff base...head``)."""
-    q = shlex.quote
-    if pr is not None:
-        env, tool = ("GITLAB_HOST", "glab mr diff") if forge == "gitlab" else ("GH_HOST", "gh pr diff")
-        at = f"{env}={q(host)} " if host and host != DEFAULT_HOSTS.get(forge) else ""
-        return f"{at}{tool} {int(pr['number'])} --repo {q(str(pr['repo']))}"
-    if local is not None:
-        base = str(local.get("base_branch") or default_branch)
-        return f"git -C {q(repo_path)} diff {q(base)}...{q(str(local['head_sha']))}"
-    return "(no Change is recorded on the newest Build Card)"
 
 
 # --- Owner decisions ---------------------------------------------------------------------------------------------
@@ -167,7 +158,7 @@ def decision_schema(ev: Mapping[str, Any]) -> Optional[int]:
 
 def decision_terms(row: Mapping[str, Any]) -> dict[str, Any]:
     ev = row["evidence"] if isinstance(row.get("evidence"), Mapping) else {}
-    return {"id": str(row["id"]), "choice": ev.get("choice"), "why": row.get("why") or "",
+    return {"id": str(row["id"]), "choice": ev.get("choice"), "why": row.get("why") or "", "effect": ev.get("effect"),
             "assessment_card_id": str(ev.get("assessment_card_id") or row.get("card_id"))}
 
 
@@ -190,9 +181,9 @@ def bound_amendments(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]]
 
 
 def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], workstream: str,
-                   unit: Optional[str]) -> bool:
-    """Is one of ``decision``'s `bound_amendments` ``done``?"""
-    return any(is_done(t) for t in bound_amendments(tasks, decision, workstream, unit))
+                   unit: Optional[str], runs: Mapping[str, Any]) -> bool:
+    """Did one of ``decision``'s `bound_amendments` complete (`completed_round`: ``done``, or archived after it)?"""
+    return any(completed_round(t, runs.get(str(t["id"]))) for t in bound_amendments(tasks, decision, workstream, unit))
 
 
 def result_digest(metadata: Any, body: Any) -> str:
@@ -205,12 +196,12 @@ def result_digest(metadata: Any, body: Any) -> str:
 
 def decided_result(ev: Mapping[str, Any], runs: Any) -> dict[str, Any]:
     """The completion metadata a decision's evidence ``ev`` approved among its Card's ``runs``: exactly the pinned
-    ``assessment_run_id``'s (``{}``: gone or undecodable), or the newest run's under the original contract, which
-    recorded no run."""
+    ``assessment_run_id``'s (``{}``: gone, undecodable or not completed), or the newest run's under the original
+    contract, which recorded no run."""
     if decision_schema(ev) != DECISION_SCHEMA:
         return assessment_metadata(runs)
     listed = runs if isinstance(runs, (list, tuple)) else ()
-    return assessment_metadata([r for r in listed if isinstance(r, Mapping) and _is_run(r.get("id"))
+    return completed_result([r for r in listed if isinstance(r, Mapping) and _is_run(r.get("id"))
                                 and r["id"] == ev.get("assessment_run_id")][:1])
 
 
@@ -218,10 +209,18 @@ def _is_run(value: Any) -> bool:
     return type(value) is int and value > 0
 
 
+def approval_digest(row: Mapping[str, Any]) -> str:
+    """The sha256 of everything a `DECISION_SCHEMA` row states: scope, Card, owner, why and evidence (but itself)."""
+    ev = {k: v for k, v in row["evidence"].items() if k != "approval_sha256"}
+    terms = [ev, *(row.get(k) for k in ("decision", "repo_slug", "card_id", "actor", "why"))]
+    return hashlib.sha256(json.dumps(terms, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def _pin_failures(ev: Mapping[str, Any], result: Mapping[str, Any], body: Any) -> list[str]:
     """Why a `DECISION_SCHEMA` decision does not pin the ``result`` it approved (``[]``: it does, or an original one)."""
-    if decision_schema(ev) != DECISION_SCHEMA:  # the original contract had no pins: a pinned one was downgraded
-        return ["it carries pins its schema does not have"] if {"assessment_run_id", "result_sha256"} & set(ev) else []
+    if decision_schema(ev) != DECISION_SCHEMA:  # the original contract had no other terms: this one was downgraded
+        return ["it carries terms its schema does not have"] if set(ev) - _ORIGINAL_TERMS or requires_diagnosis(body) \
+            else []
     if not _is_run(ev.get("assessment_run_id")) or _blank(ev.get("result_sha256")):
         return ["it does not record the assessed run and result it approved"]
     return [] if ev["result_sha256"] == result_digest(result, body) else \
@@ -261,6 +260,12 @@ def decision_effect(mode: Any, choice: Any) -> str:
     if choice in AMENDMENT_CHOICES:
         return "directed_build" if mode in OWNER_DIRECTED_MODES else "amendment"
     return "none"
+
+
+def decision_mode(mode: Any, decision: Optional[Mapping[str, Any]]) -> Any:
+    """The ``mode`` ``decision`` is read in: unknown (``None``) once it was approved for another effect than directing
+    Builds, so a later ``quick`` mode never turns its why into an owner direction."""
+    return mode if decision is None or decision.get("effect") in (None, "directed_build") else None
 
 
 def owner_reason_required(mode: Any, choice: Any) -> bool:
@@ -337,13 +342,16 @@ def active_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any
     return int((_fresh_entry(builds, runs, max_retries, decision["id"]) or {}).get("retries") or 0), max_retries
 
 
-def newest_build_rejected(builds: Sequence[Mapping[str, Any]], verdicts: Sequence[Any], unfinished: Sequence[str]
-                          ) -> bool:
-    """Has the Unit's newest Build a new Verify rejection: it is ``done``, no Verify Card of the Unit is unfinished,
-    and one of ``verdicts`` (`findings_ledger.newest_round_verdicts`: those governing its round) rejects? A pass, an
-    inconclusive Verdict alone, a receipt or an older round's rejection is not this signal."""
-    return bool(builds) and str(builds[-1].get("status") or "").strip().lower() == "done" and not unfinished \
-        and any(v in REJECT_VERDICTS for v in verdicts)
+def next_build_budget(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], max_retries: Optional[int],
+                      decision: Mapping[str, Any], mode: Any, lifetime: int) -> str:
+    """How a Build under ``decision`` counts in its ledger: in that decision's own allowance, with its Retry number
+    over the Unit's ``lifetime`` named apart."""
+    did, total = decision["id"], f"Retry {lifetime} over the Unit's lifetime"
+    if decision_effect(mode, decision["choice"]) == "one_build":
+        return f"the one Build decision {did} allows ({total})"
+    used = int((_fresh_entry(builds, runs, max_retries, did) or {}).get("executions") or 0)
+    return (f"Build {used + 1} under decision {did}: {used} of {max_retries} Retries used, "
+            f"{max((max_retries or 0) - used, 0)} remaining ({total})")
 
 
 def _directed_refusal(builds: Sequence[Mapping[str, Any]], decision: Mapping[str, Any],
@@ -394,7 +402,7 @@ def retry_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[i
     ``builds`` are the Unit's Build Cards, ``runs`` the ``task_runs`` by Card id, ``decision`` its
     `recurrence.governing_terms`, ``amendment_done`` whether a ``done`` Card carries that decision's amendment stamp,
     ``budget`` the `check_unit_retry_budget` result, ``mode`` the Workstream's resolved mode (``None``: unknown, never
-    owner-directed) and ``newest_rejected`` `newest_build_rejected`.
+    owner-directed; `decision_mode`) and ``newest_rejected`` `recurrence.newest_build_rejected`.
     ``limit`` marks a refusal the assessment flow answers; ``awaiting`` names the owner's choice that refuses.
     """
     if decision is None:
@@ -506,8 +514,13 @@ def render_fix_inventory(inventory: Sequence[Mapping[str, Any]], why: str) -> st
     items = [f"- `{', '.join(_shown(i) for i in item['finding_ids'])}` at {_shown(item['location'])}: "
              f"{_shown(item['violation'])}\n  - fix: {_shown(item['fix'])}" for item in inventory]
     return (f"\n{FIX_INVENTORY_HEADING}\n"
-            "The owner chose `complete_fix` after the Retry-limit assessment. Fix every item below in this Change.\n"
+            "The owner chose `complete_fix` after the Retry assessment. Fix every item below in this Change.\n"
             f"Owner's why: {_shown(why)}\n\n" + ("\n".join(items) or "none") + "\n")
+
+
+def _opened(decision: Mapping[str, Any]) -> str:
+    return "after a repeated defect, before the Retry limit" if decision.get("trigger") == REPEATED_DEFECT \
+        else "at the Retry limit"
 
 
 def render_owner_direction(decision: Mapping[str, Any], recommendation: Any) -> str:
@@ -516,7 +529,7 @@ def render_owner_direction(decision: Mapping[str, Any], recommendation: Any) -> 
     only."""
     rec = recommendation if isinstance(recommendation, str) and recommendation.strip() else "none"
     return (f"\n{OWNER_DIRECTION_HEADING}\n"
-            f"The owner chose `{decision['choice']}` (decision `{decision['id']}`) at the Retry limit. This Workstream "
+            f"The owner chose `{decision['choice']}` (decision `{decision['id']}`) {_opened(decision)}. This Workstream "
             "has no Specification amendment: the owner's direction below binds this Build and wins over the "
             "assessment's recommendation wherever they differ.\n"
             f"Owner's direction: {_shown(decision['why'])}\n"
@@ -644,6 +657,8 @@ def _recorded_trigger(row: Mapping[str, Any], body: Any, repo_slug: Optional[str
     if evidence.get("idempotency_key") != assessment_idempotency_key(str(workstream), unit,
                                                                      str(evidence.get("newest_build_id"))):
         return None
+    if "trigger" in evidence and evidence.get("mandatory", []) != ledger_open_code_ids(body):
+        return None  # the findings its inventory owes are lost or changed: unknown, never none
     trigger = evidence.get("trigger", RETRY_LIMIT)
     return None if "repeats" in evidence and trigger != REPEATED_DEFECT else trigger
 
@@ -691,12 +706,6 @@ def assessment_trigger(body: Any) -> str:
     """The trigger an existing assessment Card was created for, from its stamped contract: `REPEATED_DEFECT` (it owes
     a diagnosis) or `RETRY_LIMIT`. A reused Card keeps it whatever the Retry limit is now."""
     return REPEATED_DEFECT if requires_diagnosis(body) else RETRY_LIMIT
-
-
-def episode_records(card: Mapping[str, Any], spawns: Sequence[Any]) -> Any:
-    """The governing records assessment ``card``'s creation recorded (``None``: none recorded)."""
-    own = own_records(str(card.get("id")), spawns)
-    return own[-1]["evidence"].get("governing") if own and isinstance(own[-1].get("evidence"), Mapping) else None
 
 
 _STOP_COUNTS_RE = re.compile(r"^- Retry assessment: retries ([0-9]+) of ([0-9]+)[ \t]*$", re.MULTILINE)
@@ -945,7 +954,7 @@ def _decision_section(decision: Optional[Mapping[str, Any]], assessment: Mapping
         return "## Owner Decision\nnone: a `scenario_fix` amendment answers the open non-code findings below.\n\n"
     return ("## Owner Decision\n"
             f"- Choice: `{decision['choice']}` (decision `{decision['id']}`)\n"
-            f"- Owner's why: {_folded(decision.get('why'))}\n\n"
+            f"- Owner's why: {_folded(decision.get('why'))}\n- Decided: {_opened(decision)}\n\n"
             "## Retry-limit Assessment\n"
             f"- Assessment Card: `{decision['assessment_card_id']}`\n"
             f"- Outcome: `{_folded(assessment.get('outcome'))}`\n"

@@ -231,7 +231,13 @@ class TestEarlyAssessmentTargetIdentity(unittest.TestCase):
                 out = _spawn(_tools())
                 effects = _effects()
                 trigger = (out.get("retry_limit") or {}).get("trigger")
-                _summary(lane=lane, case=name, ok=out.get("ok"), trigger=trigger, **effects)
+                shown = {}
+                if stops and board["url"]:  # the Change the assessor is told to read, host and port included
+                    body = _cards()[out["retry_limit"]["assessment_task_id"]]["body"]
+                    host = f"GH_HOST={GHE} gh pr diff 7 --repo {REPO}" if registration["forge"] == "github" else GITLAB
+                    shown = {"registered_target_shown": host in body}
+                    self.assertIn(host, body)
+                _summary(lane=lane, case=name, ok=out.get("ok"), trigger=trigger, **shown, **effects)
                 self.assertEqual(trigger, "repeated_defect" if stops else None, out)
                 self.assertEqual((effects["spawn_build"], effects["spawn_assessment"]), (0, 1) if stops else (1, 0))
 
@@ -246,17 +252,20 @@ class TestEarlyAssessmentOwnerViews(unittest.TestCase):
         return aid
 
     def test_early_assessment_a_stored_result_without_its_diagnosis_enables_and_records_nothing(self):
-        for missing in ("diagnosis", "recurrence", "disproof"):
+        from tests.test_v2_retry_limit import _run_id
+
+        for missing in ("diagnosis", "recurrence", "disproof", "truncated"):
             with self.subTest(missing=missing), isolated_hermes_home() as home:
                 _register(home, max_retries=3)
                 aid = self._assessed(diagnosis=True)
                 full = json.loads(_metadata(aid)[-1])
-                _metadata(aid, json.dumps({k: v for k, v in full.items() if k != missing}))
+                _metadata(aid, "{" if missing == "truncated" else json.dumps({k: v for k, v in full.items() if k != missing}))
                 served = _served() or {}
                 code, out = trl.TestOwnerDecision()._decide(aid, "complete_fix", "--confirm")
                 effects = _effects()
+                run_id = _run_id(aid)
                 _summary(case="damaged_result", missing=missing, served_label=served.get("label"), cli_code=code,
-                         **effects)
+                         assessment=aid, run=run_id, **effects)
                 self.assertEqual(served.get("label"), "Finished without a usable result")
                 self.assertNotEqual(code, 0, out)
                 self.assertEqual((effects["decisions"], effects["spawn_build"]), (0, 0))
@@ -265,8 +274,10 @@ class TestEarlyAssessmentOwnerViews(unittest.TestCase):
                 self.assertEqual((step[:2], len(step[2])), (("owner_decision", aid), 4))
                 code, out = trl.TestOwnerDecision()._decide(aid, "complete_fix", "--confirm")
                 effects = _effects()
-                _summary(case="restored_result", missing=missing, served=step, cli_code=code, **effects)
-                self.assertEqual((code, effects["decisions"], effects["spawn_build"]), (0, 1, 0), out)
+                pinned = _rows("retry_limit_decision")[0]["evidence"]["assessment_run_id"]
+                _summary(case="restored_result", missing=missing, served=step, cli_code=code, assessment=aid, run=pinned,
+                         same_run=pinned == run_id, **effects)
+                self.assertEqual((code, effects["decisions"], effects["spawn_build"], pinned), (0, 1, 0, run_id), out)
 
     def test_early_assessment_an_archived_unanswered_assessment_holds_without_a_queued_claim(self):
         from tests.test_v2_retry_limit import _Api
@@ -605,7 +616,8 @@ class TestEarlyAssessmentHoldState(unittest.TestCase):
                 _seed([{**card("t_v2r", lane, 5, status="running", header=header), "created_at": 4_000_000_500,
                         "parents": ("t_b2",)}], {})
                 self._held(aid, awaiting, phase="unfinished_replacement", **facts)
-                _update("t_v2r", status="done")
+                _complete("t_v2r", {"verdict": "reject", "findings": [dict(trl.UNRELATED)], "head_sha": trl.SHA2,
+                                    "prior_findings": [trl.FIXED_F1]})
                 self._held(aid, awaiting, phase="replacement_done", **facts)
 
     def test_early_assessment_malformed_stored_link_ids_prove_nothing_and_keep_valid_siblings(self):

@@ -653,12 +653,12 @@ def render_finding_evidence(ledger: Mapping[str, Any], snapshot: Optional[Mappin
 
 
 def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
-                           snapshot: Optional[Mapping[str, Any]] = None) -> str:
+                           snapshot: Optional[Mapping[str, Any]] = None, budget: Optional[str] = None) -> str:
     """The generated ``## Findings Ledger`` section of a Retry Build Card (counts line, then four groups, then the
-    `render_finding_evidence` of every entry)."""
+    `render_finding_evidence` of every entry); ``budget``: how a Build under an owner's decision counts instead."""
     groups = ledger_groups(ledger)
     counts = (f"Counts: open code {len(groups[GROUP_OPEN_CODE])}, open non-code {len(groups[GROUP_OPEN_NON_CODE])}, "
-              f"fixed {len(groups[GROUP_FIXED])}; this is Retry {retry_number} of max_retries {max_retries}. "
+              f"fixed {len(groups[GROUP_FIXED])}; this is {budget or f'Retry {retry_number} of max_retries {max_retries}'}. "
               f"Open advisories (no repair owed): {len(groups[GROUP_OPEN_ADVISORY])}.")
     parts = [
         f"\n{LEDGER_HEADING}\n",

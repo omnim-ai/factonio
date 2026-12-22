@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import importlib
 import sqlite3
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from fastapi import Request
 
@@ -193,17 +193,19 @@ def record_retry_decision(args: dict[str, Any], error: Callable[[int, str, str],
         except _retry_limit.RetryDecisionConflict as exc:
             raise error(409, "conflict", str(exc)) from None
         except (_retry_limit.RetryStoreUnavailable, sqlite3.Error, OSError):
-            _settle_store_failure(args["assessment_card_id"], attempt, error)
+            _settle_store_failure(args, attempt, error)
         except ValueError as exc:
             raise error(422, "invalid_request", str(exc)) from None
     raise AssertionError("unreachable")
 
 
-def _settle_store_failure(card_id: str, attempt: int, error: Callable[[int, str, str], Exception]) -> None:
-    """After a store failure: ``409`` when a decision on ``card_id`` is committed (read under the Trail write lock),
+def _settle_store_failure(args: Mapping[str, Any], attempt: int, error: Callable[[int, str, str], Exception]) -> None:
+    """After a store failure: ``409`` when the decision ``args`` asks for is committed (read under the Trail write lock),
     ``503`` when the Trail is unreadable or this was the last attempt, else return (the caller tries again)."""
+    card_id = args["assessment_card_id"]
     try:
-        decided = _trail.retry_decided_locked(card_id)
+        decided = _trail.retry_decided_locked(
+            card_id, _retry_limit.decided_scope(args["repo"], args["workstream"], args["unit"]))
     except (sqlite3.Error, OSError):  # TrailUnavailable is an sqlite3.OperationalError
         raise error(503, "store_unavailable", STORE_DOWN) from None
     if decided is not None:

@@ -76,6 +76,13 @@ def _changed(card_id: str, edit: Callable[[dict[str, Any]], Any]) -> Iterator[No
         _restore(card_id, original)
 
 
+def rec_inventory(result: dict[str, Any], why: str) -> str:
+    """The ``## Fix Inventory`` section a Build granted for ``result`` carries."""
+    from factonio.verification.retry_assessment import render_fix_inventory
+
+    return render_fix_inventory(result["inventory"], why).strip()
+
+
 def _without(field: str) -> Callable[[dict[str, Any]], Any]:
     return lambda meta: {k: v for k, v in meta.items() if k != field}
 
@@ -130,13 +137,13 @@ class TestEarlyAssessmentExactGrant(_Case):
 
     def test_early_assessment_an_answer_never_transfers_to_another_result(self):
         other = [item("t_v1#1", fix="ANOTHER REPAIR")]
-        for lane, how in itertools.product(LANES, ("same run edited", "another valid run")):
+        for lane, how in itertools.product(LANES, ("same run, inventory only", "another valid run")):
             facts = {"lane": lane, "replaced": how}
             with self.subTest(**facts), isolated_hermes_home() as home:
                 _register(home, max_retries=9)
                 aid = _early(lane, answer="complete_fix")
                 result = json.loads(_metadata(aid)[-1])
-                if how == "same run edited":
+                if how.startswith("same run"):
                     with _changed(aid, lambda meta: {**meta, "inventory": other}):
                         self.step(builds=0, decisions=1, phase="replaced", **facts)
                 else:
@@ -147,8 +154,12 @@ class TestEarlyAssessmentExactGrant(_Case):
                         conn.execute("DELETE FROM task_runs WHERE id = (SELECT max(id) FROM task_runs WHERE task_id = ?)",
                                      (aid,))
                 build = self.step(builds=1, decisions=1, ok=True, phase="restored", **facts)["task_id"]
-                self.assertNotIn("ANOTHER REPAIR", _cards()[build]["body"])
-                self.assertIn("## Fix Inventory", _cards()[build]["body"])
+                body, [decision] = _cards()[build]["body"], _rows("retry_limit_decision")
+                approved = rec_inventory(result, decision["why"])
+                stamped, original = f"- Retry decision: `{decision['id']}`" in body, approved in body
+                _summary(phase="granted_build", stamped_with_the_answer=stamped, approved_inventory=original,
+                         replacement_inventory="ANOTHER REPAIR" in body, **facts)
+                self.assertEqual((stamped, original, "ANOTHER REPAIR" in body), (True, True, False))
 
     def test_early_assessment_an_owners_wait_reports_the_trigger_that_opened_its_episode(self):
         for cap, (choice, awaiting) in itertools.product((9, 1), (
@@ -310,6 +321,10 @@ class TestEarlyAssessmentProvenance(_Case):
                 self.assertNotIn("OLD", body)
                 self.assertEqual("NEW PROOF" in body, final == "with corrections")
                 self.assertEqual("no correction report recorded" in body, final == "without corrections")
+                _summary(case="assessor_evidence", completing_target_shown=f"GH_HOST={GHE} gh pr diff 7 --repo {REPO}" in body,
+                         completing_target_from="URL only", obsolete_target_shown="gh pr diff 6" in body,
+                         current_proof_shown="NEW PROOF" in body, obsolete_proof_shown="OLD" in body,
+                         absence_stated="no correction report recorded" in body, **facts)
 
     def test_early_assessment_reading_the_rounds_does_not_grow_with_the_number_of_findings(self):
         """1, 32 and 128 reopened ids of one source: every link found, the same records selected and decoded once."""
@@ -340,33 +355,55 @@ class TestEarlyAssessmentServedChoices(_Case):
                 "choice": choice, "confirmed": True, **changed}
         return int(_Api().post(body).status_code)
 
+    @staticmethod
+    def _served_run() -> Optional[int]:
+        """The one assessment run every enabled choice is pinned to (``None``: no choice)."""
+        from tests.test_v2_retry_limit import _Api
+
+        pins = {a["pins"]["expected_run_id"] for a in _Api().unit()["actions"]
+                if a["kind"] == "record_retry_decision" and not a.get("disabled_reason")}
+        assert len(pins) <= 1, pins
+        return next(iter(pins), None)
+
+    def _restored(self, state: str, aid: str, run_id: int) -> None:
+        step, pin = _owner_step(), self._served_run()
+        _summary(case="served_choice", state=f"restored after {state}", step=step[0], assessment=step[1], enabled=step[2],
+                 served_pin=pin, same_card_and_run=(step[1], pin) == (aid, run_id), **_effects())
+        self.assertEqual((step, pin), (("owner_decision", aid, CHOICES), run_id))  # the same decision again
+
     def _answer(self, want: int, state: str, aid: str, choice: str = "complete_fix", *, enabled: bool, **changed: Any
                 ) -> None:
-        before, served = _effects(), _owner_step()
+        from tests.test_v2_retry_limit import _run_id
+
+        before, served, pin = _effects(), _owner_step(), self._served_run()
         status, after = self._post(aid, choice, **changed), _effects()
-        _summary(case="served_choice", state=state, choice=choice, enabled=served[2], status=status,
-                 decisions=[before["decisions"], after["decisions"]], builds=[before["spawn_build"], after["spawn_build"]])
+        _summary(case="served_choice", state=state, choice=choice, step=served[0], assessment=served[1], enabled=served[2],
+                 run=_run_id(aid), served_pin=pin, status=status, decisions=[before["decisions"], after["decisions"]],
+                 builds=[before["spawn_build"], after["spawn_build"]])
         self.assertEqual((status, choice in served[2]), (want, enabled), state)
+        self.assertEqual((served[1], pin), (aid, _run_id(aid) if served[2] else None))
         written = int(want == 201)
         self.assertEqual(after, {**before, "decisions": before["decisions"] + written})  # a choice is not itself a Build
 
     def test_early_assessment_every_post_answer_matches_the_served_choice_and_its_writes(self):
+        from tests.test_v2_retry_limit import _run_id
+
         with isolated_hermes_home() as home:
             _register(home, max_retries=9)
             aid = _early()
+            run_id = _run_id(aid)
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
-                self.assertEqual((self._post(aid), _effects()["decisions"]), (403, 0))
-                _summary(case="served_choice", state="worker", status=403, decisions=[0, 0])
+                self._answer(403, "worker", aid, enabled=True)
             self._answer(422, "not confirmed", aid, enabled=True, confirmed=False)
             self._answer(409, "another run", aid, enabled=True, expected_run_id=999_999)
             for name, edit in RESULT_DAMAGE.items():
                 with _changed(aid, edit):
                     self._answer(422, f"result without {name}", aid, enabled=False)
-                self.assertEqual(_owner_step(), ("owner_decision", aid, CHOICES))  # restored: the same decision again
+                self._restored(f"result without {name}", aid, run_id)
             for damaged in GOVERNING:
                 with _changed(damaged, lambda _meta: "{"):
                     self._answer(503, f"governing {damaged} unreadable", aid, enabled=False)
-                self.assertEqual(_owner_step(), ("owner_decision", aid, CHOICES))
+                self._restored(f"governing {damaged} unreadable", aid, run_id)
             with _changed(aid, lambda meta: {**meta, "inventory": []}):
                 self._answer(422, "incomplete inventory", aid, enabled=False)
             self._answer(201, "eligible owner", aid, enabled=True)

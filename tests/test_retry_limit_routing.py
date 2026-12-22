@@ -409,10 +409,8 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
             _register(home, max_retries=1)
             owner = trl.TestOwnerDecision()
             decision_id = owner._amended(tools)
-            with contextlib.closing(_db()) as conn, conn:
-                conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c2'", (json.dumps(
-                    {"verdict": "pass", "findings": [ADVICE], "prior_findings": [
-                        {"id": i, "status": "fixed", "evidence": "re-ran"} for i in ("t_c1#1", "t_c1#2")]}),))
+            _complete("t_c2", {"verdict": "pass", "findings": [ADVICE], "prior_findings": [
+                {"id": i, "status": "fixed", "evidence": "re-ran"} for i in ("t_c1#1", "t_c1#2")]})  # a newer report
             first = _spawn(tools)
             self.assertIs(first["ok"], True, first)
             self.assertEqual(ra.parse_retry_decision_stamp(_cards()[first["task_id"]]["body"]), decision_id)

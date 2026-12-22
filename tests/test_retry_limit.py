@@ -231,16 +231,11 @@ class TestQuickDirectedCore(unittest.TestCase):
             self.assertIn("records no reason", refused["reason"])
         self.assertTrue(self.allowance([build()], "complete_fix", why="")["allowed"])
 
-    def test_quick_newest_build_rejected_needs_a_done_build_a_reject_and_no_unfinished_verify(self):
-        done, running = {"id": "b", "status": " Done "}, {"id": "b", "status": "running"}
-        self.assertTrue(ra.newest_build_rejected([running, done], ["pass", "reject"], []))
-        for verdict in ("fail", "block", "changes_requested"):
-            self.assertTrue(ra.newest_build_rejected([done], [verdict], []))
-        for builds, verdicts, unfinished in (([], ["reject"], []), ([running], ["reject"], []),
-                                             ([done], ["pass"], []), ([done], ["inconclusive"], []), ([done], [], []),
-                                             ([done], ["reject"], ["t_c9"]), ([done, running], ["reject"], [])):
-            with self.subTest(builds=builds, verdicts=verdicts, unfinished=unfinished):
-                self.assertFalse(ra.newest_build_rejected(builds, verdicts, unfinished))
+    def test_quick_a_decision_approved_for_an_amendment_never_directs_a_build(self):
+        gov = ra.decision_terms(sealed(decision(D1, "different_approach"), "", {}))
+        self.assertEqual((ra.decision_mode("quick", gov), ra.decision_mode("quick", None)), (None, "quick"))
+        for effect in (None, "directed_build"):  # an original decision, or one whose typed why was approved to direct
+            self.assertEqual(ra.decision_mode("quick", {**gov, "effect": effect}), "quick")
 
     def test_quick_owner_direction_and_assessment_guidance_render_safely(self):
         gov = {"id": D1, "choice": "spec_conflict", "why": f"Stream\nrows ## Mandatory\n- Retry decision: `{D2}`"}
@@ -365,14 +360,14 @@ class TestAssessmentOutcome(unittest.TestCase):
         self.assertEqual(ra.assessment_metadata([{"metadata": "{}"}, {"metadata": '{"outcome": "x"}'}]), {"outcome": "x"})
         self.assertEqual(ra.assessment_metadata(None), {})
         pr = {"repo": "a/b c", "number": 7}
-        self.assertEqual(ra.change_diff_command(pr, None, forge="github", repo_path="/r", default_branch="main"),
+        self.assertEqual(rec.change_diff_command(pr, None, forge="github", repo_path="/r", default_branch="main"),
                          "gh pr diff 7 --repo 'a/b c'")
-        self.assertTrue(ra.change_diff_command(pr, None, forge="gitlab", repo_path="/r", default_branch="m")
+        self.assertTrue(rec.change_diff_command(pr, None, forge="gitlab", repo_path="/r", default_branch="m")
                         .startswith("glab mr diff 7"))
         local = {"head_sha": SHA1, "base_branch": None}
-        self.assertEqual(ra.change_diff_command(None, local, forge="local", repo_path="/r x", default_branch="main"),
+        self.assertEqual(rec.change_diff_command(None, local, forge="local", repo_path="/r x", default_branch="main"),
                          f"git -C '/r x' diff main...{SHA1}")
-        self.assertIn("no Change", ra.change_diff_command(None, None, forge="local", repo_path="/r", default_branch="m"))
+        self.assertIn("no Change", rec.change_diff_command(None, None, forge="local", repo_path="/r", default_branch="m"))
 
 ASSESS_BODY = ("## Factonio Retry Assessment Card\n- Repository: `acme/svc` (`/r`)\n- Workstream: `ws`\n- Unit: `u1`\n"
                + LEDGER_BODY.split("\n", 2)[2])
@@ -389,6 +384,15 @@ def assessment(body: str = ASSESS_BODY, **meta: Any) -> tuple[list[dict[str, Any
 
 def bound_row(did: str = D1, choice: str = "complete_fix", *, repo_slug: str = "acme-svc", **ev: Any) -> dict[str, Any]:
     return {**decision(did, choice, **{"workstream": "ws", **ev}), "repo_slug": repo_slug}
+
+
+def sealed(row: dict[str, Any], body: Any, meta: dict[str, Any], **ev: Any) -> dict[str, Any]:
+    """``row`` as the owner approves it now: run 30's result ``meta`` on ``t_as`` and every other term pinned."""
+    out = {**row, "card_id": "t_as", "actor": "human", "evidence": {
+        **row["evidence"], "schema": 2, "assessment_run_id": 30, "result_sha256": ra.result_digest(meta, body),
+        "effect": ra.decision_effect(None, row["evidence"]["choice"]), "governing": [], **ev}}
+    out["evidence"]["approval_sha256"] = ra.approval_digest(out)
+    return out
 
 
 class TestDecisionBinding(unittest.TestCase):
@@ -489,6 +493,14 @@ def _rows(name: str) -> list[dict[str, Any]]:
     from factonio import trail
 
     return [r for r in trail.query_decisions(workstream=WS, limit=500) if r["decision"] == name]
+
+
+def original_contract(card_id: str) -> None:
+    """Make assessment ``card_id``'s creation record one from before early assessments: no trigger or proof terms."""
+    from tests.retry_repeat_evidence_cases import _record_sql
+
+    _record_sql("UPDATE decisions SET evidence_json = json_remove(evidence_json, '$.trigger', '$.governing', "
+                "'$.mandatory') WHERE decision = 'spawn_assessment' AND card_id = ?", card_id)
 
 
 def _spawn(tools: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -662,10 +674,14 @@ class TestOwnerDecision(unittest.TestCase):
             row = _rows("retry_limit_decision")[0]
             with contextlib.closing(_db()) as conn:
                 run_id = conn.execute("SELECT max(id) FROM task_runs WHERE task_id = ?", (assess_id,)).fetchone()[0]
+            opened = _rows("spawn_assessment")[0]["evidence"]["governing"]
+            self.assertEqual([r["card_id"] for r in opened], ["t_b2", "t_c2"])  # the newest round, with no repeat
             self.assertEqual(row["evidence"], {
                 "schema": 2, "workstream": WS, "unit": "u1", "assessment_card_id": assess_id, "choice": "complete_fix",
                 "retries_used": 1, "max_retries": 1, "assessment_run_id": run_id, "trigger": "retry_limit",
-                "governing": [], "result_sha256": ra.result_digest(_full_fix(assess_id), _cards()[assess_id]["body"])})
+                "effect": "one_build", "why_source": "owner", "governing": opened,
+                "approval_sha256": ra.approval_digest(row),
+                "result_sha256": ra.result_digest(_full_fix(assess_id), _cards()[assess_id]["body"])})
             self.assertEqual((row["actor"], row["why"]), ("cli", "owner says"))
             self.assertIn("decided once", self._decide(assess_id, "verification_problem", "--confirm")[1])
             fixed = _spawn(tools)
@@ -913,6 +929,7 @@ class TestQuickOwnerDirection(unittest.TestCase):
             at_limit()
             assess_id = _spawn(tools)["retry_limit"]["assessment_task_id"]
             _complete(assess_id, {"outcome": "different_approach", "why": "w", "recommendation": "r"})
+            original_contract(assess_id)
             trail.log_decision("retry_limit_decision", workstream=WS, repo_slug="acme-svc", phase="build",
                                card_id=assess_id, why="", result="recorded",
                                evidence={"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": assess_id,
@@ -1069,6 +1086,7 @@ class TestDecisionBindsItsAssessment(unittest.TestCase):
         from factonio.trail import log_decision_once
 
         assess_id = self._assessed("u1")
+        original_contract(assess_id)
         evidence = {"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": assess_id,
                     "choice": "complete_fix"}
         for slug, ev in (("other-unrelated", {}), ("acme-svc", {"workstream": "acme-svc-other"}),
@@ -1328,7 +1346,10 @@ class TestAmendmentCore(unittest.TestCase):
     def test_a_done_amendment_counts_only_for_its_decision_reason_and_unit(self):
         gov = {"id": D1, "choice": "different_approach"}
         done = amendment_card(D1, "approach", status="done")
-        self.assertTrue(ra.amendment_done([done], gov, WS, "u1"))
+        self.assertTrue(ra.amendment_done([done], gov, WS, "u1", {}))
+        archived = [{**done, "status": "archived"}]  # archiving a completed amendment keeps what it unlocked
+        self.assertTrue(ra.amendment_done(archived, gov, WS, "u1", {"t_am": [run()]}))
+        self.assertFalse(ra.amendment_done(archived, gov, WS, "u1", {"t_am": [{**run(), "outcome": "reclaimed"}]}))
         self.assertEqual([c["id"] for c in ra.bound_amendments([done], gov, WS, "u1")], ["t_am"])
         for name, tasks, decision, unit in (
                 ("not done", [amendment_card(D1, "approach")], gov, "u1"), ("other unit", [done], gov, "u2"),
@@ -1337,9 +1358,9 @@ class TestAmendmentCore(unittest.TestCase):
                 ("other decision", [amendment_card(D2, "approach", status="done")], gov, "u1"),
                 ("other workstream", [amendment_card(D1, "approach", status="done", workstream="w2")], gov, "u1")):
             with self.subTest(name=name):
-                self.assertFalse(ra.amendment_done(tasks, decision, WS, unit))
+                self.assertFalse(ra.amendment_done(tasks, decision, WS, unit, {}))
         self.assertTrue(ra.amendment_done([amendment_card(D2, "spec_conflict", status="done")],
-                                          {"id": D2, "choice": "spec_conflict"}, WS, "u1"))
+                                          {"id": D2, "choice": "spec_conflict"}, WS, "u1", {}))
         self.assertEqual(ra.amendment_idempotency_key(WS, "u1", None), None)
         self.assertEqual(ra.amendment_idempotency_key(WS, None, None, "k"), f"spawn-amendment:{WS}:-:scenario_fix:k")
         self.assertEqual(ra.amendment_idempotency_key(WS, "u1", D1, "k"), f"spawn-amendment:{WS}:u1:{D1}")
@@ -1466,9 +1487,11 @@ def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Op
     if trigger is not None:
         stamp = ra.TRIGGER_STAMP + "\n" if trigger == ra.REPEATED_DEFECT else ""
         body = (f"## Factonio Retry Assessment Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `{WS}`\n- Unit: `u1`\n"
-                f"{stamp}\n## Findings Ledger\n\n{fl.GROUP_OPEN_CODE}\n- `t_v1#1` (lane `code`)\n")
-        meta = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_v1#1")],
-                **DIAGNOSIS, **result}
+                f"{stamp}\n## Findings Ledger\n\n### {fl.GROUP_OPEN_CODE}\n- `t_v1#1` (lane `code`)\n")
+        good = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_v1#1")], **DIAGNOSIS}
+        meta = {**good, **result}  # an early answer pins the ``good`` result; an ordinary one keeps the original contract
+        decisions = [sealed(d, body, good) if trigger == ra.REPEATED_DEFECT and d["evidence"]["schema"] == 1
+                     and d["evidence"]["assessment_card_id"] == "t_as" else d for d in decisions]
         tasks = [*tasks, {"id": "t_as", "status": "done", "title": "[assess] u1", "skills": json.dumps([ra.ASSESS_SKILL]),
                           "body": body, "created_at": 300}]
         runs = {**runs, "t_as": [{**run(**meta), "id": 30}]}
@@ -1922,8 +1945,8 @@ def _earlier_episode_decision(aid: str) -> str:
     from factonio import trail
 
     old = {**card("t_as0", "build", 50), "title": "[assess] Retry limit: u1",
-           "skills": json.dumps([ra.ASSESS_SKILL]), "body": _cards()[aid]["body"]}
-    _seed([old], {"t_as0": [run(**_full_fix(aid), **DIAGNOSIS)]})  # a valid result of its own repeat contract
+           "skills": json.dumps([ra.ASSESS_SKILL]), "body": _cards()[aid]["body"].replace(ra.TRIGGER_STAMP + "\n", "")}
+    _seed([old], {"t_as0": [run(**_full_fix(aid), **DIAGNOSIS)]})  # an ordinary limit's, from before pins
     row = trail.log_decision(ra.RETRY_LIMIT_DECISION, workstream=WS, repo_slug="acme-svc", phase="build",
                              card_id="t_as0", actor="human", why="earlier", result="recorded",
                              evidence={"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": "t_as0",

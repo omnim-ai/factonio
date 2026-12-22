@@ -158,11 +158,6 @@ def stamped_run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, 
 # --- Round targets: the completed run of a round and the one Change and revision it pinned ---------------------
 
 
-def is_done(card: Mapping[str, Any]) -> bool:
-    """Is the Card ``done`` (``cancelled``, ``archived`` or unfinished is not)?"""
-    return str(card.get("status") or "").strip().lower() == "done"
-
-
 def completed_round(build: Mapping[str, Any], runs: Any) -> bool:
     """Did the Build Card complete its round: ``done``, or ``archived`` after its newest run ``completed`` (archiving
     keeps that history)? A ``cancelled``, unfinished, or mid-run archived Build did not."""

@@ -3,12 +3,13 @@ advisory-only and repeated-defect reads of the Retry-limit guard."""
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
@@ -34,7 +35,8 @@ from ..verification.findings_ledger import (
     render_findings_ledger, unfinished_verify_cards, unit_builds,
 )
 from ..verification.recurrence import (
-    INCONSISTENT_EPISODE, PENDING_EPISODE, UNAVAILABLE_EPISODE, RetryAuthority, RetrySnapshot, retry_authority,
+    INCONSISTENT_EPISODE, PENDING_EPISODE, SPAWN_BUILD, UNAVAILABLE_EPISODE, RetryAuthority, RetrySnapshot, decides_for,
+    retry_authority,
 )
 from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, SPAWN_ASSESSMENT, AmendmentStamps,
@@ -214,7 +216,7 @@ def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit
 
 def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
                           runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
-                          repository: str) -> str:
+                          repository: str, budget: Optional[str] = None) -> str:
     """The generated ``## Findings Ledger`` of a Retry Build Card, read-only; ``""`` for the Unit's first Build.
 
     A Retry is any Build after an earlier Build Card of the Unit (archived or not), whatever Retry budget that Card's runs
@@ -231,7 +233,7 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
         )
     ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_scenario_names(workstream))
-    return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries,
+    return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries, budget=budget,
                                   snapshot=ledger_snapshot(board, repository, workstream, unit))
 
 
@@ -332,11 +334,29 @@ def retry_decision_rows(workstream: str) -> list[dict[str, Any]]:
         raise ValueError("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
 
 
+def decided_scope(repo_spec: Any, workstream: Any, unit: Optional[str]) -> Callable[[Any], bool]:
+    """Which Trail rows on an assessment Card answer it for this Repository, Workstream and Unit (`decides_for`)."""
+    slug = (facade().get_repo(repo_spec) or {}).get("slug")
+    return functools.partial(decides_for, repo_slug=slug, workstream=workstream, unit=unit)
+
+
+def require_open_episode(auth: RetryAuthority, unit: Optional[str], card_id: str, key: str) -> None:
+    """Refuse a decision on ``card_id`` (its idempotency ``key``) unless it can answer the Unit now:
+    `RetryStoreUnavailable` while the episode or its governing proof cannot be read; ``ValueError`` when it assesses
+    an older Build. A Card from before keys names no Build."""
+    refuse_unavailable(unit, auth)
+    if key and (auth.current is None or str(auth.current["id"]) != card_id):
+        raise ValueError(f"{card_id} is not the assessment Card of the newest Build of {unit_label(unit)}; an earlier "
+                         "episode's answer allows no later Build")
+    if auth.problem:
+        raise unavailable_proof(unit, auth.problem)
+
+
 def spawn_records(workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's assessment spawn records (`retry_assessment.SPAWN_ASSESSMENT`) in Decision Trail order;
+    """The Workstream's assessment and Build creation records (`SPAWN_ASSESSMENT`, `SPAWN_BUILD`) in Trail order;
     `RetryStoreUnavailable` when trail.db cannot be read: an unread record is never a proven absence."""
     try:
-        return query_decisions_in_append_order((SPAWN_ASSESSMENT,), workstream=workstream)
+        return query_decisions_in_append_order((SPAWN_ASSESSMENT, SPAWN_BUILD), workstream=workstream)
     except (sqlite3.Error, OSError, ValueError):
         raise RetryStoreUnavailable("trail.db is unreadable, so whether an assessment still awaits the owner is "
                                     "unknown. No Build Card or assessment Card was created.") from None

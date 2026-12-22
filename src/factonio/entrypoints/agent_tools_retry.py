@@ -5,6 +5,7 @@ directives."""
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
@@ -56,11 +57,13 @@ def decision_key(args: Any) -> Optional[tuple[Any, ...]]:
     return (RECORD_RETRY_DECISION, str(entry["slug"]), values[0], values[1], args.get("unit"), *values[2:])
 
 
-def _approval_message(key: tuple[Any, ...], effect: str) -> str:
+def _approval_message(key: tuple[Any, ...], row: Mapping[str, Any]) -> str:
     _, slug, workstream, card_id, unit, choice, why = key
-    directs = " This why is the binding direction of the next Build; no amendment." if effect == "directed_build" else ""
+    directs = " This why is the binding direction of the next Build; no amendment." \
+        if row["effect"] == "directed_build" else ""
     return (f"Record the owner's Retry-limit decision {choice} for {unit or 'the implicit Unit'} of Workstream "
-            f"{workstream} in {slug} on assessment Card {card_id}, why: {why!r}.{directs}")
+            f"{workstream} in {slug} on assessment Card {card_id} (its completed run "
+            f"{row['evidence']['assessment_run_id']}), why: {why!r}.{directs}")
 
 
 def _block_reason(is_worker: bool, decision: str) -> str:
@@ -71,21 +74,22 @@ def _block_reason(is_worker: bool, decision: str) -> str:
     return "needs a registered repo and non-blank workstream, assessment_card_id, choice and why (unit a string)"
 
 
-def _validated(args: Mapping[str, Any]) -> tuple[Optional[str], str]:
-    """``(refusal, effect)``: the recorder's refusal (``None``: it would record) and the choice's effect."""
-    try:
-        row = validate_retry_decision(args["repo"], args["workstream"], args.get("unit"), args["assessment_card_id"],
-                                      args["choice"], args["why"])
-    except ValueError as exc:
-        return str(exc), ""
-    return None, str(row["effect"])
+def _validated(args: Mapping[str, Any]) -> dict[str, Any]:
+    """The row the recorder would write now (`validate_retry_decision`; ``ValueError``: its refusal)."""
+    return validate_retry_decision(args["repo"], args["workstream"], args.get("unit"), args["assessment_card_id"],
+                                   args["choice"], args["why"])
+
+
+def _approval_key(key: tuple[Any, ...], row: Mapping[str, Any]) -> tuple[Any, ...]:
+    """What one approval binds: the call's arguments and the exact run, result and terms ``row`` they resolved to."""
+    return (*key, json.dumps(row, sort_keys=True))
 
 
 def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool, interactive_human: bool,
                         register: Callable[[str, tuple[Any, ...]], None]) -> dict[str, Any]:
     """``pre_tool_call`` directive: ``block`` in workers, whenever no human can approve and for a decision that does
     not bind to its assessment Card (`validate_retry_decision`), else ``approve`` with a non-authorizing pending
-    escalation (``register``) for exactly these arguments (the tool always asks)."""
+    escalation (``register``) for exactly these arguments and the result they name now (the tool always asks)."""
     is_worker = is_worker_profile(ctx)
     decision = decide_policy_gate(is_worker=is_worker, policy="ask", approvals_off=approvals_off, yolo=yolo,
                                   interactive_human=interactive_human)
@@ -93,11 +97,11 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
     if decision != "approve" or key is None:
         return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} {_block_reason(is_worker, decision)}. "
                                               f"The owner uses {OWNER_SURFACES}."}
-    refusal, effect = _validated(args)
-    if refusal is not None:
-        return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} refused, nothing was recorded: "
-                                              f"{refusal}."}
-    return approve_directive(key, _approval_message(key, effect), register)
+    try:
+        row = _validated(args)
+    except ValueError as exc:
+        return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} refused, nothing was recorded: {exc}."}
+    return approve_directive(_approval_key(key, row), _approval_message(key, row), register)
 
 
 def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any, ...]], bool]) -> dict[str, Any]:
@@ -106,11 +110,13 @@ def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any,
         raise PermissionError(f"{RECORD_RETRY_DECISION} is owner-only and refused in workers; the owner uses "
                               f"{OWNER_SURFACES}.")
     key = decision_key(args)
-    if key is None or not consume(key):
+    row = _validated(args) if key is not None else None
+    if key is None or row is None or not consume(_approval_key(key, row)):
         raise PermissionError(f"{RECORD_RETRY_DECISION} refused: no human approval was granted for exactly these "
-                              "arguments (approvals are one-shot and expire); nothing was recorded.")
+                              "arguments and the assessment result they name now (approvals are one-shot and expire); "
+                              "nothing was recorded.")
     return record_retry_decision(args["repo"], args["workstream"], args.get("unit"), args["assessment_card_id"],
-                                 args["choice"], args["why"], actor="human")
+                                 args["choice"], args["why"], actor="human", approved=row)
 
 
 def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:

@@ -26,8 +26,8 @@ from ..verification.recurrence import (
     INCONSISTENT_EPISODE, PENDING_EPISODE, UNAVAILABLE_EPISODE, RetryAuthority, RetrySnapshot, retry_authority,
 )
 from ..verification.retry_assessment import (
-    OUTCOMES, amendment_done, assessment_awaiting, assessment_metadata, assessment_result_failures, bound_amendments,
-    can_assess, decision_effect, newest_assessment, newest_run_id, own_records, owner_reason_required,
+    OUTCOMES, amendment_done, assessment_awaiting, assessment_result_failures, bound_amendments, can_assess,
+    completed_result, decision_effect, decision_mode, newest_assessment, newest_run_id, own_records, owner_reason_required,
     parse_amendment_stamp, parse_retry_decision_stamp, requires_diagnosis, stop_counts,
 )
 from . import actions
@@ -170,11 +170,12 @@ class _Result(NamedTuple):
     failures: dict[str, list[str]]  # choice -> `retry_choice_failures`
 
 
-def _result(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> _Result:
+def _result(ctx: _Ctx, card: Card, builds: Sequence[Card], decision: Optional[Mapping[str, Any]]) -> _Result:
     """The assessment Card's `RetryAssessmentV2`: outcome, why, recommendation and inventory only from a valid
     result, a repeated-defect one with its diagnosis (`assessment_result_failures`), the inventory only when
-    complete."""
-    meta, body = assessment_metadata(ctx.inp.runs.get(str(card["id"]))), card.get("body")
+    complete. Under a recorded ``decision`` the result it approved, never a later completion's."""
+    meta = decision["result"] if decision is not None else completed_result(ctx.inp.runs.get(str(card["id"])))
+    mode, body = decision_mode(ctx.inp.mode, decision), card.get("body")
     usable = not assessment_result_failures(meta, body)
     failures = {c: assessment_result_failures(meta, body, c) for c in OUTCOMES}
     full = list(meta["inventory"]) if not failures["complete_fix"] else []
@@ -183,7 +184,7 @@ def _result(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> _Result:
     rec, rec_cut = _text(meta.get("recommendation"), TEXT_MAX, ctx.roots) if usable else (None, False)
     outcome = meta["outcome"] if usable else None
     served = {"card": _card(ctx, card), "after_round": _after_round(ctx, card, builds), "outcome": outcome,
-              "outcome_label": outcome_name(outcome, ctx.inp.mode) if outcome else None, "why": why, "recommendation": rec,
+              "outcome_label": outcome_name(outcome, mode) if outcome else None, "why": why, "recommendation": rec,
               "inventory": inventory, "text_truncated": cut or why_cut or rec_cut}
     return _Result(served, usable, outcome, len(full), rec, failures)
 
@@ -291,7 +292,7 @@ def _decision(ctx: _Ctx, decision: Mapping[str, Any]) -> dict[str, Any]:
     row = next((r for r in ctx.inp.decisions or () if r.get("id") == decision["id"]), {})
     why, _ = _text(decision.get("why"), OWNER_WHY_MAX, ctx.roots)
     return {"id": str(decision["id"]), "choice": decision["choice"],
-            "choice_label": outcome_name(decision["choice"], ctx.inp.mode),
+            "choice_label": outcome_name(decision["choice"], decision_mode(ctx.inp.mode, decision)),
             "why": why or "", "decided_ms": epoch_ms(row.get("ts"))}
 
 
@@ -358,12 +359,12 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     else:
         decision = None
     amendment = _amendment(ctx, decision, unit)
-    result = _result(ctx, card, builds) if card is not None else None
+    result = _result(ctx, card, builds, decision) if card is not None else None
     used, limit = auth.used, auth.limit
     status, label, sentence = _words(state, card=card, result=result, decision=decision,
                                      used=auth.lifetime, limit=ctx.inp.max_retries,
-                                     amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit),
-                                     mode=ctx.inp.mode, directed=directed)
+                                     amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit, ctx.inp.runs),
+                                     mode=decision_mode(ctx.inp.mode, decision), directed=directed)
     if auth.problem and card is not None:  # held, but nothing can be decided: the served choices say so too
         status, label, sentence = "warn", UNAVAILABLE_LABEL, UNAVAILABLE_SENTENCE
     detail = {"state": state, "status": status, "label": label, "sentence": sentence, "featured": state in FEATURED,
