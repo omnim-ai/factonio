@@ -1194,6 +1194,23 @@ class TestRoundsOfOneRun(Refusing):
             marks = [[job.get("reused_from") for job in a["jobs"]] for a in found["attempts"] if a["side"] == "proposed"]
             self.assertEqual([sum(mark is not None for mark in row_) for row_ in marks], [len(listed.get(i, ())) for i in range(3)])
 
+    def test_work_its_own_round_does_not_list_is_still_charged_there(self) -> None:
+        """Only round 2 lists these jobs, which state that round 1 ran them."""
+        rounds = ({"tests": (100, 0, 6000, self.OK), "lint": (101, 0, 6000, self.BAD)}, {"lint": (201, 6000, 12000, self.OK)})
+
+        def move(doc: Doc) -> None:
+            first, second = doc["proposed"]["attempts"]
+            second["jobs"].append(first["jobs"].pop(0))
+
+        def extra(doc: Doc) -> None:
+            second = doc["proposed"]["attempts"][1]["jobs"]
+            second.append({**second[0], "id": 77, "name": "setup", "run_attempt": 1, "start_ms": 0, "end_ms": 1000})
+        for late, spent, label in ((move, [12000, 6000], "unit-tests"), (extra, [13000, 6000], "job#2")):
+            found = report(change=both(run_of(*rounds), late))
+            self.assertEqual((found["protection"], self.shares(found), metrics(found, "delivery")[1]), ("intact", spent, sum(spent)))
+            self.assertIn((label, 1), {(c["contributor"], c["attempt"]) for c in found["contributors"]
+                                       if (c["view"], c["side"]) == ("delivery", "proposed")})
+
     def test_recurring_measures_the_work_protection_rests_on(self) -> None:
         for quick, other in (("tests", "lint"), ("lint", "tests")):
             rounds = ({quick: (100, 0, 100, self.OK), other: (101, 0, 6000, self.BAD)},

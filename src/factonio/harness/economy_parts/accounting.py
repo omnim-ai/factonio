@@ -116,13 +116,13 @@ def _work(rows: Sequence[Listing], owners: Mapping[str, Attempt], names: Names) 
     lead, job = ranked[0]
     peers = [j for a, j in ranked if (a.credited if lead.credited else a is lead)]
     owner = owners.get(job.ran_by, lead)
-    shown = next((j for a, j in rows if a is owner), job)
+    teller, shown = next(((a, j) for a, j in rows if a is owner), (lead, job))  # the round that ran it may not list it
     spans = {j.span for j in peers if j.span is not None}
     sound = len(spans) == 1 and all(j.allocated and not j.bad_time for j in peers)
     parents = {j.parent for j in peers if j.parent is not None}
     free = all(j.span is None and not j.bad_time and j.status in _FREE for j in peers)
     session = canonical(["session", owner.order]) if owner.runner is not None and job.ran_by else None
-    return Work(job.execution, owner, job, job.place, job.number, job_label(owner, shown, names), next((j.runner for j in peers if j.runner), None),
+    return Work(job.execution, owner, job, job.place, job.number, job_label(teller, shown, names), next((j.runner for j in peers if j.runner), None),
                 next(iter(spans)) if sound else None, frozenset(s for j in peers if j.span is not None for s in j.scopes),
                 next(iter(sorted(parents)), None), session, free)
 
