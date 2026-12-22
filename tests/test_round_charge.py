@@ -203,6 +203,8 @@ class TestBinding(unittest.TestCase):
             with self.subTest(rows=rows, parents=parents):
                 self.trail = rows
                 self.assertEqual(self._charged([a, b, {**late, "parents": parents}, c], runs), charged)
+        self.trail, (x, w, y) = {}, ({**c, "created_at": 1} for c in (a, late, b))
+        self.assertEqual((self._charged([x, w, y], runs), self._charged([x, y, w], runs)), (["b"], []))  # read order
         self.trail = {"spawn_verify": [row]}
         other = {**late, "body": "- Unit: `w`\n"}
         self.assertEqual(self._charged([a, other, b], runs), [])  # the check's own stamp wins

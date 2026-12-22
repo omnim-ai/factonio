@@ -725,10 +725,11 @@ class _Unit:
         self.owners: dict[str, set[str]] = {}  # check -> the Builds its ``spawn_verify`` rows name
         self.rows: list[tuple[dict[str, Any], set[Optional[str]]]] = []  # Trail evidence outside the board's Cards
 
-    def charges(self, runs: Mapping[Any, Any]) -> tuple[Optional[list[str]], bool]:
-        """``(charged Build ids or None when unknown, is the newest Build rejected)``."""
-        checks = [{**self.checks[i], "parents": self.checks[i].get("parents") or ()} for i in self.governing]
-        ordered = board_order([*self.builds.values(), *checks])
+    def charges(self, runs: Mapping[Any, Any], position: Mapping[str, int]) -> tuple[Optional[list[str]], bool]:
+        """``(charged Build ids or None when unknown, is the newest Build rejected)``. ``position``: every Card's place in
+        the board read, the same-second tie-break of `rounds.board_order`."""
+        members = {**self.builds, **{i: self.checks[i] for i in self.governing}}
+        ordered = board_order([members[i] for i in sorted(members, key=position.__getitem__)])
         builds = [c for c in ordered if str(c["id"]) in self.builds]
         round_of = {str(b["id"]): i for i, b in enumerate(builds)}
         marks: list[set[Optional[str]]] = [set() for _ in builds]
@@ -736,7 +737,7 @@ class _Unit:
             cid = str(check["id"])
             if cid in round_of:
                 continue
-            if not round_of.keys() & {str(p) for p in check["parents"]}:
+            if not round_of.keys() & {str(p) for p in check.get("parents") or ()}:
                 check["parents"] = self.owners.get(cid, ())
             self._mark(marks, round_owner(check, round_of, builds), _check_marks(check, runs.get(check["id"]), self.governing[cid]))
         for row, found in self.rows:
@@ -848,11 +849,13 @@ def summarize_unit_retries(
                 unit.governing[cid] = lane.partition(":")[2] or None
     units = {key: unit for key, unit in units.items() if unit.builds}
     rows = verify_rows_from_trail({ws for ws, _ in units}) if verify_rows is None else verify_rows
-    unknown = _bind_rows(units, rows, {str(t.get("id")): t for t in mappings(tasks)}, runs)
+    board = {str(t.get("id")): t for t in mappings(tasks)}
+    unknown = _bind_rows(units, rows, board, runs)
+    position = {cid: i for i, cid in enumerate(board)}
     single_workstream = len({workstream for workstream, _ in units}) <= 1
     by_unit: dict[Any, dict[str, Any]] = {}
     for (workstream, slug), unit in units.items():
-        charged, rejected = (None, False) if (workstream, slug) in unknown else unit.charges(runs)
+        charged, rejected = (None, False) if (workstream, slug) in unknown else unit.charges(runs, position)
         by_unit[slug if single_workstream else (workstream, slug)] = _retry_entry(
             workstream, slug, [b["id"] for b in unit.builds.values()], runs, limit, charged, next_charged=rejected)
     retries = [e["retries"] for e in by_unit.values()]
