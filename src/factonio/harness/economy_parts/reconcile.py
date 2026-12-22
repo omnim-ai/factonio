@@ -13,16 +13,17 @@ import dataclasses
 from typing import Any, Callable, Hashable, Iterable, Mapping, NamedTuple, Optional, Sequence, TypeVar
 
 from .evidence import (
-    BRANCH_OWED, BRANCHED, NUMBERED, OTHER_CHANGE, UNPLACED, Attempt, OwnTime, Source, attempt_order, headless,
+    BRANCH_OWED, BRANCHED, NUMBERED, OTHER_CHANGE, UNPLACED, Attempt, OwnTime, Source, attempt_order, expected, headless,
     listed_jobs, merged_result, read_attempt, refers_back,
 )
 from .records import (
-    DISPUTED, INVALID, SCOPES, UNKNOWN, Fault, Identity, Instant, Job, canonical, one, ordered, usable,
+    DISPUTED, INVALID, UNKNOWN, Fault, Identity, Instant, Job, canonical, one, ordered, usable,
 )
 
 T = TypeVar("T")
 K = TypeVar("K", bound=Hashable)
 Links = frozenset[tuple[str, str]]
+Slot = tuple[Optional[str], ...]  # a job id, else job, shard and target
 
 
 class Sighting(NamedTuple):
@@ -336,11 +337,11 @@ def _in_workflow(job: Job, ran: Attempt, own: bool) -> Job:
 def _slots(at: int, listed: Round) -> list[list[Sighting]]:
     """The jobs one round lists, each with every record of it: by id, else by identity."""
     _, records = listed
-    slots: dict[str, list[Sighting]] = {}
+    slots: dict[Slot, list[Sighting]] = {}
     for index, record in enumerate(records):
         donor = record.donor or not any(other.donor for other in records if other.claimed == record.claimed)
         for job in record.jobs:
-            key = canonical(["id", job.uid] if job.uid is not None else job.identity[1:])
+            key = (job.uid,) if job.uid is not None else job.identity[1:]
             slots.setdefault(key, []).append(Sighting(at, index, donor and not headless(job) and not job.stray, job))
     for key in [key for key, rows in slots.items() if rows[0].job.uid is None]:
         _place_unnamed(slots, key)
@@ -348,7 +349,7 @@ def _slots(at: int, listed: Round) -> list[list[Sighting]]:
     return ranked if len(ranked) < 2 else sorted(ranked, key=lambda rows: _job_order(rows[0].job))
 
 
-def _place_unnamed(slots: dict[str, list[Sighting]], key: str) -> None:
+def _place_unnamed(slots: dict[Slot, list[Sighting]], key: Slot) -> None:
     """Join the records without a job id to the one job of that identity other records name. When it is not clear which
     job they mean, or whether they are one more, the time they state is no known allocation."""
     rows = slots[key]
@@ -568,7 +569,8 @@ def read_side(records: Sequence[Mapping[str, Any]], side: Mapping[str, Any], sub
     """The attempts of one side. Only when all of them are indexed is it known which listed jobs are references to work of
     an earlier round, or cannot be placed in the one that lists them: these bind nothing there, so it is read without them."""
     known = [frozenset(at for at, job in enumerate(listed_jobs(raw)) if refers_back(raw, job)) for raw in records]
-    read = [read_attempt(raw, side, subject, index, known[index]) for index, raw in enumerate(records)]
+    wanted = expected(side)
+    read = [read_attempt(raw, wanted, subject, index, known[index]) for index, raw in enumerate(records)]
     ledger = coalesce(read)
     found: dict[int, set[int]] = {}
     for execution in ledger.executions:
@@ -578,7 +580,7 @@ def read_side(records: Sequence[Mapping[str, Any]], side: Mapping[str, Any], sub
     late = {index: known[index] | positions for index, positions in found.items() if not positions <= known[index]}
     if not late:  # every reference says so itself
         return ledger
-    return coalesce(read_attempt(records[index], side, subject, index, late[index]) if index in late else attempt
+    return coalesce(read_attempt(records[index], wanted, subject, index, late[index]) if index in late else attempt
                     for index, attempt in enumerate(read))
 
 
@@ -669,7 +671,7 @@ def _reconciled(attempts: Sequence[Attempt]) -> tuple[Attempt, ...]:
     runs = _by_run((a for a in settled if not a.foreign), lambda run: run[0])
     sound = [a for a in settled if "mixed_executions" not in a.reasons and not a.foreign]
     reused, conflicts = _reused(sound), {run: _run_conflicts(peers) for run, peers in runs.items()}
-    swapped = {scope for scope in SCOPES if disordered(a for a in sound if a.scope == scope and not a.history)}
+    swapped = {scope for scope in {a.scope for a in sound} if scope is not None and disordered(a for a in sound if a.scope == scope and not a.history)}
     out = []
     for a in settled:
         run = a.source.run[0] if a.source.run is not None else ""

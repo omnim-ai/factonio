@@ -73,7 +73,7 @@ def job_label(attempt: Attempt, job: Job, names: Names) -> str:
     """The public obligation(s) a job answers, else its opaque position: raw job names never reach a report."""
     scopes = {attempt.scope} if attempt.scope in job.scopes else job.scopes
     event = event_of(attempt, job)
-    known = {ob.label for scope in scopes for name in job.names for ob in names.get(canonical([scope, name[1:]]), ())
+    known = {ob.label for scope in scopes for name in job.names for ob in names.get((scope, name[1:]), ())
              if matches(ob.identity, name) and (not event or ob.trigger in (None, event))}
     return "+".join(sorted(known)) or f"job#{sorted((*attempt.jobs, *attempt.asides), key=lambda known: known.reused).index(job) + 1}"
 
@@ -211,13 +211,13 @@ def bill(allocation: Allocation, chosen: frozenset[str]) -> Bill:
     for work, span in paying:
         clocks.setdefault(work.runner, set()).add(span.utc)
     split = {runner for runner, found in clocks.items() if runner is not None and len(found) > 1}
-    until: dict[str, float] = {}
+    until: dict[tuple[str, str], float] = {}
     slices = []
     for work, span in sorted(paying, key=lambda row: (row[1], row[0].label, attempt_order(row[0].owner), row[0].key)):
         if work.runner in split:
             unknown.append(work)
             continue
-        key = canonical(["runner", work.runner] if work.runner is not None else ["work", work.key])
+        key = ("runner", work.runner) if work.runner is not None else ("work", work.key)
         added, until[key] = _uncovered(span.start, span.end, until.get(key, 0))
         slices.append((work, added))
     return Bill(tuple(slices), tuple(unknown))

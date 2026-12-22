@@ -232,6 +232,8 @@ def _by_cases(raw: Any) -> Any:
 
 def _changes(prior: Mapping[str, Any], head: Mapping[str, Any], known: Sequence[Obligation]) -> list[dict[str, Any]]:
     """Every difference between the prior inventory and the one the head declares."""
+    if head is prior:  # it declares none
+        return []
     after = {ob.raw_id: ob for ob in read_obligations(head, {})}
     rows = []
     for ob in known:
@@ -248,8 +250,9 @@ def _branches(subject: Mapping[str, str], document: Mapping[str, Any]) -> Privat
     named: list[Optional[str]] = [subject.get("branch")]
     level: list[Any] = [document]
     while level:
-        named += [text_or_none(node.get(key)) for node in level if isinstance(node, (dict, Mapping)) for key in _CHANGE_KEYS]
-        level = [item for item in nested(level) if isinstance(item, (dict, list, Mapping))]
+        level = [node for node in level if isinstance(node, (dict, list, Mapping))]
+        named += [text_or_none(node[key]) for node in level if not isinstance(node, list) for key in _CHANGE_KEYS if key in node]
+        level = nested(level)
     return Private(name for name in named if name is not None and not is_placeholder(name) and not _NUMBER_RE.fullmatch(name))
 
 

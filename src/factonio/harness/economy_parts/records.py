@@ -227,7 +227,9 @@ def instant(raw: Mapping[str, Any], ms_key: str, iso_key: str) -> Instant:
 def stated_points(raw: Mapping[str, Any], ms_key: str, iso_key: str) -> frozenset[Instant]:
     """Every usable time stated under either key. When both are, no instant is known, yet each still limits what is on
     its own timeline: they are marked ``bad``, as one of them is no sign of work on another timeline."""
-    given = points(instant({ms_key: raw.get(ms_key)}, ms_key, iso_key), instant({iso_key: raw.get(iso_key)}, ms_key, iso_key))
+    if raw.get(ms_key) is None or raw.get(iso_key) is None:
+        return points(instant(raw, ms_key, iso_key))
+    given = points(instant({ms_key: raw[ms_key]}, ms_key, iso_key), instant({iso_key: raw[iso_key]}, ms_key, iso_key))
     return frozenset(point._replace(bad=True) for point in given) if len(given) > 1 else given
 
 
@@ -596,14 +598,14 @@ def _alike(one_part: Optional[str], other: Optional[str]) -> bool:
     return one_part is None or other is None or one_part == other
 
 
-Names = Mapping[str, Sequence[Obligation]]  # the readable obligations of each (scope, job, shard, target)
+Names = Mapping[tuple[Optional[str], Identity], Sequence[Obligation]]  # the readable obligations of each (scope, job, shard, target)
 
 
 def group_obligations_by_job(obligations: Iterable[Obligation]) -> Names:
     """``obligations`` by the scope, job, shard and target they name."""
-    found: dict[str, list[Obligation]] = {}
+    found: dict[tuple[Optional[str], Identity], list[Obligation]] = {}
     for ob in obligations:
-        found.setdefault(canonical([ob.scope, ob.identity[1:]]), []).append(ob)
+        found.setdefault((ob.scope, ob.identity[1:]), []).append(ob)
     return found
 
 
@@ -617,7 +619,7 @@ def _related(obligations: Iterable[Obligation]) -> list[Obligation]:
     groups = label_names(rows)
 
     def mark(ob: Obligation) -> Obligation:
-        peers = [other for other in groups.get(canonical([ob.scope, ob.identity[1:]]), ()) if _alike(ob.identity[0], other.identity[0])]
+        peers = [other for other in groups.get((ob.scope, ob.identity[1:]), ()) if _alike(ob.identity[0], other.identity[0])]
         return dataclasses.replace(
             ob, contested=ob.problem is None and any(not _alike(ob.trigger, other.trigger) for other in peers),
             restaged=ob.change is not None and any(other.origin == ob.origin and other.change is None and other.stage != ob.stage

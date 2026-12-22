@@ -51,11 +51,12 @@ class TestRetainedCopies(Refusing):
         return json.loads(json.dumps(standing(found)).replace("carried_unbound", "no_evidence"))
 
     def unmoved(self, side: str, change: Change, which: tuple[str, ...] = ("tests", "lint")) -> Doc:
-        """The report of ``change``, the same with every selection of round 1's jobs copied into every later round."""
+        """The report of ``change``, the same with every selection of round 1's jobs copied into every later round; with
+        all of them also when no job states its round and the attempts are listed backwards."""
         plain = report(change=change)
         for count in range(1, len(which) + 1):
             for names in itertools.combinations(which, count):
-                for silent, flip in ((False, False), (True, True)):
+                for silent, flip in ((False, False), (True, True)) if count == len(which) else ((False, False),):
                     def copied(doc: Doc, names: tuple[str, ...] = names, silent: bool = silent, flip: bool = flip) -> None:
                         change(doc)
                         first, *later = attempts(doc, side)

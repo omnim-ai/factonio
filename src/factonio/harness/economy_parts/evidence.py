@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Mapping
-from typing import Any, Iterable, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Iterable, NamedTuple, Optional, Sequence
 
 from ...foundation.validators import full_sha_or_none
 from .records import (
@@ -66,6 +66,20 @@ def read_dimension_claim(raw: Mapping[str, Any], name: str, scope: Optional[str]
 def dimension(raw: Mapping[str, Any], name: str, scope: Optional[str]) -> Optional[str]:
     """One binding value of a side; ``None`` when absent, malformed or a placeholder."""
     return usable(read_dimension_claim(raw, name, scope))
+
+
+Expected = Callable[[str, Optional[str]], Optional[str]]  # the binding value of the side for a dimension and scope
+
+
+def expected(side: Mapping[str, Any]) -> Expected:
+    """The `dimension` values of ``side``, each read once: every record of it is compared with them."""
+    known: dict[tuple[str, Optional[str]], Optional[str]] = {}
+
+    def value(name: str, scope: Optional[str]) -> Optional[str]:
+        if (name, scope) not in known:
+            known[name, scope] = dimension(side, name, scope)
+        return known[name, scope]
+    return value
 
 
 def dimension_difference(left: Optional[str], right: Optional[str], missing: str, mismatch: str) -> Optional[str]:
@@ -247,7 +261,7 @@ class _Binding(NamedTuple):
     elsewhere: bool  # it all ran in another context than the side's
 
 
-def _bind(raw: Mapping[str, Any], side: Mapping[str, Any], scope: Optional[str]) -> _Binding:
+def _bind(raw: Mapping[str, Any], side: Expected, scope: Optional[str]) -> _Binding:
     """The attempt's recorded context against the side's. Every record of it must agree; the side's own value stands
     in only where the attempt says ``context: "side"`` and no record says otherwise. A job made for another scope can
     contradict the context, but it supplies none; its runner is its own affair."""
@@ -256,7 +270,7 @@ def _bind(raw: Mapping[str, Any], side: Mapping[str, Any], scope: Optional[str])
     for name in DIMENSIONS:
         outer, inner = _claims_on(whole, name, scope), _claims_on(jobs, name, scope)
         stated, others = [*outer, *inner], [] if name == "runner_profile" else _claims_on(asides, name, scope)
-        wanted = dimension(side, name, scope)
+        wanted = side(name, scope)
         value, clash = one(v for v in stated if v != UNKNOWN)
         clash = clash or value is not None and one(v for v in (*stated, *others) if v != UNKNOWN)[1]
         silent = UNKNOWN in stated or ("inputs" if name in INPUT_KEYS else name) in raw
@@ -280,14 +294,14 @@ def _bind(raw: Mapping[str, Any], side: Mapping[str, Any], scope: Optional[str])
     return _Binding(tuple(reasons), frozenset(unstated), history, known_head, explicit, elsewhere and not partly)
 
 
-def _aside_context(raw: Mapping[str, Any], job: Mapping[str, Any], side: Mapping[str, Any], scope: Optional[str]) -> frozenset[str]:
+def _aside_context(raw: Mapping[str, Any], job: Mapping[str, Any], side: Expected, scope: Optional[str]) -> frozenset[str]:
     """Why a job made for ``scope``, beside an attempt of another one, is not bound to the side: by what it states, else
     by what the wrapper does. The receipt beside it says nothing of it."""
     found = set()
     for name in DIMENSIONS:
         stated = [value for value in _claims_on([job], name, scope) if value is not None] or [
             value for value in _claims_on([raw], name, scope) if value is not None]
-        wanted = dimension(side, name, scope)
+        wanted = side(name, scope)
         if not stated and raw.get("context") == "side":
             stated = [] if wanted is None else [wanted]
         value = None if UNKNOWN in stated else one(stated)[0]
@@ -297,12 +311,12 @@ def _aside_context(raw: Mapping[str, Any], job: Mapping[str, Any], side: Mapping
     return frozenset(found - {"head_sha_mismatch", "base_sha_mismatch"} | {"earlier_head"} if past else found)
 
 
-def _stray(job: Mapping[str, Any], side: Mapping[str, Any], subject: Mapping[str, str], scope: Optional[str]) -> frozenset[str]:
+def _stray(job: Mapping[str, Any], side: Expected, subject: Mapping[str, str], scope: Optional[str]) -> frozenset[str]:
     """What a reference to earlier work states of that work which is not the side's. What it leaves out says nothing."""
     found = {OTHER_CHANGE} if _contradicts(job, subject) else set()
     odd = [name for name, value in _subject_claims(job, subject) if value in (INVALID, UNKNOWN)]
     for name in DIMENSIONS:
-        for value in {*_claims_on([job], name, scope)} - {None, dimension(side, name, scope)}:
+        for value in {*_claims_on([job], name, scope)} - {None, side(name, scope)}:
             found.add(f"{name}_mismatch" if usable(value) is not None else f"{name}_unverified")
     return frozenset(found | {f"{name}_unverified" for name in odd})
 
@@ -461,7 +475,7 @@ def _is_apart(raw: Mapping[str, Any], job: Mapping[str, Any], scope: Optional[st
     return made_for != scope and (made_for is not None or isinstance(raw.get("receipt"), OBJECT))
 
 
-def _read_jobs(raw: Mapping[str, Any], side: Mapping[str, Any], subject: Mapping[str, str], scope: Optional[str], index: int,
+def _read_jobs(raw: Mapping[str, Any], side: Expected, subject: Mapping[str, str], scope: Optional[str], index: int,
                references: frozenset[int]) -> tuple[Job, ...]:
     def bound(position: int, row: Mapping[str, Any]) -> Job:
         made_for = _job_scope(raw, row, scope)
@@ -497,7 +511,7 @@ def _claims(raw: Mapping[str, Any], scope: Optional[str], key: str) -> frozenset
     return frozenset(value for value in (claim_of(holder, key) for holder in holders) if value is not None)
 
 
-def read_attempt(record: Mapping[str, Any], side: Mapping[str, Any], subject: Mapping[str, str], index: int = 0,
+def read_attempt(record: Mapping[str, Any], side: Expected, subject: Mapping[str, str], index: int = 0,
                  references: frozenset[int] = frozenset()) -> Attempt:
     """One attempt record bound to its own recorded context, not yet settled with others of the same execution. The jobs
     at the positions ``references`` ran in an earlier attempt: they are listed, but bind nothing here."""
