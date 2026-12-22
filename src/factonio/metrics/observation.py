@@ -11,7 +11,7 @@ from typing import Any, Mapping, Optional, Union
 
 from ..foundation.validators import no_duplicate_keys
 from ..foundation.vocabulary import WORKER_PROFILE, contains_holdout_reference
-from ..verification.panel import classify_phase, parse_json_list
+from ..verification.panel_parts.stamps import classify_phase, parse_json_list
 
 RETENTION_DAYS = 30
 RETENTION_S = RETENTION_DAYS * 86_400

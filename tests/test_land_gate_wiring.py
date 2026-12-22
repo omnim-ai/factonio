@@ -421,7 +421,7 @@ class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
 
     def test_an_approved_publish_passes_the_approved_head(self):
         self._approve("factonio_publish_change", self.publish_args)
-        with mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": True}) as fake:
+        with mock.patch("factonio.repos.publish_pr", return_value={"ok": True}) as fake:
             _tool("factonio_publish_change")(self.publish_args)
         self.assertEqual({k: fake.call_args.kwargs[k] for k in ("publish_policy", "approved_head_sha")},
                          {"publish_policy": "ask", "approved_head_sha": SHA})

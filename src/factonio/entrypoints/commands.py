@@ -9,39 +9,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config.config import in_worker_context, strict_overlap_rebase_policy
-from ..harness import (
-    approve_harness,
-    audit_harness,
-    bootstrap_verify_harness,
-    check_harness,
-    harness_env,
-    harness_setup,
-    list_journeys,
-    migrate_harness,
-    prove_red_before_green,
-    show_harness,
-    verify_formal_model,
-)
-from ..repos.issues import triage_repo_issues
-from ..repos.journey_acceptance import accept_journey_loosening_change
-from ..setup.profile_setup import init_factonio_profile, run_doctor
-from ..repos import (
-    CountersignConflictError,
-    CountersignForgeError,
-    CountersignOwnerOnlyError,
-    CountersignUnavailableError,
-    RepoNotFoundError,
-    add_repo,
-    countersign_change,
-    countersign_specialists,
-    land_change,
-    owner_only_fields_error,
-    publish_pr,
-    revoke_countersign,
-    update_repo,
-)
-from ..runtime.otlp_sinks import save_telemetry, send_lines, telemetry_status, telemetry_updates
-from ..trail import render_trail_markdown, trail_payload
 from ..foundation.validators import validate_full_sha
 from ..foundation.vocabulary import REPO_OPT_IN_FIELDS, StateUnknown
 from .commands_admin import (
@@ -162,6 +129,8 @@ def _parser_init(sub: Any) -> Any:
 
 
 def _handle_init(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..setup.profile_setup import init_factonio_profile
+
     res = init_factonio_profile(
         plugin_dir,
         apply_root_config=bool(args.apply_config),
@@ -182,6 +151,8 @@ def _parser_add(sub: Any) -> Any:
 
 def _refuse_owner_only_in_worker(fields: Any, as_json: bool) -> None:
     """Worker-profile CLI runs never set ``OWNER_ONLY_REPO_FIELDS``; the owner CLI keeps every field."""
+    from ..repos import owner_only_fields_error
+
     error = owner_only_fields_error(fields) if in_worker_context() else None
     if error:
         emit_error_and_exit(error, as_json)
@@ -196,6 +167,8 @@ def _refuse_in_worker(command: str, as_json: bool) -> None:
 
 
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos import add_repo
+
     policy_kwargs = {
         k: getattr(args, k)
         for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "merge_method", *REPO_OPT_IN_FIELDS)
@@ -248,6 +221,8 @@ def _parser_update(sub: Any) -> Any:
 
 
 def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos import RepoNotFoundError, update_repo
+
     flag_map = {field: getattr(args, field, None) for field in UPDATE_FIELDS}
     kwargs = {k: v for k, v in flag_map.items() if v is not None}
     kwargs.update(retry_limit_kwargs(args))
@@ -353,6 +328,8 @@ def _parser_publish_change(sub: Any) -> Any:
 
 def _handle_publish_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("publish-change", as_json)
+    from ..repos import publish_pr
+
     res = publish_pr(
         args.repo,
         args.branch,
@@ -384,6 +361,8 @@ def _parser_land_change(sub: Any) -> Any:
 
 def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("land-change", as_json)
+    from ..repos import RepoNotFoundError, land_change
+
     try:
         res = land_change(
             args.repo, args.change_id, expected_head_sha=validate_full_sha(args.expected_head_sha),
@@ -420,6 +399,11 @@ def _parser_countersign(sub: Any) -> Any:
 
 def _handle_countersign(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("countersign", as_json)
+    from ..repos import (
+        CountersignConflictError, CountersignForgeError, CountersignOwnerOnlyError, CountersignUnavailableError,
+        RepoNotFoundError, countersign_change, countersign_specialists, revoke_countersign,
+    )
+
     error = countersign_preflight(args)
     if error is not None:
         emit_error_and_exit(error, as_json)
@@ -522,6 +506,8 @@ def _parser_trail(sub: Any) -> Any:
 
 
 def _handle_trail_export(args: Any, as_json: bool) -> None:
+    from ..runtime.otlp_sinks import send_lines
+
     # Identity, not equality: `--limit 0` == False must still be rejected.
     rejected = [flag for dest, flag in NOT_EXPORT_FLAGS
                 if getattr(args, dest, None) is not None and getattr(args, dest) is not False]
@@ -546,6 +532,8 @@ def _handle_trail_export(args: Any, as_json: bool) -> None:
 
 
 def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..trail import render_trail_markdown, trail_payload
+
     action = getattr(args, "action", None)
     if action is not None and action not in TRAIL_ACTIONS:
         usage_error_exit(f"invalid trail action (choose from {', '.join(TRAIL_ACTIONS)})", as_json)
@@ -597,6 +585,8 @@ def _parser_harness(sub: Any) -> Any:
 
 
 def _run_harness_prove_red(args: Any) -> dict[str, Any]:
+    from ..harness import prove_red_before_green
+
     if not args.base_ref or not getattr(args, "cmd", None):
         raise ValueError("harness prove-red requires --base <ref> and --cmd \"<command>\"")
     return prove_red_before_green(
@@ -606,6 +596,8 @@ def _run_harness_prove_red(args: Any) -> dict[str, Any]:
 
 
 def _run_harness_verify_model(args: Any) -> dict[str, Any]:
+    from ..harness import verify_formal_model
+
     if not getattr(args, "config_path", None):
         raise ValueError("harness verify-model requires --config <trace_config.json>")
     if getattr(args, "trace_path", None):
@@ -617,6 +609,9 @@ def _run_harness_verify_model(args: Any) -> dict[str, Any]:
 def _run_harness_approve(args: Any) -> dict[str, Any]:
     """``harness approve``: the owner's Harness approval, or with ``--accept-journey-loosening`` the exact acceptance of
     one head's journey-contract loosening (`repos.journey_acceptance`)."""
+    from ..harness import approve_harness
+    from ..repos.journey_acceptance import accept_journey_loosening_change
+
     accept = bool(getattr(args, "accept_journey_loosening", False))
     if getattr(args, "why", None) is not None and not accept:
         raise ValueError("--why applies only to harness approve --accept-journey-loosening")
@@ -637,11 +632,25 @@ def _run_harness_approve(args: Any) -> dict[str, Any]:
 
 
 def _run_harness_migrate(args: Any) -> dict[str, Any]:
+    from ..harness import migrate_harness
+
     dry_run = bool(getattr(args, "dry_run", False))
     if not dry_run:
         _refuse_in_worker("harness migrate", bool(getattr(args, "json", False)))
     return migrate_harness(args.repo, dry_run=dry_run,
                            **{k: v for k, v in cli_trail_context().items() if k != "actor"})
+
+
+def _run_harness_env(args: Any) -> dict[str, Any]:
+    from ..harness import harness_env
+
+    return harness_env(args.repo)
+
+
+def _run_harness_setup(args: Any) -> dict[str, Any]:
+    from ..harness import harness_setup
+
+    return harness_setup(args.repo, timeout=getattr(args, "timeout", None))
 
 
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
@@ -652,8 +661,8 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "run-mechanical-checks": run_harness_run_mechanical_checks,
     "approve": _run_harness_approve,
     "migrate": _run_harness_migrate,
-    "env": lambda args: harness_env(args.repo),
-    "setup": lambda args: harness_setup(args.repo, timeout=getattr(args, "timeout", None)),
+    "env": _run_harness_env,
+    "setup": _run_harness_setup,
     "formal-starter": run_harness_formal_starter,
     "o11y-starter": run_harness_o11y_starter,
     "flag-starter": run_harness_flag_starter,
@@ -663,6 +672,8 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
 
 
 def _run_harness(args: Any) -> dict[str, Any]:
+    from ..harness import audit_harness, bootstrap_verify_harness, check_harness, list_journeys, show_harness
+
     action = args.action
     if getattr(args, "evidence", None) is not None and action != "journeys":
         raise ValueError(f"--evidence applies only to harness journeys, not {action}")
@@ -712,6 +723,8 @@ def _parser_issues(sub: Any) -> Any:
 
 
 def _handle_issues(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos.issues import triage_repo_issues
+
     try:
         res = triage_repo_issues(
             args.repo,
@@ -743,6 +756,8 @@ def _parser_doctor(sub: Any) -> Any:
 
 
 def _handle_doctor(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..setup.profile_setup import run_doctor
+
     res = run_doctor(plugin_dir)
     if as_json:
         emit_json(res)
@@ -776,6 +791,8 @@ def _parser_telemetry(sub: Any) -> Any:
 
 
 def _handle_telemetry(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..runtime.otlp_sinks import save_telemetry, telemetry_status, telemetry_updates
+
     updated: list[str] = []
     if any(getattr(args, k, None) not in (None, False) for k in TELEMETRY_WRITE_FLAGS):
         _refuse_in_worker("telemetry --export/--endpoint/--file-path", as_json)

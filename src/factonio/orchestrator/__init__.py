@@ -23,130 +23,204 @@ import time as time
 import unicodedata as unicodedata
 import uuid as uuid
 from pathlib import Path as Path
+from typing import TYPE_CHECKING
 from typing import Any as Any
 from typing import Callable as Callable
 from typing import Mapping as Mapping
 from typing import Optional as Optional
 
-from ..config.config import (
-    PLUGIN_ID,
-    WORKER_PROFILE,
-    WORKSTREAM_MODES,
-    acceptance_file_path,
-    design_dir_path,
-    get_repo,
-    get_root_hermes_home_path,
-    holdout_dir_path,
-    investigation_report_path,
-    kanban_spawn_lock,
-    list_repos,
-    load_settings,
-    repro_dir_path,
-    resolve_default_gate_verify_on_ci,
-    resolve_default_merge_method,
-    resolve_default_publish_policy,
-    resolve_design_provider,
-    resolve_gate_verify_on_ci,
-    resolve_phase_model,
-    resolve_publish_policy,
-    resolve_repo_max_retries,
-    resolve_rigor,
-    resolve_verify_panel,
-    run_data_dir,
-    spec_file_path,
-)
-from ..verification.formal import (
-    build_mechanical_verify_evidence,
-    ci_pre_gate_required,
-    derive_fast_path_from_receipt,
-    evaluate_ci_pre_gate,
-    evaluate_verification_fast_path,
-    mechanical_verify_blocking_reasons,
-    validate_mechanical_verify_receipt,
-)
-from ..foundation.git_cli import run_git
-from ..harness import (
-    DEFAULT_HOOK_TIMEOUT,
-    HARNESS_DIR_NAME,
-    HOOK_KINDS,
-    REQUIRED_SECTIONS,
-    VERIFY_MD_NAME,
-    discover_harness,
-    normalize_setup_receipt,
-    resolve_holdout_scope,
-    run_mechanical_verify_local,
-)
-from ..metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
-from ..projections.workstreams import needs_you_total as needs_you_total  # seam: the pause owner actions' count
-from ..foundation.store_kanban import (
-    auto_subscribe_task,
-    find_idempotent_task,
-    query_workstream_cards,
-    resolve_calling_session_id,
-    resolve_kanban_db_path,
-)
-from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
-from ..trail import (
-    LiveCheckTracker,
-    contains_holdout_reference,
-    find_mechanical_verify_receipt,
-    log_decision,
-    query_decisions,
-    recall_decisions,
-    record_transition,
-    render_recall_markdown,
-    scrub_public,
-)
-from ..foundation.validators import (
-    is_full_sha,
-    make_workstream,
-    require_clean_str,
-    safe_workstream_dirname,
-    stamp_token,
-    validate_branch_field,
-    validate_default_branch,
-    validate_full_sha,
-    validate_git_ref_name,
-    validate_pr_number,
-    validate_unit_slug,
-)
-from ..verification.panel import (
-    BEHAVIOR_CHECK_MODE_FULL,
-    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
-    aggregate_panel_verdicts,
-    card_targets,
-    check_unit_retry_budget,
-    evaluate_workstream_closure,
-    expected_panel_lane_ids,
-    load_panel_lanes,
-    parse_unit_slug,
-    parse_workstream_mode,
-    summarize_panel,
-    summarize_unit_retries,
-    valid_mechanical_checks_receipt,
-)
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, canonical_glossary_phase
-from . import common, contracts, guards, panel, mechanical_verify, start, verify_cards
-from .build import spawn_build_card
-from .common import (
-    BENCHMARK_MEASUREMENT_MANTRAS,
-    BENCHMARK_PRE_OPT_QUESTIONS,
-    local_only_delivery_section,
-    logger,
-    mode_contract_section,
-    verification_gap_section,
-)
-from .contracts import IMPL_PREFLIGHT_COMMANDS, FormalContractEntry
-from .design import spawn_design_card
-from .guards import workstream_closure_status
-from .panel import detail_pause_fields, evaluate_verification_panel, listed_paused, pause_fields, workstream_status
-from .pause_actions import pause_workstream
-from .pause_resume import resume_workstream
-from .mechanical_verify import run_mechanical_verify
-from .start import RECALL_SECTION_MAX_CHARS, start_workstream
-from .verify import spawn_verification_pair
+from ..foundation.lazy_exports import lazy_exports
 
-run_mechanical_verification = run_mechanical_verify
+if TYPE_CHECKING:
+    from ..config.config import (
+        PLUGIN_ID,
+        WORKER_PROFILE,
+        WORKSTREAM_MODES,
+        acceptance_file_path,
+        design_dir_path,
+        get_repo,
+        get_root_hermes_home_path,
+        holdout_dir_path,
+        investigation_report_path,
+        kanban_spawn_lock,
+        list_repos,
+        load_settings,
+        repro_dir_path,
+        resolve_default_gate_verify_on_ci,
+        resolve_default_merge_method,
+        resolve_default_publish_policy,
+        resolve_design_provider,
+        resolve_gate_verify_on_ci,
+        resolve_phase_model,
+        resolve_publish_policy,
+        resolve_repo_max_retries,
+        resolve_rigor,
+        resolve_verify_panel,
+        run_data_dir,
+        spec_file_path,
+    )
+    from ..verification.formal import (
+        build_mechanical_verify_evidence,
+        ci_pre_gate_required,
+        derive_fast_path_from_receipt,
+        evaluate_ci_pre_gate,
+        evaluate_verification_fast_path,
+        mechanical_verify_blocking_reasons,
+        validate_mechanical_verify_receipt,
+    )
+    from ..foundation.git_cli import run_git
+    from ..harness import (
+        DEFAULT_HOOK_TIMEOUT,
+        HARNESS_DIR_NAME,
+        HOOK_KINDS,
+        REQUIRED_SECTIONS,
+        VERIFY_MD_NAME,
+        discover_harness,
+        normalize_setup_receipt,
+        resolve_holdout_scope,
+        run_mechanical_verify_local,
+    )
+    from ..metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
+    from ..projections.workstreams import needs_you_total as needs_you_total  # seam: the pause owner actions' count
+    from ..foundation.store_kanban import (
+        auto_subscribe_task,
+        find_idempotent_task,
+        query_workstream_cards,
+        resolve_calling_session_id,
+        resolve_kanban_db_path,
+    )
+    from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
+    from ..trail import (
+        LiveCheckTracker,
+        contains_holdout_reference,
+        find_mechanical_verify_receipt,
+        log_decision,
+        query_decisions,
+        recall_decisions,
+        record_transition,
+        render_recall_markdown,
+        scrub_public,
+    )
+    from ..foundation.validators import (
+        is_full_sha,
+        make_workstream,
+        require_clean_str,
+        safe_workstream_dirname,
+        stamp_token,
+        validate_branch_field,
+        validate_default_branch,
+        validate_full_sha,
+        validate_git_ref_name,
+        validate_pr_number,
+        validate_unit_slug,
+    )
+    from ..verification.panel import (
+        BEHAVIOR_CHECK_MODE_FULL,
+        BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
+        aggregate_panel_verdicts,
+        card_targets,
+        check_unit_retry_budget,
+        evaluate_workstream_closure,
+        expected_panel_lane_ids,
+        load_panel_lanes,
+        parse_unit_slug,
+        parse_workstream_mode,
+        summarize_panel,
+        summarize_unit_retries,
+        valid_mechanical_checks_receipt,
+    )
+    from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, canonical_glossary_phase
+    from . import common, contracts, guards, panel, mechanical_verify, start, verify_cards
+    from .build import spawn_build_card
+    from .common import (
+        BENCHMARK_MEASUREMENT_MANTRAS,
+        BENCHMARK_PRE_OPT_QUESTIONS,
+        local_only_delivery_section,
+        logger,
+        mode_contract_section,
+        verification_gap_section,
+    )
+    from .contracts import IMPL_PREFLIGHT_COMMANDS, FormalContractEntry
+    from .design import spawn_design_card
+    from .guards import workstream_closure_status
+    from .panel import detail_pause_fields, evaluate_verification_panel, listed_paused, pause_fields, workstream_status
+    from .pause_actions import pause_workstream
+    from .pause_resume import resume_workstream
+    from .mechanical_verify import run_mechanical_verify
+    from .start import RECALL_SECTION_MAX_CHARS, start_workstream
+    from .verify import spawn_verification_pair
+
+    run_mechanical_verification = run_mechanical_verify
+
+    # Patch seams: submodules resolve these private names on this module at call time.
+    _format_impl_verification_contract = contracts.format_impl_verification_contract
+    _format_harness_section = verify_cards.format_harness_section
+    _closure_snapshot = guards.closure_snapshot
+    _mv_log = mechanical_verify.mv_log
+
+    # Legacy private names of the former ``orchestrator.py`` that callers and tests still import.
+    _FAST_PATH_KEYS = verify_cards.FAST_PATH_KEYS
+    _build_define_card = start.build_define_card
+    _completion_contract_for_repo = common.completion_contract_for_repo
+    _contract_hooks_line = contracts.contract_hooks_line
+    _contract_relpath = contracts.contract_relpath
+    _contract_token = contracts.contract_token
+    _discover_formal_contract_paths = contracts.discover_formal_contract_paths
+    _enqueue_panel_attention = panel.enqueue_panel_attention
+    _has_acceptance_file = verify_cards.has_acceptance_file
+    _render_impl_repro_section = contracts.render_impl_repro_section
+    _render_impl_verification_contract = contracts.render_impl_verification_contract
+    _safe_inline_token = contracts.safe_inline_token
+else:
+    __getattr__ = lazy_exports(globals(), {
+        "..config.config": "PLUGIN_ID WORKER_PROFILE WORKSTREAM_MODES acceptance_file_path design_dir_path get_repo "
+        "get_root_hermes_home_path holdout_dir_path investigation_report_path kanban_spawn_lock list_repos "
+        "load_settings repro_dir_path resolve_default_gate_verify_on_ci resolve_default_merge_method "
+        "resolve_default_publish_policy resolve_design_provider resolve_gate_verify_on_ci resolve_phase_model "
+        "resolve_publish_policy resolve_repo_max_retries resolve_rigor resolve_verify_panel run_data_dir "
+        "spec_file_path",
+        "..verification.formal": "build_mechanical_verify_evidence ci_pre_gate_required derive_fast_path_from_receipt "
+        "evaluate_ci_pre_gate evaluate_verification_fast_path mechanical_verify_blocking_reasons "
+        "validate_mechanical_verify_receipt",
+        "..foundation.git_cli": "run_git",
+        "..harness": "DEFAULT_HOOK_TIMEOUT HARNESS_DIR_NAME HOOK_KINDS REQUIRED_SECTIONS VERIFY_MD_NAME "
+        "discover_harness normalize_setup_receipt resolve_holdout_scope run_mechanical_verify_local",
+        "..metrics": "capture_metrics_snapshot merged_prs_from_trail thread_cards workstream_modes_from_trail",
+        "..projections.workstreams": "needs_you_total",
+        "..foundation.store_kanban": "auto_subscribe_task find_idempotent_task query_workstream_cards "
+        "resolve_calling_session_id resolve_kanban_db_path",
+        "..summaries": "enqueue_best_effort stable_unit_key unit_entity_key",
+        "..trail": "LiveCheckTracker contains_holdout_reference find_mechanical_verify_receipt log_decision "
+        "query_decisions recall_decisions record_transition render_recall_markdown scrub_public",
+        "..foundation.validators": "is_full_sha make_workstream require_clean_str safe_workstream_dirname stamp_token "
+        "validate_branch_field validate_default_branch validate_full_sha validate_git_ref_name validate_pr_number "
+        "validate_unit_slug",
+        "..verification.panel": "BEHAVIOR_CHECK_MODE_FULL BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY aggregate_panel_verdicts "
+        "card_targets check_unit_retry_budget evaluate_workstream_closure expected_panel_lane_ids load_panel_lanes "
+        "parse_unit_slug parse_workstream_mode summarize_panel summarize_unit_retries valid_mechanical_checks_receipt",
+        "..foundation.vocabulary": "MECHANICAL_VERIFY_DECISION canonical_glossary_phase",
+        ".build": "spawn_build_card",
+        ".common": "BENCHMARK_MEASUREMENT_MANTRAS BENCHMARK_PRE_OPT_QUESTIONS local_only_delivery_section logger "
+        "mode_contract_section verification_gap_section _completion_contract_for_repo=completion_contract_for_repo",
+        ".contracts": "IMPL_PREFLIGHT_COMMANDS FormalContractEntry "
+        "_format_impl_verification_contract=format_impl_verification_contract _contract_hooks_line=contract_hooks_line "
+        "_contract_relpath=contract_relpath _contract_token=contract_token "
+        "_discover_formal_contract_paths=discover_formal_contract_paths "
+        "_render_impl_repro_section=render_impl_repro_section "
+        "_render_impl_verification_contract=render_impl_verification_contract _safe_inline_token=safe_inline_token",
+        ".design": "spawn_design_card",
+        ".guards": "workstream_closure_status _closure_snapshot=closure_snapshot",
+        ".panel": "detail_pause_fields evaluate_verification_panel listed_paused pause_fields workstream_status "
+        "_enqueue_panel_attention=enqueue_panel_attention",
+        ".pause_actions": "pause_workstream",
+        ".pause_resume": "resume_workstream",
+        ".mechanical_verify": "run_mechanical_verify run_mechanical_verification=run_mechanical_verify _mv_log=mv_log",
+        ".start": "RECALL_SECTION_MAX_CHARS start_workstream _build_define_card=build_define_card",
+        ".verify": "spawn_verification_pair",
+        ".verify_cards": "_format_harness_section=format_harness_section _FAST_PATH_KEYS=FAST_PATH_KEYS "
+        "_has_acceptance_file=has_acceptance_file",
+    })
+
 
 __all__ = [
     "BENCHMARK_MEASUREMENT_MANTRAS",
@@ -281,22 +355,4 @@ __all__ = [
     "uuid",
 ]
 
-# Patch seams: submodules resolve these private names on this module at call time.
-_format_impl_verification_contract = contracts.format_impl_verification_contract
-_format_harness_section = verify_cards.format_harness_section
-_closure_snapshot = guards.closure_snapshot
-_mv_log = mechanical_verify.mv_log
 
-# Legacy private names of the former ``orchestrator.py`` that callers and tests still import.
-_FAST_PATH_KEYS = verify_cards.FAST_PATH_KEYS
-_build_define_card = start.build_define_card
-_completion_contract_for_repo = common.completion_contract_for_repo
-_contract_hooks_line = contracts.contract_hooks_line
-_contract_relpath = contracts.contract_relpath
-_contract_token = contracts.contract_token
-_discover_formal_contract_paths = contracts.discover_formal_contract_paths
-_enqueue_panel_attention = panel.enqueue_panel_attention
-_has_acceptance_file = verify_cards.has_acceptance_file
-_render_impl_repro_section = contracts.render_impl_repro_section
-_render_impl_verification_contract = contracts.render_impl_verification_contract
-_safe_inline_token = contracts.safe_inline_token

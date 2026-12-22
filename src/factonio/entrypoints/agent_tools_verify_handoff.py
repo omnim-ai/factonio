@@ -9,16 +9,8 @@ import os
 from typing import Any, Optional
 
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
-from ..trail import scrub_public
-from ..verification.findings_ledger import (
-    VERIFY_HANDOFF_PREFIX, parse_prior_findings_stamp, requires_repro_detail, verify_handoff_failures,
-    verify_handoff_message,
-)
+from ..foundation.vocabulary import VERIFY_HANDOFF_PREFIX, scrub_public
 from ..verification.panel_parts.stamps import classify_phase
-from ..verification.review_correction import (
-    correction_failures, correction_handoff_message, parse_mandatory_findings, requires_review_contract,
-    review_report_failures,
-)
 from .agent_tools_common import completion_metadata
 
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior", "build": "build"}
@@ -35,6 +27,11 @@ def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
 
 
 def _verify_failures(lane: str, body: str, metadata: Any) -> list[str]:
+    from ..verification.findings_ledger import (
+        parse_prior_findings_stamp, requires_repro_detail, verify_handoff_failures,
+    )
+    from ..verification.review_correction import requires_review_contract, review_report_failures
+
     failures = verify_handoff_failures(lane, parse_prior_findings_stamp(body), metadata,
                                        repro_detail=requires_repro_detail(body))
     return failures + (review_report_failures(metadata) if lane == "code" and requires_review_contract(body) else [])
@@ -43,6 +40,11 @@ def _verify_failures(lane: str, body: str, metadata: Any) -> list[str]:
 def verify_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own Verify Card or Retry Build Card stamped
     with its mandatory findings (``None`` for any other Card, an older or first Build Card included, or no Card)."""
+    from ..verification.findings_ledger import verify_handoff_message
+    from ..verification.review_correction import (
+        correction_failures, correction_handoff_message, parse_mandatory_findings,
+    )
+
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_verify_card(card_id) if card_id else None
     if card is None:
