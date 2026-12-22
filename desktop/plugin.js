@@ -9627,7 +9627,7 @@ function Slots({ d, max, onChange, hint }) {
       tooMany(d, max) ? /* @__PURE__ */ jsx33("p", {
         className: "fc2-err",
         role: "alert",
-        "data-slot-limit": "true",
+        "data-count-limit": "true",
         children: slotLimit(max)
       }, "max") : names(),
       d.naming === "named" ? /* @__PURE__ */ jsx33("p", {

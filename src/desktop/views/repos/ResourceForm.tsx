@@ -120,7 +120,7 @@ function Slots({ d, max, onChange, hint }: { d: ResourceDraft; max: number; onCh
           onChange={(e: ChangeEvent<HTMLInputElement>) => onChange({ ...d, start: text(e) })} />
       </label> : null}
     </div>
-    {tooMany(d, max) ? <p key="max" className="fc2-err" role="alert" data-slot-limit="true">{slotLimit(max)}</p> : names()}
+    {tooMany(d, max) ? <p key="max" className="fc2-err" role="alert" data-count-limit="true">{slotLimit(max)}</p> : names()}
     {d.naming === 'named' ? <p key="h" className="fc2-help">{`A blank slot takes the number shown in it. ${hint}`}</p> : null}
   </div>
 }

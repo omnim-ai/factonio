@@ -572,7 +572,7 @@ describe('Shared resources (owner capacity)', () => {
   test('a resource takes up to the served number of slots, numbered or named; more is kept as typed, never expanded, clamped or sent', async () => {
     const m = openResources(server())
     const count = (t: unknown) => resInput(t, 'count').props['value']
-    const limit = (t: unknown) => { const hit = find(resForm(t), byAttr('data-slot-limit', 'true')); return hit === null ? null : normText(hit.node) }
+    const limit = (t: unknown) => { const hit = find(resForm(t), byAttr('data-count-limit', 'true')); return hit === null ? null : normText(hit.node) }
     const more = (t: unknown) => get(resForm(t), byAttr('data-action', 'more-slots')).props['disabled']
     const setCount = (value: string) => { type(m.render(), 'count', value); return m.render() }
     press(m, 'add-resource')
