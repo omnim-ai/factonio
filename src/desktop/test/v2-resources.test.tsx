@@ -331,6 +331,24 @@ describe('Shared resources (owner capacity)', () => {
     expect(writes(m).map(r => r.body)).toEqual([{ resources: { Port_9: [longest, 'x.y_z:9-1', '0'], browser: ['0', '1'] }, revision: REV, confirmed: true }])
   })
 
+  test('Cancel and Escape drop a draft whose preview is still pending, and its answer then saves and shows nothing', async () => {
+    for (const how of ['cancel', 'escape']) {
+      let release: (v: unknown) => void = () => undefined
+      const late = new Promise(resolve => { release = resolve })
+      const m = openResources((_p, opts) => (opts?.body as { confirmed?: boolean } | undefined)?.confirmed === false ? late : saved)
+      edit(m, 'browser')
+      ;(resForm(m.render()).props['onSubmit'] as (e: unknown) => void)(makeEvent())
+      const tree = m.render()
+      expect(get(resForm(tree), byAttr('data-action', 'cancel-resources')).props['disabled']).toBeUndefined()
+      if (how === 'cancel') press(m, 'cancel-resources')
+      else (resForm(tree).props['onKeyDown'] as (e: unknown) => void)(makeEvent('Escape'))
+      expect(find(m.render(), byAttr('data-resources-editor', 'true'))).toBeNull()
+      release({ ok: false, resources: RESOURCES, confirm: NO_BUSY })
+      const after = await settle(m)
+      expect([writes(m), find(after, byAttr('data-resources-editor', 'true')), env.notifications]).toEqual([[], null, []])
+    }
+  })
+
   test('a late save never replaces or closes a newer draft, and edits wait while a save is in flight', async () => {
     let release: (v: unknown) => void = () => undefined
     const late = new Promise(resolve => { release = resolve })
@@ -342,6 +360,7 @@ describe('Shared resources (owner capacity)', () => {
     expect(disabled(tree)).toEqual([true, true])
     ;(resForm(tree).props['onSubmit'] as (e: unknown) => void)(makeEvent())  // a second submit sends nothing
     expect(restLog(m).length).toBe(1)
+    expect(get(resForm(m.render()), byAttr('data-action', 'cancel-resources')).props['disabled']).toBeUndefined()
     press(m, 'cancel-resources')  // Cancel stays available: it drops the draft this save belonged to
     tree = edit(m, 'port')
     type(tree, 'name', 'ports')
@@ -599,6 +618,21 @@ describe('Shared resources (owner capacity)', () => {
     await saveResources(m)
     const { pool } = committed(m)[0] as { pool: string[] }
     expect([pool.length, pool[0], pool[1], pool[4095]]).toEqual([4096, 'first', '1', '4095'])
+  })
+
+  test('a preview answered right after a failed read is on show, before its passive effects run, commits nothing', async () => {
+    let release: (v: unknown) => void = () => undefined
+    const late = new Promise(resolve => { release = resolve })
+    const m = openResources((_p, opts) => (opts?.body as { confirmed?: boolean } | undefined)?.confirmed === false ? late : saved, WIDE)
+    EDITS.reduction.start(m)
+    m.render()
+    env.hooks.holdPassive = true
+    serve(m, FAILED['cached rows']!)
+    release({ ok: false, resources: WIDE, confirm: NO_BUSY })
+    await settle(m)
+    env.hooks.holdPassive = false
+    await settle(m)
+    expect([restLog(m).length, committed(m)]).toEqual([1, []])
   })
 
   test('an unreadable list withdraws an open removal question: once it is back, removing is asked for again', () => {

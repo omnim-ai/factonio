@@ -1135,6 +1135,26 @@ class TestSharedResources(unittest.TestCase):
                 self.assertEqual((res.status_code, config.load_settings(use_root=True)["resources"]), (409, {"browser": -1}))
                 self.assertEqual(self._save(client, wanted).status_code, 200)
                 _write_settings(home, {"resources": {"browser": 0}})
+            held = self._hold({"browser": 1}, {"browser": ("0",)})
+            try:  # a preview and a read of the invalid setting serve the same: its error and no items, whoever holds what
+                served = client.get(f"{API}/v2/policy").json()["resources"]
+                preview = self._put(client, {"resources": {"browser": 1}, "confirmed": False}).json()["resources"]
+                self.assertEqual((preview, preview["items"], preview["error"] is None), (served, [], False))
+                _write_settings(home, {"resources": {}})  # control: a valid empty list still shows what drains
+                items = self._put(client, {"resources": {}, "confirmed": False}).json()["resources"]["items"]
+                self.assertEqual([(i["name"], i["retiring"]) for i in items], [("browser", ["0"])])
+            finally:
+                held.close()
+
+    def test_the_board_names_the_store_it_cannot_read(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1}})
+            config.repos_store_path().write_text("{not json", encoding="utf-8")
+            res = client.get(f"{API}/v2/resources")
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+            self.assertIn("repos.json", res.json()["detail"]["message"])
+            self.assertNotIn("resources.db", res.text)
+            self.assertNotIn(str(home), res.text)
 
     def test_at_most_4096_slots_per_resource_numbered_or_named_and_more_is_refused_whole(self):
         names = [f"n{i}" for i in range(4097)]

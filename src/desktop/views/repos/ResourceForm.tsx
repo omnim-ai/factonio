@@ -169,7 +169,7 @@ function FormBar({ d, max, saving, blocked, onCancel, onRemove }: { d: ResourceD
   return <div className="fc2-res-actions fc2-res-formbar">
     {d.original === null ? null : <button key="rm" type="button" className="fc2-btn fc2-btn--sm fc2-res-remove" data-action="remove-resource" disabled={locked} onClick={() => setConfirming(true)}>{'Remove…'}</button>}
     <span key="h" className="fc2-help fc2-res-grow" aria-live="polite">{missing ?? ''}</span>
-    <button key="c" type="button" className="fc2-btn fc2-btn--sm" data-action="cancel-resources" disabled={saving} onClick={onCancel}>{'Cancel'}</button>
+    <button key="c" type="button" className="fc2-btn fc2-btn--sm" data-action="cancel-resources" onClick={onCancel}>{'Cancel'}</button>
     <SaveButton key="s" d={d} saving={saving} disabled={saving || missing !== null} />
   </div>
 }
@@ -194,7 +194,8 @@ function NameField({ d, hint, error, onChange }: { d: ResourceDraft; hint: strin
   </div>
 }
 
-/** The create/edit form: name, how many slots and how they are named, disabled while a save is in flight. The
+/** The create/edit form: name, how many slots and how they are named, disabled while a save is in flight (Cancel and
+ * Escape still drop the draft: a preview answered after that is never saved). The
  * server validates the name on save and decides which slots in use it removes (`busy`, its drain confirmation).
  * `note` says the draft's resource is no longer configured; `blocked` says why saving is off (an unreadable list). */
 export function ResourceForm({ d, usage, hints, max, onChange, error, saving, busy, note, blocked, onSubmit, onCancel, onRemove }: {
@@ -202,7 +203,7 @@ export function ResourceForm({ d, usage, hints, max, onChange, error, saving, bu
   error: { field: ErrorField; message: string } | null; saving: boolean; busy: ReactNode; note: string | null; blocked: string | null
   onSubmit: (e: FormEvent<HTMLFormElement>) => void; onCancel: () => void; onRemove: () => void
 }) {
-  const onKeyDown = (e: KeyboardEvent<HTMLFormElement>) => { if (e.key === 'Escape' && !saving) { e.preventDefault(); onCancel() } }
+  const onKeyDown = (e: KeyboardEvent<HTMLFormElement>) => { if (e.key === 'Escape') { e.preventDefault(); onCancel() } }
   return <form className="fc2-res-form" data-resources-editor="true" aria-labelledby="fc2-res-form-h" aria-busy={saving ? 'true' : 'false'} noValidate onSubmit={onSubmit} onKeyDown={onKeyDown}>
     <FormHead key="h" d={d} usage={usage} />
     <fieldset key="f" className="fc2-res-fields" disabled={saving}>

@@ -227,11 +227,12 @@ def _settings() -> dict[str, Any]:
 
 
 def resources_board() -> dict[str, Any]:
-    """`GET /v2/resources` (`repos.resources_board`); ``503`` when `config.yaml` or `resources.db` is unreadable."""
+    """`GET /v2/resources` (`repos.resources_board`); ``503`` naming the unreadable store: `config.yaml`,
+    `resources.db` or the repository registry."""
     try:
         return _projection_repos.resources_board(_settings())
-    except _watermark.StoreUnavailableError:
-        raise HTTPException(503, "resources.db is unreadable.") from None
+    except _watermark.StoreUnavailableError as exc:
+        raise HTTPException(503, f"The slot board is unavailable: {exc}.") from None
 
 
 def resources_write(payload: Any) -> dict[str, Any]:

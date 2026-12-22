@@ -102,7 +102,9 @@ class TestSuiteIsolation(unittest.TestCase):
 
     @unittest.skipIf(os.geteuid() == 0, "root writes to a read-only directory")
     def test_a_fenced_temp_root_skips_a_cache_it_cannot_write(self):
-        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+        shared, real_dir, real_access = ("/var/tmp", "/tmp"), Path.is_dir, os.access
+        usable = list(shared)
+        with tempfile.TemporaryDirectory() as tmp:
             home, fenced = Path(tmp) / "home", Path(tmp) / "fenced"
             cache = home / ".cache"
             cache.mkdir(parents=True)
@@ -112,7 +114,13 @@ class TestSuiteIsolation(unittest.TestCase):
                 self.assertEqual(unfenced_temp_root(), cache)
                 cache.chmod(0o500)
                 try:
-                    self.assertEqual(unfenced_temp_root(), Path("/var/tmp"))
+                    # both shared directories usable, then only the last, whatever this host allows
+                    with mock.patch.object(Path, "is_dir", lambda p: str(p) in usable or real_dir(p)), \
+                            mock.patch.object(os, "access", lambda p, mode: str(p) in usable if str(p) in shared
+                                              else real_access(p, mode)):
+                        self.assertEqual(unfenced_temp_root(), Path("/var/tmp"))
+                        usable.remove("/var/tmp")
+                        self.assertEqual(unfenced_temp_root(), Path("/tmp"))
                 finally:
                     cache.chmod(0o700)
 

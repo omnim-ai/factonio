@@ -88,6 +88,8 @@ export function useEffect(fn, deps) {
   }
 }
 
+export const useLayoutEffect = useEffect;
+
 export function useMemo(factory, deps) {
   const key = activePath + '#m' + (hookIdx++);
   const prev = memoStore.get(key);
@@ -280,7 +282,7 @@ export function __mount(container, componentFn) {
   renderNow();
 }
 
-export default { useState, useRef, useEffect, useMemo };
+export default { useState, useRef, useEffect, useLayoutEffect, useMemo };
 """
 
 JSX_RUNTIME_SHIM_JS = r"""

@@ -33,13 +33,16 @@ from factonio.harness.runtime_parts import resource_store as store  # noqa: E402
 # `<me>.end`; exits argv[3].
 JOB = """import os, pathlib, sys, time
 logs, me, code = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
-(logs / (me + ".start")).write_text(json_line := repr((time.time(), os.environ.get("FACTONIO_RESOURCE_BROWSER"))))
+def mark(name, value):  # whole or absent: a reader never sees a half-written marker
+    (logs / (name + ".tmp")).write_text(repr(value))
+    os.replace(logs / (name + ".tmp"), logs / name)
+mark(me + ".start", (time.time(), os.environ.get("FACTONIO_RESOURCE_BROWSER")))
 gate = logs / (me + ".go")
 deadline = time.time() + 30
 while sys.argv[4] == "gated" and not gate.exists() and time.time() < deadline:
     time.sleep(0.02)
 time.sleep(float(sys.argv[5]))
-(logs / (me + ".end")).write_text(repr(time.time()))
+mark(me + ".end", time.time())
 sys.exit(code)
 """
 CAPS = staticmethod(lambda: {"browser": ("0",)})
@@ -459,10 +462,13 @@ class TestResourceRecovery(unittest.TestCase):
             self.assertEqual(b_res["host"]["lock"], "shared")
 
     def test_a_lost_runner_with_a_live_child_never_overlaps_and_recovers_after_it_exits(self):
-        # the runner's hook command starts a child in a new session that outlives the command and the runner
-        launch = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import os, time; os.setsid(); "
-                  "time.sleep(3)'], close_fds=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
-        with isolated_hermes_home():
+        # the runner's hook command starts a child in a new session that outlives the command and the runner until released
+        with isolated_hermes_home() as home:
+            release = home / "release"
+            child_code = (f"import os, pathlib, time; os.setsid(); go = pathlib.Path({str(release)!r}); end = time.time() + 60\n"
+                          "while not go.exists() and time.time() < end: time.sleep(0.02)")
+            launch = (f"import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', {child_code!r}], close_fds=False, "
+                      "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
             code = ("import os, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]);"
                     "from factonio.foundation.git_cli import run_process_captured;"
                     "from factonio.harness.runtime_parts.resource_store import Reservation;"
@@ -475,10 +481,12 @@ class TestResourceRecovery(unittest.TestCase):
             later = store.Reservation({"browser": 1}, "b", "svc")
             try:
                 self.assertIsNotNone(later.poll(CAPS))  # the child still uses label 0
+                release.touch()
                 until(lambda: later.poll(CAPS) is None, timeout=30)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child, 0)
             finally:
+                release.touch()
                 later.close()
 
     def test_standalone_run_hooks_refuses_loosened_claims_and_invalid_plans_before_any_command(self):

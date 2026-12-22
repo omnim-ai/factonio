@@ -53,6 +53,9 @@ export class Hooks {
   private readonly effects = new Set<string>()
   private readonly visited = new Set<string>()
   private pending: (() => unknown)[] = []
+  private layout: (() => unknown)[] = []
+  /** While true, passive effects stay queued after a commit, as before React gets to run them. */
+  holdPassive = false
   private path = 'root'
   private idx = 0
 
@@ -81,14 +84,14 @@ export class Hooks {
   }
 
   /** Re-run on a deps change, first calling the previous run's cleanup; unmount runs the last cleanup. */
-  useEffect(fn: () => unknown, deps?: Deps): void {
+  useEffect(fn: () => unknown, deps?: Deps, queue: 'pending' | 'layout' = 'pending'): void {
     const k = this.slot()
     this.effects.add(k)
     const prev = this.store.get(k) as DepsSlot | undefined
     const slot: DepsSlot = { deps, cleanup: prev?.cleanup }
     this.store.set(k, slot)
     if (prev !== undefined && sameDeps(deps, prev.deps)) return
-    this.pending.push(() => {
+    this[queue].push(() => {
       slot.cleanup?.()
       const out = fn()
       slot.cleanup = typeof out === 'function' ? out as () => void : undefined
@@ -104,10 +107,11 @@ export class Hooks {
     return value
   }
 
-  /** Run queued effects after refs are attached (React's commit phase). */
+  /** Run queued effects after refs are attached (React's commit phase): layout effects first, then passive ones. */
   flush(): void {
-    const queue = this.pending
-    this.pending = []
+    const queue = [...this.layout, ...(this.holdPassive ? [] : this.pending)]
+    this.layout = []
+    if (!this.holdPassive) this.pending = []
     for (const fn of queue) fn()
   }
 
@@ -130,6 +134,7 @@ export class Hooks {
   /** Unmount everything: run every effect cleanup and forget all state. */
   unmount(): void {
     this.pending = []
+    this.layout = []
     for (const k of [...this.store.keys()]) this.drop(k)
     this.outputs.clear()
     this.dirty.clear()
@@ -294,6 +299,7 @@ mock.module('react', () => ({
   useState: (init: unknown) => env.hooks.useState(init),
   useRef: (init: unknown) => env.hooks.useRef(init),
   useEffect: (fn: () => unknown, deps?: Deps) => { env.hooks.useEffect(fn, deps) },
+  useLayoutEffect: (fn: () => unknown, deps?: Deps) => { env.hooks.useEffect(fn, deps, 'layout') },
   useMemo: (fn: () => unknown, deps?: Deps) => env.hooks.useMemo(fn, deps),
 }))
 mock.module('react/jsx-runtime', () => ({ jsx, jsxs: jsx, Fragment: 'fragment' }))

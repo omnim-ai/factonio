@@ -770,7 +770,9 @@ def resources_policy(settings: Mapping[str, Any], rows: Optional[list[dict[str, 
     resubmitted), the Resources tab switch and the name and slot rules in words. An invalid ``settings.resources``
     or an unreadable store serves no items and an ``error`` (never an idle reading)."""
     capacities, error = _capacities(settings)
-    if error is None and rows is None:
+    if error is not None:
+        rows = []
+    elif rows is None:
         try:
             rows = _live_rows()
         except StoreUnavailableError as exc:

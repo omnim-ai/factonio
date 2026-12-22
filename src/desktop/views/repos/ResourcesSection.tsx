@@ -3,7 +3,7 @@ import type { FormEvent, ReactNode } from 'react'
 import { useLastGood } from '../../api/live'
 import { usePendingLocks } from '../../api/locks'
 import { pageHref } from '../../api/routes'
-import { host, useEffect, useMemo, useQueryClient, useRef, useState } from '../../api/runtime'
+import { host, useEffect, useLayoutEffect, useMemo, useQueryClient, useRef, useState } from '../../api/runtime'
 import type { ResourcesWrite } from '../../api/v2'
 import { parseV2Error, putResources, v2Key } from '../../api/v2'
 import { Glyph } from '../../components/Glyph'
@@ -73,7 +73,8 @@ function useReading(resources: ResourcesPolicyV2 | undefined) {
   const config = configOf(resources)
   const reading = useMemo<Reading>(() => ({ config }), [config])
   const latestRef = useRef(reading)
-  useEffect(() => { latestRef.current = reading }, [reading])
+  // In the commit itself: a preview answered before the passive effects run must not still see the reading it replaced.
+  useLayoutEffect(() => { latestRef.current = reading }, [reading])
   const fresh = (edit: Edit) => edit.reading === null || (edit.reading.config !== null && edit.reading === latestRef.current)
   return { reading, fresh, readable: () => latestRef.current.config !== null }
 }

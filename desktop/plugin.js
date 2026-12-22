@@ -108,7 +108,7 @@ function groupBy(list, key) {
 }
 
 // src/desktop/api/runtime.ts
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { EmptyState, PALETTE_AREA, PANES_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, STATUSBAR_AREAS, TRANSCRIPT_DIRECTIVE_AREA, host, useQuery, useQueryClient, useValue } from "@hermes/plugin-sdk";
 
 // src/desktop/api/host.ts
@@ -9776,7 +9776,6 @@ function FormBar({ d, max, saving, blocked, onCancel, onRemove }) {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "cancel-resources",
-        disabled: saving,
         onClick: onCancel,
         children: "Cancel"
       }, "c"),
@@ -9858,7 +9857,7 @@ function NameField({ d, hint, error, onChange }) {
 }
 function ResourceForm({ d, usage, hints, max, onChange, error, saving, busy, note, blocked, onSubmit, onCancel, onRemove }) {
   const onKeyDown = (e) => {
-    if (e.key === "Escape" && !saving) {
+    if (e.key === "Escape") {
       e.preventDefault();
       onCancel();
     }
@@ -10014,7 +10013,7 @@ function useReading(resources) {
   const config = configOf(resources);
   const reading = useMemo(() => ({ config }), [config]);
   const latestRef = useRef(reading);
-  useEffect(() => {
+  useLayoutEffect(() => {
     latestRef.current = reading;
   }, [reading]);
   const fresh = (edit) => edit.reading === null || edit.reading.config !== null && edit.reading === latestRef.current;
