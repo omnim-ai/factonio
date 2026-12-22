@@ -22,81 +22,137 @@ import tempfile as tempfile  # seam: submodules resolve ``factonio.repos.tempfil
 import time as time
 from contextlib import closing as closing
 from pathlib import Path as Path
+from typing import TYPE_CHECKING
 from typing import Any as Any
 from typing import Iterable as Iterable
 from typing import Optional as Optional
 
-from ..config.config import (
-    DESIGN_APPROVAL_POLICIES,
-    DESIGN_PROVIDERS,
-    MERGE_POLICIES,
-    PUBLISH_POLICIES,
-    RIGOR_LEVELS,
-    get_repo,
-    list_repos,
-    load_settings,
-    repos_store_lock,
-    resolve_publish_policy,
-    save_settings,
-    single_line,
-)
-from ..foundation.git_cli import git_err, parse_status_z, run_gh, run_git
-from ..metrics import capture_metrics_snapshot
-from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
-from ..foundation.validators import (
-    OWNER_REPO_RE,
-    normalize_repo,
-    require_clean_str,
-    validate_branch_field,
-    validate_default_branch,
-    validate_full_sha,
-    validate_git_ref_name,
-    validate_pr_number,
-)
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS, scrub_loosening_hints
-from . import git_ops, pr_gate, repo_fields, worktrees
-from .close_archive import archive_workstream, close_pr
-from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
-from .git_ops import (
-    assess_trunk_drift,
-    compute_patch_id,
-    ensure_worktrees_excluded,
-    seed_stacked_branch,
-    verify_patch_continuity,
-)
-from .pr_gate import inspect_pr_gate, inspect_stack_gate
-from .publish_change import publish_pr
-from .publish_merge import inspect_change_gate, land_change, merge_pr
-from .countersign import (
-    COUNTERSIGN_OWNER_ONLY_ERROR,
-    CountersignConflictError,
-    CountersignForgeError,
-    CountersignOwnerOnlyError,
-    CountersignUnavailableError,
-    countersign_change,
-    countersign_specialists,
-    revoke_countersign,
-)
-from .registry import (
-    SPECIALIST_POLICY_OWNER_ONLY_ERROR,
-    RepoNotFoundError,
-    SpecialistPolicyConflictError,
-    SpecialistPolicyOwnerOnlyError,
-    SpecialistPolicyUnavailableError,
-    add_repo,
-    remove_repo,
-    update_repo,
-    write_specialist_policy,
-)
-from .repo_fields import (
-    AGENT_EDITABLE_REPO_FIELDS,
-    EDITABLE_REPO_FIELDS,
-    OWNER_ONLY_REPO_FIELDS,
-    owner_only_fields_error,
-)
-from .repo_github import inspect_github_repo
-from .restack import inspect_pr_patch_id, restack_pr, restack_stack
-from .worktrees import audit_worktrees, prune_safe_worktrees, strip_regenerable_worktrees
+from ..foundation.lazy_exports import lazy_exports
+
+if TYPE_CHECKING:
+    from ..config.config import (
+        DESIGN_APPROVAL_POLICIES,
+        DESIGN_PROVIDERS,
+        MERGE_POLICIES,
+        PUBLISH_POLICIES,
+        RIGOR_LEVELS,
+        get_repo,
+        list_repos,
+        load_settings,
+        repos_store_lock,
+        resolve_publish_policy,
+        save_settings,
+        single_line,
+    )
+    from ..foundation.git_cli import git_err, parse_status_z, run_gh, run_git
+    from ..metrics import capture_metrics_snapshot
+    from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
+    from ..foundation.validators import (
+        OWNER_REPO_RE,
+        normalize_repo,
+        require_clean_str,
+        validate_branch_field,
+        validate_default_branch,
+        validate_full_sha,
+        validate_git_ref_name,
+        validate_pr_number,
+    )
+    from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS, scrub_loosening_hints
+    from . import git_ops, pr_gate, repo_fields, worktrees
+    from .close_archive import archive_workstream, close_pr
+    from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
+    from .git_ops import (
+        assess_trunk_drift,
+        compute_patch_id,
+        ensure_worktrees_excluded,
+        seed_stacked_branch,
+        verify_patch_continuity,
+    )
+    from .pr_gate import inspect_pr_gate, inspect_stack_gate
+    from .publish_change import publish_pr
+    from .publish_merge import inspect_change_gate, land_change, merge_pr
+    from .countersign import (
+        COUNTERSIGN_OWNER_ONLY_ERROR,
+        CountersignConflictError,
+        CountersignForgeError,
+        CountersignOwnerOnlyError,
+        CountersignUnavailableError,
+        countersign_change,
+        countersign_specialists,
+        revoke_countersign,
+    )
+    from .registry import (
+        SPECIALIST_POLICY_OWNER_ONLY_ERROR,
+        RepoNotFoundError,
+        SpecialistPolicyConflictError,
+        SpecialistPolicyOwnerOnlyError,
+        SpecialistPolicyUnavailableError,
+        add_repo,
+        remove_repo,
+        update_repo,
+        write_specialist_policy,
+    )
+    from .repo_fields import (
+        AGENT_EDITABLE_REPO_FIELDS,
+        EDITABLE_REPO_FIELDS,
+        OWNER_ONLY_REPO_FIELDS,
+        owner_only_fields_error,
+    )
+    from .repo_github import inspect_github_repo
+    from .restack import inspect_pr_patch_id, restack_pr, restack_stack
+    from .worktrees import audit_worktrees, prune_safe_worktrees, strip_regenerable_worktrees
+
+    # Patch seams: submodules resolve these names on this module at call time.
+    _run_gh = git_ops.run_gh_default
+    _run_git = git_ops.run_git_default
+    _run_git_ro = git_ops.run_git_ro_default
+    _graphql_sleep = pr_gate.graphql_sleep_default
+    _require_clean_str = require_clean_str
+    _dirty_inventory = worktrees.dirty_inventory
+    _guarded_cleanup = worktrees.guarded_cleanup
+    _branch_housekeeping = worktrees.housekeep_branch
+
+    # Legacy private names of the former ``repos.py`` that callers and tests still import.
+    _CLEARABLE_REPO_FIELDS = repo_fields.CLEARABLE_REPO_FIELDS
+    _validate_publish_policy = repo_fields.validate_publish_policy
+    _PR_GATE_QUERY = pr_gate.PR_GATE_QUERY
+    _GateQueryError = pr_gate.GateQueryError
+    _gate_graphql = pr_gate.gate_graphql
+    _parse_worktree_porcelain = worktrees.parse_worktree_porcelain
+else:
+    __getattr__ = lazy_exports(globals(), {
+        "..config.config": "DESIGN_APPROVAL_POLICIES DESIGN_PROVIDERS MERGE_POLICIES PUBLISH_POLICIES RIGOR_LEVELS "
+        "get_repo list_repos load_settings repos_store_lock resolve_publish_policy save_settings single_line",
+        "..foundation.git_cli": "git_err parse_status_z run_gh run_git",
+        "..metrics": "capture_metrics_snapshot",
+        "..foundation.store_kanban": "open_kanban_ro resolve_kanban_db_path",
+        "..foundation.validators": "OWNER_REPO_RE normalize_repo require_clean_str validate_branch_field "
+        "validate_default_branch validate_full_sha validate_git_ref_name validate_pr_number "
+        "_require_clean_str=require_clean_str",
+        "..foundation.vocabulary": "INACTIVE_CARD_STATUSES WORKTREE_BUCKETS scrub_loosening_hints",
+        ".close_archive": "archive_workstream close_pr",
+        ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
+        ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
+        "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",
+        ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
+        "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
+        ".publish_change": "publish_pr",
+        ".publish_merge": "inspect_change_gate land_change merge_pr",
+        ".countersign": "COUNTERSIGN_OWNER_ONLY_ERROR CountersignConflictError CountersignForgeError "
+        "CountersignOwnerOnlyError CountersignUnavailableError countersign_change countersign_specialists "
+        "revoke_countersign",
+        ".registry": "SPECIALIST_POLICY_OWNER_ONLY_ERROR RepoNotFoundError SpecialistPolicyConflictError "
+        "SpecialistPolicyOwnerOnlyError SpecialistPolicyUnavailableError add_repo remove_repo update_repo "
+        "write_specialist_policy",
+        ".repo_fields": "AGENT_EDITABLE_REPO_FIELDS EDITABLE_REPO_FIELDS OWNER_ONLY_REPO_FIELDS "
+        "owner_only_fields_error _CLEARABLE_REPO_FIELDS=CLEARABLE_REPO_FIELDS "
+        "_validate_publish_policy=validate_publish_policy",
+        ".repo_github": "inspect_github_repo",
+        ".restack": "inspect_pr_patch_id restack_pr restack_stack",
+        ".worktrees": "audit_worktrees prune_safe_worktrees strip_regenerable_worktrees "
+        "_dirty_inventory=dirty_inventory _guarded_cleanup=guarded_cleanup _branch_housekeeping=housekeep_branch "
+        "_parse_worktree_porcelain=parse_worktree_porcelain",
+    })
 
 __all__ = [
     "COUNTERSIGN_OWNER_ONLY_ERROR",
@@ -175,20 +231,4 @@ __all__ = [
     "validate_pr_number",
 ]
 
-# Patch seams: submodules resolve these names on this module at call time.
-_run_gh = git_ops.run_gh_default
-_run_git = git_ops.run_git_default
-_run_git_ro = git_ops.run_git_ro_default
-_graphql_sleep = pr_gate.graphql_sleep_default
-_require_clean_str = require_clean_str
-_dirty_inventory = worktrees.dirty_inventory
-_guarded_cleanup = worktrees.guarded_cleanup
-_branch_housekeeping = worktrees.housekeep_branch
 
-# Legacy private names of the former ``repos.py`` that callers and tests still import.
-_CLEARABLE_REPO_FIELDS = repo_fields.CLEARABLE_REPO_FIELDS
-_validate_publish_policy = repo_fields.validate_publish_policy
-_PR_GATE_QUERY = pr_gate.PR_GATE_QUERY
-_GateQueryError = pr_gate.GateQueryError
-_gate_graphql = pr_gate.gate_graphql
-_parse_worktree_porcelain = worktrees.parse_worktree_porcelain

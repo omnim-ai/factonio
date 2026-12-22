@@ -1375,9 +1375,11 @@ class TestCardExitHooks(unittest.TestCase):
             self.assertIn("(workspace deferred to worker exit)", logs.output[0])
             self.assertEqual(register.call_count, 1)  # one-shot per card and board
             callback, *args = register.call_args.args
+            loaded = set(sys.modules)
             with contextlib.chdir(path):
                 callback(*args)  # the process exit: leaves the worktree first, then releases it
                 self.assertEqual(Path.cwd().resolve(), fx.repo.resolve())
+            self.assertEqual({m for m in set(sys.modules) - loaded if m.startswith("factonio")}, set())
             self.assertEqual((path.exists(), fx.branch_sha()), (False, sha))
             callback(*args)  # idempotent
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_other"}):
@@ -1464,6 +1466,7 @@ class TestCardExitHooks(unittest.TestCase):
         from factonio.repos import worktree_hooks
 
         boom = mock.Mock(side_effect=RuntimeError("boom"))
+        owners = {"housekeep_card_exit": "worktrees", "prune_owned_worktree_metadata": "worktree_ownership"}
         with _scratch() as (fx, _spy):
             _register_repo(fx)
             path, sha = self._pushed(fx)
@@ -1471,7 +1474,8 @@ class TestCardExitHooks(unittest.TestCase):
             trail = _trail_bytes()
 
             def swallowed(target: str) -> None:
-                with self.subTest(target), mock.patch.object(worktree_hooks, target, boom), \
+                module = "worktree_hooks" if hasattr(worktree_hooks, target) else owners[target]
+                with self.subTest(target), mock.patch(f"factonio.repos.{module}.{target}", boom), \
                         self.assertLogs("factonio.worktree_hooks", "WARNING") as logs:
                     for hook in ("on_task_completed", "on_worker_exited"):
                         self.assertIsNone(_fire(hook, tid))

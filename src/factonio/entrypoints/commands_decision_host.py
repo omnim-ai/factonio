@@ -12,8 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, NoReturn, Optional, TextIO
 
-from ..runtime import decision_host as dh
-from ..verification.decision_host import caller_verdict, typed_prefix_verdict
+from ..verification.decision_host import PROBE_CHOICES, caller_verdict, typed_prefix_verdict
 from .commands_common import emit_error_and_exit, emit_json
 
 ACTIONS = ("status", "show", "open", "decide")
@@ -22,7 +21,7 @@ ACTIONS = ("status", "show", "open", "decide")
 def build_decision_host_parser(p: Any) -> Any:
     p.add_argument("action", choices=ACTIONS, help="status | show <probe> | open [--session KEY] | decide <probe>.")
     p.add_argument("probe_id", nargs="?", default=None, help="The probe id (show, decide).")
-    p.add_argument("--choice", choices=dh.PROBE_CHOICES, default=None, help="The owner's choice (decide).")
+    p.add_argument("--choice", choices=PROBE_CHOICES, default=None, help="The owner's choice (decide).")
     p.add_argument("--session", dest="driver_session", default=None,
                    help="Session key that receives one fixed notice after the choice (open).")
     return p
@@ -33,6 +32,8 @@ def _interactive() -> bool:
 
 
 def _owner_caller(as_json: bool) -> Any:
+    from ..runtime import decision_host as dh
+
     caller = dh.cli_caller(interactive=_interactive())
     verdict = caller_verdict(caller, dh.support())
     if not verdict.allowed:
@@ -63,6 +64,8 @@ def _already_decided(view: dict[str, Any], as_json: bool) -> NoReturn:
 
 
 def _decide(args: Any, as_json: bool) -> dict[str, Any]:
+    from ..runtime import decision_host as dh
+
     caller = _owner_caller(as_json)
     if args.probe_id is None or args.choice is None:
         emit_error_and_exit("decide needs a probe id and --choice; nothing was recorded.", as_json)
@@ -89,6 +92,8 @@ def _decide(args: Any, as_json: bool) -> dict[str, Any]:
 
 
 def _open(args: Any, as_json: bool) -> dict[str, Any]:
+    from ..runtime import decision_host as dh
+
     caller = _owner_caller(as_json)
     try:
         return {"request": dh.open_probe(caller, driver_session=args.driver_session)}
@@ -98,6 +103,8 @@ def _open(args: Any, as_json: bool) -> dict[str, Any]:
 
 
 def _actions() -> dict[str, Callable[[Any, bool], dict[str, Any]]]:
+    from ..runtime import decision_host as dh
+
     return {
         "status": lambda args, as_json: {"decision_support": dh.support()},
         "show": lambda args, as_json: {"request": dh.probe_view(str(args.probe_id), "cli")},
@@ -120,6 +127,8 @@ def _print(action: str, res: dict[str, Any]) -> None:
 
 
 def handle_decision_host(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..runtime import decision_host as dh
+
     try:
         res = _actions()[args.action](args, as_json)
     except dh.DecisionRefused as exc:

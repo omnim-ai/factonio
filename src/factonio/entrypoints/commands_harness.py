@@ -7,26 +7,8 @@ import shlex
 import sys
 from typing import Any, Callable, Optional
 
-from ..harness import (
-    ARCH_STARTER_STACKS,
-    DEFAULT_HOOK_TIMEOUT,
-    DEFAULT_STARTER_BACKEND,
-    DEFAULT_STARTER_NAME,
-    FORMAL_STARTER_BACKENDS,
-    O11Y_STARTER_STACKS,
-    STORAGE_ADVISORY_TEXT,
-    prove_probe_sensitivity,
-    not_run_reason,
-    run_mechanical_checks,
-    scaffold_arch_starter,
-    scaffold_structure_starter,
-    scaffold_flag_starter,
-    scaffold_formal_starter,
-    scaffold_o11y_starter,
-    verify_formal_trace,
-)
 from ..foundation.journey_contract import format_ms
-from ..harness.structure_starter import STRUCTURE_STARTER_STACKS
+from ..foundation.vocabulary import DEFAULT_HOOK_TIMEOUT, FORMAL_STARTER_BACKENDS
 
 
 def _print_visual_baseline_changes(res: dict[str, Any]) -> None:
@@ -70,6 +52,8 @@ def _print_gap_category(cat: dict[str, Any]) -> None:
 
 
 def _print_storage_advisories(codes: Any) -> None:
+    from ..harness import STORAGE_ADVISORY_TEXT
+
     for code in codes or []:
         print(f"  advisory: {code} ({STORAGE_ADVISORY_TEXT.get(code, '')})")
 
@@ -154,6 +138,8 @@ def _print_harness_journeys(res: dict[str, Any]) -> None:
 
 
 def _print_harness_check(res: dict[str, Any]) -> None:
+    from ..harness import not_run_reason
+
     print(f"{'OK' if res['ok'] else 'FAIL'}: {res['repo']} harness ({res['mode']})")
     for err in res["errors"]:
         print(f"  Error: {err}")
@@ -595,6 +581,8 @@ def hook_timeout(args: Any) -> int:
 
 
 def run_harness_prove_sensitivity(args: Any) -> dict[str, Any]:
+    from ..harness import prove_probe_sensitivity
+
     if not getattr(args, "cmd", None) or not getattr(args, "negative_cmd", None):
         raise ValueError("harness prove-sensitivity requires --cmd \"<positive>\" and --negative-cmd \"<faulted>\"")
     return prove_probe_sensitivity(args.repo, command=args.cmd, negative_command=args.negative_cmd,
@@ -602,6 +590,8 @@ def run_harness_prove_sensitivity(args: Any) -> dict[str, Any]:
 
 
 def run_harness_verify_trace(args: Any) -> dict[str, Any]:
+    from ..harness import verify_formal_trace
+
     if not getattr(args, "config_path", None) or not getattr(args, "trace_path", None):
         raise ValueError("harness verify-trace requires --config <trace_config.json> and --trace <trace.jsonl>")
     return verify_formal_trace(args.repo, config_path=args.config_path, trace_path=args.trace_path,
@@ -610,11 +600,15 @@ def run_harness_verify_trace(args: Any) -> dict[str, Any]:
 
 
 def run_harness_run_mechanical_checks(args: Any) -> dict[str, Any]:
+    from ..harness import run_mechanical_checks
+
     return run_mechanical_checks(args.repo, holdout_dir=getattr(args, "holdout_dir", None), base_ref=args.base_ref,
                                 timeout=hook_timeout(args), unit=getattr(args, "unit", None))
 
 
 def run_harness_formal_starter(args: Any) -> dict[str, Any]:
+    from ..harness import DEFAULT_STARTER_BACKEND, DEFAULT_STARTER_NAME, scaffold_formal_starter
+
     if getattr(args, "force", False):
         raise ValueError("harness formal-starter never overwrites existing files; --force is not supported")
     if not getattr(args, "stack", None):
@@ -631,6 +625,8 @@ def run_harness_formal_starter(args: Any) -> dict[str, Any]:
 
 
 def _o11y_starter_refusal(args: Any) -> Optional[str]:
+    from ..harness import O11Y_STARTER_STACKS
+
     if getattr(args, "force", False):
         return "harness o11y-starter never overwrites existing files; --force is not supported"
     for flag in ("name", "backend"):
@@ -644,6 +640,8 @@ def _o11y_starter_refusal(args: Any) -> Optional[str]:
 
 def run_harness_o11y_starter(args: Any) -> dict[str, Any]:
     """Unsupported or missing arguments are a ``refused`` result (``REFUSED:``, exit 1), never a write."""
+    from ..harness import scaffold_o11y_starter
+
     dry_run = bool(getattr(args, "dry_run", False))
     stack = getattr(args, "stack", None)
     refusal = _o11y_starter_refusal(args)
@@ -657,6 +655,8 @@ def run_harness_o11y_starter(args: Any) -> dict[str, Any]:
 
 
 def run_harness_flag_starter(args: Any) -> dict[str, Any]:
+    from ..harness import scaffold_flag_starter
+
     for flag, set_ in (("--force", getattr(args, "force", False)), ("--stack", getattr(args, "stack", None) is not None),
                        ("--name", getattr(args, "name", None) is not None),
                        ("--backend", getattr(args, "backend", None) is not None)):
@@ -670,6 +670,8 @@ def run_harness_flag_starter(args: Any) -> dict[str, Any]:
 
 
 def _arch_starter_refusal(args: Any) -> Optional[str]:
+    from ..harness import ARCH_STARTER_STACKS
+
     if getattr(args, "force", False):
         return "harness arch-starter never overwrites existing files; --force is not supported"
     for flag in ("name", "backend"):
@@ -683,6 +685,8 @@ def _arch_starter_refusal(args: Any) -> Optional[str]:
 
 def run_harness_arch_starter(args: Any) -> dict[str, Any]:
     """Unsupported or missing arguments are a ``refused`` result (``REFUSED:``, exit 1), never a write."""
+    from ..harness import scaffold_arch_starter
+
     dry_run = bool(getattr(args, "dry_run", False))
     refusal = _arch_starter_refusal(args)
     if refusal is not None:
@@ -695,6 +699,8 @@ def run_harness_arch_starter(args: Any) -> dict[str, Any]:
 
 
 def _structure_starter_refusal(args: Any) -> Optional[str]:
+    from ..harness.structure_starter import STRUCTURE_STARTER_STACKS
+
     if getattr(args, "force", False):
         return "harness structure-starter never overwrites existing files; --force is not supported"
     for flag in ("name", "backend"):
@@ -709,6 +715,8 @@ def _structure_starter_refusal(args: Any) -> Optional[str]:
 def run_harness_structure_starter(args: Any) -> dict[str, Any]:
     """Unsupported arguments are a ``refused`` result (``REFUSED:``, exit 1), never a write; ``--stack`` defaults to
     ``generic``."""
+    from ..harness import scaffold_structure_starter
+
     dry_run = bool(getattr(args, "dry_run", False))
     refusal = _structure_starter_refusal(args)
     if refusal is not None:

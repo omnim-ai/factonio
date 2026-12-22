@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..harness import HOOK_KINDS
-from ..foundation.vocabulary import LAND_METHODS, TRIAGE_ACTIONS
+from ..foundation.vocabulary import HOOK_KINDS, LAND_METHODS, TRIAGE_ACTIONS
 from .agent_tools_common import ALLOW_CLOSED_SCHEMA, CHANGE_ID_SCHEMA, UNIT_SCHEMA
 
 

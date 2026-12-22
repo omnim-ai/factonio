@@ -368,7 +368,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         self.assertEqual(props["repro_test_path"]["type"], "string")
         self.assertNotIn("repro_test_path", tool["schema"]["parameters"]["required"])
         args = {"repo": "acme/sample", "workstream": WORKSTREAM, "title": "x", "body": "y"}
-        with mock.patch("factonio.entrypoints.agent_tools.spawn_build_card", return_value={"ok": True}) as spawn:
+        with mock.patch("factonio.orchestrator.spawn_build_card", return_value={"ok": True}) as spawn:
             tool["handler"](dict(args))
             tool["handler"]({**args, "repro_test_path": None})
             tool["handler"]({**args, "repro_test_path": 5})

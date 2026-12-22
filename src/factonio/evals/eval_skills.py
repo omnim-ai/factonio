@@ -15,7 +15,6 @@ and an offline A/B between two of them, or one of them against a disqualified ca
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import re
@@ -43,6 +42,10 @@ from .blinding import (
     sanitize_transcript as sanitize_transcript,
     transcript_text as transcript_text,
 )
+from .eval_args import (
+    DEFAULT_HARD_TOKENS as DEFAULT_HARD_TOKENS, DEFAULT_SOFT_TOKENS as DEFAULT_SOFT_TOKENS,
+    EVAL_ACTIONS as EVAL_ACTIONS, add_eval_arguments as add_eval_arguments,
+)
 from .contracts import SKILL_CONTRACTS as SKILL_CONTRACTS, score_skill_contract as score_skill_contract
 from .outcomes import rubric_checks as rubric_checks, score_rubric_compliance as score_rubric_compliance
 
@@ -50,14 +53,6 @@ _SKILL_CONTRACTS = SKILL_CONTRACTS  # legacy private name
 _TRUSTED_BIN_DIRS = TRUSTED_BIN_DIRS  # legacy private name
 _VENDOR_ALIASES = VENDOR_ALIASES  # legacy private name
 
-EVAL_ACTIONS: tuple[str, ...] = ("ab", "audit", "bloat", "portability")
-_EVAL_PHASE_HELP = (
-    "Phase (define, design, build, verify-code, verify-behavior, verify-formal, verify-specialist, orchestrator, onboard, assess; "
-    "legacy implement, "
-    "verify-diff and verify-blackbox are accepted); required for ab and audit."
-)
-DEFAULT_SOFT_TOKENS = 3000
-DEFAULT_HARD_TOKENS = 4500
 CHARS_PER_TOKEN = 4
 
 
@@ -470,37 +465,6 @@ def evaluate_blind_ab(
 
 
 # --- CLI (shared by `hermes factonio eval` and tools/eval_skills.py) --------------------
-
-
-def add_eval_arguments(parser: argparse.ArgumentParser, *, json_default: Any = False) -> None:
-    """Add the `eval {ab|audit|bloat|portability}` arguments (positional action, no nested subparsers)."""
-    parser.add_argument("action", choices=list(EVAL_ACTIONS),
-                        help="ab: blind A/B; audit: barrier leaks; bloat: skill size; portability: forge/language wording.")
-    parser.add_argument("inputs", nargs="+",
-                        help="ab: two candidate files; audit: transcript file(s); bloat: SKILL.md path(s) or skill directories; "
-                             "portability: Markdown file(s) or directories (every *.md, recursively).")
-    parser.add_argument("--phase", default=None, help=_EVAL_PHASE_HELP)
-    parser.add_argument("--seed", default=None, help="ab: deterministic blinding seed (default: content hash).")
-    parser.add_argument("--label-a", default=None, help="ab: label of the first candidate (default: file name).")
-    parser.add_argument("--label-b", default=None, help="ab: label of the second candidate (default: file name).")
-    parser.add_argument("--model-a", default=None, help="ab: model that produced the first candidate (vendor check).")
-    parser.add_argument("--model-b", default=None, help="ab: model that produced the second candidate (vendor check).")
-    parser.add_argument("--provider-a", default=None, help="ab: provider of the first candidate (vendor check).")
-    parser.add_argument("--provider-b", default=None, help="ab: provider of the second candidate (vendor check).")
-    parser.add_argument("--judge-model", default=None, help="ab: judge model checked for cross-vendor independence.")
-    parser.add_argument("--judge-provider", default=None, help="ab: judge provider (vendor check when the model is ambiguous).")
-    parser.add_argument("--strict-vendor", action="store_true",
-                        help="ab: fail closed when any candidate or judge vendor is unknown or the judge shares a candidate vendor.")
-    parser.add_argument("--record", "--record-trail", dest="record", action="store_true",
-                        help="ab: log a skill_eval decision (phase=eval) to trail.db.")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="ab: evaluate and print only; never write trail.db (overrides --record).")
-    parser.add_argument("--baseline", default=None, help="bloat: baseline SKILL.md path for a size delta.")
-    parser.add_argument("--soft-tokens", type=int, default=DEFAULT_SOFT_TOKENS, help="bloat: warn above this many tokens.")
-    parser.add_argument("--hard-tokens", type=int, default=DEFAULT_HARD_TOKENS, help="bloat: over_budget above this many tokens.")
-    parser.add_argument("--fail-on-over-budget", "--strict", dest="fail_on_over_budget", action="store_true",
-                        help="bloat: exit 1 when any skill is over_budget (default: report only, exit 0).")
-    parser.add_argument("--json", action="store_true", default=json_default, help="Output machine-readable JSON.")
 
 
 def _load_input(path_str: str) -> Any:

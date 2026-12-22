@@ -1393,7 +1393,7 @@ class TestParallelHooks(unittest.TestCase):
             tool = ctx.tools["factonio_bootstrap_verify"]
             self.assertEqual(tool["schema"]["parameters"]["properties"]["parallel_hooks"]["type"], "boolean")
             for args, want in (({"parallel_hooks": True}, True), ({}, False)):
-                with self.subTest(args=args), mock.patch("factonio.entrypoints.agent_tools.check_harness",
+                with self.subTest(args=args), mock.patch("factonio.harness.check_harness",
                                                          return_value={"ok": True}) as chk:
                     tool["handler"]({"action": "check", "repo": str(home), "run_hooks": True, **args})
                     self.assertIs(chk.call_args.kwargs["parallel_hooks"], want)
@@ -1402,7 +1402,7 @@ class TestParallelHooks(unittest.TestCase):
         run = TestSurfaces()._cli()
         for argv, want in ((("--parallel-hooks",), True), ((), False)):
             with self.subTest(argv=argv), isolated_hermes_home(stores=True) as home, \
-                    mock.patch("factonio.entrypoints.commands.check_harness", return_value={"ok": True}) as chk:
+                    mock.patch("factonio.harness.check_harness", return_value={"ok": True}) as chk:
                 code, _, err = run("harness", "check", str(home), "--run-hooks", *argv, "--json")
                 self.assertEqual(code, 0, err)
                 self.assertIs(chk.call_args.kwargs["parallel_hooks"], want)

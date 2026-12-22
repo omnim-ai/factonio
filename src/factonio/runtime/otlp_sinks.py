@@ -30,7 +30,7 @@ import urllib.parse
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 
 from ..config.config import get_repo, get_root_hermes_home_path, list_repos, read_plugin_settings_strict, \
     save_settings
@@ -38,36 +38,10 @@ from ..foundation.store_kanban import load_runs_by_task, open_kanban_ro, resolve
     table_columns, task_workstream
 from ..foundation.validators import is_local_only_entry
 from ..foundation.vocabulary import PLUGIN_ID, VERIFY_PHASES, WORKER_PROFILE
-from ..metrics.otlp import (
-    AUTH_HEADER_ENV_VARS,
-    COMPRESSION_ENV_VARS,
-    DEFAULT_TRACES_RELPATH,
-    EXPORT_HTTP_TIMEOUT_S,
-    LIVE_HTTP_TIMEOUT_S,
-    CardFacts,
-    DecisionFacts,
-    OtlpSettings,
-    Span,
-    WorkstreamFacts,
-    encode_export_request,
-    encode_line,
-    live_card_run_spans,
-    live_decision_spans,
-    parse_otlp_headers,
-    project_workstream,
-    resolve_otlp_compression,
-    resolve_otlp_settings,
-    settings_payload,
-    trace_id_for,
-    validate_otlp_endpoint,
-)
-from ..metrics.card_repos import resolve_workstream_repo
-from ..repos.forge import repo_forge, repo_identity
-from ..trail.decisions import workstream_modes_from_trail, workstream_repos_on_conn
-from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists, workstream_column
-from ..verification.panel import card_targets, classify_phase, explicit_verify_verdict, parse_json_dict, \
-    parse_unit_slug
 from .summary_hooks import CLEAN_EXIT_KINDS
+
+if TYPE_CHECKING:
+    from ..metrics.otlp import CardFacts, DecisionFacts, OtlpSettings, Span, WorkstreamFacts
 
 logger = logging.getLogger("factonio.otlp")
 
@@ -75,7 +49,6 @@ QUEUE_MAX = 256
 WARN_INTERVAL_S = 60.0
 _OPEN_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _UNREADABLE = "config.yaml is unreadable; trace export is off"
-_OFF = OtlpSettings("off", "invalid", None, None, "default", None, "default", False, False, (_UNREADABLE,))
 _VERSION_RE = re.compile(r"^version:\s*[\"']?([0-9A-Za-z.+-]+)[\"']?\s*$", re.MULTILINE)
 _TASK_COLUMNS = ("id", "title", "status", "workstream", "assignee", "skills", "body", "model_override",
                  "provider_override", "created_at", "started_at", "completed_at")
@@ -108,6 +81,8 @@ def config_path() -> Path:
 
 
 def default_file_path() -> str:
+    from ..metrics.otlp import DEFAULT_TRACES_RELPATH
+
     return str(get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / Path(*DEFAULT_TRACES_RELPATH))
 
 
@@ -135,9 +110,17 @@ def _expand_otlp_file_path(settings: Mapping[str, Any]) -> Mapping[str, Any]:
         return settings
 
 
+def _off() -> OtlpSettings:
+    from ..metrics.otlp import OtlpSettings
+
+    return OtlpSettings("off", "invalid", None, None, "default", None, "default", False, False, (_UNREADABLE,))
+
+
 def _resolve(path: Path, default: str) -> OtlpSettings:
+    from ..metrics.otlp import resolve_otlp_settings
+
     raw = read_plugin_settings_strict(path)
-    return _OFF if raw is None else resolve_otlp_settings(_expand_otlp_file_path(raw), default_file_path=default)
+    return _off() if raw is None else resolve_otlp_settings(_expand_otlp_file_path(raw), default_file_path=default)
 
 
 def current_settings() -> OtlpSettings:
@@ -155,19 +138,25 @@ def current_settings() -> OtlpSettings:
             _MEMO[:] = [(token, settings)]
         return settings
     except Exception:
-        return _OFF
+        return _off()
 
 
 def _env_headers() -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+    from ..metrics.otlp import AUTH_HEADER_ENV_VARS, parse_otlp_headers
+
     return parse_otlp_headers(*(os.environ.get(name) for name in AUTH_HEADER_ENV_VARS))
 
 
 def _env_compression() -> str:
+    from ..metrics.otlp import COMPRESSION_ENV_VARS, resolve_otlp_compression
+
     return resolve_otlp_compression(*(os.environ.get(name) for name in COMPRESSION_ENV_VARS))
 
 
 def telemetry_status() -> dict[str, Any]:
     """The `hermes factonio telemetry` body: resolved settings, header count (never a header name or value)."""
+    from ..metrics.otlp import settings_payload
+
     headers, _ = _env_headers()
     return settings_payload(current_settings(), header_count=len(headers), compression=_env_compression())
 
@@ -176,6 +165,8 @@ def telemetry_updates(*, export: Optional[str] = None, endpoint: Optional[str] =
                       file_path: Optional[str] = None, clear_file_path: bool = False) -> dict[str, Any]:
     """The validated `config.yaml` updates for the telemetry write flags; ``ValueError`` (never echoing an endpoint)
     when a value would resolve as invalid, the root `config.yaml` is unreadable, or nothing was requested."""
+    from ..metrics.otlp import resolve_otlp_settings, validate_otlp_endpoint
+
     updates: dict[str, Any] = {}
     if export is not None:
         updates["otlp_export"] = export
@@ -269,6 +260,8 @@ def append_line(path: str, line: str) -> bool:
 def _connection(url: str, timeout: float) -> tuple[http.client.HTTPConnection, str]:
     """An unopened ``http.client`` connection to the validated ``url`` plus its request target (path only:
     `validate_otlp_endpoint` admits no user-info, query or fragment)."""
+    from ..metrics.otlp import validate_otlp_endpoint
+
     parts = urllib.parse.urlsplit(validate_otlp_endpoint(url))
     factory = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
     return factory(parts.hostname or "", parts.port, timeout=timeout), parts.path or "/"
@@ -305,6 +298,8 @@ def post_request(url: str, body: bytes, *, timeout: float) -> bool:
 
 
 def _sender_loop() -> None:
+    from ..metrics.otlp import LIVE_HTTP_TIMEOUT_S
+
     while True:
         url, body = _QUEUE.get()
         try:
@@ -327,9 +322,12 @@ def _ensure_sender() -> None:
             _SENDER["atexit"] = True
 
 
-def flush(timeout: float = LIVE_HTTP_TIMEOUT_S) -> bool:
-    """Wait at most ``timeout`` seconds for queued HTTP payloads; ``True`` when the queue drained."""
-    deadline = time.monotonic() + timeout
+def flush(timeout: Optional[float] = None) -> bool:
+    """Wait at most ``timeout`` seconds (default `LIVE_HTTP_TIMEOUT_S`) for queued HTTP payloads; ``True`` when the
+    queue drained."""
+    from ..metrics.otlp import LIVE_HTTP_TIMEOUT_S
+
+    deadline = time.monotonic() + (LIVE_HTTP_TIMEOUT_S if timeout is None else timeout)
     with _QUEUE.all_tasks_done:
         while _QUEUE.unfinished_tasks:
             remaining = deadline - time.monotonic()
@@ -368,6 +366,8 @@ def _exporting(settings: OtlpSettings) -> bool:
 
 def emit(spans: Sequence[Span], settings: Optional[OtlpSettings] = None) -> None:
     """Send one payload of ``spans`` to every enabled sink (nothing when exporting is off or ``spans`` is empty)."""
+    from ..metrics.otlp import encode_export_request, encode_line
+
     settings = settings or current_settings()
     if not spans or not _exporting(settings):
         return
@@ -384,6 +384,8 @@ def _text(value: Any) -> str:
 
 def decision_facts(row: Mapping[str, Any]) -> DecisionFacts:
     """The metadata-only facts of one `trail.db` decision row (never its ``why`` or raw evidence)."""
+    from ..metrics.otlp import DecisionFacts
+
     evidence = row.get("evidence")
     evidence = evidence if isinstance(evidence, Mapping) else {}
     hooks = evidence.get("hook_results")
@@ -400,6 +402,8 @@ def decision_facts(row: Mapping[str, Any]) -> DecisionFacts:
 
 def on_decision_written(row: Mapping[str, Any]) -> None:
     """`trail` written listener: one live payload per written decision of a non-blank Workstream."""
+    from ..metrics.otlp import live_decision_spans
+
     try:
         settings = current_settings()
         if _exporting(settings) and _text(row.get("workstream")):
@@ -436,6 +440,11 @@ def _block_event_run(event: Any) -> dict[str, Any]:
 
 def card_facts(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> CardFacts:
     """The metadata-only facts of one Factonio Card (never its title or body text)."""
+    from ..metrics.otlp import CardFacts
+    from ..verification.panel import (
+        card_targets, classify_phase, explicit_verify_verdict, parse_json_dict, parse_unit_slug,
+    )
+
     card = dict(task)
     phase = classify_phase(card)
     pr, local = card_targets(card, runs)
@@ -465,6 +474,8 @@ def _card_event(kwargs: Mapping[str, Any], event: str) -> None:
     settings = current_settings()
     if not _exporting(settings):
         return
+    from ..metrics.otlp import live_card_run_spans
+
     loaded = _load_card(task_id, kwargs.get("board"))
     if loaded is None or loaded[0].get("assignee") not in (None, WORKER_PROFILE):
         return
@@ -531,6 +542,9 @@ def _decision_row(row: sqlite3.Row) -> dict[str, Any]:
 def _read_trail(workstream: Optional[str]) -> tuple[list[DecisionFacts], dict[str, str], dict[str, str]]:
     """Every non-blank-Workstream decision (or ``workstream``'s) plus each Workstream's repo slug and mode, from one
     read-only `trail.db` snapshot; a corrupt store raises (``sqlite3.Error`` / ``OSError``), never a partial read."""
+    from ..trail.decisions import workstream_modes_from_trail, workstream_repos_on_conn
+    from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists, workstream_column
+
     path = resolve_db_path(None)
     if not trail_db_exists(path):
         return [], {}, {}
@@ -548,6 +562,8 @@ def _read_trail(workstream: Optional[str]) -> tuple[list[DecisionFacts], dict[st
 def _read_kanban(workstream: Optional[str]) -> tuple[dict[str, list[CardFacts]], dict[str, list[dict[str, Any]]]]:
     """``{workstream: [CardFacts]}`` plus the raw task rows (newest first) for every Factonio Card (archived
     included) from one read-only `kanban.db` snapshot; a corrupt or non-regular store raises ``sqlite3.Error``."""
+    from ..trail.store import read_trail_snapshot
+
     conn = open_kanban_ro(resolve_kanban_db_path(None), strict=True)
     if conn is None:
         return {}, {}
@@ -567,6 +583,8 @@ def _read_kanban(workstream: Optional[str]) -> tuple[dict[str, list[CardFacts]],
 
 
 def _forge_url(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
+    from ..repos.forge import repo_forge, repo_identity
+
     if not entry or is_local_only_entry(entry):
         return None
     try:
@@ -579,6 +597,8 @@ def _repo_facts(name: str, tasks: Sequence[Mapping[str, Any]], slug: str,
                registry: Mapping[str, Any]) -> tuple[str, Optional[str]]:
     """A Workstream's ``owner/name`` via the shared `resolve_workstream_repo` chain (Card ``- Repository:`` stamps,
     then the trail slug, then the registered Workstream prefix) and its registered forge URL."""
+    from ..metrics.card_repos import resolve_workstream_repo
+
     full = resolve_workstream_repo(name, tasks, slug or None, registry) or ""
     return full, (_forge_url(get_repo(full)) if full else None)
 
@@ -593,6 +613,8 @@ def _repo_keys(repo: str) -> set[str]:
 
 
 def _export(facts: WorkstreamFacts) -> WorkstreamExport:
+    from ..metrics.otlp import encode_export_request, encode_line, project_workstream, trace_id_for
+
     spans = project_workstream(facts)
     request = encode_export_request(spans, service_version=service_version())
     return WorkstreamExport(facts.workstream, trace_id_for(facts.workstream), len(spans),
@@ -602,6 +624,8 @@ def _export(facts: WorkstreamFacts) -> WorkstreamExport:
 def export_workstreams(workstream: Optional[str] = None, repo: Optional[str] = None) -> list[WorkstreamExport]:
     """Read-only on-demand export: one complete tree per Workstream found in `trail.db` / `kanban.db` (``workstream``
     only, filtered by ``repo``), sorted by slug. Works whatever ``otlp_export`` is; mutates no store."""
+    from ..metrics.otlp import WorkstreamFacts
+
     decisions, repos, modes = _read_trail(workstream)
     cards, tasks = _read_kanban(workstream)
     registry = list_repos()
@@ -630,6 +654,8 @@ def export_traces_url() -> str:
 
 def send_lines(url: str, lines: Sequence[str]) -> dict[str, int]:
     """POST each export line synchronously (`EXPORT_HTTP_TIMEOUT_S`, env headers, optional gzip, no redirects)."""
+    from ..metrics.otlp import EXPORT_HTTP_TIMEOUT_S
+
     sent = sum(1 for line in lines if post_request(url, line.encode("utf-8"), timeout=EXPORT_HTTP_TIMEOUT_S))
     return {"sent": sent, "failed": len(lines) - sent}
 

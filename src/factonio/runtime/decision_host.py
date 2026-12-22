@@ -32,6 +32,7 @@ from ..trail import scrub_public
 from ..verification.decision_host import (
     HTTP_SURFACES,
     INTENT_PREFIX_CHARS,
+    PROBE_CHOICES,
     Caller,
     HostFacts,
     Terms,
@@ -47,7 +48,6 @@ from ..verification.decision_host import (
 )
 
 PROBE_TTL = timedelta(minutes=30)
-PROBE_CHOICES: tuple[str, ...] = ("confirm", "decline")
 PROBE_QUESTION = "Confirm this harmless decision-host probe?"
 PROBE_EFFECTS = {False: "Records your choice on the Decision Trail. No session is notified; nothing else changes.",
                  True: ("Records your choice on the Decision Trail, then makes one attempt to queue a fixed notice for "

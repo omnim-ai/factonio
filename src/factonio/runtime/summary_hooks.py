@@ -18,9 +18,7 @@ from typing import Any, Mapping, Optional
 from ..config.config import WORKER_PROFILE, list_repos
 from ..foundation.store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..summaries import enqueue_best_effort, kick_drainer_if_pending, resolve_explicit_summary_model
-from ..verification.panel import classify_phase, explicit_verify_verdict
 from ..foundation.vocabulary import VERIFY_PHASES, scrub_public
-from .watchdog import repo_slug_for_workstream
 
 logger = logging.getLogger("factonio.summary_hooks")
 
@@ -66,6 +64,9 @@ def _factonio_task(kwargs: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def _enqueue_card_attention(task: Mapping[str, Any], event: str, **fields: Any) -> Optional[str]:
+    from ..verification.panel import classify_phase
+    from .watchdog import repo_slug_for_workstream
+
     slug = repo_slug_for_workstream(task.get("workstream"), sorted(list_repos()))
     payload = {"event": event, "title": task.get("title"), "phase": classify_phase(dict(task)), **fields}
     return enqueue_best_effort("card_attention", str(task["id"]), payload, repo_slug=slug)
@@ -89,7 +90,11 @@ def _blocked(kwargs: Mapping[str, Any]) -> Optional[str]:
 
 def _completed(kwargs: Mapping[str, Any]) -> Optional[str]:
     task = _factonio_task(kwargs)
-    if task is None or classify_phase(task) not in VERIFY_PHASES:
+    if task is None:
+        return None
+    from ..verification.panel import classify_phase, explicit_verify_verdict
+
+    if classify_phase(task) not in VERIFY_PHASES:
         return None
     verdict = explicit_verify_verdict(list(task.get("runs") or []))
     if verdict not in ATTENTION_VERDICTS:
