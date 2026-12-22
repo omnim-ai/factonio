@@ -28,209 +28,265 @@ from __future__ import annotations
 # Names the monolithic `harness.py` had at module scope and tests patch (`harness.shutil.rmtree`, ...).
 import shutil as shutil
 import subprocess as subprocess
+from typing import TYPE_CHECKING
 
-from .schema import (
-    CODE_HEALTH_META_KEYS as CODE_HEALTH_META_KEYS,
-    DEFAULT_HOOK_TIMEOUT as DEFAULT_HOOK_TIMEOUT,
-    EXTRA_SECTIONS as EXTRA_SECTIONS,
-    FORMAL_SPEC_META_KEYS as FORMAL_SPEC_META_KEYS,
-    FORMAL_SPEC_OPTIONAL_META_KEYS as FORMAL_SPEC_OPTIONAL_META_KEYS,
-    HARNESS_DIR_NAME as HARNESS_DIR_NAME,
-    HARNESS_JSON_NAME as HARNESS_JSON_NAME,
-    HARNESS_SCHEMA_VERSION as HARNESS_SCHEMA_VERSION,
-    HOOK_KINDS as HOOK_KINDS,
-    HOOK_META_KEYS as HOOK_META_KEYS,
-    MAX_DEPTH as MAX_DEPTH,
-    MAX_FILE_BYTES as MAX_FILE_BYTES,
-    MAX_OUTPUT_CHARS as MAX_OUTPUT_CHARS,
-    MAX_SCAN_FILES as MAX_SCAN_FILES,
-    MUTATION_META_KEYS as MUTATION_META_KEYS,
-    MUTATION_PROOF_KEYS as MUTATION_PROOF_KEYS,
-    PHASE_KEYS as PHASE_KEYS,
-    REQUIRED_SECTIONS as REQUIRED_SECTIONS,
-    SCAN_EXTS as SCAN_EXTS,
-    SCHEMA_MIGRATION_HINT as SCHEMA_MIGRATION_HINT,
-    SENSITIVITY_PROBE_KEYS as SENSITIVITY_PROBE_KEYS,
-    SKIP_DIRS as SKIP_DIRS,
-    SOURCE_EXTS as SOURCE_EXTS,
-    SUPPORTED_HARNESS_SCHEMA_VERSIONS as SUPPORTED_HARNESS_SCHEMA_VERSIONS,
-    SUPPORTED_RUNTIME_RUNNERS as SUPPORTED_RUNTIME_RUNNERS,
-    V3_MANIFEST_KEYS as V3_MANIFEST_KEYS,
-    V3_ONLY_MANIFEST_KEYS as V3_ONLY_MANIFEST_KEYS,
-    VERIFY_MD_NAME as VERIFY_MD_NAME,
-    VISUAL_META_KEYS as VISUAL_META_KEYS,
-    DEFAULT_SETUP_TIMEOUT as DEFAULT_SETUP_TIMEOUT,
-    MAX_SETUP_TIMEOUT as MAX_SETUP_TIMEOUT,
-    glob_matches as glob_matches,
-    migrate_manifest as migrate_manifest,
-    normalize_setup_receipt as normalize_setup_receipt,
-    normalize_setup_steps as normalize_setup_steps,
-    validate_runtime as validate_runtime,
-    validate_setup_steps as validate_setup_steps,
-    validate_watched_files as validate_watched_files,
-    watched_file_matches as watched_file_matches,
-    validate_hooks as validate_hooks,
-    validate_sensitivity_probes as validate_sensitivity_probes,
-    validate_setup_command as validate_setup_command,
-    validate_setup_timeout as validate_setup_timeout,
-)
-from .markdown import (
-    effective_hooks_and_phases as effective_hooks_and_phases,
-    render_verify_md as render_verify_md,
-    split_sections as split_sections,
-)
-from .runtime import (
-    discover_harness as discover_harness,
-    harness_env as harness_env,
-    harness_setup as harness_setup,
-    resolve_cache_env as resolve_cache_env,
-    resolve_parallel_hooks as resolve_parallel_hooks,
-    run_harness_hooks as run_harness_hooks,
-    run_setup_steps as run_setup_steps,
-    show_harness as show_harness,
-    summarize_harness_readonly as summarize_harness_readonly,
-    summarize_hook_results as summarize_hook_results,
-)
-from .detect import (
-    declared_root_commands as declared_root_commands,
-    detect_repo_profile as detect_repo_profile,
-)
-from .profiles import (
-    STORAGE_ADVISORY_TEXT as STORAGE_ADVISORY_TEXT,
-)
-from .read_only_probes import (
-    run_read_only_probes as run_read_only_probes,
-)
-from .loosening import (
-    check_formal_specs_at_commit as check_formal_specs_at_commit,
-    detect_harness_gate_loosening as detect_harness_gate_loosening,
-)
-from .check import (
-    check_harness as check_harness,
-    list_journeys as list_journeys,
-)
-from .mechanical_checks import (
-    MECHANICAL_CHECKS_MAX_ENTRIES as MECHANICAL_CHECKS_MAX_ENTRIES,
-    remove_temp_dir as remove_temp_dir,
-    resolve_holdout_scope as resolve_holdout_scope,
-    run_mechanical_checks as run_mechanical_checks,
-    walk_scenarios as walk_scenarios,
-)
-from .mechanical_verify import (
-    run_mechanical_verify_local as run_mechanical_verify_local,
-    scenario_inventory as scenario_inventory,
-)
-from .prove import (
-    bootstrap_verify_harness as bootstrap_verify_harness,
-    migrate_harness as migrate_harness,
-    prove_probe_sensitivity as prove_probe_sensitivity,
-    prove_red_before_green as prove_red_before_green,
-    scaffold_arch_starter as scaffold_arch_starter,
-    scaffold_structure_starter as scaffold_structure_starter,
-    scaffold_formal_starter as scaffold_formal_starter,
-    scaffold_flag_starter as scaffold_flag_starter,
-    scaffold_o11y_starter as scaffold_o11y_starter,
-    verify_formal_model as verify_formal_model,
-    verify_formal_trace as verify_formal_trace,
-)
-from .audit import (
-    audit_harness as audit_harness,
-    classify_harness_drift as classify_harness_drift,
-)
-from .loosening import audit_stateful_core as audit_stateful_core
-from .gaps import gap_report as gap_report
-from .approval import (
-    HarnessApprovalError as HarnessApprovalError,
-    approve_harness as approve_harness,
-    compute_harness_command_digest as compute_harness_command_digest,
-    enforce_harness_approval as enforce_harness_approval,
-    evaluate_approval_match as evaluate_approval_match,
-    extract_harness_commands as extract_harness_commands,
-    get_harness_approval_status as get_harness_approval_status,
-    read_harness_at_ref as read_harness_at_ref,
-    require_harness_approved as require_harness_approved,
-    resolve_approval_key as resolve_approval_key,
-)
-from .reports import (
-    canonical_report as canonical_report,
-    evaluate_report as evaluate_report,
-    report_loosening as report_loosening,
-)
-from .storage import (
-    storage_diagnostics as storage_diagnostics,
-)
-from .formal_starter import (
-    DEFAULT_STARTER_BACKEND as DEFAULT_STARTER_BACKEND,
-    DEFAULT_STARTER_NAME as DEFAULT_STARTER_NAME,
-    EMITTER_EXT as EMITTER_EXT,
-    FORMAL_STARTER_BACKENDS as FORMAL_STARTER_BACKENDS,
-    FORMAL_STARTER_STACKS as FORMAL_STARTER_STACKS,
-    render_formal_starter as render_formal_starter,
-)
-from .o11y_starter import (
-    O11Y_STARTER_STACKS as O11Y_STARTER_STACKS,
-)
-from .arch_starter import (
-    ARCH_STARTER_STACKS as ARCH_STARTER_STACKS,
-)
-from .dep_snapshot import (
-    setup_with_dep_cache as setup_with_dep_cache,
-)
-from .runtime import (
-    CACHE_SLOTS as CACHE_SLOTS,
-    INUSE_LOCK as INUSE_LOCK,
-    cache_root_path as cache_root_path,
-    effective_stack_metadata as effective_stack_metadata,
-    fchmod_nofollow as fchmod_nofollow,
-    SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
-    minimal_subprocess_env as minimal_subprocess_env,
-    run_git as run_git,
-)
+from ..foundation.lazy_exports import lazy_exports
 
-from . import (
-    schema as _schema,
-    markdown as _markdown,
-    runtime as _runtime,
-    detect as _detect,
-    read_only_probes as _read_only_probes,
-    loosening as _loosening,
-    mechanical_checks as _mechanical_checks,
-    prove as _prove,
-)
+if TYPE_CHECKING:
+    from .schema import (
+        CODE_HEALTH_META_KEYS as CODE_HEALTH_META_KEYS,
+        DEFAULT_HOOK_TIMEOUT as DEFAULT_HOOK_TIMEOUT,
+        EXTRA_SECTIONS as EXTRA_SECTIONS,
+        FORMAL_SPEC_META_KEYS as FORMAL_SPEC_META_KEYS,
+        FORMAL_SPEC_OPTIONAL_META_KEYS as FORMAL_SPEC_OPTIONAL_META_KEYS,
+        HARNESS_DIR_NAME as HARNESS_DIR_NAME,
+        HARNESS_JSON_NAME as HARNESS_JSON_NAME,
+        HARNESS_SCHEMA_VERSION as HARNESS_SCHEMA_VERSION,
+        HOOK_KINDS as HOOK_KINDS,
+        HOOK_META_KEYS as HOOK_META_KEYS,
+        MAX_DEPTH as MAX_DEPTH,
+        MAX_FILE_BYTES as MAX_FILE_BYTES,
+        MAX_OUTPUT_CHARS as MAX_OUTPUT_CHARS,
+        MAX_SCAN_FILES as MAX_SCAN_FILES,
+        MUTATION_META_KEYS as MUTATION_META_KEYS,
+        MUTATION_PROOF_KEYS as MUTATION_PROOF_KEYS,
+        PHASE_KEYS as PHASE_KEYS,
+        REQUIRED_SECTIONS as REQUIRED_SECTIONS,
+        SCAN_EXTS as SCAN_EXTS,
+        SCHEMA_MIGRATION_HINT as SCHEMA_MIGRATION_HINT,
+        SENSITIVITY_PROBE_KEYS as SENSITIVITY_PROBE_KEYS,
+        SKIP_DIRS as SKIP_DIRS,
+        SOURCE_EXTS as SOURCE_EXTS,
+        SUPPORTED_HARNESS_SCHEMA_VERSIONS as SUPPORTED_HARNESS_SCHEMA_VERSIONS,
+        SUPPORTED_RUNTIME_RUNNERS as SUPPORTED_RUNTIME_RUNNERS,
+        V3_MANIFEST_KEYS as V3_MANIFEST_KEYS,
+        V3_ONLY_MANIFEST_KEYS as V3_ONLY_MANIFEST_KEYS,
+        VERIFY_MD_NAME as VERIFY_MD_NAME,
+        VISUAL_META_KEYS as VISUAL_META_KEYS,
+        DEFAULT_SETUP_TIMEOUT as DEFAULT_SETUP_TIMEOUT,
+        MAX_SETUP_TIMEOUT as MAX_SETUP_TIMEOUT,
+        glob_matches as glob_matches,
+        migrate_manifest as migrate_manifest,
+        normalize_setup_receipt as normalize_setup_receipt,
+        normalize_setup_steps as normalize_setup_steps,
+        validate_runtime as validate_runtime,
+        validate_setup_steps as validate_setup_steps,
+        validate_watched_files as validate_watched_files,
+        watched_file_matches as watched_file_matches,
+        validate_hooks as validate_hooks,
+        validate_sensitivity_probes as validate_sensitivity_probes,
+        validate_setup_command as validate_setup_command,
+        validate_setup_timeout as validate_setup_timeout,
+    )
+    from .markdown import (
+        effective_hooks_and_phases as effective_hooks_and_phases,
+        render_verify_md as render_verify_md,
+        split_sections as split_sections,
+    )
+    from .runtime import (
+        discover_harness as discover_harness,
+        harness_env as harness_env,
+        harness_setup as harness_setup,
+        resolve_cache_env as resolve_cache_env,
+        resolve_parallel_hooks as resolve_parallel_hooks,
+        run_harness_hooks as run_harness_hooks,
+        run_setup_steps as run_setup_steps,
+        show_harness as show_harness,
+        summarize_harness_readonly as summarize_harness_readonly,
+        summarize_hook_results as summarize_hook_results,
+    )
+    from .detect import (
+        declared_root_commands as declared_root_commands,
+        detect_repo_profile as detect_repo_profile,
+    )
+    from .profiles import (
+        STORAGE_ADVISORY_TEXT as STORAGE_ADVISORY_TEXT,
+    )
+    from .read_only_probes import (
+        run_read_only_probes as run_read_only_probes,
+    )
+    from .loosening import (
+        check_formal_specs_at_commit as check_formal_specs_at_commit,
+        detect_harness_gate_loosening as detect_harness_gate_loosening,
+    )
+    from .check import (
+        check_harness as check_harness,
+        list_journeys as list_journeys,
+    )
+    from .mechanical_checks import (
+        MECHANICAL_CHECKS_MAX_ENTRIES as MECHANICAL_CHECKS_MAX_ENTRIES,
+        remove_temp_dir as remove_temp_dir,
+        resolve_holdout_scope as resolve_holdout_scope,
+        run_mechanical_checks as run_mechanical_checks,
+        walk_scenarios as walk_scenarios,
+    )
+    from .mechanical_verify import (
+        run_mechanical_verify_local as run_mechanical_verify_local,
+        scenario_inventory as scenario_inventory,
+    )
+    from .prove import (
+        bootstrap_verify_harness as bootstrap_verify_harness,
+        migrate_harness as migrate_harness,
+        prove_probe_sensitivity as prove_probe_sensitivity,
+        prove_red_before_green as prove_red_before_green,
+        scaffold_arch_starter as scaffold_arch_starter,
+        scaffold_structure_starter as scaffold_structure_starter,
+        scaffold_formal_starter as scaffold_formal_starter,
+        scaffold_flag_starter as scaffold_flag_starter,
+        scaffold_o11y_starter as scaffold_o11y_starter,
+        verify_formal_model as verify_formal_model,
+        verify_formal_trace as verify_formal_trace,
+    )
+    from .audit import (
+        audit_harness as audit_harness,
+        classify_harness_drift as classify_harness_drift,
+    )
+    from .loosening import audit_stateful_core as audit_stateful_core
+    from .gaps import gap_report as gap_report
+    from .approval import (
+        HarnessApprovalError as HarnessApprovalError,
+        approve_harness as approve_harness,
+        compute_harness_command_digest as compute_harness_command_digest,
+        enforce_harness_approval as enforce_harness_approval,
+        evaluate_approval_match as evaluate_approval_match,
+        extract_harness_commands as extract_harness_commands,
+        get_harness_approval_status as get_harness_approval_status,
+        read_harness_at_ref as read_harness_at_ref,
+        require_harness_approved as require_harness_approved,
+        resolve_approval_key as resolve_approval_key,
+    )
+    from .reports import (
+        canonical_report as canonical_report,
+        evaluate_report as evaluate_report,
+        report_loosening as report_loosening,
+    )
+    from .storage import (
+        storage_diagnostics as storage_diagnostics,
+    )
+    from .formal_starter import (
+        DEFAULT_STARTER_BACKEND as DEFAULT_STARTER_BACKEND,
+        DEFAULT_STARTER_NAME as DEFAULT_STARTER_NAME,
+        EMITTER_EXT as EMITTER_EXT,
+        FORMAL_STARTER_BACKENDS as FORMAL_STARTER_BACKENDS,
+        FORMAL_STARTER_STACKS as FORMAL_STARTER_STACKS,
+        render_formal_starter as render_formal_starter,
+    )
+    from .o11y_starter import (
+        O11Y_STARTER_STACKS as O11Y_STARTER_STACKS,
+    )
+    from .arch_starter import (
+        ARCH_STARTER_STACKS as ARCH_STARTER_STACKS,
+    )
+    from .dep_snapshot import (
+        setup_with_dep_cache as setup_with_dep_cache,
+    )
+    from .runtime import (
+        CACHE_SLOTS as CACHE_SLOTS,
+        INUSE_LOCK as INUSE_LOCK,
+        cache_root_path as cache_root_path,
+        effective_stack_metadata as effective_stack_metadata,
+        fchmod_nofollow as fchmod_nofollow,
+        SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
+        minimal_subprocess_env as minimal_subprocess_env,
+        run_git as run_git,
+    )
 
-# Patchable seams and legacy private names (tests and older callers reach them through `harness`).
-_ARCHITECTURE_TEMPLATE = _prove.ARCHITECTURE_TEMPLATE
-_GATE_LIST_KEYS = _schema.GATE_LIST_KEYS
-_HOOK_LINE_RE = _markdown.HOOK_LINE_RE
-_MAX_LIVE_SCAN = _schema.MAX_LIVE_SCAN
-_TEST_DIRS = _schema.TEST_DIRS
-_any_match = _schema.any_match
-_changed_files = _runtime.changed_files
-_committed_blob_mismatches = _loosening.committed_blob_mismatches
-_concrete_prefix_match = _schema.concrete_prefix_match
-_could_prefix_match = _schema.could_prefix_match
-_feature_map_errors = _schema.feature_map_errors
-_frozen_baseline_changes = _loosening.frozen_baseline_changes
-_git_blob_oid = _loosening.git_blob_oid
-_git_ro = _runtime.git_ro_default
-_is_ci_verification_command = _detect.is_ci_verification_command
-_list_repo_files = _runtime.list_repo_files
-_live_symlinks = _loosening.live_symlinks
-_live_walk_exposes = _loosening.live_walk_exposes
-_merge_gate = _loosening.merge_gate
-_mutation_loosening = _loosening.mutation_loosening
-_parse_md_hooks = _markdown.parse_md_hooks
-_phases_for = _detect.phases_for
-_read_only_probe_files = _read_only_probes.read_only_probe_files
-_remove_temp_dir = _mechanical_checks.remove_temp_dir
-_run_command = _runtime.run_command_default
-_run_doctor = _runtime.run_doctor_default
-_snapshot_probe_state = _read_only_probes.snapshot_probe_state
-_snapshot_tree = _runtime.snapshot_tree
-_toolchain_prober = _prove.toolchain_prober
-_unchecked_gate = _schema.unchecked_gate
-_visual_hook_loosening = _loosening.visual_hook_loosening
-_walk_files = _runtime.walk_files
+    from . import (
+        schema as _schema,
+        markdown as _markdown,
+        runtime as _runtime,
+        detect as _detect,
+        read_only_probes as _read_only_probes,
+        loosening as _loosening,
+        mechanical_checks as _mechanical_checks,
+        prove as _prove,
+    )
+
+    # Patchable seams and legacy private names (tests and older callers reach them through `harness`).
+    _ARCHITECTURE_TEMPLATE = _prove.ARCHITECTURE_TEMPLATE
+    _GATE_LIST_KEYS = _schema.GATE_LIST_KEYS
+    _HOOK_LINE_RE = _markdown.HOOK_LINE_RE
+    _MAX_LIVE_SCAN = _schema.MAX_LIVE_SCAN
+    _TEST_DIRS = _schema.TEST_DIRS
+    _any_match = _schema.any_match
+    _changed_files = _runtime.changed_files
+    _committed_blob_mismatches = _loosening.committed_blob_mismatches
+    _concrete_prefix_match = _schema.concrete_prefix_match
+    _could_prefix_match = _schema.could_prefix_match
+    _feature_map_errors = _schema.feature_map_errors
+    _frozen_baseline_changes = _loosening.frozen_baseline_changes
+    _git_blob_oid = _loosening.git_blob_oid
+    _git_ro = _runtime.git_ro_default
+    _is_ci_verification_command = _detect.is_ci_verification_command
+    _list_repo_files = _runtime.list_repo_files
+    _live_symlinks = _loosening.live_symlinks
+    _live_walk_exposes = _loosening.live_walk_exposes
+    _merge_gate = _loosening.merge_gate
+    _mutation_loosening = _loosening.mutation_loosening
+    _parse_md_hooks = _markdown.parse_md_hooks
+    _phases_for = _detect.phases_for
+    _read_only_probe_files = _read_only_probes.read_only_probe_files
+    _remove_temp_dir = _mechanical_checks.remove_temp_dir
+    _run_command = _runtime.run_command_default
+    _run_doctor = _runtime.run_doctor_default
+    _snapshot_probe_state = _read_only_probes.snapshot_probe_state
+    _snapshot_tree = _runtime.snapshot_tree
+    _toolchain_prober = _prove.toolchain_prober
+    _unchecked_gate = _schema.unchecked_gate
+    _visual_hook_loosening = _loosening.visual_hook_loosening
+    _walk_files = _runtime.walk_files
+else:
+    __getattr__ = lazy_exports(globals(), {
+        ".schema": "CODE_HEALTH_META_KEYS DEFAULT_HOOK_TIMEOUT EXTRA_SECTIONS FORMAL_SPEC_META_KEYS "
+        "FORMAL_SPEC_OPTIONAL_META_KEYS HARNESS_DIR_NAME HARNESS_JSON_NAME HARNESS_SCHEMA_VERSION HOOK_KINDS "
+        "HOOK_META_KEYS MAX_DEPTH MAX_FILE_BYTES MAX_OUTPUT_CHARS MAX_SCAN_FILES MUTATION_META_KEYS "
+        "MUTATION_PROOF_KEYS PHASE_KEYS REQUIRED_SECTIONS SCAN_EXTS SCHEMA_MIGRATION_HINT SENSITIVITY_PROBE_KEYS "
+        "SKIP_DIRS SOURCE_EXTS SUPPORTED_HARNESS_SCHEMA_VERSIONS SUPPORTED_RUNTIME_RUNNERS V3_MANIFEST_KEYS "
+        "V3_ONLY_MANIFEST_KEYS VERIFY_MD_NAME VISUAL_META_KEYS DEFAULT_SETUP_TIMEOUT MAX_SETUP_TIMEOUT glob_matches "
+        "migrate_manifest normalize_setup_receipt normalize_setup_steps validate_runtime validate_setup_steps "
+        "validate_watched_files watched_file_matches validate_hooks validate_sensitivity_probes validate_setup_command "
+        "validate_setup_timeout _schema= _GATE_LIST_KEYS=GATE_LIST_KEYS _MAX_LIVE_SCAN=MAX_LIVE_SCAN "
+        "_TEST_DIRS=TEST_DIRS _any_match=any_match _concrete_prefix_match=concrete_prefix_match "
+        "_could_prefix_match=could_prefix_match _feature_map_errors=feature_map_errors _unchecked_gate=unchecked_gate",
+        ".markdown": "effective_hooks_and_phases render_verify_md split_sections _markdown= _HOOK_LINE_RE=HOOK_LINE_RE "
+        "_parse_md_hooks=parse_md_hooks",
+        ".runtime": "discover_harness harness_env harness_setup resolve_cache_env resolve_parallel_hooks "
+        "run_harness_hooks run_setup_steps show_harness summarize_harness_readonly summarize_hook_results CACHE_SLOTS "
+        "INUSE_LOCK cache_root_path effective_stack_metadata fchmod_nofollow SUBPROCESS_ENV_ALLOWLIST "
+        "minimal_subprocess_env run_git _runtime= _changed_files=changed_files _git_ro=git_ro_default "
+        "_list_repo_files=list_repo_files _run_command=run_command_default _run_doctor=run_doctor_default "
+        "_snapshot_tree=snapshot_tree _walk_files=walk_files",
+        ".detect": "declared_root_commands detect_repo_profile _detect= _is_ci_verification_command=is_ci_verification_command "
+        "_phases_for=phases_for",
+        ".profiles": "STORAGE_ADVISORY_TEXT",
+        ".read_only_probes": "run_read_only_probes _read_only_probes= _read_only_probe_files=read_only_probe_files "
+        "_snapshot_probe_state=snapshot_probe_state",
+        ".loosening": "check_formal_specs_at_commit detect_harness_gate_loosening audit_stateful_core _loosening= "
+        "_committed_blob_mismatches=committed_blob_mismatches _frozen_baseline_changes=frozen_baseline_changes "
+        "_git_blob_oid=git_blob_oid _live_symlinks=live_symlinks _live_walk_exposes=live_walk_exposes "
+        "_merge_gate=merge_gate _mutation_loosening=mutation_loosening _visual_hook_loosening=visual_hook_loosening",
+        ".check": "check_harness list_journeys",
+        ".mechanical_checks": "MECHANICAL_CHECKS_MAX_ENTRIES remove_temp_dir resolve_holdout_scope "
+        "run_mechanical_checks walk_scenarios _mechanical_checks= _remove_temp_dir=remove_temp_dir",
+        ".mechanical_verify": "run_mechanical_verify_local scenario_inventory",
+        ".prove": "bootstrap_verify_harness migrate_harness prove_probe_sensitivity prove_red_before_green "
+        "scaffold_arch_starter scaffold_structure_starter scaffold_formal_starter scaffold_flag_starter "
+        "scaffold_o11y_starter verify_formal_model verify_formal_trace _prove= "
+        "_ARCHITECTURE_TEMPLATE=ARCHITECTURE_TEMPLATE _toolchain_prober=toolchain_prober",
+        ".audit": "audit_harness classify_harness_drift",
+        ".gaps": "gap_report",
+        ".approval": "HarnessApprovalError approve_harness compute_harness_command_digest enforce_harness_approval "
+        "evaluate_approval_match extract_harness_commands get_harness_approval_status read_harness_at_ref "
+        "require_harness_approved resolve_approval_key",
+        ".reports": "canonical_report evaluate_report report_loosening",
+        ".storage": "storage_diagnostics",
+        ".formal_starter": "DEFAULT_STARTER_BACKEND DEFAULT_STARTER_NAME EMITTER_EXT FORMAL_STARTER_BACKENDS "
+        "FORMAL_STARTER_STACKS render_formal_starter",
+        ".o11y_starter": "O11Y_STARTER_STACKS",
+        ".arch_starter": "ARCH_STARTER_STACKS",
+        ".dep_snapshot": "setup_with_dep_cache",
+    })
+
 
 __all__ = [
     "CACHE_SLOTS",

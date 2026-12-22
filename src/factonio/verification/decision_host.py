@@ -53,6 +53,7 @@ LAUNCHER_ADVERTISEMENT: Mapping[str, str] = {"AI_AGENT": "hermes-agent", "HERMES
 AUTOMATION_USER_AGENT_VALUES: frozenset[str] = frozenset({"node", "bun", "deno"})
 OTHER_PAGE_FETCH_SITES: frozenset[str] = frozenset({"cross-site", "same-site"})
 INTENT_PREFIX_CHARS = 8
+PROBE_CHOICES: tuple[str, ...] = ("confirm", "decline")
 
 
 @dataclass(frozen=True)

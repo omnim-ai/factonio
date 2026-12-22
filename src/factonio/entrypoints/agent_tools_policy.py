@@ -9,7 +9,6 @@ import secrets
 from typing import Any, Callable, Optional
 
 from ..config.config import get_repo, resolve_land_method
-from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.validators import is_full_sha, validate_change_id, validate_default_branch
 from ..verification.land_gate import needs_approval as needs_approval
 
@@ -94,6 +93,8 @@ def strict_flag(args: dict[str, Any], name: str, default: bool) -> bool:
 def _land_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
     """The validated change id (a number, or a local branch name on the local forge) plus method and flags, and the
     destination a local branch lands onto (the registered default branch, so a later edit cannot redirect it)."""
+    from ..foundation.registries import resolve_repo_forge_id
+
     raw = args.get("change_id")
     if raw is None or isinstance(raw, bool):
         return None

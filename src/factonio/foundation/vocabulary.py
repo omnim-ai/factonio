@@ -93,6 +93,16 @@ SPEC_MODES: tuple[str, ...] = ("feature", "bug", "refactor", "perf")
 # Global `otlp_export` setting: which live pipeline-trace sinks run (`off` is the default).
 OTLP_EXPORT_MODES: tuple[str, ...] = ("off", "file", "http", "both")
 ARENA_TARGETS: tuple[str, ...] = ("define", "design")
+# The owner's Retry-limit choices, and the reasons a Define amendment may give.
+RETRY_OUTCOMES: tuple[str, ...] = ("complete_fix", "different_approach", "spec_conflict", "verification_problem")
+AMENDMENT_REASONS: tuple[str, ...] = ("approach", "spec_conflict", "scenario_fix")
+# `metrics --range` keys and their window in seconds (``None``: all time).
+RANGE_SECONDS: dict[str, Optional[int]] = {
+    "1d": 1 * 86400, "3d": 3 * 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400, "all": None,
+}
+DEFAULT_HOOK_TIMEOUT = 120  # seconds
+VERIFY_HANDOFF_PREFIX = "BLOCKED: kanban_complete verify handoff:"
+FORMAL_STARTER_BACKENDS: tuple[str, ...] = ("quint", "tlc")
 HOOK_KINDS: tuple[str, ...] = (
     "static_check", "architecture", "code_health", "property_test", "mutation", "formal_spec", "visual_diff",
     "o11y_check", "flag_audit", "custom",

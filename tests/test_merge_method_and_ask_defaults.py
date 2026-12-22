@@ -1084,7 +1084,7 @@ class TestPolicyGate(unittest.TestCase):
     def _refused_before_domain(self, tool: str, args: dict[str, Any]) -> None:
         domain = "land_change" if tool == "factonio_land_change" else "publish_pr"
         gh = FakeGh()
-        with mock.patch(f"factonio.entrypoints.agent_tools.{domain}") as spy, mock.patch("factonio.repos._run_gh", gh):
+        with mock.patch(f"factonio.repos.{domain}") as spy, mock.patch("factonio.repos._run_gh", gh):
             res = _tool(tool)(args)
         self.assertEqual((res["ok"], gh.calls, spy.call_count), (False, [], 0), res)
         self.assertIn("refused", res["error"])
@@ -1225,7 +1225,7 @@ class TestPolicyGate(unittest.TestCase):
                 self._refused_before_domain("factonio_land_change", {**self.merge_args, **tampered})
         flagged = {**self.merge_args, "delete_branch": False, "fetch": True}
         self._approve("factonio_land_change", flagged)
-        with mock.patch("factonio.entrypoints.agent_tools.land_change", return_value={"ok": True, "merged": True}) as fake:
+        with mock.patch("factonio.repos.land_change", return_value={"ok": True, "merged": True}) as fake:
             self.assertTrue(_tool("factonio_land_change")(flagged)["merged"])
         self.assertEqual(fake.call_args.kwargs["delete_branch"], False)
         self.assertEqual(fake.call_args.kwargs["fetch"], True)
@@ -1244,7 +1244,7 @@ class TestPolicyGate(unittest.TestCase):
             with self.subTest(tampered=tampered):
                 self._refused_before_domain("factonio_publish_change", {**self.publish_args, **tampered})
         explicit = {**self.publish_args, "base_branch": "main", "body": None, "draft": False, "remote": "origin"}
-        with mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as fake:
+        with mock.patch("factonio.repos.publish_pr", return_value={"ok": True, "published": True}) as fake:
             self.assertTrue(publish(explicit)["published"])  # explicit defaults normalize to the approved call
             self.assertFalse(publish(self.publish_args)["ok"])
         self.assertEqual(fake.call_count, 1)
@@ -1256,18 +1256,18 @@ class TestPolicyGate(unittest.TestCase):
         # publish_pr's own strict `draft` refusal (with its refused trail row) is pinned in tests/test_publish_pr.py.
         for name in ("delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch"):
             for bad in ("false", "true", 0, None):
-                with self.subTest(flag=name, bad=bad), mock.patch("factonio.entrypoints.agent_tools.land_change") as spy:
+                with self.subTest(flag=name, bad=bad), mock.patch("factonio.repos.land_change") as spy:
                     res = _tool("factonio_land_change")({**self.merge_args, name: bad})
                     self.assertEqual((res["ok"], spy.call_count), (False, 0), res)
                     self.assertIn(f"{name} must be a boolean", res["error"])
-        with mock.patch("factonio.entrypoints.agent_tools.land_change", return_value={"ok": True}) as fake:
+        with mock.patch("factonio.repos.land_change", return_value={"ok": True}) as fake:
             _tool("factonio_land_change")(self.merge_args)
             _tool("factonio_land_change")({**self.merge_args, "delete_branch": False, "fetch": False})
         defaults, explicit = (c.kwargs for c in fake.call_args_list)
         self.assertEqual({k: defaults[k] for k in ("delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch")},
                          {"delete_branch": True, "allow_patch_continuity": False, "allow_stacked_merge": False, "fetch": False})
         self.assertEqual((explicit["delete_branch"], explicit["fetch"]), (False, False))
-        with mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": True}) as fake:
+        with mock.patch("factonio.repos.publish_pr", return_value={"ok": True}) as fake:
             _tool("factonio_publish_change")(self.publish_args)
             _tool("factonio_publish_change")({**self.publish_args, "draft": False})
         self.assertEqual([c.kwargs["draft"] for c in fake.call_args_list], [False, False])
@@ -1301,7 +1301,7 @@ class TestPolicyGate(unittest.TestCase):
             return ok
 
         with mock.patch.object(self.gate, "consume_authorized_escalation", side_effect=consume_then_owner_edits), \
-                mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as fake:
+                mock.patch("factonio.repos.publish_pr", return_value={"ok": True, "published": True}) as fake:
             self.assertTrue(_tool("factonio_publish_change")(self.publish_args)["published"])
         self.assertEqual(fake.call_args.kwargs["base_branch"], "main")
 
