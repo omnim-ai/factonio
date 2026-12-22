@@ -499,6 +499,7 @@ class TestStore(unittest.TestCase):
                 other.stdin.close()
                 other.wait(30)
 
+    @unittest.skipIf(os.geteuid() == 0, "root opens a mode-0 lock file, so its lock can always be checked")
     def test_a_lock_that_cannot_be_checked_keeps_the_label(self):
         with isolated_hermes_home():
             held = store.Reservation({"browser": 1}, "a", "svc")
@@ -662,7 +663,12 @@ class TestWaveCleanup(unittest.TestCase):
                 return super().poll(capacities_fn)
 
         claims: list[Claim] = []
-        both_started = threading.Event()
+        both_started, shutting_down = threading.Event(), threading.Event()
+        shutdown = hook_runs._Wave._shutdown
+
+        def announced(wave: Any, *, raise_errors: bool) -> None:
+            shutting_down.set()
+            shutdown(wave, raise_errors=raise_errors)
 
         def reserve(index: int) -> Claim:
             claims.append(Claim({"browser": 1}, str(index), "repo"))
@@ -673,10 +679,10 @@ class TestWaveCleanup(unittest.TestCase):
                 self.assertTrue(both_started.wait(3))
                 raise EnvRunnerError("first session command failed")
             both_started.set()
-            time.sleep(0.2)  # still running when the first error shuts the pool down; then it fails too
+            self.assertTrue(shutting_down.wait(30))  # still running when the first error shuts the pool down; then fails
             raise EnvRunnerError("second session command failed")
 
-        with isolated_hermes_home():
+        with isolated_hermes_home(), mock.patch.object(hook_runs._Wave, "_shutdown", announced):
             with self.assertRaisesRegex(EnvRunnerError, "first session command failed"):
                 hook_runs.admit_wave([0, 1], 2, run, reserve, lambda *_: None, lambda *_: None, 0.01, {})
             self.assertEqual([c._fd for c in claims], [None, None])  # every hold lock closed

@@ -875,6 +875,25 @@ class TestStoreKanban(unittest.TestCase):
                 self.assertFalse(conn.in_transaction)
             self.assertEqual(conn.execute("SELECT v FROM t").fetchall(), [(1,)])
 
+    def test_immediate_transaction_keeps_the_error_that_already_ended_it_and_closes_a_failed_commit(self):
+        from factonio.foundation.sqlite_tx import immediate_transaction
+
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+            conn.execute("PRAGMA page_size=512")
+            conn.execute("CREATE TABLE t (v)")
+            conn.execute("PRAGMA max_page_count=4")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "full"), immediate_transaction(conn):
+                conn.execute("INSERT INTO t VALUES (zeroblob(100000))")
+            self.assertFalse(conn.in_transaction)
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)")
+            conn.execute("CREATE TABLE c (p REFERENCES p DEFERRABLE INITIALLY DEFERRED)")
+            with self.assertRaises(sqlite3.IntegrityError), immediate_transaction(conn):
+                conn.execute("INSERT INTO c VALUES (1)")  # checked only by COMMIT
+            self.assertFalse(conn.in_transaction)
+            self.assertEqual(conn.execute("SELECT count(*) FROM c").fetchone(), (0,))
+
     def test_table_columns_and_select_list(self):
         from factonio.foundation.store_kanban import select_list, table_columns
 
@@ -1431,7 +1450,8 @@ class TestResourceValidators(unittest.TestCase):
         self.assertEqual(v.validate_host_resources({name: [longest, "4103", "x.y_z:9-1"]}),
                          {name: (longest, "4103", "x.y_z:9-1")})
         self.assertEqual(v.validate_resource_claims({name: 1}, "h"), {name: 1})
-        for bad in ("a" * 65, "a/b", "/home/u", "~", "a b", "a\x00", "é", "a\n", "holdout", "x.HOLD-OUTS", "[redacted]"):
+        for bad in ("a" * 65, "a/b", "/home/u", "~", "a b", "a\x00", "é", "a\n", "holdout", "x.HOLD-OUTS", "[redacted]", ".",
+                    ".."):
             with self.subTest(label=bad), self.assertRaises(ValueError):
                 v.validate_host_resources({"port": [bad]})
             self.assertFalse(v.is_slot_label(bad))
@@ -1441,7 +1461,7 @@ class TestResourceValidators(unittest.TestCase):
             with self.subTest(claim=bad), self.assertRaises(ValueError):
                 v.validate_resource_claims({bad: 1}, "h")
             self.assertFalse(v.is_resource_name(bad))
-        self.assertTrue(v.is_slot_label("0") and v.is_slot_label(longest) and v.is_resource_name(name))
+        self.assertTrue(v.is_slot_label("...") and v.is_slot_label("a..b") and v.is_slot_label("0") and v.is_slot_label(longest) and v.is_resource_name(name))
 
     def test_resource_errors_name_the_field_and_the_rule(self):
         from factonio.foundation import validators as v

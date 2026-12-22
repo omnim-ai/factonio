@@ -13,14 +13,16 @@ from typing import Iterator, Optional
 @contextmanager
 def immediate_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """One ``BEGIN IMMEDIATE`` transaction on ``conn`` (autocommit mode, ``isolation_level=None``): committed when the
-    block exits normally, rolled back and re-raised on any exception."""
+    block exits normally, rolled back and re-raised on any exception. SQLite ends the transaction itself on some
+    errors (a full disk, an I/O error), so only an open one is rolled back and the original error is the one raised."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
+        conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
-    conn.execute("COMMIT")
 
 
 @contextmanager

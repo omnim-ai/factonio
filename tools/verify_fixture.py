@@ -101,7 +101,7 @@ example (two terminals; `--json` needs curl >= 7.82):
                                                                   # 403, owner-only ("code": "forbidden")
   curl -q --noproxy '*' -si -H "@$H" --json '{"repo":"'$W'","confirmed":true}' "$B/countersign"          # 403
   curl -q --noproxy '*' -si -H "@$H" --json '{"revoke":true,"confirmed":true}' "$B/repos/$W/harness/approve"  # 403
-  curl -q --noproxy '*' -si -H "@$H" --json '{"kind":"override","workstream":"'$W'""}' "$B/v2/trail/decisions"   # 403
+  curl -q --noproxy '*' -si -H "@$H" --json '{"kind":"override","workstream":"'$W'","why":"verify fixture"}' "$B/v2/trail/decisions"  # 403
   (the same POST to .../resume is 403 too; readiness already proved every one of these 403s and that
    <home>/config.yaml (absent until written) and <home>/plugin-data/factonio/trail.db stayed byte-identical;
    repeat the reads: nothing changed)

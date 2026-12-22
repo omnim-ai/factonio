@@ -110,14 +110,15 @@ def descendant_fence() -> Path | None:
 
 def unfenced_temp_root() -> Path | None:
     """``None`` (the default temp directory) unless the `descendant_fence` covers it; then ``~/.cache``,
-    ``/var/tmp`` or ``/tmp`` (none with a ``profiles`` segment), so a disposable `kanban.db` can be created while the
+    ``/var/tmp`` or ``/tmp`` (the first writable one without a ``profiles`` segment), so a disposable `kanban.db` can be created while the
     worker's own variables and fence stay in force."""
     fence = descendant_fence()
     if fence is None or not Path(tempfile.gettempdir()).resolve().is_relative_to(fence):
         return None
     for candidate in (Path.home() / ".cache", Path("/var/tmp"), Path("/tmp")):
         resolved = candidate.resolve()
-        if candidate.is_dir() and "profiles" not in resolved.parts and not resolved.is_relative_to(fence):
+        if candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK) and "profiles" not in resolved.parts \
+                and not resolved.is_relative_to(fence):
             return candidate
     return None
 

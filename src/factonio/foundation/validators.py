@@ -791,9 +791,10 @@ def is_resource_name(name: Any) -> bool:
 
 
 def is_slot_label(label: Any) -> bool:
-    """Whether ``label`` is a valid slot label: an identity served and written back exactly."""
+    """Whether ``label`` is a valid slot label: an identity served and written back exactly. ``.`` and ``..`` are not:
+    a hook may use its label as a directory name."""
     return isinstance(label, str) and RESOURCE_LABEL_RE.fullmatch(label) is not None \
-        and not contains_holdout_reference(label)
+        and label not in (".", "..") and not contains_holdout_reference(label)
 
 
 def _resource_name(name: Any, label: str) -> str:

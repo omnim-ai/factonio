@@ -593,6 +593,9 @@ class TestSession(_SessionChecks, unittest.TestCase):
                        "any other HTTP method answers 501 Unsupported method", "detail answers 404",
                        "agree on its\n           head_sha and base_branch"):
             self.assertIn(needle, res.stdout)
+        bodies = [json.loads(body.replace("'$W'", "verify-demo"))
+                  for body in re.findall(r"--json '(\{.*?\})' \"\$B", res.stdout)]  # each a body the shell sends intact
+        self.assertIn({"kind": "override", "workstream": "verify-demo", "why": "verify fixture"}, bodies)
         for name, (heading, _, reads) in vfx.EXAMPLES.items():
             self.assertIn(f"  {heading}:\n    S='{vfx.example_seed(name)}'\n", res.stdout)
             for read in reads:

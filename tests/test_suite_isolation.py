@@ -9,8 +9,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from tests._env import PLUGIN_ROOT
+from tests._env import PLUGIN_ROOT, unfenced_temp_root
 
 _PROBE = """
 import json, os, tempfile
@@ -98,6 +99,22 @@ class TestSuiteIsolation(unittest.TestCase):
                 self.assertFalse(_within(path, cache), path)
             self.assertEqual(os.listdir(cache), [])
             self.assertFalse(Path(out["env"]["HOME"]).parent.exists())  # removed at exit
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes to a read-only directory")
+    def test_a_fenced_temp_root_skips_a_cache_it_cannot_write(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            home, fenced = Path(tmp) / "home", Path(tmp) / "fenced"
+            cache = home / ".cache"
+            cache.mkdir(parents=True)
+            fenced.mkdir()
+            with mock.patch.dict(os.environ, {"HOME": str(home), "HERMES_DELEGATED_CHILD_CONTEXT": str(fenced)}), \
+                    mock.patch.object(tempfile, "tempdir", str(fenced)):
+                self.assertEqual(unfenced_temp_root(), cache)
+                cache.chmod(0o500)
+                try:
+                    self.assertEqual(unfenced_temp_root(), Path("/var/tmp"))
+                finally:
+                    cache.chmod(0o700)
 
     def test_ci_environment_keeps_its_temp_root(self):
         with tempfile.TemporaryDirectory() as tmp:
