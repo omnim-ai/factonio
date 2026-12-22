@@ -481,7 +481,7 @@ class TestCrossWorkstreamRoster(_Home):
         return unit["specialist_review"]
 
     def test_index_covers_exactly_the_rostered_and_linked_targets_of_a_repository(self):
-        from factonio.repos.specialist_gate import RosterIndex, index_rosters
+        from factonio.repos.roster_index import RosterIndex, index_rosters
 
         keys = ("acme-sample", "acme/sample", "acme/sample")
         index = index_rosters([
@@ -501,6 +501,7 @@ class TestCrossWorkstreamRoster(_Home):
     def test_kept_index_is_extended_reused_or_rebuilt_when_its_row_changed(self):
         from factonio.projections import specialists
         from factonio.repos import specialist_gate as sg
+        from factonio.repos.roster_index import RosterIndex
 
         conn = sqlite3.connect(":memory:")
         conn.execute("CREATE TABLE decisions (repo_slug TEXT, decision TEXT, result TEXT, evidence_json TEXT)")
@@ -521,8 +522,8 @@ class TestCrossWorkstreamRoster(_Home):
         self.assertEqual([c.kwargs["after"] for c in read.call_args_list], [0, 1, 0])
         self.assertEqual({t for _, t in grown.rostered}, {("pr", 1), ("pr", 2)})
         self.assertEqual(fresh, grown)
-        self.assertEqual(sg.roster_index(None, upto=9), sg.RosterIndex())
-        self.assertEqual(sg.roster_index(sqlite3.connect(":memory:"), upto=9), sg.RosterIndex())
+        self.assertEqual(sg.roster_index(None, upto=9), RosterIndex())
+        self.assertEqual(sg.roster_index(sqlite3.connect(":memory:"), upto=9), RosterIndex())
 
 
 class TestLandedReview(_Home):

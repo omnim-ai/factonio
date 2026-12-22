@@ -31,9 +31,8 @@ from ..metrics.workstream_summary import (
 )
 from ..metrics.workstream_summary.core import local_round_current
 from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
-from ..repos.specialist_gate import (
-    RosterIndex, repo_spellings, review_applies, roster_index, specialist_reviews,
-)
+from ..repos.roster_index import RosterIndex, repo_spellings
+from ..repos.specialist_gate import review_applies, roster_index, specialist_reviews
 from . import actions
 from .served import served_text
 from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
@@ -233,7 +232,7 @@ def _has_policy(registry: Mapping[str, Any], repo: Any) -> bool:
 
 
 def _spellings(registry: Mapping[str, Any], repo: Any) -> tuple[str, ...]:
-    """The ``repo_slug`` spellings the gate reads ``repo``'s rows under (`specialist_gate.repo_spellings`)."""
+    """The ``repo_slug`` spellings the gate reads ``repo``'s rows under (`roster_index.repo_spellings`)."""
     try:
         entry = get_repo(repo, dict(registry)) if isinstance(repo, str) and repo.strip() else None
     except ValueError:
