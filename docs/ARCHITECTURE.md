@@ -103,7 +103,7 @@ recorded as accepted, never as proof that the session acted. Scope and limits: [
 
 | Store | Location | Writer | Readers |
 | --- | --- | --- | --- |
-| `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](../src/factonio/foundation/store_kanban.py) |
+| `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](../src/factonio/foundation/store_kanban.py) and, for Cards with their parent links in one transaction, [kanban_links.py](../src/factonio/foundation/kanban_links.py) |
 | `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](../src/factonio/trail/store.py), append-only (a parent's `land_change` may append one absorbed `land_change` per proven stacked child, linked by `parent_land_decision_id`) | CLI, Dashboard, Orchestrator |
 | `summaries.db` | `<HERMES_HOME>/plugin-data/factonio/` | [summaries/store.py](../src/factonio/summaries/store.py) (queue + cache) | Dashboard, Desktop UI via API |
 | `observations.db` (worker model-call measurements) | `<root HERMES_HOME>/plugin-data/factonio/` (file `0600`, never through a symlink) | [metrics/worker_observation.py](../src/factonio/metrics/worker_observation.py): the observer hooks of a `factonio` Kanban worker apply turn / compaction markers in memory and hand whitelisted timing / output-token scalars to one bounded, non-blocking writer thread, which proves board generation / Card / run / admitted primary-loop attribution read-only and stores them through [metrics/observation_store.py](../src/factonio/metrics/observation_store.py) (rules in [metrics/observation.py](../src/factonio/metrics/observation.py)); per-call rows expire after 30 days, compact per-run summaries stay | `card_repos.observation_run_keys` scopes board-proven runs by explicit registered Repository evidence before `observation_store.read_run_summaries` / `read_run_calls`, read-only. Complete means no detected gap, not a census: a hard exit or shutdown timeout can lose in-flight evidence. |
@@ -234,6 +234,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   slice of the memoized detail (keyed by each
   [Workstream](https://factonio.omnim.ai/docs/reference/glossary/#term-workstream)'s watermark version), so list and
   detail always agree.
+- `unit_fold.py` (pure) serves one Unit per Workstream Unit stamp: a repair on another Change, a local branch or no
+  target yet stays a round of the Unit it repairs. Owner actions stay pinned to the Change they sign. Work after a
+  merged or closed Change, or naming another Repository, stays a separate row.
 - `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
   both reads. Clock-free facts (stored Merge Gate snapshot, automatic refresh target, lifecycle) are memoized with the
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.
