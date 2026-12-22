@@ -345,22 +345,20 @@ def failed_attempts(case: str, phase: str, failure: dict[str, Any]) -> list[dict
             for state in (("cold", "warm") if phase == "fresh" else ("restart",)) for name in CASES[case]]
 
 
-def sample(side: str, code: Path, image: Path, case: str, root: Path) -> list[dict[str, Any]]:
+def sample(side: str, code: Path, image: Path, case: str, root: Path) -> Iterator[dict[str, Any]]:
     """Cold, warm and restarted attempts of ``case`` on one new copy of ``image``. Every copy lives at the same path,
-    so bodies never differ by location."""
+    so bodies never differ by location. Each phase is yielded before the next starts, so a later failure loses none."""
     home = root / "trial"
     shutil.copytree(image, home)
-    out = []
     try:
         for phase in ("fresh", "restart"):
             before = host_state()
             result = spawn(code, home, "_run", "--case", case, "--phase", phase)
             found = failed_attempts(case, phase, result) if "failure" in result else result["attempts"]
             shared = {"side": side, "host": before, "cache": result.get("cache"), "locations": result.get("locations")}
-            out += [{**attempt, **shared} for attempt in found]
+            yield from ({**attempt, **shared} for attempt in found)
     finally:
         shutil.rmtree(home, ignore_errors=True)
-    return out
 
 
 def judged(attempt: dict[str, Any], controls: dict[str, Any]) -> dict[str, Any]:
@@ -421,7 +419,8 @@ def summarize(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _side(found: list[dict[str, Any]]) -> dict[str, Any]:
     good = [a for a in found if a["outcome"] == "ok"]
     out: dict[str, Any] = {"attempts": len(found), "ok": len(good), "outcomes": dict(Counter(a["outcome"] for a in found)),
-                           "deadline_misses": sum(a.get("margin_s", -1) < 0 for a in found)}
+                           "deadline_misses": sum(a.get("margin_s", 0) < 0 for a in found),
+                           "unmeasured": sum("margin_s" not in a for a in found)}  # a dead child timed nothing
     if good:
         out.update(wall_s=spread([a["wall_s"] for a in good]), cpu_s=spread([a["cpu_s"] for a in good]),
                    worst_margin_s=min(a["margin_s"] for a in good))

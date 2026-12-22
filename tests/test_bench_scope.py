@@ -252,6 +252,13 @@ class TestParent(unittest.TestCase):
         [failed] = bench.summarize([_attempt("base", 0, "timeout"), _attempt("head", 0)])
         self.assertEqual((failed["matched"], "wall_s" in failed["base"]), (None, False))
 
+    def test_a_dead_child_is_unmeasured_not_a_deadline_miss(self) -> None:
+        dead = [{**a, "sample": 0, "warmup": False, "side": "head", "state": "cold"}
+                for a in bench.failed_attempts("inbox", "restart", {"failure": "error"})]
+        [row] = bench.summarize([*dead, _attempt("head", 1, wall=31)])
+        self.assertEqual({k: row["head"][k] for k in ("attempts", "deadline_misses", "unmeasured", "outcomes")},
+                         {"attempts": 2, "deadline_misses": 1, "unmeasured": 1, "outcomes": {"error": 1, "ok": 1}})
+
     def test_parity_needs_a_base(self) -> None:
         side = {"bodies": {n: {"digest": n} for n in bench.PATHS}, "digests": {"pages": "p"}}
         other = {**side, "digests": {"pages": "q"}}
@@ -283,6 +290,20 @@ class TestParent(unittest.TestCase):
             report = json.loads(out.read_text())
         self.assertIn("No space left", report["setup_error"])
         self.assertEqual([a["outcome"] for a in report["sizes"][0]["attempts"]], ["ok"])
+
+    def test_attempts_of_a_finished_phase_survive_a_restart_that_cannot_start(self) -> None:
+        fresh = {"attempts": [{"case": "inbox", "state": s, "request": "inbox", "outcome": "ok", "digest": "a"}
+                              for s in ("cold", "warm")]}
+        control = {"bodies": {"inbox": {"digest": "a"}}}
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(bench, "export_revision"), mock.patch.object(bench, "CASES", {"inbox": ("inbox",)}), \
+                mock.patch.object(bench, "spawn", side_effect=[{}, control, fresh, OSError(11, "cannot fork")]):
+            out = Path(tmp) / "r.json"
+            self.assertEqual(bench.main(["steady", "--head", "HEAD", "--sizes", "4", "--out", str(out)]), 1)
+            report = json.loads(out.read_text())
+        self.assertIn("cannot fork", report["setup_error"])
+        self.assertEqual([(a["state"], a["outcome"]) for a in report["sizes"][0]["attempts"]],
+                         [("cold", "ok"), ("warm", "ok")])
 
     def test_a_paired_run_alternates_the_revisions_over_one_untouched_seed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bench, "CASES", {"pair": bench.CASES["pair"]}), \
