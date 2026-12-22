@@ -23,7 +23,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Iterator
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _git, _make_repo
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -72,7 +72,7 @@ while sys.argv[2] == "start" and not (marks / (who + ".release")).exists():
 if sys.argv[2] == "start":
     log("end")
 """
-SLOT_SETTINGS = ("plugins:\n  enabled: [factonio]\n  entries:\n    factonio:\n      settings:\n        resources:\n"
+SLOT_SETTINGS = (BEHAVIOR_PLUGIN_CONFIG + "  entries:\n    factonio:\n      settings:\n        resources:\n"
                  "          browser: {slots}\nsecurity:\n  allow_lazy_installs: false\n")
 # The owner's `PUT /v2/resources` through the real Dashboard router, one request per JSON body in argv[1].
 OWNER_PUT = """import json, sys
@@ -105,7 +105,7 @@ class _Hermes:
         self.home = home
         (home / "plugins").mkdir()
         (home / "plugins" / "factonio").symlink_to(PLUGIN_ROOT)
-        (home / "config.yaml").write_text("plugins:\n  enabled: [factonio]\nsecurity:\n  allow_lazy_installs: false\n",
+        (home / "config.yaml").write_text(BEHAVIOR_PLUGIN_CONFIG + "security:\n  allow_lazy_installs: false\n",
                                          encoding="utf-8")
         self.data = home / "plugin-data" / "factonio"
         self.repo = repo = _make_repo(fixtures)
