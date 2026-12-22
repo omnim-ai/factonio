@@ -625,6 +625,7 @@ class TestEarlyAssessmentConfirmedAcrossProcesses(_Transitions):
 
     def test_early_assessment_an_unavailable_store_is_never_an_invalid_request(self):
         from factonio.orchestrator import guards
+        from tests.test_v2_retry_limit import _Api
 
         reads = ("query_retry_decisions", "query_decisions_in_append_order", "load_card_parents", "build_parents")
         for cap, name in itertools.product((9, 1), (None, *reads)):
@@ -632,7 +633,7 @@ class TestEarlyAssessmentConfirmedAcrossProcesses(_Transitions):
             with self.subTest(**facts), isolated_hermes_home() as home:
                 _register(home, max_retries=cap)
                 aid = _early()
-                pins = _served_by_another_process()
+                pins = next(a["pins"] for a in _Api().unit()["actions"] if a["pins"].get("choice") == "complete_fix")
                 if name is not None:
                     with mock.patch.object(guards, name, side_effect=sqlite3.OperationalError("unavailable")) as read:
                         status = _answer(pins)

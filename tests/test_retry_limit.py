@@ -1508,7 +1508,7 @@ def authority(board: tuple[list[dict[str, Any]], dict[str, Any]], *, trigger: Op
         decisions = [sealed(d, body, good) if trigger == ra.REPEATED_DEFECT and d["evidence"]["schema"] == 1
                      and d["evidence"]["assessment_card_id"] == "t_as" else d for d in decisions]
         tasks = [*tasks, {"id": "t_as", "status": "done", "title": "[assess] u1", "skills": json.dumps([ra.ASSESS_SKILL]),
-                          "body": body, "created_at": 300}]
+                          "body": body, "created_at": 300 if keyed else 101}]  # an older Build's predates the newest one
         runs = {**runs, "t_as": [{**run(**meta), "id": 30}]}
     keys = {"t_as": key} if trigger else {}
     entry = summarize_unit_retries(tasks, runs, max_retries=max_retries, implicit_unit=True)["by_unit"].get("u1")
