@@ -197,6 +197,7 @@ class WorkstreamFacts:
     builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)
     stack_targets: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `stack_reads.gather`: display only
     stack_gates: Sequence[Mapping[str, Any]] = ()  # their stored gate observations (`stack_reads.gather`)
+    handoffs: Mapping[str, Any] = field(default_factory=dict)  # `card_memo.handoffs` by card id: the stack reason's evidence
 
     @cached_property
     def evidence(self) -> UnitEvidence:

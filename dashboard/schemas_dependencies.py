@@ -58,11 +58,12 @@ class DependencyPlanV2(_Wire):  # the spec's Task DAG in its order (intent, neve
 
 def _check_dependencies(plan: Optional[DependencyPlanV2], units: list[Any]) -> None:
     keys = [u.key for u in units]
-    if any(u.queue_reason is not None and (u.badge != "Queued" or not set(u.queue_reason.on) <= set(keys) - {u.key})
-           for u in units):
+    served = frozenset(keys)  # one index for every Unit's lookups
+    if any(u.queue_reason is not None and (u.badge != "Queued" or u.key in u.queue_reason.on
+                                           or not served.issuperset(u.queue_reason.on)) for u in units):
         raise ValueError("queue_reason is set only on a Queued Unit and names other served Units")
     if any(u.queue_reason is not None and u.queue_reason.parent is not None
-           and u.queue_reason.parent.unit_key not in set(keys) - {u.key} for u in units):
+           and (u.queue_reason.parent.unit_key == u.key or u.queue_reason.parent.unit_key not in served) for u in units):
         raise ValueError("a stack parent's unit_key names another served Unit")
     if plan is not None and (sorted([n.unit_key for n in plan.nodes if n.unit_key is not None] + plan.outside_unit_keys)
                              != sorted(keys) or plan.outside_unit_keys != [k for k in keys if k in plan.outside_unit_keys]):

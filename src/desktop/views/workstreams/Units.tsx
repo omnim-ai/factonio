@@ -10,7 +10,8 @@ import { domId } from '../rail/UnitSpine'
 import { noUnitsCopy } from '../rail/WorkstreamMenu'
 import type { Go } from './route'
 import type { Named, ReasonLinks } from './UnitRow'
-import { ReasonLine, UnitList, UnitRow, byUnitKey, stateWords } from './UnitRow'
+import { byUnitKey } from '../../components/StackReason'
+import { ReasonLine, UnitList, UnitRow, stateWords } from './UnitRow'
 
 export const INVESTIGATE = 'investigate'
 

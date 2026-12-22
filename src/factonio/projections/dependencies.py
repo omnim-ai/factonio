@@ -13,7 +13,6 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, NamedTuple, Optional
-from urllib.parse import urlsplit
 
 from ..foundation.validators import UNIT_SLUG_RE
 from ..foundation.vocabulary import contains_holdout_reference, format_change_ref
@@ -284,6 +283,7 @@ def attach(detail: Mapping[str, Any], spec_text: Any, units: Sequence[Sequence[C
 
 Key = tuple[str, Any]  # a Change's lowercase ``(repo or slug, number)``
 GateKey = tuple[Any, ...]
+ChangeId = tuple[str, str, str, int]  # `change_identity`
 
 
 def _owners(unit_rows: Sequence[Mapping[str, Any]]) -> dict[Key, list[int]]:
@@ -296,34 +296,37 @@ def _owners(unit_rows: Sequence[Mapping[str, Any]]) -> dict[Key, list[int]]:
     return out
 
 
-def handoff_agrees(pr: Any, target: Mapping[str, Any]) -> bool:
-    """Whether a card's parsed Change target (`refs.extract_pr_ref`) can be ``target``'s: no URL (``None``) agrees;
-    one on another forge or host never does."""
-    return not isinstance(pr, Mapping) or pr.get("url") is None or same_change_host(pr["url"], target)
-
-
-# A structured handoff URL, matched whole: ``(host[:port], repository path, number)`` of a GitHub (github.com or
-# Enterprise) PR or a GitLab MR.
+# A Change URL, matched whole: ``(host[:port], repository path, number)`` of a GitHub (github.com or Enterprise) PR or a
+# GitLab MR.
 _HOST = r"https://([a-z0-9.-]+(?::[0-9]{1,5})?)/"
-_HANDOFF_URLS = (("github", re.compile(_HOST + r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})")),
-                 ("gitlab", re.compile(_HOST + r"([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/merge_requests/([1-9][0-9]{0,17})")))
+_CHANGE_URLS = (("github", re.compile(_HOST + r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})")),
+                ("gitlab", re.compile(_HOST + r"([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/merge_requests/([1-9][0-9]{0,17})")))
+
+
+def change_identity(url: Any) -> Optional[ChangeId]:
+    """The Change ``url`` names exactly: ``(forge, host[:port], lowercase repository path, number)``. Anything else (an
+    extra path segment, a query, another shape or type): ``None``."""
+    for forge, pattern in _CHANGE_URLS:
+        m = pattern.fullmatch(url) if isinstance(url, str) else None
+        if m:
+            return forge, m.group(1), m.group(2).lower(), int(m.group(3))
+    return None
+
+
+def _target_names(target: Mapping[str, Any]) -> set[str]:
+    return {str(target.get(k) or "").strip().lower() for k in ("repo", "repo_slug")}
 
 
 def _handoff_number(key: str, value: Any, target: Mapping[str, Any]) -> Optional[int]:
     """The Change number one recorded handoff field names in ``target``'s registered Repository (``0`` for a matching
-    ``repo``, which names none): a URL wholly on its registered forge, host (and port) and path, or a positive
-    ``pr_number``; any other value: ``None``."""
+    ``repo``, which names none): a `change_identity` URL on its registered forge, host (and port) and path, or a
+    positive ``pr_number``; any other value: ``None``."""
     if key == "repo":
-        names = {str(target.get(k) or "").strip().lower() for k in ("repo", "repo_slug")}
-        return 0 if isinstance(value, str) and value.strip().lower() in names else None
+        return 0 if isinstance(value, str) and value.strip().lower() in _target_names(target) else None
     if key == "pr_number":
         return value if type(value) is int and value >= 1 else None
-    want = forge_host(target.get("url"))
-    for forge, pattern in _HANDOFF_URLS:
-        m = pattern.fullmatch(value) if isinstance(value, str) else None
-        if m and want == (forge, m.group(1)) and m.group(2).lower() == str(target.get("repo") or "").strip().lower():
-            return int(m.group(3))
-    return None
+    found, want = change_identity(value), change_identity(target.get("url"))
+    return found[3] if found is not None and want is not None and found[:3] == want[:3] else None
 
 
 def handoffs_agree(handoffs: Any, target: Mapping[str, Any], number: Optional[int]) -> bool:
@@ -347,30 +350,47 @@ def handoffs_agree(handoffs: Any, target: Mapping[str, Any], number: Optional[in
     return len(seen) <= 1 and (number is None or seen <= {number})
 
 
+def _publishers(unit_rows: Sequence[Mapping[str, Any]], handoffs: Mapping[str, Any]
+                ) -> dict[ChangeId, dict[int, list[Card]]]:
+    """Each Change's publishing Builds by served Unit index: the Builds whose runs recorded it as an exact
+    ``published_pr`` URL, the only proof of ownership. Built once per Workstream projection."""
+    out: dict[ChangeId, dict[int, list[Card]]] = {}
+    for j, u in enumerate(unit_rows):
+        for card in (c for c in u["cards"] if norm_phase(c) == "build"):
+            for change in {change_identity(f.get("published_pr")) for f in handoffs.get(str(card.get("id"))) or ()}:
+                if change is not None:
+                    out.setdefault(change, {}).setdefault(j, []).append(card)
+    return out
+
+
 def _parent_unit(target: Mapping[str, Any], unit_rows: Sequence[Mapping[str, Any]], owners: Mapping[Key, list[int]],
-                 handoffs: Mapping[str, Any]) -> Optional[int]:
-    """The one served Unit owning ``target``'s Change: served as its ``pr:`` Change (registered ``owner/repo`` or
-    slug), not made only of Builds stamped on it (``stacked``), every card handing it off on ``target``'s registered
-    forge and host (`handoff_agrees`) and every Build's recorded handoffs (``handoffs`` by card id) naming exactly
-    that Change (`handoffs_agree`). None, several, or any Unit on that Change landed (a known landing beats any open
-    observation): ``None``."""
-    stacked = target.get("stacked") or frozenset()
-    keys = {(str(target[name]).strip().lower(), target["change_id"]) for name in ("repo", "repo_slug")}
-    hits = sorted({j for key in keys for j in owners.get(key, ())})
-    if any(unit_rows[j].get("merged") for j in hits):
+                 publishers: Mapping[ChangeId, Mapping[int, Sequence[Card]]], handoffs: Mapping[str, Any]
+                 ) -> Optional[int]:
+    """The one served Unit owning ``target``'s Change: the only Unit here with a Build that published exactly that
+    Change (`_publishers`), served as its ``pr:`` Unit, no card's recorded handoff contradicting it (`_hands_off`).
+    A Build that is itself stamped on the Change (``stacked``) or in another Repository never owns it. None, several,
+    or any Unit on that Change landed (a known landing beats any open observation): ``None``."""
+    change, names, number = change_identity(target.get("url")), _target_names(target), target["change_id"]
+    hits = {j for name in names for j in owners.get((name, number), ())}
+    found = publishers.get(change, {}) if change is not None else {}
+    if len(found) != 1 or any(unit_rows[j].get("merged") for j in hits):
         return None
-    found = [j for j in hits if any(str(c.get("id")) not in stacked for c in unit_rows[j]["cards"])
-             and all(_hands_off(c, target, handoffs, target["change_id"]) for c in unit_rows[j]["cards"])]
-    return found[0] if len(found) == 1 else None
+    ((j, builds),) = found.items()
+    stacked = target.get("stacked") or frozenset()
+    owns = j in hits and all(str(b.get("id")) not in stacked and (
+        b.get("repo_stamp") is None or str(b["repo_stamp"]).strip().lower() in names) for b in builds)
+    return j if owns and all(_hands_off(c, target, handoffs, number) for c in unit_rows[j]["cards"]) else None
 
 
 def _hands_off(card: Mapping[str, Any], target: Mapping[str, Any], handoffs: Mapping[str, Any], number: Optional[int]
                ) -> bool:
-    """Whether ``card``'s Change handoff can be Change ``number`` of ``target``'s Repository: its parsed target on the
-    registered forge and host (`handoff_agrees`) and, for a Build, every handoff its runs recorded (`handoffs_agree`;
-    a Build missing from ``handoffs`` proves nothing)."""
-    return handoff_agrees(card.get("pr"), target) and (
-        norm_phase(card) != "build" or handoffs_agree(handoffs.get(str(card.get("id"))), target, number))
+    """Whether nothing ``card`` hands off contradicts Change ``number`` of ``target``'s Repository: its parsed target's
+    URL (when it has one) on the registered forge, host and path, and every handoff its runs recorded
+    (`handoffs_agree`; a card missing from ``handoffs`` proves nothing)."""
+    pr = card.get("pr")
+    url = pr.get("url") if isinstance(pr, Mapping) else None
+    return (url is None or _handoff_number("pr_url", url, target) is not None) \
+        and handoffs_agree(handoffs.get(str(card.get("id"))), target, number)
 
 
 def gate_key(target: Mapping[str, Any]) -> GateKey:
@@ -381,48 +401,32 @@ def gate_key(target: Mapping[str, Any]) -> GateKey:
 
 def _observation(target: Mapping[str, Any], gates: Mapping[GateKey, Sequence[Mapping[str, Any]]]
                  ) -> Optional[Mapping[str, Any]]:
-    """The one successful stored gate observation of exactly ``target`` (`gate_key`) showing it ``open`` or
-    ``closed`` (closed without merge is unmerged); none, several, a failed read or another state (``merged``,
-    unknown): ``None``."""
+    """The one successful stored gate observation of exactly ``target`` (`gate_key`, its own URL naming that same
+    Change on the registered forge and host: `change_identity`) showing it ``open`` or ``closed`` (closed without
+    merge is unmerged); none, several, a failed read or another state (``merged``, unknown): ``None``."""
     same = gates.get(gate_key(target), ())
     snap = same[0] if len(same) == 1 else None
-    return snap if snap is not None and snap.get("ok") is True and snap.get("state") in ("open", "closed") else None
-
-
-def forge_host(url: Any) -> Optional[tuple[str, str]]:
-    """An HTTPS Change URL's ``(forge, lowercase host[:port])`` by its path shape (GitHub ``/pull/N``, GitLab
-    ``/-/merge_requests/N``); anything else: ``None``."""
-    try:
-        parts = urlsplit(url) if isinstance(url, str) else None
-    except ValueError:
-        return None
-    if parts is None or parts.scheme != "https" or not parts.netloc:
-        return None
-    forge = "gitlab" if "/-/merge_requests/" in parts.path else "github" if "/pull/" in parts.path else None
-    return (forge, parts.netloc.lower()) if forge else None
-
-
-def same_change_host(url: Any, target: Mapping[str, Any]) -> bool:
-    """Whether ``url`` is on ``target``'s registered forge and host (`forge_host` of its registry ``url``)."""
-    want = forge_host(target.get("url"))
-    return want is not None and want[0] == target.get("forge") and forge_host(url) == want
+    want = change_identity(target.get("url"))
+    if snap is None or want is None or want[0] != target.get("forge") or change_identity(snap.get("url")) != want:
+        return None  # e.g. a re-registration on another forge or host, or a snapshot of another Change
+    return snap if snap.get("ok") is True and snap.get("state") in ("open", "closed") else None
 
 
 def stack_candidates(served: Sequence[Mapping[str, Any]], unit_rows: Sequence[Mapping[str, Any]],
                      rounds: Sequence[Sequence[Sequence[Card]]], targets: Mapping[str, Mapping[str, Any]],
-                     gates: Sequence[Mapping[str, Any]], builds: Sequence[Mapping[str, Any]]
+                     gates: Sequence[Mapping[str, Any]], handoffs: Mapping[str, Any]
                      ) -> dict[str, dict[str, Any]]:
     """Clock-free ``{reason, observation, change, head_sha}`` by served key of each Queued Unit whose served reason
     is ``verify_not_started`` and whose newest round's Build (also its latest Build: a tie gives nothing) carries a
     stack parent target (`stack_reads.gather`) this Workstream serves (``served``; any other parent proves nothing),
     with one `_observation`, one owning `_parent_unit` and its own handoffs naming its own Change (`_hands_off`;
-    ``builds``: `card_memo.build_stamps`, whose recorded ``handoffs`` it reads): ``reason`` is the ``stack_parent``
+    ``handoffs``: `card_memo.handoffs` by card id): ``reason`` is the ``stack_parent``
     reason, ``observation`` what the gate observation's refresh deadline reads, ``change`` the lowercase
-    ``(repo, number)`` a landing vetoes and ``head_sha`` the parent's served target head. Owners and observations
-    are indexed once, and each distinct parent's owner is found once, before the per-Unit lookups. `stack_at` adds
+    ``(repo, number)`` a landing vetoes and ``head_sha`` the parent's served target head. Owners, publishers and
+    observations are indexed once, and each distinct parent's owner is found once, before the per-Unit lookups. `stack_at` adds
     the clock and the landing veto."""
     owners, seen, parents = _owners(unit_rows), dict[GateKey, list[Mapping[str, Any]]](), dict[GateKey, Optional[int]]()
-    handoffs = {str(b.get("id")): b.get("handoffs") for b in builds if isinstance(b, Mapping)}
+    publishers = _publishers(unit_rows, handoffs)
     for g in gates:
         if isinstance(g, Mapping):
             seen.setdefault(gate_key(g), []).append(g)
@@ -430,7 +434,7 @@ def stack_candidates(served: Sequence[Mapping[str, Any]], unit_rows: Sequence[Ma
     def parent_of(target: Mapping[str, Any]) -> Optional[int]:
         key = gate_key(target)
         if key not in parents:
-            parents[key] = _parent_unit(target, unit_rows, owners, handoffs)
+            parents[key] = _parent_unit(target, unit_rows, owners, publishers, handoffs)
         return parents[key]
 
     found = (_candidate(i, served, unit_rows, rounds[i], targets, seen, parent_of, handoffs) for i in range(len(served)))
@@ -453,9 +457,8 @@ def _candidate(i: int, served: Sequence[Mapping[str, Any]], unit_rows: Sequence[
     snap, parent = _observation(target, gates), parent_of(target)
     ref, url, pr = format_change_ref(target["forge"], target["change_id"]), target.get("url"), build.get("pr")
     own = pr.get("number") if isinstance(pr, Mapping) and type(pr.get("number")) is int else None
-    if snap is None or parent is None or parent == i or ref is None or not isinstance(url, str) \
-            or not same_change_host(snap.get("url"), target) or not _hands_off(build, target, handoffs, own):
-        return None  # no one owner here, forge or host disagree (e.g. a re-registration) or unreadable handoffs
+    if snap is None or parent is None or parent == i or ref is None or not _hands_off(build, target, handoffs, own):
+        return None  # no matching observation, no one owner here or unreadable handoffs
     raw_ci = snap.get("ci")
     ci = {k: raw_ci.get(k) for k in ("checks_passed", "checks_failed", "checks_pending")} \
         if isinstance(raw_ci, Mapping) else {}  # what its deadline reads

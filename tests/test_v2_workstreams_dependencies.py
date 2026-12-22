@@ -602,7 +602,7 @@ def _stack_body(unit: str, stamp: Optional[str]) -> str:
 
 
 def _task(conn: Any, title: str, body: str, at: float, done: bool, number: int, skill: str = "build",
-          parents: tuple[str, ...] = (), verdict: Optional[str] = None, tenant: str = "ws-st") -> str:
+          parents: tuple[str, ...] = (), verdict: Optional[str] = None, tenant: str = "ws-st", url: Optional[str] = None) -> str:
     from unittest import mock
 
     from hermes_cli import kanban_db
@@ -611,7 +611,8 @@ def _task(conn: Any, title: str, body: str, at: float, done: bool, number: int, 
         cid = kanban_db.create_task(conn, title=title, body=body, assignee="factonio", tenant=tenant,
                                     skills=[f"factonio:{skill}"], initial_status="running", parents=parents)
         if done:
-            meta = {"repo": "acme/sample", "pr_number": number, "head_sha": STACK_HEAD, **({"verdict": verdict} if verdict else {})}
+            meta = {"repo": "acme/sample", "pr_number": number, "head_sha": STACK_HEAD, **({"verdict": verdict} if verdict else {}),
+                    **({"published_pr": url} if url else {})}
             assert kanban_db.complete_task(conn, cid, summary="ok", fire_lifecycle_hook=False, metadata=meta)
     return cid
 
@@ -619,7 +620,7 @@ def _task(conn: Any, title: str, body: str, at: float, done: bool, number: int, 
 @contextlib.contextmanager
 def _stacked(stamp: Optional[str] = "acme/sample#7", *, parent_card: bool = True, forge: str = "github",
              waiting: bool = False, retry_stamp: Any = False, host: Optional[str] = None) -> Iterator[tuple[Path, Any]]:
-    """Registered ``acme/sample`` (``forge``) and Workstream ``ws-st``: Build ``parent`` of Change #7 (unless
+    """Registered ``acme/sample`` (``forge``) and Workstream ``ws-st``: Build ``parent`` that published Change #7 (unless
     ``parent_card`` is false) and the child Build of Change #8 stamped ``stamp`` (finished, no Verify; ``waiting``: a
     todo Build whose Kanban parent is the running parent Build). With a ``retry_stamp`` (``None``: unstamped) the
     stamped Build is rejected and a later Retry Build carries that stamp. No read kicks a forge refresh: its
@@ -639,7 +640,8 @@ def _stacked(stamp: Optional[str] = "acme/sample#7", *, parent_card: bool = True
         add_repo("acme/sample", local_path=str(repo), clone=False, inspect_remote=False,
                  **({"forge": forge} if forge != "github" or host else {}), **({"host": host} if host else {}))
         with connect_closing(db_path=home / "kanban.db") as conn:
-            up = _task(conn, "[build] Parent", _stack_body("parent", None), STACK_T0, not waiting, 7) if parent_card else None
+            up = _task(conn, "[build] Parent", _stack_body("parent", None), STACK_T0, not waiting, 7,
+                       url=_change_url(forge, 7, host)) if parent_card else None
             first = _task(conn, "[build] Child", _stack_body("child", stamp), STACK_T0 + 1, not waiting, 8,
                           parents=(up,) if up and waiting else ())
             if waiting:
@@ -977,7 +979,7 @@ class TestStackParentRetry2(unittest.TestCase):
             self.assertEqual((len(kinds), set(kinds)), (61, {"verify_not_started"}))
 
     def test_stack_parent_each_workstream_clocks_its_own_served_head_in_every_scope(self):
-        # ws-other serves #7 through its own Verify at ``other_head``; ws-st at the parent Build's head. Neither
+        # ws-other serves #7 through its own Build and its Verify at ``other_head``; ws-st at the parent Build's head. Neither
         # Workstream's head changes the other's reason, so the joint list and each scoped detail agree.
         from hermes_cli.kanban_db_connect import connect_closing
 
@@ -985,8 +987,11 @@ class TestStackParentRetry2(unittest.TestCase):
             with self.subTest(other_head=other_head), _stacked() as (home, client):
                 with connect_closing(db_path=home / "kanban.db") as conn:
                     _sibling_stack(conn, "Other", STACK_T0 + 4, "ws-other", 9)
+                    owner = _task(conn, "[build] Other parent", _stack_body("other-parent", None), STACK_T0 + 3, True, 7,
+                                  tenant="ws-other", url=_change_url("github", 7))
                     seen = _task(conn, "[verify:code] #7", "## Verify\n", STACK_T0 + 5, True, 7, "verify-code", tenant="ws-other")
-                _set_run_meta(home, 7, seen, head_sha=other_head)
+                for cid in (owner, seen):
+                    _set_run_meta(home, 7, cid, head_sha=other_head)
                 _observe(checks=("pass",))
                 for cold in (True, False):
                     found = _scope_reasons(client, STACK_T0 + 160, cold)
@@ -1051,7 +1056,7 @@ def _subgroup(home: Path, repo: str) -> str:
         for cid, body in conn.execute("SELECT id, body FROM tasks").fetchall():
             conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body.replace("acme/sample", repo), cid))
         for run_id, raw in conn.execute("SELECT id, metadata FROM task_runs").fetchall():
-            conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?", (json.dumps({**json.loads(raw), "repo": repo}), run_id))
+            conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?", (raw.replace("acme/sample", repo), run_id))
         conn.commit()
     ws.memo.clear()
     return next(v["slug"] for v in registry_snapshot()[0].values() if v["repo"] == repo)
@@ -1061,7 +1066,8 @@ class TestStackParentRetry3(unittest.TestCase):
     def test_stack_parent_a_newer_verify_head_without_run_targets_moves_the_parent_head(self):
         # A newer Verify Card names #7 in its title and header and completes with only ``head_sha`` and ``verdict``:
         # the Workstream's served #7 target is at that head, so the stored a*40 observation is moved (due at 25 s)
-        # with or without the parent Build and the redundant run ``repo`` / ``pr_number``, in every read.
+        # with or without the redundant run ``repo`` / ``pr_number``, in every read. Without the parent Build no Unit
+        # published #7, so the Verify alone never establishes a parent.
         from hermes_cli.kanban_db_connect import connect_closing
 
         from factonio.trail.gate_snapshots import PENDING_TTL_S, TERMINAL_TTL_S
@@ -1085,8 +1091,9 @@ class TestStackParentRetry3(unittest.TestCase):
                         if cold:
                             ws.memo.clear()
                         reason, detail = _stack_reads(client, STACK_T0 + 60 + age)
-                        self.assertEqual(reason["kind"], "stack_parent" if age < ttl else "verify_not_started", (age, cold))
-                        if age < ttl:
+                        shown = parent_card and age < ttl
+                        self.assertEqual(reason["kind"], "stack_parent" if shown else "verify_not_started", (age, cold))
+                        if shown:
                             self.assertIn(reason["parent"]["unit_key"], {u["key"] for u in detail["units"]})
 
     def test_stack_parent_gitlab_subgroup_stamp_serves_the_merge_request(self):
@@ -1294,8 +1301,9 @@ class TestStackParentHandoffEvidence(unittest.TestCase):
             ("Parent", {"pr_url": ghe}, False), ("Parent", {"published_pr": "https://github.com/acme/sample/pull/7/files"}, False),
             ("Parent", {"published_pr": "https://github.com/acme/other/pull/7", "repo": "acme/sample", "pr_number": 7}, False),
             ("Child", {"published_pr": bad.replace("/7", "/8")}, False), ("Child", {"pr_url": ghe.replace("/7", "/8")}, False),
-            # positive controls: a readable matching URL alone, or nothing at all (the text target, no URL supplied)
-            ("Parent", {"published_pr": _change_url("github", 7)}, True), ("Parent", {}, True),
+            # positive controls: a readable matching URL alone, or, for the child, nothing at all (the text target, no
+            # URL supplied); a parent that published nothing is never established by its text
+            ("Parent", {"published_pr": _change_url("github", 7)}, True), ("Parent", {}, False),
             ("Child", {"published_pr": _change_url("github", 8)}, True), ("Child", {}, True)]
         for card, meta, linked in cases:
             with self.subTest(card=card, meta=meta), _stacked() as (home, client):
@@ -1312,9 +1320,10 @@ class TestStackParentHandoffEvidence(unittest.TestCase):
             ("Child", {"pr_url": _change_url("github", 9)}, False), ("Parent", {"published_pr": _change_url("github", 9)}, False),
             ("Parent", {"pr_number": False}, False), ("Parent", {"pr_number": "7"}, False), ("Child", {"repo": "acme/other"}, False),
             ("Child", {"repo": 7}, False),
-            # positive controls: omitted (None / empty) or matching URLs, also both keys at once
-            *((card, {key: None}, True) for card in number for key in ("published_pr", "pr_url")),
-            *((card, {"published_pr": "", "pr_url": _change_url("github", n)}, True) for card, n in number.items()),
+            # positive controls: omitted (None / empty) or matching URLs, also both keys at once; a parent Build whose
+            # ``published_pr`` is omitted published nothing, whatever its other fields name
+            *((card, {key: None}, (card, key) != ("Parent", "published_pr")) for card in number for key in ("published_pr", "pr_url")),
+            *((card, {"published_pr": "", "pr_url": _change_url("github", n)}, card == "Child") for card, n in number.items()),
             *((card, {"published_pr": _change_url("github", n), "pr_url": _change_url("github", n)}, True) for card, n in number.items())]
         for card, extra, linked in cases:
             with self.subTest(card=card, extra=extra), _stacked() as (home, client):
@@ -1368,3 +1377,136 @@ class TestStackParentHandoffEvidence(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStackParentOwnership(unittest.TestCase):
+    """Only a Build of the child's Workstream that recorded the parent Change as its exact ``published_pr`` owns it."""
+
+    def _add(self, home: Path, *args: Any, **kwargs: Any) -> str:
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing(db_path=home / "kanban.db") as conn:
+            return _task(conn, *args, **kwargs)
+
+    def _ordinary(self, client: Any) -> None:
+        for cold in (True, False):
+            if cold:
+                ws.memo.clear()
+            reason, detail = _stack_reads(client)
+            self.assertEqual(reason, ORDINARY)
+            self.assertNotIn("acme/sample/pull/7", json.dumps(_child(detail)))
+
+    def test_stack_parent_a_verify_card_never_owns_and_its_conflicting_handoff_vetoes(self):
+        # t_dd141148#1, t_6feae5e9#2: a Verify alone never establishes the parent; next to the parent Build, a
+        # malformed, falsey, foreign or conflicting handoff on it vetoes the stack, an omitted or matching one does not.
+        good, ghe = _change_url("github", 7), _change_url("github", 7, "ghe.example.com")
+        body = "## Factonio Check Card\n- Repository: `acme/sample` (`/x`)\n- Pull Request: `acme/sample#7`\n"
+        bad: tuple[dict[str, Any], ...] = ({"pr_url": ghe}, {"published_pr": good + "/files"}, {"published_pr": False}, {"published_pr": good, "pr_url": ghe},
+                                           {"published_pr": good.replace("/pull/", "/pulls/")})
+        for phase in ("verify-code", "verify-behavior"):
+            for parent_card in (True, False):
+                for extra, agrees in (*((e, False) for e in bad), ({}, True), ({"published_pr": good}, True)):
+                    with self.subTest(phase=phase, parent_card=parent_card, extra=extra), _stacked(parent_card=parent_card) as (home, client):
+                        cid = self._add(home, "[verify] acme/sample#7", body, STACK_T0 + 5, True, 7, phase, verdict="pass")
+                        _set_run_meta(home, 7, cid, **extra)
+                        _observe()
+                        if parent_card and agrees:
+                            _linked(self, client)
+                        else:
+                            self._ordinary(client)
+
+    def test_stack_parent_a_duplicated_stack_header_never_makes_a_sibling_the_owner(self):
+        # t_6feae5e9#1: the duplicate stamp names no parent, yet the text still groups the unpublished sibling on #7.
+        twice = "acme/sample#7`\n- Stack parent Change: `acme/sample#7"
+        for parent_card in (False, True):
+            with self.subTest(parent_card=parent_card), _stacked(parent_card=parent_card) as (home, client):
+                self._add(home, "[build] Sibling", _stack_body("sibling", twice), STACK_T0 + 4, False, 0)
+                _observe()
+                if parent_card:
+                    _linked(self, client)
+                else:
+                    self._ordinary(client)
+
+    def test_stack_parent_card_text_or_another_repository_never_owns_it(self):
+        # t_6feae5e9#3: a Build of registered acme/other that only mentions acme/sample#7 is no parent; nor is one whose
+        # Repository header contradicts the Change it published.
+        from factonio.repos import add_repo
+
+        body = "## Factonio Build Card\n- Repository: `{repo}` (`/x`)\n- Unit: `parent`\n\n## Unit\nChange acme/sample#7\n"
+        for repo, meta, linked in (("acme/other", {}, False), ("acme/sample", {}, False),
+                                   ("acme/other", {"published_pr": _change_url("github", 7)}, False),
+                                   ("acme/sample", {"published_pr": _change_url("github", 7)}, True)):
+            with self.subTest(repo=repo, meta=meta), _stacked(parent_card=False) as (home, client):
+                other = home / "dev" / "other"
+                (other / ".git").mkdir(parents=True)
+                add_repo("acme/other", local_path=str(other), clone=False, inspect_remote=False)
+                self._add(home, "[build] Parent", body.format(repo=repo), STACK_T0, True, 7)
+                _put_run_meta(home, "[build] Parent", meta)
+                _observe()
+                if linked:
+                    _linked(self, client)
+                else:
+                    self._ordinary(client)
+
+    def test_stack_parent_two_units_publishing_the_change_or_a_self_stamped_publisher_own_nothing(self):
+        meta = {"repo": "acme/sample", "pr_number": 9}
+        for stamp, at in ((None, STACK_T0 - 4), (None, STACK_T0 + 4), ("acme/sample#7", STACK_T0 + 4)):  # listed before or after the parent
+            with self.subTest(stamp=stamp, at=at), _stacked(parent_card=stamp is None) as (home, client):
+                self._add(home, "[build] Rival", _stack_body("rival", stamp), at, True, 7, url=_change_url("github", 7))
+                if stamp is None:  # its newer run moved it to #9: two served Units published #7
+                    from hermes_cli.kanban_db_connect import connect_closing
+
+                    with connect_closing(db_path=home / "kanban.db") as conn:
+                        conn.execute("INSERT INTO task_runs (task_id, status, started_at, metadata) SELECT id, 'done', ?, ? FROM tasks "
+                                     "WHERE title = '[build] Rival'", (int(STACK_T0) + 9, json.dumps(meta)))
+                        conn.commit()
+                _observe()
+                self._ordinary(client)
+
+    def test_stack_parent_a_publisher_served_as_another_change_is_not_the_owner(self):
+        # An Enterprise ``published_pr`` alone is no target for the shared parser, so its text decides the served Unit.
+        host = "ghe.example.com"
+        for text, linked in (("Change acme/sample#9", False), ("Change acme/sample#7", True)):
+            with self.subTest(text=text), _stacked(host=host) as (home, client):
+                self._add(home, "[verify:code] acme/sample#7", "## Verify\n", STACK_T0 + 5, True, 7, "verify-code")  # #7 stays served
+                _put_run_meta(home, "[build] Parent", {"published_pr": _change_url("github", 7, host)}, ("stacked on #7", text))
+                _observe(url=_change_url("github", 7, host))
+                if linked:
+                    _linked(self, client, url=_change_url("github", 7, host))
+                else:
+                    self._ordinary(client)
+
+    def test_stack_parent_an_observation_of_another_change_url_proves_nothing(self):
+        # t_6feae5e9#4: a snapshot keyed to acme/sample#7 whose own URL names another number or repository.
+        good = _change_url("github", 7)
+        for url, linked in ((_change_url("github", 6), False), ("https://github.com/acme/other/pull/7", False),
+                            (good + "/files", False), (good.replace("acme/sample", "ACME/Sample"), True), (good, True)):
+            with self.subTest(url=url), _stacked() as (_, client):
+                _observe(url=url)
+                if linked:
+                    _linked(self, client)
+                else:
+                    self._ordinary(client)
+
+    def test_stack_parent_schema_key_lookups_grow_linearly(self):
+        # t_dd141148#3: every Unit but the last names one shared parent; the served keys are hashed once, not per Unit.
+        from types import SimpleNamespace
+
+        class Key(str):
+            visits = 0
+
+            def __hash__(self) -> int:
+                Key.visits += 1
+                return super().__hash__()
+
+        schemas, visits = _schemas(), {}
+        for n in (100, 200, 400):
+            keys = [Key(f"pr:acme/sample#{i + 1}") for i in range(n)]
+            reason = SimpleNamespace(on=[], parent=SimpleNamespace(unit_key=keys[-1]))
+            units = [SimpleNamespace(key=k, badge="Queued", queue_reason=reason if i < n - 1 else None) for i, k in enumerate(keys)]
+            Key.visits = 0
+            schemas._check_dependencies(None, units)
+            visits[n] = Key.visits
+        self.assertLessEqual(visits[400], 4 * 400, visits)
+        for small, big in ((100, 200), (200, 400)):
+            self.assertLessEqual(visits[big], 2 * visits[small] + 8, visits)

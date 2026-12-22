@@ -32,11 +32,12 @@ export const shownPlan = (plan: DependencyPlanV2 | null): DependencyPlanV2 | nul
 /** Focus a served Unit's card (by key) in this workstream. */
 export type GoTo = (unitKey: string) => void
 
-interface Named { units: readonly UnitSummaryV2[]; onGo: GoTo }
+/** `units`: the Workstream's one key index (`byUnitKey`), shared by every line. */
+interface Named { units: ReadonlyMap<string, UnitSummaryV2>; onGo: GoTo }
 
 /** A served Unit by key, as its exact served title linking to its card; a key with no served card is plain `title`. */
 function UnitRef({ units, onGo, unitKey, title }: Named & { unitKey: string | null; title: string }) {
-  const unit = unitKey === null ? undefined : units.find(u => u.key === unitKey)
+  const unit = unitKey === null ? undefined : units.get(unitKey)
   if (unit === undefined) return <span className="fc2-dep-ref">{title}</span>
   return <button type="button" className="fc2-link fc2-dep-ref" data-action="go-unit" data-unit={unit.key} onClick={() => onGo(unit.key)}>{unit.title}</button>
 }
@@ -50,7 +51,7 @@ export function ReasonLines({ reason, units, onGo, onChange }: Named & { reason:
   const parent = parentUnitKey(reason)
   return [
     <p key="s" className="fc2-dep-why"><ReasonSentence reason={reason} onOpenChange={onChange} /></p>,
-    ...[...reason.on, ...(parent === null ? [] : [parent])].filter(k => units.some(u => u.key === k))
+    ...[...reason.on, ...(parent === null ? [] : [parent])].filter(k => units.has(k))
       .map(k => <UnitRef key={`on/${k}`} units={units} onGo={onGo} unitKey={k} title={k} />),
   ]
 }

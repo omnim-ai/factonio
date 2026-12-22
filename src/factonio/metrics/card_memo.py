@@ -79,8 +79,8 @@ def build_stamps(rows: Iterable[Mapping[str, Any]], seq: Mapping[str, int]) -> l
     """Each Build Card of ``rows`` (a Workstream's archival-inclusive snapshot) as the narrow facts retirement reads:
     ``id``, ``created_at``, its board order ``seq``, ``status`` and the trusted header's ``unit``, ``repo_stamp`` and
     ``stack_parent`` (`_stack_parent`), each ``None`` unless the header stamps it exactly once and validly (a missing,
-    repeated or conflicting stamp identifies nothing), and the row's run ``handoffs``. A row's memoized ``header``
-    (`with_units`) is read instead of cutting its body again."""
+    repeated or conflicting stamp identifies nothing). A row's memoized ``header`` (`with_units`) is read instead of
+    cutting its body again."""
     out = []
     for row in rows:
         if classify_phase(dict(row)) != "build":
@@ -90,7 +90,7 @@ def build_stamps(rows: Iterable[Mapping[str, Any]], seq: Mapping[str, int]) -> l
         unit = unit_slug_anywhere(header) if _stamped_once(header, UNIT_STAMP_RE, UNIT_BARE_RE) is not None else None
         out.append({"id": cid, "created_at": row.get("created_at"), "seq": seq.get(cid), "status": row.get("status"),
                     "unit": unit, "repo_stamp": _stamped_once(header, REPO_LINE_RE),
-                    "stack_parent": _stack_parent(header), "handoffs": row.get("handoffs") or ()})
+                    "stack_parent": _stack_parent(header)})
     return out
 
 

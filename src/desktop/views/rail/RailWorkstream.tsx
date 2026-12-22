@@ -7,6 +7,7 @@ import { useServedGates } from '../../components/CiEvidence'
 import { DoneSection, isDone, splitDone } from '../../components/DoneSection'
 import type { InboxItemV2, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import type { ScreenQuery } from '../../components/ScreenState'
+import { byUnitKey } from '../../components/StackReason'
 import { DependenciesRow, PlannedGroup, ReasonLines, UnitDependencies, planOf, plannedNodes, reasonOf, shownPlan } from './Dependencies'
 import type { GoTo } from './Dependencies'
 import { WorkstreamDecisions } from './Decisions'
@@ -63,19 +64,20 @@ function Meta({ ws, open }: { ws: WorkstreamSummaryV2; open: boolean }) {
 /** A local focus or highlight request on one card (`at` counts requests, so a repeat on the same card fires again). */
 interface Pointed { readonly key: string; readonly at: number }
 
-/** The section's dependency view: the shown plan (null: no `Dependencies` row), whether it is open, and the requests. */
+/** The section's dependency view: the shown plan (null: no `Dependencies` row), whether it is open, the units by key
+ * (one index for every row's links) and the requests. */
 interface DepsState {
-  plan: ReturnType<typeof shownPlan>; open: boolean; jump: Pointed | null; lit: Pointed | null
+  plan: ReturnType<typeof shownPlan>; open: boolean; units: ReadonlyMap<string, UnitSummaryV2>; jump: Pointed | null; lit: Pointed | null
   onGo: GoTo; onWhy: (key: string) => void; toggle: () => void; onChange: (url: string) => void
 }
 
 type UnitsProps = SectionProps & { units: readonly UnitSummaryV2[]; detail: ScreenQuery<WorkstreamDetailResponse>; paused: boolean; deps: DepsState; listId: string }
 
 /** A Queued badge with a served reason: opens `Dependencies` at its card when the row exists, else its reason inline. */
-function whyOf(u: UnitSummaryV2, ws: WorkstreamSummaryV2, deps: DepsState): WhyLink | null {
+function whyOf(u: UnitSummaryV2, deps: DepsState): WhyLink | null {
   const reason = reasonOf(u)
   if (reason === null) return null
-  return { reason: <ReasonLines reason={reason} units={ws.units} onGo={deps.onGo} onChange={deps.onChange} />, open: deps.plan === null ? null : () => deps.onWhy(u.key) }
+  return { reason: <ReasonLines reason={reason} units={deps.units} onGo={deps.onGo} onChange={deps.onChange} />, open: deps.plan === null ? null : () => deps.onWhy(u.key) }
 }
 
 function Units({ ctx, ws, units, items, taxonomy, open, detail, paused, shown, deps, listId }: UnitsProps) {
@@ -86,8 +88,8 @@ function Units({ ctx, ws, units, items, taxonomy, open, detail, paused, shown, d
       const [status, fallback] = unitOpenRule(u)
       return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} id={id} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)}
         taxonomy={taxonomy} open={open.isOpen(id, status, fallback)} onOpen={next => open.set(id, status, fallback, next)} disclosure={open} focus={shown?.id === id ? shown.at : null}
-        jump={deps.jump?.key === u.key ? deps.jump.at : null} lit={deps.open && deps.lit?.key === u.key ? deps.lit.at : null} why={whyOf(u, ws, deps)}
-        deps={plan === null ? null : <UnitDependencies key="deps" plan={plan} unit={u} units={ws.units} onGo={deps.onGo} onChange={deps.onChange} />} />
+        jump={deps.jump?.key === u.key ? deps.jump.at : null} lit={deps.open && deps.lit?.key === u.key ? deps.lit.at : null} why={whyOf(u, deps)}
+        deps={plan === null ? null : <UnitDependencies key="deps" plan={plan} unit={u} units={deps.units} onGo={deps.onGo} onChange={deps.onChange} />} />
     })}
   </ul>
 }
@@ -114,7 +116,7 @@ function useDeps(ctx: PluginContext, ws: WorkstreamSummaryV2, reveal: GoTo): Dep
   const [lit, setLit] = useState<Pointed | null>(null)
   const plan = shownPlan(planOf(ws))
   return {
-    plan, open: open && plan !== null, jump, lit,
+    plan, open: open && plan !== null, units: byUnitKey(ws.units), jump, lit,
     onGo: key => { reveal(key); setJump({ key, at: (jump?.at ?? 0) + 1 }) },
     onWhy: key => { setOpen(true); setLit({ key, at: (lit?.at ?? 0) + 1 }) },
     toggle: () => { setOpen(!open); setLit(null) },
@@ -152,7 +154,7 @@ function Body(p: SectionProps) {
       controls={depsControls(visible, listIds, plannedNodes(deps.plan).length > 0 ? plannedId : '')} />}
     {p.ws.units.length > 0 ? <UnitGroups key="u" {...p} detail={query} paused={paused} deps={deps} listIds={listIds} />
       : framingRunning(p.ws) ? null : <p key="e" className="fc2-rws-sum">{noUnitsCopy(p.ws.framing)}</p>}
-    {deps.open && deps.plan !== null ? <PlannedGroup key="pg" plan={deps.plan} units={p.ws.units} onGo={deps.onGo} id={plannedId} /> : null}
+    {deps.open && deps.plan !== null ? <PlannedGroup key="pg" plan={deps.plan} units={deps.units} onGo={deps.onGo} id={plannedId} /> : null}
     <WorkstreamDecisions key="d" ctx={p.ctx} workstream={p.ws.workstream} count={p.ws.human_decision_count} id={domId('wd', p.ws.workstream)} />
   </div>
 }

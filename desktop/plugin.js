@@ -4375,6 +4375,13 @@ var parentUnitKey = (reason) => {
   const key = parentOf(reason)?.unit_key;
   return typeof key === "string" && key !== "" ? key : null;
 };
+function byUnitKey(units) {
+  const index = new Map;
+  for (const u of units)
+    if (!index.has(u.key))
+      index.set(u.key, u);
+  return index;
+}
 function ReasonSentence({ reason, onOpenChange }) {
   const parent = parentOf(reason);
   if (parent === null)
@@ -4401,13 +4408,6 @@ function ReasonSentence({ reason, onOpenChange }) {
 import { jsx as jsx15, jsxs as jsxs9, Fragment as Fragment4 } from "react/jsx-runtime";
 var unitStageLabels = (taxonomy) => INSPECTOR_STAGES.slice(2).map((code) => taxonomyLabel(taxonomy, "stages", code));
 var stateWords = (state) => state.replace(/_/g, " ");
-function byUnitKey(units) {
-  const index = new Map;
-  for (const u of units)
-    if (!index.has(u.key))
-      index.set(u.key, u);
-  return index;
-}
 var NONE = new Map;
 function ReasonLine({ reason, units, links }) {
   const titles = reason.on.flatMap((key) => {
@@ -18472,7 +18472,7 @@ function reasonOf(u) {
 var plannedNodes = (plan) => plan.nodes.filter((n) => n.unit_key === null);
 var shownPlan = (plan) => plan !== null && plan.nodes.some((n) => n.unit_key === null || Array.isArray(n.depends_on) && n.depends_on.length > 0) ? plan : null;
 function UnitRef({ units, onGo, unitKey, title }) {
-  const unit = unitKey === null ? undefined : units.find((u) => u.key === unitKey);
+  const unit = unitKey === null ? undefined : units.get(unitKey);
   if (unit === undefined)
     return /* @__PURE__ */ jsx68("span", {
       className: "fc2-dep-ref",
@@ -18497,7 +18497,7 @@ function ReasonLines({ reason, units, onGo, onChange }) {
         onOpenChange: onChange
       })
     }, "s"),
-    ...[...reason.on, ...parent === null ? [] : [parent]].filter((k) => units.some((u) => u.key === k)).map((k) => /* @__PURE__ */ jsx68(UnitRef, {
+    ...[...reason.on, ...parent === null ? [] : [parent]].filter((k) => units.has(k)).map((k) => /* @__PURE__ */ jsx68(UnitRef, {
       units,
       onGo,
       unitKey: k,
@@ -19021,13 +19021,13 @@ function Meta({ ws, open }) {
     ]
   });
 }
-function whyOf(u, ws, deps) {
+function whyOf(u, deps) {
   const reason = reasonOf(u);
   if (reason === null)
     return null;
   return { reason: /* @__PURE__ */ jsx71(ReasonLines, {
     reason,
-    units: ws.units,
+    units: deps.units,
     onGo: deps.onGo,
     onChange: deps.onChange
   }), open: deps.plan === null ? null : () => deps.onWhy(u.key) };
@@ -19055,11 +19055,11 @@ function Units({ ctx, ws, units, items, taxonomy, open, detail, paused, shown, d
         focus: shown?.id === id ? shown.at : null,
         jump: deps.jump?.key === u.key ? deps.jump.at : null,
         lit: deps.open && deps.lit?.key === u.key ? deps.lit.at : null,
-        why: whyOf(u, ws, deps),
+        why: whyOf(u, deps),
         deps: plan === null ? null : /* @__PURE__ */ jsx71(UnitDependencies, {
           plan,
           unit: u,
-          units: ws.units,
+          units: deps.units,
           onGo: deps.onGo,
           onChange: deps.onChange
         }, "deps")
@@ -19099,6 +19099,7 @@ function useDeps(ctx, ws, reveal) {
   return {
     plan,
     open: open && plan !== null,
+    units: byUnitKey(ws.units),
     jump,
     lit,
     onGo: (key) => {
@@ -19163,7 +19164,7 @@ function Body2(p) {
       }, "e"),
       deps.open && deps.plan !== null ? /* @__PURE__ */ jsx71(PlannedGroup, {
         plan: deps.plan,
-        units: p.ws.units,
+        units: deps.units,
         onGo: deps.onGo,
         id: plannedId
       }, "pg") : null,

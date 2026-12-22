@@ -18,6 +18,13 @@ export const parentUnitKey = (reason: QueueReasonV2): string | null => {
   return typeof key === 'string' && key !== '' ? key : null
 }
 
+/** One served collection indexed by key (the first unit served under a key wins), built once per collection and shared by its rows. */
+export function byUnitKey<U extends { readonly key: string }>(units: readonly U[]): ReadonlyMap<string, U> {
+  const index = new Map<string, U>()
+  for (const u of units) if (!index.has(u.key)) index.set(u.key, u)
+  return index
+}
+
 /** The served sentence; a stack parent's reference in it is a button opening the parent Change. */
 export function ReasonSentence({ reason, onOpenChange }: { reason: QueueReasonV2; onOpenChange: (url: string) => void }) {
   const parent = parentOf(reason)

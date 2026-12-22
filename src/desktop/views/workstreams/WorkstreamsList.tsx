@@ -15,7 +15,8 @@ import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
 import { listQuery, useOlderPages, useRepoOptions, useTaxonomy, useWorkstreamList } from './data'
 import type { ListFilters } from './data'
 import type { Go, WsRoute } from './route'
-import { UnitList, byUnitKey, unitStageLabels } from './UnitRow'
+import { byUnitKey } from '../../components/StackReason'
+import { UnitList, unitStageLabels } from './UnitRow'
 
 const ALL = 'all'
 

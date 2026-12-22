@@ -71,6 +71,11 @@ def gather(by_ws: Mapping[Any, Sequence[Mapping[str, Any]]], result: Mapping[str
     return targets, gates
 
 
+def recorded(snapshot: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """Every card of one Workstream's closure ``snapshot`` -> the handoffs its runs recorded (`card_memo.handoffs`)."""
+    return {str(c.get("id")): c.get("handoffs") for c in (snapshot or {}).get("cards") or ()}
+
+
 def landed(changes: Iterable[tuple[str, int]]) -> Optional[frozenset[tuple[str, int]]]:
     """The lowercase ``(repo, number)`` of ``changes`` a governing non-superseded landing settles, read once; an absent
     `trail.db` lands nothing; ``None`` (doubt) when it or the registry is unreadable. A repo-less landing row of a

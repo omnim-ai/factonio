@@ -481,7 +481,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
     return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items, "ci_freshness": ci_freshness.index(unit_rows, facts),
-                    "stack_parent": dependencies.stack_candidates(detail["units"], unit_rows, rounds, facts.stack_targets, facts.stack_gates, facts.builds)}
+                    "stack_parent": dependencies.stack_candidates(detail["units"], unit_rows, rounds, facts.stack_targets, facts.stack_gates, facts.handoffs)}
 
 
 def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
@@ -753,8 +753,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), builds[ws])
         if facts is not None:
-            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stack_targets=stack.get(ws, {}),
-                                stack_gates=stack_gates.get(ws, []))
+            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stack_targets=stack.get(ws, {}), stack_gates=stack_gates.get(ws, []), handoffs=stack_reads.recorded(snapshots.get(ws)))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
     if reviewed is not None:

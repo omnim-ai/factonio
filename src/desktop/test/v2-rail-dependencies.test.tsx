@@ -267,4 +267,26 @@ describe('rail Unit dependencies', () => {
     const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
     expect(rule('.fc2-reason-change, .fc2-unit-reason > .fc2-link')).toMatch(/min-width: 24px; min-height: 24px;.* overflow-wrap: anywhere;/)
   })
+
+  test('stack_parent links resolve through one key index per Workstream: key reads grow linearly with children of one parent', () => {
+    const reads: number[] = []
+    for (const n of [100, 200, 400]) {
+      let visits = 0
+      const last = `pr:${n - 1}`
+      const stacked = { kind: 'stack_parent', sentence: `Its Build passed. It's stacked on #7, which hasn't landed yet.`, on: [], parent: { ref: '#7', url: 'https://github.com/a/b/pull/7', unit_key: last } }
+      const units = Array.from({ length: n }, (_, i) => Object.defineProperty(unit('', `Unit ${i}`, i === n - 1 ? 'Building' : 'Queued', i === n - 1 ? {} : { queue_reason: stacked }),
+        'key', { enumerable: true, get: () => { visits++; return `pr:${i}` } }))
+      const plan = { nodes: [node(1, 'Root', null, []), node(2, 'Next', null, [1])], outside_unit_keys: [] }
+      const m = mountRail(LIST(ws('alpha', units, { dependency_plan: plan })))
+      fire(depsRow(section(m.render())))
+      visits = 0
+      const links = linksIn(section(m.render()))
+      reads.push(visits)
+      expect([links.length, new Set(links.map(l => l.join())).size, links[0]]).toEqual([n - 1, 1, [`Unit ${n - 1}`, last]])
+    }
+    const [a = 0, b = 0, c = 0] = reads
+    expect(a).toBeGreaterThan(0)
+    expect(b).toBeLessThanOrEqual(2 * a + 20)
+    expect(c).toBeLessThanOrEqual(2 * b + 20)
+  })
 })

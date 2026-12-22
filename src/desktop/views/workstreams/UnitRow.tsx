@@ -17,13 +17,6 @@ export type RowUnit = Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine'> &
 /** The served units of one workstream by key: their titles name a reason's `on` keys. */
 export type Named = ReadonlyMap<string, Pick<UnitSummaryV2, 'title'>>
 
-/** One served collection indexed by key (the first unit served under a key wins), built once per collection and shared by its rows. */
-export function byUnitKey<U extends { readonly key: string }>(units: readonly U[]): ReadonlyMap<string, U> {
-  const index = new Map<string, U>()
-  for (const u of units) if (!index.has(u.key)) index.set(u.key, u)
-  return index
-}
-
 const NONE: Named = new Map()
 
 /** Where a reason's links lead: `onChange` hands a served Change URL to the host, `onGo` opens a served Unit. */
