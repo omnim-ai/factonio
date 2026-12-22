@@ -19,10 +19,12 @@ from types import ModuleType
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, query_workstreams_cards, resolve_kanban_db_path,
-    table_columns,
+    KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, query_workstreams_cards, read_snapshot,
+    resolve_kanban_db_path, table_columns,
 )
-from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
+from ..trail import (
+    BEST_EFFORT_BUDGET_S, VerifyRows, query_decisions as _UNPATCHED_QUERY_DECISIONS, verify_rows_from_trail,
+)
 from ..foundation.validators import is_full_sha
 from ..verification.panel import (
     aggregate_panel_verdicts,
@@ -32,6 +34,7 @@ from ..verification.panel import (
     panel_lane,
     parse_panel_tag,
     parse_unit_slug,
+    retry_count_unknown,
     summarize_unit_retries,
     valid_mechanical_checks_receipt,
 )
@@ -238,7 +241,8 @@ def compute_metrics(
     trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Compute phase durations, verification pass rates, rework, escape rate, trail and history counts."""
-    result = _compute_kanban_metrics(db_path, range_key=range_key, workstream=workstream, assignee=assignee, now=now)
+    result = _compute_kanban_metrics(db_path, range_key=range_key, workstream=workstream, assignee=assignee, now=now,
+                                     trail_db=trail_db)
     window = RANGE_SECONDS[range_key]
     now_ts = float(now if now is not None else time.time())
     cutoff = (now_ts - window) if window is not None else None
@@ -452,29 +456,32 @@ def _ratio(numerator: int, denominator: int, digits: int) -> Optional[float]:
     return round(numerator / denominator, digits) if denominator else None
 
 
-def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dict[str, Any]:
+def _rework_block(impl_run_counts: list[int], unit_executions: list[int], *, unknown: bool = False) -> dict[str, Any]:
     """Legacy per-card rework keys plus unified `Retry` keys over executed Build Units.
 
     ``cards_with_rework`` / ``first_pass_rate`` count Units (a stamped ``(workstream, unit)`` group, else one card), so
-    they equal the legacy per-card counts when no Unit stamps exist.
+    they equal the legacy per-card counts when no Unit stamps exist. ``unknown``: some Unit's Retry count is, so the
+    Retry totals are ``None``; every other key covers only the known Units (``unit_executions``).
     """
     retries = [max(0, n - 1) for n in unit_executions]
     units_total = len(retries)
     with_retries = sum(1 for n in retries if n > 0)
+    totals = (None, None) if unknown else (with_retries, sum(retries))
     return {
         "avg_runs_per_build_card": _ratio(sum(impl_run_counts), len(impl_run_counts), 2),
         "cards_with_rework": with_retries,
         "first_pass_rate": _ratio(units_total - with_retries, units_total, 3),
         "units_total": units_total,
-        "units_with_retries": with_retries,
-        "total_retries": sum(retries),
+        "units_with_retries": totals[0],
+        "total_retries": totals[1],
         "avg_retries_per_unit": _ratio(sum(retries), units_total, 2),
         "avg_executions_per_unit": _ratio(sum(unit_executions), units_total, 2),
     }
 
 
 def unit_entries(conn: sqlite3.Connection, tasks: Sequence[dict[str, Any]],
-                 runs_by_task: Mapping[str, list[dict[str, Any]]], *, assignee: str) -> UnitEntries:
+                 runs_by_task: Mapping[str, list[dict[str, Any]]], *, assignee: str,
+                 trail_db: Optional[Path] = None) -> UnitEntries:
     """The one Retry count (`summarize_unit_retries`) of every stamped Unit of ``tasks``' Workstreams by Build card id,
     from all their cards: a check, specialist or Build outside the metric window still decides a charge in it.
     ``runs_by_task`` serves only cards without a Workstream."""
@@ -484,17 +491,19 @@ def unit_entries(conn: sqlite3.Connection, tasks: Sequence[dict[str, Any]],
     if status != "ok":
         raise sqlite3.DatabaseError(f"kanban.db is {status}")
     return entries_by_build([*loose, *(c for mine in cards.values() for c in mine)],
-                             {**{t["id"]: runs_by_task.get(t["id"], []) for t in loose}, **runs})
+                             {**{t["id"]: runs_by_task.get(t["id"], []) for t in loose}, **runs},
+                             verify_rows_from_trail(names, db_path=trail_db))
 
 
-def entries_by_build(cards: Sequence[dict[str, Any]], runs: Mapping[str, list[dict[str, Any]]]) -> UnitEntries:
+def entries_by_build(cards: Sequence[dict[str, Any]], runs: Mapping[str, list[dict[str, Any]]],
+                     verify_rows: Optional[VerifyRows] = None) -> UnitEntries:
     """Every stamped Unit's `summarize_unit_retries` entry over ``cards``, by Build card id."""
-    return {cid: e for e in summarize_unit_retries(cards, runs)["by_unit"].values() for cid in e["card_ids"]}
+    return {cid: e for e in summarize_unit_retries(cards, runs, verify_rows=verify_rows)["by_unit"].values() for cid in e["card_ids"]}
 
 
 def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
                     entries: Optional[UnitEntries] = None) -> list[int]:
-    """Budgeted executions per Build Unit: a stamped ``(workstream, unit)`` group that ran or holds repeat cards (one,
+    """Budgeted executions per Build Unit: a stamped ``(workstream, unit)`` group that ran, holds repeat cards or a charged one (one,
     plus its ``impl_tasks`` the Unit was charged for in ``entries``, default: `summarize_unit_retries` over
     ``impl_tasks``), else one Unit of one execution per unstamped Build card that ran (unstarted singletons never
     count). A Unit whose Retry count is unknown is left out, never averaged as zero."""
@@ -505,7 +514,7 @@ def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str,
         if cid in entries:  # else a cancelled card that never ran
             groups.setdefault(entries[cid]["card_ids"][0], (entries[cid], []))[1].append(cid)
     executions = [1 + len(set(entry["charged_ids"]) & set(own)) for entry, own in groups.values()
-                  if entry["charged_ids"] is not None and (len(own) > 1 or any(runs_by_task.get(cid) for cid in own))]
+                  if entry["charged_ids"] is not None and (len(own) > 1 or own[0] in entry["charged_ids"] or runs_by_task.get(own[0]))]
     stamped_ids = {t["id"] for t in stamped}
     return executions + [1 for t in impl_tasks if t["id"] not in stamped_ids and runs_by_task.get(t["id"])]
 
@@ -525,7 +534,8 @@ def _tally_metric_tasks(
     tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any],
     entries: Optional[UnitEntries] = None,
 ) -> dict[str, Any]:
-    """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes."""
+    """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes.
+    ``entries`` ``None``: the Units' Retry evidence could not be read, so every stamped Unit is unknown."""
     phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
     phase_counts = {p: {"count": 0, "done": 0} for p in phase_durations}
     verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("code", "behavior")}
@@ -561,7 +571,8 @@ def _tally_metric_tasks(
         "phase_counts": phase_counts,
         "verdicts": verdicts,
         "impl_run_counts": impl_run_counts,
-        "unit_executions": unit_executions(impl_tasks, runs_by_task, entries),
+        "unit_executions": unit_executions(impl_tasks, runs_by_task, entries or {}),
+        "retries_unknown": entries is None or any(retry_count_unknown(entries.get(str(t["id"]))) for t in impl_tasks),
         "escape_count": escape_count,
         "panel_lanes": panel_lanes,
     }
@@ -574,6 +585,7 @@ def _compute_kanban_metrics(
     workstream: Optional[str],
     assignee: str,
     now: Optional[float],
+    trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     if range_key not in RANGE_SECONDS:
         raise ValueError(f"Unsupported range {range_key!r} (expected one of {', '.join(RANGE_SECONDS)})")
@@ -589,15 +601,18 @@ def _compute_kanban_metrics(
         return empty
 
     try:
-        with closing(conn):
+        with closing(conn), read_snapshot(conn):  # verdicts and the Retries they charge: one board revision
             tasks = metric_tasks(conn, assignee=assignee, workstream=workstream, cutoff=cutoff)
             if not tasks:
                 return empty
 
             runs_by_task = metric_runs(conn, [t["id"] for t in tasks])
 
-            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"],
-                                      unit_entries(conn, tasks, runs_by_task, assignee=assignee))
+            try:
+                entries: Optional[UnitEntries] = unit_entries(conn, tasks, runs_by_task, assignee=assignee, trail_db=trail_db)
+            except sqlite3.Error:
+                entries = None
+            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"], entries)
             phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]
             impl_run_counts, escape_count = acc["impl_run_counts"], acc["escape_count"]
 
@@ -605,7 +620,7 @@ def _compute_kanban_metrics(
             _fill_phases(empty["phases"], phase_durations, phase_counts)
             empty["verification"] = _verification_block(verdicts)
 
-            empty["rework"] = _rework_block(impl_run_counts, acc["unit_executions"])
+            empty["rework"] = _rework_block(impl_run_counts, acc["unit_executions"], unknown=acc["retries_unknown"])
 
             verified_total = max(verdicts["code"]["pass"], verdicts["behavior"]["pass"])
             empty["escapes"] = {
@@ -616,4 +631,4 @@ def _compute_kanban_metrics(
             empty["verification_panels"] = _panel_block(acc["panel_lanes"])
             return empty
     except sqlite3.Error:
-        return empty
+        return {**empty, "rework": _rework_block([], [], unknown=True)}

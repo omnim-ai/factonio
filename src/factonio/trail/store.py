@@ -797,6 +797,30 @@ def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return out
 
 
+def read_by_workstream(wanted: list[str], read: Callable[[sqlite3.Connection, list[str]], list[dict[str, Any]]], *,
+                       db_path: Optional[Path], conn: Optional[sqlite3.Connection]
+                       ) -> Optional[dict[str, list[dict[str, Any]]]]:
+    """``{workstream: its rows}`` of ``read(conn, wanted)``, in the order read, over one read snapshot. An absent
+    `trail.db` yields ``[]`` per workstream and is never created; ``None``: it is unreadable. A borrowed ``conn`` is
+    read as is (never closed; its ``sqlite3.Error`` propagates)."""
+    out: dict[str, list[dict[str, Any]]] = {name: [] for name in wanted}
+    if conn is not None:
+        rows = read(conn, wanted)
+    else:
+        try:
+            path = resolve_db_path(db_path)
+            if not wanted or not trail_db_exists(path):
+                return out
+            with closing(query_trail_ro(path)) as own, read_trail_snapshot(own):
+                rows = read(own, wanted)
+        except (sqlite3.Error, OSError):
+            return None
+    for row in rows:
+        if row["workstream"] in out:
+            out[row["workstream"]].append(row)
+    return out
+
+
 def _superseded_by_map(conn: sqlite3.Connection, ids: Iterable[str]) -> dict[str, list[str]]:
     id_list = [i for i in ids if i]
     mapping: dict[str, list[str]] = {i: [] for i in id_list}

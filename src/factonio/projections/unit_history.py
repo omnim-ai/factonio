@@ -28,7 +28,6 @@ from ..metrics.workstream_summary.units import (
 )
 from ..repos.specialist_gate import SIGNED_ROUNDS, UNSHOWN_HISTORY
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
-from ..verification.panel import summarize_unit_retries
 from .workstream_units import CARD_STAGE, CHECK_STAGE, QUEUED, WorkstreamFacts, ai_status, run_seconds, unit_plan
 
 Run = Mapping[str, Any]  # one kanban run of a Card: ``started_at``, ``ended_at``, ``outcome`` (+ budget evidence)
@@ -249,8 +248,7 @@ def retry_used(plan: Sequence[RoundPlan], facts: WorkstreamFacts) -> Optional[in
     if entry is None and builds:
         ids = {str(b.get("id")) for b in builds}
         cards = [c for rnd in plan for c in rnd.cards]
-        entry = next((e for e in summarize_unit_retries(cards, facts.recorded_runs or facts.runs, implicit_unit=True,
-                                                        verify_rows=facts.verify_rows)["by_unit"].values()
+        entry = next((e for e in facts.unit_retries(cards, implicit_unit=True).values()
                       if ids & {str(i) for i in e["card_ids"]}), None)
     return entry["retries"] if entry is not None else 0
 

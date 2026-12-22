@@ -1,6 +1,7 @@
 """A Unit's rounds (Pure Core, zero I/O): each Build Card with the Verify Cards that verified it.
 
-The one implementation of round grouping (desktop `computeUnitRounds`); `metrics` and the findings ledger both read it,
+The one implementation of round grouping (desktop `computeUnitRounds`); `metrics` and the findings ledger both read it
+(the Retry count binds its evidence to the same Builds, `BuildRounds`),
 and the ledger reads which recorded run of a Card a later Card saw: `stamped_run_seen` from the source run and head the
 later Card's header recorded when its prior findings were read (`prior_sources_stamp`), else (a Card created before
 that stamp) `run_seen` from the board's run ids and timestamps.
@@ -10,7 +11,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..foundation.vocabulary import normalize_card_phase
@@ -57,7 +59,66 @@ def round_owner(card: Card, round_of: Mapping[str, int], builds: Sequence[Card])
     linked = [round_of[str(p)] for p in card.get("parents") or () if str(p) in round_of]
     if linked:
         return max(linked)
-    return max((i for i, build in enumerate(builds) if card_age_key(build) <= card_age_key(card)), default=None)
+    return newest_before(card, builds)
+
+
+def newest_before(card: Card, ordered: Sequence[Card]) -> Optional[int]:
+    """The index of the newest of ``ordered`` (in `card_age_key` order) created no later than ``card``, else ``None``."""
+    index = bisect_right(ordered, card_age_key(card), key=card_age_key) - 1
+    return index if index >= 0 else None
+
+
+Marks = set[Optional[str]]  # what evidence records: ``reject``, ``unknown`` (unreadable or unproven), ``None``: neither
+Slot = tuple[Optional[str], int]  # (Unit slug, ``None``: the implicit Unit; index of one of its Builds)
+
+
+class BuildRounds:
+    """The Build rounds of one Workstream, every Unit's: each piece of recorded evidence marks at most one of them.
+    ``builds``: ``(Unit slug, Build Card)``, oldest first."""
+
+    def __init__(self, builds: Iterable[tuple[Optional[str], Card]]) -> None:
+        self.builds: dict[Optional[str], list[Card]] = {}
+        self.slots: dict[str, Slot] = {}
+        for slug, card in builds:
+            mine = self.builds.setdefault(slug, [])
+            self.slots[str(card["id"])] = (slug, len(mine))
+            mine.append(card)
+        self.marks: dict[Slot, Marks] = {slot: set() for slot in self.slots.values()}
+        self.first = [mine[0] for mine in self.builds.values()]  # each Unit's first Build, oldest first
+        self.unknown: set[Optional[str]] = set()  # Units with evidence nothing can place
+        self.loose: list[Card] = []  # evidence that may be any Unit's, by its time
+
+    def named(self, ids: Iterable[Any], stamp: Optional[str]) -> list[Slot]:
+        """The newest Build each Unit has among ``ids`` (only ``stamp``'s when the evidence carries one)."""
+        found = [self.slots[str(i)] for i in ids if str(i) in self.slots]
+        return [*{slug: (slug, i) for slug, i in sorted(found, key=lambda s: s[1]) if stamp in (None, slug)}.values()]
+
+    def before(self, at: Card, slugs: Iterable[Optional[str]]) -> list[Slot]:
+        """The newest Build of each of these Units created before ``at``."""
+        found = [(slug, newest_before(at, self.builds.get(slug, ()))) for slug in slugs]
+        return [(slug, i) for slug, i in found if i is not None]
+
+    def mark(self, slots: Sequence[Slot], marks: Marks) -> None:
+        """Mark the one Build the evidence belongs to; evidence that may be any of several proves none of them."""
+        for slot in slots:
+            self.marks[slot] |= marks if len(slots) == 1 else {"unknown"} if marks - {None} else set()
+
+    def settle(self) -> None:
+        """Evidence that may be any Unit's proves nothing about the Build each of them had at its time."""
+        loose = sorted(self.loose, key=card_age_key)
+        for slug, builds in self.builds.items() if loose else ():
+            after = [newest_before(build, loose) for build in builds]
+            for i, (at, end) in enumerate(zip(after, [*after[1:], len(loose) - 1], strict=True)):
+                if at != end:
+                    self.marks[slug, i].add("unknown")
+
+    def charges(self, slug: Optional[str]) -> tuple[Optional[list[str]], bool]:
+        """``(ids of the Builds right after a rejected one or None when unknown, is the newest Build rejected)``."""
+        builds = self.builds[slug]
+        marks = [self.marks[slug, i] for i in range(len(builds))]
+        if slug in self.unknown or any("unknown" in m and "reject" not in m for m in marks):
+            return None, False
+        return [str(b["id"]) for b, m in zip(builds[1:], marks, strict=False) if "reject" in m], "reject" in marks[-1]
 
 
 def unit_rounds(cards: Sequence[Card]) -> list[list[Card]]:

@@ -775,9 +775,9 @@ class TestWatchdogUnitRetries(_SeededHome):
     @classmethod
     def seed_home(cls, home: Path, now_ts: float) -> None:
         _seed_unit_cards(home / "kanban.db", [
-            {"id": "t_u1", "unit": "auth", "runs": [{}, {}], "created": now_ts - 9000},
-            {"id": "t_c1", "unit": "auth", "skills": json.dumps(["factonio:verify-code"]), "title": "[verify:code] auth",
-             "runs": [{"verdict": "reject"}], "created": now_ts - 8500},
+            *({"id": f"t_{i}", "unit": "auth", "runs": [{}, {}], "created": now_ts - at} for i, at in (("u0", 9500), ("u1", 9000))),
+            *({"id": f"t_{i}", "unit": "auth", "skills": json.dumps(["factonio:verify-code"]), "title": "[verify:code] auth",
+               "runs": [{"verdict": "reject"}], "created": now_ts - at} for i, at in (("c0", 9250), ("c1", 8500))),
             {"id": "t_u2", "unit": "auth", "status": "blocked", "runs": [{}], "failures": 1, "result": "stuck",
              "created": now_ts - 8000},
             {"id": "t_l", "body": "legacy\n", "status": "blocked", "runs": [{}], "failures": 1,
@@ -796,14 +796,13 @@ class TestWatchdogUnitRetries(_SeededHome):
     def test_unit_retries_reach_the_cap(self):
         db = self.home / "kanban.db"
         before = db.read_bytes()
-        found = self._scan(max_retries=1)
+        found = self._scan(max_retries=2)
         self.assertEqual(found["t_u2"]["kind"], "retry_cap_reached")
         self.assertEqual(found["t_u2"]["reason"],
-                         "Blocked after 1 consecutive failures, 1 Unit retries (cap 1): stuck")
+                         "Blocked after 1 consecutive failures, 2 Unit retries (cap 2): stuck")
+        self.assertNotEqual(found.get("t_l", {}).get("kind"), "retry_cap_reached")
         self.assertNotEqual(found.get("t_v", {}).get("kind"), "retry_cap_reached")
-        below = self._scan(max_retries=2)
-        for card_id in ("t_u2", "t_l"):  # one Unit Retry, and a legacy Card's one failure
-            self.assertNotEqual(below.get(card_id, {}).get("kind"), "retry_cap_reached", card_id)
+        self.assertNotEqual(self._scan(max_retries=3).get("t_u2", {}).get("kind"), "retry_cap_reached")
         self.assertEqual(db.read_bytes(), before)
 
     def test_round_charge_runs_and_an_unknown_count_do_not_reach_the_cap(self):

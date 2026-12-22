@@ -58,6 +58,7 @@ from .store import (
     filter_sql,
     now_iso,
     query_trail_ro,
+    read_by_workstream,
     read_trail_snapshot,
     require_board_history,
     resolve_db_path,
@@ -892,27 +893,8 @@ def governing_decisions_from_trail(
     wanted = wanted_workstreams(workstreams)
     if not wanted:
         return {}
-    out: dict[str, Optional[list[dict[str, Any]]]] = {t: [] for t in wanted}
-    if conn is not None:
-        return _governing_by_workstream(out, _governing_rows(conn, wanted))
-    try:
-        path = resolve_db_path(db_path)
-        if not trail_db_exists(path):
-            return out
-        with closing(query_trail_ro(path)) as conn:
-            items = _governing_rows(conn, wanted)
-    except (sqlite3.Error, OSError):
-        return dict.fromkeys(wanted)
-    return _governing_by_workstream(out, items)
-
-
-def _governing_by_workstream(out: dict[str, Optional[list[dict[str, Any]]]], items: list[dict[str, Any]]
-                             ) -> dict[str, Optional[list[dict[str, Any]]]]:
-    for item in items:
-        rows = out.get(item["workstream"])
-        if rows is not None:
-            rows.append(item)
-    return out
+    rows = read_by_workstream(wanted, _governing_rows, db_path=db_path, conn=conn)
+    return dict.fromkeys(wanted) if rows is None else {**rows}
 
 
 def mechanical_verify_from_trail(

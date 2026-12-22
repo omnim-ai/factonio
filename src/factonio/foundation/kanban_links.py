@@ -47,3 +47,10 @@ def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any], *, strict: 
             if strict and (link_table == "task_deps" or str(exc) != "no such table: task_links"):
                 raise
     return {}
+
+
+def read_card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[str]]:
+    """`load_card_parents` for a caller that must not mistake a failed read for a card without a parent: any read error
+    raises, and only a board without either link table has no edges."""
+    linked = conn.execute("SELECT 1 FROM sqlite_master WHERE name IN ('task_links', 'task_deps') LIMIT 1").fetchone()
+    return load_card_parents(conn, task_ids, strict=True) if linked else {}

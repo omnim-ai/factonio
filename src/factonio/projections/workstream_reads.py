@@ -16,6 +16,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
 from ..metrics.cards import load_card_parents
+from ..trail.retry_decided import rows_in_append_order
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION
 from .retry_limit import RetryInputs
@@ -26,11 +27,12 @@ _RUN_FIELDS = ("started_at", "ended_at", "outcome", "metadata", "head_sha")
 
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
     """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded and, as its
-    ``metadata``, only what `summarize_unit_retries` reads: the verdict, its reviewer, and unreadable text as is) and
+    ``metadata``, only what `summarize_unit_retries` reads: the verdict, its reviewer and head, and unreadable text as is) and
     its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
     meta = ("CASE WHEN NOT json_valid(r.metadata) THEN r.metadata "
             "WHEN json_type(r.metadata) <> 'object' THEN r.metadata WHEN json_type(r.metadata, '$.verdict') IS NOT NULL THEN json_object('verdict', "
-            "json_extract(r.metadata, '$.verdict'), 'reviewer_id', json_extract(r.metadata, '$.reviewer_id')) "
+            "json_extract(r.metadata, '$.verdict'), 'reviewer_id', json_extract(r.metadata, '$.reviewer_id'), "
+            "'head_sha', json_extract(r.metadata, '$.head_sha')) "
             "WHEN r.metadata IS NOT NULL THEN '{{}}' END")
     rows = chunked_in_query(conn, f"SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, {meta}, "
                             "CASE WHEN json_valid(r.metadata) THEN "
@@ -66,10 +68,7 @@ def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Op
     `guard_retry_limit` reads); ``None`` when a `trail.db` exists but could not be opened (unknown, never empty)."""
     if conn is None or not has_table(conn, "decisions"):
         return None if conn is not None or trail_db_exists(trail.trail_db_path()) else {n: [] for n in names}
-    col = trail.workstream_column(conn, "decisions")
-    rows = enrich(conn, chunked_in_query(conn, f"SELECT * FROM decisions WHERE {col} IN ({{placeholders}}) AND decision "
-                                         f"IN ({', '.join('?' for _ in _RETRY_ROWS)}) ORDER BY rowid", list(names),
-                                         suffix_params=_RETRY_ROWS))
+    rows = enrich(conn, rows_in_append_order(conn, names, _RETRY_ROWS))
     out: dict[str, list[dict[str, Any]]] = {n: [] for n in names}
     for row in rows:
         out.setdefault(str(row.get("workstream")), []).append(row)

@@ -118,6 +118,7 @@ class TestRetryAllowance(unittest.TestCase):
     def allowance(self, builds: list[dict[str, Any]], dec: Optional[dict[str, Any]], amended: bool = False,
                   counted: Optional[dict[str, Any]] = SPENT) -> dict[str, Any]:
         gov = ra.governing_decision([dec], "u1") if dec else None
+        counted = None if counted is None else {**counted, "card_ids": [b["id"] for b in builds]}
         return ra.retry_allowance(builds, 2, gov, amended, entry=counted)
 
     def test_without_a_decision_the_existing_budget_decides_and_its_refusal_is_the_limit(self):
@@ -217,7 +218,8 @@ class TestQuickDirectedCore(unittest.TestCase):
                   rejected: bool = False, why: str = "owner why", amended: bool = False,
                   charged: tuple[str, ...] = ()) -> dict[str, Any]:
         gov = {**ra.governing_decision([decision(D1, choice)], "u1"), "why": why}
-        return ra.retry_allowance(builds, 1, gov, amended, entry=entry(*charged), mode=mode,
+        counted = {**entry(*charged), "card_ids": [b["id"] for b in builds]}
+        return ra.retry_allowance(builds, 1, gov, amended, entry=counted, mode=mode,
                                   newest_rejected=rejected)
 
     def test_quick_decision_effect_and_reason_requirement_per_mode(self):
@@ -510,6 +512,16 @@ def _spawn(tools: dict[str, Any], **extra: Any) -> dict[str, Any]:
                       **extra)
 
 
+def assert_assessment_replayed(test: unittest.TestCase, tools: dict[str, Any], *, used: int) -> dict[str, Any]:
+    """The ``retry_limit`` of a Build refused at the real limit; a replay is refused with the same assessment Card."""
+    first, again = _spawn(tools), _spawn(tools)
+    test.assertEqual((first["ok"], again["ok"], first["retry_limit"]["retries_used"]), (False, False, used), first)
+    test.assertIsNotNone(first["retry_limit"]["assessment_task_id"])
+    test.assertEqual(again["retry_limit"]["assessment_task_id"], first["retry_limit"]["assessment_task_id"])
+    limit: dict[str, Any] = first["retry_limit"]
+    return limit
+
+
 def _full_fix(card_id: str) -> dict[str, Any]:
     ids = ra.ledger_open_code_ids(_cards()[card_id]["body"])
     return {"outcome": "complete_fix", "why": "one more", "recommendation": "do it", "inventory": [item(*ids)]}
@@ -522,17 +534,12 @@ class TestLimitSpawnsOneAssessment(unittest.TestCase):
             _register(home, max_retries=1)
             at_limit()
             before = set(_cards())
-            out = _spawn(tools)
-            limit = out["retry_limit"]
-            self.assertIs(out["ok"], False)
+            limit = assert_assessment_replayed(self, tools, used=1)
             self.assertEqual({k: limit[k] for k in ("unit", "retries_used", "max_retries", "decision_id", "awaiting")},
                              {"unit": "u1", "retries_used": 1, "max_retries": 1, "decision_id": None,
                               "awaiting": "assessment"})
             created = set(_cards()) - before
             self.assertEqual(created, {limit["assessment_task_id"]})
-            again = _spawn(tools)
-            self.assertEqual(again["retry_limit"]["assessment_task_id"], limit["assessment_task_id"])
-            self.assertEqual(set(_cards()) - before, created)
             self.assertEqual(len(_rows("spawn_assessment")), 1)
             self.assertEqual(_rows("spawn_build"), [])
             self.assert_assessment_card(_cards()[limit["assessment_task_id"]])
@@ -749,16 +756,21 @@ class TestOwnerDecision(unittest.TestCase):
         _complete("t_am", {})
         return decision_id
 
+    def _spawned_under(self, tools: dict[str, Any], decision_id: str) -> str:
+        """The id of a new Build Card, which must be allowed and carry the owner decision's stamp."""
+        out = _spawn(tools)
+        self.assertIs(out["ok"], True, out)
+        self.assertEqual(ra.parse_retry_decision_stamp(_cards()[out["task_id"]]["body"]), decision_id)
+        return str(out["task_id"])
+
     def test_a_done_amendment_card_unlocks_a_fresh_budget_under_the_decision(self):
         tools = _tools()
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
             decision_id = self._amended(tools)
-            first = _spawn(tools)
-            self.assertIs(first["ok"], True, first)
-            self.assertEqual(ra.parse_retry_decision_stamp(_cards()[first["task_id"]]["body"]), decision_id)
-            self.assertNotIn(ra.FIX_INVENTORY_HEADING, _cards()[first["task_id"]]["body"])
-            _mechanical_failure(first["task_id"])
+            first = self._spawned_under(tools, decision_id)
+            self.assertNotIn(ra.FIX_INVENTORY_HEADING, _cards()[first]["body"])
+            _mechanical_failure(first)
             self.assertIs(_spawn(tools)["ok"], True)  # max_retries Retries after the first Build under the decision
             spent = _spawn(tools)["retry_limit"]
             self.assertEqual((spent["decision_id"], spent["awaiting"]), (decision_id, "verify"))
@@ -774,9 +786,7 @@ class TestOwnerDecision(unittest.TestCase):
                     conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome) "
                                  "VALUES (?, 'factonio', 'failed', 1, 2, ?)", (first, outcome))
             _mechanical_failure(first)
-            retry = _spawn(tools)
-            self.assertIs(retry["ok"], True, retry)
-            self.assertEqual(ra.parse_retry_decision_stamp(_cards()[retry["task_id"]]["body"]), decision_id)
+            self._spawned_under(tools, decision_id)
             before = set(_cards())
             spent = _spawn(tools)
             self.assertIs(spent["ok"], False, spent)

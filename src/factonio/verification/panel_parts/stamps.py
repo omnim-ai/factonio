@@ -145,10 +145,10 @@ def mappings(value: Any) -> list[Mapping[str, Any]]:
     return [v for v in value if isinstance(v, Mapping)] if isinstance(value, (list, tuple)) else []
 
 
-def _reviewers(ev: Mapping[str, Any]) -> Any:
-    """A ``spawn_verify`` row's specialist entries; ``None``: no roster recorded, ``False``: one without its reviewers."""
+def _roster(ev: Mapping[str, Any]) -> Any:
+    """A ``spawn_verify`` row's specialist entries: ``[]`` without a roster, ``None`` for one without its reviewers."""
     roster = ev.get("specialists")
-    return roster.get("reviewers", False) if isinstance(roster, Mapping) else roster
+    return [] if roster is None else roster.get("reviewers") if isinstance(roster, Mapping) else None
 
 
 def spawn_verify_members(ev: Mapping[str, Any]) -> dict[str, Optional[Mapping[str, Any]]]:
@@ -157,16 +157,25 @@ def spawn_verify_members(ev: Mapping[str, Any]) -> dict[str, Optional[Mapping[st
     built_in = [evidence_id(lane, keys) for lane in (*mappings(ev.get("panel_lanes")), ev)
                 for keys in (CODE_TASK_KEYS, BEHAVIOR_TASK_KEYS)]
     members: dict[str, Optional[Mapping[str, Any]]] = {i: None for i in built_in if isinstance(i, str) and i}
-    for entry in mappings(_reviewers(ev)):
+    for entry in mappings(_roster(ev)):
         if isinstance(entry.get("card_id"), str) and entry["card_id"]:
             members.setdefault(entry["card_id"], entry)
     return members
 
 
+def _text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def spawn_verify_readable(ev: Mapping[str, Any]) -> bool:
-    """Are the Panel lanes and specialist roster of a ``spawn_verify`` row absent or lists of objects?"""
-    return all(v is None or (isinstance(v, list) and len(mappings(v)) == len(v))
-               for v in (ev.get("panel_lanes"), _reviewers(ev)))
+    """Can `spawn_verify_members` be every Card the row recorded: lists of objects, each Card id text or absent, and
+    each reviewer with an id and a known role?"""
+    lanes, roster = [] if ev.get("panel_lanes") is None else ev["panel_lanes"], _roster(ev)
+    if not all(isinstance(v, list) and len(mappings(v)) == len(v) for v in (lanes, roster)):
+        return False
+    ids = [lane.get(key) for lane in (*lanes, ev) for key in (*CODE_TASK_KEYS, *BEHAVIOR_TASK_KEYS)]
+    return all(i is None or _text(i) for i in (*ids, *(e.get("card_id") for e in roster))) \
+        and all(_text(e.get("id")) and e.get("role") in ("required", "advisory") for e in roster)
 
 
 def mechanical_checks_row_matches(ev: Mapping[str, Any], *, branch: str, base_branch: str, sha: str) -> bool:

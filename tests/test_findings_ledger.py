@@ -551,9 +551,9 @@ def _seed(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]]) ->
 
     with connect_closing(db_path=_board()) as conn:
         for t in tasks:
-            conn.execute("INSERT INTO tasks (id, title, body, assignee, status, tenant, skills, created_at) "
-                         "VALUES (?, ?, ?, 'factonio', ?, ?, ?, ?)",
-                         (t["id"], t["title"], t["body"], t["status"], WS, t["skills"], t["created_at"]))
+            conn.execute("INSERT INTO tasks (id, title, body, assignee, status, tenant, skills, created_at, completed_at) VALUES "
+                         "(?, ?, ?, 'factonio', ?, ?, ?, ?, ?)", (t["id"], t["title"], t["body"], t["status"], WS, t["skills"], t["created_at"],
+                          t["created_at"] + 1 if t["status"] in ("done", "archived") else None))
             for r in runs.get(t["id"], []):
                 conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, error, "
                              "metadata) VALUES (?, 'factonio', ?, ?, ?, ?, ?, ?)",
@@ -688,7 +688,7 @@ class TestRetryBuildCards(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
                 conn.execute("ALTER TABLE task_links RENAME COLUMN child_id TO kid")
             before = set(_bodies())
-            with self.assertRaisesRegex(ValueError, r"kanban\.db is unreadable .*no such column"):
+            with self.assertRaisesRegex(ValueError, r"kanban\.db at .* is unreadable"):
                 spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
             self.assertEqual(set(_bodies()), before)
             self.assertEqual(_spawn_rows(), [])

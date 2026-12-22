@@ -559,7 +559,6 @@ class TestUnitRetries(unittest.TestCase):
                            [_verdict("reject")], 1),
             "required specialist": (required, [_verdict("reject", reviewer_id="sec")], 1),
             "advisory specialist": (advisory, [_verdict("reject")], 0),
-            "unstamped specialist": ({"skills": specialist}, [_verdict("reject")], 0),
             "pass": ({}, [_verdict("pass")], 0), "inconclusive": ({}, [_verdict("inconclusive")], 0),
             "crashed": ({}, [{"outcome": "crashed"}], 0), "pending": ({"status": "running"}, [], 0),
             "a legacy completed run without a verdict": ({}, [{"outcome": "completed", "metadata": "{}"}], 0),
@@ -675,6 +674,7 @@ class TestUnitRetries(unittest.TestCase):
             "a later pass does not explain it": ({}, [truncated, _verdict("pass")]),
             **{f"verdict {v!r}": ({}, [_verdict(v)]) for v in (None, "", ["reject"], {"x": 1}, True, "rejct")},
             "another reviewer's result": (required, [_verdict("reject", reviewer_id="other")]),
+            "unstamped specialist": ({"skills": required["skills"]}, [_verdict("reject")]),
         }
         a, b, c = (_card(i, unit="u", created=n) for i, n in (("a", 1), ("b", 3), ("c", 5)))
         for name, (card, runs) in cases.items():

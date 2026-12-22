@@ -272,12 +272,13 @@ def _stamped(builds: Sequence[Mapping[str, Any]], decision_id: str) -> int:
 
 def _fresh_budget(builds: Sequence[Mapping[str, Any]], entry: Optional[Mapping[str, Any]], max_retries: Optional[int],
                   decision_id: str) -> tuple[bool, str]:
-    """The Unit's one Retry count (``entry``) over only the Builds stamped with ``decision_id``: the first is free, each
-    later one the Unit was charged for spends it."""
+    """The Unit's one Retry count (``entry``) over only the counted Builds stamped with ``decision_id``: the first is
+    free, each later one the Unit was charged for spends it."""
     if type(max_retries) is not int or max_retries <= 0:
         return False, f"max_retries {max_retries!r} is not a positive integer"
-    stamped = [str(b["id"]) for b in builds if parse_retry_decision_stamp(b.get("body")) == decision_id]
-    charged = set((entry or {}).get("charged_ids") or ())
+    counted, charged = (set((entry or {}).get(key) or ()) for key in ("card_ids", "charged_ids"))
+    stamped = [str(b["id"]) for b in builds if parse_retry_decision_stamp(b.get("body")) == decision_id
+               and str(b["id"]) in counted]
     return check_unit_retry_budget({"executions": len(stamped[:1]) + sum(1 for i in stamped[1:] if i in charged)}, max_retries)
 
 

@@ -206,14 +206,22 @@ class WorkstreamFacts:
                  for cid, runs in self.runs.items()}
         return UnitEvidence(receipt_index(receipts), heads)
 
+    def unit_retries(self, cards: Sequence[Mapping[str, Any]], *, implicit_unit: bool = False) -> Mapping[Any, Any]:
+        """`summarize_unit_retries` of ``cards`` over the recorded evidence: where their recorded runs were read, a
+        displayed ``pass`` is none (any done check without a verdict displays one)."""
+        if self.recorded_runs:
+            cards = [{**c, "verdict": None} if c.get("verdict") == "pass" else c for c in cards]
+        units: Mapping[Any, Any] = summarize_unit_retries(cards, self.recorded_runs or self.runs, implicit_unit=implicit_unit,
+                                                          verify_rows=self.verify_rows)["by_unit"]
+        return units
+
     @cached_property
     def budgets(self) -> dict[str, Mapping[str, Any]]:
         """Each counted Build Card's stamped Unit retry entry (``meta["units"]``: `summarize_unit_retries` over every
         card, archived ones included; else over ``cards``), indexed once by card id."""
         units = self.meta.get("units")
         if not isinstance(units, Mapping):
-            units = summarize_unit_retries(sorted(self.cards, key=chrono_key), self.recorded_runs or self.runs,
-                                           verify_rows=self.verify_rows)["by_unit"]
+            units = self.unit_retries(sorted(self.cards, key=chrono_key))
         return {str(cid): entry for entry in units.values() if isinstance(entry, Mapping)
                 for cid in entry.get("card_ids") or ()}
 

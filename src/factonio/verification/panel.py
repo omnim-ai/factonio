@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
@@ -22,7 +22,9 @@ from ..foundation.store_kanban import (
     load_runs_by_task as load_runs_by_task, open_kanban_ro as open_kanban_ro,
     query_local_verify_cards as query_local_verify_cards, query_panel_tasks as query_panel_tasks,
 )
-from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, validate_unit_slug
+from ..foundation.validators import (
+    FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, full_sha_or_none as full_sha_or_none, validate_unit_slug,
+)
 from ..foundation.vocabulary import (
     ARENA_TARGETS, BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, BEHAVIOR_CHECK_MODE_FULL as BEHAVIOR_CHECK_MODE_FULL,
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, INACTIVE_CARD_STATUSES, INCONCLUSIVE_VERDICTS, MECHANICAL_VERIFY_STATUSES,
@@ -63,11 +65,12 @@ from .panel_parts.refs import (
     positive_int as _positive_int, pr_ref_from_text, retry_count_unknown as retry_count_unknown, retry_entry as _retry_entry,
     task_run_count as _run_count,
 )
-from .rounds import board_order, round_owner
+from .rounds import BuildRounds, Marks, Slot, board_order, newest_before
 
 
 UnitKey = tuple[str, Optional[str]]  # (workstream, Unit slug; ``None``: the implicit Unit)
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
+_EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
 _VERDICTS = PASS_VERDICTS | REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
 # Orchestrator-written stamp of an unpublished local-branch verification target (spawn_verification_pair).
 _LOCAL_TARGET_RE = re.compile(
@@ -689,121 +692,178 @@ def card_lane(card: Mapping[str, Any]) -> Optional[str]:
     return f"specialist:{stamp['reviewer_id']}" if stamp is not None and stamp["role"] == "required" else None
 
 
-def _run_mark(run: Any, reviewer: Optional[str]) -> Optional[str]:
-    """What one Verify run records: ``reject``, ``unknown`` (unreadable metadata, a verdict no Verdict has, another
-    reviewer's result, or a completed run without a record) or ``None``: no rejection. Metadata without a ``verdict``
-    is a legacy run, never unknown."""
+def card_target_head(body: Any) -> Optional[str]:
+    """The full head SHA a Verify Card was created to verify: its header's ``- Local branch target:`` head, else its
+    one ``- Expected HEAD SHA:`` stamp; missing, malformed or conflicting stamps -> ``None``."""
+    local = local_target_from_body(body)
+    if local is not None:
+        return full_sha_or_none(local["head_sha"])
+    values = {line.strip()[len(_EXPECTED_HEAD_LABEL):].strip() for line in _card_header_block(body).splitlines()
+              if line.strip().startswith(_EXPECTED_HEAD_LABEL)}
+    value = values.pop() if len(values) == 1 else ""
+    return full_sha_or_none(value[1:-1]) if value[:1] == value[-1:] == "`" else None
+
+
+class _Role(NamedTuple):
+    """Why a check governs its round: ``reviewer`` (``None``: a built-in check) and every head its round pinned."""
+
+    reviewer: Optional[str] = None
+    pins: frozenset[str] = frozenset()
+
+
+def _verdict_mark(verdict: Any) -> Optional[str]:
+    if not isinstance(verdict, str) or verdict.strip().lower() not in _VERDICTS:
+        return "unknown"
+    return "reject" if verdict_bucket(verdict.strip().lower()) == "reject" else None
+
+
+def _run_mark(run: Any, role: _Role) -> Optional[str]:
+    """What one Verify run records. Metadata without a ``verdict`` is a legacy built-in run, never unknown; a required
+    specialist's result counts only as that reviewer's own verdict on the pinned head."""
     if not isinstance(run, Mapping):
         return "unknown"
-    raw = run.get("metadata")
+    raw, completed = run.get("metadata"), run.get("outcome") == "completed"
     meta = {} if raw is None else parse_json_object_or_none(raw)
-    if meta is None or (raw is None and run.get("outcome") == "completed"):
+    if meta is None or (raw is None and completed):
         return "unknown"
-    if "verdict" in meta:
-        verdict = meta["verdict"]
-        if not isinstance(verdict, str) or verdict.strip().lower() not in _VERDICTS \
-                or (reviewer is not None and meta.get("reviewer_id") not in (None, reviewer)):
-            return "unknown"
-    return "reject" if verdict_bucket(explicit_verify_verdict([{**run, "metadata": meta}])) == "reject" else None
+    outcome = explicit_verify_verdict([{**run, "metadata": {}}])
+    if role.reviewer is not None and (completed or outcome or "verdict" in meta) and (
+            "verdict" not in meta or meta.get("reviewer_id") not in (None, role.reviewer)
+            or (role.pins and {full_sha_or_none(meta.get("head_sha"))} != role.pins)):
+        return "unknown"
+    return _verdict_mark(meta["verdict"]) if "verdict" in meta else "reject" if outcome == "reject" else None
 
 
-def _check_marks(card: Mapping[str, Any], runs: Any, reviewer: Optional[str]) -> set[Optional[str]]:
-    """The `_run_mark` of every run of a Verify Card (a later pass takes no rejection back) and of its projected
-    ``verdict``; a ``done`` Card with neither has lost its record."""
-    listed, verdict = runs if isinstance(runs, (list, tuple)) else (), verdict_bucket(card.get("verdict"))
-    lost = not listed and verdict is None and _card_status(card) == "done"
-    return {*(_run_mark(run, reviewer) for run in listed), "reject" if verdict == "reject" else "unknown" if lost else None}
+def _check_marks(card: Mapping[str, Any], runs: Any, role: _Role) -> Marks:
+    """The `_run_mark` of every run of a Verify Card (a later pass takes no rejection back), else (they record none) of
+    its projected ``verdict``. A finished Card with neither has lost its record; an archived one is finished unless its
+    board row says that it never started."""
+    marks = {_run_mark(run, role) for run in runs} if isinstance(runs, (list, tuple)) else set()
+    if marks - {None}:
+        return marks
+    if card.get("verdict") is not None:
+        return {_verdict_mark(card["verdict"])}
+    if marks:
+        return marks
+    status = _card_status(card)
+    lost = status == "done" or (status == "archived"
+                                and any(card.get(k, True) is not None for k in ("started_at", "completed_at")))
+    return {"unknown" if lost else None}
 
 
-class _Unit:
-    """One Unit's evidence while `summarize_unit_retries` reads it."""
+class _Claim(NamedTuple):
+    """One ``spawn_verify`` row naming a check: the Build ``slot`` it was spawned for (``named``: by Card id, else by
+    Unit and time), its roster ``entry`` (``None``: a built-in check) and the head the round pinned."""
 
-    def __init__(self) -> None:
-        self.builds: dict[str, Mapping[str, Any]] = {}
-        self.checks: dict[str, Mapping[str, Any]] = {}  # every other Card of the Unit
-        self.governing: dict[str, Optional[str]] = {}  # the checks that may reject -> their required reviewer id
-        self.owners: dict[str, set[str]] = {}  # check -> the Builds its ``spawn_verify`` rows name
-        self.rows: list[tuple[dict[str, Any], set[Optional[str]]]] = []  # Trail evidence outside the board's Cards
+    slot: Slot
+    named: bool
+    entry: Optional[Mapping[str, Any]]
+    pin: Optional[str]
 
-    def charges(self, runs: Mapping[Any, Any], position: Mapping[str, int]) -> tuple[Optional[list[str]], bool]:
-        """``(charged Build ids or None when unknown, is the newest Build rejected)``. ``position``: every Card's place in
-        the board read, the same-second tie-break of `rounds.board_order`."""
-        members = {**self.builds, **{i: self.checks[i] for i in self.governing}}
-        ordered = board_order([members[i] for i in sorted(members, key=position.__getitem__)])
-        builds = [c for c in ordered if str(c["id"]) in self.builds]
-        round_of = {str(b["id"]): i for i, b in enumerate(builds)}
-        marks: list[set[Optional[str]]] = [set() for _ in builds]
-        for check in ordered:
-            cid = str(check["id"])
-            if cid in round_of:
-                continue
-            if not round_of.keys() & {str(p) for p in check.get("parents") or ()}:
-                check["parents"] = self.owners.get(cid, ())
-            self._mark(marks, round_owner(check, round_of, builds), _check_marks(check, runs.get(check["id"]), self.governing[cid]))
-        for row, found in self.rows:
-            self._mark(marks, round_owner(row, round_of, builds), found)
-        if any("unknown" in m and "reject" not in m for m in marks):
-            return None, False
-        return [str(b["id"]) for b, m in zip(builds[1:], marks, strict=False) if "reject" in m], "reject" in marks[-1]
 
-    @staticmethod
-    def _mark(marks: list[set[Optional[str]]], owner: Optional[int], found: set[Optional[str]]) -> None:
-        if owner is not None:
-            marks[owner] |= found
+def _check_role(card: Optional[Mapping[str, Any]], claims: Sequence[_Claim]) -> tuple[Optional[_Role], bool]:
+    """``(role, proven)`` of a check: ``None`` when it cannot reject. What the Card itself says wins over the rows, so no
+    row turns another phase or an advisory reviewer into a check; not ``proven``: its reviewer role is unreadable or
+    not the required one its round recorded."""
+    required = {str(c.entry.get("id")) for c in claims if c.entry is not None and c.entry.get("role") == "required"}
+    pins = {c.pin for c in claims if c.pin is not None}
+    phase = "other" if card is None else classify_phase_from_card(card)
+    if card is not None and phase == SPECIALIST_PHASE:
+        stamp, pin = parse_specialist_stamp(card.get("body")), card_target_head(card.get("body"))
+        advisory = any(c.entry is not None for c in claims) if stamp is None else stamp["role"] == "advisory"
+        if advisory and not required:
+            return None, True
+        role = _Role("" if stamp is None else stamp["reviewer_id"], frozenset(pins | ({pin} if pin else set())))
+        return role, stamp is not None and not advisory and required <= {role.reviewer}
+    if phase in _LANE_OF_PHASE or (phase == "other" and any(c.entry is None for c in claims)):
+        return _Role(), True
+    if phase == "other" and required:
+        return _Role(min(required), frozenset(pins)), len(required) == 1
+    return None, True
 
-    def add_row(self, row: Mapping[str, Any], cards: Mapping[str, Any], runs: Mapping[Any, Any]) -> None:
-        """Bind one Trail row of this Unit: a receipt's status, or the Cards a ``spawn_verify`` round recorded."""
+
+class _Rounds(BuildRounds):
+    """One Workstream's `BuildRounds` while `summarize_unit_retries` reads its recorded evidence."""
+
+    def __init__(self, cards: Sequence[Mapping[str, Any]]) -> None:
+        self.cards = {str(c["id"]): c for c in board_order(cards)}
+        super().__init__([(_card_unit(c), c) for c in self.cards.values() if classify_phase_from_card(c) == "build"])
+        self.claims: dict[str, list[_Claim]] = {}
+
+    def add_row(self, row: Mapping[str, Any]) -> None:
+        """Bind one Trail row to the Build it names, else (none named) to its Unit's newest one at its time, never
+        against a stamp of another Unit. A receipt marks it; the checks of a ``spawn_verify`` round claim it."""
         ev, build = row.get("evidence"), str(row.get("card_id") or "")
-        at = {"parents": [build]} if build else {"created_at": parse_iso(str(row.get("ts"))).timestamp()}
-        if not isinstance(ev, Mapping) or not ev or (row.get("decision") == "spawn_verify" and not spawn_verify_readable(ev)):
-            self.rows.append((at, {"unknown"}))
-        elif row.get("decision") != "spawn_verify":
+        ev = ev if isinstance(ev, Mapping) and ev else None
+        stamp = ev.get("unit") if ev is not None else None
+        scoped = ev is not None and (stamp is None or isinstance(stamp, str))
+        if build:
+            slots = self.named([build], stamp if isinstance(stamp, str) else None)
+        else:
+            try:
+                at = {"created_at": parse_iso(str(row.get("ts"))).timestamp()}
+            except ValueError:
+                self.unknown.update([stamp] if scoped else self.builds)
+                return
+            if not scoped:
+                self.loose.append(at)
+            slots = self.before(at, [stamp]) if scoped else []
+        spawned = row.get("decision") == "spawn_verify"
+        if ev is None or (spawned and not spawn_verify_readable(ev)):
+            self.mark(slots, {"unknown"})
+        elif not spawned:
             status = ev.get("status")
             known = isinstance(status, str) and status in MECHANICAL_VERIFY_STATUSES
-            self.rows.append((at, {None if known and status != "fail" else "reject" if known else "unknown"}))
+            self.mark(slots, {"unknown" if not known else "reject" if status == "fail" else None})
         else:
             for cid, entry in spawn_verify_members(ev).items():
-                if entry is not None and entry.get("role") != "required":
-                    continue
-                reviewer = None if entry is None else str(entry.get("id"))
-                if cid in cards and cid not in self.checks and _card_unit(cards[cid]) is None:
-                    self.checks[cid] = cards[cid]  # unstamped: the row scopes it; another Unit's stamp wins over the row
-                if cid in self.checks:
-                    self.governing.setdefault(cid, reviewer)
-                    self.owners.setdefault(cid, set()).update([build] if build else ())
-                elif cid not in cards:  # not among the Cards read: its runs decide, else its record is lost
-                    self.rows.append((at, _check_marks({}, runs[cid], reviewer) if cid in runs else {"unknown"}))
+                self.claims.setdefault(cid, []).extend(
+                    _Claim(slot, bool(build), entry, full_sha_or_none(ev.get("head_sha"))) for slot in slots)
+
+    def add_check(self, cid: str, runs: Mapping[Any, Any]) -> None:
+        """Mark the one Build a check verified: its Kanban parent, else the one its rows name, else the newest before
+        it in its Unit (unstamped: its rows' Unit, else the implicit one, else the only one that had a Build)."""
+        card, claims = self.cards.get(cid), self.claims.get(cid, [])
+        stamp = None if card is None else _card_unit(card)
+        claims = [c for c in claims if stamp in (None, c.slot[0])]
+        role, proven = _check_role(card, claims)
+        if role is None:
+            return
+        known = {"id": cid, "status": "done"} if card is None else card  # no Card: its runs decide, else its record is lost
+        marks = _check_marks(known, runs.get(known["id"]), role)
+        slots = [] if card is None else self.named(card.get("parents") or (), stamp)
+        slots = slots or [*dict.fromkeys(c.slot for c in claims if c.named or card is None)]
+        if not slots and card is not None:
+            slots = self.before(card, {stamp} if stamp is not None else {c.slot[0] for c in claims} or {None})
+            if not slots and stamp is None and newest_before(card, self.first) == 0:
+                slots = self.before(card, [next(iter(self.builds))])
+        if marks - {None}:
+            if not slots and card is not None and stamp is None:
+                self.loose.append(card)
+            self.mark(slots, marks if proven else {"unknown"})
 
 
-def _bind_rows(units: Mapping[UnitKey, _Unit], verify_rows: Mapping[str, Sequence[Mapping[str, Any]]],
-               cards: Mapping[str, Any], runs: Mapping[Any, Any]) -> set[UnitKey]:
-    """Give each Trail row to the Unit of the Build it names, else (none named) of its Unit stamp, never against a
-    stamp of another Unit. Returns the Units whose Trail evidence is unreadable as a whole."""
-    of_build = {cid: key for key, unit in units.items() for cid in unit.builds}
-    by_workstream: dict[str, list[UnitKey]] = {}
-    for key in units:
-        by_workstream.setdefault(key[0], []).append(key)
-    unknown: set[UnitKey] = set()
-    for workstream, keys in by_workstream.items():
-        rows = verify_rows.get(workstream) if workstream else ()
-        if rows is None:
-            unknown.update(keys)
-        for row in rows or ():
-            ev, build = row.get("evidence"), str(row.get("card_id") or "")
-            stamp = ev.get("unit") if isinstance(ev, Mapping) else None
-            scoped = bool(ev) and (stamp is None or isinstance(stamp, str))
-            if build:
-                named = of_build.get(build)
-                targets = [] if named is None or (isinstance(stamp, str) and stamp != named[1]) else [named]
-            else:  # a row whose own scope is unreadable may be any Unit's
-                targets = [k for k in ([(workstream, stamp)] if scoped else keys) if k in units]
-                row = row if scoped else {**row, "evidence": None}
-            for key in targets:
-                try:
-                    units[key].add_row(row, cards, runs)
-                except ValueError:  # its time cannot place it
-                    unknown.add(key)
-    return unknown
+def _workstream_rounds(workstream: str, cards: Sequence[Mapping[str, Any]], rows: Optional[Sequence[Mapping[str, Any]]],
+                       board: Mapping[str, Mapping[str, Any]], runs: Mapping[Any, Any]) -> _Rounds:
+    """``workstream``'s counted ``cards`` with all their recorded evidence bound. ``rows`` ``None``: its Trail is
+    unreadable. ``board``: every Card read, so another Workstream's record is never this one's evidence."""
+    rounds = _Rounds(cards)
+    if rows is None:
+        rounds.unknown.update(rounds.builds)
+    for row in rows or ():
+        rounds.add_row(row)
+    for cid in rounds.cards:
+        if cid not in rounds.slots:
+            rounds.add_check(cid, runs)
+    for cid in rounds.claims:
+        if cid not in rounds.cards and _workstream(board.get(cid, {})) != workstream:  # else cancelled before it ran
+            rounds.add_check(cid, {} if cid in board else runs)
+    rounds.settle()
+    return rounds
+
+
+def _workstream(card: Mapping[str, Any]) -> str:
+    return str(card.get("workstream") or "")
 
 
 def summarize_unit_retries(
@@ -820,8 +880,8 @@ def summarize_unit_retries(
     ``(workstream, unit)``. The first Build is free; each later one is one Retry only when the Build card right before
     it has a recorded rejection: a rejecting Verify Verdict, Panel lane or required specialist, or a failed Mechanical
     Verification receipt, from ``tasks`` (every Card of the Workstreams, with its Kanban ``parents``) and
-    ``verify_rows`` (`trail.verify_rows_from_trail` of them; ``None``: read here, once). Each check rejects one Build:
-    its parent, else the Build its ``spawn_verify`` row names, else the newest before it (`rounds.round_owner`). Runs,
+    ``verify_rows`` (`trail.verify_rows_from_trail` of them; ``None``: read here, once). Each check rejects one Build
+    (`_Rounds.add_check`), whichever Units and Workstreams are read with it. Runs,
     crashes, handoffs and interruptions never count (``run_count`` stays raw) and a later pass refunds nothing.
     ``executions`` is ``retries + 1``, budgeted against a positive-int ``max_retries`` (else ``None``). Missing or
     unreadable evidence that no recorded rejection of the same Build outweighs makes the Unit's counts, and the
@@ -833,31 +893,23 @@ def summarize_unit_retries(
     """
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     limit = _positive_int(max_retries)
-    units: dict[UnitKey, _Unit] = {}
     cards = {str(t["id"]): t for t in _counted_cards(tasks, runs)}
-    for cid, task in cards.items():
-        key = (str(task.get("workstream") or ""), _card_unit(task))
-        if key[1] is None and implicit_unit is not True:
-            continue
-        unit = units.setdefault(key, _Unit())
-        if classify_phase_from_card(task) == "build":
-            unit.builds[cid] = task
-        else:
-            unit.checks[cid] = task
-            lane = card_lane(task)
-            if lane is not None:
-                unit.governing[cid] = lane.partition(":")[2] or None
-    units = {key: unit for key, unit in units.items() if unit.builds}
-    rows = verify_rows_from_trail({ws for ws, _ in units}) if verify_rows is None else verify_rows
+    by_workstream: dict[str, list[Mapping[str, Any]]] = {}
+    for task in cards.values():
+        by_workstream.setdefault(_workstream(task), []).append(task)
+    units = list(dict.fromkeys((_workstream(t), _card_unit(t)) for t in cards.values()
+                               if classify_phase_from_card(t) == "build"))
+    units = [key for key in units if key[1] is not None or implicit_unit is True]
+    named = {workstream for workstream, _ in units}
+    rows = verify_rows_from_trail(named) if verify_rows is None else verify_rows
     board = {str(t.get("id")): t for t in mappings(tasks)}
-    unknown = _bind_rows(units, rows, board, runs)
-    position = {cid: i for i, cid in enumerate(board)}
-    single_workstream = len({workstream for workstream, _ in units}) <= 1
+    rounds = {ws: _workstream_rounds(ws, by_workstream[ws], rows.get(ws) if ws else (), board, runs) for ws in named}
     by_unit: dict[Any, dict[str, Any]] = {}
-    for (workstream, slug), unit in units.items():
-        charged, rejected = (None, False) if (workstream, slug) in unknown else unit.charges(runs, position)
-        by_unit[slug if single_workstream else (workstream, slug)] = _retry_entry(
-            workstream, slug, [b["id"] for b in unit.builds.values()], runs, limit, charged, next_charged=rejected)
+    for workstream, slug in units:
+        mine = rounds[workstream]
+        charged, rejected = mine.charges(slug)
+        by_unit[slug if len(named) == 1 else (workstream, slug)] = _retry_entry(
+            workstream, slug, [b["id"] for b in mine.builds[slug]], runs, limit, charged, next_charged=rejected)
     retries = [e["retries"] for e in by_unit.values()]
     known = None not in retries
     return {

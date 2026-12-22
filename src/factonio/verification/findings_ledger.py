@@ -49,8 +49,9 @@ from ..foundation.vocabulary import (
 )
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
-    FULL_SHA_RE, INACTIVE_CARD_STATUSES, card_lane, classify_phase_from_card, contains_holdout_reference,
-    deferred_kinds, explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
+    INACTIVE_CARD_STATUSES, card_lane, card_target_head as card_target_head, classify_phase_from_card,
+    contains_holdout_reference, deferred_kinds, explicit_verify_verdict, full_sha_or_none as _full_sha, parse_json_dict,
+    parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block
 from .review_correction import (
@@ -88,7 +89,6 @@ GROUP_HISTORY = "History: a reported id its Card's selected run does not record 
 NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or CLI flag that the Specification does "
                           "not ask for.")
 _COMPLETED_STATUSES = ("done", "archived")
-_EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
 _INERT_ESCAPES_RE = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 _MALFORMED = "malformed"
 _NEW_OR_PRIOR = "(new, or a prior finding reported open)"
@@ -133,22 +133,6 @@ def _verdict_run(runs: Any) -> tuple[Optional[str], Optional[dict[str, Any]], li
             if verdict:
                 return verdict, run, listed
     return None, None, listed
-
-
-def _full_sha(value: Any) -> Optional[str]:
-    return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value.lower()) else None
-
-
-def card_target_head(body: Any) -> Optional[str]:
-    """The full head SHA a Verify Card was created to verify: its header's ``- Local branch target:`` head, else its
-    one ``- Expected HEAD SHA:`` stamp; missing, malformed or conflicting stamps -> ``None``."""
-    local = local_target_from_body(body)
-    if local is not None:
-        return _full_sha(local["head_sha"])
-    values = {line.strip()[len(_EXPECTED_HEAD_LABEL):].strip() for line in card_header_block(body).splitlines()
-              if line.strip().startswith(_EXPECTED_HEAD_LABEL)}
-    value = values.pop() if len(values) == 1 else ""
-    return _full_sha(value[1:-1]) if value[:1] == value[-1:] == "`" else None
 
 
 def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any], rounds: Mapping[str, int]

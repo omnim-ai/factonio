@@ -19,7 +19,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
-from .kanban_links import DEFAULT_CHUNK_SIZE as DEFAULT_CHUNK_SIZE, chunked_in_query as chunked_in_query, load_card_parents
+from .kanban_links import DEFAULT_CHUNK_SIZE as DEFAULT_CHUNK_SIZE, chunked_in_query as chunked_in_query, read_card_parents
 from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task  # re-export for callers
 from .kanban_subscribe import resolve_calling_session_id as resolve_calling_session_id  # re-export for callers
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
@@ -656,7 +656,7 @@ RoOpener = Callable[[PathLike], Optional[sqlite3.Connection]]
 RunsByTask = dict[str, list[dict[str, Any]]]
 _CARD_COLUMNS = f"rowid AS seq, id, title, status, {WORKSTREAM_SELECT}, skills, created_at, result, body"
 # `_CARD_COLUMNS` row keys after ``seq``.
-CARD_KEYS = ("id", "title", "status", "workstream", "skills", "created_at", "result", "body")
+CARD_KEYS = ("id", "title", "status", "workstream", "skills", "created_at", "started_at", "completed_at", "result", "body")
 # ``{task id: (row with every `CARD_KEYS` key, its `load_runs_by_task` runs)}`` the caller already read in the very
 # same read transaction.
 KnownCards = Mapping[str, tuple[Mapping[str, Any], list[dict[str, Any]]]]
@@ -837,10 +837,11 @@ _FULL_CARD_COLUMNS = (
 def _workstreams_rows(
     conn: sqlite3.Connection, workstreams: list[str], assignee: str, include_card_fields: bool
 ) -> dict[str, list[dict[str, Any]]]:
-    columns = _CARD_COLUMNS
     if include_card_fields:
         extra = ", last_failure_error" if "last_failure_error" in table_columns(conn, "tasks") else ""
         columns = _FULL_CARD_COLUMNS + extra
+    else:
+        columns = _card_columns(conn)
     rows = chunked_in_query(
         conn,
         f"SELECT {columns} FROM tasks WHERE assignee = ? AND {KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
@@ -882,8 +883,13 @@ def query_workstreams_cards(
     status, own = _open_strict(db_path, open_ro)
     if own is None:
         return status, {}, {}
-    with closing(own):
+    with closing(own), read_snapshot(own):  # Cards, parents and runs of one board revision
         return _workstreams_read(own, wanted, assignee, include_card_fields)
+
+
+def _card_columns(conn: sqlite3.Connection) -> str:
+    """`_CARD_COLUMNS` plus whether the card ever started (``NULL`` on a board without those columns)."""
+    return f"{_CARD_COLUMNS}, {select_list(('started_at', 'completed_at'), table_columns(conn, 'tasks', strict=True))}"
 
 
 def _known_workstreams_rows(
@@ -894,7 +900,7 @@ def _known_workstreams_rows(
     order = chunked_in_query(conn, f"SELECT rowid AS seq, id, {WORKSTREAM_SELECT} FROM tasks WHERE {where} "
                              "ORDER BY created_at ASC, rowid ASC", workstreams, prefix_params=[assignee])
     fetched = {r["seq"]: dict(r) for r in chunked_in_query(
-        conn, f"SELECT {_CARD_COLUMNS} FROM tasks WHERE rowid IN ({{placeholders}})",
+        conn, f"SELECT {_card_columns(conn)} FROM tasks WHERE rowid IN ({{placeholders}})",
         [r["seq"] for r in order if r["id"] not in known])}
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in workstreams}
     for r in order:
@@ -917,7 +923,7 @@ def _workstreams_read(
         else:
             tasks = _workstreams_rows(conn, workstreams, assignee, include_card_fields)
         ids = [t["id"] for rows in tasks.values() for t in rows]
-        parents = load_card_parents(conn, ids) if ids else {}
+        parents = read_card_parents(conn, ids) if ids else {}
         for task in (t for rows in tasks.values() for t in rows):
             task["parents"] = parents.get(task["id"], [])
         missing = [i for i in ids if i not in known]
