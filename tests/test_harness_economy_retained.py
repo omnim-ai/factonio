@@ -179,6 +179,9 @@ class TestRetainedCopies(Refusing):
         for fields in ({"outcome": "failed"}, {"start_ms": 1}, {"end_ms": 5000}, {"name": "other"}, {"shard": "2"}, {"junit_xml": suite(("A", "failed"), ("B", "passed"))},
                        {"quarantined_cases": [True]}):
             self.refused(told(**fields), "relisted_conflict")
+        greener = lambda first: both(told(), put(ATTEMPT + "jobs.0.outcome", first), put(PROPOSED_XML, None), put("proposed.attempts.1.jobs.1.junit_xml", None))
+        self.refused(greener("failed"), "relisted_conflict")
+        self.assertNotIn("relisted_conflict", codes(self.refused(greener(None))))  # it contradicts nothing, and supplies nothing
         dated = lambda head: both(put(ATTEMPT + "workflow", "ci"), told(workflow=head))
         self.refused(dated("other.yml"), "mixed_executions")
         self.assertEqual(report(change=dated("ci"))["protection"], "intact")
