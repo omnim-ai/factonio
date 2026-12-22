@@ -4,9 +4,9 @@
 Pure core (zero I/O): `unit_request` names the target, live head and base a Unit's review is decided at,
 `review_view` serves one review decided by `repos.specialist_gate` (never re-decided here) as text with the
 server's labels, tones and pinned `ActionV2` list, and `policy_view` / `policy_summary` serve the stored policy.
-Thin shell: `with_reviews` decides the reviews of one workstream through `specialist_gate.specialist_reviews` over
-the request's lent read snapshots, only for a Unit whose Repository stores a policy or whose exact target any
-Workstream recorded a roster for (`rosters`, one index per `trail.db` revision, extended by appended rows; otherwise
+Thin shell: `with_reviews` decides the reviews of every workstream a read projects in one batch
+(`specialist_gate.specialist_reviews`) over the request's lent read snapshots, only for a Unit whose Repository stores a
+policy or whose exact target any Workstream recorded a roster for (`rosters`, one index per `trail.db` revision, extended by appended rows; otherwise
 it reads nothing); `review_versions` keys a memoized view by the reviews it decided, re-decided per read, and by
 whether a target it left undecided gained a roster, since a target's rounds, rostered Cards and countersigns may live
 in any Workstream.
@@ -31,9 +31,8 @@ from ..metrics.workstream_summary import (
 )
 from ..metrics.workstream_summary.core import local_round_current
 from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
-from ..repos.specialist_gate import (
-    RosterIndex, repo_spellings, review_applies, roster_index, specialist_reviews,
-)
+from ..repos.roster_index import RosterIndex, repo_spellings
+from ..repos.specialist_gate import review_applies, roster_index, specialist_reviews
 from . import actions
 from .served import served_text
 from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
@@ -233,7 +232,7 @@ def _has_policy(registry: Mapping[str, Any], repo: Any) -> bool:
 
 
 def _spellings(registry: Mapping[str, Any], repo: Any) -> tuple[str, ...]:
-    """The ``repo_slug`` spellings the gate reads ``repo``'s rows under (`specialist_gate.repo_spellings`)."""
+    """The ``repo_slug`` spellings the gate reads ``repo``'s rows under (`roster_index.repo_spellings`)."""
     try:
         entry = get_repo(repo, dict(registry)) if isinstance(repo, str) and repo.strip() else None
     except ValueError:
@@ -248,7 +247,7 @@ def _applies(registry: Mapping[str, Any], index: RosterIndex, repo: Any, target:
     if _has_policy(registry, repo):
         return True
     keys = _spellings(registry, repo)
-    return index.covers(keys, target) if target is not None else bool(index.of(keys)[0])
+    return index.covers(keys, target) if target is not None else not index.slugs.isdisjoint(k for k in keys if k)
 
 
 Requests = tuple[tuple[str, str], ...]  # sorted ``(Unit key, canonical JSON `unit_request`)`` of one view
@@ -271,18 +270,15 @@ def _card_targets(cards: Sequence[Mapping[str, Any]]) -> set[tuple[str, str]]:
     return out
 
 
-def with_reviews(facts: WorkstreamFacts, registry: Mapping[str, Any], *, trail_conn: Optional[sqlite3.Connection],
-                 kanban_conn: Optional[sqlite3.Connection], repos: Sequence[str], index: RosterIndex
-                 ) -> tuple[WorkstreamFacts, Reviewed]:
-    """``(facts with specialist_reviews, what it decided)``: each Unit whose review may apply (`_applies` for its
-    exact target, whichever Workstream recorded the roster, linked local-first rounds included) gets `unit_request`
-    plus its ``review`` read over the lent connections (each inside the caller's read snapshot); the other targets
-    are returned as skipped, so `review_versions` re-keys the view once one gains a roster. Reads nothing when no
-    ``repos`` entry (every Repository its cards name) may need a review.
+def _requests(facts: WorkstreamFacts, registry: Mapping[str, Any], repos: Sequence[str], index: RosterIndex
+              ) -> tuple[dict[str, dict[str, Any]], Skipped]:
+    """``({Unit key: `unit_request`}, skipped)`` of one workstream: each Unit whose review may apply (`_applies` for
+    its exact target, whichever Workstream recorded the roster, linked local-first rounds included); the other targets
+    are skipped. The Units are not folded when no ``repos`` entry may need a review.
     shortcut: the Units are folded twice for such a workstream (here and in `project_view`); pass the fold through
     `WorkstreamFacts` if a policy-heavy board makes it measurable."""
     if not any(_applies(registry, index, r) for r in (*repos, facts.meta.get("repo")) if r):
-        return facts, ((), "", tuple(sorted(_card_targets(facts.cards))))
+        return {}, tuple(sorted(_card_targets(facts.cards)))
     _, units, _ = workstream_projection(facts.workstream, facts.cards, facts.meta, facts.meta.get("governing_trail"),
                                         arenas=facts.arenas)
     requests: dict[str, dict[str, Any]] = {}
@@ -294,10 +290,38 @@ def with_reviews(facts: WorkstreamFacts, registry: Mapping[str, Any], *, trail_c
             requests[str(unit["key"])] = req
         else:
             skipped.add((str(req["repo"]), json.dumps(req["target"], sort_keys=True)))
-    decided = specialist_reviews(requests, registry, trail_conn=trail_conn, kanban_conn=kanban_conn) \
-        if requests else {}
-    facts = dataclasses.replace(facts, specialist_reviews={k: {**requests[k], "review": v} for k, v in decided.items()})
-    return facts, (*reviewed(facts), tuple(sorted(skipped)))
+    return requests, tuple(sorted(skipped))
+
+
+def _decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: Mapping[str, Any], *,
+            trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection]
+            ) -> dict[str, dict[str, dict[str, Any]]]:
+    """``{workstream: {Unit key: review}}`` of ``requests`` (same shape) in one `specialist_reviews` batch over the
+    lent snapshots; nothing is read without requests. The same Unit key in two workstreams stays two requests, and a
+    Card one workstream's rounds roster never blocks another's reviews when it is unreadable."""
+    flat = {f"{n}\0{k}": req for n, reqs in requests.items() for k, req in reqs.items()}
+    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, scopes={
+        f"{n}\0{k}": n for n, reqs in requests.items() for k in reqs}) if flat else {}
+    return {n: {k: decided[f"{n}\0{k}"] for k in reqs} for n, reqs in requests.items()}
+
+
+def with_reviews(facts: Mapping[str, WorkstreamFacts], registry: Mapping[str, Any], *,
+                 trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection],
+                 repos: Mapping[str, Sequence[str]], index: RosterIndex
+                 ) -> dict[str, tuple[WorkstreamFacts, Reviewed]]:
+    """``{workstream: (facts with specialist_reviews, what it decided)}`` for every workstream of a read: each
+    `_requests` entry plus its ``review`` (`_decide`: each Repository's history is read once, not per workstream).
+    ``repos`` names every Repository each one's cards name; the skipped targets are returned so `review_versions`
+    re-keys the view once one gains a roster."""
+    plans = {n: _requests(f, registry, repos[n], index) for n, f in facts.items()}
+    decided = _decide({n: reqs for n, (reqs, _) in plans.items()}, registry, trail_conn=trail_conn,
+                      kanban_conn=kanban_conn)
+    out: dict[str, tuple[WorkstreamFacts, Reviewed]] = {}
+    for name, (requests, skipped) in plans.items():
+        done = dataclasses.replace(facts[name], specialist_reviews={
+            k: {**requests[k], "review": review} for k, review in decided[name].items()})
+        out[name] = done, (*reviewed(done), skipped)
+    return out
 
 
 def _digest(requests: Requests, decided: Mapping[str, Any]) -> str:
@@ -319,11 +343,9 @@ def _recheck(sets: Mapping[str, Requests], registry: Mapping[str, Any], *, trail
              kanban_conn: Optional[sqlite3.Connection]) -> dict[str, str]:
     """Each name's `reviewed` digest as `specialist_reviews` decides its recorded requests now: one batched read over
     the lent snapshots, nothing read without requests."""
-    flat = {f"{n}\0{k}": json.loads(r) for n, reqs in sets.items() for k, r in reqs}
-    if not flat:
-        return {}
-    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn)
-    return {n: _digest(reqs, {k: decided[f"{n}\0{k}"] for k, _ in reqs}) for n, reqs in sets.items()}
+    decided = _decide({n: {k: json.loads(r) for k, r in reqs} for n, reqs in sets.items()}, registry,
+                      trail_conn=trail_conn, kanban_conn=kanban_conn)
+    return {n: _digest(reqs, decided[n]) for n, reqs in sets.items()}
 
 
 class _Record(NamedTuple):

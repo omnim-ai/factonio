@@ -742,7 +742,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     humans = ledger.human_counts_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
         ws) or {}, policies) for ws in names})
-    out = {}
+    batch: dict[str, WorkstreamFacts] = {}
     for ws in names:
         mine = by_ws.get(ws, [])
         if reads is not None:
@@ -751,13 +751,12 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            facts, done = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
-                                                   repos=sorted(_card_repos(facts.cards)),
-                                                   index=index)
-            if reviewed is not None:
-                reviewed[ws] = done
-            out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0]))
-    return out
+            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0])
+    done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
+                                    repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
+    if reviewed is not None:
+        reviewed.update({ws: what for ws, (_, what) in done.items()})
+    return {ws: project_view(facts) for ws, (facts, _) in done.items()}
 
 
 def _retry_repo(registry: Mapping[str, Any], meta: Mapping[str, Any], policies: dict[str, Policy]) -> RetryRepo:
