@@ -217,12 +217,13 @@ def insert_cards(plan: Plan, board: Path) -> None:
         for ws in plan.workstreams:
             panels = _panel_ids(ws)
             for card in ws.cards:
-                _insert_card(conn, ws, card, panels.get(card.id), created)
+                insert_card(conn, ws, card, panels.get(card.id), created)
                 created += STEP_S
         conn.commit()
 
 
-def _insert_card(conn: Any, ws: Workstream, card: Card, panel_id: Optional[str], created: int) -> None:
+def insert_card(conn: Any, ws: Workstream, card: Card, panel_id: Optional[str], created: int) -> None:
+    """One Card row with its parent links and run (also the writer of `bench_scope_seed`)."""
     run = RUNS.get(card.status)
     started = created if run else None
     ended = created + STEP_S // 2 if run and run[1] is not None else None

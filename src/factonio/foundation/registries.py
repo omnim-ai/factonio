@@ -1,7 +1,7 @@
 """Foundation-layer explicit adapter registries (zero I/O, no runtime plugin loaders).
 
 Forge Adapters, Env Runners, Report Parsers, Formal Backends and the checked-in Stack Packs are registered in code,
-once, by ``adapters.register_builtin_adapters()`` on package import; there is no entry-point, ``pluggy`` or
+once, by ``adapters.register_builtin_adapters()`` before the first registry access; there is no entry-point, ``pluggy`` or
 drop-in-directory discovery. A duplicate id is a programming error and raises.
 """
 
@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
 from typing import Any, Generic, Iterable, Optional, TypeVar
 
 from .journey_contract import JourneyContract, validate_journeys
@@ -42,6 +43,32 @@ class UnknownAdapterError(KeyError):
     """No adapter is registered under the requested id."""
 
 
+_ADAPTER_LOADER: list[Callable[[], None]] = []  # pending; emptied only after it returned
+_ADAPTER_LOCK = threading.RLock()
+_ADAPTER_LOADING: list[bool] = []
+
+
+def defer_adapters(load: Callable[[], None]) -> None:
+    """Run ``load`` before the first read or explicit registration of any adapter registry (`load_adapters`)."""
+    _ADAPTER_LOADER[:] = [load]
+
+
+def load_adapters() -> None:
+    """Run the pending loader once. Concurrent readers wait for it, its own registrations pass through, and a failure
+    propagates to the caller and is retried by the next one: a registry is never read half filled."""
+    if not _ADAPTER_LOADER:
+        return
+    with _ADAPTER_LOCK:
+        if not _ADAPTER_LOADER or _ADAPTER_LOADING:
+            return
+        _ADAPTER_LOADING.append(True)
+        try:
+            _ADAPTER_LOADER[0]()
+            _ADAPTER_LOADER.clear()
+        finally:
+            _ADAPTER_LOADING.clear()
+
+
 class Registry(Generic[T]):
     """An insertion-ordered ``id -> adapter`` map that refuses invalid and duplicate ids."""
 
@@ -50,10 +77,14 @@ class Registry(Generic[T]):
         self.id_re = id_re
         self._items: dict[str, T] = {}
 
+    def _loaded(self) -> dict[str, T]:
+        load_adapters()
+        return self._items
+
     def register(self, item_id: str, adapter: T) -> T:
         if not isinstance(item_id, str) or self.id_re.fullmatch(item_id) is None:
             raise ValueError(f"{self.kind} adapter id must match {self.id_re.pattern}; got {item_id!r}")
-        if item_id in self._items:
+        if item_id in self._loaded():
             raise ValueError(f"duplicate {self.kind} adapter id {item_id!r}")
         self._items[item_id] = adapter
         return adapter
@@ -61,7 +92,7 @@ class Registry(Generic[T]):
     def register_once(self, item_id: str, adapter: T) -> T:
         """`register`, but a re-registration of the same adapter class (module re-import) returns the existing
         adapter; a different class, or an unequal value record (a dataclass), under a taken id still raises."""
-        existing = self._items.get(item_id) if isinstance(item_id, str) else None
+        existing = self._loaded().get(item_id) if isinstance(item_id, str) else None
         if existing is None:
             return self.register(item_id, adapter)
         if type(existing) is not type(adapter) or (dataclasses.is_dataclass(existing) and existing != adapter):
@@ -72,20 +103,21 @@ class Registry(Generic[T]):
         return existing
 
     def get(self, item_id: str) -> T:
+        items = self._loaded()
         try:
-            return self._items[item_id]
+            return items[item_id]
         except (KeyError, TypeError):
-            known = ", ".join(self._items) or "none"
+            known = ", ".join(items) or "none"
             raise UnknownAdapterError(f"unknown {self.kind} adapter {item_id!r} (registered: {known})") from None
 
     def has(self, item_id: Any) -> bool:
-        return isinstance(item_id, str) and item_id in self._items
+        return isinstance(item_id, str) and item_id in self._loaded()
 
     def ids(self) -> tuple[str, ...]:
-        return tuple(self._items)
+        return tuple(self._loaded())
 
     def items(self) -> tuple[tuple[str, T], ...]:
-        return tuple(self._items.items())
+        return tuple(self._loaded().items())
 
 
 FORGE_REGISTRY: Registry[ForgeAdapter] = Registry("forge")

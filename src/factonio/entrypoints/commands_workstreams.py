@@ -8,29 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from ..repos.worktrees import SIZE_NOTE, human_size
-from ..orchestrator import (
-    WORKSTREAM_MODES,
-    pause_workstream,
-    resume_workstream,
-    spawn_verification_pair,
-    start_workstream,
-    workstream_status,
-)
-from ..orchestrator.workstream_done import mark_workstream_done
-from ..repos import (
-    RepoNotFoundError,
-    archive_workstream,
-    audit_worktrees,
-    close_pr,
-    inspect_change_gate,
-    inspect_stack_gate,
-    prune_safe_worktrees,
-    strip_regenerable_worktrees,
-    restack_pr,
-    restack_stack,
-)
-from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, LAND_METHODS, canonical_glossary_phase
+from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, LAND_METHODS, WORKSTREAM_MODES, canonical_glossary_phase
 from .commands_common import (
     bound,
     cli_trail_context,
@@ -43,6 +21,8 @@ from .commands_common import (
 
 
 def print_audit(res: dict[str, Any]) -> None:
+    from ..repos.worktrees import SIZE_NOTE
+
     for repo in res["repos"]:
         base = repo.get("base_ref") or "?"
         print(f"{repo.get('repo') or repo.get('slug')} ({repo['path']}) base={base}")
@@ -164,6 +144,8 @@ def build_start_parser(p: Any) -> Any:
 
 
 def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..orchestrator import start_workstream
+
     try:
         res = start_workstream(
             args.repo,
@@ -251,6 +233,8 @@ def _print_status(res: dict[str, Any]) -> None:
 
 
 def handle_status(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..orchestrator import workstream_status
+
     res = workstream_status(workstream=args.workstream)
     if as_json:
         emit_json(res)
@@ -307,6 +291,8 @@ def _print_verify(res: dict[str, Any]) -> None:
 
 
 def handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..orchestrator import spawn_verification_pair
+
     try:
         res = spawn_verification_pair(
             args.repo, args.workstream, args.pr_number, branch=args.branch, base_branch=args.base_branch,
@@ -338,6 +324,8 @@ def build_change_gate_parser(p: Any) -> Any:
 
 
 def _handle_stack_gate(args: Any, as_json: bool) -> None:
+    from ..repos import inspect_stack_gate
+
     try:
         numbers = [int(tok) for tok in str(args.stack).replace(" ", "").split(",") if tok]
         stack = inspect_stack_gate(args.repo, numbers, fetch=bool(args.fetch), **cli_trail_context())
@@ -408,6 +396,8 @@ def _print_pr_gate(res: dict[str, Any]) -> None:
 
 
 def handle_change_gate(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos import RepoNotFoundError, inspect_change_gate
+
     if getattr(args, "stack", None):
         _handle_stack_gate(args, as_json)
         return
@@ -445,6 +435,8 @@ def build_restack_parser(p: Any) -> Any:
 
 
 def _run_restack(args: Any) -> dict[str, Any]:
+    from ..repos import restack_pr, restack_stack
+
     common = {
         "new_base": args.new_base,
         "old_base_sha": args.old_base_sha,
@@ -473,6 +465,8 @@ def _print_restack(res: dict[str, Any]) -> None:
 
 
 def handle_restack(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos import RepoNotFoundError
+
     try:
         res = _run_restack(args)
     except (RepoNotFoundError, ValueError) as exc:
@@ -626,6 +620,8 @@ def _print_close_change(res: dict[str, Any]) -> None:
 
 
 def handle_close_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos import close_pr
+
     res = close_pr(
         args.repo,
         args.change_id,
@@ -664,6 +660,8 @@ def _print_archive(res: dict[str, Any]) -> None:
 
 
 def handle_archive(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos import archive_workstream
+
     res = archive_workstream(args.workstream, why=args.why, repo_spec=args.repo, actor="cli")
     if as_json:
         emit_json(res)
@@ -679,6 +677,8 @@ def build_done_parser(p: Any) -> Any:
 
 
 def handle_done(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..orchestrator.workstream_done import mark_workstream_done
+
     res = mark_workstream_done(args.workstream, why=args.why, actor="cli")
     if as_json:
         emit_json(res)
@@ -718,6 +718,8 @@ def _worktrees_mode(args: Any) -> str:
 
 
 def handle_worktrees(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..repos import RepoNotFoundError, audit_worktrees, prune_safe_worktrees, strip_regenerable_worktrees
+
     try:
         mode = _worktrees_mode(args)
         if mode == "strip":
@@ -734,6 +736,8 @@ def handle_worktrees(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _print_strip(res: dict[str, Any]) -> None:
+    from ..repos.worktrees import SIZE_NOTE, human_size
+
     verb = "Would strip" if res["dry_run"] else "Stripped"
     for item in res["stripped"]:
         print(f"{verb:<11} {item['path']}: {item['entry']} ({human_size(item['bytes'])})")
@@ -803,8 +807,12 @@ def _emit(res: dict[str, Any], as_json: bool, printer: Any) -> None:
 
 
 def handle_pause(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..orchestrator import pause_workstream
+
     _emit(pause_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_pause)
 
 
 def handle_resume(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..orchestrator import resume_workstream
+
     _emit(resume_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_resume)

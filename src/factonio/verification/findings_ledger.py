@@ -45,7 +45,7 @@ from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import (
     WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE, barrier_text as _barrier,
-    DEFERRED_CRITERIA_CONTRACT, hidden_names as hidden_names,
+    DEFERRED_CRITERIA_CONTRACT, VERIFY_HANDOFF_PREFIX as VERIFY_HANDOFF_PREFIX, hidden_names as hidden_names,
 )
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
@@ -669,7 +669,6 @@ def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: Optional[
 
 PRIOR_FINDINGS_HEADING = "## Prior Findings"
 PRIOR_FINDINGS_LABEL = "- Prior findings:"
-VERIFY_HANDOFF_PREFIX = "BLOCKED: kanban_complete verify handoff:"
 VERIFY_LANES = ("code", "behavior")
 LANE_VERDICTS = {"code": ("pass", "reject"), "behavior": ("pass", "reject", "inconclusive")}
 LANE_KINDS = {"code": ("code",), "behavior": FINDING_KINDS}

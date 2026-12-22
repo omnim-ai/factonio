@@ -17,15 +17,15 @@ import logging
 import os
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 from ..config.config import list_repos
 from ..foundation.store_kanban import current_board, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..foundation.vocabulary import WORKER_PROFILE
-from ..verification.panel import classify_phase
-from .forge import entry_checkout
-from .worktree_ownership import WorktreeCleanup, empty_cleanup, prune_owned_worktree_metadata
-from .worktrees import housekeep_card_exit  # bound to `worktrees._release_holder`
+from ..verification.panel_parts.stamps import classify_phase
+
+if TYPE_CHECKING:
+    from .worktree_ownership import WorktreeCleanup
 
 logger = logging.getLogger("factonio.worktree_hooks")
 
@@ -62,6 +62,8 @@ def _releasable(task: dict[str, Any]) -> bool:
 
 def _registered_checkouts() -> list[Path]:
     """Each distinct registered Repository checkout (resolved), in registry order."""
+    from .forge import entry_checkout
+
     seen: dict[Path, None] = {}
     for entry in list_repos().values():
         checkout = entry_checkout(entry)
@@ -71,6 +73,8 @@ def _registered_checkouts() -> list[Path]:
 
 
 def _prune_registered(board: Optional[str], db_path: Optional[Path], out: WorktreeCleanup) -> None:
+    from .worktree_ownership import prune_owned_worktree_metadata
+
     try:
         checkouts = _registered_checkouts()
     except Exception as exc:  # an unreadable registry skips the prune, never the card exit
@@ -105,6 +109,8 @@ def _leave_workspace(workspace: Any) -> None:
 def _deferred_release(task_id: str, board: Optional[str], db_path: Optional[Path]) -> None:
     """`atexit` in the card's own worker: re-read the card and release its workspace once the process is exiting."""
     try:
+        from .worktrees import housekeep_card_exit  # already loaded by `_housekeep`: no first import while exiting
+
         task = _load_task(task_id, board, db_path)
         if task is None or task.get("assignee") != WORKER_PROFILE or not _releasable(task):
             return
@@ -129,6 +135,9 @@ def _housekeep(event: str, kwargs: Mapping[str, Any]) -> Optional[WorktreeCleanu
     task = _load_task(task_id, board, db_path)
     if task is None or task.get("assignee") != WORKER_PROFILE:
         return None  # unknown or foreign card: fail closed
+    from .worktree_ownership import empty_cleanup
+    from .worktrees import housekeep_card_exit
+
     release = _releasable(task)
     deferred = release and os.environ.get("HERMES_KANBAN_TASK") == task_id
     if deferred:

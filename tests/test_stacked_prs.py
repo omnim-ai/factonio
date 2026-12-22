@@ -891,8 +891,8 @@ class TestRestackCliAndTools(unittest.TestCase):
         self.assertTrue({"change_id", "parent_change_id", "from_branch", "new_base", "old_base_sha", "dry_run"} <= set(rs_props))
 
         handler = ctx.tools["factonio_restack_change"]["handler"]
-        with mock.patch("factonio.entrypoints.agent_tools.restack_pr", return_value={"ok": True, "pr_number": 7}) as one, \
-                mock.patch("factonio.entrypoints.agent_tools.restack_stack", return_value={"ok": True, "results": []}) as many:
+        with mock.patch("factonio.repos.restack_pr", return_value={"ok": True, "pr_number": 7}) as one, \
+                mock.patch("factonio.repos.restack_stack", return_value={"ok": True, "results": []}) as many:
             self.assertTrue(json.loads(handler({"repo": "acme/sample", "change_id": 7, "push": False, "workstream": "t1"}))["ok"])
             self.assertTrue(json.loads(handler({"repo": "acme/sample", "parent_change_id": 5}))["ok"])
         self.assertEqual(one.call_args.args, ("acme/sample", 7))
@@ -901,7 +901,7 @@ class TestRestackCliAndTools(unittest.TestCase):
 
         spawn = ctx.tools["factonio_spawn_build"]["handler"]
         base_args = {"repo": "acme/sample", "workstream": "t", "title": "x", "body": "y"}
-        with mock.patch("factonio.entrypoints.agent_tools.spawn_build_card", return_value={"ok": True}) as card:
+        with mock.patch("factonio.orchestrator.spawn_build_card", return_value={"ok": True}) as card:
             spawn({**base_args, "seed_branch": " raw "})
             self.assertEqual(card.call_args.kwargs["seed_branch"], " raw ")
             spawn(base_args)

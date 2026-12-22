@@ -729,7 +729,7 @@ class TestPublishToolAndCli(unittest.TestCase):
         handler = ctx.tools["factonio_publish_change"]["handler"]
         args = {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": "a" * 40, "title": "T", "body": "B",
                 "draft": True, "card_id": "t_card"}
-        with mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as pub, \
+        with mock.patch("factonio.repos.publish_pr", return_value={"ok": True, "published": True}) as pub, \
                 isolated_hermes_home(stores=True), mock.patch.dict(os.environ, {"HERMES_TENANT": "ten"}):
             res = json.loads(handler(args))
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
@@ -778,7 +778,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             self.assertEqual(len(rows), len(cases))
             self.assertEqual({r["result"] for r in rows}, {"refused"})
 
-        with mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": False}) as pub, isolated_hermes_home(stores=True):
+        with mock.patch("factonio.repos.publish_pr", return_value={"ok": False}) as pub, isolated_hermes_home(stores=True):
             handler(dict(good))
         kw = pub.call_args.kwargs
         self.assertEqual((kw["base_branch"], kw["remote"]), (None, "origin"))
