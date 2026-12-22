@@ -1353,6 +1353,10 @@ class TestStatedTwice(Refusing):
             for twice in ([], [put(ATTEMPT + "jobs.0." + field, stamp)]):
                 self.assertEqual(self.elapsed(whole, *twice), [None, None], field)
         self.assertEqual(self.elapsed(put(LINT + "started_at", "2026-01-01T00:00:00Z")), [6000, 6000])
+        for own in ("start", "end"):  # a time on the other timeline alone is work this window cannot place
+            field = "started_at" if own == "start" else "completed_at"
+            alone = both(put(ATTEMPT + "completed_ms", 6000), put(LINT + f"{own}_ms", None), put(LINT + field, "2026-01-01T00:00:00Z"))
+            self.assertEqual(self.elapsed(alone), [None, None], own)
         on_utc = both(put(ATTEMPT + "triggered_ms", None), put(ATTEMPT + "created_at", "2026-01-01T00:00:00Z"),
                       put(ATTEMPT + "completed_at", "2026-01-01T00:00:01Z"))
         times = lambda end, **more: lambda d: [job.update(start_ms=None, end_ms=None, started_at="2026-01-01T00:00:00Z", completed_at=end, **more)
