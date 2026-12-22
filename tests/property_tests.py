@@ -28,6 +28,7 @@ import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any, Optional
+from unittest import mock
 
 from hypothesis import configuration, given, settings
 from hypothesis import strategies as st
@@ -1431,6 +1432,7 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         for value in values:
             self.assertEqual(set(vocabulary.trail_phase_filter_values(value)), set(values))
 
+    @mock.patch.object(verification, "query_decisions_by_name_safe", new=lambda *_, **__: [])  # an empty Trail
     @BOUNDED
     @given(cards=st.lists(RETRY_CARD, max_size=8), limit=st.one_of(st.none(), st.integers(-1, 4), st.booleans()))
     def test_unit_retries_are_consistent_and_budgeted(self, cards: list[dict[str, Any]], limit: Any) -> None:

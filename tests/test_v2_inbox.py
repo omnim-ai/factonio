@@ -697,6 +697,7 @@ def _cards_and_rows() -> Any:
 
 
 @unittest.skipIf(given is None, "Hypothesis is not installed (the property-tests hook runs these)")
+@mock.patch("factonio.verification.panel.query_decisions_by_name_safe", new=lambda *_, **__: [])  # an empty Trail
 class TestV2InboxProperties(unittest.TestCase):
     if given is not None:
         @settings(max_examples=120, deadline=None, derandomize=True, database=None)

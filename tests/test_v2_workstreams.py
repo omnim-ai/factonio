@@ -1216,6 +1216,7 @@ def _build_cards(raw: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
 
 
 @unittest.skipIf(given is None, "Hypothesis is not installed (the property-tests hook runs these)")
+@mock.patch("factonio.verification.panel.query_decisions_by_name_safe", new=lambda *_, **__: [])  # an empty Trail
 class TestV2WorkstreamProperties(unittest.TestCase):
     if given is not None:
         @settings(max_examples=150, deadline=None, derandomize=True, database=None)
@@ -1244,8 +1245,7 @@ class TestV2WorkstreamProperties(unittest.TestCase):
                 else:
                     self.assertGreaterEqual(unit["active_seconds"], 0)
             for unit in detail["units"]:
-                self.assertEqual(unit["spine"], [s["status"] for s in unit["stage_flow"]])
-                self.assertEqual(len(unit["spine"]), 4)
+                self.assertEqual((unit["spine"], len(unit["spine"])), ([s["status"] for s in unit["stage_flow"]], 4))
                 self.assertTrue(set(unit["spine"]) <= set(ws.STAGE_STATES))
                 for act in unit["actions"]:
                     self.assertEqual(act["disabled_reason"] is None, act["enabled"])
