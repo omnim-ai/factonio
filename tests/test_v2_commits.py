@@ -4,11 +4,14 @@ scope, each response one committed state, the next read the newest one, and no f
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
+import shutil
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -16,9 +19,11 @@ from tests import test_land_gate_wiring as lg
 from tests import test_projection_store as restarts
 from tests import test_v2_specialists as fx
 from tests import test_v2_workstreams as views
+from tests._repo_fixtures import _set_repo_field
 
 from factonio import trail
 from factonio.foundation import store_snapshot
+from factonio.orchestrator import pause_owner
 from factonio.projections import memo
 from factonio.projections import specialists as sp
 from factonio.projections import workstreams as ws
@@ -28,16 +33,22 @@ MODES = ("idle WAL", "active WAL", "rollback journal")
 PEER, QUIET = "t-peer", "t-quiet"  # another Workstream building the same Change / one nothing here touches
 
 
-class TestReadsDuringCommits(fx._Home):
+class _Stores(fx._Home):
+    REVIEWED = True  # the Repository has a specialist policy and a finished round
+
     def setUp(self) -> None:
         super().setUp()
         self.board = self.home / "kanban.db"
         insert = views._fixtures()[1]._insert_cards
         insert(self.board, PEER, [{**fx._build(), "id": "t_peer"}])
         insert(self.board, QUIET, [{**fx._build(pr=77), "id": "t_quiet"}])
-        cards = lg._round(fx.POLICY)
-        lg._finish(cards["sdk"], "pass", "sdk")
-        lg._finish(cards["maint"], "pass", "maint")
+        if self.REVIEWED:
+            cards = lg._round(fx.POLICY)
+            lg._finish(cards["sdk"], "pass", "sdk")
+            lg._finish(cards["maint"], "pass", "maint")
+        else:
+            _set_repo_field("acme-sample", specialist_reviewers=[])
+            trail.log_decision("approve_design", workstream=fx.WS, phase="design", why="", evidence={})
         restarts._restart()
         self._forget()
         self.addCleanup(self._forget)
@@ -47,6 +58,10 @@ class TestReadsDuringCommits(fx._Home):
         sp._RECORDS.clear()
         sp._INDEX.clear()
         restarts._restart()
+
+    def _cold(self) -> None:
+        shutil.rmtree(restarts._store_dir(), ignore_errors=True)
+        self._forget()
 
     def _stores(self) -> tuple[str, str]:
         return str(self.board), str(trail.trail_db_path())
@@ -108,6 +123,8 @@ class TestReadsDuringCommits(fx._Home):
         with mock.patch.object(ws, "_project_batch", side_effect=project):
             yield batches
 
+
+class TestReadsDuringCommits(_Stores):
     def test_commits_during_a_cold_read_neither_restart_nor_mix_it_and_the_next_read_serves_them(self) -> None:
         n = 0
         for mode in MODES:
@@ -182,8 +199,84 @@ class TestReadsDuringCommits(fx._Home):
                 everything = sorted((fx.WS, PEER, QUIET))
                 self.assertEqual(batches, [everything, everything])  # the overlapping pair, then the newer state
                 after = self._control()
-                self.assertEqual((late, self._bodies()), ([after[0]], after))  # the older read finished last
+                with self._projections() as batches:
+                    self.assertEqual((late, self._bodies()), ([after[0]], after))
+                self.assertEqual(batches, [])  # the older read finished last and displaced nothing
                 self.assertEqual(memo._FLIGHTS, {})
+
+    def test_commits_that_keep_spoiling_the_copy_of_either_store_exhaust_one_budget_of_three(self) -> None:
+        real, n = store_snapshot._copy, itertools.count(100)
+        for at in (0, 1):
+            for spoiled, status, copies in ((0, 200, 2), (2, 200, 4), (99, 503, 3 + at)):
+                with self.subTest(store=("board", "Trail")[at], spoiled=spoiled), self._mode("idle WAL"), \
+                        mock.patch.object(store_snapshot, "_WATCH_S", 0.01):
+                    self._forget()
+                    taken, lost = [], []
+
+                    def copy(conn: sqlite3.Connection, at: int = at, spoiled: int = spoiled, taken: list[int] = taken,
+                             lost: list[int] = lost) -> sqlite3.Connection:
+                        store = self._stores().index(conn.execute("PRAGMA database_list").fetchone()[2])
+                        found = real(conn)
+                        taken.append(store)
+                        if store == at and len(lost) < spoiled:
+                            lost.append(store)
+                            self._commit(next(n))
+                        return found
+
+                    with mock.patch.object(store_snapshot, "_copy", side_effect=copy), self._projections() as batches:
+                        body = self._get(ROUTES[0], status)
+                    self.assertEqual((len(taken), len(batches)), (copies, status == 200))
+                    if status == 503:
+                        self.assertEqual((len(lost), body["detail"]["code"]), (3, "store_unavailable"))
+                        self.assertNotIn(str(self.home), json.dumps(body))
+                    self.assertEqual(self._bodies(), self._control())
+
+    def test_a_commit_during_the_pause_read_keeps_the_pause_state_known(self) -> None:
+        real, n = pause_owner.chunked_in_query, itertools.count(200)
+        for mode in MODES:
+            for commits in (0, 1, 2):
+                with self.subTest(mode=mode, commits=commits), self._mode(mode):
+                    left = [commits]
+
+                    def lookup(*args: Any, left: list[int] = left, **kwargs: Any) -> Any:
+                        if left[0]:
+                            left[0] -= 1
+                            self._commit(next(n))
+                        return real(*args, **kwargs)
+
+                    with mock.patch.object(pause_owner, "chunked_in_query", side_effect=lookup) as lookups:
+                        listed = {w["workstream"]: w["paused"] for w in self._get(ROUTES[1])["workstreams"]}
+                        detail = self._get(f"/v2/workstreams/{fx.WS}")["paused"]
+                    self.assertEqual((listed[fx.WS], detail, lookups.call_count), (False, False, 2))
+
+    def test_simultaneous_reads_leave_no_sidecar_beside_idle_stores(self) -> None:
+        """Another read joins every WAL a connection of this one opens and outlives it, as a simultaneous one can."""
+        connect, opened = sqlite3.connect, set[str]()
+        with self._mode("idle WAL"), contextlib.ExitStack() as peers:
+            before = [Path(p).read_bytes() for p in self._stores()]
+
+            class Joined(sqlite3.Connection):
+                def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+                    done = super().execute(sql, *args)
+                    for path in stores:
+                        if os.path.exists(f"{path}-wal"):
+                            peer = peers.enter_context(contextlib.closing(connect(
+                                f"file:{path}?mode=ro", uri=True, check_same_thread=False)))
+                            peer.execute("SELECT 1 FROM sqlite_master").fetchone()
+                    return done
+
+            def joining(database: str, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+                opened.update(p for p in stores if Path(p).as_uri() in database)
+                return connect(database, *args, **kwargs, factory=Joined)
+
+            stores = self._stores()
+            with mock.patch.object(sqlite3, "connect", side_effect=joining):
+                for route in (*ROUTES, f"/v2/workstreams/{fx.WS}"):
+                    self._get(route)
+        self.assertEqual(opened, set(stores))
+        for path, content in zip(stores, before, strict=True):
+            self.assertEqual([p.name for p in Path(path).parent.glob(f"{Path(path).name}-*")], [])
+            self.assertEqual(Path(path).read_bytes(), content)
 
     def test_a_review_another_workstream_records_during_the_read_reaches_the_next_one(self) -> None:
         def review(workstream: str) -> str:
@@ -247,16 +340,70 @@ class TestReadsDuringCommits(fx._Home):
         self.assertEqual([key for key in memo._ENTRIES if key[0] == "v2_workstream"], [])  # type: ignore[index]
         self.assertEqual(self._bodies(), healthy)
 
-    def test_a_trail_locked_past_the_timeout_is_unavailable_not_absent(self) -> None:
-        with self._mode("rollback journal"), contextlib.closing(sqlite3.connect(trail.trail_db_path())) as writer, \
-                mock.patch.object(trail, "_BUSY_TIMEOUT_MS", 20):
+    @contextlib.contextmanager
+    def _held_trail(self, mode: str) -> Iterator[Callable[[], None]]:
+        """The Trail under another connection's exclusive lock mid-write; the call inside releases it."""
+        with self._mode(mode), mock.patch.object(trail, "_BUSY_TIMEOUT_MS", 20), \
+                contextlib.closing(sqlite3.connect(trail.trail_db_path(), isolation_level=None,
+                                                   check_same_thread=False)) as writer:
+            writer.execute(f"PRAGMA locking_mode={'EXCLUSIVE' if mode == 'idle WAL' else 'NORMAL'}")
             writer.execute("BEGIN EXCLUSIVE")
-            writer.execute("DELETE FROM decisions WHERE 0")
-            with contextlib.closing(sqlite3.connect(self.board)):
-                (trail.trail_db_path().with_name("trail.db-journal")).touch()
-                self.assertEqual(self._get(ROUTES[1], 503)["detail"]["code"], "store_unavailable")
-            writer.rollback()
-        self.assertEqual(len(self._get(ROUTES[1])["workstreams"]), 3)
+            writer.execute("CREATE TABLE uncommitted (n INTEGER)")
+
+            def release() -> None:
+                if writer.in_transaction:
+                    writer.execute("ROLLBACK")
+                writer.close()
+
+            yield release
+
+    def test_a_trail_held_locked_leaves_workstreams_served_with_unknown_pause_and_the_inbox_unavailable(self) -> None:
+        detail = f"/v2/workstreams/{fx.WS}"
+        for mode in ("rollback journal", "idle WAL"):
+            for warm in (False, True):
+                with self.subTest(mode=mode, warm=warm):
+                    self._forget()
+                    healthy = [*self._bodies(), self._get(detail)]
+                    if not warm:
+                        self._cold()
+                    with self._held_trail(mode) as release:
+                        for _ in range(2):
+                            listed = self._get(ROUTES[1])["workstreams"]
+                            self.assertEqual([w["paused"] for w in listed], [None] * 3)
+                            self.assertIsNone(self._get(detail)["paused"])
+                            error = self._get(ROUTES[0], 503)["detail"]
+                            self.assertEqual(error["code"], "store_unavailable")
+                            self.assertNotIn(str(self.home), json.dumps(error))
+                        release()
+                        self.assertEqual([*self._bodies(), self._get(detail)], healthy)
+                        self._forget()  # nor does a restart find anything the locked reads left
+                        self.assertEqual([*self._bodies(), self._get(detail)], healthy)
+                    self.assertEqual(list(trail.trail_db_path().parent.glob("trail.db-*")), [])
+
+    def test_a_lock_released_while_workstreams_project_mixes_nothing_into_them(self) -> None:
+        with self._held_trail("rollback journal") as release:
+            listed = self._get(ROUTES[1])["workstreams"]
+            locked = [{**w, "paused": False if w["workstream"] == fx.WS else None} for w in listed]
+            self._cold()
+            with self._projections(release) as batches:
+                self.assertEqual(self._get(ROUTES[1])["workstreams"], locked)  # only the later pause read is healthy
+            self.assertEqual(len(batches), 1)
+            self.assertEqual(self._bodies(), self._control())
+
+    def test_a_trail_lost_after_it_was_found_readable_fails_every_read(self) -> None:
+        real = store_snapshot._live
+        healthy = self._bodies()
+
+        def lost(conn: Any) -> Any:
+            if conn is not None and conn.execute("PRAGMA database_list").fetchone()[2] == self._stores()[1]:
+                conn.close()
+                raise sqlite3.OperationalError("database is locked")
+            return real(conn)
+
+        with self._mode("active WAL"), mock.patch.object(store_snapshot, "_live", side_effect=lost):
+            for route in (*ROUTES, f"/v2/workstreams/{fx.WS}"):
+                self.assertEqual(self._get(route, 503)["detail"]["code"], "store_unavailable")
+        self.assertEqual(self._bodies(), healthy)
 
     def test_a_store_replaced_during_the_read_is_never_mixed_into_it_nor_served_from_it(self) -> None:
         before, copied = self._control()[1], self.home / "replacement.db"
@@ -281,3 +428,42 @@ class TestReadsDuringCommits(fx._Home):
             self.assertEqual(self._get(ROUTES[1]), expected[1])
         self.assertEqual(len(batches), 1)
 
+
+
+class TestLateReadsWithoutReviews(_Stores):
+    """No review applies, so views are persisted and a later read shares what an older one still computes."""
+
+    REVIEWED = False
+
+    def test_an_older_read_that_finishes_last_keeps_the_newer_memo_grains_and_persisted_entries(self) -> None:
+        for n, mode in enumerate(MODES):
+            with self.subTest(mode=mode), self._mode(mode):
+                before = self._control()
+                self._cold()
+                shared, late, real_await = threading.Event(), list[Any](), memo.Batch._await_others
+
+                def awaited(batch: Any, real: Any = real_await, seen: threading.Event = shared) -> None:
+                    if batch._waits:
+                        seen.set()  # the newer read has published its own and now waits for the older one's
+                    real(batch)
+
+                newer = threading.Thread(target=lambda late=late: late.append(
+                    views._client()[1].get(fx.API + ROUTES[1]).json()), daemon=True)
+
+                def during(seen: threading.Event = shared, newer: threading.Thread = newer, n: int = n) -> None:
+                    self._commit(n)
+                    newer.start()
+                    self.assertTrue(seen.wait(10))
+
+                with mock.patch.object(memo.Batch, "_await_others", awaited), self._projections(during) as batches:
+                    self.assertEqual(self._get(ROUTES[1]), before[1])
+                    newer.join(10)
+                self.assertEqual(batches, [sorted((fx.WS, PEER, QUIET)), [fx.WS]])
+                after = self._control()
+                self.assertEqual(late, [after[1]])
+                fx._snapshot(pr=99)  # a Merge Gate write no view reads: reuse now rests on what each one recorded
+                with self._projections() as batches:
+                    self.assertEqual(self._bodies(), after)
+                    self._forget()
+                    self.assertEqual(self._bodies(), after)  # restarted: every persisted entry is the newest one
+                self.assertEqual(batches, [])

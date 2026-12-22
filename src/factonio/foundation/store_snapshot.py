@@ -13,9 +13,9 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TypeVar
 
-from .store_kanban import StoreChangedError, file_token, sqlite_idle
+from .store_kanban import StoreChangedError, board_file, file_token, open_kanban_ro, sqlite_idle
 
 COPY_TRIES = 3
 MEMORY_MAX_BYTES = 256 << 20  # a larger copy lives in SQLite's own unnamed temporary file, removed on close
@@ -24,13 +24,37 @@ _TICKS = 8
 _WATCH_S, _WATCH_STEP_S = 0.25, 0.002
 
 Opener = Callable[[Path, bool], Optional[sqlite3.Connection]]
+_T = TypeVar("_T")
+
+
+class Tries:
+    """The captures one read may lose to writers before it fails: one budget for every store it pins."""
+
+    def __init__(self, count: int = COPY_TRIES) -> None:
+        self.left = count
+
+    def lost(self, path: Path) -> None:
+        self.left -= 1
+        if self.left <= 0:
+            raise StoreChangedError(f"{path.name} changed during every copy")
+
+    def run(self, read: Callable[[], _T]) -> _T:
+        """``read()``, repeated while it raises `StoreChangedError` and captures are left (each repeat costs one)."""
+        while True:
+            left = self.left
+            try:
+                return read()
+            except StoreChangedError:
+                self.left = min(self.left, left - 1)
+                if self.left <= 0:
+                    raise
 
 
 @contextmanager
-def snapshot_ro(path: Path, opener: Opener) -> Iterator[Optional[sqlite3.Connection]]:
+def snapshot_ro(path: Path, opener: Opener, tries: Optional[Tries] = None) -> Iterator[Optional[sqlite3.Connection]]:
     """``opener(path, immutable)``'s store (``None``: absent) as one committed state no later commit changes.
-    `StoreChangedError` when no such state could be proven, always before the caller's first read."""
-    conn = _acquire(path, opener)
+    `StoreChangedError` once ``tries`` are spent with no such state proven, always before the caller's first read."""
+    conn = _acquire(path, opener, tries or Tries())
     try:
         yield conn
     finally:
@@ -38,27 +62,61 @@ def snapshot_ro(path: Path, opener: Opener) -> Iterator[Optional[sqlite3.Connect
             conn.close()
 
 
-def _acquire(path: Path, opener: Opener) -> Optional[sqlite3.Connection]:
-    for attempt in range(COPY_TRIES):
-        if attempt:
-            _await_writer(path)
-        if not _settled(path):
-            continue
-        before = file_token(path)
-        if before is not None and _writer_present(path):
-            return _live(opener(path, False))
-        try:
-            conn = opener(path, before is not None)
-            found = _copy(conn) if conn is not None else None
-        except sqlite3.Error:
-            if file_token(path) == before:
-                raise
-            continue  # what failed was a file being rewritten, not a damaged store
+@contextmanager
+def healthy_ro(path: Path, opener: Opener, tries: Tries, check: Callable[[Optional[sqlite3.Connection]], None]
+               ) -> Iterator[Optional[sqlite3.Connection]]:
+    """`snapshot_ro` of a store that also passes ``check(pinned)`` (`store_kanban.store_health`; its error is raised).
+    ``pinned`` is the snapshot of a WAL store no connection had in use: nothing held its write lock, and the check's own
+    connection would create sidecars that stay behind when a read-only one joins them and closes last. Any other store
+    is checked as an owner's action checks it, once the snapshot is closed."""
+    with snapshot_ro(path, opener, tries) as conn:
+        pinned = conn if conn is not None and board_file(conn) is None and _wal_format(path) else None
+        if pinned is not None:
+            check(pinned)
+        yield conn
+    if pinned is None:
+        check(None)
+
+
+def _wal_format(path: Path) -> bool:
+    """Whether the store at ``path`` is in WAL mode, without joining or creating a WAL."""
+    try:
+        if (conn := open_kanban_ro(path, strict=True, nolock=True)) is not None:
+            with closing(conn):
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    except sqlite3.Error as exc:  # without locks SQLite refuses that format before it creates anything
+        return getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_CANTOPEN
+    return False
+
+
+def _acquire(path: Path, opener: Opener, tries: Tries) -> Optional[sqlite3.Connection]:
+    while True:
+        proven, conn = _capture(path, opener)
+        if proven:
+            return conn
+        tries.lost(path)
+        _await_writer(path)
+
+
+def _capture(path: Path, opener: Opener) -> tuple[bool, Optional[sqlite3.Connection]]:
+    """``(True, the store)``, or ``(False, None)`` when a writer interfered."""
+    if not _settled(path):
+        return False, None
+    before = file_token(path)
+    if before is not None and _writer_present(path):
+        return True, _live(opener(path, False))
+    try:
+        conn = opener(path, before is not None)
+        found = _copy(conn) if conn is not None else None
+    except sqlite3.Error:
         if file_token(path) == before:
-            return found
-        if found is not None:
-            found.close()
-    raise StoreChangedError(f"{path.name} changed during every copy")
+            raise
+        return False, None  # what failed was a file being rewritten, not a damaged store
+    if file_token(path) == before:
+        return True, found
+    if found is not None:
+        found.close()
+    return False, None
 
 
 def _writer_present(path: Path) -> bool:

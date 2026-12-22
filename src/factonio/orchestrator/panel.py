@@ -14,7 +14,7 @@ from ..config.config import (
 from ..metrics import capture_metrics_snapshot, thread_cards
 from ..metrics.build_progress_evidence import build_progress_for_cards
 from ..metrics.card_activity import default_runs_root
-from ..foundation.store_kanban import StoreChangedError, resolve_kanban_db_path
+from ..foundation.store_kanban import resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
 from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
@@ -263,14 +263,10 @@ def detail_pause_fields(workstream: str, board: Optional[str] = None) -> dict[st
 def _listed_states(names: list[str], board: Optional[str]) -> Optional[dict[str, Optional[bool]]]:
     from .pause import listed_states
 
-    for _ in range(2):  # a write landing under an idle store's immutable read is read again once
-        try:
-            return listed_states(names, board=board) if names else {}
-        except StoreChangedError:
-            continue
-        except (StateUnknown, ValueError, sqlite3.Error, OSError):
-            return None
-    return None
+    try:
+        return listed_states(names, board=board) if names else {}
+    except (StateUnknown, ValueError, sqlite3.Error, OSError):
+        return None
 
 
 def workstream_status(

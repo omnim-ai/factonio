@@ -34,9 +34,9 @@ _CHUNK = 400  # well under SQLite's bound-variable limit
 T = TypeVar("T")
 
 
-def _require_store(path: Path, *, write_probe: bool = False) -> None:
+def _require_store(path: Path, *, write_probe: bool = False, pinned: Optional[sqlite3.Connection] = None) -> None:
     """Inside `store_errors`: a `trail.db` that `trail_health` finds missing or unusable raises (never created)."""
-    problem = trail_health(path, write_probe=write_probe)
+    problem = trail_health(path, write_probe=write_probe, pinned=pinned)
     if problem == "missing":
         raise FileNotFoundError(f"no such file: {path.name}")
     if problem is not None:
@@ -156,8 +156,10 @@ def read_known(workstream: str, read: Callable[[sqlite3.Connection], T], *, db_p
             return read(conn)
 
 
-def require_writable(workstream: Optional[str] = None, *, db_path: Optional[Path] = None) -> None:
+def require_writable(workstream: Optional[str] = None, *, db_path: Optional[Path] = None,
+                     pinned: Optional[sqlite3.Connection] = None) -> None:
     """`TrailUnavailable` unless `trail.db` passes `trail_health`: it exists with the complete current schema, is
-    readable and writable and takes a write lock within the busy timeout (rolled back; never creates the store)."""
+    readable and writable and takes a write lock within the busy timeout (rolled back; never creates the store).
+    ``pinned``: as in `store_kanban.store_health`."""
     with store_errors(workstream):
-        _require_store(resolve_db_path(db_path), write_probe=True)
+        _require_store(resolve_db_path(db_path), write_probe=True, pinned=pinned)

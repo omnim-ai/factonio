@@ -33,7 +33,7 @@ from ..metrics.workstream_summary.core import local_round_current
 from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
 from ..repos.roster_index import RosterIndex, repo_spellings
 from ..repos.specialist_gate import review_applies, roster_index, specialist_reviews
-from . import actions
+from . import actions, memo
 from .served import served_text
 from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
 from .workstream_units import lifecycle_unit, safe_card_id
@@ -352,12 +352,14 @@ class _Record(NamedTuple):
     under: Hashable  # the memo version without specialist state the view was projected at
     reviewed: Reviewed
     version: Hashable  # the memo version the view was stored under
+    turn: Optional[memo.Turn] = None  # the latest read that decided or reused it
 
 
 _RECORDS: dict[str, _Record] = {}
-_RECORDS_MAX = 512  # one per memoized workstream view (`memo.MAX_ENTRIES`; not imported, keeping this module stable)
+_RECORDS_MAX = 512  # one per memoized workstream view (`memo.MAX_ENTRIES`)
 _LOCK = threading.Lock()
-_INDEX: dict[str, tuple[int, str, RosterIndex]] = {}  # trail.db identity -> (rowid, its anchor, index up to it)
+# trail.db identity -> (rowid, its anchor, index up to it, the turn of the read that kept it)
+_INDEX: dict[str, tuple[int, str, RosterIndex, Optional[memo.Turn]]] = {}
 
 
 def rosters(trail_conn: Optional[sqlite3.Connection], *, identity: str, upto: int,
@@ -375,16 +377,19 @@ def rosters(trail_conn: Optional[sqlite3.Connection], *, identity: str, upto: in
     return base[2].merged(index) if base else index
 
 
-def keep_rosters(identity: str, upto: int, anchor: str, index: RosterIndex) -> None:
-    """Keep the `rosters` index of a read whose snapshots closed unchanged (one `trail.db` per process)."""
+def keep_rosters(identity: str, upto: int, anchor: str, index: RosterIndex, turn: Optional[memo.Turn] = None) -> None:
+    """Keep the `rosters` index of a clean read (one `trail.db` per process) unless a later read than ``turn`` kept its
+    own."""
     with _LOCK:
+        if any(memo.superseded(turn, held[3]) for held in _INDEX.values()):
+            return
         _INDEX.clear()
-        _INDEX[identity] = (upto, anchor, index)
+        _INDEX[identity] = (upto, anchor, index, turn)
 
 
 def review_versions(unders: Mapping[str, Hashable], registry: Mapping[str, Any], *, store: Hashable,
                     trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection],
-                    index: RosterIndex) -> dict[str, Hashable]:
+                    index: RosterIndex, turn: Optional[memo.Turn] = None) -> dict[str, Hashable]:
     """The memo version of each workstream view given its version ``unders[name]`` without specialist state: the
     version its last projection was stored under while the reviews it decided (its exact targets, whichever
     Workstream recorded their rounds, rostered Cards or countersigns) still decide the same over the caller's read
@@ -404,6 +409,9 @@ def review_versions(unders: Mapping[str, Hashable], registry: Mapping[str, Any],
         r = known.get(name)
         if r is not None and now.get(name, "") == r.reviewed[1]:
             out[name] = r.version
+            with _LOCK:
+                if _RECORDS.get(name) is r:
+                    _RECORDS[name] = r._replace(turn=memo.newest(turn, r.turn))
         elif name in now:
             out[name] = (under, now[name])
         else:  # no record: only a read where no review can apply shares (or restores) the plain version
@@ -411,11 +419,15 @@ def review_versions(unders: Mapping[str, Hashable], registry: Mapping[str, Any],
     return out
 
 
-def record_reviews(name: str, under: Hashable, version: Hashable, done: Reviewed) -> None:
-    """Record what the view of ``name`` stored under ``version`` decided (`review_versions` reads it back)."""
+def record_reviews(name: str, under: Hashable, version: Hashable, done: Reviewed, turn: Optional[memo.Turn] = None
+                   ) -> None:
+    """Record what the view of ``name`` stored under ``version`` decided (`review_versions` reads it back), unless a
+    later read than ``turn`` recorded its own."""
     with _LOCK:
+        if (held := _RECORDS.get(name)) is not None and memo.superseded(turn, held.turn):
+            return
         _RECORDS.pop(name, None)
-        _RECORDS[name] = _Record(under, done, version)
+        _RECORDS[name] = _Record(under, done, version, turn)
         while len(_RECORDS) > _RECORDS_MAX:
             del _RECORDS[next(iter(_RECORDS))]
 

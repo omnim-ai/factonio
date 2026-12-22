@@ -358,6 +358,22 @@ class TestPausedListReadsInOneBatch(unittest.TestCase):
             self.assertEqual((len(body["workstreams"]), body["has_more"], body["total_count"]), (1, True, total))
             self.assertEqual((body["workstreams"][0]["status_label"], body["workstreams"][0]["paused"]), ("Paused", True))
 
+    def test_commits_during_the_hold_lookup_keep_a_paused_row_paused(self):
+        from factonio.orchestrator import pause_owner
+
+        real = pause_owner.chunked_in_query
+
+        def lookup(*args: Any, **kwargs: Any) -> Any:
+            with _board() as conn:
+                _create(conn, "[build] unrelated", ws="ws-unrelated")
+            return real(*args, **kwargs)
+
+        with _queued() as (_, client, _card):
+            _post(client, "pause")
+            with mock.patch.object(pause_owner, "chunked_in_query", side_effect=lookup) as lookups:
+                self.assertEqual((_listed(client)["paused"], _detail(client)["paused"]), (True, True))
+            self.assertGreaterEqual(lookups.call_count, 2)
+
     def test_a_pause_recorded_on_another_board_reads_like_owner_status_there(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_boards import create_board

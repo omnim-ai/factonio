@@ -14,7 +14,7 @@ import re
 import sqlite3
 import stat
 import threading
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
@@ -116,13 +116,13 @@ def resolve_kanban_db_path(board: Optional[str] = None) -> Path:
 
 
 def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = False,
-                   immutable: bool = False) -> Optional[sqlite3.Connection]:
+                   immutable: bool = False, nolock: bool = False) -> Optional[sqlite3.Connection]:
     """Read-only ``sqlite3.Row`` connection, or ``None`` when the database is absent.
 
     Lenient (default): anything that is not a regular file reads as absent. ``strict=True`` treats only
     a genuinely missing path as absent and raises ``sqlite3.OperationalError`` for an unstattable path,
     a dangling symlink, a non-regular file, or an open failure, so callers can fail closed.
-    ``immutable`` adds ``immutable=1`` (see `sqlite_idle`).
+    ``immutable`` adds ``immutable=1`` (see `sqlite_idle`), ``nolock`` ``nolock=1`` (`store_snapshot.healthy_ro`).
     """
     path = Path(db_path)
     if strict:
@@ -141,7 +141,7 @@ def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = Fa
     elif not path.is_file():
         return None
     try:
-        uri = f"{path.resolve().as_uri()}?mode=ro"
+        uri = f"{path.resolve().as_uri()}?mode=ro" + ("&nolock=1" if nolock else "")
         conn = sqlite3.connect(f"{uri}&immutable=1" if immutable else uri, uri=True, timeout=timeout)
     except sqlite3.Error as exc:
         if strict:
@@ -412,18 +412,19 @@ def sqlite_problem(exc: BaseException) -> str:
 
 def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Sequence[str]],
                  check: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None, busy_s: float,
-                 write_probe: bool = True) -> Optional[str]:
+                 write_probe: bool = True, pinned: Optional[sqlite3.Connection] = None) -> Optional[str]:
     """What is wrong with the SQLite store at ``path`` (``"missing"``, ``"corrupt (…)"``, …), ``None`` when it is
     healthy: a regular, non-empty file with every ``tables`` / ``columns`` (and ``check``'s verdict) whose file,
     directory and sidecars are readable and writable and which takes a write lock within ``busy_s``. The one store
     health check of the board and the Decision Trail: it never creates, initializes, migrates, writes or changes the
-    permissions of anything (``mode=rw`` open, a rolled-back ``BEGIN IMMEDIATE``). ``write_probe=False`` skips the
-    lock probe, for a caller whose own open transaction holds that lock."""
-    problem = _file_problem(path)
-    if problem is not None:
+    permissions of anything (``mode=rw`` open, a rolled-back ``BEGIN IMMEDIATE``). ``write_probe=False`` skips the lock
+    probe (the caller's open transaction holds the lock). ``pinned``, a snapshot of a store no connection has in use
+    (`store_snapshot.healthy_ro`: no lock to probe), is checked instead of that open, which would create sidecars."""
+    if (problem := _file_problem(path)) is not None:
         return problem
     try:
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=busy_s)) as conn:
+        with nullcontext(pinned) if pinned is not None else closing(
+                sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=busy_s)) as conn:
             names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             if not names & set(tables):
                 return "uninitialized (it holds none of its schema)"
@@ -431,7 +432,7 @@ def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Seq
                 f"table {t} has no {c} column" for t, cols in columns.items() if t in names
                 for c in sorted(set(cols) - {r[1] for r in conn.execute(f'PRAGMA table_info("{t}")')})]
             problem = f"incomplete ({'; '.join(gaps)})" if gaps else (check(conn) if check is not None else None)
-            if problem is None and write_probe:
+            if problem is None and write_probe and pinned is None:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.rollback()
             return problem
@@ -473,14 +474,14 @@ def _entry_problem(path: Path) -> tuple[Optional[str], int]:
     return f"unreadable (read-only: {path.name} is not readable and writable)", 0
 
 
-def board_health(path: Path) -> None:
+def board_health(path: Path, pinned: Optional[sqlite3.Connection] = None) -> None:
     """`BoardUnavailable` unless the board at ``path`` passes `store_health` (never initialized or repaired: Hermes's
     own open would create, initialize or ``chmod`` it). Its lock probe is skipped while this thread holds an open
     transaction on that board (`open_board`), which already holds the lock."""
     real = os.path.realpath(path)
     in_txn = any(c.in_transaction and board_file(c) == real for c in _thread_list(_OPEN_BOARDS))
     problem = store_health(path, tables=_BOARD_TABLES, columns={"tasks": _BOARD_TASK_COLUMNS},
-                           busy_s=_board_busy_s(), write_probe=not in_txn)
+                           busy_s=_board_busy_s(), write_probe=not in_txn, pinned=pinned)
     if problem == "missing":
         raise BoardUnavailable(f"the board {path.name} is missing; Factonio never creates it "
                                "(run `hermes kanban init` once on a new install)")

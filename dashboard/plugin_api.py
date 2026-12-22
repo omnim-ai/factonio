@@ -821,7 +821,7 @@ def v2_workstreams(request: Request):
 
     # Equal view versions name the very same memoized views: one page build serves them all.
     unpaused = rows() if read.focus is not None else \
-        _projection_memo.get_or_compute(("v2_workstreams_rows", parsed, roots), read.versions, rows)
+        _projection_memo.get_or_compute(("v2_workstreams_rows", parsed, roots), read.versions, rows, read.turn)
     # Read per request for the page's rows only, outside every memo: the pause state follows store health, and CI
     # freshness the clock (`ci_freshness.at`), which no view version keys.
     paused = _orchestrator.listed_paused([s["workstream"] for s in unpaused["workstreams"]])
@@ -836,7 +836,7 @@ def v2_workstreams(request: Request):
         return page()
     # Equal view versions, pause states and served freshness (a version, never a key: a deadline replaces, never adds) name one page.
     return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items())),
-                                                    (read.versions, ci.page_key(clocks)), lambda: JSONResponse(page()).body),
+                                                    (read.versions, ci.page_key(clocks)), lambda: JSONResponse(page()).body, read.turn),
                     media_type="application/json")
 
 
@@ -877,7 +877,7 @@ def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) 
     # Equal view versions, open audit rows, running count, loose replies and repos version are every input of the
     # pure `scope_inbox`: one global build serves them all (callers never mutate the shared body).
     return read, _projection_memo.get_or_compute(("v2_inbox_global", roots), (read.versions, rest, repos_version),
-                                                 lambda: _projection_inbox.scope_inbox(read, False, repos, roots))
+                                                 lambda: _projection_inbox.scope_inbox(read, False, repos, roots), read.turn)
 
 
 @router.get("/v2/inbox/{item_id}")

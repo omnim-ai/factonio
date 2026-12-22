@@ -569,11 +569,11 @@ def _schema_problem(conn: sqlite3.Connection) -> Optional[str]:
     return f"incomplete ({'; '.join(gaps)})" if gaps else None
 
 
-def trail_health(path: Path, *, write_probe: bool = True) -> Optional[str]:
+def trail_health(path: Path, *, write_probe: bool = True, pinned: Optional[sqlite3.Connection] = None) -> Optional[str]:
     """What is wrong with `trail.db` at ``path`` (`store_kanban.store_health`: missing, unreadable, read-only, locked,
     corrupt, or without the complete current schema), ``None`` when it is healthy. Never creates or changes it."""
     return store_health(path, tables=_TRAIL_TABLES, columns={"decisions": _DECISION_COLUMNS}, check=_schema_problem,
-                        busy_s=busy_timeout_ms() / 1000, write_probe=write_probe)
+                        busy_s=busy_timeout_ms() / 1000, write_probe=write_probe, pinned=pinned)
 
 
 def open_store(path: Path, *, create: bool = False) -> sqlite3.Connection:

@@ -6,18 +6,50 @@ for its value or its exception; an exception is never stored."""
 
 from __future__ import annotations
 
+import itertools
 import threading
 from collections import OrderedDict
 from collections.abc import Hashable, Iterable, Mapping
 from types import TracebackType
-from typing import Any, Callable, Generic, Optional, TypeVar
+from typing import Any, Callable, Generic, NamedTuple, Optional, TypeVar
 
 MAX_ENTRIES = 512
 _T = TypeVar("_T")
 _N = TypeVar("_N", bound=Hashable)
 _LOCK = threading.Lock()
-_ENTRIES: OrderedDict[Hashable, tuple[Hashable, Any]] = OrderedDict()
 _ABSENT = object()  # a claimed name the computation left out: neither stored nor served
+_TICKETS = itertools.count(1)
+
+
+class Turn(NamedTuple):
+    """When one read captured its stores (`ticket` before and after) and the newest event / decision ids it then saw. A
+    long read may finish after a later one: what it computed is still served to its callers, never kept over the other's."""
+
+    begun: int
+    captured: int
+    k: int
+    t: int
+
+
+def ticket() -> int:
+    return next(_TICKETS)
+
+
+def superseded(turn: Optional[Turn], by: Optional[Turn]) -> bool:
+    """Whether ``turn`` saw an older state than ``by``: captured before ``by`` began or, when they captured at the same
+    time, with maxima behind. Maxima alone never decide (deleted rows lower them); without both turns, ``False``."""
+    if turn is None or by is None:
+        return False
+    if turn.captured < by.begun:
+        return True
+    return turn.begun < by.captured and turn[2:] != by[2:] and turn.k <= by.k and turn.t <= by.t
+
+
+def newest(turn: Optional[Turn], other: Optional[Turn]) -> Optional[Turn]:
+    return other if turn is None or superseded(turn, other) else turn
+
+
+_ENTRIES: OrderedDict[Hashable, tuple[Hashable, Any, Optional[Turn]]] = OrderedDict()
 
 
 class _Flight:
@@ -44,9 +76,11 @@ class Batch(Generic[_N]):
     waiting on itself). Leaving the block stores the computed values and wakes their waiters, then waits for the
     names other threads are computing and re-raises a failed one's exception. An exception leaving the block (from
     ``compute``, or from a read snapshot opened inside it that turned out torn) stores nothing and reaches every
-    waiter instead: values are published only after everything inside the block finished cleanly."""
+    waiter instead: values are published only after everything inside the block finished cleanly. ``turn`` (set by the
+    caller once it captured its stores) keeps a value from replacing one a later read stored."""
 
-    def __init__(self) -> None:
+    def __init__(self, turn: Optional[Turn] = None) -> None:
+        self.turn = turn
         self.values: dict[_N, Any] = {}
         self._keys: dict[_N, tuple[Hashable, Hashable]] = {}
         self._mine: list[tuple[_N, _Flight]] = []
@@ -65,7 +99,7 @@ class Batch(Generic[_N]):
                 self._keys[name] = (key, version)
                 hit = _ENTRIES.get(key)
                 if hit is not None and hit[0] == version:
-                    _ENTRIES.move_to_end(key)
+                    _store(key, version, hit[1], self.turn)
                     self.values[name] = hit[1]
                     continue
                 flight = _FLIGHTS.get((key, version))
@@ -85,7 +119,7 @@ class Batch(Generic[_N]):
         computed = {} if exc is not None else self._computed
         with _LOCK:
             for name, value in computed.items():
-                _store(*self._keys[name], value)
+                _store(*self._keys[name], value, self.turn)
             for name, flight in self._mine:
                 del _FLIGHTS[self._keys[name]]
                 flight.value, flight.error = computed.get(name, _ABSENT), exc
@@ -101,20 +135,29 @@ class Batch(Generic[_N]):
                 raise flight.error
             if flight.value is not _ABSENT:
                 self.values[name] = flight.value
+                if self.turn is not None:  # current for this read too, which may be later than the one that computed it
+                    with _LOCK:
+                        _store(*self._keys[name], flight.value, self.turn)
 
 
-def _store(key: Hashable, version: Hashable, value: Any) -> None:
-    """``value`` as the newest entry (the caller holds `_LOCK`); least recently used beyond `MAX_ENTRIES` go."""
-    _ENTRIES[key] = (version, value)
+def _store(key: Hashable, version: Hashable, value: Any, turn: Optional[Turn]) -> None:
+    """``value`` as the newest entry (the caller holds `_LOCK`) unless a later read than ``turn`` stored or used another
+    version; least recently used beyond `MAX_ENTRIES` go."""
+    held = _ENTRIES.get(key)
+    if held is not None and held[0] == version:
+        turn = newest(turn, held[2])
+    elif held is not None and superseded(turn, held[2]):
+        return
+    _ENTRIES[key] = (version, value, turn)
     _ENTRIES.move_to_end(key)
     while len(_ENTRIES) > MAX_ENTRIES:
         _ENTRIES.popitem(last=False)
 
 
-def get_or_compute(key: Hashable, version: Hashable, fn: Callable[[], _T]) -> _T:
-    """The value memoized for ``key`` at ``version``, else ``fn()`` stored as the newest entry; concurrent callers
-    of the same ``(key, version)`` share one ``fn()`` run and its value or exception (`Batch`)."""
-    with Batch[Hashable]() as batch:
+def get_or_compute(key: Hashable, version: Hashable, fn: Callable[[], _T], turn: Optional[Turn] = None) -> _T:
+    """The value memoized for ``key`` at ``version``, else ``fn()`` stored as the newest entry (see `Batch` for
+    ``turn``); concurrent callers of the same ``(key, version)`` share one ``fn()`` run and its value or exception."""
+    with Batch[Hashable](turn) as batch:
         batch.claim({key: (key, version)}, lambda _own: {key: fn()})
     value: _T = batch.values[key]
     return value
@@ -163,7 +206,7 @@ def seed(items: Iterable[tuple[Hashable, Hashable, Any]]) -> int:
     with _LOCK:
         for key, version, value in items:
             if key not in _ENTRIES and len(_ENTRIES) < MAX_ENTRIES:
-                _ENTRIES[key] = (version, value)
+                _ENTRIES[key] = (version, value, None)
                 _ENTRIES.move_to_end(key, last=False)
                 stored += 1
     return stored

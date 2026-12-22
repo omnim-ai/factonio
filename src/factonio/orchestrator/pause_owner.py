@@ -13,8 +13,9 @@ from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import in_worker_context
 from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, CardStateUnknown,
-                                       StoreChangedError, board_file, chunked_in_query, guarded_ro, open_kanban_ro,
+                                       StoreChangedError, board_health, chunked_in_query, open_kanban_ro,
                                        resolve_kanban_db_path, sqlite_problem)
+from ..foundation.store_snapshot import Tries, healthy_ro, snapshot_ro
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS,
                                      scrub_loosening_hints, workstream_archived)
@@ -185,10 +186,16 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
     return row, status == "written"
 
 
-def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[dict[str, list[dict[str, Any]]]]]:
-    """``(board file, {workstream: its hold Cards})`` at ``path``; ``None`` holds for a missing or unreadable board."""
+def listed_holds(path: Path, names: list[str], tries: Tries, *, healthy: bool = False
+                 ) -> tuple[Optional[str], Optional[dict[str, list[dict[str, Any]]]]]:
+    """``(board file, {workstream: its hold Cards})`` of one `snapshot_ro` of the board at ``path``; ``None`` holds for a
+    missing or unreadable one. ``healthy``: the board must also pass `board_health`, whose error is raised."""
+    def opener(p: Path, immutable: bool) -> Optional[sqlite3.Connection]:
+        return open_kanban_ro(p, strict=True, immutable=immutable)
+
     try:
-        with guarded_ro(path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
+        with healthy_ro(path, opener, tries, lambda pinned: board_health(path, pinned)) if healthy else \
+                snapshot_ro(path, opener, tries) as conn:
             if conn is None:
                 return None, None
             out: dict[str, list[dict[str, Any]]] = {}
@@ -197,7 +204,7 @@ def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[
                                       f"AND {KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}})", names,
                                       prefix_params=(f"{PAUSE_HOLD_KEY_PREFIX}%",)):
                 out.setdefault(str(r["workstream"]), []).append(dict(r))
-            return board_file(conn), out
+            return os.path.realpath(path), out  # `board_file` of a private copy names no file
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError):

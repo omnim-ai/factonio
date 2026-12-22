@@ -28,7 +28,6 @@ from ..foundation.store_kanban import (
     WorkstreamOnOtherBoard,
     CardStateUnknown,
     board_file,
-    board_health,
     check_card_creation,
     create_workstream_task,
     created_in_this_hold,
@@ -36,7 +35,7 @@ from ..foundation.store_kanban import (
     open_board_ro,
     open_kanban_ro, resolve_kanban_db_path,
 )
-from ..foundation.store_snapshot import snapshot_ro
+from ..foundation.store_snapshot import Tries, healthy_ro
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DECISION, WORKSTREAM_BOARD_DECISION
@@ -579,21 +578,20 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
 def listed_states(workstreams: Sequence[str], *, board: Optional[str] = None) -> dict[str, Optional[bool]]:
     """`governed_pause_snapshot`'s answer (`listed_state`) for every row of a `/v2` list page, never per Workstream: the
     store checks once, one chunked hold Card query on this board and each other board a row's pause recorded, and one
-    Trail snapshot (the rows and the pauses resumes name), read `snapshot_ro`. A failed check or read raises."""
-    names, path = list(workstreams), resolve_kanban_db_path(board)
-    board_health(path)
-    require_writable()
-    here, holds = listed_holds(path, names)
+    Trail snapshot (the rows and the pauses resumes name), each `snapshot_ro`: a commit meanwhile changes no answer and
+    the checks leave no sidecar beside an idle store. A failed check or read raises."""
+    names, path, tries = list(workstreams), resolve_kanban_db_path(board), Tries()
+    here, holds = listed_holds(path, names, tries, healthy=True)
     if holds is None:
         raise BoardUnavailable(f"the board {path.name} is missing or unreadable")
-    with snapshot_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as trail_conn, \
-            read_trail_snapshot(trail_conn):
+    with healthy_ro(resolve_db_path(None), lambda p, idle: query_trail_ro(p, immutable=idle) if trail_db_exists(p) else None,
+                    tries, lambda pinned: require_writable(pinned=pinned)) as trail_conn, read_trail_snapshot(trail_conn):
         if trail_conn is None:
             return dict.fromkeys(names)
         histories, known = histories_on(trail_conn, names)
         heads = {ws: rows[0] for ws, rows in histories.items() if rows}
         pauses = rows_by_id_on(trail_conn, {str(resumed_pause_id(r)) for r in heads.values() if resumed_pause_id(r)})
     on = {ws: row_board(r) or here for ws, r in heads.items()}
-    held = {b: holds if b == here else listed_holds(Path(str(b)), names)[1] for b in {*on.values(), here}}
+    held = {b: holds if b == here else listed_holds(Path(str(b)), names, tries)[1] for b in {*on.values(), here}}
     held_on = {ws: None if (h := held[on.get(ws, here)]) is None else h.get(ws, []) for ws in names}
     return {ws: listed_state(ws, heads.get(ws), ws in known, holds.get(ws, []), held_on[ws], pauses.get) for ws in names}

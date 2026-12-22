@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Hashable, Optional
 
 from ..config.config import get_root_hermes_home_path
+from . import memo
 from .store_codec import MAX_ENTRY_BYTES, Entry, EntryError, Header, decode_entry, encode_entry, entry_name
 
 _ENTRY_RE = re.compile(r"[0-9a-f]{32}\.json")
@@ -33,7 +34,9 @@ _LOCK = threading.Lock()
 _LOADED: set[str] = set()
 _CODE: list[str] = []
 _CODE_LOCK = threading.Lock()
-_WRITTEN: dict[str, dict[str, tuple[Header, Hashable, Any]]] = {}  # store dir -> entry file -> what this process wrote
+# store dir -> entry file -> what this process wrote: header, version, grain and the turn of the read that computed it
+_WRITTEN: dict[str, dict[str, tuple[Header, Hashable, Any, Optional[memo.Turn]]]] = {}
+_WRITE_LOCK = threading.Lock()  # one entry at a time: whether a later read wrote it is decided with the write
 STATS = {"used": 0, "rejected": 0}  # entries this process seeded into the memo / refused (deleted)
 
 
@@ -189,17 +192,18 @@ def load(head: Header, keep: int, seed: Callable[[list[Entry]], int]) -> None:
             os.close(fd)
 
 
-def save(head: Header, entries: Iterable[Entry], keep: int) -> None:
-    """Write each of ``entries`` atomically (temp file + rename, no fsync, last writer wins), then keep at most
-    ``keep`` entry files (these first, then the newest); never raises for a store or encoding problem. An entry this
-    process already wrote under the same header, version and grain since it loaded the store, and that is still
-    kept, holds the same bytes (one memo version, one value) and is not rewritten."""
+def save(head: Header, entries: Iterable[Entry], keep: int, turn: Optional[memo.Turn] = None) -> None:
+    """Write each of ``entries`` atomically (temp file + rename, no fsync; the last writer wins, except over an entry a
+    later read than ``turn`` wrote in this process), then keep at most ``keep`` entry files (these first, then the
+    newest); never raises for a store or encoding problem. An entry this process already wrote under the same header,
+    version and grain since it loaded the store, and that is still kept, holds the same bytes (one memo version, one
+    value) and is not rewritten."""
     path = store_dir(head.home)
     if path is None:
         return
     written = _WRITTEN.setdefault(str(path), {})
     pending = [(name, entry) for entry in entries if (name := _name(entry.key)) is not None
-               and written.get(name) != (head, entry.version, entry.grain)]
+               and written.get(name, ())[:3] != (head, entry.version, entry.grain)]
     if not pending:
         return
     try:
@@ -207,11 +211,7 @@ def save(head: Header, entries: Iterable[Entry], keep: int) -> None:
     except OSError:
         return
     try:
-        fresh = set()
-        for name, entry in pending:
-            if _write(fd, head, name, entry):
-                written[name] = (head, entry.version, entry.grain)
-                fresh.add(name)
+        fresh = {name for name, entry in pending if _write_newest(fd, head, name, entry, turn, written)}
         if fresh:
             kept = set(_names(fd, keep, frozenset(fresh)))
             for name in [n for n in list(written) if n not in kept]:  # a snapshot: concurrent saves share `written`
@@ -220,6 +220,17 @@ def save(head: Header, entries: Iterable[Entry], keep: int) -> None:
         pass
     finally:
         os.close(fd)
+
+
+def _write_newest(fd: int, head: Header, name: str, entry: Entry, turn: Optional[memo.Turn],
+                  written: dict[str, tuple[Header, Hashable, Any, Optional[memo.Turn]]]) -> bool:
+    """`_write` recorded in ``written``, unless a later read than ``turn`` wrote ``name``."""
+    with _WRITE_LOCK:
+        held = written.get(name)
+        if (held is not None and memo.superseded(turn, held[3])) or not _write(fd, head, name, entry):
+            return False
+        written[name] = (head, entry.version, entry.grain, turn)
+        return True
 
 
 def _write(fd: int, head: Header, name: str, entry: Entry) -> bool:

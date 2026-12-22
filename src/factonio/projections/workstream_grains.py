@@ -48,6 +48,7 @@ class _Grain(NamedTuple):
     reads: ReadSet
     token: Hashable  # `_read_tokens` of ``reads`` as projected; `_UNSURE` when a write may have raced the projection
     grain: Hashable  # the global (``pr-gates/``, `summaries.db`) `_grain_token` it was last validated at
+    turn: Optional[memo.Turn] = None  # the latest read that projected or reused it (``None``: restored)
 
 
 _UNSURE = object()
@@ -68,7 +69,8 @@ def _read_tokens(sets: Mapping[str, ReadSet]) -> dict[str, Hashable]:
             for n, (gates, keys) in sets.items()}
 
 
-def grain_versions(bases: Mapping[str, Hashable], grain: Hashable) -> dict[str, Hashable]:
+def grain_versions(bases: Mapping[str, Hashable], grain: Hashable, turn: Optional[memo.Turn] = None
+                   ) -> dict[str, Hashable]:
     """The memo version of each workstream: the version its last projection was stored under while that projection's
     read set is unchanged (re-checked in one batched pass only for those last validated at another ``grain``), else
     a fresh one, so an unrelated gate / summary write keeps every other workstream cached. A raced projection
@@ -86,16 +88,17 @@ def grain_versions(bases: Mapping[str, Hashable], grain: Hashable) -> dict[str, 
             continue
         out[name] = g.version
         with _GRAINS_LOCK:
-            if g.grain != grain and GRAINS.get(name) is g:
-                GRAINS[name] = g._replace(grain=grain)
+            if GRAINS.get(name) is g:
+                GRAINS[name] = g._replace(grain=grain, turn=memo.newest(turn, g.turn))
     return out
 
 
 def project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Mapping[str, Hashable],
-                     grain: Hashable, project: Callable[[list[str], dict[str, ReadSet]], dict[str, WorkstreamView]]
-                     ) -> dict[str, WorkstreamView]:
-    """``project(own)``, recording each name's `_Grain`. Its token is read before the projection when the name's
-    previous read set predicts this one, else after it; either only holds when ``grain`` did not move meanwhile."""
+                     grain: Hashable, project: Callable[[list[str], dict[str, ReadSet]], dict[str, WorkstreamView]],
+                     turn: Optional[memo.Turn] = None) -> dict[str, WorkstreamView]:
+    """``project(own)``, recording each name's `_Grain` unless a later read than ``turn`` already did. Its token is read
+    before the projection when the name's previous read set predicts this one, else after it; either only holds when
+    ``grain`` did not move meanwhile."""
     with _GRAINS_LOCK:
         predicted = {n: g.reads for n in own if (g := GRAINS.get(n)) is not None}
     before, reads = _read_tokens(predicted), dict[str, ReadSet]()
@@ -104,9 +107,11 @@ def project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Map
     steady = _grain_token() == grain
     with _GRAINS_LOCK:
         for name, read in reads.items():
+            if (held := GRAINS.get(name)) is not None and memo.superseded(turn, held.turn):
+                continue
             token = (before[name] if read == predicted.get(name) else after[name]) if steady else _UNSURE
             GRAINS.pop(name, None)
-            GRAINS[name] = _Grain(bases[name], versions[name], read, token, grain)
+            GRAINS[name] = _Grain(bases[name], versions[name], read, token, grain, turn)
         while len(GRAINS) > memo.MAX_ENTRIES:
             del GRAINS[next(iter(GRAINS))]
         _RACES[0] += not steady
@@ -237,9 +242,10 @@ def restore(head: Optional[Header]) -> None:
 
 
 def persist(head: Optional[Header], views: Mapping[str, WorkstreamView], versions: Mapping[str, Hashable],
-            extra: Sequence[Entry] = ()) -> None:
+            extra: Sequence[Entry] = (), turn: Optional[memo.Turn] = None) -> None:
     """Write each freshly computed view whose projection no write raced (and whose workstream has no arena), plus
-    ``extra`` entries, after the read that computed them published cleanly."""
+    ``extra`` entries, after the read that computed them published cleanly; what a later read than ``turn`` recorded or
+    wrote stays."""
     if head is None:
         return
     with _GRAINS_LOCK:
@@ -248,4 +254,4 @@ def persist(head: Optional[Header], views: Mapping[str, WorkstreamView], version
     entries = [Entry((VIEW, n), g.version, (g.reads, g.token, g.grain), views[n]) for n, g in grains.items()
                if _own_base(g) and not has_arena(n)]
     if entries or extra:
-        store.save(head, [*entries, *extra], memo.MAX_ENTRIES)
+        store.save(head, [*entries, *extra], memo.MAX_ENTRIES, turn)
