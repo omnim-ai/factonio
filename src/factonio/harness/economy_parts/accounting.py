@@ -119,7 +119,7 @@ def _work(rows: Sequence[Listing], owners: Mapping[str, Attempt], names: Names) 
     owner = owners.get(job.ran_by, lead)
     teller, shown = next(((a, j) for a, j in rows if a is owner), (lead, job))  # the round that ran it may not list it
     spans = {j.span for j in peers if j.span is not None}
-    sound = len(spans) == 1 and all(j.allocated and not (j.bad_time or j.unconfirmed) for j in peers)
+    sound = len(spans) == 1 and lead.attributed and all(j.allocated and not (j.bad_time or j.unconfirmed) for j in peers)
     parents = {j.parent for j in peers if j.parent is not None}
     free = all(j.span is None and not j.bad_time and j.status in _FREE for j in peers)
     session = canonical(["session", owner.order]) if owner.runner is not None and job.ran_by else None

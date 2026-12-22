@@ -1338,6 +1338,10 @@ class TestLateListing(Refusing):
         found = self.refused(late(put("proposed.attempts.1.head_sha", "unknown"), put(LATE_TESTS + "junit_xml", REDS["A"])))
         self.assertEqual([len(a["findings"]) for a in found["attempts"] if a["side"] == "proposed"], [0, 1])
         self.assertEqual(found["history"][1]["failed"], 0)
+        spent = lambda doc: sorted(c["runner_ms"] for c in doc["contributors"] if (c["view"], c["side"]) == ("delivery", "proposed"))
+        for field in ("head_sha", "change"):  # nor is it known spend
+            self.assertEqual(spent(report(change=late(put(f"proposed.attempts.1.{field}", "unknown")))), [6000])
+        self.assertEqual(spent(report(change=late(put("proposed.attempts.1.base_sha", OTHER)))), [1000, 6000, 6000])
 
 
 class TestStatedTwice(Refusing):
