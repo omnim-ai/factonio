@@ -197,13 +197,16 @@ jobs:
             suite+=(--affected-base "$BASE")
           fi
           "$py" tools/run_tests.py "${suite[@]}" --shard "${{ matrix.shard }}/${{ strategy.job-total }}" \
-            --coverage-dir "$COV_DIR" --coverage-shard "$COV_DIR/coverage.shard-${{ matrix.shard }}" -v
+            --coverage-dir "$COV_DIR" --coverage-shard "$COV_DIR/coverage.shard-${{ matrix.shard }}" -v \
+            --timings "$COV_DIR/timing-${{ matrix.shard }}.json"
       - name: Upload coverage shard
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           # Exhaustive runs scope shards to this attempt, so a partial rerun cannot reuse an earlier attempt's shards.
           name: coverage-shard-${{ matrix.shard }}${{ github.event_name == 'workflow_dispatch' && inputs.full_suite && format('-attempt-{0}', github.run_attempt) || '' }}
-          path: ${{ runner.temp }}/factonio-coverage/coverage.shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/factonio-coverage/coverage.shard-${{ matrix.shard }}
+            ${{ runner.temp }}/factonio-coverage/timing-${{ matrix.shard }}.json
           retention-days: 1
 
   benchmarks:
@@ -371,6 +374,9 @@ jobs:
     needs: [tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read  # download the timings of recent main runs
     outputs:
       shards: ${{ steps.shards.outputs.shards }}
     steps:
@@ -380,6 +386,7 @@ jobs:
           path: factonio
           # Full history so the changed-function scope can diff against the PR base.
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
@@ -442,6 +449,24 @@ jobs:
           # PRs diff against the base sha; pushes to main keep the tool's default base (HEAD).
           if [ -n "$BASE" ]; then export FACTONIO_BASE_REF="$BASE"; fi
           FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json" python3 tools/code_health_check.py --json
+      # Advisory only: neither step can fail the job, and only the fetch sees the token.
+      - name: Fetch test timings of the last five successful main runs
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids=$(timeout 30 gh run list -R "$GITHUB_REPOSITORY" -w ci.yml -b main -e push -s success -L 5 \
+            --json databaseId -q '.[].databaseId') || ids=""
+          for id in $ids; do
+            timeout 30 gh run download "$id" -R "$GITHUB_REPOSITORY" -p 'coverage-shard-*' -D "$RUNNER_TEMP/main-runs/$id" \
+              || echo "No timings from run $id"
+          done
+      - name: Report test time and lost checks
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        working-directory: factonio
+        run: python3 tools/test_time.py "$RUNNER_TEMP/factonio-coverage" "$RUNNER_TEMP"/main-runs/*/ >> "$GITHUB_STEP_SUMMARY"
 
   result:
     name: CI passed

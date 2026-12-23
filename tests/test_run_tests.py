@@ -17,8 +17,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _load_run_tests() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("factonio_tools_run_tests", ROOT / "tools" / "run_tests.py")
+def _load_tool(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(f"factonio_tools_{name}", ROOT / "tools" / f"{name}.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
@@ -26,7 +26,8 @@ def _load_run_tests() -> ModuleType:
     return mod
 
 
-rt = _load_run_tests()
+rt = _load_tool("run_tests")
+test_time = _load_tool("test_time")
 
 
 class TestRunTestsTool(unittest.TestCase):
@@ -667,6 +668,75 @@ class TestSuiteSelection(unittest.TestCase):
                 self.assertEqual(rt.main(["--root", tmp, "-j", "2"]), 0)
             self.assertNotIn("FACTONIO_HOST_HOOK_LOCK", warm.call_args.args[1])
             self.assertFalse((data / "host-locks").exists())
+
+
+class TestTimings(unittest.TestCase):
+    def test_timings_record_real_skips_and_filtered_probes_without_changing_the_run(self):
+        body = ("import io, unittest\nclass Probe(unittest.TestCase):\n    def test_a(self): pass\n"
+                "class ProbeNext(unittest.TestCase):\n    def test_a(self): pass\n"
+                "    @unittest.skip('x')\n    def test_b(self): pass\n    def test_c(self): self.skipTest('x')\n"
+                "    def test_d(self):\n        with self.subTest(i=1): self.skipTest('x')\n"
+                "    def test_e(self): unittest.TextTestRunner(io.StringIO()).run(Inner('inner'))\n"
+                "class Inner(unittest.TestCase):\n    def inner(self): pass\n"
+                "class Setup(unittest.TestCase):\n    def test_a(self): pass\n"
+                "    @classmethod\n    def setUpClass(cls): raise unittest.SkipTest('x')\n")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "_changed_paths", return_value=["README.md"]), \
+                mock.patch.object(rt, "_BROWSER_TESTS", frozenset({"tests.test_m.Probe"})), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), mock.patch("sys.stderr", new_callable=io.StringIO):
+            root, out = Path(tmp), Path(tmp) / "timing-1.json"
+            (root / "tests").mkdir()
+            (root / "tests" / "__init__.py").touch()
+            _write_module(root / "tests", "test_m", body)
+            argv = ["--root", tmp, "-j", "1", "--timings", str(out)]
+            self.assertEqual(rt.main([*argv, "--affected-base", "main"]), 0)
+            data = json.loads(out.read_text())
+            case = "tests.test_m.ProbeNext.test_"
+            self.assertEqual(set(data.pop("seconds")), {"tests.test_m.ProbeNext", "tests.test_m.Setup"})
+            self.assertEqual(data, {"ran": [case + "a", case + "d", case + "e"], "omitted": ["tests.test_m.Probe"],
+                                    "skipped": [case + "b", case + "c", case + "d"]})
+            # A worker that dies early leaves no partial (or stale) timings.
+            _write_module(root / "tests", "test_m", "import os\nos._exit(0)\n")
+            self.assertEqual(rt.main(argv), 0)
+            self.assertFalse(out.exists())
+
+    def _report(self, pr: dict, mains: list[dict], damage=None) -> str:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch("sys.stderr", new_callable=io.StringIO):
+            dirs = [Path(tmp) / str(i) for i in range(len(mains) + 1)]
+            for path, run in zip(dirs, [pr, *mains], strict=True):
+                for n in range(1, 7):
+                    shard = path / f"coverage-shard-{n}" / f"timing-{n}.json"
+                    shard.parent.mkdir(parents=True)
+                    shard.write_text(json.dumps({"seconds": {}, "ran": [], "skipped": [], "omitted": [],
+                                                 **(run if n == 2 else {})}))
+            if damage is not None:
+                damage(dirs[3] / "coverage-shard-2" / "timing-2.json")
+            self.assertEqual(test_time.main([str(d) for d in dirs]), 0)
+            return out.getvalue()
+
+    def test_report_thresholds_medians_and_lost_checks(self):
+        mains = [{"seconds": {"t.a": s}} for s in (1, 600, 600, 600, 9000)]
+        for now, verdict in ((690, "no clear change"), (690.001, "slower"), (510, "no clear change"), (509.999, "faster")):
+            self.assertIn(f"| 10.0 min | {verdict} |", self._report({"seconds": {"t.a": now}}, mains))
+        old = {"a": 120, "b": 120, "c": 100, "d": 200, "flat": 900}
+        mains = [{"seconds": old, "ran": ["t.P.test_a", "t.PX.test_a", "t.T.a"]}, *[{"seconds": old, "ran": ["t.T.a"]}] * 4]
+        text = self._report({"seconds": {"a": 210, "b": 179.9, "c": 160, "d": 299, "flat": 600, "n": 60, "m": 60.1},
+                             "ran": [], "skipped": ["t.T.a"], "omitted": ["t.P"]}, mains)
+        self.assertEqual([row.split("|")[1].strip(" `") for row in text.splitlines()[5:]],
+                         ["a", "c", "m", "t.P.test_a", "t.PX.test_a", "t.T.a"])
+        self.assertIn("| `t.P.test_a` | not run | ran | not needed for this change |", text)
+        self.assertIn("| `t.PX.test_a` | not run | ran | lost check |", text)
+        self.assertIn("| `t.T.a` | skipped | ran | lost check |", self._report({"skipped": ["t.T.a"]}, mains))
+
+    def test_missing_or_damaged_timings_are_unavailable_without_a_partial_comparison(self):
+        good = {"seconds": {"t.a": 1}, "ran": ["t.a.x"]}
+        self.assertIn("lost check", self._report({}, [good] * 5))
+        bad = ["", "[]", "{}", *(json.dumps({"seconds": {"t": s}, "ran": [], "skipped": [], "omitted": []})
+                                 for s in (float("nan"), -1, True, "1")), '{"seconds": {}, "ran": "x"}']
+        cases = [self._report({}, [good] * 4), self._report({}, [good] * 5, Path.unlink),
+                 *(self._report({}, [good] * 5, lambda p, text=text: p.write_text(text)) for text in bad)]
+        for text in cases:
+            self.assertEqual(text, "### Test time (advisory)\n\ntiming unavailable\n")
 
 
 class TestDefaultWorkers(unittest.TestCase):
