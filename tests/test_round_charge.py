@@ -1,0 +1,161 @@
+"""`summarize_unit_retries` charges Build Cards, never runs: the first Build of a Unit is free and a later one is free
+only after a Verify pass of the Build Card before it."""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from typing import Any, Optional
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.verification.panel import check_unit_retry_budget, summarize_unit_retries  # noqa: E402
+from factonio.verification.panel_parts.stamps import specialist_stamp_line  # noqa: E402
+
+CRASH = {"outcome": "crashed", "error": "pid 9 exited with code 1"}
+# One Build Card: 4 review handoffs, 3 owner waits, 4 worker crashes, then the current run.
+TWELVE_RUNS: list[dict[str, Any]] = [
+    {"outcome": "review_requested"}, CRASH, {"outcome": "blocked"}, {"outcome": "changes_requested"}, CRASH,
+    {"outcome": "review_requested"}, {"outcome": "blocked"}, CRASH, {"outcome": "changes_requested"},
+    {"outcome": "blocked"}, CRASH, {"outcome": None},
+]
+
+
+def _card(cid: str, phase: str = "build", *, status: str = "done", unit: Optional[str] = "u", workstream: str = "ws",
+          stamp: str = "") -> dict[str, Any]:
+    return {"id": cid, "title": f"[{phase}] {cid}", "status": status, "workstream": workstream,
+            "skills": [f"factonio:{phase}"], "body": (f"- Unit: `{unit}`\n" if unit else "") + stamp}
+
+
+def _said(verdict: str) -> list[dict[str, Any]]:
+    return [{"outcome": "completed", "metadata": json.dumps({"verdict": verdict})}]
+
+
+def _panel(vendor: str, panel: str = "vp_1") -> str:
+    return f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`{vendor}/m`)\n"
+
+
+def _retries(tasks: list[dict[str, Any]], runs: dict[str, Any], **kw: Any) -> int:
+    unit = kw.pop("unit", "u")
+    return summarize_unit_retries(tasks, runs, max_retries=5, **kw)["by_unit"][unit]["retries"]
+
+
+class TestRoundCharge(unittest.TestCase):
+    def _after(self, *checks: tuple[dict[str, Any], Any]) -> int:
+        """Retries once a second Build Card follows ``checks`` (each a Verify Card and its runs)."""
+        tasks = [_card("b1"), *(card for card, _ in checks), _card("b2", status="ready")]
+        return _retries(tasks, {"b1": [{}], **{card["id"]: runs for card, runs in checks}})
+
+    def test_round_charge_twelve_runs_of_one_build_spend_nothing(self):
+        for limit in (1, 5):
+            entry = summarize_unit_retries([_card("b1", status="running")], {"b1": TWELVE_RUNS},
+                                           max_retries=limit)["by_unit"]["u"]
+            self.assertEqual((entry["run_count"], entry["card_count"], entry["executions"], entry["retries"]),
+                             (12, 1, 1, 0))
+            self.assertEqual((entry["retries_remaining"], entry["budget_exhausted"]), (limit, False))
+            self.assertEqual(check_unit_retry_budget(entry, limit), (True, ""))
+
+    def test_round_charge_twelve_runs_admit_the_next_build_on_a_real_board(self):
+        from factonio.orchestrator import spawn_build_card
+        from tests.test_glossary_read_compat import insert_task_runs
+        from tests.test_orchestrator_unit_guards import REPO, UNIT_STAMP, WS, _board, _register, _seed
+
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, max_retries=1)
+            _seed([("t_b1", "[build] A", WS, "blocked", None)], body=UNIT_STAMP)
+            insert_task_runs(_board(), "t_b1", TWELVE_RUNS)
+            self.assertTrue(spawn_build_card(REPO, WS, "A repair", "Fix A", unit="api-guards")["task_id"])
+            with self.assertRaisesRegex(ValueError, "1 of 1 retries used"):
+                spawn_build_card(REPO, WS, "A third", "Fix A", unit="api-guards")
+
+    def test_round_charge_rejection_charges_the_next_build_once(self):
+        code, behavior = _card("c", "verify-code"), _card("v", "verify-behavior")
+        self.assertEqual(self._after((code, _said("reject"))), 1)
+        self.assertEqual(self._after((code, _said("reject")), (behavior, _said("reject"))), 1)
+        self.assertEqual(self._after((code, _said("pass")), (behavior, _said("fail"))), 1)
+        self.assertEqual(self._after((code, [{"outcome": "changes_requested"}])), 1)
+        # Neither a later pass in the round nor a later crash of the rejecting Card hides the rejection.
+        self.assertEqual(self._after((code, _said("reject")), (_card("c2", "verify-code"), _said("pass"))), 1)
+        self.assertEqual(self._after((code, [*_said("reject"), CRASH]), (behavior, _said("pass"))), 1)
+        # The rejection alone, before any next Build Card, spends nothing.
+        self.assertEqual(_retries([_card("b1"), code], {"b1": [{}], "c": _said("reject")}), 0)
+
+    def test_round_charge_pass_makes_the_next_build_free(self):
+        code, behavior = _card("c", "verify-code"), _card("v", "verify-behavior", status="archived")
+        self.assertEqual(self._after((code, _said("pass"))), 0)
+        self.assertEqual(self._after((code, _said("pass")), (behavior, _said("pass"))), 0)
+        self.assertEqual(self._after((code, [{"metadata": {"verdict": "pass"}}, None, CRASH])), 0)
+        # An outcome-only run never replaces an explicit Verdict, as in the findings ledger.
+        self.assertEqual(self._after((code, [*_said("pass"), {"outcome": "changes_requested"}])), 0)
+        self.assertEqual(self._after((code, _said("inconclusive")), (_card("c2", "verify-code"), _said("pass"))), 0)
+        self.assertEqual(self._after((_card("x", "verify-code", status="cancelled"), []), (code, _said("pass"))), 0)
+
+    def test_round_charge_no_visible_pass_charges_the_next_build(self):
+        code, behavior = _card("c", "verify-code"), _card("v", "verify-behavior")
+        self.assertEqual(self._after(), 1)  # failed Mechanical Verification: no Verify Cards
+        self.assertEqual(self._after((code, _said("inconclusive"))), 1)
+        self.assertEqual(self._after((code, _said("pass")), (behavior, _said("inconclusive"))), 1)
+        self.assertEqual(self._after((code, [{"outcome": "completed"}])), 1)  # done without a Verdict
+        self.assertEqual(self._after((code, "oops")), 1)
+        self.assertEqual(self._after((_card("c", "verify-code", status="running"), _said("pass"))), 1)
+        self.assertEqual(self._after((_card("c", "verify-code", status="cancelled"), _said("pass"))), 1)
+        self.assertEqual(self._after((_card("d", "define"), _said("pass"))), 1)
+
+    def test_round_charge_never_run_cancelled_build_is_not_counted(self):
+        cancelled = _card("x", status="cancelled")
+        passed = {"b1": [{}], "c": _said("pass")}
+        self.assertEqual(_retries([_card("b1"), cancelled], {"b1": [{}]}), 0)
+        self.assertEqual(_retries([cancelled, _card("b1")], {"b1": [{}]}), 0)
+        # It neither spends the round nor hides the Verify result of the Build Card before it.
+        self.assertEqual(_retries([_card("b1"), cancelled, _card("c", "verify-code"), _card("b2")], passed), 0)
+        self.assertEqual(_retries([_card("b1"), _card("c", "verify-code"), cancelled, _card("b2")], passed), 0)
+        self.assertEqual(_retries([_card("b1"), cancelled], {"b1": [{}], "x": [CRASH]}), 1)  # it ran: counted
+
+    def test_round_charge_each_build_reads_only_the_build_before_it(self):
+        tasks = [_card("b1"), _card("c1", "verify-code"), _card("b2"), _card("c2", "verify-code"), _card("b3"),
+                 _card("b4")]
+        for first, second, expected in (("reject", "pass", 2), ("pass", "reject", 2), ("pass", "pass", 1),
+                                        ("reject", "reject", 3)):
+            with self.subTest(first=first, second=second):
+                self.assertEqual(_retries(tasks, {"c1": _said(first), "c2": _said(second)}), expected)
+
+    def test_round_charge_verify_of_another_unit_or_workstream_is_not_this_units(self):
+        others = [_card("c", "verify-code", unit="other"), _card("c", "verify-code", workstream="ws2"),
+                  _card("c", "verify-code", unit=None)]
+        for other in others:
+            with self.subTest(other=other):
+                self.assertEqual(self._after((other, _said("pass"))), 1)
+                own = _card("own", "verify-code")
+                self.assertEqual(self._after((own, _said("pass")), (other, _said("reject"))), 0)
+
+    def test_round_charge_implicit_unit_reads_its_own_verify_cards(self):
+        tasks = [_card("b1", unit=None), _card("c", "verify-code", unit=None), _card("b2", unit=None)]
+        for verdict, expected in (("pass", 0), ("reject", 1)):
+            self.assertEqual(_retries(tasks, {"c": _said(verdict)}, implicit_unit=True, unit=None), expected)
+
+    def test_round_charge_panel_needs_every_vendor_lane(self):
+        first = _card("a", "verify-code", stamp=_panel("openai"))
+        second = _card("g", "verify-code", stamp=_panel("google"))
+        again = _card("g2", "verify-code", stamp=_panel("google", "vp_2"))
+        self.assertEqual(self._after((first, _said("pass")), (second, _said("pass"))), 0)
+        self.assertEqual(self._after((first, _said("pass")), (second, _said("reject"))), 1)
+        self.assertEqual(self._after((second, _said("inconclusive")), (first, _said("pass"))), 1)
+        self.assertEqual(self._after((second, _said("inconclusive")), (first, _said("pass")), (again, _said("pass"))), 0)
+
+    def test_round_charge_only_a_required_specialist_rejection_counts(self):
+        code = (_card("c", "verify-code"), _said("pass"))
+        for role, verdict, expected in (("required", "reject", 1), ("advisory", "reject", 0), ("required", "pass", 0)):
+            with self.subTest(role=role, verdict=verdict):
+                stamp = specialist_stamp_line("security", role, None, "a" * 64) + "\n"
+                self.assertEqual(self._after(code, (_card("s", "verify-specialist", stamp=stamp), _said(verdict))),
+                                 expected)
+        required = _card("s", "verify-specialist", stamp=specialist_stamp_line("security", "required", None, "a" * 64))
+        self.assertEqual(self._after((required, _said("pass"))), 1)  # a specialist pass alone is no Verify pass
+
+
+if __name__ == "__main__":
+    unittest.main()

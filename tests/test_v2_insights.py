@@ -132,7 +132,7 @@ class TestCardFacts(unittest.TestCase):
         by_kind: dict[str, list[Fact]] = {}
         for f in facts:
             by_kind.setdefault(f.kind, []).append(f)
-        self.assertEqual(sorted(by_kind["unit"]), [Fact("unit", 10_000, "ws-a", 3.0), Fact("unit", 50_000, "ws-b", 3.0)])
+        self.assertEqual(sorted(by_kind["unit"]), [Fact("unit", 10_000, "ws-a", 2.0), Fact("unit", 50_000, "ws-b", 3.0)])
         self.assertEqual(by_kind["escape"], [Fact("escape", 70_000, "ws-a", 1.0)])
         # Earliest *live* card: ws-a's archived Define card does not start it; ws-c has no live card.
         self.assertEqual(sorted(by_kind["started"]), [Fact("started", 10_000, "ws-a", 1.0),

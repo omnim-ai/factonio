@@ -775,6 +775,7 @@ class TestWatchdogUnitRetries(_SeededHome):
     @classmethod
     def seed_home(cls, home: Path, now_ts: float) -> None:
         _seed_unit_cards(home / "kanban.db", [
+            {"id": "t_u0", "unit": "auth", "runs": [{}], "created": now_ts - 9500},
             {"id": "t_u1", "unit": "auth", "runs": [{}, {}], "created": now_ts - 9000},
             {"id": "t_u2", "unit": "auth", "status": "blocked", "runs": [{}], "failures": 1, "result": "stuck",
              "created": now_ts - 8000},
