@@ -162,9 +162,9 @@ class ModuleResult:
 
 
 def default_workers() -> int:
-    """Bounded default worker count: one per reported CPU, capped at 4 (1 when unknown) so a local run leaves room
+    """Bounded default worker count: one per reported CPU, capped at 8 (1 when unknown) so a local run leaves room
     for concurrent Harness hooks; ``-j`` overrides it."""
-    return max(1, min(os.cpu_count() or 1, 4))
+    return max(1, min(os.cpu_count() or 1, 8))
 
 
 def parse_ran_count(output: str) -> int:
