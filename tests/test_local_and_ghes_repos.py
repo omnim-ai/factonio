@@ -992,12 +992,15 @@ class TestForgeRouting(unittest.TestCase):
         unreadable = "invalid character '<' looking for beginning of value\n"
         post = "POST https://gitlab.com/api/v4/projects/grp/sub/app/merge_requests: "
         gh = "pull request create failed: "
+        no_access = "GraphQL: Could not resolve to a Repository with the name 'acme/app'. (repository)\n"
         cases = {
             "github": [
                 ("feat/x", 1, gh + unreadable, True), ("feat/x", 1, gh + "HTTP 502: Bad Gateway (https://api.github.com/graphql)", True),
                 ("feat/x", 1, gh + "GraphQL: A pull request already exists for acme:feat/x. (createPullRequest)", True),
                 ("fix/connection-timeout", 1, gh + "GraphQL: No commits between main and fix/connection-timeout (createPullRequest)", False),
                 ("connection-timeout", 1, gh + "GraphQL: No commits between main and connection-timeout (createPullRequest)", False),
+                ("feat/x", 1, no_access, False), ("feat/x", 1, gh + no_access, True),  # before and after the create request
+                ("feat/x", 1, gh + "GraphQL: no access (createPullRequest.pullRequest.url)", True),
                 ("feat/x", 4, "To get started with GitHub CLI, please run:  gh auth login\n", False),
             ],
             "gitlab": [
@@ -1034,12 +1037,14 @@ class TestForgeRouting(unittest.TestCase):
                     self.assertEqual(_git(remote, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}").strip(),
                                      sha if stays else "")
                     self.assertIs("could not be confirmed" in pub["error"], stays)
+                    self.assertIs("could not create a Change" in pub["error"], not stays)
                     self.assertEqual(_trail_rows("publish_change")[0]["evidence"]["rollback"], pub["rollback"])
 
     def test_creation_refused_reads_only_the_forge_answer(self):
         from factonio.repos.publish_rules import creation_refused
 
         create = "pull request create failed: GraphQL: "
+        lookup, existing = "GraphQL: ", "error checking for existing pull request: GraphQL: "  # before the create request
         wrapped = "   ERROR  \n\n  POST https://gitlab.com/api/v4/projects/grp%2Fnested-     \n  level%2Fapp/merge_requests: "
         for want, output in (
             (True, "HTTP 422: Validation Failed (https://api.github.com/repos/acme/app/pulls)"), (False, "HTTP 408: slow"),
@@ -1052,6 +1057,13 @@ class TestForgeRouting(unittest.TestCase):
             (True, create + "No commits between main and fix/time-out, Head ref must be a branch (createPullRequest)"),
             (False, create + "Something went wrong while executing your query (createPullRequest)"),
             (False, create + "timeout (createPullRequest)"), (False, create + "Could not resolve (repository)"),
+            (True, lookup + "Could not resolve to a Repository with the name 'acme/app'. (repository)"),
+            (True, lookup + "Resource protected by organization SAML enforcement. (repository)"),
+            (True, lookup + "no access (repository.defaultBranchRef)"), (True, existing + "no access (repository.pullRequests)"),
+            (False, create + "no access (repository.pullRequests)"), (False, "pull request update failed: GraphQL: x (repository)"),
+            (False, lookup + "Something went wrong (repository)"), (False, lookup + "no access (node)"),
+            (False, lookup + "a pull request already exists (repository)"), (False, "HTTP 502 (https://api.github.com/graphql)"),
+            (False, lookup + "x (createPullRequest.pullRequest.url), y (repository)"),
             (False, create + "no access (createPullRequest.pullRequest.url)"),
             (False, create + "no access (createPullRequest.pullRequest.url), denied (createPullRequest)"),
             (False, create + "duplicate of https://github.com/acme/app/pull/5 (createPullRequest)"),

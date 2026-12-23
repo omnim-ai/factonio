@@ -103,7 +103,11 @@ _FAILURE = r"^[^\w\n]*(?:[\w ]+: )*"
 # `glab` wraps its lines, inside the request URL too.
 _HTTP_STATUS_RE = re.compile(
     _FAILURE + r"(?:HTTP |[A-Z]+ https?://\S+(?:\s*\n\s*\S+){0,9}?:\s+)(\d{3})\b", re.MULTILINE)
-_GRAPHQL_ERROR_RE = re.compile(_FAILURE + r"GraphQL: (.*)$", re.MULTILINE)
+_GRAPHQL_ERROR_RE = re.compile(_FAILURE + r"GraphQL: .*$", re.MULTILINE)
+# Refused on the mutation itself, or on a lookup `gh` makes before it: once `gh` has sent the mutation, it reports every
+# error as "pull request create failed: ".
+_NOT_CREATED_RE = re.compile(
+    r"\(createPullRequest\)$|^(?:error checking for existing pull request: )?GraphQL: .*\(repository(?:\.[\w.]+)?\)$")
 _NOT_STARTED_RE = re.compile(_FAILURE + r"\[Errno (?:2|13)\] ", re.MULTILINE)  # `run_command`: no such command, or not executable
 _COMPARED_RE = re.compile(r"\bbetween \S+ and \S+")  # "No commits between <base> and <head>"
 _AMBIGUOUS_RE = re.compile(
@@ -114,9 +118,10 @@ _AMBIGUOUS_RE = re.compile(
 
 def creation_refused(returncode: int, output: str, names: Iterable[str]) -> bool:
     """Whether a failed create command proves that no Change can exist: the forge answered with an HTTP 4xx (but 408) or
-    a GraphQL error on ``createPullRequest`` itself, or the command never started. Everything else is uncertain: a
-    signal, a lost or unreadable answer, any sign of an existing Change. ``names`` (Repository, base, branch) may be
-    echoed and decide nothing; only a name with a ``/`` is dropped, which no sign of uncertainty contains."""
+    a GraphQL error on ``createPullRequest`` itself or on a lookup before it, or the command never started. Everything
+    else is uncertain: a signal, a lost or unreadable answer, any sign of an existing Change. ``names`` (Repository,
+    base, branch) may be echoed and decide nothing; only a name with a ``/`` is dropped, which no sign of uncertainty
+    contains."""
     if returncode < 0:
         return False
     for name in names:
@@ -126,7 +131,7 @@ def creation_refused(returncode: int, output: str, names: Iterable[str]) -> bool
         return False
     statuses, errors = _HTTP_STATUS_RE.findall(output), [e.rstrip() for e in _GRAPHQL_ERROR_RE.findall(output)]
     if any(s[0] != "4" or s == "408" for s in statuses) \
-            or any(not e.endswith("(createPullRequest)") or _AMBIGUOUS_RE.search(_COMPARED_RE.sub("", e)) for e in errors):
+            or any(not _NOT_CREATED_RE.search(e) or _AMBIGUOUS_RE.search(_COMPARED_RE.sub("", e)) for e in errors):
         return False
     return bool(statuses or errors or _NOT_STARTED_RE.search(output))
 
