@@ -277,6 +277,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-unit-open:focus-visible { outline: none; }
 .fc2-unit-open:focus-visible::after { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-unit-row--link .fc2-parent-ref { position: relative; z-index: 1; }
+/* The raw dark accent reads below 4.5:1 on the selected row, so dark mixes it toward the text colour there. */
+.fc2-unit-row[data-current="true"] .fc2-parent-ref { color: light-dark(var(--fc2-accent-text), color-mix(in srgb, var(--fc2-accent-text) 60%, var(--fc2-fg-0))); }
 .fc2-unit-ref { color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-deps { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
 .fc2-deps th { padding: 4px 8px; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-2); text-align: left; white-space: nowrap; }
