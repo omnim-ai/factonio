@@ -43,7 +43,8 @@ from .panel_parts.stamps import (
     mechanical_checks_row_matches as _mechanical_checks_row_matches, MODE_HEADING_HINT as _MODE_HEADING_HINT,
     MODE_HEADINGS as _MODE_HEADINGS,
     MODE_LINE_RE as _MODE_LINE_RE, PANEL_MODEL_RE as _PANEL_MODEL_RE, parse_json_list as parse_json_list,
-    parse_panel_tag, phase_passed as _phase_passed, REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE,
+    parse_panel_tag, parse_specialist_stamp as _parse_specialist_stamp, phase_passed as _phase_passed,
+    REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE,
     status_result as _status_result, UNIT_BARE_RE as _UNIT_BARE_RE, UNIT_STAMP_RE as _UNIT_STAMP_RE,
 )
 from .panel_parts.consensus import (
@@ -58,7 +59,6 @@ from .panel_parts.refs import (
     merged_keys as _merged_keys, parse_json_dict, parse_json_object_or_none as parse_json_object_or_none,
     positive_int as _positive_int, pr_ref_from_text, retry_entry as _retry_entry, run_spends_retry as run_spends_retry,
     task_budgeted_runs as task_budgeted_runs,
-    task_run_count as _run_count,
 )
 
 
@@ -94,6 +94,19 @@ def explicit_verify_verdict(runs: list[dict[str, Any]]) -> Optional[str]:
     if outcome in INCONCLUSIVE_VERDICTS:
         return "inconclusive"
     return None
+
+
+def newest_verdict_run(runs: Any) -> tuple[Optional[str], Optional[dict[str, Any]], list[dict[str, Any]]]:
+    """``(verdict, run, runs)`` of the newest run with an explicit ``metadata.verdict``, else of the newest whose
+    outcome alone carries one: the one precedence rule, for the findings ledger and the Retry counter."""
+    listed = [dict(r) for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+    for strip_outcome in (True, False):
+        for index in reversed(range(len(listed))):
+            run = listed[index]
+            verdict = explicit_verify_verdict([{**run, "outcome": None} if strip_outcome else run])
+            if verdict:
+                return verdict, run, listed
+    return None, None, listed
 
 
 def card_verdict(phase: str, status: str, runs: list[dict[str, Any]]) -> Optional[str]:
@@ -672,6 +685,34 @@ def expected_panel_lane_ids(
 # --- Unit, Retry and Workstream closure (pure projections; no new tables) --------------------------
 
 
+def _ended_after(run: Mapping[str, Any], cutoff: Any) -> bool:
+    ended = run.get("ended_at")
+    return isinstance(ended, (int, float)) and isinstance(cutoff, (int, float)) and ended > cutoff
+
+
+def _round_passed(checks: list[Mapping[str, Any]], runs: Mapping[Any, Any], cutoff: Any) -> bool:
+    """Did the Verify Cards that followed a Build Card pass it, so the next Build Card (created at ``cutoff``) is free?
+
+    Any recorded rejection (a required specialist's too) says no, whatever passed later. Otherwise the newest
+    uncancelled Card of every lane (phase, plus vendor in a panel) must have recorded an explicit pass, and there must
+    be one. Runs decide, never whether the Card is open: reopening it changes no charge. A run that ended after
+    ``cutoff`` never counts as a pass: it cannot refund the charge.
+    """
+    lanes: dict[tuple[str, Optional[str]], bool] = {}
+    for card in checks:
+        phase = classify_phase_from_card(card)
+        if phase == SPECIALIST_PHASE and (_parse_specialist_stamp(card.get("body")) or {}).get("role") != "required":
+            continue
+        _, _, listed = newest_verdict_run(runs.get(card["id"]))
+        if any(verdict_bucket(explicit_verify_verdict([run])) == "reject" for run in listed):
+            return False
+        if phase in VERIFY_PHASES and _card_status(card) != "cancelled":
+            panel = parse_panel_tag(card.get("body"))
+            verdict, _, _ = newest_verdict_run([run for run in listed if not _ended_after(run, cutoff)])
+            lanes[phase, panel["vendor"] if panel else None] = verdict_bucket(verdict) == "pass"
+    return bool(lanes) and all(lanes.values())
+
+
 def summarize_unit_retries(
     tasks: Any,
     runs_by_task: Any,
@@ -679,32 +720,44 @@ def summarize_unit_retries(
     max_retries: Optional[int] = None,
     implicit_unit: bool = False,
 ) -> dict[str, Any]:
-    """Unified `Retry` accounting: ``task_runs`` attempts plus repeat Build cards on one ``(workstream, unit)``.
+    """`Retry` accounting per ``(workstream, unit)``: Build Cards are counted, never their runs.
 
-    Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one
-    Unit per ``(workstream, unit)``; ``executions`` sums each card's `task_budgeted_runs` (proven provider and operator
-    interruptions spend nothing; ``run_count`` stays raw) and ``retries = max(0, executions - 1)``, budgeted against a
-    positive-int ``max_retries`` (else ``None``). ``by_unit`` is keyed by slug when every Unit shares one
-    workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own ``max(0, runs - 1)``.
+    Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one Unit per
+    ``(workstream, unit)``. The first is free; each later one is charged once unless the Unit's Verify Cards between
+    the Build Card before it and itself passed (`_round_passed`), so a caller supplying Build Cards alone shows no
+    pass. A later pass never refunds a charge. ``executions = retries + 1``, budgeted against a positive-int
+    ``max_retries`` (else ``None``); ``run_count`` stays raw. ``by_unit`` is keyed by slug when every Unit shares one
+    workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own charge: 1 for a charged Build Card, else 0.
     Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order. ``implicit_unit``
-    also groups unstamped Build cards into their workstream's implicit Unit (``unit: None``); stamped Units are
+    also groups unstamped cards into their workstream's implicit Unit (``unit: None``); stamped Units are
     unchanged either way.
     """
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     limit = _positive_int(max_retries)
-    groups: dict[tuple[str, Optional[str]], list[Any]] = {}
+    groups: dict[tuple[str, Optional[str]], list[list[Mapping[str, Any]]]] = {}  # per round: [Build, *Verify Cards]
     by_card: dict[str, int] = {}
     for task in _counted_cards(tasks, runs):
-        by_card[str(task["id"])] = max(0, _run_count(runs, task["id"]) - 1)
-        if classify_phase_from_card(task) != "build":
+        by_card[str(task["id"])] = 0
+        phase = classify_phase_from_card(task)
+        if phase not in ("build", SPECIALIST_PHASE, *VERIFY_PHASES):
             continue
         unit = _card_unit(task)
-        if unit is not None or implicit_unit is True:
-            groups.setdefault((str(task.get("workstream") or ""), unit), []).append(task["id"])
+        if unit is None and implicit_unit is not True:
+            continue
+        key = (str(task.get("workstream") or ""), unit)
+        if phase == "build":
+            groups.setdefault(key, []).append([task])
+        elif key in groups:
+            groups[key][-1].append(task)
+    for rounds in groups.values():
+        for (_, *checks), (build, *_) in zip(rounds, rounds[1:], strict=False):
+            by_card[str(build["id"])] = int(not _round_passed(checks, runs, build.get("created_at")))
     single_workstream = len({workstream for workstream, _ in groups}) <= 1
     by_unit: dict[Any, dict[str, Any]] = {
-        (unit if single_workstream else (workstream, unit)): _retry_entry(workstream, unit, ids, runs, limit)
-        for (workstream, unit), ids in groups.items()
+        (unit if single_workstream else (workstream, unit)): _retry_entry(
+            workstream, unit, [rnd[0]["id"] for rnd in rounds], runs, limit,
+            sum(by_card[str(rnd[0]["id"])] for rnd in rounds))
+        for (workstream, unit), rounds in groups.items()
     }
     entries = list(by_unit.values())
     return {

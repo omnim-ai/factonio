@@ -108,11 +108,11 @@ class TestRetrySummary(unittest.TestCase):
         self.assertEqual((card["active_seconds"], card["anchor_epoch_ms"]), (0, int((T0 + 600) * 1000)))
         self.assertEqual(unit["live_anchors_ms"], [int((T0 + 600) * 1000)])
 
-    def test_a_budgeted_restart_spends_a_retry_and_leaves_a_rerun_in_one_round(self):
+    def test_a_restart_spends_no_retry_and_leaves_a_rerun_in_one_round(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
         runs = {"t_b1": [_run(T0 + 5, T0 + 50, "crashed", error="worker died"), _run(T0 + 60, T0 + 90)]}
         summary = _unit(cards, runs)["retry_summary"]
-        self.assertEqual((summary["used"], summary["reruns"], len(summary["rounds"])), (1, 1, 1))
+        self.assertEqual((summary["used"], summary["reruns"], len(summary["rounds"])), (0, 1, 1))
 
     def test_retries_count_rounds_oldest_first_against_the_configured_limit_never_max_rounds(self):
         unit = _unit(_two_rounds())
@@ -521,7 +521,7 @@ class TestStoreBackedRoutes(unittest.TestCase):
                 [row] = [w for w in listing["workstreams"] if w["workstream"] == "ws-r"]
                 [unit] = detail["units"]
                 self.assertEqual(row["units"][0]["retry_summary"], unit["retry_summary"])
-                self.assertEqual((unit["retry_summary"]["used"], unit["retry_summary"]["reruns"]), (1, 2))
+                self.assertEqual((unit["retry_summary"]["used"], unit["retry_summary"]["reruns"]), (0, 2))
                 mech = unit["rounds"][0]["mechanical"]
                 self.assertEqual((mech["state"], [r["state"] for r in mech["earlier_runs"]]), ("pass", ["fail"]))
                 self.assertEqual(unit["rounds"][0]["cards"][0]["earlier_runs"][0]["label"], "Crashed")

@@ -1360,7 +1360,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "store_health_wal", "store_health_files",
               "glossary_canonical_writers",
-              "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
+              "glossary_read_compat", "round_charge", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports",
               "mutation_hardening_arch_rules", "mutation_hardening_land_gate", "mutation_hardening_cold_read"),
     **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_approval_coexistence", "harness_approval_provenance","harness_gates_and_baselines",
