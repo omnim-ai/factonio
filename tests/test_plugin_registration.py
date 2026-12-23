@@ -1202,6 +1202,11 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "the owning domain suite", "shared fixtures", "each rule tested once at its lowest layer", "pure core",
             "only a `spec.md`/`repro/` destination binds",
         ), "build 2b")
+        cost = hygiene.split("- **Test cost:**", 1)[1].split("\n", 1)[0]
+        self._assert_all_in(cost, ("a wrong behavior you can name", "temporary probes don't ship",
+                                   "only for cases a cheaper check cannot show"), "build 2b test cost")
+        self._assert_all_in(define.split("- **Verification Rung:**", 1)[1].split("\n", 1)[0], (
+            "name the wrong behavior it catches", "only where a cheaper check cannot show it"), "define 1d")
         long_form = self._read("skills/build/references/workflow-reference.md").split(
             "\n## Code and comment hygiene (long form)", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(long_form, (
