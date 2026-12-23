@@ -3,6 +3,7 @@
 import type { ReactNode } from 'react'
 import { useCardClock } from '../../api/clock'
 import { Badge } from '../../components/Badge'
+import { EarlierRuns } from '../../components/RunHistory'
 import { fmtDur, plural } from '../../pure/formatters'
 import type { CardV2, RoundV2 } from '../../types/api.generated'
 
@@ -41,6 +42,9 @@ export function CardRow({ card }: { card: CardV2 }) {
   </li>
 }
 
+/** A Card's earlier runs, just before its current result. */
+export const PastRow = ({ card }: { card: CardV2 | undefined }) => ((card?.earlier_runs ?? []).length === 0 ? null : <li className="fc2-past-row"><EarlierRuns card={card} /></li>)
+
 function RoundHead({ round }: { round: RoundV2 }) {
   return <div className="fc2-round-head">
     <span key="n" className="fc2-round-name">{`Round ${round.index}`}</span>
@@ -56,7 +60,7 @@ export interface Entry { readonly after: number | null; readonly node: ReactNode
 export function RoundList({ rounds, keep = () => true, entry = null }: { rounds: readonly RoundV2[]; keep?: (card: CardV2) => boolean; entry?: Entry | null }) {
   const items: ReactNode[] = rounds.map(r => <li key={String(r.index)} className="fc2-round" data-round={String(r.index)}>
     <RoundHead key="h" round={r} />
-    <ul key="c" className="fc2-cards">{r.cards.filter(keep).map(c => <CardRow key={c.id} card={c} />)}</ul>
+    <ul key="c" className="fc2-cards">{r.cards.filter(keep).map(c => [<PastRow key={`${c.id}/past`} card={c} />, <CardRow key={c.id} card={c} />])}</ul>
   </li>)
   if (entry !== null) {
     const at = rounds.findIndex(r => r.index === entry.after)

@@ -4,17 +4,17 @@
 import { taxonomyLabel } from '../../api/v2'
 import type { Tone } from '../../components/Badge'
 import { RunningGlyph, ToneGlyph } from '../../components/Cell'
-import type { ReactNode } from 'react'
+import { CrashStop, RunCountsLine } from '../../components/RunHistory'
 import { groupBy } from '../../pure/formatters'
 import type { CardV2, TaxonomyResponse, UnitDetailV2 } from '../../types/api.generated'
 import { CardTime, liveAnchor } from '../workstreams/Rounds'
 
 export type Tax = TaxonomyResponse | null
 
-/** One lane as the rail shows it: served card fields and its served current-attempt timer. */
+/** One lane as the rail shows it: served card fields, its served current-attempt timer, run counts and crash stop. */
 export interface LaneView {
   id: string; phase: string | null; status: string; verdict: string | null; model: string
-  active: number | null; anchor: number | null
+  active: number | null; anchor: number | null; counts: CardV2['run_counts'] | undefined; stop: CardV2['crash_stop'] | undefined
 }
 
 export const isBuild = (c: CardV2) => c.phase === 'build'
@@ -41,6 +41,7 @@ export function laneWord(l: Pick<LaneView, 'status' | 'verdict'>, taxonomy: Tax,
 
 export const cardLane = (c: CardV2): LaneView => ({
   id: c.id, phase: c.phase, status: c.status, verdict: c.verdict, model: c.model_short ?? c.vendor ?? c.title, active: c.active_seconds, anchor: c.anchor_epoch_ms,
+  counts: c.run_counts, stop: c.crash_stop,
 })
 
 /** AI Verification's lanes: the served panel's lanes (each timed by its served card, never a manufactured lane), else
@@ -50,7 +51,7 @@ export function aiLanes(unit: UnitDetailV2): LaneView[] {
   const cards = new Map(unit.rounds.flatMap(r => r.cards).map(c => [c.id, c]))
   return unit.panel.lanes.map(l => {
     const c = cards.get(l.card_id)
-    return { id: l.card_id, phase: l.phase, status: l.status, verdict: l.verdict, model: l.model_short ?? l.vendor ?? l.card_id, active: c?.active_seconds ?? null, anchor: c?.anchor_epoch_ms ?? null }
+    return { id: l.card_id, phase: l.phase, status: l.status, verdict: l.verdict, model: l.model_short ?? l.vendor ?? l.card_id, active: c?.active_seconds ?? null, anchor: c?.anchor_epoch_ms ?? null, counts: c?.run_counts, stop: c?.crash_stop }
   })
 }
 
@@ -85,19 +86,18 @@ interface LaneRowProps {
   lane: LaneView; taxonomy: Tax; check: boolean
   /** A Define / Design card names its model; else the row is named `name`, or its served phase. */
   model?: boolean; name?: string | undefined
-  /** The quiet line folded under the row (its earlier runs in this round). */
-  sub?: ReactNode
 }
 
-/** One lane: glyph, its name, word and timer, then any folded line under it. */
-export function LaneRow({ lane, taxonomy, check, model = false, name, sub = null }: LaneRowProps) {
+/** One lane: glyph, its name, word and timer, then its counts line and, when the dispatcher stopped it, why. */
+export function LaneRow({ lane, taxonomy, check, model = false, name }: LaneRowProps) {
   const tone = lane.verdict ? verdictTone(taxonomy, lane.verdict) : lane.status === 'running' ? 'info' : undefined
   return <li className="fc2-ln" data-id={lane.id} data-status={lane.status}>
     <LaneGlyph key="g" lane={lane} taxonomy={taxonomy} check={check} />
     {model ? <code key="m" className="fc2-mono fc2-ln-model">{lane.model}</code> : <span key="m" className="fc2-ln-name">{name ?? phaseName(taxonomy, lane.phase ?? '')}</span>}
     <span key="w" className="fc2-ln-word" data-tone={tone}>{laneWord(lane, taxonomy, check)}</span>
     <LaneTime key="t" lane={lane} />
-    {sub}
+    <RunCountsLine key="c" counts={lane.counts} verification={check} />
+    <CrashStop key="s" stop={lane.stop} work={phaseName(taxonomy, lane.phase ?? '')} />
   </li>
 }
 

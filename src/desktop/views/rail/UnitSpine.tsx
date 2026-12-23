@@ -104,6 +104,10 @@ function hasEvidence(unit: UnitDetailV2, code: StageCode): boolean {
   return unit.merge_gate !== null
 }
 
+/** A stage's status word; a Build the dispatcher stopped after crashes is `Blocked` (nothing rejected it). */
+const stageWord = (unit: UnitDetailV2, s: StageV2) =>
+  (s.stage === 'build' && s.status === 'fail' && newestCards(unit).some(c => isBuild(c) && c.crash_stop != null) ? 'Blocked' : stateWord(s.status))
+
 interface StateView { glyph: ReactNode; word: string; tone: string | undefined }
 
 /** The Merge Gate's word: the served `merge_state` label (`Held`, `Ready to merge`, …). A backend without it: none for
@@ -128,7 +132,7 @@ function stateView(unit: UnitDetailV2, s: StageV2, taxonomy: Tax, ci: CiView | n
     const word = say(waiting ? 'Waiting' : 'Not started')
     return { glyph: <span className="fc2-spine-step" data-tone="muted" data-state="pending"><Glyph kind={waiting ? 'half' : 'ring'} label={name(word)} /></span>, word, tone: waiting ? 'hold' : 'idle' }
   }
-  const word = say(stateWord(s.status))
+  const word = say(stageWord(unit, s))
   return { glyph: <StateGlyph state={s.status} label={name(word)} />, word, tone: s.status }
 }
 
@@ -139,7 +143,7 @@ function GateCells({ unit, ci }: { unit: UnitDetailV2; ci: CiView | null }) {
 }
 
 /** AI Verification's current rows: a panel's line and lanes (`all`, else the undecided ones), else each check's
- * current run with its reruns folded; with nothing in this round, what a Build retry is waiting to fix. */
+ * current run with its counts line; with nothing in this round, what a Build retry is waiting to fix. */
 function AiRows({ unit, taxonomy, all }: { unit: UnitDetailV2; taxonomy: Tax; all: boolean }) {
   if (hasPanel(unit)) return <Panel unit={unit} taxonomy={taxonomy} all={all} />
   return aiLanes(unit).length > 0 ? <CheckRows unit={unit} taxonomy={taxonomy} /> : <WaitingLine unit={unit} taxonomy={taxonomy} />

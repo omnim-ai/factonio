@@ -26,7 +26,7 @@ __all__ = [
     "QueueParentV2", "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2", "CiFreshnessV2",
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
-    "CountersignV2", "EarlierRunV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
+    "CountersignV2", "EarlierRunV2", "RunCountsV2", "CrashStopV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
     "SpecialistRoundV2", "SpecialistHistoryV2", "SpecialistReviewV2", "RetryV2", "UnitDetailV2", "ArenaV2",
     "PauseRunningV2", "PauseForgeOperationV2", "WorkstreamPauseV2", "WorkstreamDetailResponse", "PauseResponse",
     "ResumeInvalidatedV2", "ResumeStartedV2", "ResumeResponse", "AttentionPreviewV2",
@@ -487,7 +487,7 @@ _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_ga
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 if TYPE_CHECKING:
-    from dashboard.schemas_history import (CardV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2,
+    from dashboard.schemas_history import (CardV2, CrashStopV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2,
                                            RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:

@@ -26,10 +26,7 @@ from typing import Any, Hashable, NamedTuple, Optional, Sequence
 
 from .. import metrics, summaries, trail
 from ..config import config
-from ..foundation.store_kanban import (
-    read_snapshot,
-    resolve_kanban_db_path,
-)
+from ..foundation.store_kanban import read_snapshot, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
 from ..metrics.workstream_summary import (
@@ -51,7 +48,7 @@ from . import actions as actions, ci_freshness, dependencies, framing, intervent
 from . import unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
-from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, start_whys as _start_whys
+from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, load_stop_events, start_whys as _start_whys
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -735,6 +732,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                                   gate_targets=gates, summary_keys=keys, status_shares=shares, closure_inputs=snapshots)
     whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
+    stops = load_stop_events(kconn, cards)
+    cards = [unit_history.without_answered_block(c, stops.get(str(c.get("id")), ())) for c in cards]
     by_ws: dict[Any, list[dict[str, Any]]] = {}
     for card in cards:
         by_ws.setdefault(card.get("workstream"), []).append(card)
@@ -752,7 +751,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stop_events=stops, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})

@@ -5,7 +5,9 @@ workstream's ``start_workstream`` reason and the Retry-limit inputs (`load_retry
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -21,18 +23,24 @@ from ..verification.retry_assessment import RETRY_LIMIT_DECISION
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
-_RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha")
+_RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha", "block_kind")
+# What `unit_history.crash_stop` reads: crashes, the breaker's give-up, and whatever replaces or clears it.
+STOP_EVENTS = ("crashed", "timed_out", "protocol_violation", "gave_up", "blocked", "block_loop_detected", "unblocked",
+               "completed")
 
 
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
-    """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded and only the
-    budget evidence `run_spends_retry` reads: the error of a crashed or reclaimed run, a crashed run's metadata) and
+    """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded, the kind of
+    the block that ended it and only the budget evidence `run_spends_retry` reads: the error of a crashed or reclaimed run, a crashed run's metadata) and
     its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
     error = "CASE WHEN r.outcome IN ('crashed', 'reclaimed') THEN r.error END" \
         if "error" in table_columns(conn, "task_runs") else "NULL"
+    block = "CASE WHEN r.outcome = 'blocked' THEN (SELECT CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, " \
+            "'$.kind') END FROM task_events e WHERE e.run_id = r.id AND e.task_id = t.id AND e.kind IN ('blocked', " \
+            "'block_loop_detected') ORDER BY e.id DESC LIMIT 1) END" if has_table(conn, "task_events") else "NULL"
     rows = chunked_in_query(conn, f"SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, {error}, CASE WHEN "
                             "r.outcome = 'crashed' THEN r.metadata END, CASE WHEN json_valid(r.metadata) THEN "
-                            "json_extract(r.metadata, '$.head_sha') END FROM tasks t LEFT JOIN task_runs r ON "
+                            f"json_extract(r.metadata, '$.head_sha') END, {block} FROM tasks t LEFT JOIN task_runs r ON "
                             f"r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
                             "ORDER BY t.rowid, r.id", list(names))
     runs: dict[str, list[dict[str, Any]]] = {}
@@ -41,8 +49,24 @@ def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str,
         seq[str(row[0])] = int(row[1])
         if row[2] is not None:
             head = row[8].lower() if isinstance(row[8], str) and FULL_SHA_RE.fullmatch(row[8].lower()) else None
-            runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, (*row[3:8], head), strict=True)))
+            runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, (*row[3:8], head, row[9]), strict=True)))
     return runs, seq
+
+
+def load_stop_events(conn: sqlite3.Connection, cards: Sequence[Mapping[str, Any]]
+                     ) -> dict[str, list[tuple[str, dict[str, Any]]]]:
+    """``{card id: [(kind, payload), ...]}``: the `STOP_EVENTS` of every ``blocked`` card in ``cards``, oldest first."""
+    ids = sorted({str(c.get("id")) for c in cards if c.get("status") == "blocked"})
+    if not ids or not has_table(conn, "task_events"):
+        return {}
+    kinds = ", ".join(f"'{kind}'" for kind in STOP_EVENTS)
+    out: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for task_id, kind, raw in chunked_in_query(
+            conn, "SELECT task_id, kind, CASE WHEN json_valid(payload) THEN payload END FROM task_events WHERE task_id "
+                  f"IN ({{placeholders}}) AND kind IN ({kinds}) ORDER BY id", ids):
+        payload = json.loads(raw) if raw else None
+        out.setdefault(str(task_id), []).append((str(kind), payload if isinstance(payload, dict) else {}))
+    return out
 
 
 def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict[str, str]:

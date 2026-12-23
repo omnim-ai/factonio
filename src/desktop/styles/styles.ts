@@ -1024,7 +1024,18 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-body .fc2-ln-word { justify-self: end; text-align: right; font-variant-numeric: tabular-nums; }
 .fc2-u-body .fc2-ln-word[data-span="end"] { grid-column: 3 / -1; }
 .fc2-ln-sub { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0 5px; margin-top: -3px; padding-bottom: 3px; min-width: 0; color: var(--fc2-fg-1); line-height: 16px; }
-.fc2-ln-sub > b { color: var(--fc2-fg-0); font-weight: 600; }
+/* The counts line: 16 px of an inner box whose sentence wraps to a second line when it does not fit; the compact form
+   sits 32 px above that box's end, so it is in view exactly then (and above the clip when the sentence fits). */
+.fc2-rc { grid-column: 2 / -1; display: block; min-width: 0; height: 16px; margin: -2px 0 3px; overflow: hidden; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; font-variant-numeric: tabular-nums; }
+.fc2-rc-in { position: relative; display: flex; flex-wrap: wrap; }
+.fc2-rc-in::before { content: ""; flex: 0 0 1px; height: 16px; }
+.fc2-rc-in::after { content: attr(data-short); content: attr(data-short) / ""; position: absolute; top: calc(100% - 32px); left: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fc2-rc-full { flex: none; margin-left: -1px; white-space: nowrap; }
+.fc2-stop { min-width: 0; color: var(--fc2-fg-1); line-height: 16px; overflow-wrap: anywhere; text-wrap: pretty; }
+.fc2-ln > .fc2-stop { grid-column: 2 / -1; padding-bottom: 3px; }
+.fc2-pasts { display: flex; flex-direction: column; flex: 1 1 100%; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.fc2-past { display: grid; grid-template-columns: 11px minmax(0, 1fr) max-content; gap: 0 8px; align-items: center; min-height: 20px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; overflow-wrap: anywhere; }
+.fc2-past-row { padding: 2px 8px; border-left: 2px solid var(--fc2-line); }
 .fc2-was { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 :is(.fc2-was, .fc2-hc) .fc2-g { width: 9px; height: 9px; }
 .fc2-ln-grp { grid-column: 1 / -1; padding-top: 1px; color: var(--fc2-fg-1); font-weight: 500; line-height: 17px; }

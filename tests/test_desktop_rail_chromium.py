@@ -296,5 +296,33 @@ class TestLiveFramingRowInChromium(unittest.TestCase):
                 self.assertEqual(r["opened"], {"expanded": "true", "models": ["gpt-6.1", "claude-opus-5-5"]})
 
 
+# `?scene=retry-3`'s running Build row with the longest approved counts line: whether its sentence is in view (else the
+# compact form is, one box height above it), the compact form's width, and the line's box beside its row's name.
+COUNTS_JS = r"""(() => {
+  const line = document.querySelector('.fc2-sp-stage[data-stage="build"] .fc2-rc'), inner = line.firstElementChild, full = inner.firstElementChild;
+  full.textContent = 'Restarted 4\u00d7 \u00b7 4 crashed \u00b7 3 waited for you';
+  inner.dataset.short = '4 restarts \u00b7 4 crashes \u00b7 3 waits';
+  const box = line.getBoundingClientRect(), f = full.getBoundingClientRect(), short = getComputedStyle(inner, '::after');
+  return { sentence: f.top === box.top && f.right <= box.right, compact: parseFloat(short.top) === 0,
+    fits: parseFloat(short.width) < box.width, height: box.height, aligned: box.left === line.parentElement.querySelector('.fc2-ln-name').getBoundingClientRect().left };
+})()"""
+
+
+class TestCountsLineInChromium(unittest.TestCase):
+    """The counts line is one 16 px line: its sentence where that fits, else the whole compact form."""
+
+    def test_quiet_run_history_the_sentence_shows_where_it_fits_and_compacts_at_260_px(self):
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            out = {}
+            for pane in (260, 320, 560):
+                page.goto(f"{base}/__harness/sidebar.html?scene=retry-3&pane={pane}")
+                out[pane] = page.evaluate(COUNTS_JS)
+            return out
+
+        for pane, r in _probe("real", run).items():
+            with self.subTest(pane=pane):
+                self.assertEqual(r, {"sentence": pane > 260, "compact": pane == 260, "fits": True, "height": 16, "aligned": True})
+
+
 if __name__ == "__main__":
     unittest.main()

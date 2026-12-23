@@ -1,5 +1,5 @@
-"""`/v2` Unit retry and rerun history (pure, zero I/O): each Card's ``superseded`` and ``earlier_runs``, each round's
-``mechanical`` receipt history and the Unit's ``retry_summary`` (`UnitSummaryV2` / `RoundV2` / `CardV2`).
+"""`/v2` Unit retry and rerun history (pure, zero I/O): each Card's ``superseded``, ``earlier_runs``, ``run_counts`` and
+``crash_stop``, each round's ``mechanical`` receipt history and the Unit's ``retry_summary`` (`UnitSummaryV2` / `RoundV2` / `CardV2`).
 
 Nothing is re-decided here. `build_unit` already planned the rounds (`evidence.round_plan`: windows, scopes, heads,
 governing checks) and attributed their receipts (`evidence.attribute`, the current round's being the one its status
@@ -16,7 +16,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.vocabulary import duration_or_none
-from ..metrics.workstream_summary import ts_seconds, verdict_tone
+from ..metrics.workstream_summary import norm_phase, ts_seconds, verdict_tone
 from ..metrics.workstream_summary.core import Panels
 from ..metrics.workstream_summary.evidence import RoundPlan, RoundReceipts, attribute
 from ..metrics.workstream_summary.holds import receipt_status
@@ -42,21 +42,61 @@ RUN_WORDS: dict[str, tuple[str, str]] = {
     "dependency_wait": ("Waiting", "muted"),
 }
 RUN_ENDED: tuple[str, str] = ("Ended", "muted")  # an unknown or unrecorded outcome
+CRASHED = frozenset({"crashed", "timed_out"})  # run outcomes (and breaker triggers) of a worker that died
+WAIT_KINDS = frozenset({"needs_input", "capability"})  # block kinds that wait for the owner
+_BLOCKS = frozenset({"blocked", "block_loop_detected"})
 _FORMAL = frozenset({"pass", "fail", "skipped"})
 # Round mark of one required reviewer state (any other state fails closed); unavailable evidence never reads as pass.
 _REVIEWER_MARKS = {"pass": None, "pending": "running", "reject": "fail", "crashed": "fail", "malformed": "fail",
                    "inconclusive": "warn", "stale": "warn", "missing": "warn", "not_started": "warn"}
 
 
-def earlier_runs(runs: Sequence[Run], status: Any) -> list[dict[str, Any]]:
+def prior_runs(runs: Sequence[Run], status: Any) -> list[Run]:
     """Every execution before a Card's current one, oldest first: all runs of a queued Card (`QUEUED`, its next run
     has not started), else all but its newest."""
-    prior = list(runs) if status in QUEUED else list(runs)[:-1]
+    return list(runs) if status in QUEUED else list(runs)[:-1]
+
+
+def earlier_runs(runs: Sequence[Run], status: Any) -> list[dict[str, Any]]:
+    """`prior_runs` as served `EarlierRunV2` rows."""
     out = []
-    for run in prior:
+    for run in prior_runs(runs, status):
         label, tone = RUN_WORDS.get(str(run.get("outcome")), RUN_ENDED)
         out.append({"label": label, "tone": tone, "active_seconds": run_seconds(run)})
     return out
+
+
+def run_counts(prior: Sequence[Run]) -> dict[str, int]:
+    """`RunCountsV2` of the executions before a row's current one: how many, how many of them crashed or timed out, and
+    how many ended waiting for the owner (`WAIT_KINDS` recorded by that very run's block; any other block is none)."""
+    return {"restarts": len(prior), "crashed": sum(1 for r in prior if r.get("outcome") in CRASHED),
+            "waits": sum(1 for r in prior if r.get("block_kind") in WAIT_KINDS)}
+
+
+def crash_stop(status: Any, events: Sequence[tuple[str, Mapping[str, Any]]]) -> Optional[dict[str, int]]:
+    """``{crashes}`` of a ``blocked`` Card whose standing block is the dispatcher's give-up after crashed runs, else
+    ``None``. ``events``: its `workstream_reads.STOP_EVENTS`, oldest first. ``crashes`` are the crashes recorded since
+    the last unblock or completion, at most what the give-up itself counted. A later block replaces the stop, except
+    one that only classified the give-up in place."""
+    crashes, stop = 0, None
+    for kind, payload in events:
+        if kind in ("unblocked", "completed"):
+            crashes, stop = 0, None
+        elif kind == "gave_up":
+            counted = payload.get("protocol_violations", payload.get("failures"))
+            stop = min(crashes, counted) if payload.get("trigger_outcome") in CRASHED and type(counted) is int else None
+        elif kind in _BLOCKS:
+            stop = stop if payload.get("classified_in_place") is True else None
+        else:
+            crashes += 1
+    return {"crashes": stop} if status == "blocked" and stop is not None and stop > 0 else None
+
+
+def without_answered_block(card: Mapping[str, Any], events: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, Any]:
+    """``card`` without the ``block_kind`` of an earlier, already answered block when the crash give-up is what blocks
+    it now (kanban keeps the old kind across an unblock): it is ``Blocked``, never still waiting for that reply."""
+    stale = bool(events) and events[-1][0] == "gave_up" and crash_stop(card.get("status"), events) is not None
+    return {**card, "block_kind": None} if stale else dict(card)
 
 
 def mechanical_run(receipt: Mapping[str, Any]) -> dict[str, Any]:
@@ -76,7 +116,8 @@ def round_mechanical(found: RoundReceipts) -> Optional[dict[str, Any]]:
     """A round's `MechanicalRoundV2`: its governing receipt and the distinct executions it replaced, oldest first."""
     if found.governing is None:
         return None
-    return {**mechanical_run(found.governing), "earlier_runs": [mechanical_run(r) for r in found.earlier]}
+    return {**mechanical_run(found.governing), "earlier_runs": [mechanical_run(r) for r in found.earlier],
+            "run_counts": {"restarts": len(found.earlier), "crashed": 0, "waits": 0}}
 
 
 # --- per-round marks and the retry summary ----------------------------------------------------------------------
@@ -253,9 +294,27 @@ def retry_used(plan: Sequence[RoundPlan], runs: Mapping[str, Sequence[Run]],
 
 
 class UnitHistory(NamedTuple):
-    cards: list[list[dict[str, Any]]]  # per round, per card (round order): ``{superseded, earlier_runs}``
+    cards: list[list[dict[str, Any]]]  # per round, per card (round order): `card_history`
     mechanical: list[Optional[dict[str, Any]]]  # per round: `round_mechanical`
     retry_summary: Optional[dict[str, Any]]
+
+
+def card_history(rnd: RoundPlan, facts: WorkstreamFacts) -> list[dict[str, Any]]:
+    """Per card of the round ``{superseded, earlier_runs, run_counts, crash_stop}``. A row is its current Card: the
+    executions of the Cards it replaced in this round count on it, and a replaced Card serves no counts of its own."""
+    ids = [str(c.get("id")) for c in rnd.cards]
+    replaced: dict[Any, list[Run]] = {}
+    for cid, card in zip(ids, rnd.cards, strict=True):
+        if cid in rnd.superseded:
+            replaced.setdefault(norm_phase(card), []).extend(facts.runs.get(cid, ()))
+    out = []
+    for cid, card in zip(ids, rnd.cards, strict=True):
+        runs, status, old = facts.runs.get(cid, ()), card.get("status"), cid in rnd.superseded
+        before = [] if card.get("panel_id") else replaced.get(norm_phase(card), [])
+        out.append({"superseded": old, "earlier_runs": earlier_runs(runs, status),
+                    "run_counts": None if old else run_counts([*before, *prior_runs(runs, status)]),
+                    "crash_stop": crash_stop(status, facts.stop_events.get(cid, ()))})
+    return out
 
 
 def _round_marks(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels, plan: Sequence[RoundPlan],
@@ -287,11 +346,9 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     ``max_retries`` (``None`` when unknown), never a round count."""
     plan = unit_plan(unit)
     found = unit.get("round_receipts") or attribute(plan, facts.evidence.receipts)
-    prior = [[earlier_runs(facts.runs.get(str(c.get("id")), ()), c.get("status")) for c in rnd.cards] for rnd in plan]
-    cards = [[{"superseded": str(c.get("id")) in rnd.superseded, "earlier_runs": before}
-              for c, before in zip(rnd.cards, row, strict=True)] for rnd, row in zip(plan, prior, strict=True)]
+    cards = [card_history(rnd, facts) for rnd in plan]
     mechanical = [round_mechanical(f) for f in found]
-    reruns = (sum(len(row[0]) for rnd, row in zip(plan, prior, strict=True) if rnd.build is not None)
+    reruns = (sum(len(row[0]["earlier_runs"]) for rnd, row in zip(plan, cards, strict=True) if rnd.build is not None)
               + sum(len(f.earlier) for f in found if f.governing is not None) + sum(len(r.superseded) for r in plan))
     used = retry_used(plan, facts.runs, facts.budgets)
     if used == 0 and reruns == 0:

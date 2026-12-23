@@ -33,6 +33,18 @@ class EarlierRunV2(_Wire):  # one earlier execution of a Card, oldest first: a s
     _text = field_validator("label")(staticmethod(_non_blank_text))
 
 
+class RunCountsV2(_Wire):  # the executions before a stage row's current one, in its round; the other two are among them
+    restarts: int = Field(ge=0); crashed: int = Field(ge=0); waits: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _within(self) -> "RunCountsV2":
+        return _ensure(self, self.crashed + self.waits <= self.restarts, "crashed and waits must not exceed restarts")
+
+
+class CrashStopV2(_Wire):  # the dispatcher blocked the Card after this many crashed runs; null once unblocked
+    crashes: int = Field(ge=1)
+
+
 class MechanicalRunV2(_Wire):  # one receipt: Harness hooks (never Formal or CI), Formal (null: not run), wall time (null: unknown)
     model_config = _FINITE_WIRE
     state: StageStatusV2; harness_passed: int = Field(ge=0); harness_total: int = Field(ge=0)
@@ -43,7 +55,9 @@ class MechanicalRunV2(_Wire):  # one receipt: Harness hooks (never Formal or CI)
         return _ensure(self, self.harness_passed <= self.harness_total, "harness_passed must not exceed harness_total")
 
 
-class MechanicalRoundV2(MechanicalRunV2): earlier_runs: list[MechanicalRunV2]  # replaced same-round receipts, oldest first
+class MechanicalRoundV2(MechanicalRunV2):
+    earlier_runs: list[MechanicalRunV2]  # replaced same-round receipts, oldest first
+    run_counts: Optional[RunCountsV2] = None  # absent from an older backend
 
 
 class CardV2(_Wire):
@@ -53,6 +67,7 @@ class CardV2(_Wire):
     id: str; phase: Optional[str]; title: str; status: str; verdict: Optional[str]; vendor: Optional[str]
     model_short: Optional[str]; active_seconds: Optional[int]; anchor_epoch_ms: Optional[int]; panel_id: Optional[str]
     superseded: bool = False; earlier_runs: list[EarlierRunV2] = Field(default_factory=list)  # replaced by a later non-Panel Card of the same built-in check in its round; oldest first, absent from an older backend
+    run_counts: Optional[RunCountsV2] = None; crash_stop: Optional[CrashStopV2] = None  # counts: null on a superseded Card
 
 
 class RoundV2(_Wire):
