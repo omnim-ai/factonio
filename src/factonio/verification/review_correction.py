@@ -14,6 +14,8 @@ from the ids that owe a status.
 - **Selection** (`parse_finding_selection`, ``- Selected findings:``): the findings an Orchestrator named as the reason
   for a Retry (`retry_assessment.select_findings` decides eligibility). They are listed with their evidence and owe no
   ``corrections`` entry of their own.
+- **Delivery** (`delivery_target`, `reports_target`, `names_other_change`): the one Change or local branch a Build's
+  handoff delivered, and whether a completion's structured fields agree with it; free text never counts.
 - **History** (`render_review_history`): one lane's fixed findings, earlier coverage limits and (Code Check only) the
   newest Build's correction claims, as inert JSON string literals after the Information Barrier, whose hidden names
   come from every source report at once (a restricted path in one entry hides its basename in all). Code Check gets
@@ -376,13 +378,22 @@ def lane_cards(evidence: Mapping[str, Any]) -> dict[str, str]:
             if (i := evidence_id(pair, keys)) is not None}
 
 
+def names_other_change(meta: Mapping[str, Any], target: ReviewTarget) -> bool:
+    """Does a recorded ``change_id`` (a Change number, its digits or a local branch name) differ from ``target``'s? A
+    malformed one always does; an absent or null one states nothing."""
+    said = meta.get("change_id")
+    number = target.pr_number
+    same = said == target.branch if number is None else said == str(number) or type(said) is int and said == number
+    return said is not None and not same
+
+
 def _contradicts(meta: Mapping[str, Any], names: set[str], target: ReviewTarget) -> bool:
     """Does a reviewer's completion ``meta`` name another Repository, Change, branch, base or head than ``target``?"""
     repos, numbers = change_refs(meta)
-    want = {"head_sha": target.head_sha, "change_id": str(target.pr_number or target.branch),
+    want = {"head_sha": target.head_sha,
             **({} if target.branch is None else {"branch": target.branch, "base_branch": target.base_branch})}
     said = {k: str(meta[k]) for k in want if meta.get(k) is not None}
-    return not repos <= names or not numbers <= {target.pr_number} - {None} \
+    return not repos <= names or not numbers <= {target.pr_number} - {None} or names_other_change(meta, target) \
         or any((v.lower() if k == "head_sha" else v) != want[k] for k, v in said.items())
 
 

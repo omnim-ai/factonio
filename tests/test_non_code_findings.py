@@ -8,6 +8,7 @@ eligibility cases are in `tests.finding_retry_cases`."""
 from __future__ import annotations
 
 import contextlib
+import json
 import sys
 import threading
 import unittest
@@ -518,17 +519,57 @@ class TestFindingRetryBinding(FindingRetryCase):
             self.assertIn("## Local-Only Delivery", body)
             self.assertNotIn("## Change Publication", body)
 
+    def test_finding_retry_binding_a_build_change_id_must_match_its_published_change(self):
+        for said, ok in ((None, True), (7, True), ("7", True), (8, False), ({}, False), ("PRIVATE seven", False)):
+            with self.subTest(change_id=said), self.factory():
+                build = self.build()
+                self.edit("UPDATE task_runs SET metadata = json_set(metadata, '$.change_id', json(?)) WHERE task_id = ?",
+                          json.dumps(said), build)
+                cards = self.verify(build)
+                self.reviewed(cards, code=[{**CODE, "severity": "non-blocking"}], behavior=[GAP])
+                fid, before = f"{cards['code']}#1", self.state()
+                out = self.retry(fid)
+                if ok:
+                    self.assert_built(out, fid)
+                else:
+                    self.assert_refused(out, f"{build}'s `change_id` is malformed or is not", before)
+                    self.assertNotIn("PRIVATE", out["error"])
+
+    def local_repo(self, home: Any) -> tuple[Any, str]:
+        """The registered checkout on ``main`` with one reviewed commit on ``feat/x``: ``(path, its head)``."""
+        repo = home / "dev" / "svc"
+        (repo / ".git").rmdir()
+        _git(repo, "init", "-q")
+        _write(repo, "a.py", "a = 1\n")
+        _commit_all(repo, "base")
+        _git(repo, "checkout", "-q", "-b", "feat/x")
+        _write(repo, "a.py", "a = 2\n")
+        head = _commit_all(repo, "work")
+        _git(repo, "checkout", "-q", "main")
+        return repo, head
+
+    def test_finding_retry_binding_a_build_change_id_must_match_its_local_branch(self):
+        for said, ok in ((None, True), ("feat/x", True), ("feat/other", False), ({}, False), ({"branch": "feat/x"}, False)):
+            with self.subTest(change_id=said), self.factory(publish_policy="ask") as home:
+                repo, head = self.local_repo(home)
+                spawned = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="B", body="b", unit="u1")
+                _complete(spawned["task_id"], {"repo": REPO, "branch": "feat/x", "base_branch": "main", "head_sha": head,
+                                               "change_id": said})
+                cards = self.verify(spawned["task_id"], branch="feat/x", base_branch="main", head_sha=head)
+                self.report(cards["code"], "pass", [{**CODE, "severity": "non-blocking"}], head_sha=head)
+                self.report(cards["behavior"], "inconclusive", [GAP], head_sha=head)
+                fid, before, refs = f"{cards['code']}#1", self.state(), _git(repo, "branch", "--list")
+                out = self.retry(fid)
+                if ok:
+                    self.assert_built(out, fid)
+                    self.assertEqual((out["branch_seeded"], _git(repo, "rev-parse", out["branch_name"])), (True, head))
+                else:
+                    self.assert_refused(out, "`change_id` is malformed or is not", before)
+                    self.assertEqual(_git(repo, "branch", "--list"), refs)
+
     def test_finding_retry_binding_local_work_continues_the_reviewed_branch(self):
         with self.factory(publish_policy="ask") as home:
-            repo = home / "dev" / "svc"
-            (repo / ".git").rmdir()
-            _git(repo, "init", "-q")
-            _write(repo, "a.py", "a = 1\n")
-            _commit_all(repo, "base")
-            _git(repo, "checkout", "-q", "-b", "feat/x")
-            _write(repo, "a.py", "a = 2\n")
-            head = _commit_all(repo, "work")
-            _git(repo, "checkout", "-q", "main")
+            repo, head = self.local_repo(home)
             spawned = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="B", body="b", unit="u1")
             _complete(spawned["task_id"], {"branch": "feat/x", "base_branch": "main", "head_sha": head})
             cards = self.verify(spawned["task_id"], branch="feat/x", base_branch="main", head_sha=head)
@@ -591,6 +632,24 @@ class TestFindingRetryLimits(FindingRetryCase):
                                  (False, "assessment", 1), out)
             self.assertEqual((self.state()[1:]), (before[1], 1))
             self.assertEqual(self.state()[0] - before[0], {out["retry_limit"]["assessment_task_id"]})
+
+    def test_finding_retry_limits_a_repeated_blocker_still_waits_for_its_assessment(self):
+        with self.factory():
+            first = self.verify(self.build())
+            self.reviewed(first, code=[CODE])
+            fid, head = f"{first['code']}#1", "b" * 40
+            out = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="b", unit="u1")
+            _complete(out["task_id"], {"repo": REPO, "pr_number": 7, "head_sha": head, "corrections": [
+                {"finding_ids": [fid], "scope": "s", "proof": "p"}]})
+            again = self.verify(out["task_id"], head_sha=head)
+            self.report(again["behavior"], head_sha=head)
+            self.report(again["code"], "reject", [CODE], head_sha=head,
+                        prior_findings=[{"id": fid, "status": "open", "evidence": "still fails"}])
+            before = self.state()
+            out = self.retry(f"{again['code']}#1")
+            self.assertEqual((out["ok"], out["retry_limit"]["awaiting"], out["retry_limit"]["retries_used"]),
+                             (False, "assessment", 1), out)
+            self.assertEqual(self.state()[1:], (before[1], before[2] + 1))
 
     def test_finding_retry_limits_concurrent_requests_create_one_build(self):
         with self.factory():

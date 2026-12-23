@@ -1,4 +1,4 @@
-"""Selected-finding Retry pure-core cases (`retry_assessment.select_findings`, its route and replay): which board and
+"""Selected-finding Retry pure-core cases (`retry_assessment.select_findings`): which board and
 Trail facts make a named finding a reason for a Build Retry. One valid round, then one changed fact per case.
 
 Not a ``test_*`` module: `tests.test_retry_limit` imports these classes, so the full suite and the `mutation-core`
@@ -17,9 +17,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.verification import findings_ledger as fl, retry_assessment as ra  # noqa: E402  (sys.path set above)
-from factonio.verification.review_correction import (  # noqa: E402
-    FindingFacts, RetryRoute, ReviewTarget, continuation_route, replayed_route, selected_findings_stamp,
-)
+from factonio.verification.review_correction import FindingFacts, ReviewTarget  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, card, run  # noqa: E402
 
 ENTRY = {"repo": REPO, "slug": "acme-svc"}
@@ -137,6 +135,26 @@ class TestFindingRetryCore(unittest.TestCase):
         for line in ("- Repository: `acme/other` (`/x`)", "- Workstream: `other`", "- Unit: broken stamp"):
             with self.subTest(line):
                 self.assert_refused(lambda b, x=line: header(b, "t_b", x), "records no single Repository")
+
+    def test_a_build_change_id_must_agree_with_its_own_delivery(self):
+        for local, where, right, wrong in (
+            (False, {"pr_number": 7}, (None, 7, "7"),
+             (8, "8", "feat/x", "", " 7", 0, -7, 7.0, True, {}, {"id": 7}, [7], f"{REPO}#7")),
+            (True, {"branch": "feat/x", "base_branch": "main"}, (None, "feat/x"),
+             ("feat/other", "", "feat/x ", 7, True, {}, {"branch": "feat/x"}, ["feat/x"])),
+        ):
+            for said in right:
+                with self.subTest(local=local, right=said):
+                    b = board(local=local)
+                    handoff(b, **where, change_id=said)
+                    self.assertEqual(select(b, "t_c#1")[1]["id"], "t_b")
+            for said in wrong:
+                with self.subTest(local=local, wrong=said):
+                    self.assert_refused(lambda b, s=said, w=where: handoff(b, **w, change_id=s),
+                                        "t_b's `change_id` is malformed or is not", local=local)
+                    self.assert_refused(lambda b, s=said, w=where: (  # an unlinked round stays ambiguous between twins
+                        b["rounds"][0].update(card_id=""), handoff(b, "t_a", **w, change_id=s)),
+                        "did not review exactly", local=local)
 
     def test_the_newest_recorded_round_must_have_reviewed_that_delivery(self):
         def row(**kw: Any) -> Callable[[Board], Any]:
@@ -263,31 +281,3 @@ class TestFindingRetryCore(unittest.TestCase):
                        lambda b: b["runs"].update(t_s=[run("reject", [{"rule": "x"}])])):
             self.assert_refused(change, "not a concrete finding", "t_s#1")
         self.assert_refused(lambda b: header(b, "t_s", "- Unit: `u1`"), "t_s#1 is not from the current", "t_s#1")
-
-    def test_the_route_keeps_the_reviewed_target_and_refuses_a_contradicting_request(self):
-        change, local = ReviewTarget(7, None, None, SHA2), ReviewTarget(None, "feat/x", "dev", SHA2)
-        stacked = "## Card\n- Target base branch: `feat/p`\n- Stack parent Change: `acme/svc#5`\n"
-        for target, body, want in ((change, "", ("main", None, None)), (change, stacked, ("feat/p", None, 5)),
-                                   (local, "", ("dev", "feat/x", None))):
-            route = continuation_route(target, body, RetryRoute(None, None, None), default_branch="main")
-            self.assertEqual(route, want)
-            self.assertEqual(continuation_route(target, body, route, default_branch="main"), want)
-        for asked, name in ((("dev", None, None), "base_branch"), ((None, "x", None), "seed_branch"),
-                            ((None, None, 6), "stack_parent_pr")):
-            with self.assertRaisesRegex(ValueError, f"{name} contradicts"):
-                continuation_route(change, stacked, RetryRoute(*asked), default_branch="main")
-
-    def test_a_replay_answers_only_for_its_own_selection_and_scope(self):
-        body = (f"## Card\n- Repository: `{REPO}` (`/x`)\n- Workstream: `{WS}`\n- Unit: `u1`\n- Target base branch: `dev`\n"
-                f"- Stack parent Change: `{REPO}#5`\n- Seed branch: `feat/x`\n{selected_findings_stamp(['t_c#1', 't_s#1'])}")
-
-        def replay(text: Any, *ids: str, repo: str = REPO, unit: Optional[str] = "u1") -> Any:
-            return replayed_route(text, ids, repo={"repo": repo}, workstream=WS, unit=unit)
-
-        self.assertEqual(replay(body, "t_s#1", "t_c#1"), ("dev", "feat/x", 5))
-        plain = "\n".join(line for line in body.splitlines() if "branch" not in line and "Stack" not in line)
-        self.assertEqual(replay(plain, "t_s#1", "t_c#1"), (None, None, None))
-        for text, ids, kw in ((body, ("t_c#1",), {}), (body, ("t_c#1", "t_s#1"), {"unit": "u2"}), (None, ("t_c#1",), {}),
-                              (body, ("t_c#1", "t_s#1"), {"repo": "acme/other"})):
-            with self.assertRaisesRegex(ValueError, "use a new key"):
-                replay(text, *ids, **kw)
