@@ -1880,5 +1880,35 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
                             "head_sha": fx.SHA, "merged": False}])
 
 
+class TestPublishMissingBase(unittest.TestCase):
+    def test_verified_local_base_absent_on_origin(self):
+        from factonio import repos, trail
+
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            fx = PublishFixture(home, verified_base="redesign")
+            _git(fx.local, "branch", "redesign", fx.base_sha)
+            self.assertIsNone(fx.origin_ref("redesign"))
+            self.assertIsNone(fx.origin_ref("feat/x"))
+            gh = PublishGh(head=fx.sha, base="redesign", create_rc=1)
+            with mock.patch.object(repos, "_run_gh", gh), mock.patch.object(
+                repos, "_run_git", wraps=repos._run_git
+            ) as git:
+                result = repos.publish_pr(
+                    "acme/sample", "feat/x", expected_head_sha=fx.sha, title="Add x",
+                    base_branch="redesign", workstream="t-pub",
+                )
+            self.assertIsNone(fx.origin_ref("feat/x"), "published a branch despite a missing remote base")
+            self.assertFalse(any(c.args[0][0] == "push" for c in git.call_args_list))
+            self.assertFalse(any(c[:2] == ["pr", "create"] for c in gh.calls))
+            self.assertEqual(result.get("check"), "base_missing")
+            self.assertTrue(result["refused"])
+            self.assertFalse(result["pushed"])
+            self.assertIn("redesign", result["error"])
+            self.assertIn("acme/sample", result["error"])
+            rows = [r for r in trail.query_decisions(workstream="t-pub") if r["decision"] == "publish_change"]
+            self.assertEqual([r["result"] for r in rows], ["refused"])
+            self.assertEqual(rows[0]["evidence"]["gate"]["check"], "base_missing")
+
+
 if __name__ == "__main__":
     unittest.main()
