@@ -68,8 +68,9 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "verification/formal_parts/contracts.py", "verification/panel_parts/stamps.py",
     "verification/panel_parts/consensus.py", "verification/panel_parts/refs.py", "adapters/reports/junit.py",
     "harness/profiles.py", *(f"harness/profiles_parts/{m}.py" for m in _PROFILES_PARTS), "trail/render.py",
-    "adapters/reports/lcov.py", "harness/schema.py", *(f"harness/schema_parts/{m}.py" for m in _SCHEMA_PARTS),
-    "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
+    "adapters/reports/lcov.py", "harness/schema.py", "harness/schema_parts/constants.py",
+    "harness/schema_parts/glob_fields.py", "harness/schema_parts/hook_batches.py", "harness/schema_parts/hook_rules.py",
+    "harness/schema_parts/run_text.py", "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
     "harness/flags.py", "harness/resource_queue.py", "harness/o11y_starter.py", "harness/arch_starter.py",
@@ -1031,6 +1032,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_v2_taxonomy"] if p.endswith("projections/taxonomy.py") else
                           ["tests.test_harness_gap_report"] if p.endswith("harness/gaps.py") else
                           ["tests.test_resource_queue.TestQueueCore"] if p.endswith("harness/resource_queue.py") else
+                          ["tests.test_harness_batches.TestBatchSchedule"] if p.endswith("/hook_batches.py") else
                           ["tests.test_feature_flags"] if p.endswith("harness/flags.py") else
                           ["tests.test_o11y_starters"] if p.endswith("harness/o11y_starter.py") else
                           ["tests.test_python_architecture_rules"] if p.endswith("harness/arch_starter.py") else

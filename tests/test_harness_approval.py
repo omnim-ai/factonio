@@ -916,6 +916,31 @@ class TestEnforcement(unittest.TestCase):
             self.assertEqual((res["doctor"], res["hook_results"], res["read_only_probes_results"], _markers(marks)),
                              (None, None, None, []))
 
+    def test_a_granted_batch_schedule_runs_and_a_schedule_only_edit_needs_a_new_grant(self):
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["hooks"].append({"name": "late", "kind": "custom", "command": f"touch {shlex.quote(str(marks / 'late'))}"})
+            for batches, granted in (([["arch"], ["late"]], True), ([["late"], ["arch"]], False),
+                                     ([["arch", "late"]], False), ([["arch"], ["late"]], None)):
+                path.write_text(json.dumps({**manifest, "hook_batches": batches}), encoding="utf-8")
+                if granted:
+                    approve_test_repo(repo)
+                res = check_harness(str(repo), run_hooks=True)
+                with self.subTest(batches=batches, granted=granted):
+                    if granted is False:
+                        self.assertEqual((res["ok"], res["hook_results"], _markers(marks)), (False, None, []))
+                        self.assertTrue(any("not approved" in e for e in res["errors"]), res["errors"])
+                    else:
+                        self.assertEqual((res["ok"], res["hook_results"]["skipped"], _markers(marks)),
+                                         (True, [], ["hook", "late"]), res["errors"])
+                for mark in marks.iterdir():
+                    mark.unlink()
+
     def test_check_harness_skips_all_execution_until_approved(self):
         from factonio.harness import approve_harness, check_harness
 

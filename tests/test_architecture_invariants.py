@@ -843,6 +843,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "harness.schema": frozenset(),
     "harness.schema_parts.constants": frozenset(),
     "harness.schema_parts.glob_fields": frozenset(),
+    "harness.schema_parts.hook_batches": frozenset(),
     "harness.schema_parts.hook_rules": frozenset(),
     "harness.schema_parts.run_text": frozenset(),
     "harness.markdown": frozenset(),

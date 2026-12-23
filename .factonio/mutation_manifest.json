@@ -28,6 +28,7 @@
     {"path": "src/factonio/harness/schema.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/harness/schema_parts/constants.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/harness/schema_parts/glob_fields.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles", "tests.test_mutation_hardening_dep_cache"]},
+    {"path": "src/factonio/harness/schema_parts/hook_batches.py", "tests": ["tests.test_harness_batches.TestBatchSchedule"]},
     {"path": "src/factonio/harness/schema_parts/hook_rules.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/harness/schema_parts/run_text.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/adapters/reports/coverage_py.py", "tests": ["tests.test_mutation_hardening_reports"]},

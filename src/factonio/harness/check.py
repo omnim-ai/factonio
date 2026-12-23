@@ -103,6 +103,8 @@ def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str],
         warnings.extend(hooks_res["warnings"])
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
+        if hooks_res.get("skipped"):
+            errors.append(f"Hook(s) not run after the failed batch: {', '.join(map(repr, hooks_res['skipped']))}")
     except ValueError as exc:
         if not md_hook_errors:
             errors.append(str(exc))
