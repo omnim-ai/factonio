@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+import re
 from functools import partial
 from typing import Any, Callable, Optional
 
 from ..config.config import (
     DESIGN_APPROVAL_POLICIES, DESIGN_PROVIDERS, MERGE_POLICIES, PUBLISH_POLICIES, RIGOR_LEVELS,
     resolve_default_max_retries, strict_gate_verify_on_ci, strict_generated_rebuild_command, strict_merge_method,
-    strict_overlap_rebase_policy,
+    strict_overlap_rebase_policy, strict_publish_policy,
 )
-from ..foundation.validators import validate_default_branch, validate_opt_in, validate_retry_limit
-from ..foundation.vocabulary import REPO_OPT_IN_FIELDS
+from ..foundation.validators import (
+    has_local_owner, validate_default_branch, validate_opt_in, validate_repo_path, validate_retry_limit,
+)
+from ..foundation.vocabulary import REPO_OPT_IN_FIELDS, contains_holdout_reference
 
 # `config.specialists.POLICY_KEY`: written only by `registry.write_specialist_policy`, never by `update_repo`.
 SPECIALIST_POLICY_FIELD = "specialist_reviewers"
 
+# The owner-configured fork that collects verified Units before the upstream Change. The two names are one pair.
+INTEGRATION_NAME_FIELDS: tuple[str, ...] = ("integration_remote", "integration_repo")
+INTEGRATION_POLICY_FIELDS: tuple[str, ...] = ("integration_publish_policy", "integration_merge_policy")
+INTEGRATION_FIELDS: tuple[str, ...] = (*INTEGRATION_NAME_FIELDS, *INTEGRATION_POLICY_FIELDS)
 
 EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "merge_policy",
@@ -30,6 +37,7 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "overlap_rebase_policy",
     "generated_rebuild_command",
     *REPO_OPT_IN_FIELDS,
+    *INTEGRATION_FIELDS,
     SPECIALIST_POLICY_FIELD,
 )
 
@@ -37,7 +45,7 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
 # worker-profile CLI runs refuse them. Every other EDITABLE_REPO_FIELDS entry stays agent-editable.
 OWNER_ONLY_REPO_FIELDS: frozenset[str] = frozenset({
     "merge_policy", "publish_policy", "generated_rebuild_command", "gate_verify_on_ci", "overlap_rebase_policy",
-    "default_rigor", "design_approval", *REPO_OPT_IN_FIELDS, SPECIALIST_POLICY_FIELD,
+    "default_rigor", "design_approval", *REPO_OPT_IN_FIELDS, *INTEGRATION_FIELDS, SPECIALIST_POLICY_FIELD,
 })
 AGENT_EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "merge_method", "max_retries", "default_branch", "design_provider",
@@ -62,7 +70,7 @@ def owner_only_fields_error(fields: Any) -> Optional[str]:
 CLEARABLE_REPO_FIELDS = frozenset(
     {
         "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "overlap_rebase_policy",
-        "generated_rebuild_command", "merge_method",
+        "generated_rebuild_command", "merge_method", *INTEGRATION_FIELDS,
     }
 )
 
@@ -166,6 +174,59 @@ def validate_generated_rebuild_command_override(value: Any) -> Optional[list[str
     return strict_generated_rebuild_command(value, source="generated_rebuild_command")
 
 
+_REMOTE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
+_REMOTE_RESERVED = frozenset({"origin", "head"})
+
+
+def validate_integration_remote(value: Any) -> Optional[str]:
+    """A plain Git remote name other than ``origin`` (any case), exactly as given; ``None`` clears the fork pair.
+
+    Rejected values are never echoed: a pasted remote URL may carry a credential.
+    """
+    if value is None:
+        return None
+    if (not isinstance(value, str) or not _REMOTE_NAME_RE.fullmatch(value) or value.lower() in _REMOTE_RESERVED
+            or ".." in value or value.lower().endswith((".", ".lock")) or contains_holdout_reference(value)):
+        raise ValueError("integration_remote must be the plain name of an existing Git remote other than origin "
+                         "(letters, digits, '_', '.', '-'; not a URL, path or ref), or null to clear the fork")
+    return value
+
+
+def validate_integration_repo(value: Any) -> Optional[str]:
+    """A forge repository path (``owner/repo`` or a nested GitLab path), exactly as given; ``None`` clears the fork
+    pair. Rejected values are never echoed."""
+    if value is None:
+        return None
+    try:
+        path = validate_repo_path(value, field="integration_repo")
+    except ValueError:
+        path = ""
+    if not path or has_local_owner(path):
+        raise ValueError("integration_repo must be the fork's 'owner/repo' or 'group/.../repo' path (not a URL), "
+                         "or null to clear the fork")
+    return path
+
+
+def validate_integration_policy(field: str, value: Any) -> Optional[str]:
+    """``ask`` / ``auto`` (trimmed, any case); only ``None`` clears the override back to ``ask``."""
+    if value is None:
+        return None
+    try:
+        return strict_publish_policy(value, source=field)
+    except ValueError:  # its message echoes the value
+        raise ValueError(f"{field} must be one of {', '.join(PUBLISH_POLICIES)}, or null to use ask") from None
+
+
+def _clear_integration_pair(validated: dict[str, Any]) -> None:
+    """``None`` for either fork name clears both; a value for the other name in the same edit contradicts it."""
+    names = [validated[f] for f in INTEGRATION_NAME_FIELDS if f in validated]
+    if None in names:
+        if any(name is not None for name in names):
+            raise ValueError("integration_remote and integration_repo are cleared together: "
+                             "null for one cannot be combined with a value for the other")
+        validated.update(dict.fromkeys(INTEGRATION_NAME_FIELDS))
+
+
 _FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "merge_policy": validate_merge_policy,
     "merge_method": validate_merge_method_override,
@@ -179,6 +240,9 @@ _FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "overlap_rebase_policy": validate_overlap_rebase_policy_override,
     "generated_rebuild_command": validate_generated_rebuild_command_override,
     **{field: partial(validate_opt_in, source=field) for field in REPO_OPT_IN_FIELDS},
+    "integration_remote": validate_integration_remote,
+    "integration_repo": validate_integration_repo,
+    **{field: partial(validate_integration_policy, field) for field in INTEGRATION_POLICY_FIELDS},
 }
 
 
@@ -190,4 +254,5 @@ def validate_editable_fields(fields: dict[str, Any]) -> dict[str, Any]:
         if validator is None:
             raise ValueError(f"Unknown editable repository field {field!r}")
         validated[field] = validator(value)
+    _clear_integration_pair(validated)
     return validated

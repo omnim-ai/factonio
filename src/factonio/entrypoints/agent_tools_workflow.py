@@ -146,8 +146,9 @@ UPDATE_REPO_TOOL = ToolSpec(
         "merge_method, max_retries, default_branch, design_provider. Pass 'inherit' (or null) "
         "for merge_method/design_provider to clear the per-Repository override and use the global default. The "
         "owner-only policy fields (merge_policy, publish_policy, design_approval, default_rigor, overlap_rebase_policy, "
-        "gate_verify_on_ci, generated_rebuild_command, o11y_check, flag_audit) are refused: the owner sets them with `hermes factonio update` "
-        "or the Dashboard. specialist_reviewers is refused too: the owner uses `hermes factonio specialists set|remove`."
+        "gate_verify_on_ci, generated_rebuild_command, o11y_check, flag_audit) are refused, and so are the integration_* "
+        "fork settings: the owner sets them with `hermes factonio update` or the Dashboard. "
+        "specialist_reviewers is refused too: the owner uses `hermes factonio specialists set|remove`."
     ),
     parameters={
         "type": "object",
