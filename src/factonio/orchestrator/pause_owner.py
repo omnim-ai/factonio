@@ -52,7 +52,7 @@ def reported_pending(workstream: str, board: Optional[str]) -> Optional[int]:
         return None
 
 
-def _board_slug(db_path: str) -> Optional[str]:
+def board_slug(db_path: str) -> Optional[str]:
     """The slug of the Hermes board whose `kanban.db` is ``db_path`` (a real path, as pause entries record it),
     ``None`` when no board resolves to it."""
     from hermes_cli.kanban_db import kanban_db_path
@@ -85,7 +85,7 @@ def pending_on_board(workstream: str, db_path: Optional[str], *, strict: bool = 
     decided on: status and the pause summary)."""
     try:
         here = db_path is None or db_path == os.path.realpath(resolve_kanban_db_path(None))
-        slug = None if here else _board_slug(str(db_path))
+        slug = None if here else board_slug(str(db_path))
         if not here and slug is None:
             raise LookupError(f"no board resolves to {db_path}")
         return pending_decisions(workstream, slug)
