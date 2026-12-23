@@ -4,7 +4,7 @@ the zero-I/O cases over them that it runs first."""
 from __future__ import annotations
 
 import unittest
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, _seed, card, run
 from factonio.verification import findings_ledger as fl, retry_assessment as ra  # its import puts src/ on the path
@@ -45,10 +45,12 @@ def repeat_board(*edits: Edit, lane: str = "code") -> None:
     _seed(list(tasks.values()), {cid: [run(**meta)] for cid, meta in runs.items()})
 
 
-def confirmed_repeats(*edits: Edit, lane: str = "code") -> list[str]:
-    """`repeated_blockers` of the same facts, without a board."""
+def confirmed_repeats(*edits: Edit, lane: str = "code", outcome_only: Sequence[str] = ()) -> list[str]:
+    """`repeated_blockers` of the same facts, without a board. The ``outcome_only`` Cards record no Verdict field, only
+    the outcome ``changes_requested``."""
     facts, metas = repeat_facts(*edits, lane=lane)
     tasks, runs = list(facts.values()), {cid: [run(**meta)] for cid, meta in metas.items()}
+    runs.update({cid: [{**run(**{**metas[cid], "verdict": None}), "outcome": "changes_requested"}] for cid in outcome_only})
     return ra.repeated_blockers(fl.build_findings_ledger(tasks, runs, [], unit="u1"), fl.review_reports(tasks, runs, unit="u1"),
                                 fl.unit_builds(tasks, "u1"), tasks, runs, repo=REPO)
 
@@ -122,12 +124,13 @@ CONTROLS: dict[str, tuple[Edit, ...]] = {
 }
 
 
-def replaced(*edits: Edit, lane: str = "code") -> list[str]:
+def replaced(*edits: Edit, lane: str = "code", outcome_only: Sequence[str] = ()) -> list[str]:
     """`confirmed_repeats` once PR #8 replaced PR #7: ``t_v2`` and, after the repair ``t_b3`` on a new head, ``t_v3``
     both reject PR #8 with PR #7's ``F1`` open."""
     return confirmed_repeats(
         _meta("t_b2", pr_number=8), _add("t_b3", "build", 10, pr_number=8, repo=REPO, head_sha=SHA3, corrections=_corrects(F1)),
-        _add("t_v3", lane, 11, "t_b3", verdict="reject", prior_findings=_open(F1), head_sha=SHA3), *edits, lane=lane)
+        _add("t_v3", lane, 11, "t_b3", verdict="reject", prior_findings=_open(F1), head_sha=SHA3), *edits, lane=lane,
+        outcome_only=outcome_only)
 
 
 _OTHER_RUN = f"- Prior finding sources: `{F1}`=`99`@`{SHA1}`"
@@ -216,6 +219,20 @@ class TestRepeatedBlockerCore(unittest.TestCase):
         for name, edits in CONTROLS.items():
             with self.subTest(name):
                 self.assertEqual(confirmed_repeats(*edits), [])
+
+    def test_a_rejection_recorded_only_as_an_outcome_confirms_a_repeat(self):
+        for lane in ("code", "behavior"):
+            for cards in (("t_v1",), ("t_v2",), ("t_v1", "t_v2")):
+                with self.subTest(lane=lane, cards=cards):
+                    self.assertEqual(confirmed_repeats(lane=lane, outcome_only=cards), [F1])
+        self.assertEqual(confirmed_repeats(*LINKED["a split panel"], outcome_only=("t_v2",)), [F1])
+        self.assertEqual(replaced(outcome_only=("t_v2", "t_v3")), [F1])  # the pair on the replacement PR
+        self.assertEqual(confirmed_repeats(*CONTROLS["a newer pass governs"], outcome_only=("t_v2",)), [])
+
+    def test_a_panel_still_governing_another_lane_revives_no_superseded_reject(self):
+        shared = (_header("t_v2", _PANEL), _add("t_h2", "behavior", 4, "t_b2", f"{_PANEL}\n", verdict="pass", head_sha=SHA2))
+        self.assertEqual(confirmed_repeats(*shared), [F1])
+        self.assertEqual(confirmed_repeats(*shared, _add("t_v3", "code", 5, "t_b2", verdict="pass", head_sha=SHA2)), [])
 
     def test_only_a_repair_issued_for_the_selected_finding_run_confirms_a_repeat(self):
         current, stale = f"`{F1}`=`9`@`{SHA1}`", f"`{F1}`=`5`@`{SHA1}`"
