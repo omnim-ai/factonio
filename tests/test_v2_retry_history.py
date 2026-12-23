@@ -588,6 +588,30 @@ class TestQuietRunHistory(unittest.TestCase):
         retried = _unit(cards, {**_done_runs(cards), "t_b1": [_run(T0 + 1, T0 + 2, "crashed"), _run(T0 + 3, T0 + 4)]})
         self.assertEqual([self._card(retried, c)["run_counts"] for c in ("t_b1", "t_b2")], [_counts(1, 1), _counts(0)])
 
+    def test_quiet_run_history_replaced_checks_count_only_on_their_own_lane_round_and_unit(self):
+        def check(cid: str, phase: str, at: float, build: str, verdict: str, number: int = 7, head: str = SHA) -> dict[str, Any]:
+            return _card(cid, phase, "done", at, pr=_pr(number, head), parents=[build], verdict=verdict)
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 check("t_old", "verify-code", T0 + 100, "t_b1", "inconclusive"),
+                 check("t_vc", "verify-code", T0 + 200, "t_b1", "reject"),
+                 check("t_vb", "verify-behavior", T0 + 201, "t_b1", "pass"),
+                 _card("t_b2", "build", "done", T0 + 1000, pr=_pr(head=OTHER_SHA)),
+                 check("t_vc2", "verify-code", T0 + 1100, "t_b2", "pass", head=OTHER_SHA),
+                 _card("t_x1", "build", "done", T0 + 50, pr=_pr(8)),
+                 check("t_xc", "verify-code", T0 + 300, "t_x1", "pass", 8)]
+        runs = {**_done_runs(cards),
+                "t_b1": [_run(T0 + 1, T0 + 2, "timed_out"), _run(T0 + 3, T0 + 4)],
+                "t_old": [_run(T0 + 101, T0 + 102, "crashed"), _run(T0 + 103, T0 + 104, "blocked", block_kind="needs_input"),
+                          _run(T0 + 105, T0 + 106)],
+                "t_vc": [_run(T0 + 201, T0 + 202, "crashed"), _run(T0 + 203, T0 + 204)]}
+        units = _detail(cards, runs)["units"]
+        self.assertEqual([[[c["id"] for c in r["cards"]] for r in u["rounds"]] for u in units],
+                         [[["t_x1", "t_xc"]], [["t_b1", "t_old", "t_vc", "t_vb"], ["t_b2", "t_vc2"]]])
+        served = {c["id"]: c["run_counts"] for u in units for r in u["rounds"] for c in r["cards"]}
+        self.assertEqual(served, {
+            "t_b1": _counts(1, 1), "t_old": None, "t_vc": _counts(4, 2, 1), "t_vb": _counts(0),
+            "t_b2": _counts(0), "t_vc2": _counts(0), "t_x1": _counts(0), "t_xc": _counts(0)})
+
     def test_quiet_run_history_only_a_standing_give_up_after_crashes_is_a_crash_stop(self):
         crash, trip = ("crashed", {}), ("gave_up", {"failures": 2, "trigger_outcome": "crashed"})
         slow = ("gave_up", {"failures": 2, "trigger_outcome": "timed_out"})

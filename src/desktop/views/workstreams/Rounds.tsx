@@ -43,7 +43,7 @@ export function CardRow({ card }: { card: CardV2 }) {
 }
 
 /** A Card's earlier runs, just before its current result. */
-const PastRow = ({ card }: { card: CardV2 }) => ((card.earlier_runs ?? []).length === 0 ? null : <li className="fc2-past-row"><EarlierRuns card={card} /></li>)
+export const PastRow = ({ card }: { card: CardV2 | undefined }) => ((card?.earlier_runs ?? []).length === 0 ? null : <li className="fc2-past-row"><EarlierRuns card={card} /></li>)
 
 function RoundHead({ round }: { round: RoundV2 }) {
   return <div className="fc2-round-head">

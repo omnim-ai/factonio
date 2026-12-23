@@ -380,6 +380,20 @@ describe('Unit Inspector', () => {
     }
   })
 
+  test('quiet_run_history: a lane reads its earlier runs oldest first and then its current result, with and without a Verification Panel', () => {
+    const past = (label: string, secs: number) => ({ label, tone: 'bad', active_seconds: secs })
+    const cards = [card('t_code1', 'verify-code', { verdict: 'pass', earlier_runs: [past('Crashed', 5), past('Interrupted', 7)] }), card('t_beh1', 'verify-behavior', { verdict: 'reject', earlier_runs: [past('Timed out', 9)] })]
+    const rounds = [{ index: 1, started_ms: null, ended_ms: null, duration_seconds: null, verdicts: {}, cards }]
+    for (const panel of [UNIT.panel, null]) {
+      env3(ok(detailOf({ units: [{ ...UNIT, rounds, panel }] })))
+      const ai = stagePanel(at(mountArea('page'), `${INSPECT}&unit=pr%3A42&stage=ai_verification`))
+      const row = (n: HostNode) => (hasCls('fc2-past')(n) ? normText(n) : String(n.props['data-id']))
+      const order = findAll(ai, n => hasCls('fc2-past')(n) || hasCls('fc2-card')(n)).map(h => row(h.node))
+      expect(order).toEqual(['Crashed 5s', 'Interrupted 7s', 't_code1', 'Timed out 9s', 't_beh1'])
+      expect(findAll(ai, hasCls('fc2-card')).flatMap(h => findAll(h.node, hasCls('fc2-past')))).toEqual([])
+    }
+  })
+
   test('merged unit: a recap line above the same stepper, &stage= honored; history oldest → newest; unit decisions', async () => {
     env3()
     const m = mountArea('page')

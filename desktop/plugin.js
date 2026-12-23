@@ -13080,7 +13080,7 @@ function CardRow({ card }) {
     ]
   });
 }
-var PastRow = ({ card }) => (card.earlier_runs ?? []).length === 0 ? null : /* @__PURE__ */ jsx48("li", {
+var PastRow = ({ card }) => (card?.earlier_runs ?? []).length === 0 ? null : /* @__PURE__ */ jsx48("li", {
   className: "fc2-past-row",
   children: /* @__PURE__ */ jsx48(EarlierRuns, {
     card
@@ -16013,7 +16013,9 @@ function PanelLanes({ panel, cards }) {
       /* @__PURE__ */ jsx58("ul", {
         className: "fc2-cards",
         "aria-label": "Verification Panel lanes",
-        children: panel.lanes.map((l) => /* @__PURE__ */ jsxs50("li", {
+        children: panel.lanes.map((l) => [/* @__PURE__ */ jsx58(PastRow, {
+          card: cards.find((c) => c.id === l.card_id)
+        }, `${l.card_id}/past`), /* @__PURE__ */ jsxs50("li", {
           className: "fc2-card",
           "data-id": l.card_id,
           "data-status": l.status,
@@ -16029,12 +16031,9 @@ function PanelLanes({ panel, cards }) {
             /* @__PURE__ */ jsx58("span", {
               className: "fc2-card-title",
               children: l.verdict ?? l.status
-            }, "vd"),
-            /* @__PURE__ */ jsx58(EarlierRuns, {
-              card: cards.find((c) => c.id === l.card_id)
-            }, "e")
+            }, "vd")
           ]
-        }, l.card_id))
+        }, l.card_id)])
       }, "l")
     ]
   });

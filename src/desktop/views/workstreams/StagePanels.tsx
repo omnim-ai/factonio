@@ -12,7 +12,7 @@ import { CiNote, LastChecked, STALE_GATE, gateHead, lastOf, useCiView } from '..
 import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { CopyCommand } from '../../components/CopyCommand'
 import { KeyValue } from '../../components/KeyValue'
-import { CrashStop, EarlierRuns, PastRun } from '../../components/RunHistory'
+import { CrashStop, PastRun } from '../../components/RunHistory'
 import { GATE_SETTLED, Spine, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CardV2, CheckV2, FramingStepV2, InboxItemV2, MechanicalRunV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
@@ -21,7 +21,7 @@ import { harnessRunState } from '../rail/StageRows'
 import { phaseName } from '../rail/SpineLanes'
 import { useTaxonomy } from './data'
 import { Group, RetryPanel } from './RetryPanel'
-import { CardRow, RoundList, VendorChip } from './Rounds'
+import { CardRow, PastRow, RoundList, VendorChip } from './Rounds'
 
 /** Served actions; `emphasis`: the first is the one filled button (the selected needs-you item's). */
 export const Actions = ({ ctx, actions, emphasis = false }: { ctx: PluginContext; actions: readonly ActionV2[]; emphasis?: boolean }) =>
@@ -141,12 +141,11 @@ function PanelLanes({ panel, cards }: { panel: PanelV2; cards: readonly CardV2[]
   return <>
     <KeyValue key="kv" rows={rows} />
     <ul key="l" className="fc2-cards" aria-label="Verification Panel lanes">
-      {panel.lanes.map(l => <li key={l.card_id} className="fc2-card" data-id={l.card_id} data-status={l.status}>
+      {panel.lanes.map(l => [<PastRow key={`${l.card_id}/past`} card={cards.find(c => c.id === l.card_id)} />, <li key={l.card_id} className="fc2-card" data-id={l.card_id} data-status={l.status}>
         <span key="p" className="fc2-card-status">{l.phase ?? l.status}</span>
         <VendorChip key="v" vendor={l.vendor} model={l.model_short} />
         <span key="vd" className="fc2-card-title">{l.verdict ?? l.status}</span>
-        <EarlierRuns key="e" card={cards.find(c => c.id === l.card_id)} />
-      </li>)}
+      </li>])}
     </ul>
   </>
 }
