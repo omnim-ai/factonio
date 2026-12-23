@@ -20,6 +20,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.verification import findings_ledger as fl, retry_assessment as ra, retry_wake_notice as wn  # noqa: E402
+from tests._repeat_fixtures import (  # noqa: E402
+    BLOCKER, CONTROLS, LINKED, Edit, TestRepeatedBlockerCore, _corrects, _meta, _open, archive, repeat_board,
+)
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 
@@ -92,6 +95,10 @@ class TestStampsAndDecisions(unittest.TestCase):
                 ra.retry_decision_stamp_line(bad)
         self.assertEqual(ra.assessment_idempotency_key("ws", None, "t_b2"), "retry-assessment:ws:-:t_b2")
         self.assertEqual(ra.assessment_idempotency_key("ws", "u1", "t_b2"), "retry-assessment:ws:u1:t_b2")
+
+    def test_a_repeat_that_no_header_can_record_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "cannot record the repeated blockers"):
+            ra.stamp_repeated_blockers("## H\n- Repeated blockers: ``\n- Repeated blockers: `x`\n- Repeated blockers: `y`\n", ["a#1"])
 
     def test_the_newest_valid_decision_of_the_unit_governs(self):
         rows = [decision(D1, "complete_fix"), decision(D2, "verification_problem"),
@@ -1794,8 +1801,182 @@ class TestAdvisoryOnlyRetry(unittest.TestCase):
                 self.assertEqual(self.refused(builds=[build(D2, "b2")], dec=decision(D1, choice)), [])
 
 
-PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestQuickDirectedCore, TestAssessmentOutcome,
-                   TestDecisionBinding, TestAmendmentCore, TestAdvisoryOnlyRetry)
+# --- Repeated blocker below the Retry limit: the same assessment, one Retry early ------------------------------------
+
+
+class TestEarlyAssessment(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tools = _tools()
+
+    def board(self, *edits: Edit, lane: str = "code") -> contextlib.ExitStack:
+        stack = contextlib.ExitStack()
+        _register(stack.enter_context(isolated_hermes_home()), max_retries=3)
+        repeat_board(*edits, lane=lane)
+        return stack
+
+    def assert_waits(self, awaiting: str = "assessment", used: int = 1, decision_id: Optional[str] = None,
+                     blocker: str = "t_v1#1") -> str:
+        """One request is refused below the limit with no Build; the assessment id it waits on."""
+        builds = len(_rows("spawn_build"))
+        out = _spawn(self.tools)
+        self.assertIs(out["ok"], False, out)
+        self.assertEqual({**out["retry_limit"], "assessment_task_id": None},
+                         {"unit": "u1", "retries_used": used, "max_retries": 3, "assessment_task_id": None,
+                          "decision_id": decision_id, "awaiting": awaiting}, out)
+        self.assertIn(f"same blocking findings open ({blocker}); this is no exhausted limit", out["error"])
+        self.assertEqual(len(_rows("spawn_build")), builds)
+        return str(out["retry_limit"]["assessment_task_id"])
+
+    def assert_builds(self, decision_id: Optional[str] = None) -> str:
+        """One request creates exactly one Build Card and no assessment; its id."""
+        before, assessments = set(_cards()), len(_rows("spawn_assessment"))
+        out = _spawn(self.tools)
+        self.assertIs(out["ok"], True, out)
+        self.assertEqual((set(_cards()) - before, len(_rows("spawn_assessment"))), ({out["task_id"]}, assessments))
+        self.assertEqual(ra.parse_retry_decision_stamp(_cards()[out["task_id"]]["body"]), decision_id)
+        return str(out["task_id"])
+
+    def decide(self, assess_id: str, choice: str) -> str:
+        code, out = _run_cli("retry-decision", REPO, "--workstream", WS, "--unit", "u1", "--assessment", assess_id,
+                             "--choice", choice, "--why", "owner says", "--confirm", "--json")
+        self.assertEqual(code, 0, out)
+        return str(json.loads(out)["decision_id"])
+
+    def test_early_assessment_wait_keeps_one_assessment_from_the_repeat_to_the_owner(self):
+        for lane in ("code", "behavior"):
+            with self.subTest(lane=lane), self.board(lane=lane):
+                before = set(_cards())
+                assess_id = self.assert_waits()
+                self.assertEqual(self.assert_waits(), assess_id)
+                row = _cards()[assess_id]
+                self.assertEqual((row["title"], ra.parse_repeated_blockers(row["body"])),
+                                 ("[assess] Repeated blocker: u1", ["t_v1#1"]))
+                self.assertIn("- Retry assessment: retries 1 of 3\n", row["body"])
+                self.assertIn("A completed repair left the same blocking findings open (`t_v1#1`)", row["body"])
+                self.assertEqual(ra.ledger_open_code_ids(row["body"]), ["t_v1#1"])
+                _complete(assess_id, _full_fix(assess_id))
+                self.assertEqual(self.assert_waits("owner_decision"), assess_id)
+                self.assertNotIn("Desktop Inbox", _spawn(self.tools)["error"])
+                _seed([card("t_v3", lane, 4, status="running")], {})  # no recheck, running or done, ends the wait
+                self.assertEqual(self.assert_waits("owner_decision"), assess_id)
+                _complete("t_v3", {"verdict": "reject", "findings": [BLOCKER], "head_sha": SHA2,
+                                   "prior_findings": _open("t_v1#1", status="fixed")})
+                self.assertEqual(self.assert_waits("owner_decision"), assess_id)
+                self.assertEqual((set(_cards()) - before, len(_rows("spawn_assessment"))), ({assess_id, "t_v3"}, 1))
+
+    def test_early_assessment_wait_follows_recorded_links_across_rounds_panels_and_local_branches(self):
+        for name, edits in LINKED.items():
+            with self.subTest(name), self.board(*edits):
+                self.assertIn(self.assert_waits(), _cards())
+
+    def recheck_clears_the_repeat(self) -> None:
+        _seed([{**card("t_v3", "code", 40), "parents": ("t_b2",)}], {"t_v3": [run(
+            "reject", [BLOCKER], prior_findings=_open("t_v1#1", status="fixed"), head_sha=SHA2)]})
+
+    def assert_release(self, assess_id: str) -> None:
+        """Only the owner's decision on the finished ``assess_id`` ends its wait, with one decision-stamped Build."""
+        _complete(assess_id, _full_fix(assess_id))  # an archived Card is restored to Ready and finishes
+        self.assertEqual(self.assert_waits("owner_decision"), assess_id)
+        self.assertEqual((_rows("spawn_build"), len(_rows("spawn_assessment"))), ([], 1))
+        decision_id = self.decide(assess_id, "complete_fix")
+        archive(assess_id)  # a recorded decision keeps its effect
+        self.assert_builds(decision_id)
+
+    def test_early_assessment_wait_outlives_archival_of_its_assessment(self):
+        for finished in (True, False):
+            with self.subTest(finished=finished), self.board():
+                assess_id = self.assert_waits()
+                if finished:
+                    _complete(assess_id, _full_fix(assess_id))
+                archive(assess_id)
+                if not finished:
+                    self.assertEqual(self.assert_waits(), assess_id)
+                self.recheck_clears_the_repeat()
+                self.assertEqual(self.assert_waits(), assess_id)  # archived is neither an outcome nor a decision
+                self.assertIn("if it is archived, restore it to Ready", _spawn(self.tools)["error"])
+                self.assertEqual(_run_cli("retry-decision", REPO, "--workstream", WS, "--unit", "u1", "--assessment", assess_id,
+                                          "--choice", "complete_fix", "--why", "w", "--confirm", "--json")[0], 1)
+                self.assert_release(assess_id)
+
+    def test_early_assessment_wait_is_kept_on_a_reused_limit_assessment(self):
+        for archived in (False, True):
+            with self.subTest(archived=archived), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                repeat_board()
+                assess_id = _spawn(self.tools)["retry_limit"]["assessment_task_id"]
+                body = _cards()[assess_id]["body"]
+                self.assertEqual(ra.parse_repeated_blockers(body), [])
+                if archived:
+                    archive(assess_id)
+                _register(home, max_retries=3)
+                self.assertEqual(self.assert_waits(), assess_id)
+                kept = _cards()[assess_id]["body"]
+                self.assertEqual(kept.replace("- Repeated blockers: `t_v1#1`\n", "", 1), body)
+                self.recheck_clears_the_repeat()
+                self.assertEqual(self.assert_waits(), assess_id)
+                self.assertEqual(_cards()[assess_id]["body"], kept)
+                self.assert_release(assess_id)
+
+    def test_early_assessment_release_needs_the_owners_decision_on_that_assessment(self):
+        from factonio import trail
+
+        with self.board():
+            assess_id = self.assert_waits()
+            _complete(assess_id, _full_fix(assess_id))
+            trail.log_decision("retry_limit_decision", workstream=WS, repo_slug="acme-svc", phase="build", why="w",
+                               evidence={"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": "t_b2",
+                                         "choice": "complete_fix"})
+            self.assertEqual(self.assert_waits("owner_decision"), assess_id)  # bound to no assessment: grants nothing
+            decision_id = self.decide(assess_id, "complete_fix")
+            build_id = self.assert_builds(decision_id)
+            inventory = _cards()[build_id]["body"].split(ra.FIX_INVENTORY_HEADING, 1)[1].split("\n## ", 1)[0]
+            self.assertIn("- `t_v1#1` at a.py:1: v", inventory)
+            spent = _spawn(self.tools)["retry_limit"]
+            self.assertEqual((spent["awaiting"], spent["retries_used"], spent["decision_id"]), ("verify", 2, decision_id))
+            self.assertEqual((len(_rows("spawn_build")), len(_rows("spawn_assessment"))), (1, 1))
+
+    def test_early_assessment_release_keeps_each_choices_own_effect_and_no_standing_permission(self):
+        with self.board():
+            assess_id = self.assert_waits()
+            _complete(assess_id, {"outcome": "verification_problem", "why": "w", "recommendation": "r"})
+            self.decide(assess_id, "verification_problem")
+            self.assertEqual(_spawn(self.tools)["retry_limit"]["awaiting"], "none")
+            self.assertEqual(_rows("spawn_build"), [])
+        with self.board():
+            assess_id = self.assert_waits()
+            _complete(assess_id, {"outcome": "different_approach", "why": "w", "recommendation": "r"})
+            decision_id = self.decide(assess_id, "different_approach")
+            self.assertEqual(_spawn(self.tools)["retry_limit"]["awaiting"], "amendment")
+            _seed([amendment_card(decision_id, "approach", status="done")], {})
+            build_id = self.assert_builds(decision_id)
+            _complete(build_id, {"pr_number": 7, "repo": REPO, "head_sha": "3" * 40, "corrections": _corrects("t_v1#1")})
+            _seed([{**card("t_v3", "code", 30), "parents": (build_id,)}], {"t_v3": [run(
+                "reject", [], prior_findings=_open("t_v1#1"), head_sha="3" * 40)]})
+            again = self.assert_waits(used=2, decision_id=decision_id)  # the older decision still has Builds left
+            self.assertNotEqual(again, assess_id)
+
+    def test_early_assessment_control_without_a_confirmed_repeat_repairs_as_usual(self):
+        for name, edits in CONTROLS.items():
+            with self.subTest(name), self.board(*edits):
+                self.assert_builds()
+
+    def test_early_assessment_control_keeps_the_advisory_refusal_and_the_ordinary_limit(self):
+        with self.board(_meta("t_v1", findings=[ADVICE]), _meta("t_v2", verdict="pass")):
+            before = _persisted()
+            self.assertIn("only open advisories t_v1#1 remain", _spawn(self.tools)["error"])
+            self.assertEqual(_persisted(), before)
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            repeat_board(_meta("t_v2", findings=[BLOCKER], prior_findings=[]))
+            out = _spawn(self.tools)
+            self.assertIn("Retry budget exhausted: 1 of 1", out["error"])
+            body = _cards()[out["retry_limit"]["assessment_task_id"]]["body"]
+            self.assertEqual((ra.parse_repeated_blockers(body), len(_rows("spawn_assessment"))), ([], 1))
+            self.assertIn("The Unit reached its Retry limit.", body)
+
+
+PURE_CORE_CASES = (TestRepeatedBlockerCore, TestStampsAndDecisions, TestRetryAllowance, TestQuickDirectedCore,
+                   TestAssessmentOutcome, TestDecisionBinding, TestAmendmentCore, TestAdvisoryOnlyRetry)
 
 
 def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:

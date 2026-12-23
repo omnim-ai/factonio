@@ -13,6 +13,11 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   under the decision (`render_owner_direction`) within the same fresh budget, and each Build after the first needs a
   new Verify rejection of the newest Build stamped with it (`newest_build_rejected`). A spent budget is the limit
   with or without that rejection. Any other or unknown mode keeps the amendment.
+- **Repeated blocker** (`early_wait`): an otherwise allowed Build waits for the same assessment and decision when a
+  built-in lane reports one of its own blocking ``code`` findings still open on a new head of the same Change after a
+  completed repair of it (`repeated_blockers`; recorded ids only, never similar text). The wait outlives later
+  evidence and archival (the Card's ``- Repeated blockers:`` stamp, added to a reused Card by
+  `stamp_repeated_blockers`) and ends only with a decision on that assessment.
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
   (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
@@ -43,11 +48,13 @@ from ..foundation.vocabulary import (
     AMENDMENT_REASONS as AMENDMENT_REASONS, ASSESS_PHASE, REJECT_VERDICTS, RETRY_OUTCOMES as OUTCOMES,
     contains_holdout_reference,
 )
-from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
+from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, ledger_groups
 from .panel import (
-    check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
+    card_targets, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug,
+    summarize_unit_retries,
 )
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
+from .review_correction import build_corrections, correction_failures
 from .rounds import board_order
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
@@ -66,6 +73,10 @@ _RETRY_DECISION_RE = re.compile(rf"^- Retry decision: `({_DECISION_ID})`[ \t]*$"
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _ENTRY_ID_RE = re.compile(r"^- `([^`\n]+)` \(lane `", re.MULTILINE)
 _WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
+_SEED_BRANCH_RE = re.compile(r"^- Seed branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
+_PREVIOUS_BUILD_RE = re.compile(r"^- Previous Build Card: `([^`\n]+)`", re.MULTILINE)
+REPEATED_LABEL = "- Repeated blockers:"
+_REPEATED_RE = re.compile(rf"^{REPEATED_LABEL} (`[^`\n]+`(?: `[^`\n]+`)*)[ \t]*$", re.MULTILINE)
 DIGEST_REASONS: tuple[str, ...] = ("approach", "scenario_fix")
 _REASON_CHOICE = {"approach": "different_approach", "spec_conflict": "spec_conflict"}
 _AMENDMENT_REASON_RE = re.compile(rf"^- Amendment: `({'|'.join(AMENDMENT_REASONS)})`[ \t]*$", re.MULTILINE)
@@ -373,6 +384,138 @@ def assessment_awaiting(card_status: Any) -> str:
     return "owner_decision" if str(card_status or "").strip().lower() == "done" else "assessment"
 
 
+# --- Repeated blockers -------------------------------------------------------------------------------------------
+
+
+def _repaired_ids(build: Mapping[str, Any], runs: Mapping[str, Any]) -> set[str]:
+    """The finding ids the Build's completing (newest) run reports a well-formed correction of."""
+    reported = build_corrections(str(build["id"]), list(runs.get(build["id"]) or [])[-1:]) or {"items": []}
+    return {fid for item in reported["items"] if isinstance(item, Mapping) and isinstance(item.get("finding_ids"), list)
+            and not correction_failures({"corrections": [item]}, item["finding_ids"]) for fid in item["finding_ids"]}
+
+
+def _branch_roots(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any]) -> dict[str, str]:
+    """Each unpublished Build branch -> the first branch of its Change: a local Retry continues its stamped seed."""
+    roots: dict[str, str] = {}
+    for build in builds:
+        local = card_targets({}, list(runs.get(build["id"]) or []))[1]
+        if local is not None:
+            source = _one(_SEED_BRANCH_RE, build.get("body")) or local["branch"]
+            roots[local["branch"]] = roots.get(source, source)
+    return roots
+
+
+def _change(cards: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], roots: Mapping[str, str], repo: str
+            ) -> Optional[tuple[str, Any]]:
+    """The one Change a Verify Card and its round's Build (``cards``) name, from header stamps (which win) and run
+    metadata only; ``None`` when they name none or disagree."""
+    found = set()
+    for card in cards:
+        verify = classify_phase_from_card(card) != "build"
+        named = {"skills": card.get("skills"), "body": card_header_block(card.get("body"))} if verify else {}
+        pr, local = card_targets(named, [])
+        if pr is None and local is None:
+            pr, local = card_targets(named, list(runs.get(card["id"]) or []))
+        if pr is not None:
+            found.add((str(pr["repo"]).lower(), pr["number"]))
+        elif local is not None:
+            found.add((str(local["repo"] or repo).lower(), roots.get(local["branch"], local["branch"])))
+    return found.pop() if len(found) == 1 else None
+
+
+def _governing_rejects(reports: Sequence[Mapping[str, Any]], cards: Mapping[str, Mapping[str, Any]], round_no: int
+                       ) -> dict[str, Mapping[str, Any]]:
+    """Card id -> report of each explicit reject among the Verdicts governing ``round_no``: each lane's newest report
+    there, with its panel."""
+    def panel(report: Mapping[str, Any]) -> Any:
+        return (parse_panel_tag(cards[report["card_id"]].get("body")) or {}).get("panel_id") or report["card_id"]
+    own = [r for r in reports if r["round"] == round_no]
+    newest = {r["lane"]: panel(r) for r in own}
+    return {r["card_id"]: r for r in own if panel(r) == newest[r["lane"]] and _rejects(r)}
+
+
+def _rejects(report: Optional[Mapping[str, Any]]) -> bool:
+    return report is not None and str(report["metadata"].get("verdict") or "").strip().lower() in REJECT_VERDICTS
+
+
+def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, Any]],
+                      builds: Sequence[Mapping[str, Any]], tasks: Sequence[Mapping[str, Any]], runs: Mapping[str, Any],
+                      *, repo: str) -> list[str]:
+    """The open blocking ``code`` findings of a built-in lane that the Unit's newest Build reported corrected and that
+    the same lane's governing reject of that Build reports ``open``, by id, on another full head of the same Change.
+
+    ``ledger`` is `findings_ledger.build_findings_ledger`'s, ``reports`` `findings_ledger.review_reports`', ``builds``
+    the Unit's Build Cards oldest first and ``repo`` the full name an unpublished target without one belongs to. Any
+    missing, ambiguous or conflicting link is no repeat.
+    """
+    if not builds or str(builds[-1].get("status") or "").strip().lower() != "done":
+        return []
+    cards, by_card = {str(t["id"]): t for t in tasks}, {r["card_id"]: r for r in reports}
+    repaired, roots = _repaired_ids(builds[-1], runs), _branch_roots(builds, runs)
+    rejects = _governing_rejects(reports, cards, len(builds))
+
+    def moved(entry: Mapping[str, Any], report: Mapping[str, Any]) -> bool:
+        source = entry["source"]["card_id"]
+        change = _change([cards[source], builds[entry["round"] - 1]], runs, roots, repo)
+        return None not in (change, entry["head_sha"], report["head_sha"]) and entry["head_sha"] != report["head_sha"] \
+            and change == _change([cards[report["card_id"]], builds[-1]], runs, roots, repo)
+
+    return [e["id"] for e in ledger_groups(ledger)[GROUP_OPEN_CODE]
+            if e["lane"] in VERIFY_LANES and e["id"] in repaired
+            and _rejects(by_card.get(e["source"]["card_id"]))
+            and any(r["status"] == "open" and r["relation"] == "bound" and r["card_id"] in rejects and moved(e, r)
+                    for r in e["status_reports"])]
+
+
+def repeat_reason(repeats: Sequence[str]) -> str:
+    """Why a Build waits on ``repeats`` below the limit (``""``: it does not); finding ids only."""
+    return f"a completed repair left the same blocking findings open ({', '.join(repeats)}); this is no exhausted " \
+           "limit, but no further automatic Retry runs" if repeats else ""
+
+
+def parse_repeated_blockers(body: Any) -> list[str]:
+    """The finding ids of an assessment Card's one ``- Repeated blockers:`` header stamp, else ``[]``."""
+    return (_one(_REPEATED_RE, body) or "").replace("`", "").split()
+
+
+def stamp_repeated_blockers(body: Any, repeats: Sequence[str]) -> str:
+    """The assessment Card ``body`` with its ``- Repeated blockers:`` stamp: unchanged when it has one, else ``repeats``
+    under its first heading; ``ValueError`` unless the added stamp parses back."""
+    text = str(body or "")
+    if parse_repeated_blockers(text):
+        return text
+    heading, _, rest = text.partition("\n")
+    stamped = f"{heading}\n{REPEATED_LABEL} {' '.join(f'`{i}`' for i in repeats)}\n{rest}"
+    if parse_repeated_blockers(stamped) != list(repeats):
+        raise ValueError("the assessment Card's header cannot record the repeated blockers a Build waits on")
+    return stamped
+
+
+def assesses_build(card: Optional[Mapping[str, Any]], build_id: str) -> bool:
+    """Is ``build_id`` the newest Build the assessment Card's trusted header was created for?"""
+    return card is not None and _PREVIOUS_BUILD_RE.findall(card_header_block(card.get("body")))[-1:] == [build_id]
+
+
+def build_assessment(tasks: Any, unit: Optional[str], build_id: str) -> Optional[dict[str, Any]]:
+    """The Unit's newest assessment Card, archived too, when it was created for ``build_id``, else ``None``."""
+    card = newest_assessment(tasks, unit)
+    return card if assesses_build(card, build_id) else None
+
+
+def early_wait(tasks: Sequence[Any], unit: Optional[str], build_id: str, decision: Optional[Mapping[str, Any]],
+               repeats: Sequence[str]) -> list[str]:
+    """The repeated blockers another Build must wait on below the Retry limit (``[]``: none).
+
+    A governing ``decision`` on the assessment of the newest Build ``build_id`` ends the wait and has its own effect;
+    one on an older Build's assessment does not. Until then the ids that Build's assessment (`build_assessment`) is
+    stamped with keep it, whatever is reported later; without such a stamp, the ``repeats`` confirmed now.
+    """
+    if decision is not None and assesses_build(_assessment_card(tasks, decision["assessment_card_id"]), build_id):
+        return []
+    card = build_assessment(tasks, unit, build_id)
+    return parse_repeated_blockers(card["body"] if card else None) or list(repeats)
+
+
 # --- Assessment outcome ------------------------------------------------------------------------------------------
 
 
@@ -474,10 +617,14 @@ def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[
     """The assessment Card body: trusted header, read-only deliverable, Information Barrier, then the full ledger.
 
     ``header`` carries ``full_repo``, ``repo_path``, ``workstream``, ``unit_line``, ``retries_used``,
-    ``max_retries``, ``spec_path``, ``diff_command`` and optionally the Workstream's ``mode``; ``builds`` every previous
-    Build Card ``(id, title)``.
+    ``max_retries``, ``spec_path``, ``diff_command`` and optionally the Workstream's ``mode`` and the ``repeated``
+    blocker ids that stopped it below the limit; ``builds`` every previous Build Card ``(id, title)``.
     """
     h = header
+    repeated = " ".join(f"`{i}`" for i in h.get("repeated") or ())
+    why = (f"A completed repair left the same blocking findings open ({repeated}), so no further automatic Retry runs."
+           if repeated else "The Unit reached its Retry limit.")
+    stamp = f"{REPEATED_LABEL} {repeated}\n" if repeated else ""
     previous = "".join(f"- Previous Build Card: `{cid}` ({_shown(title)})\n" for cid, title in builds)
     return (
         "## Factonio Retry Assessment Card\n"
@@ -485,11 +632,12 @@ def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[
         f"- Workstream: `{h['workstream']}`\n"
         f"{h['unit_line']}"
         f"- Retry assessment: retries {h['retries_used']} of {h['max_retries']}\n"
+        f"{stamp}"
         f"- Specification: `{h['spec_path']}`\n"
         f"- Cumulative diff of the newest Change: `{h['diff_command']}`\n"
         f"{previous}\n"
         "## Assessment\n"
-        "The Unit reached its Retry limit. Decide, read-only, exactly one outcome for the owner: `complete_fix` (one "
+        f"{why} Decide, read-only, exactly one outcome for the owner: `complete_fix` (one "
         "more Build can fix every remaining violation), `different_approach`, `spec_conflict` or "
         f"`verification_problem`.{_choices_rule(h.get('mode'))} Each previous Build Card body (`hermes kanban show "
         "<id>`) is an earlier Retry brief.\n"
