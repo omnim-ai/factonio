@@ -1,5 +1,5 @@
 """Real `hermes factonio` CLI subprocesses on the owner-only surfaces (`harness approve`, `cache prune`,
-`specialists set|remove`, `pause`, `resume`).
+`specialists set|remove`, `pause`, `resume`) and the owner-only fork settings of `add|update`.
 
 The worker-context refusal controls always run, Kanban workers included (the worker-ancestor ones need Linux
 `/proc`). The owner-context flows (register ->
@@ -144,6 +144,14 @@ def _remove_home(home: Path) -> None:
     shutil.rmtree(home)
 
 
+def _offline_path(root: Path) -> str:
+    """A ``PATH`` whose ``gh`` always fails, so registration reads nothing from GitHub."""
+    (root / "bin").mkdir()
+    (root / "bin" / "gh").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (root / "bin" / "gh").chmod(0o755)
+    return f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}"
+
+
 @contextlib.contextmanager
 def _hermes() -> Iterator[_Hermes]:
     """The subprocesses' HERMES_HOME lives outside `isolated_hermes_home` (which holds the fixture repo) so its
@@ -251,6 +259,21 @@ class TestWorkerContextRefusal(unittest.TestCase):
             self.assertEqual(_tree(h.data), before)
             self.assertFalse((h.data / "trail.db").exists())
 
+    def test_a_worker_marker_or_ancestor_refuses_fork_settings_with_zero_mutations(self) -> None:
+        with _hermes() as h:
+            before = (_tree(h.data), _tree(h.repo))
+            runners: list[tuple[str, Any]] = [("env marker", lambda *argv: h.run(*argv, HERMES_KANBAN_TASK="t_probe"))]
+            if os.path.isdir("/proc"):
+                runners.append(("ancestor marker", h.via_worker_ancestor))
+            for name, run in runners:
+                for argv in (("update", h.slug, "--integration-merge-policy", "auto", "--max-retries", "9"),
+                             ("update", h.slug, "--clear-integration"),
+                             ("add", "acme/app", "--no-clone", "--integration-publish-policy", "auto")):
+                    code, res = run(*argv)
+                    self.assertEqual((code, res["ok"]), (1, False), (name, argv, res))
+                    self.assertIn("Owner-only field(s) integration_", res["error"], (name, argv))
+            self.assertEqual((_tree(h.data), _tree(h.repo)), before)
+
     def test_ci_never_skips_the_owner_context_flows(self) -> None:
         ci = (PLUGIN_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn('FACTONIO_REQUIRE_OWNER_CLI_TESTS: "1"', ci)
@@ -297,6 +320,25 @@ class TestOwnerContextCli(unittest.TestCase):
                              [(res["decision_id"], "cli", "No more units planned")])
             code, missing = h.run("done", "acme-svc-none")
             self.assertEqual((code, missing["ok"], missing["not_found"]), (1, False, True), missing)
+
+    def test_fork_settings_add_update_and_clear(self) -> None:
+        from factonio import trail
+
+        with _hermes() as h, isolated_hermes_home() as fixtures:
+            checkout = _make_repo(fixtures, "app")
+            _git(checkout, "remote", "add", "origin", "https://github.com/acme/app.git")
+            _git(checkout, "remote", "add", "fork", "git@github.com:me/app.git")
+            code, res = h.run("add", "acme/app", "--path", str(checkout), "--no-clone", "--integration-remote", "fork",
+                              "--integration-repo", "me/app", PATH=_offline_path(fixtures))
+            self.assertEqual((code, res["repo"]["integration_repo"]), (0, "me/app"), res)
+            code, res = h.run("update", "acme/app", "--integration-publish-policy", "auto")
+            self.assertEqual((code, res["repo"]["integration_publish_policy"]), (0, "auto"), res)
+            code, res = h.run("update", "acme/app", "--integration-repo", "acme/app")
+            self.assertEqual((code, res["ok"]), (1, False), res)
+            code, res = h.run("update", "acme/app", "--clear-integration")
+            self.assertEqual((code, "integration_repo" in res["repo"]), (0, False), res)
+            rows = trail.query_decisions(repo="acme-app", db_path=h.data / "trail.db")
+            self.assertEqual([(r["decision"], r["actor"]) for r in rows], [("update_repo", "cli")] * 3)
 
     def test_specialist_policy_set_list_and_remove(self) -> None:
         with _hermes() as h:
