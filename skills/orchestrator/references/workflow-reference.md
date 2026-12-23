@@ -39,7 +39,17 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 
 ### Two-stage Verify: Mechanical Verification, then AI Verification (§4.1)
 
-**Mechanical Verification (zero-LLM)** runs synchronously inside `factonio_spawn_verify` before any Verify Card exists. It spawns no Kanban Card, no daemon and no model call:
+**Following a Verify:** `factonio_spawn_verify` waits about 10 s for the whole invocation (Mechanical Verification, then Card creation), then replies. The Verify itself runs once, to its end, whether or not anyone asks about it.
+
+| `state` | Meaning | Next |
+| --- | --- | --- |
+| `running` | Not finished: neither a rejection nor a success. Carries `verify_run_id`. | `factonio_status(verify_run_id=...)`, with no other argument. Never start another Verify to poll. |
+| `pass` | The invocation succeeded: its Cards exist (or `mechanical_only` was asked). Not an AI Verdict. | Wait for the Verdicts. |
+| `fail` | Finished without a round: failed gate, pending CI (`mechanical_verify_status: pending`), refused Cards or an error. | Act on `mechanical_verify_reasons`, `public_errors` or `error`; after pending CI settles, start again. |
+
+A handle lives in the plugin host only (lost on restart, or after 64 later runs finish) and belongs to one Hermes home and board. An unknown handle, or a status reply without the same `verify_run_id` (an older host), says nothing about the checks: read the Decision Trail (`mechanical_verify`, `spawn_verify`) and the Cards before starting again. `hermes factonio verify` still waits for the end.
+
+**Mechanical Verification (zero-LLM)** runs inside `factonio_spawn_verify` before any Verify Card exists. It spawns no Kanban Card, no daemon and no model call:
 
 1. **Remote CI pre-gate** (published PRs only), decided by the pure `formal_verification.evaluate_ci_pre_gate` from the resolved `gate_verify_on_ci` policy (call override -> per-Repository `gate_verify_on_ci` -> global `default_gate_verify_on_ci`, default `auto`; invalid or corrupt values fail closed):
 
