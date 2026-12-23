@@ -46,17 +46,19 @@ def hook_metadata_md(hook: dict[str, Any]) -> str:
             parts.append(f"{key}: `{str(value).lower() if isinstance(value, bool) else value}`")
     if hook.get("report") is not None:
         parts.append(f"report: `{report_md(hook['report'])}`")
+    if hook.get("resource") is not None:
+        parts.append(f"resource: `{report_md(hook['resource'])}`")
     return f" [{'; '.join(parts)}]" if parts else ""
 
 
 def report_md(report: Any) -> str:
-    """A hook ``report`` (canonical: `ports.ReportConfig.to_dict` key order) as compact JSON for a `verify.md` code
+    """A hook ``report`` or ``resource`` (canonical: `ports.ReportConfig.to_dict` key order) as compact JSON for a `verify.md` code
     span (a backtick is escaped as ``\\u0060``, which JSON decodes back, so the span never breaks)."""
     return json.dumps(report, separators=(",", ":")).replace("`", "\\u0060")
 
 
 def parse_report_md(text: str) -> Any:
-    """The JSON value a `verify.md` ``report`` code span spells; unparsable text stays a string so validation
+    """The JSON value a `verify.md` ``report`` or ``resource`` code span spells; unparsable text stays a string so validation
     rejects it."""
     try:
         return json.loads(text)
@@ -66,7 +68,7 @@ def parse_report_md(text: str) -> Any:
 
 # Built from every key `hook_metadata_md` renders, so a rendered key is never silently dropped on parse.
 HOOK_META_RE = re.compile(
-    r"\b(" + "|".join((*HOOK_META_KEYS, "report")) + r"):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"\b(" + "|".join((*HOOK_META_KEYS, "report", "resource")) + r"):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
@@ -101,7 +103,7 @@ def parse_hook_metadata_md(rest: str) -> dict[str, Any]:
             meta[key] = md_number(first)
         elif key == "mutation_proof":
             meta[key] = {"command": md_json_argv(first) or first}
-        elif key == "report":
+        elif key in ("report", "resource"):
             meta[key] = parse_report_md(first)
         else:
             meta[key] = first

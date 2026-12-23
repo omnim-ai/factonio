@@ -836,6 +836,16 @@ A hook that cannot share the machine runs alone first ([Manual](https://factonio
 - `harness init --force` keeps the schedule, and refuses to write when it no longer matches the hooks. Without `hook_batches`, every hook runs even after a required failure.
 - Upgrade Factonio everywhere the Harness runs before adding the field: earlier versions reject it.
 
+### Hook resource requests
+
+A hook can declare that it needs slots of one named host resource.
+
+- `"resource": {"name": "browser", "slots": 2}` on schema-v3+ hooks. Both fields are required and no other is allowed. `name` matches `[a-z][a-z0-9_]{0,47}` and `slots` is an integer from 1 to 4096. v2 and verify.md hooks may not declare it.
+- The request never sets capacity: that belongs to the host owner. `harness check` validates a request without reading this host's capacity.
+- Declaring, editing, moving or dropping a request changes the owner approval digest (`hook_resources`), and a run cannot drop it from an approved hook. Host capacity is not part of the digest.
+- **Not executable yet:** this version cannot reserve slots, so a hook with a request is refused even when approved (`hook did not run: this Factonio version cannot reserve host resource <name>`). A required one fails the run.
+- A hook scheduled in `hook_batches` may declare a request: while requests are refused, a required one stops every later batch.
+
 ### Changed-files hand-off
 
 Hooks learn which paths changed since the base ([Manual](https://factonio.omnim.ai/docs/guides/fast-builds/#changed-files-hand-off)).

@@ -14,7 +14,7 @@ from ..config.config import repro_dir_path
 from ..foundation.journey_contract import JourneyContract, format_ms, validate_journeys
 from ..foundation.vocabulary import is_v3_plus_manifest
 from ..harness import HARNESS_DIR_NAME, validate_runtime
-from ..harness.schema_parts.hook_rules import JOURNEY_PARSER
+from ..harness.schema import JOURNEY_PARSER
 from ..trail import contains_holdout_reference
 from .common import facade, shell_block
 

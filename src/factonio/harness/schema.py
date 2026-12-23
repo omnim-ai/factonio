@@ -1,7 +1,8 @@
 """Pure-core harness schema: constants, glob matching and hook / probe / manifest validation (no I/O).
 
 This module is the facade of the stdlib-only `schema_parts/` (`constants`, `glob_fields`, `hook_batches`,
-`hook_rules`, `run_text`) and re-exports every public name they define. It keeps every validator that reads a Foundation registry, validator or
+`hook_rules`, `resource_request`, `run_text`) and re-exports every public name they define (`resource_request` belongs
+to `resource_queue` too, so only its validator is used here). It keeps every validator that reads a Foundation registry, validator or
 vocabulary name (a part importing anything would be less stable than this facade) and every name callers patch on
 this module (`cache_env_subpaths`).
 """
@@ -77,10 +78,12 @@ from .schema_parts.hook_rules import (
     journey_hook_errors, parse_hooks_input,
     parse_hooks_list, validate_bounds, validate_command, validate_hook_command, validate_mutation_command,
     COVERED_FILE_MODES as COVERED_FILE_MODES, DEFAULT_SETUP_TIMEOUT as DEFAULT_SETUP_TIMEOUT,
+    JOURNEY_PARSER as JOURNEY_PARSER,
     SETUP_STATUSES as SETUP_STATUSES, covered_content_digest as covered_content_digest,
     covered_digest_fresh as covered_digest_fresh, covered_file_mode as covered_file_mode, fmt_cmd as fmt_cmd,
     gap_waiver_label as gap_waiver_label, md_json_argv as md_json_argv, str_feature_map as str_feature_map,
 )
+from .schema_parts.resource_request import ResourceError, parse_request
 from .schema_parts.run_text import (
     BAD_SCENARIO_ENTRIES_ERROR, CONTAINER_CACHE_PREFIX, CONTAINER_CACHE_ROOT_RE, ENV_EXIT_CODES,
     MAX_SHOWN_MUTATION_PATHS, PUBLIC_EXCERPT_CHARS, SCENARIO_DIR_PLACEHOLDER, SENSITIVITY_PROBE_KEYS,
@@ -128,7 +131,19 @@ def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
     hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
     if "report" in raw:
         hook["report"] = validate_hook_report(raw["report"], kind, f"hooks[{idx}] ({name})")
+    if "resource" in raw:
+        hook["resource"] = validate_hook_resource(raw["resource"], f"hooks[{idx}] ({name})")
     return hook
+
+
+def validate_hook_resource(value: Any, label: str) -> dict[str, Any]:
+    """The canonical ``{"name", "slots"}`` host resource request of a hook. Whether this host defines the pool or has
+    room is not a schema question."""
+    try:
+        request = parse_request(value)
+    except ResourceError as exc:
+        raise ValueError(f"{label}.resource is invalid: {exc}") from None
+    return {"name": request.name, "slots": request.slots}
 
 
 def validate_hook_report(value: Any, kind: str, label: str) -> dict[str, Any]:
@@ -165,7 +180,7 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
 def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
     """One error per `V3_ONLY_HOOK_KEYS` / `FLAKE_META_KEYS` key a hook of ``hooks`` declares unless ``manifest`` is a
     schema-v3+ harness.json (a v2, unsupported or absent manifest never runs a report gate, schedules an exclusive
-    hook nor repeats a flaky one), then the `reserved_kind_version_errors` and the `journey_hook_errors` (journey
+    hook, repeats a flaky one nor reserves a host resource), then the `reserved_kind_version_errors` and the `journey_hook_errors` (journey
     contracts need schema v4)."""
     report_errors = [] if is_v3_plus_manifest(manifest) else [
         f"{label}[{idx}].{key} requires a schema_version 3 harness.json ({MIGRATE_HINT})"

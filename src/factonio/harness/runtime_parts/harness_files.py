@@ -297,7 +297,7 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
                     info: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
     """Validated hooks to run (when ``hooks`` is None those of ``info``, else discovered here), filtered to
     ``kinds``. A hook
-    declaring ``report``, ``exclusive`` or ``flake_runs`` is rejected unless the harness (the discovered one, else
+    declaring ``report``, ``exclusive``, ``resource`` or ``flake_runs`` is rejected unless the harness (the discovered one, else
     ``manifest``: explicit ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json
     (`hook_report_version_errors`). A manifest declaring ``hook_batches`` must validate as a whole
     (`validate_manifest`), so a schedule its schema does not accept never runs as a flat list; its
