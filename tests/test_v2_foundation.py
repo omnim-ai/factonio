@@ -1274,6 +1274,15 @@ class TestPublishAvailability(unittest.TestCase):
         self.assertEqual({k for k in set(before) | set(after) if before.get(k) != after.get(k)
                           and not k.endswith(("-wal", "-shm"))}, set())
 
+    def test_a_restarted_process_never_restores_an_expired_ready_view(self):
+        from tests.test_projection_store import _restart
+
+        self._post({})
+        self.assertEqual(self._served(), self.READY)
+        _restart()
+        with mock.patch.object(self.core, "VALID_FOR_MS", 0):
+            self.assertEqual(self._served(), self.CHECKING)
+
     def test_an_observation_change_reprojects_only_its_own_workstream(self):
         from factonio.projections import workstreams as ws
 
