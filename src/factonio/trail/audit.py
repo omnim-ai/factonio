@@ -17,6 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional, Sequence, Union
 
+from ..config.config import resolve_repo_slug
 from ..foundation.validators import (
     OWNER_REPO_RE,
     parse_forge_repo_spec,
@@ -43,7 +44,6 @@ from .store import (
     query_trail_ro,
     read_trail_snapshot,
     resolve_db_path,
-    resolve_repo_slug,
     row_to_dict,
     row_workstream,
     trail_db_exists,
@@ -599,8 +599,8 @@ def audit_trail_on_conn(
         "card_id": card_id or None,
     }
     with read_trail_snapshot(conn):
-        where_sql, params = filter_sql(workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=None,
-                                       workstream_col=workstream_column(conn, "decisions"))
+        where_sql, params = filter_sql(workstream=workstream, repo=repo, repo_slug=resolve_repo_slug(repo), phase=phase,
+                                       card_id=card_id, since=None, workstream_col=workstream_column(conn, "decisions"))
         rows = conn.execute(
             f"SELECT rowid AS _seq, * FROM decisions{where_sql} ORDER BY ts ASC, rowid ASC", params
         ).fetchall()

@@ -14,7 +14,7 @@ from pathlib import Path
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Iterator, Optional
 
-from ..config.config import WORKSTREAM_MODES
+from ..config.config import WORKSTREAM_MODES, resolve_repo_slug
 from ..foundation.validators import (
     decision_request_fingerprint,
     is_full_sha,
@@ -62,7 +62,6 @@ from .store import (
     read_trail_snapshot,
     require_board_history,
     resolve_db_path,
-    resolve_repo_slug,
     trail_db_exists,
     row_to_dict,
     row_workstream,
@@ -454,8 +453,9 @@ def _where(
     conn: sqlite3.Connection, f: Mapping[str, Any], ids: Optional[tuple[list[str], list[str]]], alias: str = ""
 ) -> tuple[str, list[Any]]:
     return filter_sql(
-        workstream=f.get("workstream"), repo=f.get("repo"), phase=f.get("phase"), card_id=f.get("card_id"),
-        since=f.get("since"), alias=alias, actor=f.get("actor"), q=f.get("q"), signal=f.get("signal"),
+        workstream=f.get("workstream"), repo=f.get("repo"), repo_slug=resolve_repo_slug(f.get("repo")),
+        phase=f.get("phase"), card_id=f.get("card_id"), since=f.get("since"), alias=alias,
+        actor=f.get("actor"), q=f.get("q"), signal=f.get("signal"),
         include_superseded=f.get("include_superseded"), attention_ids=ids,
         workstream_col=workstream_column(conn, "decisions"),
     )
@@ -600,7 +600,7 @@ def query_decisions_by_name(
         return []
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
         where_sql, params = filter_sql(
-            workstream=workstream, repo=None, phase=phase, card_id=None, since=since,
+            workstream=workstream, repo=None, repo_slug=None, phase=phase, card_id=None, since=since,
             include_superseded=include_superseded, workstream_col=workstream_column(conn, "decisions"),
         )
         clause = f"{where_sql} AND decision = ?" if where_sql else " WHERE decision = ?"
@@ -642,8 +642,8 @@ def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: s
         return []
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
         where_sql, params = filter_sql(
-            workstream=workstream, repo=None, phase=None, card_id=None, since=None, include_superseded=True,
-            workstream_col=workstream_column(conn, "decisions"),
+            workstream=workstream, repo=None, repo_slug=None, phase=None, card_id=None, since=None,
+            include_superseded=True, workstream_col=workstream_column(conn, "decisions"),
         )
         names = f"decision IN ({','.join('?' for _ in decisions)})"
         clause = f"{where_sql} AND {names}" if where_sql else f" WHERE {names}"

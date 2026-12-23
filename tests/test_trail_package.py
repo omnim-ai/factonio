@@ -240,12 +240,15 @@ def _imports(path: Path) -> set[str]:
 
 class TestPackageLayering(unittest.TestCase):
     def test_submodules_import_only_layer0_config_and_lower_trail_modules(self):
-        allowed_external = {"config.config", "foundation.vocabulary", "foundation.validators"}
+        above_config = {"config.config", "foundation.vocabulary", "foundation.validators"}
+        # The store sits below config: it takes the SQLite helpers from their own module and never reads the registry.
+        store_only = {"foundation.store_kanban", "foundation.vocabulary", "foundation.validators"}
         order = ["trail.store", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render",
                  "trail.countersign", "trail.loosening_acceptance", "trail.pause"]
         for name in SUBMODULES:
             deps = _imports(PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py")
             internal = {d for d in deps if d.startswith("trail")}
+            allowed_external = store_only if name == "store" else above_config
             self.assertEqual(deps - internal - allowed_external, set(), name)
             self.assertNotIn("trail", deps, f"{name} must not import the facade package")
             mine = order.index(f"trail.{name}")

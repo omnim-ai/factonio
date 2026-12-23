@@ -12,10 +12,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Union
 
+from ..config.config import resolve_repo_slug
 from ..foundation.validators import normalize_repo
 from ..foundation.vocabulary import RECALL_CATEGORIES, has_holdout_reference, redact_holdout_text
 from .audit import phase_family
-from .store import facade, resolve_db_path, resolve_repo_slug, row_to_dict, row_workstream, workstream_column
+from .store import facade, resolve_db_path, row_to_dict, row_workstream, workstream_column
 
 RECALL_DEFAULT_LIMIT = 12
 RECALL_MAX_LIMIT = 100
