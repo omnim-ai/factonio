@@ -3,7 +3,8 @@
 import type { ReactNode } from 'react'
 import { fmtDur, plural } from '../pure/formatters'
 import type { CardV2, EarlierRunV2, RunCountsV2 } from '../types/api.generated'
-import { ToneGlyph } from './Cell'
+import { StateMark, ToneGlyph } from './Cell'
+import { displayView } from './Spine'
 
 const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
 
@@ -53,11 +54,17 @@ export function PastRun({ glyph, children, secs }: { glyph: ReactNode; children:
   </li>
 }
 
+/** What an earlier run waited for (a question, a dependency), else its served tone. */
+const RunGlyph = ({ run }: { run: EarlierRunV2 }) => {
+  const view = displayView(run.display_status)
+  return view === null ? <ToneGlyph tone={run.tone} /> : <StateMark view={view} />
+}
+
 /** Every earlier run of a Card, oldest first (an older backend serves none). */
 export function EarlierRuns({ card }: { card: CardV2 | undefined }) {
   const runs: readonly EarlierRunV2[] = Array.isArray(card?.earlier_runs) ? card.earlier_runs : []
   if (card === undefined || runs.length === 0) return null
   return <ol className="fc2-pasts" aria-label={`Earlier runs of ${card.title}, oldest first`}>
-    {runs.map((r, i) => <PastRun key={String(i)} glyph={<ToneGlyph tone={r.tone} />} secs={r.active_seconds}>{r.label}</PastRun>)}
+    {runs.map((r, i) => <PastRun key={String(i)} glyph={<RunGlyph run={r} />} secs={r.active_seconds}>{r.label}</PastRun>)}
   </ol>
 }

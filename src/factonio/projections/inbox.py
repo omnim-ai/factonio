@@ -165,9 +165,10 @@ def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], comm
     state = (facts or {}).get("state")
     if facts is None or (state == "owner_decision" and not any(a["enabled"] for a in acts)):
         return []
-    ident, reason = (common["workstream"], unit["key"], facts["card_id"]), retry_limit.LANE_REASONS[facts["status"]]
+    ident = (common["workstream"], unit["key"], facts["card_id"])
     kw = {**common, "card_id": facts["card_id"], "created_ms": facts["created_ms"] or common["created_ms"]}
     if state != "owner_decision":
+        reason = retry_limit.LANE_REASONS[facts["status"]]
         item = make_item("retry_limit_decision", ident, lane="handled", lane_reason=reason, context=reason, **kw)
         return [{**item, "sentence": reason}]
     item = make_item("retry_limit_decision", ident, context=common["title"], actions_=acts,

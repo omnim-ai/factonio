@@ -518,6 +518,280 @@ class TestUnitOrder(unittest.TestCase):
             self.assertEqual(client.get(f"{API}/v2/workstreams/ws-none").status_code, 404)
 
 
+WS_GATE = "ws-gate"
+
+
+class TestHumanGateStatus(unittest.TestCase):
+    """A question to the owner, a Design to approve, a passive wait and a real failure stay four served states on both
+    `/v2` reads of one board (real Kanban and trail stores, the real router)."""
+
+    def setUp(self) -> None:
+        from hermes_cli import kanban_db, kanban_db_dispatch
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        self.kb, self.dispatch, self.connect = kanban_db, kanban_db_dispatch, connect_closing
+
+    def _row(self, cid: str, phase: str, status: str = "done", kind: Any = None, **meta: Any) -> dict[str, Any]:
+        framing = phase in ("define", "design")
+        body = meta.pop("body", "")
+        return {"id": cid, "title": f"[{phase}] {cid}", "status": status, "block_kind": kind, "skill": f"factonio:{phase}",
+                "body": body, "meta": None if framing or status == "ready" else {"repo": "acme/api", "pr_number": 1, "head_sha": SHA, **meta}}
+
+    def _read(self, rows: list[dict[str, Any]], *decisions: tuple[str, str]) -> dict[str, Any]:
+        """The served detail of ``rows`` (created in order), after checking that repeated reads and the list agree."""
+        from factonio import trail
+
+        with _home() as home:
+            _fixtures()[1]._insert_cards(home / "kanban.db", WS_GATE, [{**r, "offset": 10 * i} for i, r in enumerate(rows)])
+            for decision, card in decisions:
+                trail.log_decision(decision, workstream=WS_GATE, card_id=card, phase="design", why="Looks right", actor="human")
+            api, client = _client()
+            reads = []
+            for _ in range(2):
+                res = client.get(f"{API}/v2/workstreams/{WS_GATE}")
+                self.assertEqual(res.status_code, 200, res.text)
+                api._schemas.WorkstreamDetailResponse.model_validate(res.json())
+                listing = client.get(f"{API}/v2/workstreams", params={"scope": "global"})
+                self.assertEqual(listing.status_code, 200, listing.text)
+                api._schemas.WorkstreamListResponse.model_validate(listing.json())
+                [row] = listing.json()["workstreams"]
+                reads.append(detail := res.json())
+                for key in ("framing", "framing_steps"):
+                    self.assertEqual(row[key], detail[key])
+                for listed, unit in zip(row["units"], detail["units"], strict=True):
+                    for key in ("spine", "stage_hints", "featured_stage", "activity"):
+                        self.assertEqual(listed[key], unit[key], key)
+                    self.assertEqual(unit["spine"], [s["status"] for s in unit["stage_flow"]])
+            self.assertEqual(reads[0]["framing_steps"], reads[1]["framing_steps"])
+            self.assertEqual(reads[0]["units"], reads[1]["units"])
+            missing = client.get(f"{API}/v2/workstreams/ws-none")
+            self.assertEqual((missing.status_code, missing.json()["detail"]["code"]), (404, "not_found"))
+        return reads[0]
+
+    def _step(self, phase: str, rows: list[dict[str, Any]], *decisions: tuple[str, str]) -> tuple[Any, ...]:
+        """``(framing word, step status, latest display status, its raw status)``; the step's card row says the same."""
+        detail = self._read(rows, *decisions)
+        step = next(s for s in detail["framing_steps"] if s["phase"] == phase)
+        card = next(c for c in detail["framing_cards"] if c["id"] == step["latest"]["card_id"])
+        self.assertEqual(card["display_status"], step["latest"]["display_status"])
+        return detail["framing"][phase], step["status"], card["display_status"], card["status"]
+
+    def test_a_define_question_a_hard_block_and_triage_with_a_stale_kind(self):
+        for status, kind, want in (("blocked", "needs_input", ("needs_input", "needs_input", "needs_input")),
+                                   ("blocked", "capability", ("attention", "fail", "blocked")),
+                                   ("blocked", "transient", ("attention", "fail", "blocked")),
+                                   ("blocked", None, ("attention", "fail", "blocked")),
+                                   ("triage", "needs_input", ("attention", "fail", "blocked")),
+                                   ("ready", None, ("queued", "pending", "queued"))):
+            with self.subTest(status=status, kind=kind):
+                self.assertEqual(self._step("define", [self._row("t_df", "define", status, kind)]), (*want, status))
+
+    def test_a_design_awaits_approval_until_decided_and_a_newer_block_outranks_an_older_wait(self):
+        define, design = self._row("t_df", "define"), self._row("t_ds", "design")
+        waiting = ("awaiting", "awaiting", "awaiting")
+        self.assertEqual(self._step("design", [define, design]), (*waiting, "done"))
+        self.assertEqual(self._step("design", [define, self._row("t_ds", "design", "review")]), (*waiting, "review"))
+        self.assertEqual(self._step("design", [define, design], ("approve_design", "t_ds")), ("done", "pass", None, "done"))
+        newer = self._row("t_d2", "design", "ready")  # the step speaks for the Design awaiting approval, not the newer queue
+        self.assertEqual(self._step("design", [define, design, newer]), (*waiting, "done"))
+        self.assertEqual(self._step("design", [define, design, newer], ("approve_design", "t_ds")), ("queued", "pending", "queued", "ready"))
+        asks = self._row("t_d2", "design", "blocked", "needs_input")
+        self.assertEqual(self._step("design", [define, asks]), ("needs_input", "needs_input", "needs_input", "blocked"))
+        self.assertEqual(self._step("design", [define, design, asks]), ("needs_input", "needs_input", "needs_input", "blocked"))
+        stuck = self._row("t_d2", "design", "triage", "needs_input")
+        self.assertEqual(self._step("design", [define, design, stuck]), ("attention", "fail", "blocked", "triage"))
+
+    def _unit(self, *rows: dict[str, Any]) -> dict[str, Any]:
+        [unit] = self._read(list(rows))["units"]
+        return unit
+
+    def test_a_build_question_a_hard_block_a_queue_and_a_replaced_question(self):
+        for status, kind, want in (("blocked", "needs_input", ("needs_input", None, "needs_input")),
+                                   ("blocked", "capability", ("fail", "blocked", "blocked")),
+                                   ("triage", "needs_input", ("fail", "blocked", "blocked")),
+                                   ("ready", None, ("pending", "waiting", "queued")), ("running", None, ("running", None, None))):
+            with self.subTest(status=status, kind=kind):
+                unit = self._unit(self._row("t_b", "build", status, kind))
+                [card] = unit["rounds"][-1]["cards"]
+                self.assertEqual((unit["spine"][0], unit["stage_hints"].get("build"), card["display_status"], card["status"]),
+                                 (*want, status))
+                # Nothing after the Build has evidence yet: no hint, `Not started`.
+                self.assertEqual((unit["spine"][1:], set(unit["stage_hints"]) - {"build"}), (["pending"] * 3, set()))
+        unit = self._unit(self._row("t_b1", "build", "blocked", "needs_input"), self._row("t_b2", "build"))
+        self.assertEqual((unit["spine"][0], unit["stage_hints"]), ("pass", {}))
+
+    def test_among_stopped_checks_a_rejection_or_hard_block_outranks_a_question_and_a_question_a_warning(self):
+        asks, hard = ("blocked", "needs_input"), ("blocked", "capability")
+        cases = ((("done", None, "pass"), (*asks, None), "needs_input", None, (None, "needs_input")),
+                 (("done", None, "reject"), (*asks, None), "fail", None, (None, "needs_input")),
+                 ((*hard, None), (*asks, None), "fail", "blocked", ("blocked", "needs_input")),
+                 (("done", None, "inconclusive"), (*asks, None), "needs_input", None, (None, "needs_input")),
+                 (("done", None, "pass"), (*asks, "inconclusive"), "needs_input", None, (None, "needs_input")),
+                 (("done", None, "pass"), (*asks, "reject"), "fail", None, (None, None)),
+                 (("running", None, None), (*asks, None), "running", None, (None, "needs_input")),
+                 (("done", None, "pass"), ("ready", None, None), "pending", "waiting", (None, "queued")))
+        for panel in (False, True):
+            for code, behavior, stage, hint, shown in cases:
+                with self.subTest(panel=panel, code=code, behavior=behavior):
+                    rows = [self._row("t_b", "build")]
+                    for cid, phase, (status, kind, verdict) in (("t_c", "verify-code", code), ("t_v", "verify-behavior", behavior)):
+                        body = f"- Verification panel: `{PANEL}` (rigor=`high`, vendor=`openai`, model=`gpt-6`)\n" if panel else ""
+                        rows.append(self._row(cid, phase, status, kind, body=body, **({"verdict": verdict} if verdict else {})))
+                        rows[-1]["body"] += "https://github.com/acme/api/pull/1\n"
+                    unit = self._unit(*rows)
+                    self.assertEqual((unit["spine"][2], unit["stage_hints"].get("ai_verification")), (stage, hint))
+                    self.assertEqual(tuple(_card_of(unit, c)["display_status"] for c in ("t_c", "t_v")), shown)
+                    self.assertEqual(unit["panel"] is not None, panel)
+                    if panel:
+                        self.assertEqual({lane["card_id"]: lane["display_status"] for lane in unit["panel"]["lanes"]},
+                                         dict(zip(("t_c", "t_v"), shown, strict=True)))
+
+    def test_evidence_survives_a_build_retry_and_round_marks_keep_the_question(self):
+        body = "https://github.com/acme/api/pull/1\n"
+        unit = self._unit(self._row("t_b1", "build"), self._row("t_c1", "verify-code", body=body, verdict="reject"),
+                          self._row("t_b2", "build", "blocked", "needs_input"))
+        self.assertEqual((unit["spine"], unit["stage_hints"]),
+                         (["needs_input", "pending", "pending", "pending"], {"ai_verification": "waiting"}))
+        self.assertEqual((unit["retry_summary"]["rounds"], unit["featured_stage"]), (["fail", "needs_input"], "build"))
+
+    def test_an_earlier_round_serves_the_outcome_of_its_governing_checks(self):
+        done, asks, hard = ("done", None), ("blocked", "needs_input"), ("blocked", "capability")
+        old, new = PANEL, PANEL[:-1] + ("0" if PANEL[-1] != "0" else "1")
+        cases = (([(old, *done, "reject"), (old, *asks, None)], "reject", None),
+                 ([(old, *done, "reject"), (old, *hard, None)], "reject", None),
+                 ([(old, *done, "pass"), (old, *asks, "reject")], "reject", None),
+                 ([(old, *done, "reject")], "reject", None),
+                 ([(old, *hard, None), (new, *done, "pass")], "pass", None),
+                 ([(old, *asks, None), (new, *done, "pass")], "pass", None),
+                 ([(old, *done, "reject"), (new, *asks, None)], None, "needs_input"),
+                 ([(old, *done, "pass"), (old, *asks, None)], "pass", "needs_input"),
+                 ([(old, *done, "inconclusive"), (old, *hard, None)], "inconclusive", "blocked"),
+                 ([(old, *asks, None), (old, *hard, None)], None, "blocked"),
+                 ([(None, *asks, None)], None, "needs_input"), ([(None, *hard, None)], None, "blocked"),
+                 ([(None, *hard, None), (None, *done, "pass")], "pass", None))
+        for lanes, verdict, display in cases:
+            with self.subTest(lanes=lanes):
+                rows = [self._row("t_b1", "build")]
+                for i, (panel, status, kind, said) in enumerate(lanes):
+                    body = f"- Verification panel: `{panel}` (rigor=`high`, vendor=`openai`, model=`gpt-6`)\n" if panel else ""
+                    rows.append(self._row(f"t_c{i}", "verify-code", status, kind, body=f"{body}https://github.com/acme/api/pull/1\n",
+                                          **({"verdict": said} if said else {})))
+                first = self._unit(*rows, self._row("t_b2", "build", "running"))["rounds"][0]
+                self.assertEqual((first["verdicts"].get("verify-code"), first["check_display"].get("verify-code")), (verdict, display))
+
+    def _ask(self, conn: Any, tid: str, kind: str = "needs_input") -> None:
+        self.assertIsNotNone(self.kb.claim_task(conn, tid))
+        self.assertTrue(self.kb.block_task(conn, tid, reason="Which port?", kind=kind))
+
+    def _unblock(self, conn: Any, tid: str) -> None:
+        self.assertTrue(self.kb.unblock_task(conn, tid))
+
+    def _promote(self, conn: Any, tid: str) -> None:
+        self.assertEqual(self.kb.promote_task(conn, tid, actor="owner"), (True, None))
+
+    def _move_to_todo(self, conn: Any, tid: str) -> None:
+        """The Kanban dashboard's own status PATCH, then the dispatcher's promotion."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from plugins.kanban.dashboard import plugin_api as kanban_api
+
+        app = FastAPI()
+        app.include_router(kanban_api.router)
+        res = TestClient(app).patch(f"/tasks/{tid}", json={"status": "todo"})
+        self.assertEqual((res.status_code, res.json()["task"]["status"]), (200, "todo"), res.text)
+        self.assertEqual(self.kb.recompute_ready(conn), 1)
+
+    def _give_up(self, conn: Any, tid: str, outcome: str) -> None:
+        """Two failed runs through the dispatcher's own failure recorder: the second one gives up."""
+        ends = outcome == "spawn_failed"  # a reclaim or crash has already closed its run
+        for tripped in (False, True):
+            self.assertIsNotNone(self.kb.claim_task(conn, tid))
+            if not ends:
+                with self.kb.write_txn(conn):
+                    self.kb._end_run(conn, tid, outcome=outcome, status=outcome, error="gone")
+                    conn.execute("UPDATE tasks SET status = 'ready', claim_lock = NULL WHERE id = ?", (tid,))
+                    self.kb._append_event(conn, tid, outcome, {})
+            self.assertIs(self.dispatch._record_task_failure(conn, tid, "gone", outcome=outcome, failure_limit=2,
+                                                           release_claim=ends, end_run=ends), tripped)
+
+    def _spend_budget(self, conn: Any, tid: str) -> None:
+        """The run that just asked was also the last one allowed: a give-up is recorded over its open question."""
+        self.assertTrue(self.dispatch._record_task_failure(conn, tid, "budget", outcome="timed_out", failure_limit=1,
+                                                         release_claim=True, end_run=True))
+
+    def _classify(self, conn: Any, tid: str) -> None:
+        self.assertTrue(self.kb.block_task(conn, tid, reason="Which port?", kind="needs_input"))
+
+    def _stopped(self, phase: str, *steps: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        """What one real ``phase`` Card that ``steps`` leave blocked serves, equal in list and detail: ``(status, hint or
+        framing word, display status, Inbox item kinds)`` and, for a Unit card, ``(badge, crash stop, earlier runs)``."""
+        with _home() as home, self.connect(db_path=home / "kanban.db") as conn:
+            if phase == "verify-code":
+                _fixtures()[1]._insert_cards(home / "kanban.db", WS_GATE, [{**self._row("t_b", "build"), "offset": 0}])
+            tid = self.kb.create_task(conn, title=f"[{phase}] acme/api#1", assignee="factonio", tenant=WS_GATE,
+                                 skills=[f"factonio:{phase}"], body="https://github.com/acme/api/pull/1\n")
+            for step, *args in steps:
+                step(conn, tid, *args)
+            self.assertEqual(self.kb.get_task(conn, tid).status, "blocked")
+            _, client = _client()
+            detail = client.get(f"{API}/v2/workstreams/{WS_GATE}").json()
+            [listed] = client.get(f"{API}/v2/workstreams", params={"scope": "global"}).json()["workstreams"]
+            inbox = [item["kind"] for item in client.get(f"{API}/v2/inbox").json()["items"]]
+        self.assertEqual((listed["framing"], listed["framing_steps"]), (detail["framing"], detail["framing_steps"]))
+        if phase in ("define", "design"):
+            step = next(s for s in detail["framing_steps"] if s["phase"] == phase)
+            [card] = detail["framing_cards"]
+            self.assertEqual(step["latest"]["display_status"], card["display_status"])
+            return (step["status"], detail["framing"][phase], card["display_status"], inbox), ()
+        [unit], [row] = detail["units"], listed["units"]
+        for key in ("spine", "stage_hints", "badge"):
+            self.assertEqual(row[key], unit[key], key)
+        at, stage = (0, "build") if phase == "build" else (2, "ai_verification")
+        card = _card_of(unit, tid)
+        return ((unit["spine"][at], unit["stage_hints"].get(stage), card["display_status"], inbox),
+                (unit["badge"], card["crash_stop"], [run["label"] for run in card["earlier_runs"]]))
+
+    def test_a_give_up_after_a_released_question_is_a_hard_block_whatever_released_or_triggered_it(self):
+        first_end = {"spawn_failed": "Failed to start", "reclaimed": "Interrupted", "crashed": "Crashed", "timed_out": "Timed out"}
+        for phase in ("build", "verify-code", "define", "design"):
+            unit = phase in ("build", "verify-code")
+            stuck = ("fail", "blocked" if unit else "attention", "blocked", [])
+            for release in (self._unblock, self._promote, self._move_to_todo):
+                for trigger, ended in first_end.items():
+                    with self.subTest(phase=phase, release=release.__name__, trigger=trigger):
+                        served, facts = self._stopped(phase, (self._ask,), (release,), (self._give_up, trigger))
+                        self.assertEqual(served, stuck)
+                        crashes = {"crashes": 2} if trigger in ("crashed", "timed_out") else None
+                        self.assertEqual(facts, ("Blocked", crashes, ["Needs input", ended]) if unit else ())
+
+    def test_a_give_up_keeps_a_question_nobody_released_and_one_asked_since(self):
+        never, last_run = (self._give_up, "spawn_failed"), ((self._ask,), (self._spend_budget,))
+        for phase in ("build", "verify-code", "define", "design"):
+            unit = phase in ("build", "verify-code")
+            stuck = ("fail", "blocked" if unit else "attention", "blocked", [])
+            asks = ("needs_input", None if unit else "needs_input", "needs_input", ["reply_blocked"])
+            for name, steps, want in (
+                    ("open question", ((self._ask,),), asks), ("no question", (never,), stuck),
+                    ("classified in place", (never, (self._classify,)), asks), ("asked on its last run", last_run, asks),
+                    ("asked after a released block", ((self._ask, "capability"), (self._promote,), *last_run), asks)):
+                with self.subTest(phase=phase, case=name):
+                    served, facts = self._stopped(phase, *steps)
+                    self.assertEqual(served, want)
+                    self.assertEqual(facts[:2], ("Needs reply" if want is asks else "Blocked", None) if unit else ())
+
+    def test_hints_and_display_codes_are_a_closed_optional_vocabulary(self):
+        unit = self._unit(self._row("t_b", "build", "ready"))
+        model = _schemas().UnitDetailV2
+        for hints in ({"build": "blocked"}, {"merge_gate": "x"}, {"define": "waiting"}):
+            with self.subTest(hints=hints), self.assertRaises(ValueError):
+                model.model_validate({**unit, "stage_hints": hints})
+        unit["rounds"][0]["cards"][0]["display_status"] = "Which port?"
+        with self.assertRaises(ValueError):
+            model.model_validate(unit)
+        del unit["rounds"][0]["cards"][0]["display_status"], unit["stage_hints"]  # an older backend
+        self.assertIsNone(model.model_validate(unit).stage_hints)
+
+
 class TestCaptureFixturesServedContract(unittest.TestCase):
     """The README capture fixtures serve the Merge Gate the way `workstream_units` does (`servedPayload`)."""
 

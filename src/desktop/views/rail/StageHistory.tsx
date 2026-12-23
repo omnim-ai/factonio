@@ -3,13 +3,12 @@
 // glyph and neutral word per cell, from served round indices, verdicts and receipts; an unavailable result is `—`.
 // A past round's own reruns stay in the Inspector.
 import type { ReactNode } from 'react'
-import { ToneGlyph } from '../../components/Cell'
 import { StateGlyph } from '../../components/Spine'
 import { fmtDur, plural } from '../../pure/formatters'
-import type { CardV2, MechanicalRunV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
-import { EarlierGlyph, cardLane, isBuild, isVerify, laneWord, phaseName, phaseOrder, verdictLabel, verdictTone } from './SpineLanes'
+import type { MechanicalRunV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
+import { EarlierGlyph, cardLane, isBuild, isVerify, laneView, phaseName, phaseOrder } from './SpineLanes'
 import type { Tax } from './SpineLanes'
-import { harnessRunState, stateWord } from './StageRows'
+import { checkOutcome, harnessRunState, stateWord } from './StageRows'
 
 const ROUNDS_MAX = 3
 const DASH = '\u2014'
@@ -49,8 +48,8 @@ export function BuildHistory({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy:
   const rows = earlier(unit).flatMap(r => {
     const c = r.cards.filter(isBuild).at(-1)
     if (c === undefined) return []
-    const done = <ToneGlyph tone={c.status === 'done' ? 'ok' : 'muted'} />
-    return [rowOf(r, [<Cell key="b" glyph={done} word={laneWord(cardLane(c), taxonomy, false)} />, secs(c.active_seconds)])]
+    const lane = cardLane(c)
+    return [rowOf(r, [<Cell key="b" glyph={<EarlierGlyph lane={lane} taxonomy={taxonomy} check={false} />} word={laneView(lane, taxonomy, false).word} />, secs(c.active_seconds)])]
   })
   return <History cols={[{ label: 'Build' }, { label: 'Time', kind: 'time' }]} rows={rows} />
 }
@@ -70,14 +69,14 @@ export function MechHistory({ unit }: { unit: UnitDetailV2 }) {
   return <History cols={[{ label: 'Harness' }, formal ? { label: 'Formal' } : { label: 'Time', kind: 'time' }]} rows={rows} />
 }
 
-/** One check's cell in a round: its served verdict, else its newest Card's served word; none ran: `—`. */
+/** One check's cell in a round: its served outcome, else its newest Card's word; none ran: `—`. */
 function checkCell(r: RoundV2, phase: string, taxonomy: Tax): ReactNode {
-  const v = r.verdicts[phase]
-  if (v !== undefined) return <Cell key={phase} glyph={<ToneGlyph tone={verdictTone(taxonomy, v)} />} word={verdictLabel(taxonomy, v)} />
-  const c: CardV2 | undefined = r.cards.filter(x => x.phase === phase).at(-1)
+  const said = checkOutcome(r, phase, taxonomy)
+  if (said !== null) return <Cell key={phase} glyph={said.glyph} word={said.word} />
+  const c = r.cards.filter(x => x.phase === phase).at(-1)
   if (c === undefined) return DASH
   const lane = cardLane(c)
-  return <Cell key={phase} glyph={<EarlierGlyph lane={lane} taxonomy={taxonomy} />} word={laneWord(lane, taxonomy, true)} />
+  return <Cell key={phase} glyph={<EarlierGlyph lane={lane} taxonomy={taxonomy} check />} word={laneView(lane, taxonomy, true).word} />
 }
 
 /** Both built-in checks always head the table (a check a round did not run reads `—`), then any other served phase. */

@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 
 // State glyphs differ by shape so state survives forced colours. Disclosure controls use a single chevron.
-export type GlyphKind = 'ring' | 'running' | 'check' | 'dot' | 'x' | 'dia' | 'half' | 'dash' | 'pause'
+export type GlyphKind = 'ring' | 'running' | 'check' | 'dot' | 'x' | 'dia' | 'clock' | 'dash' | 'pause'
 
 const SHAPES: Readonly<Record<GlyphKind, ReactNode>> = {
   ring: <circle className="fc2-g-s" cx={5.5} cy={5.5} r={3.6} />,
@@ -11,7 +11,9 @@ const SHAPES: Readonly<Record<GlyphKind, ReactNode>> = {
   dot: <circle cx={5.5} cy={5.5} r={4.2} />,
   x: <path className="fc2-g-s" d="M2.2 2.2l6.6 6.6M8.8 2.2 2.2 8.8" />,
   dia: <path d="M5.5.6 10.4 5.5 5.5 10.4.6 5.5Z" />,
-  half: [<circle key="c" className="fc2-g-s" cx={5.5} cy={5.5} r={3.6} />, <path key="p" d="M5.5 1.9a3.6 3.6 0 0 1 0 7.2Z" />],
+  /** A passive wait: hands inside a slightly larger, thinner circle than `ring`, so both read apart at 9px. */
+  clock: [<circle key="c" className="fc2-g-s" cx={5.5} cy={5.5} r={4.1} style={{ strokeWidth: 1.45 }} />,
+    <path key="p" className="fc2-g-s" strokeLinejoin="round" d="M5.5 3.1V5.65L7.4 6.75" style={{ strokeWidth: 1.35 }} />],
   dash: <path className="fc2-g-s" d="M2.5 5.5h6" />,
   /** A paused workstream (served `paused`): two bars. */
   pause: <path d="M2.3 1.5h2.3v8H2.3zM6.4 1.5h2.3v8H6.4z" />,

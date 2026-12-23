@@ -5,13 +5,10 @@
 import type { ReactNode } from 'react'
 import { Disclosure } from '../../components/Disclosure'
 import { KeyValue } from '../../components/KeyValue'
-import { Spine } from '../../components/Spine'
 import { fmtAgo } from '../../pure/formatters'
 import type { CardV2, RetryAssessmentV2, RetryDecisionV2, RetryLimitDetailV2, UnitDetailV2 } from '../../types/api.generated'
-import { RETRY_NAME, servedRetryDetail } from '../rail/RetryStage'
+import { RETRY_NAME, RetryMark, servedRetryDetail } from '../rail/RetryStage'
 import { CardRow, CardTime } from './Rounds'
-
-const KNOWN: ReadonlySet<string> = new Set(['verify', 'not_started', 'assessment', 'owner_decision', 'build_allowed', 'amendment', 'stopped'])
 
 /** The Card whose clock a running step shows in its caption: the running assessment, else the running amendment. */
 function runningCard(r: RetryLimitDetailV2): CardV2 | null {
@@ -20,9 +17,8 @@ function runningCard(r: RetryLimitDetailV2): CardV2 | null {
   return r.amendment !== null && r.amendment.status === 'running' ? r.amendment : null
 }
 
-/** The step's glyph (the shipped one for the served status; an unknown state the neutral ring). */
-export const RetryStepGlyph = ({ r }: { r: RetryLimitDetailV2 }) =>
-  <Spine states={[KNOWN.has(r.state) ? r.status : 'pending']} labels={[RETRY_NAME]} />
+/** The step's glyph, the rail's own; decorative (its tab names the step and its label). */
+export const RetryStepGlyph = ({ r }: { r: RetryLimitDetailV2 }) => <span className="fc2-spine"><RetryMark r={r} label={null} /></span>
 
 /** The caption: the served label, then ` · <clock>` while its Card runs. */
 export function RetryStepSub({ r }: { r: RetryLimitDetailV2 }) {

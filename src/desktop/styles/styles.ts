@@ -277,6 +277,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-unit-open:focus-visible { outline: none; }
 .fc2-unit-open:focus-visible::after { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-unit-row--link .fc2-parent-ref { position: relative; z-index: 1; }
+/* The raw dark accent reads below 4.5:1 on the selected row, so dark mixes it toward the text colour there. */
+.fc2-unit-row[data-current="true"] .fc2-parent-ref { color: light-dark(var(--fc2-accent-text), color-mix(in srgb, var(--fc2-accent-text) 60%, var(--fc2-fg-0))); }
 .fc2-unit-ref { color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-deps { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
 .fc2-deps th { padding: 4px 8px; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-2); text-align: left; white-space: nowrap; }
@@ -330,6 +332,10 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-card { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 28px; padding: 2px 8px; border-left: 2px solid var(--fc2-line); }
 .fc2-card-status { min-width: 56px; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-card-title { flex: 1 1 200px; min-width: 0; }
+.fc2-cards :is(.fc2-card-status, .fc2-card-title).fc2-tone { gap: 6px; }
+/* A card's or lane's stopped state: its words mixed to stay AA in light, its mark in the full state tone. */
+.fc2-cards .fc2-tone:is([data-tone="warn"], [data-tone="bad"]) { color: color-mix(in srgb, var(--fc2-ink) 53%, var(--fc2-fg-0)); }
+.fc2-cards .fc2-tone:is([data-tone="warn"], [data-tone="bad"]) > .fc2-g { color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); }
 .fc2-timer { font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; color: var(--fc2-fg-1); }
 .fc2-timer[data-live="true"] { color: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-recap { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 12px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
@@ -1078,6 +1084,9 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp--framing .fc2-sp-row > .fc2-chev { margin-top: 3px; }
 .fc2-sp--framing .fc2-sp-name { flex-wrap: wrap; gap: 0 6px; }
 .fc2-sp-word { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 400; white-space: nowrap; }
+.fc2-sp-word:is([data-tone="warn"], [data-tone="bad"]) { color: color-mix(in srgb, var(--fc2-tone) 53%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-sp-word[data-tone="warn"] { --fc2-tone: var(--fc2-warn); }
+.fc2-sp-word[data-tone="bad"] { --fc2-tone: var(--fc2-bad); }
 /* Settled Define and Design: one line of two controls (label, then its glyph; a skipped step says so), the opened
    step's detail under the whole line. */
 .fc2-sp--pair { display: flex; flex-wrap: wrap; gap: 0 12px; padding: 0 0 2px 3px; }
@@ -1168,6 +1177,7 @@ ${IDLE}::after {
   .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-state { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }
 .fc2-sp-stage[data-stage="retry_limit"][data-tone="warn"] .fc2-sp-state, .fc2-rl[data-tone="warn"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-warn) 45%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-rl[data-tone="fail"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-bad) 53%, var(--fc2-fg-0)); font-weight: 500; }
 .fc2-rl-say, .fc2-rl-more { margin: 0; color: var(--fc2-fg-1); line-height: 16px; text-wrap: pretty; }
 .fc2-rl { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 5px; align-items: start; min-height: 18px; margin: 0; padding: 0 6px 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
 .fc2-rl > .fc2-spine-step { justify-self: center; height: 16px; }

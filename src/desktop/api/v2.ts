@@ -217,12 +217,25 @@ export function taxonomyOnce(ctx: Rest): Promise<TaxonomyResponse> {
   return p
 }
 
-export type TaxonomyGroup = 'decision_types' | 'results' | 'categories' | 'stages' | 'workstream_statuses' | 'inbox_kinds' | 'merge_states' | 'intervention_types' | 'phases'
+export type TaxonomyGroup = 'decision_types' | 'results' | 'categories' | 'stages' | 'workstream_statuses' | 'inbox_kinds' | 'merge_states' | 'intervention_types' | 'phases' | 'card_phases'
 
-/** The served label of `code` in `group`; an unknown code (or no taxonomy yet) renders the raw code. */
+/** Readable stage, check and Merge Gate names for a taxonomy that is loading, unavailable or omits an entry. */
+const FALLBACK_LABELS: Readonly<Partial<Record<TaxonomyGroup, Readonly<Record<string, string>>>>> = {
+  stages: { define_design: 'Define/Design', build: 'Build', mechanical_verification: 'Mechanical Verification', ai_verification: 'AI Verification', merge_gate: 'Merge Gate' },
+  merge_states: { not_started: 'Not started', checking: 'Checking', held: 'Held', ready: 'Ready to merge', merged: 'Merged' },
+  card_phases: { define: 'Define', design: 'Design', build: 'Build', 'verify-code': 'Code Check', 'verify-behavior': 'Behavior Check', 'verify-formal': 'Formal Check', 'verify-specialist': 'Specialist review', assess: 'Retry assessment' },
+  results: { pass: 'Pass', reject: 'Reject', fail: 'Fail', inconclusive: 'Inconclusive', pending: 'Pending' },
+}
+
+function fallbackLabel(group: TaxonomyGroup, code: string): string {
+  const names = FALLBACK_LABELS[group]
+  return names !== undefined && Object.hasOwn(names, code) ? names[code] ?? code : code
+}
+
+/** The served label of `code` in `group`, else its `FALLBACK_LABELS` name; any other code renders raw. */
 export function taxonomyLabel(taxonomy: TaxonomyResponse | null | undefined, group: TaxonomyGroup, code: string): string {
   const entries: readonly { code: string; label: string }[] = taxonomy?.[group] ?? []
-  return entries.find(e => e.code === code)?.label ?? code
+  return entries.find(e => e.code === code)?.label ?? fallbackLabel(group, code)
 }
 
 // --- throttled POST /v2/refresh ------------------------------------------------------------------

@@ -10,14 +10,13 @@ import { doneMix } from '../../components/DoneSection'
 import { getInbox, getWorkstream, getWorkstreams, parseV2Error, taxonomyOnce, taxonomyLabel, v2Key } from '../../api/v2'
 import type { InboxQuery, WorkstreamsQuery } from '../../api/v2'
 import type { InboxResponse, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
-import { unitStageLabels } from '../workstreams/UnitRow'
 
 /** The rail's `Active` filter, and the workstreams open by default: the served statuses not yet `done`. */
 export const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'in_progress', 'waiting'])
 /** Units open by default: served `activity` that needs you or is moving (a backend without it: closed). */
 export const OPEN_ACTIVITIES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'running'])
 /** Stage details open by default inside an open unit: served stage `status` in trouble. */
-export const OPEN_STAGE_STATUSES: ReadonlySet<string> = new Set(['fail', 'warn'])
+export const OPEN_STAGE_STATUSES: ReadonlySet<string> = new Set(['fail', 'needs_input', 'warn'])
 /** Manual open/closed overrides of workstreams, units and stages (`useDisclosure`). */
 export const DISCLOSURE_KEY = 'rail.disclosure'
 export const DISCLOSURE_MAX = 500
@@ -98,9 +97,6 @@ export function useTaxonomy(ctx: PluginContext): TaxonomyResponse | null {
 
 /** The served inbox-kind label (raw code until the taxonomy loads or for an unknown kind). */
 export const kindLabel = (taxonomy: TaxonomyResponse | null, kind: string) => taxonomyLabel(taxonomy, 'inbox_kinds', kind)
-
-/** The four unit-spine labels (Build … Merge Gate), never the Define / Design framing stage. */
-export const stageLabels = (taxonomy: TaxonomyResponse | null): string[] => unitStageLabels(taxonomy ?? undefined)
 
 export const useSessionInbox = (ctx: PluginContext, session: string, enabled = true) => useV2Query<InboxResponse>(ctx, {
   queryKey: v2Key('inbox', 'session', session),
