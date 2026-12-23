@@ -214,13 +214,15 @@ def merge_pr(
     actor: str = "orchestrator",
     merge_policy: str = "auto",
     approved_head_sha: Optional[str] = None,
+    expected_base_branch: Optional[str] = None,
+    expected_source_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """Merge a verified GitHub PR; with ``record_trail`` append one ``land_change`` row (merged/queued/refused).
 
     The internal gate inspection never records its own ``change_gate`` row. See ``_merge_pr``. ``merge_policy`` /
     ``approved_head_sha`` are the consent facts `verification.land_gate.land_authorization` decides on (the owner
     CLI / Dashboard call is itself the approval: ``auto``; the policy-gated agent tool passes ``ask`` and the head
-    its one-shot human approval names).
+    its one-shot human approval names). ``expected_base_branch`` / ``expected_source_branch`` are those of `land_change`.
     A blank ``workstream`` is inferred read-only from ``kanban.db`` (see ``_resolve_merge_trail_context``)
     for both the trail row and the merge metrics snapshot. An omitted ``method`` resolves through
     ``resolve_merge_method``; an invalid one refuses with zero ``gh`` calls.
@@ -244,7 +246,8 @@ def merge_pr(
         repo_spec, pr_number, expected_head_sha=expected_head_sha, method=resolved, delete_branch=delete_branch,
         workstream=workstream, allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
         check_trunk_drift=check_trunk_drift, fetch=fetch, merge_policy=merge_policy,
-        approved_head_sha=approved_head_sha,
+        approved_head_sha=approved_head_sha, expected_base_branch=expected_base_branch,
+        expected_source_branch=expected_source_branch,
     )
     if record_trail:
         row = record_land(
@@ -457,6 +460,18 @@ def _readback_merge_state(
     }
 
 
+def _pin_refusal(gate: dict[str, Any], base_branch: Optional[str], source_branch: Optional[str]) -> Optional[str]:
+    """Why the inspected Change is no longer the approved landing: its live base or source branch differs from the
+    pinned one (``None``: it is, nothing is pinned, or the inspection failed, which its own refusal reports)."""
+    if not gate.get("ok"):
+        return None
+    refusal = base_refusal(gate, base_branch)
+    if refusal is None and source_branch is not None and gate.get("head_branch") != source_branch:
+        refusal = (f"Source mismatch: landing was approved from {source_branch!r}, but the change now comes from "
+                   f"{gate.get('head_branch')!r}; request a new approval")
+    return refusal
+
+
 def _merge_pr(
     repo_spec: str,
     pr_number: int,
@@ -471,6 +486,8 @@ def _merge_pr(
     fetch: bool = False,
     merge_policy: str = "auto",
     approved_head_sha: Optional[str] = None,
+    expected_base_branch: Optional[str] = None,
+    expected_source_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """Verify PR gates, merge via `gh pr merge`, then confirm the live PR state.
 
@@ -512,6 +529,9 @@ def _merge_pr(
         # A local-only repository is a deliberate refusal; gh/network gate failures stay errors.
         refused = {"refused": True} if gate.get("local_only") else {}
         return {**gate, "merged": False, "queued": False, **refused}
+    moved = _pin_refusal(gate, expected_base_branch, expected_source_branch)
+    if moved is not None:
+        return {"ok": False, "merged": False, "queued": False, "refused": True, "error": moved, "gate": gate}
     stacked = stacked_refusal(gate, pr_number, allow_stacked_merge)
     if stacked is not None:
         return stacked
@@ -740,7 +760,8 @@ def _land_with_adapter(
 def _land_via_forge(
     repo_spec: str, entry: dict[str, Any], cid: Any, res: dict[str, Any], *, expected_head_sha: Any,
     method: Any, delete_branch: bool, allow_stacked_merge: bool, check_trunk_drift: bool, fetch: bool,
-    expected_base_branch: Optional[str], merge_policy: str, approved_head_sha: Optional[str],
+    expected_base_branch: Optional[str], expected_source_branch: Optional[str], merge_policy: str,
+    approved_head_sha: Optional[str],
 ) -> dict[str, Any]:
     forge = res["forge"]
     try:
@@ -773,7 +794,7 @@ def _land_via_forge(
     if not landed_before:  # an already-landed head is never landed again: it only finishes its release
         gate, unreadable = deferral_gate(facts, gate, str(entry["repo"]), target, forge=forge, conclusions=conclusions)
         res["gate"] = gate
-    refusal = base_refusal(gate, expected_base_branch) or gate_refusal(
+    refusal = _pin_refusal(gate, expected_base_branch, expected_source_branch) or gate_refusal(
         land_authorization(**facts, **UNREAD_VERIFY), gate, sha, allow_stacked_merge, landed=landed_before,
     ) or _bind_local_workstream(res, entry, gate, sha) or _authorization_refusal(res, entry, gate, sha, facts) \
         or unreadable or (None if landed_before else land_store_refusal(str(entry["repo"]), target))
@@ -844,6 +865,7 @@ def land_change(
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
     expected_base_branch: Optional[str] = None,
+    expected_source_branch: Optional[str] = None,
     merge_policy: str = "auto",
     approved_head_sha: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -856,7 +878,9 @@ def land_change(
     ``fast-forward``) onto its base; a local landing without ``workstream`` binds the one verified Workstream. The trail
     row keeps ``change_id``, ``head_sha``, ``landed_sha``, ``method``, ``delete_branch`` and ``merged`` even when
     the branch is kept. An invalid ``change_id`` raises ``ValueError`` before any forge call or row.
-    ``expected_base_branch`` (GitLab / local only) refuses landing onto any other destination. A local branch is
+    ``expected_base_branch`` / ``expected_source_branch`` (every forge) refuse, with no merge, a Change whose live
+    base or source branch is another one; no forge can pin them in the merge call itself, so a retarget after this
+    inspection is only visible in the readback. A local branch is
     refused before any Git update while ``trail.db`` is unwritable, and a landing whose row then fails to record
     returns ``merged`` with ``ok: False`` and ``trail_recorded: False`` (settlement pending, never re-land).
     ``merge_policy`` / ``approved_head_sha``: the consent facts of `merge_pr`, on every forge. While the Workstream
@@ -873,14 +897,13 @@ def land_change(
         return _paused_land(repo_spec, cid, paused, forge=forge, entry=entry, delete_branch=bool(delete_branch),
                             record_trail=record_trail, card_id=card_id, actor=actor)
     if forge == "github":
-        if expected_base_branch is not None:
-            raise ValueError("expected_base_branch is not supported on the github forge")
         return {**merge_pr(
             repo_spec, int(cid), expected_head_sha=expected_head_sha, method=method,
             delete_branch=delete_branch, workstream=workstream, allow_patch_continuity=allow_patch_continuity,
             allow_stacked_merge=allow_stacked_merge, check_trunk_drift=check_trunk_drift, fetch=fetch,
             record_trail=record_trail, card_id=card_id, actor=actor, merge_policy=merge_policy,
-            approved_head_sha=approved_head_sha,
+            approved_head_sha=approved_head_sha, expected_base_branch=expected_base_branch,
+            expected_source_branch=expected_source_branch,
         ), "change_id": int(cid)}
     assert entry is not None  # a non-github forge id only resolves from a registered entry
     res: dict[str, Any] = {
@@ -903,7 +926,8 @@ def land_change(
         _land_via_forge(repo_spec, entry, cid, res, expected_head_sha=expected_head_sha, method=method,
                         delete_branch=bool(delete_branch), allow_stacked_merge=allow_stacked_merge,
                         check_trunk_drift=bool(check_trunk_drift), fetch=bool(fetch),
-                        expected_base_branch=expected_base_branch, merge_policy=merge_policy,
+                        expected_base_branch=expected_base_branch,
+                        expected_source_branch=expected_source_branch, merge_policy=merge_policy,
                         approved_head_sha=approved_head_sha)
     if record_trail:
         recorded = record_land(repo_spec, cid, res, expected_head_sha=res.get("expected_head_sha"),

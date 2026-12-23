@@ -1,11 +1,15 @@
 """Resolve one gated Change call to its `verification.delivery_target` decision, once and the same way for the
-``pre_tool_call`` hook and the handler, and the read-only merge restriction of an inspected Change."""
+``pre_tool_call`` hook and the handler, run a cleared one, and the read-only merge restriction of an inspected
+Change."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Mapping, NamedTuple, Optional
 
-from .agent_tools_policy import OPERATION, delivery_decision, needs_approval, registered_entry
+from .agent_tools_policy import (
+    MERGE_FLAGS, OPERATION, consent_kwargs, delivery_decision, needs_approval, registered_entry, strict_flag,
+    undecided_consent,
+)
 
 if TYPE_CHECKING:
     from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, DeliveryRoute
@@ -47,10 +51,61 @@ def _names_target(args: Mapping[str, Any]) -> bool:
 
 
 def domain_refuses(refusal: DeliveryRefused, tool: str, args: Mapping[str, Any], policy_of: PolicyOf) -> bool:
-    """An ``auto`` direct call whose Repository or binding is unproven goes on to the domain, which re-reads both before
-    any write and refuses with its own structured result; a call naming a target never does."""
+    """An ``auto`` direct call whose Repository or binding is unproven goes on to the domain only for its structured,
+    recorded refusal (`undecided_consent`); a call naming a target never does."""
     return (refusal.check in _UNPROVEN and not _names_target(args)
             and not needs_approval(policy_of(tool, args.get("repo"))))
+
+
+def promptable(decision: DeliveryDecision) -> DeliveryDecision:
+    """``decision`` with every term an approval must name; a numbered Change's branches are read from its forge."""
+    from ..repos import bind_live_branches
+
+    # A registration that vanished meanwhile raises, which blocks the call: never a prompt without its branches.
+    return bind_live_branches(registered_entry(decision.route.slug) or {}, decision) if decision.needs_branches \
+        else decision
+
+
+def _land(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], facts: dict[str, Any]) -> dict[str, Any]:
+    from ..repos import land_change
+
+    flags: dict[str, Any] = {name: strict_flag(call, name, default) for name, default in MERGE_FLAGS}
+    change_id = call.get("change_id")
+    if isinstance(change_id, bool):
+        raise ValueError("change_id must be a change number or local branch name, not a boolean")
+    if change_id is None:
+        raise ValueError("change_id is required")
+    return land_change(str(repo), change_id, expected_head_sha=call.get("expected_head_sha"), method=call.get("method"),
+                       expected_base_branch=route.base_branch if route is not None else None,
+                       expected_source_branch=route.source_branch if route is not None else None, **flags, **facts)
+
+
+def _publish(repo: Any, call: Mapping[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
+    from ..repos import publish_pr
+
+    raw: Callable[[str], Any] = call.get
+    return publish_pr(repo, raw("branch"), expected_head_sha=raw("expected_head_sha"), title=raw("title"),
+                      body=raw("body"), base_branch=raw("base_branch"), draft=call.get("draft", False),
+                      remote=call.get("remote", "origin"), **facts)
+
+
+def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[DeliveryDecision],
+                      trail: Mapping[str, Any]) -> dict[str, Any]:
+    """Run one cleared call. A decided call runs only the decision's terms, whatever the registration says by now, and
+    only while its remote still pushes where the decision says; a bound Workstream's goes to `deliver_bound`. An
+    undecided one reaches the domain without consent, only for its structured refusal."""
+    from ..repos import deliver_bound, require_push_target
+
+    route = decision.route if decision is not None else None
+    if decision is None or route is None:
+        repo, call, consent = args.get("repo"), dict(args), undecided_consent(tool)
+    elif route.bound:
+        return deliver_bound(decision)
+    else:
+        require_push_target(route)
+        repo, call, consent = route.slug, {**args, **dict(decision.terms)}, consent_kwargs(decision)
+    facts = {**trail, **consent}
+    return _land(repo, call, route, facts) if OPERATION[tool] == "land" else _publish(repo, call, facts)
 
 
 def inspected_restriction(args: Mapping[str, Any], workstream: Any, policy_of: PolicyOf) -> dict[str, Any]:

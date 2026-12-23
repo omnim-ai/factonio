@@ -22,7 +22,9 @@ from ..foundation.vocabulary import contains_holdout_reference, scrub_public
 from ..projections.interventions import parse_run_id
 from ..trail import log_decision
 from .agent_tools_common import json_err, json_ok, passthrough, present, strict_int, ToolSpec
-from .agent_tools_delivery import domain_refuses, inspected_restriction, resolve_call, ResolvedCall
+from .agent_tools_delivery import (
+    dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
+)
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
     assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
@@ -32,17 +34,16 @@ from .agent_tools_verify_handoff import verify_handoff_gate
 from .agent_tools_policy import (
     approval_message,
     approve_directive,
+    approved_landing,
     APPROVING_CHOICES,
     completion_barrier_block_message,
     COMPLETION_BARRIER_TOOLS,
     COMPLETION_SUMMARY_FIELDS,
-    consent_kwargs,
     decide_policy_gate,
     escalation_key,
     ESCALATION_TTL_SECONDS,
     EscalationKey,
     MAX_PENDING_ESCALATIONS,
-    MERGE_FLAGS,
     needs_approval,
     OWNER_SURFACE,
     POLICY_GATED_TOOLS,
@@ -256,6 +257,15 @@ def consume_authorized_escalation(key: EscalationKey) -> bool:
     return False
 
 
+def _as_approved(decision: DeliveryDecision) -> DeliveryDecision:
+    """``decision`` with the branches of its newest armed approval (`approved_landing`); unchanged without one."""
+    if not decision.needs_branches:
+        return decision
+    with _ESCALATION_LOCK:
+        armed = [key for key, _ in reversed(_AUTHORIZED_ESCALATIONS)]
+    return next((d for d in (approved_landing(decision, key) for key in armed) if d is not None), decision)
+
+
 def _approvals_off() -> bool:
     """``approvals.mode`` is ``off`` (YAML ``off`` loads as ``False``); unreadable or unknown values fail closed."""
     try:
@@ -347,6 +357,7 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
             f"BLOCKED: {tool_name} under {route.policy_field}: ask needs a registered repo, a full 40/64-hex "
             "expected_head_sha and a valid change id, merge method and boolean flags (land) or single-line branch, "
             "title, base_branch and remote, a boolean draft and an inline body instead of body_file (publish).")}
+    decision = promptable(decision)
     return approve_directive(escalation_key(decision), approval_message(decision), _register_pending_escalation)
 
 
@@ -557,7 +568,7 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[D
     """Handler-side guard, before any ``git`` / ``gh`` call: refuse workers and requests without a route, and under an
     ``ask`` policy consume the one-shot authorization a human approval armed for exactly this decision (missing,
     denied, expired, reused or mismatched authorizations fail closed). Returns the decision the handler must execute;
-    ``None`` only for an ``auto`` direct call with arguments the domain itself refuses and records."""
+    ``None`` only for an ``auto`` direct call without one, which then reaches the domain only to be refused."""
     if in_worker_context():
         raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
                               f"worker runs.{_owner_hint(tool_name)}")
@@ -567,6 +578,8 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[D
             return None
         raise PermissionError(f"{tool_name} refused before any write: {refusal}.")
     asks = needs_approval(route.policy)
+    if decision is not None and asks:
+        decision = _as_approved(decision)
     if decision is None and not asks and not route.bound:
         return None
     if decision is None or (asks and not consume_authorized_escalation(escalation_key(decision))):
@@ -580,29 +593,7 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[D
 
 def _tool_land_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     decision = require_policy_clearance("factonio_land_change", args)
-    from ..repos import deliver_bound, land_change
-
-    if decision is not None and decision.route.bound:
-        return deliver_bound(decision)
-    # A decided call runs only the decision's terms, whatever the registration says by now, and refuses to land a
-    # local branch anywhere but the destination it names.
-    call = {**args, **dict(decision.terms)} if decision is not None else args
-    flags: dict[str, Any] = {name: strict_flag(call, name, default) for name, default in MERGE_FLAGS}
-    change_id = call.get("change_id")
-    if isinstance(change_id, bool):
-        raise ValueError("change_id must be a change number or local branch name, not a boolean")
-    if change_id is None:
-        raise ValueError("change_id is required")
-    return land_change(
-        decision.route.slug if decision is not None else str(args["repo"]),
-        change_id,
-        expected_head_sha=call.get("expected_head_sha"),
-        method=call.get("method"),
-        expected_base_branch=decision.route.base_branch if decision is not None else None,
-        **consent_kwargs(decision),
-        **flags,
-        **_domain_trail_kwargs(args),
-    )
+    return dispatch_delivery("factonio_land_change", args, decision, _domain_trail_kwargs(args))
 
 
 _LAND_CHANGE_TOOL = ToolSpec(
@@ -617,29 +608,7 @@ def _tool_publish_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "body_file" in args:
         raise ValueError("factonio_publish_change refused: body_file is not accepted; pass the body inline as body")
     decision = require_policy_clearance("factonio_publish_change", args)
-    from ..repos import deliver_bound, publish_pr
-
-    if decision is not None and decision.route.bound:
-        return deliver_bound(decision)
-    ctx_args = _trail_context(args)
-    # A decided call publishes only the decision's terms, even if default_branch changed since. Without one, publish_pr
-    # validates the raw values and records a refused trail row for bad input.
-    call = {**args, **dict(decision.terms)} if decision is not None else args
-    raw: Callable[[str], Any] = call.get
-    return publish_pr(
-        decision.route.slug if decision is not None else raw("repo"),
-        raw("branch"),
-        expected_head_sha=raw("expected_head_sha"),
-        title=raw("title"),
-        body=raw("body"),
-        base_branch=raw("base_branch"),
-        draft=call["draft"] if "draft" in call else False,
-        remote=call["remote"] if "remote" in call else "origin",
-        workstream=ctx_args["workstream"] or None,
-        card_id=ctx_args["card_id"] or None,
-        actor=ctx_args["actor"],
-        **consent_kwargs(decision),
-    )
+    return dispatch_delivery("factonio_publish_change", args, decision, _domain_trail_kwargs(args))
 
 
 _PUBLISH_CHANGE_TOOL = ToolSpec(

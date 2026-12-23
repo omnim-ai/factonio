@@ -1092,6 +1092,7 @@ class TestPolicyGate(unittest.TestCase):
         stack.enter_context(mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}))
         stack.enter_context(mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []))
         _register(self.home, checkout=False)  # formal_spec gate: TestMergePrHardening + test_pr_gate_and_git
+        stack.enter_context(mock.patch("factonio.repos._run_gh", FakeGh()))  # a landing prompt reads the live branches
         self.gate = agent_tools
         self.hook = agent_tools.make_pre_tool_call_hook(None)
         self.merge_args = {"repo": REPO, "change_id": 21, "expected_head_sha": SHA}
@@ -1119,7 +1120,7 @@ class TestPolicyGate(unittest.TestCase):
     def _key(self, tool: str, args: dict[str, Any]) -> Any:
         """The consent identity the hook and the handler both resolve for one call (``None``: invalid arguments)."""
         decision = self.gate._resolved(tool, args).decision
-        return None if decision is None else self.gate.escalation_key(decision)
+        return None if decision is None else self.gate.escalation_key(self.gate._as_approved(decision))
 
     def _refused_before_domain(self, tool: str, args: dict[str, Any]) -> None:
         domain = "land_change" if tool == "factonio_land_change" else "publish_pr"
@@ -1354,8 +1355,8 @@ class TestPolicyGate(unittest.TestCase):
         forge = self._approve("factonio_land_change", {**self.merge_args, "change_id": "123"})
         self.assertIn("Land change branch 123 in local-app onto branch main", local["message"])
         self.assertNotIn("#123", local["message"])
-        self.assertIn(f"Land change #123 in acme-sample onto its live base, the default branch at head {SHA}",
-                      forge["message"])
+        self.assertIn(f"Land change #123 in acme-sample onto branch main at head {SHA}", forge["message"])
+        self.assertIn("from an unidentified repository branch feat/a", forge["message"])
 
     def test_local_landing_approval_binds_and_enforces_its_destination_branch(self):
         from factonio.repos import add_repo, update_repo

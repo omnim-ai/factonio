@@ -9,20 +9,24 @@ import contextlib
 import dataclasses
 import json
 import os
+import subprocess
 import unittest
+from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._env import isolated_hermes_home
-from tests._repo_fixtures import PublishFixture, PublishGh, _git_env
+from tests._repo_fixtures import PublishFixture, PublishGh, _commit, _git_env, seed_local_verification
 from tests.test_fork_registration import _Fork
 from tests.test_workstream_pause_forge import _built
 from tests.test_workstream_pause import _board
 
+from factonio.foundation.ports import ChangeCheck, ChangeState, LandResult
 from factonio.verification.delivery_target import (
     UNBOUND,
     DeliveryBinding,
+    DeliveryDecision,
     DeliveryRefused,
     DeliveryRegistration,
     DeliveryRequest,
@@ -41,6 +45,24 @@ LAND_RELEASE = {**LAND_UNIT, "target": "upstream"}
 DIRECT = {"repo": "acme/app", "workstream": FREE, "branch": "feat/z", "expected_head_sha": SHA, "title": "Add z"}
 LAND_DIRECT = {"repo": "acme/app", "workstream": FREE, "change_id": 9, "expected_head_sha": SHA}
 UNAVAILABLE = "integration_unavailable"
+
+
+class _Gh(ask_suite.FakeGh):
+    """One green PR from ``source`` onto ``base`` in a Repository whose default branch is ``default``."""
+
+    def __init__(self, source: str = "feat/a", base: str = "main", default: str = "main") -> None:
+        super().__init__()
+        self.source, self.base, self.default = source, base, default
+
+    def __call__(self, args: list[str], **kwargs: Any) -> Any:
+        proc = super().__call__(args, **kwargs)
+        if args[:2] == ["api", "graphql"]:
+            body = json.loads(proc.stdout)
+            body["data"]["repository"]["defaultBranchRef"]["name"] = self.default
+            body["data"]["repository"]["pullRequest"].update(headRefName=self.source, baseRefName=self.base,
+                                                             isCrossRepository=False)
+            proc.stdout = json.dumps(body)
+        return proc
 
 
 class _Delivery:
@@ -82,7 +104,8 @@ class _Delivery:
 
     def ask(self, tool: str, args: dict[str, Any], *, human: bool = True) -> Optional[dict[str, Any]]:
         with mock.patch.multiple(self.gate, _approvals_off=lambda: False, _yolo_active=lambda: False,
-                                 _interactive_human=lambda: human):
+                                 _interactive_human=lambda: human), \
+                mock.patch("factonio.repos._run_gh", _Gh("feat/z", "feat/parent")):
             return self.hook(tool_name=tool, args=self.args(args))
 
     def approve(self, tool: str, args: dict[str, Any]) -> str:
@@ -175,6 +198,7 @@ class TestTargetConsentFlow(unittest.TestCase):
 
     def test_an_unbound_workstream_keeps_direct_delivery_with_and_without_the_upstream_target(self) -> None:
         with _delivery() as fx:
+            fx.fork.git("remote", "add", "mirror", "git@github.com:Acme/App.git")  # another name for the upstream
             for policy in ("ask", "auto"):
                 fx.fork.update(publish_policy=policy, merge_policy=policy)
                 for extra in ({}, {"target": "upstream"}):
@@ -183,13 +207,15 @@ class TestTargetConsentFlow(unittest.TestCase):
                         landing = {**LAND_DIRECT, **extra, "allow_stacked_merge": True, "delete_branch": False}
                         if policy == "ask":
                             self.assertIn("base_branch feat/parent", fx.approve(PUBLISH, stacked))
-                            self.assertIn("a parent branch is allowed", fx.approve(LAND, landing))
+                            self.assertIn("onto branch feat/parent", fx.approve(LAND, landing))
                         self.assertEqual((fx.run(PUBLISH, stacked), fx.run(LAND, landing)), ({"ok": True},) * 2)
                         (_, _, land), (_, _, publish) = fx.calls.pop(), fx.calls.pop()
                         self.assertEqual([publish[k] for k in ("base_branch", "remote", "workstream")],
                                          ["feat/parent", "mirror", FREE])
                         self.assertEqual([land[k] for k in ("allow_stacked_merge", "delete_branch", "method")],
                                          [True, False, "squash"])
+                        self.assertEqual((land["expected_source_branch"], land["expected_base_branch"]),
+                                         ("feat/z", "feat/parent") if policy == "ask" else (None, None))
                         self.assertEqual("approved_head_sha" in publish, policy == "ask")
                         self.assertEqual("approved_head_sha" in land, policy == "ask")
 
@@ -210,6 +236,34 @@ class TestTargetConsentFlow(unittest.TestCase):
                 self.assertTrue(res["published"], res)
                 self.assertIn("one-shot", ask_suite._tool(PUBLISH)(args)["error"])
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
+
+    def test_a_direct_publish_to_the_upstream_pushes_once_under_either_policy(self) -> None:
+        for policy in ("ask", "auto"):
+            with self.subTest(policy=policy), _publishing(policy) as (fx, args, pushes):
+                if policy == "ask":
+                    self.assertIn("to remote origin (acme/app)", fx.approve(PUBLISH, args))
+                else:
+                    self.assertIsNone(fx.ask(PUBLISH, args))
+                fx.handlers[PUBLISH](args)
+                self.assertEqual(pushes, ["https://github.com/acme/app.git"])
+
+    def test_an_approved_direct_landing_names_its_branches_and_merges_once(self) -> None:
+        for forge in ("github", "gitlab"):
+            for base, stacked in (("main", False), ("feat/parent", True)):
+                with self.subTest(forge=forge, base=base), _landing(forge) as fx:
+                    args = {**fx.args, "allow_stacked_merge": stacked}
+                    message = fx.approve(args, base=base)
+                    for term in (f"onto branch {base} at head {SHA}", f"from {fx.repo} branch feat/a", f"target upstream: {fx.repo}"):
+                        self.assertIn(term, message)
+                    res, merges = fx.land(args, base=base)
+                    self.assertEqual((res["merged"], res["base_branch"], merges), (True, base, 1), res)
+                    self.assertEqual(fx.land(args, base=base)[1], 0, "one-shot")
+
+    def test_an_auto_landing_may_still_omit_the_head_it_pins(self) -> None:
+        with _landing("github") as fx:
+            fx.update(merge_policy="auto")
+            res, merges = fx.land({"repo": fx.repo, "change_id": 21})
+            self.assertEqual((res["merged"], merges), (True, 1), res)
 
     def test_the_merge_gate_reports_the_governing_restriction_and_never_authorizes_landing(self) -> None:
         with _delivery(merge_policy="auto") as fx:
@@ -232,11 +286,203 @@ class TestTargetConsentFlow(unittest.TestCase):
             self.assertFalse(fx.run(LAND, LAND_UNIT)["ok"], "reading the gate is not consent")
 
 
+@contextlib.contextmanager
+def _publishing(policy: str) -> Iterator[tuple[_Delivery, dict[str, Any], list[str]]]:
+    """A direct publish of a locally verified branch with only the network (base lookup, push) intercepted: ``pushes`` are the URLs
+    git would have pushed to."""
+    from factonio import repos
+
+    with _git_env(), _delivery(publish_policy=policy) as fx:
+        git, checkout = fx.fork.git, fx.fork.checkout
+        git("symbolic-ref", "HEAD", "refs/heads/main")
+        _commit(checkout, {"a": "1"}, "base")
+        git("checkout", "-q", "-b", "feat/z")
+        sha = _commit(checkout, {"z": "1"}, "z")
+        seed_local_verification("acme/app", "feat/z", sha, "main", workstream=FREE)
+        real, pushes = repos._run_git, []
+
+        def run(args: list[str], **kw: Any) -> Any:
+            if args[0] == "push":
+                pushes.append(args[-2])  # the resolved destination, never a remote name
+            elif args[0] != "ls-remote":
+                return real(args, **kw)
+            return subprocess.CompletedProcess(args, 0, f"{sha}\trefs/heads/main\n" if args[0] == "ls-remote" else "", "")
+
+        with mock.patch("factonio.repos._run_git", run), \
+                mock.patch("factonio.repos._run_gh", PublishGh(head=sha, create_rc=1)):
+            yield fx, {**DIRECT, "repo": fx.fork.slug, "expected_head_sha": sha}, pushes
+
+
+class _Landing:
+    """Change 21 of a Repository without a checkout, landed for real through a fake ``gh`` or GitLab adapter."""
+
+    def __init__(self, forge: str, repo: str) -> None:
+        from factonio.entrypoints import agent_tools
+
+        self.forge, self.repo, self.gate = forge, repo, agent_tools
+        self.args = {"repo": repo, "change_id": 21, "expected_head_sha": SHA}
+
+    def update(self, **fields: Any) -> None:
+        from factonio.repos import update_repo
+
+        update_repo(self.repo, **fields)
+
+    @contextlib.contextmanager
+    def live(self, source: str, base: str, default: str) -> Iterator[Any]:
+        """The Change as its forge reports it; yields a callable counting the merges sent."""
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+
+        if self.forge == "github":
+            gh = _Gh(source, base, default)
+            with mock.patch("factonio.repos._run_gh", gh):
+                yield lambda: len(gh.merge_flags())
+            return
+        state = ChangeState(forge="gitlab", change_id=21, state="open", head_sha=SHA, head_branch=source,
+                            base_branch=base, mergeable=True, approved=True, is_cross_repository=False,
+                            checks=(ChangeCheck("ci", "pass"),))
+        landed = LandResult(ok=True, change_id=21, method="squash", merged=True, landed_sha=OTHER)
+        with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=state), \
+                mock.patch.object(GitLabForgeAdapter, "land_change", return_value=landed) as land:
+            yield lambda: land.call_count
+
+    def ask(self, args: dict[str, Any], source: str = "feat/a", base: str = "main", default: str = "main") -> Any:
+        with self.live(source, base, default), mock.patch.multiple(
+                self.gate, _approvals_off=lambda: False, _yolo_active=lambda: False, _interactive_human=lambda: True):
+            return self.gate.make_pre_tool_call_hook(None)(tool_name=LAND, args=args)
+
+    def approve(self, args: dict[str, Any], **live: str) -> str:
+        out = self.ask(args, **live)
+        assert out["action"] == "approve", out
+        self.gate.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once")
+        return str(out["message"])
+
+    def land(self, args: dict[str, Any], source: str = "feat/a", base: str = "main", default: str = "main"
+             ) -> tuple[dict[str, Any], int]:
+        with self.live(source, base, default) as merges:
+            return ask_suite._tool(LAND)(args), merges()
+
+
+@contextlib.contextmanager
+def _landing(forge: str) -> Iterator[_Landing]:
+    from factonio.entrypoints import agent_tools
+
+    spec = "acme/sample" if forge == "github" else "https://gitlab.com/grp/sample"
+    with isolated_hermes_home(stores=True) as home, ask_suite._no_worker_env(), \
+            mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}), \
+            mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []):
+        ask_suite._register(home, spec, checkout=False) if forge == "github" else _register_gitlab(home, spec)
+        yield _Landing(forge, spec.removeprefix("https://gitlab.com/"))
+
+
+def _register_gitlab(home: Path, spec: str) -> None:
+    from factonio.repos import add_repo
+
+    path = home / "dev" / "sample"
+    path.mkdir(parents=True)
+    add_repo(spec, local_path=str(path), clone=False, inspect_remote=False)
+
+
 class TestTargetConsentGuard(unittest.TestCase):
     def _refused(self, fx: _Delivery, tool: str, args: dict[str, Any], why: str = "refused") -> None:
         res = fx.run(tool, args)
         self.assertEqual((res["ok"], fx.calls), (False, []), res)
         self.assertIn(why, res["error"])
+
+    def test_no_remote_that_reaches_another_repository_is_a_direct_publish(self) -> None:
+        """Whatever the remote is called or padded with, and with or without a prompt."""
+        fork, upstream = "https://github.com/me/app.git", "https://github.com/acme/app.git"
+
+        def split_push(fx: _Delivery) -> None:
+            fx.fork.git("remote", "set-url", "--push", "origin", fork)
+
+        def group(fx: _Delivery) -> None:
+            fx.fork.git("config", "remotes.origin", "fork")
+
+        def rewrite(fx: _Delivery) -> None:
+            fx.fork.git("config", f"url.{fork}.pushInsteadOf", upstream)
+
+        def two_urls(fx: _Delivery) -> None:
+            fx.fork.git("remote", "set-url", "--add", "--push", "origin", upstream)
+            fx.fork.git("remote", "set-url", "--add", "--push", "origin", fork)
+
+        def refused(fx: _Delivery, args: dict[str, Any], pushes: list[str], remote: Any) -> None:
+            call = {**args, "remote": remote}
+            self.assertEqual((fx.ask(PUBLISH, call) or {}).get("action"), "block")
+            res = fx.handlers[PUBLISH](call)
+            self.assertEqual((res["ok"], pushes), (False, []), res)
+            self.assertIn("remote", res["error"])
+
+        for policy in ("auto", "ask"):
+            with _publishing(policy) as (fx, args, pushes):
+                fx.fork.git("remote", "add", "mine", "git@github.com:Me/App.git")
+                fx.fork.git("remote", "add", "elsewhere", "https://example.com/acme/app.git")
+                fx.fork.git("remote", "add", "mirror", str(fx.fork.home / "mirror.git"))
+                for remote in ("fork", " fork", "fork ", "\tfork", " origin", "mine", "elsewhere", "missing", "mirror", "",
+                               fork, None, 7):
+                    with self.subTest(policy=policy, remote=remote):
+                        refused(fx, args, pushes, remote)
+        for change in (split_push, group, rewrite, two_urls):
+            with self.subTest(change=change.__name__), _publishing("auto") as (fx, args, pushes):
+                change(fx)
+                refused(fx, args, pushes, "origin")
+
+    def test_a_publish_approval_dies_when_its_remote_is_repointed(self) -> None:
+        fork = "https://github.com/me/app.git"
+        with _publishing("ask") as (fx, args, pushes):
+            fx.approve(PUBLISH, args)
+            fx.fork.git("remote", "set-url", "origin", fork)
+            self.assertFalse(fx.handlers[PUBLISH](args)["ok"])
+            fx.fork.git("remote", "set-url", "origin", str(fx.fork.home / "mirror.git"))  # allowed, but not approved
+            self.assertIn("one-shot", fx.handlers[PUBLISH](args)["error"])
+            self.assertEqual(pushes, [])
+            fx.fork.git("remote", "set-url", "origin", "https://github.com/acme/app.git")
+            consume = fx.gate.consume_authorized_escalation
+
+            def consume_then_repoint(key: Any) -> bool:
+                ok = consume(key)
+                fx.fork.git("remote", "set-url", "origin", str(fx.fork.home / "mirror.git"))
+                return bool(ok)
+
+            with mock.patch.object(fx.gate, "consume_authorized_escalation", consume_then_repoint):
+                self.assertIn("push destination changed", fx.handlers[PUBLISH](args)["error"])
+            self.assertEqual(pushes, [])
+
+    def test_a_landing_approval_is_refused_once_a_live_branch_differs(self) -> None:
+        for forge in ("github", "gitlab"):
+            for stacked, approved, live, default in (
+                (True, {"base": "release"}, {"base": "main"}, None), (True, {}, {"base": "release"}, None),
+                (False, {}, {"base": "release", "default": "release"}, "release"), (False, {}, {"source": "feat/b"}, None),
+            ):
+                with self.subTest(forge=forge, stacked=stacked, live=live), _landing(forge) as fx:
+                    args = {**fx.args, "allow_stacked_merge": stacked}
+                    fx.approve(args, **approved)
+                    if default is not None:
+                        fx.update(default_branch=default)
+                    res, merges = fx.land(args, **live)
+                    self.assertEqual((res["ok"], res["merged"], res["refused"], merges), (False, False, True, 0), res)
+                    self.assertIn("request a new approval", res["error"])
+                    self.assertEqual(fx.land(args, **approved)[1], 0, "the refused landing spent its approval")
+
+    def test_a_landing_whose_branches_cannot_be_read_is_never_asked(self) -> None:
+        for forge in ("github", "gitlab"):
+            for live in ({"base": ""}, {"source": "two\nlines"}):
+                with self.subTest(forge=forge, live=live), _landing(forge) as fx:
+                    out = fx.ask(fx.args, **live)
+                    self.assertEqual(out["action"], "block")
+                    self.assertIn("branches cannot be read", out["message"])
+                    self.assertEqual(fx.gate._PENDING_ESCALATIONS, {})
+
+    def test_an_auto_call_without_a_decision_reaches_the_domain_only_to_be_refused(self) -> None:
+        """Even arguments the domain alone would accept carry no consent."""
+        with _publishing("auto") as (fx, args, pushes), \
+                mock.patch("factonio.entrypoints.agent_tools_delivery.delivery_decision", return_value=None):
+            res = fx.handlers[PUBLISH](args)
+            self.assertEqual((res["ok"], res["check"], pushes), (False, "publish_policy", []), res)
+        with _landing("github") as fx, \
+                mock.patch("factonio.entrypoints.agent_tools_delivery.delivery_decision", return_value=None):
+            fx.update(merge_policy="auto")
+            res, merges = fx.land(fx.args)
+            self.assertEqual((res["ok"], res["check"], merges), (False, "merge_policy", 0), res)
 
     def test_one_approval_runs_one_exact_operation_once(self) -> None:
         swaps = {PUBLISH: ({"branch": "feat/b"}, {"expected_head_sha": OTHER}, {"title": "Other"}, {"body": "x"},
@@ -474,6 +720,11 @@ class TestTargetConsentGuardCore(unittest.TestCase):
             ("unbound", (reg, UNBOUND, unit(free, target="integration"))),
             ("unbound", (reg, UNBOUND, unit(free, target="upstream", from_integration=True))),
             ("remote", (reg, UNBOUND, unit(free, remote="fork"))),
+            ("remote", (reg, UNBOUND, unit(free, remote="fork", push=("repo", "acme/app")))),
+            ("remote", (reg, UNBOUND, unit(free, push=("repo", "me/app")))),
+            ("remote", (reg, UNBOUND, unit(free, push=("unknown", "")))),
+            ("remote", (reg, UNBOUND, unit(free, push=("unknown", "acme/app")))),
+            ("remote", (reg, UNBOUND, unit(free, remote="mirror", push=("path", "/srv/app.git")))),
         ):
             with self.subTest(want=want, args=args[1:]):
                 self.assertEqual(self._check(*args), want)
@@ -486,11 +737,24 @@ class TestTargetConsentGuardCore(unittest.TestCase):
                           for b in (None, "", "dev")], ["main", "", "dev"])
         self.assertEqual([delivery_route(REG, UNBOUND, dataclasses.replace(direct, remote=r)).remote
                           for r in (None, "", "mirror")], ["origin", "", "mirror"])
+        self.assertEqual([delivery_route(REG, UNBOUND, dataclasses.replace(direct, push=p)).push_repo for p in (
+            None, ("repo", "ACME/app"), ("path", "/srv/app.git"))], [None, "acme/app", "local path /srv/app.git"])
         local = dataclasses.replace(REG, forge="local", fork_remote=None)
         landing = DeliveryRequest("land", "feat/z", FREE)
         self.assertEqual([(r.source_branch, r.base_branch, r.remote) for r in (
             delivery_route(local, UNBOUND, landing), delivery_route(REG, UNBOUND, landing))],
             [("feat/z", "main", None), (None, None, None)])
+
+    def test_a_landing_decision_needs_and_is_identified_by_its_branches(self) -> None:
+        publish = DeliveryDecision(delivery_route(REG, UNBOUND, DeliveryRequest("publish", "feat/z")), "feat/z", SHA, ())
+        land = DeliveryDecision(delivery_route(REG, UNBOUND, DeliveryRequest("land", 7)), "7", SHA, ())
+        pins = {"source_repo": "acme/app", "source_branch": "feat/z", "base_branch": "main"}
+        bound = land.landing(**pins)
+        self.assertEqual((publish.needs_branches, land.needs_branches, bound.needs_branches), (False, True, False))
+        self.assertEqual([land.landing(**{**pins, name: None}).needs_branches for name in ("source_branch", "base_branch")],
+                         [True, True])
+        for name in pins:
+            self.assertNotEqual(bound.consent_key, land.landing(**{**pins, name: "other"}).consent_key)
 
     def test_each_target_reads_only_its_own_policy(self) -> None:
         inspect = DeliveryRequest("inspect", 7, WS, "integration")

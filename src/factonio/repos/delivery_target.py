@@ -1,14 +1,17 @@
-"""The facts behind `verification.delivery_target`: resolve one agent request to its route and exact terms, and dispatch
-a consented decision for a bound Workstream."""
+"""The facts behind `verification.delivery_target`: resolve one agent request to its route and exact terms, bind the
+live branches an approved landing names, and dispatch a consented decision for a bound Workstream."""
 
 from __future__ import annotations
 
 import sqlite3
 from typing import Any, Mapping, Optional
 
+from ..config.config import get_repo
 from ..foundation.ports import ForgeError
 from ..foundation.store_kanban import forge_gate_refusal
-from ..foundation.validators import DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, validate_change_id
+from ..foundation.validators import (
+    DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, validate_branch_field, validate_change_id,
+)
 from ..trail import query_decisions_in_append_order
 from ..verification.delivery_target import (
     DeliveryBinding,
@@ -19,13 +22,18 @@ from ..verification.delivery_target import (
     DeliveryRoute,
     delivery_route,
     policy_field,
+    push_target,
     route_facts,
 )
-from .forge import repo_forge_id
-from .git_ops import repo_host
+from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, repo_forge_id
+from .gate_query import GateQueryError, gate_graphql
+from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .integration_fork import integration_policy, resolve_integration_fork
 from .pause_gate import governing_binding
+from .pr_gate import head_repository
+from .repo_origin import remote_filesystem_path, remote_repo_path, stored_host
 
+_LIVE_ERRORS: tuple[type[BaseException], ...] = (GateQueryError, *FORGE_ERRORS)
 _DEFAULT_HOSTS = {"github": DEFAULT_GITHUB_HOST, "gitlab": DEFAULT_GITLAB_HOST}
 
 
@@ -76,6 +84,54 @@ def _known_change(operation: str, change: Any, forge: str) -> Any:
         return None
 
 
+def _push(entry: Mapping[str, Any], remote: Any) -> Optional[tuple[str, str]]:
+    """The `push_target` fact of ``remote`` in the registered checkout, read now. A name `validate_remote` would refuse
+    or have to strip is refused here, so the decision and `publish_pr` always mean the same remote."""
+    try:
+        plain = validate_remote(remote) == remote
+    except ValueError:
+        plain = False
+    if not plain:
+        raise DeliveryRefused("remote", "remote must be the exact plain name of a configured git remote")
+    checkout = entry_checkout(entry)
+    if checkout is None:
+        return None
+    path = remote_repo_path(checkout, remote, forge=repo_forge_id(entry), host=stored_host(entry))
+    if path is not None:
+        return "repo", path
+    local = remote_filesystem_path(checkout, remote) if stored_host(entry) is None else None
+    return ("path", local) if local is not None else ("unknown", "")
+
+
+def require_push_target(route: DeliveryRoute) -> None:
+    """Refuse a direct publish whose remote no longer pushes where ``route`` says, right before it runs."""
+    if route.operation != "publish" or route.forge == "local":
+        return
+    if push_target(route.registered_repo, route.remote, _push(get_repo(route.slug) or {}, route.remote)) \
+            != route.push_repo:
+        raise DeliveryRefused("remote", "refused before any write: the remote's push destination changed")
+
+
+def bind_live_branches(entry: Mapping[str, Any], decision: DeliveryDecision) -> DeliveryDecision:
+    """``decision``, a landing of a numbered Change, bound to the source and base branches its forge reports now (one
+    read-only query); `DeliveryRefused` when they cannot be read, so no approval is ever asked without them."""
+    change, repo = dict(decision.terms)["change_id"], str(entry["repo"])
+    try:
+        if repo_forge_id(entry) == "github":
+            live = gate_graphql(repo, int(change), **gh_call_kwargs(repo_host(entry)))
+            source, base = live.get("headRefName"), live.get("baseRefName")
+            cross = head_repository(repo, live.get("isCrossRepository"), live.get("headRepository"))
+        else:
+            state = inspect_forge_change(entry, change)
+            source, base = state.head_branch, state.base_branch
+            cross = head_repository(repo, state.is_cross_repository)
+        return decision.landing(source_repo=cross["head_repository"] or "an unidentified repository",
+                                source_branch=validate_branch_field(source, "source branch"),
+                                base_branch=validate_branch_field(base, "base branch"))
+    except _LIVE_ERRORS as exc:
+        raise DeliveryRefused("branches", f"the Change's live source and base branches cannot be read ({exc})") from exc
+
+
 def resolve_delivery_route(entry: Mapping[str, Any], operation: str, args: Mapping[str, Any], *,
                            workstream: Any, upstream_policy: str) -> DeliveryRoute:
     """The route of one ``publish`` / ``land`` / ``inspect`` call from the current registration, binding and
@@ -93,10 +149,13 @@ def resolve_delivery_route(entry: Mapping[str, Any], operation: str, args: Mappi
     if operation == "land" and bind.state == "bound":
         repo = reg.fork_repo if target == "integration" else reg.repo
         publication = _publication(str(bind.workstream), target, repo, change)
+    remote = _explicit(args, "remote")
+    direct_push = operation == "publish" and bind.state == "unbound" and forge != "local"
     return delivery_route(reg, bind, DeliveryRequest(
         operation=operation, change=args.get("branch") if operation == "publish" else change, workstream=named,
         target=target, from_integration=args.get("from_integration", False), base_branch=args.get("base_branch"),
-        remote=_explicit(args, "remote"), publication=publication,
+        remote=remote, publication=publication,
+        push=_push(entry, "origin" if remote is None else remote) if direct_push else None,
         stacked=bool(args.get("allow_stacked_merge") or args.get("stack_change_ids"))))
 
 

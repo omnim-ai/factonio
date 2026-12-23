@@ -117,7 +117,9 @@ def _publish_terms(entry: dict[str, Any], args: Mapping[str, Any], route: Delive
         validate_default_branch(route.base_branch)
     lines = {"branch": args.get("branch"), "title": args.get("title"), "base_branch": route.base_branch,
              "remote": route.remote}
-    if not all(_exact_line(v) for v in lines.values()):
+    # Without a prompt to show it in, a title only has to be text: the domain folds it to one line.
+    shown = [v for k, v in lines.items() if k != "title" or needs_approval(route.policy) or route.bound]
+    if not isinstance(lines["title"], str) or not all(_exact_line(v) for v in shown):
         raise ValueError("branch, title, base_branch and remote must be single lines")
     return (*lines.items(), ("body", body or ""), ("draft", strict_flag(args, "draft", False)))
 
@@ -127,17 +129,18 @@ def delivery_decision(entry: dict[str, Any], args: Mapping[str, Any], route: Del
     """``route`` bound to every effect-bearing argument of one call, normalized the same way for the hook and the
     handler; ``None`` (fail closed) when any is missing or invalid: a non-full ``expected_head_sha``, a bad change id,
     merge method or non-boolean flag (land), a bad branch, title, base, body, remote, draft or any ``body_file``
-    (publish), or a Workstream that is not one exact line."""
+    (publish), or a Workstream that is not one exact line. Only a direct ``auto`` landing may omit the head SHA."""
     from ..verification.delivery_target import DeliveryDecision
 
     sha = args.get("expected_head_sha")
-    if not is_full_sha(sha) or (workstream not in (None, "") and _exact_line(workstream) is None):
+    unpinned = sha is None and route.operation == "land" and not route.bound and not needs_approval(route.policy)
+    if not (unpinned or is_full_sha(sha)) or (workstream not in (None, "") and _exact_line(workstream) is None):
         return None
     try:
         terms = (_land_terms if route.operation == "land" else _publish_terms)(entry, args, route)
     except (TypeError, ValueError):
         return None
-    head = str(sha).lower()
+    head = None if unpinned else str(sha).lower()
     return DeliveryDecision(route, str(terms[0][1]), head, (*terms, ("expected_head_sha", head)))
 
 
@@ -145,6 +148,21 @@ def escalation_key(decision: DeliveryDecision) -> EscalationKey:
     """The one-shot consent identity of ``decision``, led by its tool name."""
     tool = next(name for name, operation in OPERATION.items() if operation == decision.route.operation)
     return (tool, *decision.consent_key[1:])
+
+
+def approved_landing(decision: DeliveryDecision, key: EscalationKey) -> Optional[DeliveryDecision]:
+    """``decision`` bound to the branches the approval ``key`` names, when it approves exactly this landing. The
+    handler never asks the forge which branches are live: ``land_change`` compares the approved ones with them."""
+    named: dict[str, Any] = dict(part for part in key if isinstance(part, tuple))
+    pins = {name: named.get(name) for name in ("source_repo", "source_branch", "base_branch")}
+    bound = decision.landing(**pins)
+    return bound if escalation_key(bound) == key and not bound.needs_branches else None
+
+
+def undecided_consent(tool: str) -> dict[str, Any]:
+    """The consent facts of a call no decision covers: ``ask`` with no approval, so the domain can only refuse it (and
+    record why), whatever its raw arguments name."""
+    return {_CONSENT_FIELD[OPERATION[tool]]: "ask"}
 
 
 def consent_kwargs(decision: Optional[DeliveryDecision]) -> dict[str, Any]:
@@ -175,16 +193,10 @@ def approve_directive(key: EscalationKey, message: str,
     return {"action": "approve", "message": message, "rule_key": rule_key}
 
 
-def _destination(route: DeliveryRoute, stacked: bool) -> str:
-    if route.base_branch is not None:
-        return f"branch {route.base_branch}"
-    return "its live base branch (a parent branch is allowed)" if stacked else "its live base, the default branch"
-
-
 def _route_text(route: DeliveryRoute) -> str:
     text = f"target {route.target}: {route.target_repo} on {route.host}, Workstream {route.workstream or '(none given)'}"
     if not route.bound:
-        return text
+        return f"{text}, from {route.source_repo} branch {route.source_branch}" if route.operation == "land" else text
     return (f"{text}, from {route.source_repo} branch {route.source_branch} through remote {route.remote}, registered "
             f"Repository {route.registered_repo}, integration binding {route.binding_revision}")
 
@@ -197,12 +209,14 @@ def approval_message(decision: DeliveryDecision) -> str:
         shown = ", ".join(f"{name}={terms[name]}" for name, _ in MERGE_FLAGS)
         change = f"branch {decision.change}" if route.forge == "local" else f"#{decision.change}"
         where = route.target_repo if route.bound else route.slug
-        return (f"Land change {change} in {where} onto {_destination(route, terms['allow_stacked_merge'])} at head "
+        return (f"Land change {change} in {where} onto branch {route.base_branch} at head "
                 f"{decision.head_sha} with method {terms['method']} ({shown}); {_route_text(route)}; {policy}")
     body = terms["body"]
     digest = f", sha256 {hashlib.sha256(body.encode('utf-8', 'replace')).hexdigest()[:16]}" if body else ""
     release = ", from_integration=True" if route.stage == "release" else ""
     push = f"already on remote {route.remote} (nothing is pushed)" if release else f"to remote {route.remote}"
+    if not route.bound:
+        push += f" ({route.push_repo or 'no local checkout'})"
     return (f"Publish branch {decision.change} of {route.source_repo if route.bound else route.slug} at head "
             f"{decision.head_sha} {push} as a change to base_branch {route.base_branch} titled {terms['title']!r} (draft={terms['draft']}, body: "
             f"{len(body)} chars{digest}{release}); {_route_text(route)}; {policy}")
