@@ -1,10 +1,13 @@
-"""Recorded boards of a repeated blocker below the Retry limit, for the early assessment cases of test_retry_limit."""
+"""Recorded histories of a repeated blocker below the Retry limit, for the early assessment cases of test_retry_limit, and
+the zero-I/O cases over them that it runs first."""
 
 from __future__ import annotations
 
+import unittest
 from typing import Any, Callable, Optional
 
 from tests.test_findings_ledger import REPO, SHA1, SHA2, _seed, card, run
+from factonio.verification import findings_ledger as fl, retry_assessment as ra  # its import puts src/ on the path
 
 BLOCKER = {"rule": "r1", "kind": "code", "severity": "blocking", "location": "a.py:1", "issue": "bad", "input": "i",
            "observed": "o", "expected": "e"}
@@ -20,7 +23,7 @@ def _corrects(*ids: str, proof: str = "p") -> list[dict[str, Any]]:
     return [{"finding_ids": list(ids), "scope": "s", "proof": proof}]
 
 
-def repeat_board(*edits: Edit, lane: str = "code") -> None:
+def repeat_facts(*edits: Edit, lane: str = "code") -> Board:
     """Build ``t_b1`` rejected by ``lane`` with ``t_v1#1``; Build ``t_b2`` reports it corrected on a new head of the same
     Change; ``t_v2`` of that lane rejects ``t_b2`` with that id open. ``edits`` change the recorded facts first."""
     tasks = {"t_b1": card("t_b1", "build", 0), "t_v1": card("t_v1", lane, 1), "t_b2": card("t_b2", "build", 2),
@@ -33,7 +36,21 @@ def repeat_board(*edits: Edit, lane: str = "code") -> None:
         "t_v2": {"verdict": "reject", "findings": [], "prior_findings": _open("t_v1#1"), "head_sha": SHA2}}
     for edit in edits:
         edit((tasks, runs))
+    return tasks, runs
+
+
+def repeat_board(*edits: Edit, lane: str = "code") -> None:
+    """Record `repeat_facts` in the current Hermes home."""
+    tasks, runs = repeat_facts(*edits, lane=lane)
     _seed(list(tasks.values()), {cid: [run(**meta)] for cid, meta in runs.items()})
+
+
+def confirmed_repeats(*edits: Edit, lane: str = "code") -> list[str]:
+    """`repeated_blockers` of the same facts, without a board."""
+    facts, metas = repeat_facts(*edits, lane=lane)
+    tasks, runs = list(facts.values()), {cid: [run(**meta)] for cid, meta in metas.items()}
+    return ra.repeated_blockers(fl.build_findings_ledger(tasks, runs, [], unit="u1"), fl.review_reports(tasks, runs, unit="u1"),
+                                fl.unit_builds(tasks, "u1"), tasks, runs, repo=REPO)
 
 
 def archive(card_id: str) -> None:
@@ -66,6 +83,20 @@ def _local(cid: str, branch: str) -> Edit:
 
 F1 = "t_v1#1"
 FIXED = _open(F1, status="fixed")
+_PANEL = "- Verification panel: `vp_abc` (rigor=`high`, vendor=`v`, model=`m`)"
+# Recorded histories that confirm the repeat of ``F1`` through other links, each at one Retry used.
+LINKED: dict[str, tuple[Edit, ...]] = {
+    "a repair two rounds later": (  # its Build follows a pass, so it is not charged
+        _meta("t_v2", verdict="pass", prior_findings=[]), _header("t_v2", "- Prior findings: none"),
+        _add("t_b3", "build", 5, pr_number=7, repo=REPO, head_sha="3" * 40, corrections=_corrects(F1)),
+        _add("t_v3", "code", 6, "t_b3", verdict="reject", prior_findings=_open(F1), head_sha="3" * 40)),
+    "a split panel": (_add("t_v2b", "code", 4, "t_b2", verdict="pass", head_sha=SHA2), _header("t_v2", _PANEL),
+                      _header("t_v2b", _PANEL)),
+    "a seeded local Retry": (
+        _local("t_b1", "f/one"), _local("t_b2", "f/two"), _header("t_b2", "- Seed branch: `f/one`"),
+        _header("t_v2", f"- Repository: `{REPO}` (`/r`)\n- Local branch target: `f/two` (base=`main`, head=`{SHA2}`)")),
+    "a stamped check target": (_header("t_v2", f"- Pull Request: `{REPO}#7`"), _meta("t_v2", pr_number=7, repo="svc")),
+}
 # Recorded histories that are no confirmed repeat, by what each lacks.
 CONTROLS: dict[str, tuple[Edit, ...]] = {
     "same head": (_meta("t_b2", head_sha=SHA1), _meta("t_v2", head_sha=SHA1)),
@@ -89,3 +120,32 @@ CONTROLS: dict[str, tuple[Edit, ...]] = {
     "a newer pass governs": (_add("t_v3", "code", 4, "t_b2", "- Prior findings: none\n", verdict="pass",
                                   head_sha=SHA2),),
 }
+
+
+class TestRepeatedBlockerCore(unittest.TestCase):
+    """The pure decisions behind `TestEarlyAssessment`; without a board a failfast mutation run ends at once."""
+
+    def test_only_a_decision_on_this_builds_assessment_ends_a_stored_or_fresh_wait(self):
+        plain = "## H\n- Unit: `u1`\n- Previous Build Card: `t_b1` (x)\n- Previous Build Card: `t_b2` (x)\n"
+        stored, fresh, gov = ["a#1"], ["b#1"], {"assessment_card_id": "t_as"}
+        for name, body, build_id, dec, repeats, expected in (
+                ("stored outlives a cleared recheck", ra.stamp_repeated_blockers(plain, stored), "t_b2", None, [], stored),
+                ("stored wins over fresh", ra.stamp_repeated_blockers(plain, stored), "t_b2", None, fresh, stored),
+                ("stored for another Build", ra.stamp_repeated_blockers(plain, stored), "t_b1", None, [], []),
+                ("fresh without a stamp", plain, "t_b2", None, fresh, fresh), ("neither", plain, "t_b2", None, [], []),
+                ("decided", ra.stamp_repeated_blockers(plain, stored), "t_b2", gov, fresh, []),
+                ("decided for another Build", plain, "t_b3", gov, fresh, fresh)):
+            with self.subTest(name):
+                tasks = [{"id": "t_as", "title": "[assess] x", "body": body, "created_at": 1}]
+                self.assertEqual(ra.early_wait(tasks, "u1", build_id, dec, repeats), expected)
+                self.assertEqual(ra.build_assessment(tasks, "u1", build_id) is not None, build_id == "t_b2")
+        self.assertEqual(ra.early_wait([], "u1", "t_b2", gov, fresh), fresh)
+
+    def test_only_recorded_links_confirm_a_repeat(self):
+        for name, edits in {"code": (), **LINKED}.items():
+            with self.subTest(name):
+                self.assertEqual(confirmed_repeats(*edits), ["t_v1#1"])
+        self.assertEqual(confirmed_repeats(lane="behavior"), ["t_v1#1"])
+        for name, edits in CONTROLS.items():
+            with self.subTest(name):
+                self.assertEqual(confirmed_repeats(*edits), [])

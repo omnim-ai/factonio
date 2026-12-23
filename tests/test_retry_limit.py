@@ -21,7 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.verification import findings_ledger as fl, retry_assessment as ra, retry_wake_notice as wn  # noqa: E402
 from tests._repeat_fixtures import (  # noqa: E402
-    BLOCKER, CONTROLS, Edit, _add, _corrects, _header, _local, _meta, _open, archive, repeat_board,
+    BLOCKER, CONTROLS, LINKED, Edit, TestRepeatedBlockerCore, _corrects, _meta, _open, archive, repeat_board,
 )
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
@@ -1865,18 +1865,9 @@ class TestEarlyAssessment(unittest.TestCase):
                 self.assertEqual((set(_cards()) - before, len(_rows("spawn_assessment"))), ({assess_id, "t_v3"}, 1))
 
     def test_early_assessment_wait_follows_recorded_links_across_rounds_panels_and_local_branches(self):
-        third = (_meta("t_v2", verdict="pass", prior_findings=[]), _header("t_v2", "- Prior findings: none"),
-                 _add("t_b3", "build", 5, pr_number=7, repo=REPO, head_sha="3" * 40, corrections=_corrects("t_v1#1")),
-                 _add("t_v3", "code", 6, "t_b3", verdict="reject", prior_findings=_open("t_v1#1"), head_sha="3" * 40))
-        panel = (_add("t_v2b", "code", 4, "t_b2", verdict="pass", head_sha=SHA2), *(_header(
-            cid, "- Verification panel: `vp_abc` (rigor=`high`, vendor=`v`, model=`m`)") for cid in ("t_v2", "t_v2b")))
-        local = (_local("t_b1", "f/one"), _local("t_b2", "f/two"), _header("t_b2", "- Seed branch: `f/one`"),
-                 _header("t_v2", f"- Repository: `{REPO}` (`/r`)\n- Local branch target: `f/two` (base=`main`, head=`{SHA2}`)"))
-        stamped = (_header("t_v2", f"- Pull Request: `{REPO}#7`"), _meta("t_v2", pr_number=7, repo="svc"))
-        for name, edits, used in (("a repair two rounds later", third, 2), ("a split panel", panel, 1),
-                                  ("a seeded local Retry", local, 1), ("a stamped check target", stamped, 1)):
+        for name, edits in LINKED.items():
             with self.subTest(name), self.board(*edits):
-                self.assertIn(self.assert_waits(used=used), _cards())
+                self.assertIn(self.assert_waits(), _cards())
 
     def recheck_clears_the_repeat(self) -> None:
         _seed([{**card("t_v3", "code", 40), "parents": ("t_b2",)}], {"t_v3": [run(
@@ -1984,8 +1975,8 @@ class TestEarlyAssessment(unittest.TestCase):
             self.assertIn("The Unit reached its Retry limit.", body)
 
 
-PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestQuickDirectedCore, TestAssessmentOutcome,
-                   TestDecisionBinding, TestAmendmentCore, TestAdvisoryOnlyRetry)
+PURE_CORE_CASES = (TestRepeatedBlockerCore, TestStampsAndDecisions, TestRetryAllowance, TestQuickDirectedCore,
+                   TestAssessmentOutcome, TestDecisionBinding, TestAmendmentCore, TestAdvisoryOnlyRetry)
 
 
 def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
