@@ -15,8 +15,8 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   with or without that rejection. Any other or unknown mode keeps the amendment.
 - **Repeated blocker** (`early_wait`): an otherwise allowed Build waits for the same assessment and decision when a
   built-in lane reports one of its own blocking ``code`` findings still open on a new head of the same Change after a
-  completed repair of it (`repeated_blockers`; recorded ids only, never similar text). The wait outlives later
-  evidence and archival (the Card's ``- Repeated blockers:`` stamp, added to a reused Card by
+  completed repair issued for that very finding run (`repeated_blockers`; recorded links only, never similar text).
+  The wait outlives later evidence and archival (the Card's ``- Repeated blockers:`` stamp, added to a reused Card by
   `stamp_repeated_blockers`) and ends only with a decision on that assessment.
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
@@ -48,7 +48,9 @@ from ..foundation.vocabulary import (
     AMENDMENT_REASONS as AMENDMENT_REASONS, ASSESS_PHASE, REJECT_VERDICTS, RETRY_OUTCOMES as OUTCOMES,
     contains_holdout_reference,
 )
-from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, ledger_groups
+from .findings_ledger import (
+    GROUP_OPEN_CODE, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, ledger_groups, repair_saw,
+)
 from .panel import (
     card_targets, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug,
     summarize_unit_retries,
@@ -444,7 +446,8 @@ def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, 
     """The open blocking ``code`` findings of a built-in lane that the Unit's newest Build reported corrected and that
     the same lane's governing reject of that Build reports ``open``, by id, on another full head of the same Change
     than an earlier reject of it: the one that recorded the finding, or a later round's governing reject that reported
-    it ``open`` (a carried finding keeps its id when a replacement Change takes over).
+    it ``open`` (a carried finding keeps its id when a replacement Change takes over). That Build must have been
+    issued for the finding's selected source run (`repair_saw`): a rerun may reuse the id for another finding.
 
     ``ledger`` is `findings_ledger.build_findings_ledger`'s, ``reports`` `findings_ledger.review_reports`', ``builds``
     the Unit's Build Cards oldest first and ``repo`` the full name an unpublished target without one belongs to. Any
@@ -462,6 +465,8 @@ def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, 
             and change == _change([cards[last["card_id"]], builds[-1]], runs, roots, repo)
 
     def repeats(entry: Mapping[str, Any]) -> bool:
+        if not repair_saw(builds[-1], runs.get(builds[-1]["id"]) or [], by_card[entry["source"]["card_id"]], entry["id"]):
+            return False
         seen = [r for r in entry["status_reports"]
                 if r["status"] == "open" and r["relation"] == "bound" and r["card_id"] in rejects]
         earlier = [{**entry, "card_id": entry["source"]["card_id"]}, *(r for r in seen if r["round"] < len(builds))]

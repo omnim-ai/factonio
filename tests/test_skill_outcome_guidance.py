@@ -1015,7 +1015,7 @@ def build_card(tasks: list[dict[str, Any]], runs: dict[str, Any]) -> tuple[str, 
     """A Retry Build Card body (`retry_findings_ledger`, Correction Report) and the mandatory ids it renders."""
     with mock.patch.multiple(retry_guards, **_BOARD_READS, mechanical_receipts=lambda _ws: [], ledger_snapshot=lambda *_: {
             "board": "b", "repository": "acme/kiln", "workstream": "w", "unit": "u1"}):
-        ledger = retry_guards.retry_findings_ledger("w", None, "u1", tasks, runs, retry_number=1, max_retries=5, repository="acme/kiln")
+        ledger, _ = retry_guards.retry_findings_ledger("w", None, "u1", tasks, runs, retry_number=1, max_retries=5, repository="acme/kiln")
     owed = ledger_open_code_ids(ledger)
     body = (f"## Factonio Build Card\n- Unit: `u1`\n{rc.mandatory_findings_stamp(owed)}\n## Unit\nRepair the latch.\n" + ledger + rc.correction_section(owed))
     return body, rc.parse_mandatory_findings(body) or []

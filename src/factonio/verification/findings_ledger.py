@@ -682,11 +682,21 @@ def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str
 
 
 def review_reports(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[dict[str, Any]]:
-    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, round, head, recorded ``coverage`` and
-    whole ``metadata`` (read only to find restricted names, never rendered)."""
+    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, round, head, recorded ``coverage``, whole
+    ``metadata`` (read only to find restricted names, never rendered) and the run facts `repair_saw` compares."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
-    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "round", "head_sha")}, "coverage": v["meta"].get(
-        "coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
+    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "round", "head_sha", "run", "other_runs", "target")},
+             "coverage": v["meta"].get("coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
+
+
+def repair_saw(build: Mapping[str, Any], runs: Sequence[Any], report: Mapping[str, Any], finding_id: str) -> bool:
+    """Was the Retry ``build`` issued for ``finding_id`` of the run ``report`` (`review_reports`) selects now (`_seen`)?
+    An older Card without a source stamp is read by its creation and first run, unless its own evidence names another."""
+    stamp, first = _card_stamp(parse_prior_sources_stamp, build), runs[0] if runs else {}
+    told = re.search(rf"^#### `{re.escape(finding_id)}`\n- group: .*\n- source: (.*), finding [0-9]+;",
+                     str(build.get("body")).rpartition(f"\n{EVIDENCE_HEADING}\n")[2], re.M) if stamp is None else None
+    return (told is None or told[1] == _source_ref({k: report[k] for k in ("card_id", "run_id")})) and _seen(
+        {"sources": stamp, "created": build.get("created_at"), "run": first}, report, finding_id)[0] == "bound"
 
 
 def build_card_count(tasks: Any, unit: Optional[str]) -> int:

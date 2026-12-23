@@ -25,8 +25,8 @@ from ..verification.panel import (
     parse_workstream_mode,
 )
 from ..verification.findings_ledger import (
-    build_findings_ledger, has_build_card, open_non_code_only, render_findings_ledger, review_reports,
-    unfinished_verify_cards, unit_builds,
+    GROUP_OPEN_CODE, build_findings_ledger, has_build_card, ledger_groups, open_non_code_only,
+    render_findings_ledger, review_reports, unfinished_verify_cards, unit_builds,
 )
 from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, AmendmentStamps, early_wait, promise_approved, repeated_blockers, stamp_repeated_blockers,
@@ -195,17 +195,23 @@ def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit
     return {"board": board or current_board(), "repository": repository, "workstream": workstream, "unit": unit}
 
 
+def finding_sources(entries: list[dict[str, Any]]) -> dict[str, tuple[Any, Any]]:
+    """Each ledger entry's source run and head by id, for `rounds.prior_sources_stamp`."""
+    return {e["id"]: (e["source"].get("run_id"), e["head_sha"]) for e in entries}
+
+
 def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
                           runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
-                          repository: str) -> str:
-    """The generated ``## Findings Ledger`` of a Retry Build Card, read-only; ``""`` for the Unit's first Build.
+                          repository: str) -> tuple[str, dict[str, tuple[Any, Any]]]:
+    """The generated ``## Findings Ledger`` of a Retry Build Card and the `finding_sources` of the repairs it owes, from
+    one read-only ledger; ``("", {})`` for the Unit's first Build.
 
     A Retry is any Build after an earlier Build Card of the Unit (archived or not), whatever Retry budget that Card's runs
     spent. Refuses (``ValueError``) while any Verify Card of the Unit is unfinished, so a Retry starts from complete
     rounds.
     """
     if not has_build_card(tasks, unit):
-        return ""
+        return "", {}
     unfinished = unfinished_verify_cards(tasks, unit)
     if unfinished:
         raise ValueError(
@@ -215,7 +221,8 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
     ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_scenario_names(workstream))
     return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries,
-                                  snapshot=ledger_snapshot(board, repository, workstream, unit))
+                                  snapshot=ledger_snapshot(board, repository, workstream, unit)), \
+        finding_sources(ledger_groups(ledger)[GROUP_OPEN_CODE])
 
 
 def guard_non_code_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
