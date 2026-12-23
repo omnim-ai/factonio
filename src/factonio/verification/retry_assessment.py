@@ -64,8 +64,8 @@ from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .pause import round_card_ids, round_lane_ids
 from .review_correction import (
     SEED_BRANCH_RE, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, build_corrections, completed_run,
-    correction_failures, delivered_target, delivery_target, header_stamp as _one, lane_cards, repo_names, reports_target,
-    round_target, selection_refusal, specialist_finding,
+    correction_failures, delivered_target, header_stamp as _one, lane_cards, reports_target, round_reviewed,
+    selection_refusal, specialist_finding,
 )
 from .rounds import board_order, round_lanes
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
@@ -897,10 +897,7 @@ def _current_delivery(facts: FindingFacts) -> tuple[Mapping[str, Any], Mapping[s
                 and not r.get("is_superseded")), None)
     if row is None:
         raise selection_refusal(f"no recorded Verify round of the Unit covers Build {build['id']}; run Verify first")
-    linked = str(row.get("card_id") or "")
-    twins = [] if linked else [b for b in builds[:-1] if delivery_target(facts, b) == target]
-    if linked not in ("", str(build["id"])) or twins or round_target(row["evidence"]) != target \
-            or str(row.get("repo_slug") or "").lower() not in repo_names(facts.repo):
+    if not round_reviewed(facts, row, builds, target):
         raise selection_refusal(f"the Unit's newest Verify round did not review exactly what Build {build['id']} delivered; "
                           "run Verify on that Build")
     return build, row, target

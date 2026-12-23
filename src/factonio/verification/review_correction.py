@@ -406,6 +406,16 @@ def round_target(evidence: Mapping[str, Any]) -> Optional[ReviewTarget]:
     return ReviewTarget(number, branch, evidence.get("base_branch"), head)
 
 
+def round_reviewed(facts: FindingFacts, row: Mapping[str, Any], builds: Sequence[Mapping[str, Any]],
+                   target: ReviewTarget) -> bool:
+    """Did the ``spawn_verify`` ``row`` review exactly the ``target`` the newest of ``builds`` delivered? A row linked to
+    no Build is ambiguous when an older one delivered the same target."""
+    linked = str(row.get("card_id") or "")
+    twins = [] if linked else [b for b in builds[:-1] if delivery_target(facts, b) == target]
+    return linked in ("", str(builds[-1]["id"])) and not twins and round_target(row["evidence"]) == target \
+        and str(row.get("repo_slug") or "").lower() in repo_names(facts.repo)
+
+
 def lane_cards(evidence: Mapping[str, Any]) -> dict[str, str]:
     """``{Card id: built-in lane}`` a ``spawn_verify`` row names, over its pair or every Panel lane."""
     pairs = evidence.get("panel_lanes") or [evidence]
