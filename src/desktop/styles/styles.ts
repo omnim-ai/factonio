@@ -254,9 +254,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-audit-link { color: var(--fc2-fg-2); font-weight: 400; }
 .fc2-ws > .fc2-audit-link { margin: 0 8px 6px; }
 .fc2-units { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
-.fc2-unit-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 4px 8px; border: 0; border-top: 1px solid var(--fc2-line); background: none; color: inherit; font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-unit-row { position: relative; display: flex; align-items: center; gap: 10px; box-sizing: border-box; width: 100%; min-height: 32px; padding: 4px 8px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-unit-row:hover { background: var(--fc2-bg-2); }
-.fc2-unit-row:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-unit-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc2-unit-state { flex: none; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-ws .fc2-done, .fc2-sec .fc2-done { border-top: 1px solid var(--fc2-line); }
@@ -267,14 +266,12 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* == fc2:work-deps == A Queued unit's served reason line, and the selected workstream's plan table (Unit dependencies). */
 .fc2-unit-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
 /* A row with a reason line: spine, title and state share the first 20px line. */
-.fc2-unit-row:has(> .fc2-unit-text) { align-items: flex-start; }
-.fc2-unit-row:has(> .fc2-unit-text) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
-.fc2-unit-text > .fc2-unit-title { line-height: 20px; }
+.fc2-unit-row:has(.fc2-unit-reason) { align-items: flex-start; }
+.fc2-unit-row:has(.fc2-unit-reason) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
 .fc2-unit-reason { display: block; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); white-space: normal; overflow-wrap: anywhere; }
 /* A linked reference in a reason sentence: a 24px target on the sentence's own line height. */
 .fc2-link.fc2-parent-ref { justify-content: center; min-width: 24px; margin: -5px 0; white-space: nowrap; }
-/* A row whose reason holds a link: the title button covers the row, the link sits above it. */
-.fc2-unit-row--link { position: relative; box-sizing: border-box; }
+/* The title button covers its whole row; a link in the reason sits above it. */
 .fc2-unit-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; line-height: 20px; text-align: left; cursor: pointer; }
 .fc2-unit-open::after { content: ""; position: absolute; inset: 0; }
 .fc2-unit-open:focus-visible { outline: none; }
@@ -403,7 +400,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-pick-text { flex: 1 1 auto; min-width: 0; }
 .fc2-pick-title { display: block; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc2-pick-sub { display: block; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc2-unit-row:is([aria-current="true"], [data-current="true"]), .fc2-ws[data-current="true"] > .fc2-ws-head { background: var(--fc2-sel); }
+.fc2-unit-row[data-current="true"], .fc2-ws[data-current="true"] > .fc2-ws-head { background: var(--fc2-sel); }
 .fc2-ws[data-current="true"] > .fc2-ws-head { border-radius: var(--fc2-r2); }
 .fc2-work-item { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-work-item[data-needs="true"] { border-color: color-mix(in srgb, var(--fc2-warn) 35%, var(--fc2-line)); }
@@ -420,7 +417,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
   .fc2-work[data-picked="true"] > .fc2-work-list { display: none; }
   .fc2-work[data-picked="false"] > .fc2-work-detail { display: none; }
   /* Stacked: the default selection has no detail on screen, so no row reads as current. */
-  .fc2-work[data-picked="false"] :is(.fc2-pick, .fc2-unit-row):is([aria-current="true"], [data-current="true"]):not(:hover) { background: none; }
+  .fc2-work[data-picked="false"] :is(.fc2-pick[aria-current="true"], .fc2-unit-row[data-current="true"]):not(:hover) { background: none; }
 }
 @media (forced-colors: active) {
   .fc2-picks, .fc2-work-item, .fc2-report { border-color: CanvasText; }

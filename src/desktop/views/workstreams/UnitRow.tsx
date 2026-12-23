@@ -4,7 +4,7 @@ import { INSPECTOR_STAGES } from '../../api/routes'
 import { taxonomyLabel } from '../../api/v2'
 import { DoneSection, doneMix, splitDone } from '../../components/DoneSection'
 import { ReasonSentence, parentLink } from '../../components/QueueReason'
-import { Spine } from '../../components/Spine'
+import { Spine, spineName } from '../../components/Spine'
 
 /** The served labels of the four unit stages (Build … Merge Gate), oldest first; raw codes until taxonomy loads. */
 export const unitStageLabels = (taxonomy: TaxonomyResponse | undefined): string[] =>
@@ -27,46 +27,44 @@ export function byUnitKey<U extends { readonly key: string }>(units: readonly U[
 
 const NONE: Named = new Map()
 
-/** The served reason sentence, then the served title of each Unit it names in `on` order (a key not served here is left out). */
+/** The served titles of the Units a reason names, in `on` order (a key not served here is left out). */
+const reasonTitles = (reason: QueueReasonV2, units: Named): string[] =>
+  reason.on.flatMap(key => { const u = units.get(key); return u === undefined ? [] : [u.title] })
+
+/** The served reason sentence, then the served title of each Unit it names. */
 export function ReasonLine({ ctx, reason, units }: { ctx: PluginContext; reason: QueueReasonV2; units: Named }) {
-  const titles = reason.on.flatMap(key => { const u = units.get(key); return u === undefined ? [] : [u.title] })
   return <span className="fc2-unit-reason" data-reason={reason.kind}>
     <ReasonSentence key="s" ctx={ctx} reason={reason} />
-    {titles.flatMap((t, i) => [i === 0 ? ' ' : ' \u00b7 ', <span key={String(i)} className="fc2-unit-ref">{t}</span>])}
+    {reasonTitles(reason, units).flatMap((t, i) => [i === 0 ? ' ' : ' \u00b7 ', <span key={String(i)} className="fc2-unit-ref">{t}</span>])}
   </span>
+}
+
+/** The name of a row's button: the whole row as read, or just its title beside a link (undefined: its own text). */
+function rowName(unit: RowUnit, reason: QueueReasonV2 | null, labels: readonly string[], units: Named): string | undefined {
+  if (reason !== null && parentLink(reason) !== null) return undefined
+  const why = reason === null ? [] : [reason.sentence, reasonTitles(reason, units).join(' \u00b7 ')]
+  return [spineName(unit.spine, labels), unit.title, ...why, stateWords(unit.state)].filter(Boolean).join(' ')
 }
 
 /**
  * One unit row: the stage spine, title and served state; a click opens it in the Inspector (`current` while open). A
- * served queue reason is a second line under the title. A reason that holds a link cannot sit in the row's button: the
- * title is then the button, stretched over the row under the link, so the row looks and opens the same.
+ * served queue reason is a second line under the title. The title is the row's button, stretched over the row under any
+ * link in the reason. Every row has this one structure, so a refresh that changes its reason keeps the focused button.
  */
 export function UnitRow({ ctx, unit, labels, onOpen, current = false, units = NONE }: { ctx: PluginContext; unit: RowUnit; labels: readonly string[]; onOpen: () => void; current?: boolean; units?: Named }) {
   const reason = unit.queue_reason ?? null
-  const spine = <Spine key="s" states={unit.spine} labels={labels} />
-  const state = <span key="st" className="fc2-unit-state">{stateWords(unit.state)}</span>
-  const line = reason === null ? null : <ReasonLine key="r" ctx={ctx} reason={reason} units={units} />
+  const linked = reason !== null && parentLink(reason) !== null
   const pressed = current ? 'true' : undefined
   return <li className="fc2-unit" data-unit={unit.key} data-state={unit.state}>
-    {reason !== null && parentLink(reason) !== null
-      ? <div className="fc2-unit-row fc2-unit-row--link" data-current={pressed}>
-        {spine}
-        <span key="t" className="fc2-unit-text">
-          <button key="t" type="button" className="fc2-unit-title fc2-unit-open" data-action="open-unit" aria-current={pressed} onClick={onOpen}>{unit.title}</button>
-          {line}
-        </span>
-        {state}
-      </div>
-      : <button type="button" className="fc2-unit-row" data-action="open-unit" aria-current={pressed} onClick={onOpen}>
-        {spine}
-        {line === null
-          ? <span key="t" className="fc2-unit-title">{unit.title}</span>
-          : <span key="t" className="fc2-unit-text">
-            <span key="t" className="fc2-unit-title">{unit.title}</span>
-            {line}
-          </span>}
-        {state}
-      </button>}
+    <div className={linked ? 'fc2-unit-row fc2-unit-row--link' : 'fc2-unit-row'} data-current={pressed}>
+      <Spine key="s" states={unit.spine} labels={labels} />
+      <span key="t" className="fc2-unit-text">
+        <button key="t" type="button" className="fc2-unit-title fc2-unit-open" data-action="open-unit" aria-label={rowName(unit, reason, labels, units)}
+          aria-current={pressed} onClick={onOpen}>{unit.title}</button>
+        {reason === null ? null : <ReasonLine key="r" ctx={ctx} reason={reason} units={units} />}
+      </span>
+      <span key="st" className="fc2-unit-state">{stateWords(unit.state)}</span>
+    </div>
   </li>
 }
 

@@ -179,9 +179,14 @@ describe('Work tab: the Workstreams list', () => {
     expect(lines(WS)).toEqual([['pr:4', UNKNOWN], ['pr:3', `${UPSTREAM} ${CHILD.title}`],
       ['pr:2', `Waiting for these Units to finish their Build: ${ROOT.title} \u00b7 ${OUTSIDE.title}`], ['pr:1', null]])
     expect(lines('ws-old')).toEqual([['pr:9', null]])
-    // A row without a reason keeps today's single title span; with one, the title and its line stack inside the row button.
+    // Every row has one structure: the title is the button, named by the whole row, and any reason line is its sibling.
     const row = (key: string) => get(card(WS), n => hasCls('fc2-unit')(n) && n.props['data-unit'] === key, key)
-    expect([find(row('pr:1'), hasCls('fc2-unit-text')), find(get(row('pr:2'), byAttr('data-action', 'open-unit')), hasCls('fc2-unit-reason')) !== null]).toEqual([null, true])
+    const parts = (key: string) => { const text = get(row(key), hasCls('fc2-unit-text')), b = get(text, byAttr('data-action', 'open-unit'))
+      return [b.type, normText(b), b.props['aria-label'], find(b, hasCls('fc2-unit-reason')), reasonText(text)] }
+    const spine = (key: string) => String(get(row(key), hasCls('fc2-spine')).props['aria-label'])
+    const waits = `Waiting for these Units to finish their Build: ${ROOT.title} \u00b7 ${OUTSIDE.title}`
+    expect([parts('pr:1'), parts('pr:2')]).toEqual([['button', ROOT.title, `${spine('pr:1')} ${ROOT.title} merged`, null, null],
+      ['button', CHILD.title, `${spine('pr:2')} ${CHILD.title} ${waits} queued`, null, waits]])
   })
 })
 
@@ -219,14 +224,20 @@ describe('Work tab: a Unit stacked on an unlanded Change', () => {
     }
   })
 
-  test('without a usable served link the whole sentence is plain text in today\'s row', () => {
+  test('without a usable served link the whole sentence is plain text and the row\'s button still opens the Unit', () => {
     const url = PR.parent.url
     for (const parent of [undefined, null, {}, { ref: '#568', url: 'http://forge.example/pull/568' }, { ref: '#568', url: 'javascript:alert(1)' }, { ref: '#568', url: 'https://user:pw@forge.example/pull/568' },
       { ref: '#568' }, { ref: 568, url }, { ref: '', url }, { ref: 'x#568', url }, { ref: '#568x', url }, { ref: '#56', url }, { ref: '#569', url }, { ref: 'stacked', url }]) {
       v2Env()
       current.list = listOf([summary({ units: [{ ...CHILD, queue_reason: { ...PR, parent } }] })])
-      const row = get(atLocation('#/factonio?tab=work', () => again(mountArea('page'))), hasCls('fc2-unit'))
-      expect([links(row), reasonText(row), hasCls('fc2-unit-row')(get(row, byAttr('data-action', 'open-unit')))]).toEqual([[], PR.sentence, true])
+      const m = mountArea('page')
+      const row = get(atLocation('#/factonio?tab=work', () => again(m)), hasCls('fc2-unit'))
+      // `fc2-unit-open` stretches the button over its row (measured in tests/test_dashboard_dependencies_chromium.py).
+      const button = get(get(row, hasCls('fc2-unit-row')), byAttr('data-action', 'open-unit'))
+      expect([links(row), reasonText(row), hasCls('fc2-unit-open')(button), String(button.props['aria-label']).endsWith(`${CHILD.title} ${PR.sentence} queued`)]).toEqual([[], PR.sentence, true, true])
+      fire(find(row, byAttr('data-action', 'open-unit')))
+      again(m)
+      expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&unit=pr%3A2`)
     }
     v2Env()
     current.list = listOf([summary({ units: [{ ...CHILD, queue_reason: { ...PR, sentence: 'Stacked on #568 and #568.' } }] })])
