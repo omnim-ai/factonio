@@ -1650,7 +1650,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         self.assertEqual((u["card_count"], u["run_count"], u["executions"], u["retries"]), (3, 4, 3, 2))
         self.assertEqual((u["max_retries"], u["retries_remaining"], u["budget_exhausted"]), (2, 0, True))
         self.assertEqual((u["workstream"], u["unit"]), ("t", "u"))
-        self.assertEqual(out["by_card"], {"a": 2, "b": 0, "c": 0, "e": 1})
+        self.assertEqual(out["by_card"], {"a": 0, "b": 1, "c": 1, "e": 0})
         self.assertEqual((out["units_total"], out["units_with_retries"], out["total_retries"], out["total_executions"]),
                          (1, 1, 2, 3))
         one = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}]}, max_retries=1)["by_unit"]["u"]

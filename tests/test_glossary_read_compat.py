@@ -541,7 +541,7 @@ class TestUnitRetries(unittest.TestCase):
         u2 = out["by_unit"]["u2"]
         self.assertEqual((u2["executions"], u2["retries"], u2["retries_remaining"], u2["budget_exhausted"]),
                          (1, 0, 3, False))
-        self.assertEqual(out["by_card"], {"a": 1, "b": 0, "c": 0, "d": 2, "e": 1, "g": 0})
+        self.assertEqual(out["by_card"], {"a": 0, "b": 1, "c": 0, "d": 0, "e": 0, "g": 1})
         self.assertEqual((out["units_total"], out["units_with_retries"], out["total_retries"],
                           out["total_executions"], out["max_retries"]), (2, 1, 2, 4, 3))
 
@@ -629,7 +629,7 @@ class TestUnitRetries(unittest.TestCase):
         entry = out["by_unit"]["u"]
         self.assertEqual((entry["run_count"], entry["executions"], entry["retries"], entry["budget_exhausted"]),
                          (9, 1, 0, False))
-        self.assertEqual(out["by_card"], {"a": 8})
+        self.assertEqual(out["by_card"], {"a": 0})
         self.assertTrue(verification.check_unit_retry_budget(entry, 5)[0])
 
     def test_rework_executions_match_the_budget(self):

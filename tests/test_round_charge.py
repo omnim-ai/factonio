@@ -1,5 +1,5 @@
 """`summarize_unit_retries` charges Build Cards, never runs: the first Build of a Unit is free and a later one is free
-only after a Verify pass of the Build Card before it."""
+only after a Verify pass of the Build Card before it. A charge is never refunded."""
 
 from __future__ import annotations
 
@@ -81,6 +81,10 @@ class TestRoundCharge(unittest.TestCase):
         # Neither a later pass in the round nor a later crash of the rejecting Card hides the rejection.
         self.assertEqual(self._after((code, _said("reject")), (_card("c2", "verify-code"), _said("pass"))), 1)
         self.assertEqual(self._after((code, [*_said("reject"), CRASH]), (behavior, _said("pass"))), 1)
+        # Nor does a later pass of the same Card, and a rejection by outcome alone counts beside an explicit pass.
+        self.assertEqual(self._after((code, [*_said("reject"), *_said("pass")])), 1)
+        self.assertEqual(self._after((code, [*_said("pass"), {"outcome": "changes_requested"}])), 1)
+        self.assertEqual(self._after((code, [*_said("pass"), *_said("inconclusive")])), 1)
         # The rejection alone, before any next Build Card, spends nothing.
         self.assertEqual(_retries([_card("b1"), code], {"b1": [{}], "c": _said("reject")}), 0)
 
@@ -89,8 +93,6 @@ class TestRoundCharge(unittest.TestCase):
         self.assertEqual(self._after((code, _said("pass"))), 0)
         self.assertEqual(self._after((code, _said("pass")), (behavior, _said("pass"))), 0)
         self.assertEqual(self._after((code, [{"metadata": {"verdict": "pass"}}, None, CRASH])), 0)
-        # An outcome-only run never replaces an explicit Verdict, as in the findings ledger.
-        self.assertEqual(self._after((code, [*_said("pass"), {"outcome": "changes_requested"}])), 0)
         self.assertEqual(self._after((code, _said("inconclusive")), (_card("c2", "verify-code"), _said("pass"))), 0)
         self.assertEqual(self._after((_card("x", "verify-code", status="cancelled"), []), (code, _said("pass"))), 0)
 
@@ -104,6 +106,37 @@ class TestRoundCharge(unittest.TestCase):
         self.assertEqual(self._after((_card("c", "verify-code", status="running"), _said("pass"))), 1)
         self.assertEqual(self._after((_card("c", "verify-code", status="cancelled"), _said("pass"))), 1)
         self.assertEqual(self._after((_card("d", "define"), _said("pass"))), 1)
+
+    def test_round_charge_is_never_refunded_by_a_later_pass(self):
+        build, check = {**_card("b1"), "created_at": 1}, {**_card("c", "verify-code"), "created_at": 2}
+        queued = {**_card("b2", status="ready"), "created_at": 4}
+        late_pass = {**_said("pass")[0], "ended_at": 5}
+        for first in ("reject", "inconclusive", None):
+            earlier = [{**_said(first)[0], "ended_at": 3}] if first else []
+            other = {**_card("c2", "verify-code"), "created_at": 5}
+            for label, tasks, runs in (
+                ("reserved", [build, check, queued], {"c": earlier}),
+                ("same Card", [build, check, queued], {"c": [*earlier, late_pass]}),
+                ("another Card", [build, check, queued, other], {"c": earlier, "c2": [late_pass]}),
+            ):
+                with self.subTest(first=first, later_pass=label):
+                    out = summarize_unit_retries(tasks, {"b1": [{}], **runs}, max_retries=1)
+                    entry = out["by_unit"]["u"]
+                    self.assertEqual((entry["retries"], entry["budget_exhausted"], out["by_card"]["b2"]), (1, True, 1))
+                    self.assertFalse(check_unit_retry_budget(entry, 1)[0])
+        # A pass recorded by the time the next Build Card is created keeps it free, also after an inconclusive run.
+        for ended in (3, 4):
+            passed = [{**_said("inconclusive")[0], "ended_at": 3}, {**_said("pass")[0], "ended_at": ended}]
+            self.assertEqual(_retries([build, check, queued], {"c": passed}), 0)
+
+    def test_round_charge_by_card_is_each_cards_own_charge(self):
+        tasks = [_card("b1"), _card("c1", "verify-code"), _card("b2"), _card("c2", "verify-code"), _card("b3"),
+                 _card("o1", unit="other"), _card("legacy", unit=None), _card("b4", status="ready")]
+        out = summarize_unit_retries(tasks, {"b1": TWELVE_RUNS, "c1": _said("reject") * 2, "b2": TWELVE_RUNS,
+                                             "c2": _said("pass"), "legacy": [CRASH, CRASH]}, max_retries=5)
+        self.assertEqual(out["by_card"], {"b1": 0, "c1": 0, "b2": 1, "c2": 0, "b3": 0, "o1": 0, "legacy": 0, "b4": 1})
+        for entry in out["by_unit"].values():
+            self.assertEqual(sum(out["by_card"][cid] for cid in entry["card_ids"]), entry["retries"])
 
     def test_round_charge_never_run_cancelled_build_is_not_counted(self):
         cancelled = _card("x", status="cancelled")
