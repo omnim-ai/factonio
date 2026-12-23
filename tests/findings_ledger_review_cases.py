@@ -199,6 +199,21 @@ class TestRetryEvidencePanelVotes(unittest.TestCase):
         self.assertEqual(status(("open", "open"), "5", independent=True), "fixed")  # a stale shared read: no vote
         self.assertEqual(status(("fixed", "fixed"), "5"), "open")
 
+    def test_retry_evidence_a_shared_panel_keeps_every_verdict_while_it_governs_any_lane(self):
+        panel = "- Verification panel: `vp_a` (rigor=`high`, vendor=`v`, model=`m`)\n"
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2), card("t_c2", "code", 3, panel),
+                 card("t_h2", "behavior", 4, panel), card("t_c3", "code", 5)]
+        runs = {"t_c1": [ran(1, "reject", [CODE])], "t_h2": [ran(3, "inconclusive")], "t_c3": [ran(4, "pass")],
+                "t_c2": [{"id": 2, "metadata": "{}", "outcome": "changes_requested"}]}
+        self.assertEqual(fl.newest_round_verdicts(tasks, runs, unit="u1"), ["reject", "inconclusive", "pass"])
+        tasks.append(card("t_h3", "behavior", 6))  # now no lane's newest Verdict is the panel's
+        self.assertEqual(fl.newest_round_verdicts(tasks, {**runs, "t_h3": [ran(5, "pass")]}, unit="u1"), ["pass", "pass"])
+        self.assertEqual(fl.newest_round_verdicts(tasks[1:2], runs, unit="u1"), [])  # no Build
+        reports = {r["card_id"]: r for r in fl.review_reports(tasks, runs, unit="u1")}
+        self.assertEqual([(reports[c]["verdict"], reports[c]["panel_id"]) for c in ("t_c1", "t_c2")],
+                         [("reject", None), ("reject", "vp_a")])
+        self.assertEqual(reports["t_c2"]["metadata"], {})  # the recorded report is not rewritten
+
 
 class TestRetryEvidenceUnorderableRuns(unittest.TestCase):
     """Without timestamps, a competing run whose id cannot be ordered leaves the observed run unknown."""
