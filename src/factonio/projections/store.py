@@ -213,10 +213,10 @@ def save(head: Header, entries: Iterable[Entry], keep: int, turn: Optional[memo.
     try:
         fresh = {name for name, entry in pending if _write_newest(fd, head, name, entry, turn, written)}
         if fresh:
-            with _WRITE_LOCK:  # an entry written after this listing would otherwise lose its turn
-                kept = set(_names(fd, keep, frozenset(fresh)))
-                for name in [n for n in written if n not in kept]:
-                    del written[name]
+            known = dict(written)  # concurrent saves share `written`: what one writes after this listing keeps its turn
+            kept = set(_names(fd, keep, frozenset(fresh)))
+            for name in [n for n, record in known.items() if n not in kept and written.get(n) is record]:
+                written.pop(name, None)
     except OSError:
         pass
     finally:

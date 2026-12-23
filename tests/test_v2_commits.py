@@ -638,11 +638,11 @@ class TestLateReads(_Stores):
                 once.pop()()
             return found
 
-        with mock.patch.object(owner, name, side_effect=call):
+        with mock.patch.object(owner, name, call):
             yield
 
     def test_an_older_read_that_finishes_last_displaces_nothing(self) -> None:
-        for owner, name in ((store_snapshot, "_capture"), (memo, "turn_of"), (ws, "watermark_on"), (ws, "restore")):
+        for owner, name in ((store_snapshot, "_capture"), (store_snapshot.Tries, "instant"), (ws, "watermark_on"), (ws, "restore")):
             for change in self._cases():
                 with self.subTest(older_read_waits_after=name):
                     def newer(change: str = change) -> None:

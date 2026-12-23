@@ -23,7 +23,7 @@ from types import MappingProxyType
 from collections.abc import Callable, Mapping
 from typing import Any, Hashable, NamedTuple, Optional, Sequence
 
-from .. import metrics, summaries
+from .. import metrics, summaries, trail as trail
 from ..config import config
 from ..foundation.store_kanban import resolve_kanban_db_path, sqlite_idle
 from ..foundation.store_snapshot import Tries
@@ -937,7 +937,7 @@ def _load_once(tries: Tries, session_id: Optional[str], only: Optional[str], foc
             with pinned_stores(unreadable_trail_absent, tries) as (kconn, tconn):
                 if store_identities() != identities:
                     raise StoreChangedError("a store was replaced while it was opened")
-                turn, current = memo.turn_of(tries.captured, _stat_token)
+                turn, current = tries.instant(_stat_token)
                 batch.turn = turn
                 tokens = captured_tokens(tries, paths) if current else None  # the pinned states', when proven
                 mark = watermark_on(kconn, tconn, identities)

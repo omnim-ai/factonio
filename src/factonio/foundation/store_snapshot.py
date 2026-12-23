@@ -17,6 +17,7 @@ from __future__ import annotations
 import itertools
 import os
 import sqlite3
+import stat
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -44,7 +45,7 @@ _TICKETS = itertools.count(1)
 
 
 def ticket() -> int:
-    """The next instant in this process's one order of events (`Capture`, `projections.memo.Turn`)."""
+    """The next instant in this process's one order of events (`Capture`, `Tries.instant`)."""
     return next(_TICKETS)
 
 
@@ -85,6 +86,14 @@ class Tries:
                 if self.left <= 0:
                     raise
 
+    def instant(self, token: Callable[[Path], str]) -> tuple[int, bool]:
+        """``(the last `ticket` at which every captured state was its store's newest, True)`` or, when a commit already
+        followed one or that cannot be told, ``(one from before the first capture, False)``: the read's place among
+        others. ``token`` (`stat_token`) is asked after the ticket is drawn, so no later state can have an earlier one."""
+        now = ticket()
+        current = all(c.token is not None and token(path) == c.token for path, c in self.captured.items())
+        return (now if current else min(c.at for c in self.captured.values())), current
+
 
 def stat_token(path: Path) -> str:
     """``os.stat`` token of a SQLite file and its WAL; an empty WAL (a reader just opened it) reads as absent. The
@@ -119,18 +128,16 @@ def healthy_ro(path: Path, opener: Opener, tries: Tries, check: Callable[[Option
                busy_s: float) -> Iterator[Optional[sqlite3.Connection]]:
     """`snapshot_ro` of a store that also passes ``check(pinned)`` (`store_kanban.store_health`; its error is raised).
     A WAL store is checked on its snapshot (``pinned``), because the check's own connection could leave sidecars or
-    checkpoint the store; that it takes a write is `_write_held`'s answer within ``busy_s``. A rollback-journal store is
-    checked as an owner's action checks it, once the snapshot is closed. Only for what is shown: whatever changes a
-    store takes its real lock."""
+    checkpoint the store; that it takes a write is `_write_held`'s answer within ``busy_s``. Any other store is checked
+    first, as an owner's action checks it. Only for what is shown: whatever changes a store takes its real lock."""
+    if not (wal := _wal_format(path)):
+        check(None)
     with snapshot_ro(path, opener, tries) as conn:
-        pinned = conn if conn is not None and _wal_format(path) else None
-        if pinned is not None:
-            check(pinned)
+        if wal and conn is not None:
+            check(conn)
             if not _released(lambda: _write_held(path), busy_s):
                 raise StoreHeldError("database is locked")
         yield conn
-    if pinned is None:
-        check(None)
 
 
 def _wal_format(path: Path) -> bool:
@@ -147,9 +154,9 @@ def _wal_format(path: Path) -> bool:
 def _write_locked(path: Path, first_byte: int) -> Optional[bool]:
     """Whether a connection of any process holds SQLite's write lock at ``first_byte`` of ``path``; ``None`` where the
     kernel does not list locks. The list comes in pages, so one listing can miss a lock while others come and go: only
-    `_LISTINGS` in a row without it mean that it is free. Asking SQLite would take a lock itself, and closing a descriptor of the file would drop
-    this process's own. shortcut: only the inode is compared (btrfs reports another device number there); compare the
-    device too if a store on another file system ever shares one."""
+    `_LISTINGS` in a row without it mean that it is free. Asking SQLite would take a lock itself, and closing a
+    descriptor of the file would drop this process's own. shortcut: only the inode is compared (btrfs reports another
+    device number there); compare the device too if a store on another file system ever shares one."""
     try:
         inode = str(os.stat(path).st_ino)
         return any(_lists_write(_LOCKS.read_text(encoding="ascii"), inode, first_byte) for _ in range(_LISTINGS))
@@ -229,13 +236,22 @@ def _copied(path: Path, opener: Opener, before: FileToken, settled: bool) -> tup
     with _open_wal(path) as wal:
         if wal is not None and len(header := wal.read(_WAL_HEADER)) == _WAL_HEADER:
             return _recovered(path, opener, wal, header, before)
-        if os.path.lexists(f"{path.resolve()}-journal"):
+        if _journaled(path):
             return (False, None) if _wal_format(path) else (True, _live(opener(path, False)))  # never joins a WAL
         if not settled:
             return False, None
         source = opener(path, before is not None)
         found = _copy(source) if source is not None else None
         return file_token(path) == before, found
+
+
+def _journaled(path: Path) -> bool:
+    """A rollback journal with content: an empty one, or a link (which SQLite never follows), undoes nothing."""
+    try:
+        journal = os.lstat(f"{path.resolve()}-journal")
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(journal.st_mode) and journal.st_size > 0
 
 
 @contextmanager

@@ -9,11 +9,11 @@ import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
 from ..config.config import in_worker_context
-from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, CardStateUnknown,
-                                       StoreChangedError, board_busy_s, board_health, chunked_in_query, open_kanban_ro,
+from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, BoardUnavailable, CardCreationRefused, CardStateUnknown,
+                                       StoreChangedError, board_busy_s, board_file, board_health, chunked_in_query, open_kanban_ro,
                                        resolve_kanban_db_path, sqlite_problem)
 from ..foundation.store_snapshot import Tries, healthy_ro, snapshot_ro
 from ..foundation.validators import validate_workstream_slug
@@ -186,6 +186,15 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
     return row, status == "written"
 
 
+class Shown(NamedTuple):
+    """The private snapshots a read that only shows a pause works on (`governed_pause_snapshot`): it joins no store, so
+    it leaves nothing beside one. Whatever decides or writes passes none and reads the stores themselves."""
+
+    trail: sqlite3.Connection
+    board: str  # the real path of the board its connection is a snapshot of
+    tries: Tries
+
+
 def shown_board(path: Path, tries: Tries, *, healthy: bool) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
     """One `snapshot_ro` of the board at ``path`` for what is only shown; ``healthy``: it must also pass `board_health`."""
     def opener(p: Path, immutable: bool) -> Optional[sqlite3.Connection]:
@@ -194,6 +203,34 @@ def shown_board(path: Path, tries: Tries, *, healthy: bool) -> contextlib.Abstra
     if not healthy:
         return snapshot_ro(path, opener, tries)
     return healthy_ro(path, opener, tries, lambda pinned: board_health(path, pinned), board_busy_s())
+
+
+def row_board(row: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The board (real path of its `kanban.db`) a pause row recorded, ``None`` when it names none."""
+    evidence = row.get("evidence") if row is not None else None
+    board = evidence.get("board") if isinstance(evidence, Mapping) else None
+    return board if isinstance(board, str) and board else None
+
+
+def on_pause_board(conn: sqlite3.Connection, row: Mapping[str, Any], shown: Optional[Shown] = None) -> bool:
+    """Whether ``conn`` is the board pause ``row`` holds: holds are created and released only there."""
+    board = row_board(row)
+    return board is None or board == (board_file(conn) if shown is None else shown.board)
+
+
+@contextlib.contextmanager
+def other_board(path: Path, shown: Optional[Shown]) -> Iterator[sqlite3.Connection]:
+    """A read-only connection to the board at ``path`` that a pause recorded (its snapshot when only ``shown``)."""
+    with contextlib.ExitStack() as held:
+        try:
+            other = open_kanban_ro(path, strict=True) if shown is None else \
+                held.enter_context(shown_board(path, shown.tries, healthy=False))
+        except (sqlite3.Error, OSError) as exc:
+            raise BoardUnavailable(f"the board that holds the pause is unreadable ({exc})") from None
+        if other is None:
+            raise BoardUnavailable("the board that holds the pause is missing")
+        held.callback(other.close)
+        yield other
 
 
 def listed_holds(path: Path, names: list[str], tries: Tries, *, healthy: bool = False

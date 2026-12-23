@@ -239,6 +239,25 @@ class TestSnapshot(unittest.TestCase):
             self.assertEqual(_rows(conn), [0, 1, 2])
             self.assertIsNone(tries.captured[self.db.resolve()].token)  # the WAL grew while it was copied
 
+    def test_a_journal_that_undoes_nothing_is_no_writer(self) -> None:
+        for mode in ("WAL", "DELETE"):
+            for journal in ("empty", "link"):
+                with self.subTest(mode=mode, journal=journal):
+                    self.db.unlink(missing_ok=True)
+                    self._create(mode)
+                    beside = Path(f"{self.db}-journal")
+                    beside.touch() if journal == "empty" else beside.symlink_to(self.db)
+                    with ss.snapshot_ro(self.db, _open) as conn:
+                        self.assertEqual(_rows(conn), [0])
+                    self.assertEqual(sorted(os.listdir(self.dir)), ["store.db", "store.db-journal"])
+                    beside.unlink()
+        self.db.unlink()
+        self._create("WAL")
+        beside.write_bytes(b"\xd9\xd5\x05\xf9 a journal no WAL store has")
+        with self.assertRaises(sqlite3.OperationalError), ss.snapshot_ro(self.db, _open):
+            self.fail("served")  # never settled by joining its WAL
+        self.assertEqual(sorted(os.listdir(self.dir)), ["store.db", "store.db-journal"])
+
     def test_a_failure_to_write_the_copy_is_neither_retried_nor_an_absent_store(self) -> None:
         self._create("WAL")
 

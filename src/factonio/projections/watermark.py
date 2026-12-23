@@ -177,7 +177,7 @@ def store_paths() -> tuple[str, str]:
 
 
 def captured_tokens(tries: Tries, paths: tuple[str, str]) -> tuple[str, str]:
-    """The `stat_token` of each store's captured state (`memo.turn_of` found both)."""
+    """The `stat_token` of each store's captured state (`Tries.instant` found both)."""
     return str(tries.captured[Path(paths[0])].token), str(tries.captured[Path(paths[1])].token)
 
 

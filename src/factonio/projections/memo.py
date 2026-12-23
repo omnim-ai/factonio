@@ -9,11 +9,8 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Hashable, Iterable, Mapping
-from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Generic, Optional, TypeVar
-
-from ..foundation.store_snapshot import Capture, ticket
 
 MAX_ENTRIES = 512
 _T = TypeVar("_T")
@@ -22,19 +19,10 @@ _LOCK = threading.Lock()
 _ABSENT = object()  # a claimed name the computation left out: neither stored nor served
 
 
-# When one read's stores were the newest: the last `ticket` at which both still were as it captured them or, when a commit
-# came first, one from before it captured the earlier of them. A long read may finish after a later one: what it computed
-# is still served to its callers, never kept over the other's. Ids and timestamps decide nothing: deleted rows lower
-# them, a replaced store repeats them.
+# When what one read captured was the newest state (`store_snapshot.Tries.instant`). A long read may finish after a later
+# one: what it computed is still served to its callers, never kept over the other's. Ids and timestamps decide nothing:
+# deleted rows lower them, a replaced store repeats them.
 Turn = int
-
-
-def turn_of(captured: Mapping[Path, Capture], token: Callable[[Path], str]) -> tuple[Turn, bool]:
-    """The `Turn` of a read that captured ``captured``, and whether both stores were still as captured then: ``token``
-    (`stat_token`) says so after the ticket is drawn, so no later state can have had an earlier one."""
-    now = ticket()
-    current = all(c.token is not None and token(path) == c.token for path, c in captured.items())
-    return (now if current else min(c.at for c in captured.values())), current
 
 
 def superseded(turn: Optional[Turn], by: Optional[Turn]) -> bool:

@@ -16,10 +16,10 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, kanban_spawn_lock
 from ..foundation.store_kanban import (
@@ -33,7 +33,7 @@ from ..foundation.store_kanban import (
     created_in_this_hold,
     load_runs_by_task,
     open_board_ro,
-    open_kanban_ro, resolve_kanban_db_path,
+    resolve_kanban_db_path,
 )
 from ..foundation.store_snapshot import Tries, healthy_ro
 from ..foundation.validators import is_full_sha
@@ -75,7 +75,8 @@ from ..verification.pause import (
     review_href,
     settled_state,
 )
-from .pause_owner import WorkstreamArchived, archived, listed_holds, shown_board
+from .pause_owner import (Shown, WorkstreamArchived, archived, listed_holds, on_pause_board, other_board, row_board,
+                          shown_board)
 
 _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_name, workspace_path, created_at, "
          f"started_at, completed_at, result, {KANBAN_WORKSTREAM_COLUMN} AS workstream")
@@ -84,15 +85,6 @@ _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_na
 def board_lock(board: Optional[str]) -> Any:
     """`kanban_spawn_lock` of ``board``: every pause decision and Card creation reads and writes under it."""
     return kanban_spawn_lock(resolve_kanban_db_path(board))
-
-
-class Shown(NamedTuple):
-    """The private snapshots a read that only shows a pause works on (`governed_pause_snapshot`): it joins no store, so
-    it leaves nothing beside one. Whatever decides or writes passes none and reads the stores themselves."""
-
-    trail: sqlite3.Connection
-    board: str  # the real path of the board its connection is a snapshot of
-    tries: Tries
 
 
 # --- board reads ---------------------------------------------------------------------------------------------------
@@ -159,19 +151,6 @@ def started_cards(tasks: Iterable[Mapping[str, Any]], pause_id: str) -> list[dic
     prefix = f"{RESUME_CARD_KEY_PREFIX}{pause_id}:"
     return [{"card_id": str(t["id"]), "phase": card_phase(t)} for t in unfinished_verify_cards(tasks)
             if str(t.get("idempotency_key") or "").startswith(prefix)]
-
-
-def row_board(row: Optional[Mapping[str, Any]]) -> Optional[str]:
-    """The board (real path of its `kanban.db`) a pause row recorded, ``None`` when it names none."""
-    evidence = row.get("evidence") if row is not None else None
-    board = evidence.get("board") if isinstance(evidence, Mapping) else None
-    return board if isinstance(board, str) and board else None
-
-
-def on_pause_board(conn: sqlite3.Connection, row: Mapping[str, Any], shown: Optional[Shown] = None) -> bool:
-    """Whether ``conn`` is the board pause ``row`` holds: holds are created and released only there."""
-    board = row_board(row)
-    return board is None or board == (board_file(conn) if shown is None else shown.board)
 
 
 def block_reason(conn: sqlite3.Connection, task_id: str) -> str:
@@ -547,17 +526,7 @@ def _pause_board(conn: sqlite3.Connection, row: Mapping[str, Any], shown: Option
     if on_pause_board(conn, row, shown):
         yield conn
         return
-    path = Path(str(row_board(row)))
-    with ExitStack() as held:
-        try:
-            other = open_kanban_ro(path, strict=True) if shown is None else \
-                held.enter_context(shown_board(path, shown.tries, healthy=False))
-        except (sqlite3.Error, OSError) as exc:
-            raise BoardUnavailable(f"the board that holds the pause is unreadable ({exc})") from None
-        if other is None:
-            raise BoardUnavailable("the board that holds the pause is missing")
-        held.callback(other.close)
-        other.row_factory = sqlite3.Row
+    with other_board(Path(str(row_board(row))), shown) as other:
         yield other
 
 
@@ -600,11 +569,9 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
 @contextmanager
 def _shown_trail(tries: Tries, workstream: Optional[str] = None) -> Iterator[Optional[sqlite3.Connection]]:
     """One private snapshot of a `trail.db` that takes writes (`require_writable`), ``None`` when it is absent."""
-    def opener(path: Path, immutable: bool) -> Optional[sqlite3.Connection]:
-        return query_trail_ro(path, immutable=immutable) if trail_db_exists(path) else None
-
-    with healthy_ro(resolve_db_path(None), opener, tries, lambda pinned: require_writable(workstream, pinned=pinned),
-                    busy_timeout_ms() / 1000) as conn, read_trail_snapshot(conn):
+    with healthy_ro(resolve_db_path(None), lambda p, idle: query_trail_ro(p, immutable=idle) if trail_db_exists(p) else None,
+                    tries, lambda pinned: require_writable(workstream, pinned=pinned), busy_timeout_ms() / 1000
+                    ) as conn, read_trail_snapshot(conn):
         yield conn
 
 
