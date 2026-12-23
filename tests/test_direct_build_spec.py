@@ -10,7 +10,7 @@ from unittest import mock
 
 from tests._env import isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _register_repo, change_base_stub
-from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
+from tests._repo_fixtures import TWO_VENDORS, _cli, _complete, _get_task, _task_count, _tools, _trail_rows
 
 
 class TestDirectBuildSpec(unittest.TestCase):
@@ -237,6 +237,8 @@ class TestSpecificationAboveDocumentLimit(unittest.TestCase):
         self.assertEqual(_task_count(), before + 2)
         self.assertIn(f"Specification: `{spec}`", _get_task(res["verify_code_task_id"]).body)
         self.assertIn(f"Acceptance Contract: `{spec}`", _get_task(res["verify_behavior_task_id"]).body)
+        for card in res["spawned_cards"]:  # an active round would be returned to the next request instead
+            _complete(card, "pass", head_sha=head)
 
     def test_direct_amended_and_define_specifications_above_the_limit_verify(self) -> None:
         from factonio.orchestrator.run_documents import DOCUMENT_MAX_BYTES

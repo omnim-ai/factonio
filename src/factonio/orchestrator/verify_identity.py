@@ -1,17 +1,27 @@
-"""The effective identity of one Verify request (`verification.rounds.review_key`), from the values its Cards use."""
+"""The effective identity of one Verify request (`verification.rounds.review_key`), from the values its Cards use, and
+the active round that already does that work (`active_round`)."""
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 from ..config.config.specialists import brief_sha256
 from ..foundation.ports import ChangeBase
+from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, check_card_creation,
+                                       sqlite_problem)
 from ..foundation.validators import full_sha_or_none
+from ..foundation.vocabulary import SPECIALIST_PHASE, VERIFY_PHASES
+from ..metrics.kpi import card_expected_head
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base, repo_identity
 from ..repos.git_ops import is_local_only_repo
-from ..trail import scrub_public
-from ..verification.rounds import ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, review_key
+from ..trail import query_decisions_in_append_order, scrub_public
+from ..verification.panel import card_targets, parse_unit_slug
+from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag, parse_specialist_stamp
+from ..verification.pause import round_lane_ids
+from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
+                                   RoundRecord, decide_round, review_key)
 from .common import effective_ui
 from .mechanical_verify import git_ok, mv_base_ref
 
@@ -93,17 +103,73 @@ def _model(resolved: Mapping[str, Any]) -> ReviewModel:
     return ReviewModel(resolved.get("provider"), resolved.get("model"), resolved.get("reasoning_effort"))
 
 
-def review_key_evidence(ctx: Mapping[str, Any], lanes: Sequence[Mapping[str, Any]],
-                        plan: Optional[Mapping[str, Any]]) -> dict[str, str]:
-    """The additive ``spawn_verify`` evidence ``review_key`` (``{}`` for an unpinned round) of a round with these
-    ``lanes`` (``code_model`` / ``behavior_model`` as resolved for their Cards) and specialist ``plan``."""
+def review_policy(ctx: Mapping[str, Any], lanes: Sequence[Mapping[str, Any]],
+                  plan: Optional[Mapping[str, Any]]) -> ReviewPolicy:
+    """The policy of a round with these ``lanes`` (``code_model`` / ``behavior_model`` as resolved for their Cards) and
+    specialist ``plan``."""
     entries = [] if plan is None else plan["entries"]
-    policy = ReviewPolicy(
+    return ReviewPolicy(
         **ctx["review_checks"],
         lanes=tuple(ReviewLane(_model(lane["code_model"]),
                                None if lane["behavior_model"] is None else _model(lane["behavior_model"]))
                     for lane in lanes),
         specialists=tuple(ReviewSpecialist(e["reviewer"]["id"], e["reviewer"]["role"], brief_sha256(e["reviewer"]["brief"]),
                                            _model(e["model"]["resolved"])) for e in entries))
+
+
+def review_key_evidence(ctx: Mapping[str, Any], policy: ReviewPolicy) -> dict[str, str]:
+    """The additive ``spawn_verify`` evidence ``review_key`` (``{}`` for an unpinned round)."""
     key = review_key(ctx["review_target"], policy)
     return {} if key is None else {"review_key": key}
+
+
+def _round_card(task: Mapping[str, Any], phase: str) -> RoundCard:
+    """``task``'s facts from its trusted header only, so no brief or prior finding can name another target."""
+    header = card_header_block(task["body"])
+    pr, local = card_targets({"body": header}, [], header=header)
+    target, panel, reviewer = pr or local or {}, parse_panel_tag(header), parse_specialist_stamp(header)
+    return RoundCard(id=str(task["id"]), status=str(task["status"]), phase=phase, repo=target.get("repo"),
+                     unit=parse_unit_slug(header), change=target.get("number"), branch=target.get("branch"),
+                     base_branch=target.get("base_branch"), head_sha=card_expected_head({"body": header}),
+                     panel_id=panel["panel_id"] if panel else None,
+                     reviewer=reviewer["reviewer_id"] if reviewer else None)
+
+
+def _verify_cards(conn: sqlite3.Connection, workstream: str) -> dict[str, RoundCard]:
+    """Every Code Check, Behavior Check and specialist Card of ``workstream`` in any status, from one read."""
+    try:
+        rows = conn.execute(f"SELECT id, title, status, skills, body FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ?",
+                            (workstream,)).fetchall()
+    except sqlite3.Error as exc:
+        raise CardStateUnknown(f"the board kanban.db is {sqlite_problem(exc)} ({exc})", workstream) from None
+    phases = [(dict(row), classify_phase(dict(row))) for row in rows]
+    return {str(task["id"]): _round_card(task, phase) for task, phase in phases
+            if phase in VERIFY_PHASES or phase == SPECIALIST_PHASE}
+
+
+def _recorded_rounds(workstream: str) -> list[RoundRecord]:
+    try:
+        rows = query_decisions_in_append_order(("spawn_verify",), workstream=workstream)
+    except (sqlite3.Error, OSError) as exc:
+        raise CardStateUnknown(f"the Decision Trail trail.db is {sqlite_problem(exc)} ({exc})", workstream) from None
+    evidence = [row["evidence"] if isinstance(row["evidence"], Mapping) else {} for row in rows]
+    return [RoundRecord(str(row["id"]), str(row["repo_slug"]), row["is_superseded"], ev, tuple(round_lane_ids(ev)))
+            for row, ev in zip(rows, evidence, strict=True)]
+
+
+def active_round(ctx: Mapping[str, Any], conn: Any, policy: ReviewPolicy,
+                 plan: Optional[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
+    """The recorded evidence of the active round equivalent to this request under the required policy revision of its
+    specialist ``plan`` (`decide_round`), ``None`` to create one.
+    Call it and create under one `kanban_spawn_lock` hold on the round's board ``conn``. The creation gate's own check
+    comes first, since returning a round creates no Card that would run it. A decision the stores cannot support is
+    `CardStateUnknown`. The owner's resume always creates: it replaces unfinished work."""
+    if ctx.get("resume_of") is not None:
+        return None
+    workstream = ctx["workstream"]
+    check_card_creation(conn, workstream)
+    decision = decide_round(ctx["review_target"], policy, None if plan is None else plan["policy_revision"],
+                            _recorded_rounds(workstream), _verify_cards(conn, workstream))
+    if decision.refusal is not None:
+        raise CardStateUnknown(f"no Verify Card was created: {decision.refusal}", workstream)
+    return None if decision.reuse is None else decision.reuse.evidence

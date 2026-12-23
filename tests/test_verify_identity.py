@@ -92,6 +92,15 @@ def _key() -> Optional[str]:
     return _rows()[0]["evidence"].get("review_key")
 
 
+def _settle() -> None:
+    """End every active Card, so the next request starts a round of its own instead of getting the active one back."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        conn.execute("UPDATE tasks SET status = 'done'")
+        conn.commit()
+
+
 RUN_GH = "factonio.adapters.forges.github.run_gh"
 
 
@@ -122,6 +131,8 @@ class TestVerifyIdentityTarget(unittest.TestCase):
             res = spawn_verification_pair("acme/svc", WS, pr, gate_verify_on_ci="never", **kw)
         self.assertTrue(res["ok"], res)
         self.assertNotIn("review_key", res)
+        self.assertNotIn("round_reused", res)
+        _settle()
         return _key()
 
     def test_verify_identity_target_cli_and_tool_defaults_match_and_base_movement_separates(self):
@@ -136,6 +147,7 @@ class TestVerifyIdentityTarget(unittest.TestCase):
             request = {"repo": "acme-svc", "workstream": WS, "branch": "feat", "base_branch": "main",
                        "impl_card_id": "", "head_sha": head.upper(), "rigor": "standard", "run_hint": "make run"}
             verify = _tools()["factonio_spawn_verify"]["handler"]
+            _settle()
             res = json.loads(verify(request, session_id="other"))
             self.assertTrue(res["ok"], res)
             rows = _rows()
@@ -280,6 +292,7 @@ class TestVerifyIdentityTarget(unittest.TestCase):
                 res = spawn_verification_pair("acme/svc", WS, 7, head_sha=head, gate_verify_on_ci="never",
                                               pr_gate_fn=gate, **shape)
             self.assertEqual((res["ok"], len(res["specialist_cards"])), (True, len(SPECIALISTS)), res)
+            _settle()
             return _key()
 
         first = spawn(origin)
@@ -336,6 +349,7 @@ class TestVerifyIdentityTarget(unittest.TestCase):
                     res = spawn_verification_pair("acme/svc", WS, 7, head_sha=head, gate_verify_on_ci="never",
                                                   pr_gate_fn=_gate(head))
                 self.assertTrue(res["ok"], res)
+                _settle()
                 return _key()
 
             keys = [key(base, base), key(head, base), key(head, head)]
@@ -362,6 +376,7 @@ class TestVerifyIdentityCachedUi(unittest.TestCase):
             self.assertEqual((res["blackbox_mode"], res["verification_mode"]["diff_mode"]),
                              ("mechanical_only", "fast_path") if code_only else ("full", "full"), (unit, requested))
             keys.append(_key())
+            _settle()
         self.assertEqual((len(receipts), None in receipts, None in keys), (1, False, False))
         return keys
 
@@ -405,6 +420,7 @@ class TestVerifyIdentityPolicy(unittest.TestCase):
 
     def _key(self, **kw: Any) -> Optional[str]:
         self._spawn(**kw)
+        _settle()
         return _key()
 
     def _home(self, home: Path) -> None:
