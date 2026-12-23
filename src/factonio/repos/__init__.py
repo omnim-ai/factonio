@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from . import git_ops, pr_gate, repo_fields, worktrees
     from .close_archive import archive_workstream, close_pr
     from .base_refresh import kick_base_refresh
+    from .delivery_target import deliver_bound, resolve_delivery_route
     from .integration_fork import integration_view, resolve_integration_fork
     from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
     from .git_ops import (
@@ -138,6 +139,7 @@ else:
         "..foundation.vocabulary": "INACTIVE_CARD_STATUSES WORKTREE_BUCKETS scrub_loosening_hints",
         ".close_archive": "archive_workstream close_pr",
         ".base_refresh": "kick_base_refresh",
+        ".delivery_target": "deliver_bound resolve_delivery_route",
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
         ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
         "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",
@@ -178,6 +180,7 @@ __all__ = [
     "INTEGRATION_FIELDS",
     "OWNER_ONLY_REPO_FIELDS",
     "integration_view",
+    "resolve_delivery_route",
     "resolve_integration_fork",
     "WORKTREE_BUCKETS",
     "OwnerOnlyFieldError",
@@ -194,6 +197,7 @@ __all__ = [
     "audit_worktrees",
     "close_pr",
     "compute_patch_id",
+    "deliver_bound",
     "ensure_worktrees_excluded",
     "inspect_change_gate",
     "inspect_github_repo",

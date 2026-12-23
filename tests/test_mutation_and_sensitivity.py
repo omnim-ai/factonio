@@ -74,7 +74,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
     "harness/flags.py", "harness/resource_queue.py", "harness/o11y_starter.py", "harness/arch_starter.py",
-    "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py",
+    "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py", "verification/delivery_target.py",
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
     "verification/rounds.py", "verification/retry_assessment.py", "verification/review_correction.py",
     "verification/retry_wake_notice.py", "verification/plan_review.py", "projections/guarded_resume.py")]
@@ -1040,6 +1040,8 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_starter_helpers"] if p.endswith("harness/structure_starter.py") else
                           ["tests.test_otlp_core"] if p.endswith("metrics/otlp.py") else
                           ["tests.test_mutation_hardening_land_gate"] if p.endswith("verification/land_gate.py") else
+                          ["tests.test_target_consent.TestTargetConsentGuardCore"]
+                          if p.endswith("verification/delivery_target.py") else
                           ["tests.test_deferred_criteria"] if p.endswith("verification/deferred_criteria.py") else
                           ["tests.test_build_progress.TestBuildProgressCore"] if p.endswith("metrics/build_progress.py") else
                           ["tests.test_findings_ledger"] if p.endswith("/findings_ledger.py") else

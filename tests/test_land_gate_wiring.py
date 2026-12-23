@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sqlite3
@@ -382,11 +383,14 @@ class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
     def test_consent_kwargs(self):
         from factonio.entrypoints.agent_tools_policy import consent_kwargs
 
-        self.assertEqual(consent_kwargs("factonio_land_change", None), {})
-        key = ("factonio_land_change", "acme-sample", "21", SHA)
-        self.assertEqual(consent_kwargs("factonio_land_change", key), {"merge_policy": "ask", "approved_head_sha": SHA})
-        self.assertEqual(consent_kwargs("factonio_publish_change", ("factonio_publish_change", "s", "b", OTHER)),
-                         {"publish_policy": "ask", "approved_head_sha": OTHER})
+        self.assertEqual(consent_kwargs(None), {})
+        land = self.gate._resolved("factonio_land_change", self.merge_args).decision
+        publish = self.gate._resolved("factonio_publish_change",
+                                      {**self.publish_args, "expected_head_sha": OTHER}).decision
+        self.assertEqual(consent_kwargs(land), {"merge_policy": "ask", "approved_head_sha": SHA})
+        self.assertEqual(consent_kwargs(publish), {"publish_policy": "ask", "approved_head_sha": OTHER})
+        auto = dataclasses.replace(land, route=dataclasses.replace(land.route, policy="auto"))
+        self.assertEqual(consent_kwargs(auto), {})
 
     def test_policy_gate_and_clearance_ask_land_gate_whether_approval_is_needed(self):
         from factonio.entrypoints import agent_tools_policy
@@ -399,7 +403,8 @@ class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
             self.assertEqual(decide(policy="ask", **base), "allow")
         with mock.patch.object(self.gate, "needs_approval", return_value=False), \
                 mock.patch.object(self.gate, "consume_authorized_escalation") as consume:
-            self.assertIsNone(self.gate.require_policy_clearance("factonio_land_change", self.merge_args))
+            cleared = self.gate.require_policy_clearance("factonio_land_change", self.merge_args)
+        self.assertEqual(cleared, self.gate._resolved("factonio_land_change", self.merge_args).decision)
         consume.assert_not_called()
 
     def test_an_approved_tool_call_lands_under_the_approved_exact_head(self):

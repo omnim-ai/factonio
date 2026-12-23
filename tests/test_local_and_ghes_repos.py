@@ -1396,7 +1396,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
                              ["fast-forward", "fast-forward"])
 
     def test_remote_forges_refuse_fast_forward_before_any_forge_call(self):
-        from factonio.entrypoints.agent_tools import escalation_key
+        from factonio.entrypoints.agent_tools import _resolved
         from factonio.repos import add_repo, land_change
 
         with isolated_hermes_home(stores=True) as home:
@@ -1414,12 +1414,13 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
                         self.assertEqual((res["ok"], res["merged"], res["refused"]), (False, False, True), res)
                         self.assertIn("got 'fast-forward'", res["error"])
                         args = {"repo": slug, "change_id": 7, "expected_head_sha": "a" * 40, "method": "fast-forward"}
-                        self.assertIsNone(escalation_key("factonio_land_change", args))
+                        self.assertIsNone(_resolved("factonio_land_change", args).decision)
             gate.assert_not_called()
             self.assertEqual(gh.calls, [])
             local = {"repo": "local-app", "change_id": "feat/x", "expected_head_sha": shas["feat/x"],
                      "method": "fast-forward"}
-            self.assertEqual(escalation_key("factonio_land_change", local)[4], "fast-forward")
+            decision = _resolved("factonio_land_change", local).decision
+            self.assertEqual(dict(decision.terms)["method"], "fast-forward")
 
     def test_cli_and_http_land_a_local_branch_with_omitted_workstream_and_fast_forward(self):
         from fastapi import FastAPI

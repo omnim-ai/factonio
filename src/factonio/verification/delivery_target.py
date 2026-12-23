@@ -1,0 +1,254 @@
+"""Pure Core: which destination one publish / land request reaches, under which policy (zero I/O).
+
+`delivery_route` decides over facts the shells gathered (`repos.delivery_target`): the registration, the Workstream's
+recorded integration binding and the request. It refuses, or returns the one immutable `DeliveryRoute` every surface
+obeys. `DeliveryDecision` adds the exact call terms, so a consent and its execution share one value. Whether a policy
+needs a human stays `land_gate.needs_approval`'s decision, and the route's ``policy`` is the ``publish_policy`` /
+``merge_policy`` fact of `land_gate.publish_authorization` / `land_authorization`: there is no second table here.
+
+=========  ======================================  ==========================  ==========================
+Stage      Source -> destination                   Policy                      Verification scope
+=========  ======================================  ==========================  ==========================
+direct     existing route of an unbound            upstream publish / merge    unchanged
+           Workstream
+unit       fork Unit branch -> fork binding        integration publish/merge   the Unit's local round
+release    fork binding -> upstream default        upstream publish / merge    combined round, specialists
+=========  ======================================  ==========================  ==========================
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any, Mapping, Optional
+
+from ..foundation.vocabulary import DELIVERY_TARGETS
+from .land_gate import needs_approval
+
+OPERATIONS = ("publish", "land", "inspect")  # `inspect` reads the Merge Gate: it routes like `land`, authorizes nothing
+
+
+@dataclass(frozen=True)
+class DeliveryRegistration:
+    """The registered Repository. ``integration_policy`` is the operation's own fork policy (``None``: the stored value
+    is unusable); ``fork_error`` says why the configured fork is not proven now."""
+
+    slug: str
+    repo: str
+    forge: str
+    host: str
+    default_branch: str
+    upstream_policy: str
+    integration_policy: Optional[str] = None
+    fork_remote: Optional[str] = None
+    fork_repo: Optional[str] = None
+    fork_error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class DeliveryBinding:
+    """The integration binding governing a request: ``state`` is ``bound``, ``unbound`` or ``unknown``. ``workstream`` is the bound one, ``revision`` names the decision
+    that recorded it, ``reason`` why the state is ``unknown``."""
+
+    state: str
+    workstream: Optional[str] = None
+    branch: Optional[str] = None
+    revision: Optional[str] = None
+    repo_slug: Optional[str] = None
+    reason: Optional[str] = None
+
+
+UNBOUND = DeliveryBinding("unbound")
+
+
+@dataclass(frozen=True)
+class DeliveryRequest:
+    """One requested operation. ``target`` / ``remote`` / ``base_branch`` are ``None`` only when omitted. ``change`` is
+    the branch (publish) or Change id (land); ``publication`` the recorded publication of that Change on ``target``."""
+
+    operation: str
+    change: Any
+    workstream: Optional[str] = None
+    target: Any = None
+    from_integration: Any = False
+    base_branch: Any = None
+    remote: Any = None
+    stacked: bool = False
+    publication: Optional[Mapping[str, Any]] = None
+
+
+@dataclass(frozen=True)
+class DeliveryRoute:
+    """``base_branch`` is ``None`` when a numbered Change lands onto its own live base; ``source_branch`` is ``None``
+    when only the forge knows it (both only on the ``direct`` stage)."""
+
+    operation: str
+    stage: str
+    target: str
+    policy_field: str
+    policy: str
+    forge: str
+    host: str
+    slug: str
+    registered_repo: str
+    source_repo: str
+    source_branch: Any
+    target_repo: str
+    base_branch: Any
+    remote: Any = None
+    workstream: Optional[str] = None
+    binding_revision: Optional[str] = None
+
+    @property
+    def bound(self) -> bool:
+        return self.stage != "direct"
+
+
+@dataclass(frozen=True)
+class DeliveryDecision:
+    """A route plus the exact terms of one call: ``terms`` are ``(argument name, value)`` pairs, the only arguments an
+    execution of this decision may use."""
+
+    route: DeliveryRoute
+    change: str
+    head_sha: str
+    terms: tuple[tuple[str, Any], ...]
+
+    @property
+    def consent_key(self) -> tuple[Any, ...]:
+        """The hashable identity one approval authorizes: equal only when every route field and term is equal."""
+        return (self.route.operation, self.route.slug, self.change, self.head_sha,
+                *asdict(self.route).items(), *self.terms)
+
+
+class DeliveryRefused(PermissionError):
+    """No route: ``check`` names the rule. The message never echoes unvalidated input."""
+
+    def __init__(self, check: str, message: str) -> None:
+        super().__init__(message)
+        self.check = check
+
+
+def policy_field(operation: str, target: str) -> str:
+    """The one registry field governing ``operation`` on ``target`` (reading a Merge Gate reports the merge one)."""
+    field = "publish_policy" if operation == "publish" else "merge_policy"
+    return f"integration_{field}" if target == "integration" else field
+
+
+def _check_request(req: DeliveryRequest) -> None:
+    if req.operation not in OPERATIONS:
+        raise DeliveryRefused("operation", "unknown delivery operation")
+    if req.target is not None and (not isinstance(req.target, str) or req.target not in DELIVERY_TARGETS):
+        raise DeliveryRefused("target", f"target must be one of {', '.join(DELIVERY_TARGETS)}")
+    if not isinstance(req.from_integration, bool):
+        raise DeliveryRefused("target", "from_integration must be a boolean")
+    if req.from_integration and (req.operation != "publish" or req.target != "upstream"):
+        raise DeliveryRefused("target", "from_integration applies only to publishing with target=upstream")
+
+
+def _direct_route(reg: DeliveryRegistration, req: DeliveryRequest) -> DeliveryRoute:
+    if req.target == "integration" or req.from_integration:
+        raise DeliveryRefused("unbound", "this Workstream has no integration branch, so it can only deliver directly "
+                                         "to the upstream Repository; omit target")
+    publish = req.operation == "publish"
+    if publish and reg.fork_remote is not None and req.remote == reg.fork_remote:
+        raise DeliveryRefused("remote", "remote is the configured integration fork, which the upstream publish_policy "
+                                        "does not cover; only a Workstream with an integration branch delivers there")
+    base = req.base_branch if publish else None
+    if base is None and (publish or reg.forge == "local"):
+        base = reg.default_branch
+    return DeliveryRoute(
+        operation=req.operation, stage="direct", target="upstream",
+        policy_field=policy_field(req.operation, "upstream"), policy=reg.upstream_policy, forge=reg.forge,
+        host=reg.host, slug=reg.slug, registered_repo=reg.repo, source_repo=reg.repo,
+        source_branch=req.change if publish or reg.forge == "local" else None, target_repo=reg.repo,
+        base_branch=base, remote=("origin" if req.remote is None else req.remote) if publish else None,
+        workstream=req.workstream)
+
+
+def _check_bound(reg: DeliveryRegistration, bind: DeliveryBinding, req: DeliveryRequest) -> None:
+    """The rules every bound request obeys, before its stage is known."""
+    if req.workstream != bind.workstream:
+        raise DeliveryRefused("workstream", f"this work belongs to Workstream {bind.workstream!r}, which delivers "
+                                            "through an integration branch; pass that workstream explicitly")
+    if bind.repo_slug != reg.slug:
+        raise DeliveryRefused("binding", "the Workstream's integration branch was recorded for another Repository")
+    if req.target is None:
+        raise DeliveryRefused("target", "this Workstream has an integration branch; pass target=integration or "
+                                        "target=upstream explicitly")
+    if reg.forge == "local" or reg.fork_error is not None or not reg.fork_repo or not reg.fork_remote:
+        raise DeliveryRefused("fork", "the integration fork cannot be used: "
+                                      f"{reg.fork_error or 'it is not configured on a forge'}")
+    if not bind.branch or not bind.revision or bind.branch == reg.default_branch:
+        raise DeliveryRefused("binding", "the recorded integration branch is unusable or is the default branch")
+    if req.stacked:
+        raise DeliveryRefused("stacked", "a stack exception cannot be used with an integration branch")
+
+
+def _source(bind: DeliveryBinding, req: DeliveryRequest, base: str) -> Any:
+    """The source branch of a bound request: the published branch, or the one the recorded publication names."""
+    if req.operation == "publish":
+        return req.change
+    if req.operation == "inspect":
+        return bind.branch if req.target == "upstream" else None
+    pub = req.publication or {}
+    if pub.get("binding_revision") != bind.revision or pub.get("base_branch") != base or not pub.get("branch"):
+        raise DeliveryRefused("publication", f"no recorded publication of this Change with target={req.target} under "
+                                             "the current integration branch")
+    return pub["branch"]
+
+
+def _check_stage(bind: DeliveryBinding, req: DeliveryRequest, reg: DeliveryRegistration, source: Any) -> None:
+    release = req.target == "upstream"
+    if release and source != bind.branch:
+        raise DeliveryRefused("source", "only the integration branch itself is delivered upstream")
+    if not release and source in (bind.branch, reg.default_branch):
+        raise DeliveryRefused("source", "a Unit branch must differ from the integration and default branches")
+    if release and req.operation == "publish" and not req.from_integration:
+        raise DeliveryRefused("target", "publishing this Workstream with target=upstream needs from_integration=true")
+
+
+def _bound_route(reg: DeliveryRegistration, bind: DeliveryBinding, req: DeliveryRequest) -> DeliveryRoute:
+    _check_bound(reg, bind, req)
+    integration = req.target == "integration"
+    base = str(bind.branch if integration else reg.default_branch)
+    if req.base_branch not in (None, base):
+        raise DeliveryRefused("base", f"base_branch conflicts with target={req.target}; omit it")
+    if req.remote not in (None, reg.fork_remote):
+        raise DeliveryRefused("remote", "remote conflicts with the configured integration fork; omit it")
+    policy = reg.integration_policy if integration else reg.upstream_policy
+    field = policy_field(req.operation, req.target)
+    if policy not in ("ask", "auto"):
+        raise DeliveryRefused("policy", f"the stored {field} is unusable; the owner must set ask or auto")
+    source = _source(bind, req, base)
+    _check_stage(bind, req, reg, source)
+    return DeliveryRoute(
+        operation=req.operation, stage="unit" if integration else "release", target=req.target, policy_field=field,
+        policy=policy, forge=reg.forge, host=reg.host, slug=reg.slug, registered_repo=reg.repo,
+        source_repo=str(reg.fork_repo), source_branch=source,
+        target_repo=str(reg.fork_repo) if integration else reg.repo, base_branch=base, remote=reg.fork_remote,
+        workstream=bind.workstream, binding_revision=bind.revision)
+
+
+def delivery_route(reg: DeliveryRegistration, bind: DeliveryBinding, req: DeliveryRequest) -> DeliveryRoute:
+    """The one route of ``req``, or `DeliveryRefused`. An unknown binding is never read as unbound, and a bound
+    Workstream never falls back to the direct route."""
+    _check_request(req)
+    if bind.state == "unbound":
+        return _direct_route(reg, req)
+    if bind.state != "bound":
+        raise DeliveryRefused("state_unknown", "state_unknown: the Workstream's integration branch cannot be "
+                                               f"established ({bind.reason or 'unreadable'})")
+    return _bound_route(reg, bind, req)
+
+
+def route_facts(route: DeliveryRoute) -> dict[str, Any]:
+    """The public facts of ``route`` a result reports."""
+    names = ("target", "target_repo", "source_repo", "source_branch", "base_branch", "host", "workstream",
+             "binding_revision")
+    return {name: getattr(route, name) for name in names}
+
+
+def merge_restriction(route: DeliveryRoute) -> dict[str, Any]:
+    """What governs landing the inspected Change. ``authorized`` is always false: reading a gate is not consent."""
+    return {"target": route.target, "target_repo": route.target_repo, "policy_field": route.policy_field,
+            "policy": route.policy, "approval_required": needs_approval(route.policy), "authorized": False}

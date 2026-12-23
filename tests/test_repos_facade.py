@@ -17,7 +17,7 @@ SUBMODULES = (
     "registry", "git_ops", "pr_gate", "publish_merge", "close_archive", "restack", "rebase_only", "worktrees", "generated",
     "gate_refresh", "countersign", "publish_change", "publish_verify",
     "publish_remote", "publish_rules", "base_refresh",
-    "integration_fork", "repo_fields",
+    "integration_fork", "repo_fields", "delivery_target",
 )
 SEAMS = {
     "_run_gh", "_run_git", "_run_git_ro", "_graphql_sleep", "_require_clean_str",
@@ -39,7 +39,7 @@ PUBLIC = {
     "CountersignUnavailableError", "countersign_change", "countersign_specialists", "revoke_countersign",
     "SPECIALIST_POLICY_OWNER_ONLY_ERROR", "SpecialistPolicyConflictError", "SpecialistPolicyOwnerOnlyError",
     "SpecialistPolicyUnavailableError", "write_specialist_policy", "OwnerOnlyFieldError", "RegistryUnavailableError",
-    "INTEGRATION_FIELDS", "integration_view", "resolve_integration_fork",
+    "INTEGRATION_FIELDS", "integration_view", "resolve_integration_fork", "deliver_bound", "resolve_delivery_route",
 }
 # Names the former ``repos.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {

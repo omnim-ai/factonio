@@ -6,18 +6,22 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 from ..config.config import get_repo, resolve_land_method
 from ..foundation.validators import is_full_sha, validate_change_id, validate_default_branch
 from ..verification.land_gate import needs_approval as needs_approval
+
+if TYPE_CHECKING:
+    from ..verification.delivery_target import DeliveryDecision, DeliveryRoute
 
 
 # --- merge_policy / publish_policy "ask": pre_tool_call gate and post-consent one-shot authorizations ----------
 
 POLICY_GATED_TOOLS: tuple[str, ...] = ("factonio_land_change", "factonio_publish_change")
 ESCALATION_TTL_SECONDS = 600.0
-POLICY_FIELD = {"factonio_land_change": "merge_policy", "factonio_publish_change": "publish_policy"}
+OPERATION = {"factonio_land_change": "land", "factonio_publish_change": "publish"}
+_CONSENT_FIELD = {"land": "merge_policy", "publish": "publish_policy"}
 OWNER_SURFACE = {
     "factonio_land_change": (
         "`hermes factonio land-change <repo> <change_id> --expected-head-sha <sha>` or the Dashboard "
@@ -31,10 +35,8 @@ OWNER_SURFACE = {
 UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
-# Every effect-bearing input of one gated call, normalized identically in the hook and the handler:
-# land:    (tool, slug, change_id, head_sha, method, delete_branch, allow_patch_continuity, allow_stacked_merge, fetch,
-#           destination) - destination is the local forge's registered default branch, else None (the Change's base)
-# publish: (tool, slug, branch, head_sha, base_branch, title, body, draft, remote)
+# The hashable identity of one gated call: `DeliveryDecision.consent_key` here, `agent_tools_retry.decision_key` for a
+# Retry decision. It is only ever compared whole.
 EscalationKey = tuple[Any, ...]
 MERGE_FLAGS: tuple[tuple[str, bool], ...] = (
     ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False),
@@ -80,7 +82,7 @@ def _exact_line(value: Any) -> Optional[str]:
     return None if any(ord(ch) < 32 or ord(ch) == 0x7F for ch in value) else value
 
 
-def strict_flag(args: dict[str, Any], name: str, default: bool) -> bool:
+def strict_flag(args: Mapping[str, Any], name: str, default: bool) -> bool:
     """A boolean argument (``default`` only when absent); any non-boolean, ``null`` included, raises."""
     if name not in args:
         return default
@@ -90,69 +92,68 @@ def strict_flag(args: dict[str, Any], name: str, default: bool) -> bool:
     return value
 
 
-def _land_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
-    """The validated change id (a number, or a local branch name on the local forge) plus method and flags, and the
-    destination a local branch lands onto (the registered default branch, so a later edit cannot redirect it)."""
-    from ..foundation.registries import resolve_repo_forge_id
+_Terms = tuple[tuple[str, Any], ...]
 
+
+def _land_terms(entry: dict[str, Any], args: Mapping[str, Any], route: DeliveryRoute) -> _Terms:
+    """The validated change id (a number, or a local branch name on the local forge), method and flags; a local
+    destination (the registered default branch) must be a plain branch name."""
     raw = args.get("change_id")
     if raw is None or isinstance(raw, bool):
-        return None
-    forge = resolve_repo_forge_id(entry)
-    change_id = validate_change_id(raw, forge=forge)
-    method = resolve_land_method(forge=forge, repo_slug=str(entry["slug"]), repo=entry, override=args.get("method"))
-    flags = (strict_flag(args, name, default) for name, default in MERGE_FLAGS)
-    destination = validate_default_branch(str(entry.get("default_branch") or "main")) if forge == "local" else None
-    return (str(change_id), method, *flags, destination)
+        raise ValueError("change_id must be a change number or local branch name")
+    if route.forge == "local":
+        validate_default_branch(route.base_branch)
+    method = resolve_land_method(forge=route.forge, repo_slug=route.slug, repo=entry, override=args.get("method"))
+    return (("change_id", validate_change_id(raw, forge=route.forge)), ("method", method),
+            *((name, strict_flag(args, name, default)) for name, default in MERGE_FLAGS))
 
 
-def _publish_base(entry: dict[str, Any], args: dict[str, Any]) -> Optional[str]:
-    """The base branch a publish targets: the explicit ``base_branch`` or the registered default branch."""
-    if args.get("base_branch") is None:
-        return validate_default_branch(str(entry.get("default_branch") or "main"))
-    return _exact_line(args.get("base_branch"))
-
-
-def _publish_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
+def _publish_terms(entry: dict[str, Any], args: Mapping[str, Any], route: DeliveryRoute) -> _Terms:
     """``body_file`` is refused under ``ask``: its content could change between approval and the push."""
     body = args.get("body")
     if args.get("body_file") is not None or not isinstance(body, (str, type(None))):
-        return None
-    branch, title, base = _exact_line(args.get("branch")), _exact_line(args.get("title")), _publish_base(entry, args)
-    remote = _exact_line(args["remote"]) if "remote" in args else "origin"
-    if not (branch and title and base and remote):
-        return None
-    return (branch, base, title, body or "", strict_flag(args, "draft", False), remote)
+        raise ValueError("body must be inline text")
+    if args.get("base_branch") is None:
+        validate_default_branch(route.base_branch)
+    lines = {"branch": args.get("branch"), "title": args.get("title"), "base_branch": route.base_branch,
+             "remote": route.remote}
+    if not all(_exact_line(v) for v in lines.values()):
+        raise ValueError("branch, title, base_branch and remote must be single lines")
+    return (*lines.items(), ("body", body or ""), ("draft", strict_flag(args, "draft", False)))
 
 
-def escalation_key(tool_name: str, args: Any) -> Optional[EscalationKey]:
-    """Canonical binding of every effect-bearing input of a gated call, shared by the hook and the handler;
-    ``None`` (fail closed) when any input is missing or invalid: unregistered repo, non-full ``expected_head_sha``,
-    bad change id, merge method or non-boolean flag (land), or a bad branch, title, base, body, remote, draft or
-    any ``body_file`` (publish)."""
-    if tool_name not in POLICY_GATED_TOOLS or not isinstance(args, dict):
-        return None
-    entry = registered_entry(args.get("repo"))
+def delivery_decision(entry: dict[str, Any], args: Mapping[str, Any], route: DeliveryRoute,
+                      workstream: Any) -> Optional[DeliveryDecision]:
+    """``route`` bound to every effect-bearing argument of one call, normalized the same way for the hook and the
+    handler; ``None`` (fail closed) when any is missing or invalid: a non-full ``expected_head_sha``, a bad change id,
+    merge method or non-boolean flag (land), a bad branch, title, base, body, remote, draft or any ``body_file``
+    (publish), or a Workstream that is not one exact line."""
+    from ..verification.delivery_target import DeliveryDecision
+
     sha = args.get("expected_head_sha")
-    if entry is None or not is_full_sha(sha):
+    if not is_full_sha(sha) or (workstream not in (None, "") and _exact_line(workstream) is None):
         return None
-    binding = _land_binding if tool_name == "factonio_land_change" else _publish_binding
     try:
-        bound = binding(entry, args)
+        terms = (_land_terms if route.operation == "land" else _publish_terms)(entry, args, route)
     except (TypeError, ValueError):
         return None
-    if bound is None:
-        return None
-    return (tool_name, str(entry["slug"]), bound[0], str(sha).lower(), *bound[1:])
+    head = str(sha).lower()
+    return DeliveryDecision(route, str(terms[0][1]), head, (*terms, ("expected_head_sha", head)))
 
 
-def consent_kwargs(tool_name: str, cleared_key: Optional[EscalationKey]) -> dict[str, Any]:
+def escalation_key(decision: DeliveryDecision) -> EscalationKey:
+    """The one-shot consent identity of ``decision``, led by its tool name."""
+    tool = next(name for name, operation in OPERATION.items() if operation == decision.route.operation)
+    return (tool, *decision.consent_key[1:])
+
+
+def consent_kwargs(decision: Optional[DeliveryDecision]) -> dict[str, Any]:
     """The consent facts a policy-gated handler passes to ``land_change`` / ``publish_pr``, whose
-    `verification.land_gate` authorization obeys them: none under ``auto`` (no ``cleared_key``), else the ``ask``
-    policy and the head SHA the consumed one-shot human approval names."""
-    if cleared_key is None:
+    `verification.land_gate` authorization obeys them: none under ``auto``, else the ``ask`` policy and the head SHA
+    the consumed one-shot human approval names."""
+    if decision is None or not needs_approval(decision.route.policy):
         return {}
-    return {POLICY_FIELD[tool_name]: "ask", "approved_head_sha": cleared_key[3]}
+    return {_CONSENT_FIELD[decision.route.operation]: "ask", "approved_head_sha": decision.head_sha}
 
 
 def escalation_rule_key(key: EscalationKey) -> str:
@@ -174,18 +175,37 @@ def approve_directive(key: EscalationKey, message: str,
     return {"action": "approve", "message": message, "rule_key": rule_key}
 
 
-def approval_message(key: EscalationKey) -> str:
-    """The prompt shows exactly what the escalation key binds."""
-    if key[0] == "factonio_land_change":
-        _, slug, target, sha, method, *flags, destination = key
-        shown = ", ".join(f"{name}={value}" for (name, _), value in zip(MERGE_FLAGS, flags, strict=True))
-        shown_target = f"#{target}" if destination is None else f"branch {target}"
-        onto = f" onto branch {destination}" if destination is not None else ""
-        return (f"Land change {shown_target} in {slug}{onto} at head {sha} with method {method} ({shown}); "
-                "merge_policy is ask.")
-    _, slug, branch, sha, base, title, body, draft, remote = key
-    return (f"Publish branch {branch} of {slug} at head {sha} to remote {remote} as a change to base_branch {base} "
-            f"titled {title!r} (draft={draft}, body: {len(body)} chars); publish_policy is ask.")
+def _destination(route: DeliveryRoute, stacked: bool) -> str:
+    if route.base_branch is not None:
+        return f"branch {route.base_branch}"
+    return "its live base branch (a parent branch is allowed)" if stacked else "its live base, the default branch"
+
+
+def _route_text(route: DeliveryRoute) -> str:
+    text = f"target {route.target}: {route.target_repo} on {route.host}, Workstream {route.workstream or '(none given)'}"
+    if not route.bound:
+        return text
+    return (f"{text}, from {route.source_repo} branch {route.source_branch} through remote {route.remote}, registered "
+            f"Repository {route.registered_repo}, integration binding {route.binding_revision}")
+
+
+def approval_message(decision: DeliveryDecision) -> str:
+    """The prompt shows exactly what the decision binds."""
+    route, terms = decision.route, dict(decision.terms)
+    policy = f"{route.policy_field} is {route.policy}."
+    if route.operation == "land":
+        shown = ", ".join(f"{name}={terms[name]}" for name, _ in MERGE_FLAGS)
+        change = f"branch {decision.change}" if route.forge == "local" else f"#{decision.change}"
+        where = route.target_repo if route.bound else route.slug
+        return (f"Land change {change} in {where} onto {_destination(route, terms['allow_stacked_merge'])} at head "
+                f"{decision.head_sha} with method {terms['method']} ({shown}); {_route_text(route)}; {policy}")
+    body = terms["body"]
+    digest = f", sha256 {hashlib.sha256(body.encode('utf-8', 'replace')).hexdigest()[:16]}" if body else ""
+    release = ", from_integration=True" if route.stage == "release" else ""
+    push = f"already on remote {route.remote} (nothing is pushed)" if release else f"to remote {route.remote}"
+    return (f"Publish branch {decision.change} of {route.source_repo if route.bound else route.slug} at head "
+            f"{decision.head_sha} {push} as a change to base_branch {route.base_branch} titled {terms['title']!r} (draft={terms['draft']}, body: "
+            f"{len(body)} chars{digest}{release}); {_route_text(route)}; {policy}")
 
 
 # --- Information Barrier on worker completion summaries: the Dashboard/API scrub any string naming a restricted
