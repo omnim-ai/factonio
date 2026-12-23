@@ -192,13 +192,14 @@ def _rejection_item(kind: str, ident: Sequence[Any], unit: Mapping[str, Any], si
                     held: Optional[Mapping[str, Any]], kw: Mapping[str, Any]) -> Item:
     """One rejection item in its `rejection_lane`; while a Retry runs its disabled reason is the sentence. ``held`` is
     its `rejection_dismissal.resolve` decision: a dismissed rejection that would need you is ``handled`` with the
-    dismissal as its reason, keeping its failure as context, and a current choice is served as ``rejection_choice``."""
+    dismissal as its reason, a current choice is served as ``rejection_choice``, and unless a Retry runs the context
+    names what failed."""
     dismissed = held is not None and held["dismissed"]
     retry = None if sign["enabled"] or dismissed else sign["disabled_reason"]
     lane, why = rejection_lane(unit.get("change"), retry)
     if held is not None and dismissed and lane == "needs_you":
         lane, why = "handled", f"{held['notice']}."
-    context = unit["badge"] if dismissed and kind == "review_rejection" else kw["context"]
+    context = kw["context"] if held is None or retry else held["failing"]
     item = make_item(kind, ident, **{**kw, "context": context}, lane=lane, lane_reason=why)
     if retry or lane == "handled":
         item["sentence"] = f"{retry.rstrip('.')}." if retry else rejection_dismissal.NOT_ACCEPTED

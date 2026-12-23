@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from ..config.config import get_repo
 from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
 from ..foundation.store_kanban import chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, VERIFY_PHASES
+from ..foundation.vocabulary import DECIDING_RUNS, MECHANICAL_VERIFY_DECISION, VERIFY_PHASES
 from ..foundation.validators import (
     FULL_SHA_LOWER_PATTERN, is_full_sha, validate_branch_field, validate_full_sha, validate_pr_number,
 )
@@ -315,11 +315,11 @@ def _card_rows(conn: sqlite3.Connection, card_ids: list[str]) -> tuple[list[dict
 def card_facts(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], *, round_id: Optional[str]) -> dict[str, Any]:
     """The facts `land_gate.specialist_reviewer_state` reads from one Card: its status, skill-decided phase, trusted
     header stamp and identity (``round_id``: the one round rostering it, ``None`` when reused or unrostered) and
-    latest run's outcome and metadata. The title is never read."""
+    latest run's id, outcome and metadata. The title is never read."""
     last = runs[-1] if runs else {}
     return {"status": task.get("status"), "phase": classify_phase({"skills": task.get("skills")}),
             "stamp": parse_specialist_stamp(task.get("body")), "identity": card_identity(task.get("body"), round_id),
-            "outcome": last.get("outcome"), "metadata": parse_json_dict(last.get("metadata"))}
+            "run_id": last.get("id"), "outcome": last.get("outcome"), "metadata": parse_json_dict(last.get("metadata"))}
 
 
 def _round_view(row: Mapping[str, Any], roster: Mapping[str, Any], index: Optional[int] = None) -> dict[str, Any]:
@@ -480,9 +480,19 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
             gathered = _request_gathered(*lent)
         out[key] = _assemble(entry, req["target"], reviewers, revision, gathered,
                              live_head=req["live_head"], target_base=req["target_base"])
+        if deciding := _deciding_runs(out[key], gathered[3]):
+            out[key][DECIDING_RUNS] = deciding
         if signed := signed_rounds(entry, req["target"], gathered):
             out[key][SIGNED_ROUNDS] = signed
     return out
+
+
+def _deciding_runs(review: Mapping[str, Any], cards: Mapping[str, Any]) -> dict[str, Any]:
+    """``{reviewer id: run id}`` of ``review``'s failing reviewers, read from the Cards that decided it (whichever
+    Workstream they belong to); a reviewer whose run is unknown is left out."""
+    failing = set(review["failing_reviewer_ids"])
+    runs = {r["id"]: (cards.get(str(r["card_id"])) or {}).get("run_id") for r in review["reviewers"] if r["id"] in failing}
+    return {rid: run for rid, run in runs.items() if run is not None}
 
 
 def _repo_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:

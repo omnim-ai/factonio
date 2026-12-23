@@ -29,6 +29,9 @@ PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 PLAN_CHOICES: tuple[str, ...] = ("approve", "hold", "request-changes")
 # The owner's choice on one exact reviewed plan (`verification.plan_review`): written only by `hermes factonio plan`.
 PLAN_DECISION = "plan_decision"
+# Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the
+# Card run that decided it.
+DECIDING_RUNS = "_deciding_run_ids"
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 # `gh pr merge` strategy flags; `squash` is the global default.
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")

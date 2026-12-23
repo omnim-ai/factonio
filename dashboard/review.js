@@ -14,6 +14,20 @@
   if (!SDK || !plugins || typeof SDK.authedFetch !== "function") return;
   const PROBE = /^d_[0-9a-f]{12}$/;
   const text = (v) => typeof v === "string" && v.trim() !== "";
+  // What both reviews build their page from.
+  const el = (tag, value) => {
+    const node = document.createElement(tag);
+    if (value) node.textContent = value;
+    return node;
+  };
+  function button(label, onClick) {
+    const b = el("button", label);
+    b.type = "button";
+    b.className = "rounded border px-3 py-2";
+    b.addEventListener("click", onClick);
+    return b;
+  }
+  const problem = (res, body) => (body && body.detail && body.detail.message) || `Request failed (${res.status}).`;
   // A probe view this page can show for `probeId`: every rendered field present, a receipt exactly when decided.
   function usable(p, probeId) {
     if (!p || typeof p !== "object" || p.id !== probeId || !Array.isArray(p.choices)) return false;
@@ -38,11 +52,6 @@
   }
 
   function mount(root, probeId, send) {
-    const el = (tag, text) => {
-      const node = document.createElement(tag);
-      if (text) node.textContent = text;
-      return node;
-    };
     const question = el("p", "Loading\u2026"), effect = el("p"), meta = el("p"), choices = el("div");
     const recheckBox = el("div"), status = el("p");
     status.setAttribute("role", "status");
@@ -54,7 +63,6 @@
     title.style.fontWeight = "600";
     root.replaceChildren(title, question, effect, meta, choices, recheckBox, status);
     const say = (text) => { status.textContent = text; };
-    const problem = (res, body) => (body && body.detail && body.detail.message) || `Request failed (${res.status}).`;
     if (!PROBE.test(probeId || "")) {
       question.textContent = "";
       say("This is not a probe link. Open /factonio?probe=<probe id> in your signed-in Dashboard tab.");
@@ -63,13 +71,6 @@
     const api = API + probeId;
     // An unsettled submission: `committed` when the server accepted it (2xx) but its receipt was not shown yet.
     let pending = null;
-    function button(label, onClick) {
-      const b = el("button", label);
-      b.type = "button";
-      b.className = "rounded border px-3 py-2";
-      b.addEventListener("click", onClick);
-      return b;
-    }
     function unsure(last) {
       recheckBox.replaceChildren(button("Check again", recheck));
       say(pending.committed
@@ -190,12 +191,17 @@
     return { terms: c.terms, effect: a.consequence_label, pins: p, words: WORDS[p.choice] };
   }
 
+  // Why `/status` lets nothing be confirmed here, or null: this Factonio must advertise the feature and this Dashboard
+  // must take the owner's input. A served choice alone proves neither. Throws when `/status` says nothing of the input.
+  function blockedBy(status) {
+    if (!Array.isArray(status.capabilities) || !status.capabilities.includes("rejection_dismissal")) {
+      return "Dismissal is unavailable: this Factonio does not offer it. Nothing can be confirmed here. Update Factonio, then reload.";
+    }
+    return status.decision_support.dashboard.owner_input === true ? null
+      : "Owner confirmation is unavailable here. Use a supported, signed-in Hermes Dashboard.";
+  }
+
   function mountRejection(root, itemId, version, send) {
-    const el = (tag, value) => {
-      const node = document.createElement(tag);
-      if (value) node.textContent = value;
-      return node;
-    };
     const title = el("h1", "Review rejection"), terms = el("pre"), effect = el("p"), buttons = el("div");
     const status = el("p", "Loading review\u2026"), alert = el("p");
     title.tabIndex = -1;
@@ -211,14 +217,6 @@
     root.replaceChildren(title, terms, effect, buttons, status, alert);
     const say = (message) => { status.textContent = message; alert.textContent = ""; };
     const fail = (message) => { status.textContent = ""; alert.textContent = message; };
-    const problem = (res, body) => (body && body.detail && body.detail.message) || `Request failed (${res.status}).`;
-    function button(label, onClick) {
-      const b = el("button", label);
-      b.type = "button";
-      b.className = "rounded border px-3 py-2";
-      b.addEventListener("click", onClick);
-      return b;
-    }
     // Replaces the controls; keyboard focus on a removed one goes to the title, never to the page's top.
     function controls(...next) {
       const held = buttons.contains(document.activeElement);
@@ -249,11 +247,11 @@
       terms.textContent = "";
       say("Loading review\u2026");
       const now = await current();
-      let owner = false, unread = now.why;
+      let blocked = null, unread = now.why;
       if (now.choice && now.choice.pins.version === version) {
         try {
           const { res, body } = await read("/status");
-          if (res.ok && body && body.decision_support) owner = body.decision_support.dashboard.owner_input === true;
+          if (res.ok && body) blocked = blockedBy(body);
           else unread = "Owner confirmation support could not be read.";
         } catch (e) { unread = "Owner confirmation support could not be read."; }
       }
@@ -265,14 +263,14 @@
       else if (!now.choice) say(`This round cannot be dismissed or restored now. ${where(now.item)}`);
       else if (now.choice.pins.version !== version) {
         say("This round changed. Nothing recorded. Open the current review from Inbox.");
-      } else show(now.choice, owner);
+      } else show(now.choice, blocked);
     }
-    function show(choice, owner) {
+    function show(choice, blocked) {
       title.textContent = choice.words.title;
       terms.textContent = choice.terms;
       effect.textContent = choice.effect;
-      if (!owner) {
-        say("Owner confirmation is unavailable here. Use a supported, signed-in Hermes Dashboard.");
+      if (blocked !== null) {
+        say(blocked);
         return;
       }
       open = choice;

@@ -192,6 +192,32 @@ class TestSpecialistOwnerChoice(_Admitted, fresh._SpecialistBoard):
         self.assertEqual(item["lane"], "needs_you")
         self.assertEqual([r for r in query_decisions(limit=200) if "countersign" in r["decision"]], [])
 
+    def test_a_rerun_of_the_same_card_asks_again_whichever_workstream_rostered_it(self) -> None:
+        """The roster and its Cards in the shown Workstream or in another; every read is warm, as after a real run."""
+        from tests import test_land_gate_wiring as lg
+
+        for n, roster in enumerate((fresh.v2s.WS, "t-sp-review")):
+            with self.subTest(roster=roster):
+                card = lg._round(lg.POLICY, workstream=roster)["sdk"]
+                lg._finish(card, "reject", "sdk", findings=["first"])
+                client = self._client()
+                item = item_of(client, "specialist_rejection")
+                gate = lg._review({"pr_number": 21})
+                self.assertEqual(post(client, item["id"], body_of(item, f"rerun-{n}"))[0], 201)
+                target = rdt.fact_of(item["id"])["target_sha256"]
+                for _ in range(2):  # no rerun: it stays handled across reads
+                    held = item_of(client, "specialist_rejection")
+                    self.assertEqual((held["lane"], held["needs_you"], rdt.sign_of(held)["enabled"]), ("handled", False, False))
+                self.assertEqual(lg._review({"pr_number": 21}), gate)
+                rdt.rerun(self.db, card)
+                again = item_of(client, "specialist_rejection")
+                self.assertNotEqual(rdt.fact_of(item["id"])["target_sha256"], target)
+                self.assertEqual((again["lane"], again["needs_you"], rdt.sign_of(again)["enabled"],
+                                  again["rejection_choice"]["action"]["pins"]["choice"]), ("needs_you", True, True, "dismiss"))
+                self.assertEqual(client.get(f"{API}/status").json()["attention"]["need_you_count"], 1)
+                self.assertEqual(lg._review({"pr_number": 21}), gate)
+                self.assertEqual(post(client, item["id"], body_of(item, f"old-{n}"))[0], 409)  # the old terms stay dead
+
 
 if __name__ == "__main__":
     unittest.main()

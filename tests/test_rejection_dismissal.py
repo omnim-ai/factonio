@@ -15,6 +15,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Optional
+from unittest import mock
 
 from tests import test_decision_host_page as page_host
 from tests import test_rejection_retry_fresh as fresh
@@ -57,6 +58,16 @@ def seed(item: dict[str, Any], **evidence: Any) -> dict[str, Any]:
                                           "evidence": {**rd.evidence_of(item["id"], fact), **evidence}},
                          idempotency_key=f"seed-{fact['version'][:32]}")
     return row
+
+
+def rerun(db: Path, card: str) -> None:
+    """The next completed run of ``card``, with its previous run's result."""
+    with closing(sqlite3.connect(db)) as conn:
+        last = conn.execute("SELECT profile, status, started_at + 60, ended_at + 60, outcome, metadata FROM task_runs "
+                            "WHERE task_id=? ORDER BY id DESC", (card,)).fetchone()
+        conn.execute("INSERT INTO task_runs (task_id,profile,status,started_at,ended_at,outcome,metadata) VALUES "
+                     "(?,?,?,?,?,?,?)", (card, *last))
+        conn.commit()
 
 
 def failures_of(item: dict[str, Any]) -> list[str]:
@@ -143,6 +154,8 @@ class TestBuiltInRejection(fresh._PanelBoard):
                      f"Code Check (openai) · Rejected · {FIRST['openai'][0]}"):
             self.assertIn(line, choice["terms"])
         self.assertEqual(choice["review"], "AI review panel vp_cef2ca580a · Round 1")
+        self.assertCountEqual(item["context"].split("; "),
+                              ["Code Check (openai) · Rejected", "Behavior Check (openai) · Rejected"])
         self.assertEqual(item["intervention"]["who_can_act"], "The Repository owner.")  # not only by countersigning
         self.assertIn("does not accept the round, unlock landing or start a Retry", act["consequence_label"])
         self.assertNotIn("dismiss_rejection", [a["kind"] for a in item["actions"]])  # never a generic action
@@ -182,6 +195,7 @@ class TestBuiltInRejection(fresh._PanelBoard):
         held = items_of(self.client)["review_rejection"]
         self.assertRegex(held["lane_reason"], r"^Dismissed by owner · \d{1,2} \w{3} \d{4}, \d\d:\d\d UTC\.$")
         self.assertEqual((held["sentence"], held["id"]), ("Not accepted. Landing remains blocked.", item["id"]))
+        self.assertEqual(held["context"], item["context"])  # what failed stays in view
         self.assertEqual(sign_of(held)["pins"], sign_of(item)["pins"])
         [unit] = self.client.get(f"{API}/v2/workstreams/{WS}").json()["units"]
         self.assertEqual(([a["enabled"] for a in unit["actions"] if a["kind"] == "countersign"], unit["need"]), ([False], None))
@@ -221,6 +235,13 @@ class TestBuiltInRejection(fresh._PanelBoard):
         seed(items_of(self.client)["review_rejection"])
         self.panel("vp_fresh123", AT + 900, SECOND)
         self.assertEqual(self._lane(), ("needs_you", True, True, 1, "dismiss"))
+
+    def test_a_dismissal_never_hides_a_rejection_whose_deciding_run_is_unknown(self) -> None:
+        seed(self._panel())
+        self.assertEqual(self._lane()[0], "handled")
+        with mock.patch.object(rd, "_run_id", return_value=None):
+            self.assertEqual(self._lane(), ("needs_you", True, True, 1, None))
+        self.assertEqual(self._lane()[0], "handled")
 
     def test_a_pending_retry_wins_over_both_choices_and_a_finished_one_retires_the_round(self) -> None:
         for dismissed in (False, True):
@@ -336,13 +357,21 @@ class TestSpecialistRejection(fresh._SpecialistBoard):
         client = self._client()
         seed(items_of(client)["specialist_rejection"])
         card = fact_of(items_of(client)["specialist_rejection"]["id"])["target"]["round"]["reviewers"][0]["card_id"]
-        with closing(sqlite3.connect(self.db)) as conn:
-            last = conn.execute("SELECT profile, status, started_at + 60, ended_at + 60, outcome, metadata FROM task_runs "
-                                "WHERE task_id=? ORDER BY id DESC", (card,)).fetchone()
-            conn.execute("INSERT INTO task_runs (task_id,profile,status,started_at,ended_at,outcome,metadata) VALUES "
-                         "(?,?,?,?,?,?,?)", (card, *last))
-            conn.commit()
+        rerun(self.db, card)
         self.assertEqual(items_of(client)["specialist_rejection"]["lane"], "needs_you")
+
+    def test_a_dismissal_never_hides_a_rejection_whose_deciding_run_is_unknown(self) -> None:
+        from factonio.repos import specialist_gate as sg
+
+        client = self._client()
+        item = items_of(client)["specialist_rejection"]
+        seed(item)
+        self.assertEqual(items_of(client)["specialist_rejection"]["lane"], "handled")
+        with mock.patch.object(sg, "_deciding_runs", return_value={}):
+            lost = items_of(client)["specialist_rejection"]
+        self.assertEqual((lost["lane"], lost["needs_you"], sign_of(lost), lost["rejection_choice"]),
+                         ("needs_you", True, sign_of(item), None))
+        self.assertEqual(items_of(client)["specialist_rejection"]["lane"], "handled")
 
     def test_a_retry_wins_over_a_dismissed_specialist_round(self) -> None:
         client = self._client()
@@ -376,6 +405,8 @@ class TestSpecialistRejection(fresh._SpecialistBoard):
         [name] = {r["name"] for r in self.lg.POLICY if r["id"] == "sdk"}
         self.assertEqual(both["specialist_rejection"]["reason"], f"Specialist review rejected: {name}")
         self.assertEqual(len(failures_of(both["specialist_rejection"])), 1)  # the passing reviewer is not a failure
+        self.assertEqual({k: i["context"] for k, i in both.items()}, {
+            "review_rejection": "Code Check (openai) · Rejected", "specialist_rejection": f"{name} · Rejected"})
 
     def test_dismissing_the_code_check_leaves_the_specialist_waiting_for_the_owner(self) -> None:
         fresh.v2s.fx._fixtures()[1]._insert_cards(self.db, fresh.v2s.WS, [
@@ -418,8 +449,9 @@ def served(choice: Optional[str] = "dismiss", version: str = "v1", **over: Any) 
 class Backend:
     """A scripted API: ``item`` (or an HTTP status) for each read; ``post`` answers a submission."""
 
-    def __init__(self, item: Any, owner: bool = True) -> None:
+    def __init__(self, item: Any, owner: bool = True, capabilities: Any = ("rejection_dismissal",)) -> None:
         self.item, self.owner, self.bodies = item, owner, list[dict[str, Any]]()
+        self.capabilities = capabilities  # ``None``: `/status` serves none
         self.post: Callable[[dict[str, Any]], tuple[int, Any]] = lambda body: (500, {})
 
     def forward(self, method: str, path: str, body: Any) -> Any:
@@ -428,7 +460,8 @@ class Backend:
             self.bodies.append(body)
             status, out = self.post(body)
         elif path == f"{API}/status":
-            status, out = 200, {"decision_support": {"dashboard": {"owner_input": self.owner}}}
+            status, out = 200, {"decision_support": {"dashboard": {"owner_input": self.owner}},
+                                **({} if self.capabilities is None else {"capabilities": self.capabilities})}
         elif isinstance(self.item, int):
             status, out = self.item, {"detail": {"code": {404: "not_found"}.get(self.item, "store_unavailable"),
                                                  "message": "No."}}
@@ -530,6 +563,20 @@ class TestDashboardReviewPage(unittest.TestCase):
                 shown = review.state()
                 self.assertIn(words, shown["status"])
                 self.assertEqual((shown["buttons"], api.bodies), ([], []))
+
+    def test_a_choice_is_confirmable_only_where_the_capability_is_advertised(self) -> None:
+        for choice, label in (("dismiss", "Confirm dismissal"), ("undo", "Confirm undo")):
+            for caps in (["rejection_dismissal"], [], None, ["trail_audit"], "rejection_dismissal"):
+                api = Backend(served(choice), capabilities=caps)
+                with self.subTest(choice=choice, capabilities=caps), dashboard(api.forward) as review:
+                    shown = review.state()
+                    self.assertIn("Code Check · Rejected", shown["terms"])  # still readable
+                    if caps == ["rejection_dismissal"]:
+                        self.assertEqual(shown["buttons"], [["Cancel", False], [label, False]])
+                        continue
+                    self.assertIn("Dismissal is unavailable: this Factonio does not offer it.", shown["status"])
+                    self.assertNotIn("Owner confirmation", shown["status"])
+                    self.assertEqual((shown["buttons"], shown["alert"], api.bodies), ([], "", []))
 
     def test_a_failed_read_offers_only_another_read(self) -> None:
         api = Backend(503)
