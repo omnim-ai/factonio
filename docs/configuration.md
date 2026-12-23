@@ -225,7 +225,7 @@ hermes factonio harness approve owner/repo
 hermes factonio harness check owner/repo --run-doctor --run-hooks --json
 ```
 
-- `harness init` writes v4. A v3 manifest stays supported without `toolkit` / `gap_waivers` / the schema-v4-only kinds.
+- `harness init` writes v4. A v3 manifest stays supported without `toolkit` / `gap_waivers` / `hook_batches` / the schema-v4-only kinds.
 - **`runtime`:** the Env Runner (`host` by default, or `mise` / `devcontainer`, see below).
 - **`setup_steps`:** argv install steps with a `cwd` (e.g. `["npm", "ci"]`). Each runs with `HUSKY=0` so a `prepare` script cannot rewrite the checkout's `core.hooksPath`, and an `env HUSKY=1 ...` argv prefix overrides it.
 - **`cache_env`:** tool caches redirected to `{cache_dir}/<name>`, one persistent per-repository root `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval key)[:16]>/` (mode `0700`), shared by setup, hooks, read-only probes and later runs.
@@ -811,6 +811,30 @@ A hook that cannot share the machine runs alone first ([Manual](https://factonio
 - A run nested in a hook that holds the lock reuses it (`lock: "inherited"`). A hook whose lock cannot be opened or taken fails without running (`hook did not run: host hook lock unavailable: ...`).
 - Each hook result carries `host`: `lock`, `lock_wait_s`, `started_at` / `ended_at`, `load_1m` (at start and end) and `cpus`. A failing hook's Mechanical Verification receipt error ends with `; host: load 1m <start>→<end> on <cpus> CPUs, <lock> lock after <wait> s wait`.
 - The report keeps manifest order. `exclusive` never changes the owner approval digest, and toggling it is not gate loosening.
+
+### Hook batches
+
+`hook_batches` (optional, schema v4 `harness.json` only) runs hooks in ordered batches and stops after a batch with a failed required hook, so a lint failure can end the run before the test suites start:
+
+```json
+{
+  "schema_version": 4,
+  "hooks": [
+    {"name": "lint", "kind": "static_check", "command": "make lint"},
+    {"name": "unit", "kind": "custom", "command": "make unit"},
+    {"name": "integration", "kind": "custom", "command": "make integration"}
+  ],
+  "hook_batches": [["lint"], ["unit", "integration"]]
+}
+```
+
+- The schedule names every hook of an explicit `hooks` array exactly once, optional hooks included, so adding a hook means adding it to a batch. An unknown, repeated, omitted or padded name, an empty batch, `null` or another schema version is a manifest error, and nothing runs.
+- A batch starts only when every hook of the previous one has finished. Inside a batch, hooks keep `hooks` order. With parallel hooks its exclusive hooks run alone first and the others share the pool.
+- A required hook that fails for any reason (exit code, timeout, report or flaky outcome) lets its own batch finish, then no later batch starts and the run fails. A failed optional hook is a warning and stops nothing.
+- `harness check` and Mechanical Verification name the failed hooks and, separately, the hooks not run. In JSON, `hook_results.skipped` lists the latter (`[]` without a stop, absent without `hook_batches`). A hook that did not run has no result and never counts as a pass.
+- The owner approval covers the schedule and each name's command and `optional` flag: regrouping or reordering needs `hermes factonio harness approve <repo>` again. It is not gate loosening, because every hook is still required as before.
+- `harness init --force` keeps the schedule, and refuses to write when it no longer matches the hooks. Without `hook_batches`, every hook runs even after a required failure.
+- Upgrade Factonio everywhere the Harness runs before adding the field: earlier versions reject it.
 
 ### Changed-files hand-off
 

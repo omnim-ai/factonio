@@ -38,7 +38,7 @@ V3_MANIFEST_KEYS = frozenset({
 V4_SCHEMA_VERSION = 4
 
 
-V4_ONLY_MANIFEST_KEYS = frozenset({"toolkit", "gap_waivers"})
+V4_ONLY_MANIFEST_KEYS = frozenset({"toolkit", "gap_waivers", "hook_batches"})
 
 
 V4_MANIFEST_KEYS = V3_MANIFEST_KEYS | V4_ONLY_MANIFEST_KEYS

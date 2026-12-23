@@ -48,10 +48,11 @@ from .reports import (
 )
 from .schema import (
     DEFAULT_HOOK_TIMEOUT, DEFAULT_SETUP_TIMEOUT, HARNESS_DIR_NAME, INVARIANT_SKIP_DIRS, MAX_DEPTH, MAX_OUTPUT_CHARS,
-    MAX_SCAN_FILES, SKIP_DIRS, VERIFY_MD_NAME, cache_env_subpaths, is_v3_plus_manifest as is_v3_plus_manifest,
+    MAX_SCAN_FILES, SKIP_DIRS, VERIFY_MD_NAME, cache_env_subpaths, hook_batch_groups,
+    is_v3_plus_manifest as is_v3_plus_manifest,
     normalize_setup_receipt, normalize_setup_steps as normalize_setup_steps, pruned_path_filter,
-    resolve_container_cache_env as resolve_container_cache_env, resolve_dead_globs, validate_ref,
-    validate_setup_timeout,
+    resolve_container_cache_env as resolve_container_cache_env, resolve_dead_globs, skipped_hooks,
+    validate_ref, validate_setup_timeout,
 )
 from .runtime_parts.fs_primitives import (
     LIVE_STATE_PROBES, NOFOLLOW, PRIVATE_CLONE_GIT_STATE, facade, git_meta_snapshot, hashed_entry, is_real_dir_under,
@@ -736,6 +737,28 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     return entry
 
 
+def _run_batches(hooks: Sequence[Mapping[str, Any]], batches: Optional[Sequence[Sequence[str]]], parallel: bool,
+                 run: Callable[[int], None], completed: Mapping[int, Mapping[str, Any]]) -> list[str]:
+    """``run`` each index of ``hooks``, one `hook_batch_groups` group after another and each group in its own
+    `hook_schedule` waves, until a finished group stops the run; the names it left unstarted (`skipped_hooks`)."""
+    groups = hook_batch_groups(batches, hooks)
+    for position, group in enumerate(groups):
+        for members in hook_schedule([hooks[index] for index in group], parallel):
+            wave = [group[member] for member in members]
+            if len(wave) == 1:
+                run(wave[0])
+                continue
+            workers = max(1, min(len(wave), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
+            # each hook thread runs in its own copy of this context, so a `failure_log` collector sees it
+            contexts = [contextvars.copy_context() for _ in wave]
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(lambda ctx, index: ctx.run(run, index), contexts, wave))
+        skipped = skipped_hooks(groups, position, hooks, completed)
+        if skipped:
+            return skipped
+    return []
+
+
 def run_harness_hooks(
     repo_path: str | Path,
     *,
@@ -765,7 +788,9 @@ def run_harness_hooks(
     reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base, and on a non-container
     session as the read-only list `FACTONIO_CHANGED_FILES_FILE` (`write_changed_files_file`). ``parallel_hooks``
     (or `FACTONIO_PARALLEL_HOOKS=1`) runs each ``exclusive`` hook alone, then the others in a bounded thread pool
-    (`hook_schedule`); the report keeps manifest order. Each hook
+    (`hook_schedule`); the report keeps manifest order. A manifest's ``hook_batches`` run one after another, each to
+    its end: a required hook of a batch that did not pass leaves every later batch unstarted, and only such a batched
+    report carries ``skipped`` (the names not run, ``[]`` without a stop). Each hook
     gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards; the
     schema-v3 ``cache_env`` templates (default: `effective_stack_metadata` of the discovered manifest when ``hooks``
     is None, else none) resolve below the caller's ``cache_root``, else ONE `cache_root_scope` root shared by every
@@ -804,6 +829,9 @@ def run_harness_hooks(
     aborted, lock = threading.Event(), threading.Lock()
     completed: dict[int, dict[str, Any]] = {}  # manifest index -> result of each hook that finished
     cache_warnings: list[str] = []
+    batches = (manifest or {}).get("hook_batches")  # validated by `selected_hooks`: None only when undeclared
+    skipped: list[str] = []
+    failure: dict[str, Any] = {}
     try:
         with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
                 cache_root_scope(root, cache_env, approval_key, verdict, cache_root, slotted=slotted_cache_env) as (
@@ -811,8 +839,8 @@ def run_harness_hooks(
                 runner_session_scope(root, manifest, runner_session, base_ref=base_ref) as session:
             changed_list = write_changed_files_file(root, manifest, base_ref, session, caches)
 
-            def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> None:
-                index, (hook, hook_timeout) = indexed
+            def run(index: int) -> None:
+                hook, hook_timeout = planned[index]
                 if aborted.is_set():  # the session failed: no queued hook starts on it
                     return
                 try:
@@ -826,19 +854,11 @@ def run_harness_hooks(
                 with lock:
                     completed[index] = entry
 
-            for batch in hook_schedule(hook_list, parallel):
-                if len(batch) == 1:
-                    run((batch[0], planned[batch[0]]))
-                    continue
-                workers = max(1, min(len(batch), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
-                # each hook thread runs in its own copy of this context, so a `failure_log` collector sees it
-                contexts = [contextvars.copy_context() for _ in batch]
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    list(pool.map(lambda ctx, index: ctx.run(run, (index, planned[index])), contexts, batch))
+            skipped = _run_batches(hook_list, batches, parallel, run, completed)
     except EnvRunnerError as exc:
-        done = summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
-        return {**done, "ok": False, "error": owned_session_failure(exc, runner_session)}
-    return summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
+        failure = {"ok": False, "error": owned_session_failure(exc, runner_session)}
+    return {**summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings),
+            **({} if batches is None else {"skipped": skipped}), **failure}
 
 
 def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT, *,

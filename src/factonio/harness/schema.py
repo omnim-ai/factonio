@@ -1,7 +1,7 @@
 """Pure-core harness schema: constants, glob matching and hook / probe / manifest validation (no I/O).
 
-This module is the facade of the stdlib-only `schema_parts/` (`constants`, `glob_fields`, `hook_rules`, `run_text`) and
-re-exports every public name they define. It keeps every validator that reads a Foundation registry, validator or
+This module is the facade of the stdlib-only `schema_parts/` (`constants`, `glob_fields`, `hook_batches`,
+`hook_rules`, `run_text`) and re-exports every public name they define. It keeps every validator that reads a Foundation registry, validator or
 vocabulary name (a part importing anything would be less stable than this facade) and every name callers patch on
 this module (`cache_env_subpaths`).
 """
@@ -66,6 +66,10 @@ from .schema_parts.glob_fields import (
     valid_percent as valid_percent, valid_positive_number as valid_positive_number,
     validate_bool_meta as validate_bool_meta, validate_glob_pattern as validate_glob_pattern,
     watched_file_matches as watched_file_matches,
+)
+from .schema_parts.hook_batches import (
+    validate_hook_batches, declared_selection as declared_selection, hook_batch_groups as hook_batch_groups,
+    skipped_hooks as skipped_hooks,
 )
 from .schema_parts.hook_rules import (
     COVERED_SHA256_RE, GAP_WAIVER_KEYS, MAX_GAP_WAIVERS, MAX_GAP_WAIVER_REASON_CHARS, MAX_SETUP_STEPS,
@@ -425,7 +429,10 @@ def _v3_plus_key_errors(manifest: Mapping[str, Any], version: int) -> list[str]:
         stack_ids = token_stack_ids(str_list(manifest.get("stack")))
         for key in sorted(V4_ONLY_MANIFEST_KEYS.intersection(manifest)):
             try:
-                V4_FIELD_VALIDATORS[key](manifest[key], stack_ids)
+                if key == "hook_batches":  # judged against its sibling hooks, not the stack
+                    validate_hook_batches(manifest[key], manifest.get("hooks"))
+                else:
+                    V4_FIELD_VALIDATORS[key](manifest[key], stack_ids)
             except ValueError as exc:
                 errors.append(f"harness.json {exc}")
     return errors if errors else dep_cache_tree_errors(manifest)
