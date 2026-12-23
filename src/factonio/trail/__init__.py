@@ -162,6 +162,7 @@ if TYPE_CHECKING:
         trail_db_path as trail_db_path,
         trail_writable as trail_writable,
         workstream_column as workstream_column,
+        workstream_rows_on_conn as workstream_rows_on_conn,
     )
 
     from . import store as _store
@@ -220,7 +221,8 @@ else:
         ".snapshots": "flatten_metrics metrics_history_payload query_metric_snapshots record_metric_snapshot "
         "resolve_since summarize_metric_snapshots",
         ".store": "BEST_EFFORT_BUDGET_S DEFAULT_LIMIT MAX_LIMIT SCHEMA_VERSION SNAPSHOT_COLUMNS SNAPSHOT_KPI_COLUMNS "
-        "best_effort read_trail_snapshot read_workstream_rows trail_db_path trail_writable workstream_column _store= fcntl "
+        "best_effort read_trail_snapshot read_workstream_rows trail_db_path trail_writable workstream_column "
+        "workstream_rows_on_conn _store= fcntl "
         "_BUSY_TIMEOUT_MS=BUSY_TIMEOUT_MS _DURABLE_DEADLINE_S=DURABLE_DEADLINE_S _RETRY_ATTEMPTS=RETRY_ATTEMPTS "
         "_INIT_LOCK=INIT_LOCK _SCHEMA_SQL=SCHEMA_SQL _MIGRATION_V2_SQL=MIGRATION_V2_SQL _connect=connect "
         "_open=open_store _open_trail_ro=open_trail_ro _iso=iso _now_iso=now_iso _parse_iso=parse_iso",

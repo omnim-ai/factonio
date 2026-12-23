@@ -29,6 +29,7 @@ from .. import trail
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
 from ..foundation.validators import make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
+from .plan_checkpoint import define_start_fields, direct_start_gate, refuse_direct_start
 from .run_documents import publish_direct_spec
 from .pause import board_errors, start_board_claim, start_bootstrap
 from .common import (
@@ -314,12 +315,14 @@ def start_workstream(
     workstream = validate_workstream_slug(
         make_workstream(slug, issue_number=issue_number, label=short_title if issue_number is None else None))
     go_direct = skip_define or canon_mode == "quick"
+    if go_direct:
+        refuse_direct_start(repo, workstream)
     publish_policy = resolve_publish_policy(repo=repo)
     phase = "build" if go_direct else "define"
     model_info = phase_model_kwargs(phase, slug)
     effective_session_id = resolve_calling_session_id(session_id)
     with board_errors(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), \
-            open_board(board) as conn, start_bootstrap(conn, workstream):
+            direct_start_gate(repo, workstream, go_direct), open_board(board) as conn, start_bootstrap(conn, workstream):
         # Run directories and the Card body come only after the state check: a refused start creates nothing.
         plan = start_card_plan(repo, workstream, request, canon_mode, short_title=short_title, go_direct=go_direct,
                                read_only=read_only, escaped_from=escaped_from, issue_number=issue_number,
@@ -398,4 +401,5 @@ def start_workstream(
         "repro_dir": str(repro_dir) if repro_dir is not None else None,
         "recall_count": recall_count,
         **unit_field(clean_unit),
+        **define_start_fields(repo, workstream, plan_follows=not (read_only or go_direct)),
     }

@@ -170,6 +170,8 @@ def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
         print(f"  Read-only investigation report: {res['report_path']}")
     elif res["phase"] == "define":
         print(f"  Spec: {res['spec_path']}")
+    if res.get("plan_review_command"):
+        print(f"  Plan approval: {res['plan_approval']}; Build waits for the owner: {res['plan_review_command']}")
 
 
 def build_status_parser(p: Any) -> Any:

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
+import uuid
+from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
 from ...foundation.vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
     MERGE_METHODS,
     OVERLAP_REBASE_POLICIES,
+    PLAN_APPROVAL_POLICIES,
     PUBLISH_POLICIES,
     RIGOR_LEVELS,
 )
@@ -40,6 +44,39 @@ def strict_publish_policy(value: Any, *, source: str) -> str:
         if norm in PUBLISH_POLICIES:
             return norm
     raise ValueError(f"{source} must be one of {', '.join(PUBLISH_POLICIES)}; got {value!r}")
+
+
+PLAN_APPROVAL_KEY, PLAN_APPROVAL_PERIOD_KEY = "plan_approval", "plan_approval_period"
+PLAN_APPROVAL_INVALID = "invalid"
+_PERIOD_RE = re.compile(r"[0-9a-f]{32}")
+
+
+@dataclass(frozen=True)
+class PlanApproval:
+    """A Repository's stored plan approval setting. ``period`` identifies the time since the owner last turned it on,
+    so an approval given before that never counts again; ``None`` for a hand-written ``ask`` with no period."""
+
+    policy: str  # one of `PLAN_APPROVAL_POLICIES`, or `PLAN_APPROVAL_INVALID`
+    period: Optional[str] = None
+
+
+def stored_plan_approval(repo: Mapping[str, Any]) -> PlanApproval:
+    """``repo``'s own setting (no global default): only an entry without the key is ``auto``; a persisted null,
+    unknown value or malformed period is `PLAN_APPROVAL_INVALID`, never ``auto``."""
+    policy, period = repo.get(PLAN_APPROVAL_KEY, "auto"), repo.get(PLAN_APPROVAL_PERIOD_KEY)
+    if policy not in PLAN_APPROVAL_POLICIES:
+        return PlanApproval(PLAN_APPROVAL_INVALID)
+    if policy == "auto":
+        return PlanApproval("auto")
+    valid = period is None or (isinstance(period, str) and _PERIOD_RE.fullmatch(period) is not None)
+    return PlanApproval("ask", period) if valid else PlanApproval(PLAN_APPROVAL_INVALID)
+
+
+def with_plan_approval(repo: Mapping[str, Any], policy: str) -> dict[str, Any]:
+    """``repo`` with its setting changed to ``policy``; ``ask`` starts a new enabling period."""
+    changed = {k: v for k, v in repo.items() if k != PLAN_APPROVAL_PERIOD_KEY}
+    period = {PLAN_APPROVAL_PERIOD_KEY: uuid.uuid4().hex} if policy == "ask" else {}
+    return {**changed, PLAN_APPROVAL_KEY: policy, **period}
 
 
 def merge_policy_or_ask(value: Any) -> str:

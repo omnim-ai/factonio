@@ -39,7 +39,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 1. Never open or quote `holdout/` files in Build briefs or summaries.
    - **Verification-contract disclosure boundary:** with `.factonio/`, Build Cards carry a holdout-free `## Repo Verification Contract`; Behavior Check gets `## Repo Verification Harness` + `acceptance.md` (or `spec.md` criteria) + `holdout/`; Code Check gets `spec.md` only.
-2. Dispatch independent Units in parallel via `factonio_spawn_build` (`parents` for deps); end turn.
+2. Dispatch independent Units in parallel via `factonio_spawn_build` (`parents` for deps); end turn. A Build refused for plan approval: give the owner its review command and end turn; request it again only once `hermes factonio plan status` says `approved` or `auto`. A chat yes is no approval.
 3. **Stacked Units:** pass `base_branch=<parent head branch>`, `stack_parent_change_id=<parent Change>`, `parents=[<parent impl card>]`.
 4. **Local-only Units (`publish_policy: ask`):** workers never push; report `branch`, `base_branch`, `head_sha`, `pr_title`, `pr_body`.
 5. A Build ends when its tested head is pushed (or reported if local-only). Never make green CI or resolved review threads a condition of finishing in a Build brief; the Merge Gate checks both, and a real failure becomes a Retry.

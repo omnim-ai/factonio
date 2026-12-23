@@ -25,6 +25,10 @@ DESIGN_PROVIDERS: tuple[str, ...] = ("hermes", "claude-design", "off")
 # Read-only aliases accepted from older saved settings; legacy `auto` resolves to `hermes` without probing.
 LEGACY_DESIGN_PROVIDERS: tuple[str, ...] = ("auto",)
 DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
+PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
+PLAN_CHOICES: tuple[str, ...] = ("approve", "hold")
+# The owner's choice on one exact reviewed plan (`verification.plan_review`): written only by `hermes factonio plan`.
+PLAN_DECISION = "plan_decision"
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 # `gh pr merge` strategy flags; `squash` is the global default.
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")

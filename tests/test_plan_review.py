@@ -1,4 +1,5 @@
-"""The owner's plan checkpoint: reviewing the exact current Define result (`TestReview`)."""
+"""The owner's plan checkpoint: reviewing the exact current Define result (`TestReview`) and deciding on it before any
+Build (`TestCheckpoint`)."""
 
 from __future__ import annotations
 
@@ -6,21 +7,27 @@ import contextlib
 import io
 import json
 import os
+import re
 import sqlite3
+import stat
 import sys
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
-from tests._repo_fixtures import TWO_VENDORS, _cli, _complete, _register, _set_repo_field
+from tests._repo_fixtures import (
+    TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows,
+)
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.entrypoints import commands_plan  # noqa: E402
 from factonio.runtime import decision_host as dh  # noqa: E402
+from factonio.verification import decision_host as core_dh  # noqa: E402
 from factonio.verification import plan_review as core  # noqa: E402
 from factonio.verification.decision_host import HostFacts  # noqa: E402
 
@@ -101,6 +108,43 @@ class _Fixture:
         with mock.patch.object(commands_plan, "_interactive", return_value=True):
             return self.run("plan", "review", "acme/svc", WS, *argv)
 
+    def owner(self, *argv: str, typed: Any = None) -> tuple[int, str, str]:
+        """An owner command that types back the prefix it is shown (or ``typed``; an exception is raised instead)."""
+        shown: list[str] = []
+        real = commands_plan._show
+
+        def show(text: str, display: Any, as_json: bool) -> None:
+            shown.append(text)
+            real(text, display, as_json)
+
+        def answer() -> str:
+            if isinstance(typed, BaseException):
+                raise typed
+            asked = re.findall(r"Type ([0-9a-f]{8}) to confirm", "".join(shown))
+            return typed if isinstance(typed, str) else asked[-1]
+        with mock.patch.object(commands_plan, "_interactive", return_value=True), \
+                mock.patch.object(commands_plan, "_show", side_effect=show), \
+                mock.patch("builtins.input", side_effect=answer):
+            return self.run("plan", *argv)
+
+    def policy(self, value: str) -> None:
+        code, out, err = self.owner("policy", "acme/svc", "--set", value, "--json")
+        assert code == 0 and json.loads(out)["plan_approval"] == value, (out, err)
+
+    def choose(self, choice: str, **kw: Any) -> dict[str, Any]:
+        code, out, _ = self.owner("review", "acme/svc", WS, "--choice", choice, "--json", **kw)
+        result = dict(json.loads(out))
+        assert (code == 0) == result["ok"], (code, out)
+        return result
+
+    def decisions(self) -> list[dict[str, Any]]:
+        return _trail_rows("plan_decision", WS)[::-1]
+
+    def build(self, **args: Any) -> dict[str, Any]:
+        """A direct `factonio_spawn_build` tool call, with no Define parent."""
+        call = {"repo": "acme/svc", "workstream": WS, "title": "Copy rows", "body": "Copy the rows.", **args}
+        return dict(json.loads(_tools()["factonio_spawn_build"]["handler"](call)))
+
     def not_ready(self, case: unittest.TestCase, needle: str) -> None:
         """Status says why, and the owner's review shows no document."""
         status = self.status()
@@ -134,10 +178,11 @@ class TestReview(unittest.TestCase):
             code, out, err = fx.review()
             json_code, json_out, shown = fx.review("--json")
             self.assertEqual(_files(fx.home), before)
-        self.assertEqual((set(status), status["state"]), ({"ok", "state", "version", "next_step"}, "ready"))
+        self.assertEqual((set(status), status["state"]), ({"ok", "state", "version", "next_step"}, "auto"))
         self.assertIn(f"hermes factonio plan review acme/svc {WS}", status["next_step"])
         self.assertEqual((code, err, json_code, shown), (0, "", 0, out))
         self.assertEqual(json.loads(json_out), status)
+        self.assertTrue(out.startswith("Plan review: preview only. Nothing is recorded"), out[:80])
         for text in (SPEC, ACCEPTANCE):
             self.assertIn("".join(f"| {line}\n" for line in text.splitlines()), out)
         for identity in ("Repository: acme/svc", f"Workstream: {WS}", f"Define Card {card}, run ", status["version"],
@@ -202,7 +247,7 @@ class TestReview(unittest.TestCase):
                     _board(body, old, new, card)
                     fx.not_ready(self, "cannot be verified")
                     _board(body, new, old, card)
-            self.assertEqual(fx.status()["state"], "ready")
+            self.assertEqual(fx.status()["state"], "auto")
             _board("UPDATE tasks SET id = 't_00000000' WHERE id = ?", card)
             _board("UPDATE task_runs SET task_id = 't_00000000' WHERE task_id = ?", card)
             fx.not_ready(self, "origin cannot be verified")
@@ -249,7 +294,7 @@ class TestReview(unittest.TestCase):
             fx.not_ready(self, "no `## Task DAG`")
             exact = SPEC + "x" * ((1 << 20) - len(SPEC))
             fx.write(spec=exact)
-            self.assertEqual(fx.status()["state"], "ready")
+            self.assertEqual(fx.status()["state"], "auto")
             self.assertIn("x" * 1000 + "\n===== end of spec.md", fx.review()[1])
             fx.write()
             fx.dir.rename(fx.runs / "moved")
@@ -321,7 +366,7 @@ class TestReview(unittest.TestCase):
                         self.assertNotIn("Rows move", err)
                     self.assertFalse(store.exists(), "a read never creates a store")
                     store.write_bytes(kept)
-            self.assertEqual(fx.status()["state"], "ready")
+            self.assertEqual(fx.status()["state"], "auto")
 
     def test_a_plan_that_changes_while_it_is_read_is_refused(self) -> None:
         from factonio.orchestrator import plan_review
@@ -359,7 +404,7 @@ class TestReview(unittest.TestCase):
             judge = evaluate_arena(arena_id=arena["arena_id"], workstream=WS, spawn_judge=True)["judge"]["task_id"]
             fx.not_ready(self, f"{judge} has not completed")
             fx.complete(judge)
-            self.assertEqual(fx.status()["state"], "ready")
+            self.assertEqual(fx.status()["state"], "auto")
             code, out, _ = fx.review()
             self.assertEqual(code, 0)
             self.assertIn(f"Define Arena synthesis Card {judge}", out)
@@ -371,7 +416,7 @@ class TestReview(unittest.TestCase):
             os.utime(fx.dir / "spec.md", (1, 1))
             fx.not_ready(self, "spec.md is older than the Arena's synthesis")
             fx.write(acceptance=None)
-            self.assertEqual(fx.status()["state"], "ready")
+            self.assertEqual(fx.status()["state"], "auto")
             (fx.dir / "arena" / arena["arena_id"] / "manifest.json").unlink()
             fx.not_ready(self, "not shown to be the Arena's synthesis")
 
@@ -398,7 +443,7 @@ class TestReview(unittest.TestCase):
                             fx.not_ready(self, f"{name} {needle}")
                             self.assertNotIn("Earlier contract", fx.review()[2])
                     stamp(path, started + second)
-                    self.assertEqual(fx.status()["state"], "ready", "written after the run started")
+                    self.assertEqual(fx.status()["state"], "auto", "written after the run started")
                 fx.write(spec=SPEC, acceptance=ACCEPTANCE + "\nDelivered contract.\n")
                 shown = fx.review()[1]
                 self.assertIn("| Delivered contract.", shown)
@@ -415,7 +460,7 @@ class TestReview(unittest.TestCase):
             _board("UPDATE task_runs SET started_at = ? WHERE task_id = ? AND outcome = 'crashed'", started - 10, card)
             fx.not_ready(self, "spec.md is older than the Define run that completed")
             fx.write()
-            self.assertEqual(fx.status()["state"], "ready")
+            self.assertEqual(fx.status()["state"], "auto")
 
     def test_authorship_needs_a_recorded_start(self) -> None:
         for started in (None, 0, -1, "1798028911", 1.5):
@@ -482,6 +527,516 @@ class TestReview(unittest.TestCase):
             (target, core.Producer("t_2", 1, core.DEFINE), docs), (target, core.Producer("t_1", 2, core.DEFINE), docs),
             (target, producer, (docs[0], core.Document("acceptance.md", ""))))]
         self.assertEqual(len(set(versions)), len(versions))
+
+
+class TestCheckpoint(unittest.TestCase):
+    def _no_build(self, fx: _Fixture, needle: str, **args: Any) -> str:
+        """A Build request is refused, says ``needle`` and how to review, and leaves nothing behind."""
+        cards, spawned, files = _task_count(), len(_trail_rows("spawn_build")), set(_files(fx.home))
+        with mock.patch("factonio.repos.seed_stacked_branch", side_effect=AssertionError("seeded")):
+            result = fx.build(**args)
+        self.assertEqual((result["ok"], set(result)), (False, {"ok", "error"}), result)
+        self.assertIn(needle, result["error"])
+        self.assertIn(f"hermes factonio plan review acme/svc {WS}", result["error"])
+        self.assertEqual((_task_count(), len(_trail_rows("spawn_build"))), (cards, spawned))
+        self.assertEqual({f for f in set(_files(fx.home)) - files if "lock" not in f}, set())
+        return str(result["error"])
+
+    def test_a_build_waits_through_a_hold_and_starts_after_an_explicit_approval(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            started = fx.run("start", "acme/svc", "Move the ledger.", "--title", "Ledger migration", "--json")
+            self.assertEqual(json.loads(started[1])["plan_review_command"], f"hermes factonio plan review acme/svc {WS}")
+            self._no_build(fx, "has not completed")
+            fx.write()
+            card = json.loads(started[1])["task_id"]
+            fx.complete(card)
+            self.assertEqual(fx.status()["state"], "awaiting")
+            self._no_build(fx, "waits for the owner's approval")
+            fx.review()
+            self.assertEqual(fx.decisions(), [], "a preview decides nothing")
+            held = fx.choose("hold")
+            self.assertEqual((held["state"], fx.status()["state"]), ("held", "held"))
+            self._no_build(fx, "holds this plan")
+            self.assertEqual(fx.choose("hold")["decision_id"], held["decision_id"], "a repeated hold is the same one")
+            approved = fx.choose("approve")
+            self.assertEqual((approved["state"], fx.status()["state"]), ("approved", "approved"))
+            rows = fx.decisions()
+            self.assertEqual([(r["id"], r["result"], r["actor"], r["phase"], r["card_id"], r["evidence"]["version"])
+                              for r in rows],
+                             [(held["decision_id"], "held", "cli", "define", card, held["version"]),
+                              (approved["decision_id"], "approved", "cli", "define", card, held["version"])])
+            self.assertNotIn("Rows move", json.dumps(rows))
+            self.assertEqual(rows[1]["evidence"]["documents"]["spec.md"], core.Document("spec.md", SPEC).sha256)
+            for unit in ("ledger-copy", "ledger-switch"):
+                built = fx.build(unit=unit)
+                self.assertTrue(built["ok"], built)
+                body = _get_task(built["task_id"]).body
+                self.assertIn(f"- Approved plan: version `{held['version']}`, owner decision "
+                              f"`{approved['decision_id']}`\n", body)
+                pinned = Path(re.findall(r"^- Specification: `(.+)`$", body, re.M)[0])
+                self.assertNotEqual(pinned, fx.dir / "spec.md")
+                self.assertIn(f"Read only the repository, `{pinned}`", body)
+            evidence = _trail_rows("spawn_build")[0]["evidence"]
+            self.assertEqual((evidence["plan_version"], evidence["plan_decision_id"]),
+                             (held["version"], approved["decision_id"]))
+            fx.write(spec=SPEC.replace("Copy, then switch.", "Switch first."))
+            self.assertEqual((pinned.read_text(), stat.S_IMODE(pinned.stat().st_mode)), (SPEC, 0o400))
+            self.assertEqual(fx.status()["state"], "awaiting", "a plan-only edit needs a fresh approval")
+            self._no_build(fx, "waits for the owner's approval", unit="ledger-third")
+
+    def test_every_build_path_waits_and_spends_nothing(self) -> None:
+        with _owner() as fx:
+            define = fx.defined()
+            first = fx.build(unit="ledger-copy", idempotency_key="k1")
+            self.assertTrue(first["ok"], first)
+            _complete(first["task_id"], None)
+            fx.policy("ask")
+            with mock.patch("factonio.orchestrator.build.guard_retry_limit", side_effect=AssertionError("spent")):
+                for args in ({"unit": "ledger-copy"}, {"unit": "other"}, {"parents": [define]},
+                             {"allow_closed_workstream": True}, {"idempotency_key": "k2"},
+                             {"base_branch": "feat/a", "stack_parent_change_id": 7}):
+                    with self.subTest(args=args):
+                        self._no_build(fx, "waits for the owner's approval", **args)
+            replay = fx.build(unit="ledger-copy", idempotency_key="k1")
+            self.assertEqual((replay["ok"], replay["task_id"]), (True, first["task_id"]))
+            _board("UPDATE tasks SET idempotency_key = 'define' WHERE id = ?", define)
+            cards = _task_count()
+            self.assertIn("is no Build of this Workstream", fx.build(idempotency_key="define")["error"])
+            from factonio.orchestrator import build as build_module
+
+            def archived_meanwhile(*args: Any) -> None:
+                _board("UPDATE tasks SET status = 'archived' WHERE id = ?", first["task_id"])
+            with mock.patch.object(build_module, "admit_replay", side_effect=archived_meanwhile):
+                self.assertIn("archived meanwhile", fx.build(unit="ledger-copy", idempotency_key="k1")["error"])
+            self.assertEqual(_task_count(), cards)
+
+    def test_direct_starts_are_refused_before_a_workstream_exists(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            before = _files(fx.home)
+            for argv in (("--mode", "quick"), ("--skip-define",), ("--mode", "bug", "--skip-define")):
+                with self.subTest(argv=argv):
+                    code, out, _ = fx.run("start", "acme/svc", "Move it.", "--title", "Ledger migration", *argv, "--json")
+                    self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+                    self.assertIn("Start a normal Define instead", json.loads(out)["error"])
+            tool = json.loads(_tools()["factonio_start"]["handler"](
+                {"repo": "acme/svc", "request": "Move it.", "mode": "quick"}))
+            self.assertFalse(tool["ok"])
+            self.assertEqual(_files(fx.home), before)
+            self.assertNotIn("plan_approval", fx.run("start", "acme/svc", "Why?", "--mode", "investigate", "--json")[1])
+            self.assertIn("Plan approval: ask", fx.run("start", "acme/svc", "Move it.", "--title", "Other")[1])
+            fx.policy("auto")
+            self.assertTrue(_get_task(fx.start("--mode", "quick")))
+
+    def test_the_setting_turned_on_during_a_direct_start_still_refuses_it(self) -> None:
+        from factonio.orchestrator import start
+
+        with _owner() as fx:
+            real = start.phase_model_kwargs
+
+            def turned_on(*args: Any) -> Any:
+                _set_repo_field("acme-svc", plan_approval="ask")
+                return real(*args)
+            with mock.patch.object(start, "phase_model_kwargs", side_effect=turned_on):
+                code, out, _ = fx.run("start", "acme/svc", "Move it.", "--mode", "quick", "--json")
+            self.assertEqual(code, 1, out)
+            self.assertEqual((_task_count(), fx.runs.exists()), (0, False))
+
+    def test_a_setting_change_waits_for_an_admission_in_progress(self) -> None:
+        from factonio.orchestrator import build as build_module
+
+        with _owner() as fx:
+            fx.defined()
+            order: list[str] = []
+            real = build_module.admit_build
+
+            def admitted(*args: Any) -> Any:
+                result = real(*args)
+                change.start()
+                change.join(0.3)
+                order.append("admitted")
+                return result
+
+            def turn_on() -> None:
+                from factonio.repos.plan_policy import read_plan_setting, set_plan_policy
+
+                shown = read_plan_setting("acme/svc")[1]
+                terms = core.policy_terms("acme/svc", shown.policy, shown.period, "ask")
+                set_plan_policy("acme/svc", "ask", shown=shown, typed=core_dh.intent_digest(terms)[:8],
+                                caller=dh.Caller("cli", False, (), True), support={"cli": {"owner_input": True}})
+                order.append("on")
+            change = threading.Thread(target=turn_on)
+            with mock.patch.object(build_module, "admit_build", side_effect=admitted):
+                self.assertTrue(fx.build()["ok"])
+            change.join()
+            self.assertEqual(order, ["admitted", "on"])
+            self._no_build(fx, "waits for the owner's approval", unit="next")
+
+    def test_approval_ends_with_a_new_define_a_changed_document_or_a_new_enabling_period(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            fx.defined()
+            fx.choose("approve")
+            fx.write(acceptance=ACCEPTANCE + "\n- One more.\n")
+            self.assertEqual(fx.status()["state"], "awaiting")
+            fx.write()
+            self.assertEqual(fx.status()["state"], "approved")
+            fx.policy("auto")
+            self.assertEqual(fx.status()["state"], "auto")
+            self.assertEqual(len(fx.decisions()), 1, "turning it off approves nothing")
+            fx.policy("ask")
+            self.assertEqual(fx.status()["state"], "awaiting")
+            fx.choose("approve")
+            second = fx.start()
+            _board("UPDATE tasks SET created_at = created_at + 1 WHERE id = ?", second)
+            self._no_build(fx, "has not completed")
+            fx.complete(second)
+            os.utime(fx.dir / "spec.md", (1, 1))
+            self._no_build(fx, "spec.md is older than the Define run that completed")
+            fx.write()
+            self.assertEqual(fx.status()["state"], "awaiting", "even with unchanged goals")
+            self._no_build(fx, "waits for the owner's approval")
+
+    def test_only_a_confirmed_choice_on_the_shown_terms_is_recorded(self) -> None:
+        with _owner() as fx:
+            fx.defined()
+            self.assertIn("Plan approval is off", fx.choose("approve")["error"])
+            fx.policy("ask")
+            for typed in ("", "00000000", "yes", EOFError(), KeyboardInterrupt()):
+                with self.subTest(typed=typed):
+                    self.assertIn("othing was recorded", fx.choose("approve", typed=typed)["error"])
+            code, out, err = fx.owner("review", "acme/svc", WS, "--choice", "approve", "--json", typed="")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertIn("| Copy, then switch.", err)
+            self.assertIn("approves no Design", err)
+            self.assertNotIn("preview only", err)
+            self.assertEqual((fx.decisions(), fx.status()["state"]), ([], "awaiting"))
+            with mock.patch("factonio.orchestrator.plan_choice.log_decision_once", side_effect=KeyboardInterrupt):
+                self.assertIn("may have been recorded", fx.choose("approve")["error"])
+            with mock.patch("factonio.orchestrator.plan_choice.log_decision_once",
+                            side_effect=sqlite3.OperationalError("/secret/trail.db is locked")):
+                refused = fx.choose("approve")["error"]
+            self.assertIn("could not be confirmed as recorded", refused)
+            self.assertNotIn("secret", refused)
+            fx.choose("approve")
+            self.assertIn("already approved", fx.choose("hold")["error"])
+            self.assertEqual(len(fx.decisions()), 1)
+
+    def test_a_choice_loses_to_anything_that_changed_while_the_owner_read(self) -> None:
+        from factonio.orchestrator import current_plan
+        from factonio.orchestrator.plan_choice import record_plan_choice
+
+        changes: dict[str, Any] = {
+            "document": lambda fx: fx.write(spec=SPEC + "\nLater.\n"),
+            "period": lambda fx: (fx.policy("auto"), fx.policy("ask")),
+            "policy": lambda fx: fx.policy("auto"),
+            "hold": lambda fx: fx.choose("hold"),
+            "hold then approve": lambda fx: (fx.choose("hold"), fx.choose("approve")),
+        }
+        caller, support = dh.Caller("cli", False, (), True), {"cli": {"owner_input": True}}
+        for name, change in changes.items():
+            for choice in ("approve", "hold"):
+                if (name, choice) in (("hold", "hold"), ("hold then approve", "approve")):
+                    continue  # the same choice already stands
+                with self.subTest(change=name, choice=choice), _owner() as fx:
+                    fx.policy("ask")
+                    fx.defined()
+                    shown = current_plan("acme/svc", WS)
+                    typed = core_dh.intent_digest(core.choice_terms(shown, choice))[:8]
+                    change(fx)
+                    before = fx.decisions()
+                    with self.assertRaisesRegex(core.PlanRefused, "changed since it was shown"):
+                        record_plan_choice(shown, choice, typed=typed, caller=caller, support=support)
+                    self.assertEqual(fx.decisions(), before)
+
+    def test_racing_choices_leave_one_standing_decision(self) -> None:
+        from factonio.orchestrator import current_plan
+        from factonio.orchestrator.plan_choice import record_plan_choice
+
+        caller, support = dh.Caller("cli", False, (), True), {"cli": {"owner_input": True}}
+        for pair in (("approve", "hold"), ("approve", "approve")):
+            with self.subTest(pair=pair), _owner() as fx:
+                fx.policy("ask")
+                fx.defined()
+                shown, gate = current_plan("acme/svc", WS), threading.Barrier(2)
+                results: list[Any] = []
+
+                def submit(choice: str, shown: core.Plan = shown, results: list[Any] = results,
+                           gate: threading.Barrier = gate) -> None:
+                    gate.wait()
+                    try:
+                        results.append(record_plan_choice(
+                            shown, choice, typed=core_dh.intent_digest(core.choice_terms(shown, choice))[:8],
+                            caller=caller, support=support)[1])
+                    except core.PlanRefused as exc:
+                        results.append(exc)
+                threads = [threading.Thread(target=submit, args=(choice,)) for choice in pair]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                rows = fx.decisions()
+                self.assertEqual((len(rows), len(results)), (1, 2), results)
+                self.assertEqual(sum(r == rows[0]["id"] for r in results), 2 if pair[0] == pair[1] else 1)
+
+    def test_a_choice_that_lands_between_the_check_and_the_append_wins(self) -> None:
+        from factonio import trail
+        from factonio.orchestrator import plan_choice
+
+        with _owner() as fx:
+            fx.policy("ask")
+            fx.defined()
+            real = plan_choice.log_decision_once
+
+            def raced(*args: Any, **kwargs: Any) -> Any:
+                trail.log_decision("plan_decision", workstream=WS, repo_slug="acme-svc", phase="define", actor="cli",
+                                   evidence={"schema": 1, "choice": "hold"})
+                return real(*args, **kwargs)
+            with mock.patch.object(plan_choice, "log_decision_once", side_effect=raced):
+                self.assertIn("changed since it was shown", fx.choose("approve")["error"])
+            self.assertEqual((len(fx.decisions()), fx.status()["state"]), (1, "awaiting"))
+
+    def test_nothing_but_the_owners_cli_decides_or_changes_the_setting(self) -> None:
+        from factonio import trail
+        from factonio.orchestrator import current_plan
+        from factonio.orchestrator.plan_choice import record_plan_choice
+
+        with _owner() as fx:
+            fx.policy("ask")
+            fx.defined()
+            before, store = fx.status(), _store(fx.home)
+            commands = (("review", "acme/svc", WS, "--choice", "approve", "--json"),
+                        ("policy", "acme/svc", "--set", "auto", "--json"))
+            lookups = [mock.patch("factonio.orchestrator.current_plan", side_effect=AssertionError("looked up")),
+                       mock.patch("factonio.repos.plan_policy.get_repo", side_effect=AssertionError("looked up"))]
+            for kind in WORKER_ORIGINS:
+                for argv in commands:
+                    with self.subTest(origin=kind, argv=argv), worker_origin(kind), lookups[0], lookups[1]:
+                        code, out, _ = fx.owner(*argv)
+                        self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+                        self.assertIn("owner-only", json.loads(out)["error"])
+            with worker_origin("workspace"):
+                self.assertEqual(json.loads(fx.run("plan", "policy", "acme/svc", "--json")[1])["plan_approval"], "ask")
+            for argv in commands:
+                code, out, _ = fx.run("plan", *argv)  # a flag without an interactive terminal
+                self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            shown = current_plan("acme/svc", WS)
+            for caller in (dh.Caller("cli", True, (), True), dh.Caller("cli", False, ("CI",), True),
+                           dh.Caller("cli", False, (), False), dh.Caller("dashboard", False, (), True)):
+                with self.subTest(caller=caller), self.assertRaises(core.PlanRefused):
+                    record_plan_choice(shown, "approve", caller=caller, support={"cli": {"owner_input": True}},
+                                       typed=core_dh.intent_digest(core.choice_terms(shown, "approve"))[:8])
+            tools = _tools()
+            forged = {"decision": "plan_decision", "workstream": WS, "why": "chat said yes"}
+            self.assertFalse(json.loads(tools["factonio_log_decision"]["handler"](forged))["ok"])
+            for value in ("auto", None):
+                self.assertFalse(json.loads(tools["factonio_update_repo"]["handler"](
+                    {"repo": "acme/svc", "plan_approval": value, "max_retries": 4}))["ok"])
+            trail.log_decision("note", workstream=WS, repo_slug="acme-svc", phase="define", actor="cli",
+                               evidence={"schema": 1, "choice": "approve", "version": before["version"]})
+            self.assertEqual((fx.status(), _store(fx.home)), (before, store))
+            held = fx.choose("hold")["decision_id"]
+            self.assertFalse(json.loads(tools["factonio_log_decision"]["handler"](
+                {"decision": "note", "workstream": WS, "why": "undo", "supersedes_id": held}))["ok"])
+
+    def test_policy_reports_both_settings_and_keeps_the_choice(self) -> None:
+        from factonio.repos import update_repo
+
+        with _owner() as fx:
+            def policy() -> dict[str, Any]:
+                return dict(json.loads(fx.run("plan", "policy", "acme/svc", "--json")[1]))
+            before = _files(fx.home)
+            self.assertEqual(policy(), {"ok": True, "plan_approval": "auto", "design_approval": "ask"})
+            self.assertEqual(_files(fx.home), before)
+            for typed in ("", "nope", EOFError()):
+                self.assertEqual(fx.owner("policy", "acme/svc", "--set", "ask", typed=typed)[0], 1)
+            self.assertEqual(policy()["plan_approval"], "auto")
+            fx.policy("ask")
+            period = _store(fx.home)["acme-svc"]["plan_approval_period"]
+            fx.policy("ask")
+            update_repo("acme/svc", design_approval="auto", max_retries=5)
+            _register(fx.home)
+            self.assertEqual(policy(), {"ok": True, "plan_approval": "ask", "design_approval": "auto"})
+            self.assertEqual(_store(fx.home)["acme-svc"]["plan_approval_period"], period)
+            self.assertIn("Plan approval: ask\nDesign approval: auto", fx.run("plan", "policy", "acme/svc")[1])
+            self.assertEqual([r["evidence"]["updated_fields"] for r in _trail_rows("update_repo")
+                              if "plan_approval" in r["evidence"]["updated_fields"]], [["plan_approval"]])
+            for argv in (("policy", "acme/none"), ("policy", "acme/svc", WS), ("policy", "acme/svc", "--choice", "hold"),
+                         ("status", "acme/svc"), ("status", "acme/svc", WS, "--choice", "hold"),
+                         ("review", "acme/svc", WS, "--set", "ask")):
+                with self.subTest(argv=argv):
+                    code, out, _ = fx.owner(*argv, "--json")
+                    self.assertEqual((code, set(json.loads(out))), (1, {"ok", "error"}))
+
+    def test_an_invalid_setting_is_never_auto(self) -> None:
+        with _owner() as fx:
+            fx.defined()
+            for fields in ({"plan_approval": None}, {"plan_approval": "Auto!"}, {"plan_approval": ["auto"]},
+                           {"plan_approval": "ask", "plan_approval_period": "x"}):
+                with self.subTest(fields=fields):
+                    _set_repo_field("acme-svc", **fields)
+                    self.assertFalse(json.loads(fx.run("plan", "policy", "acme/svc", "--json")[1])["ok"])
+                    self.assertIn("--set ask", fx.status()["error"])
+                    self._no_build(fx, "setting is invalid")
+                    self.assertEqual(fx.run("start", "acme/svc", "Move it.", "--mode", "quick")[0], 1)
+            fx.policy("ask")
+            self.assertEqual(fx.status()["state"], "awaiting")
+            _set_repo_field("acme-svc", plan_approval_period=None)
+            self.assertIn("--set ask", fx.status()["next_step"], "a hand-written ask waits but has no period")
+            self.assertFalse(fx.choose("approve")["ok"])
+            fx.policy("ask")
+            self.assertTrue(fx.choose("approve")["ok"])
+
+    def test_a_setting_changed_while_the_owner_confirmed_is_not_overwritten(self) -> None:
+        from factonio.repos.plan_policy import read_plan_setting, set_plan_policy
+
+        with _owner() as fx:
+            _, shown = read_plan_setting("acme/svc")
+            typed = core_dh.intent_digest(core.policy_terms("acme/svc", shown.policy, shown.period, "ask"))[:8]
+            fx.policy("ask")
+            store = _store(fx.home)
+            owner, support = dh.Caller("cli", False, (), True), {"cli": {"owner_input": True}}
+            for caller, needle in ((owner, "changed since"), (dh.Caller("cli", True, (), True), "worker")):
+                with self.assertRaisesRegex(core.PlanRefused, needle):
+                    set_plan_policy("acme/svc", "ask", shown=shown, typed=typed, caller=caller, support=support)
+            self.assertEqual(_store(fx.home), store)
+
+    def test_a_failed_read_or_write_is_a_safe_refusal_that_reports_what_was_stored(self) -> None:
+        from factonio.config import config
+
+        with _owner() as fx:
+            fx.defined()
+            data, leak = config.repos_store_file().parent, str(fx.home)
+            change = ("policy", "acme/svc", "--set", "ask", "--json")
+
+            def refused(*argv: str) -> str:
+                code, out, err = fx.owner(*argv)
+                result = json.loads(out)
+                self.assertEqual((code, result["ok"], set(result)), (1, False, {"ok", "error"}))
+                self.assertNotIn(leak, out + err)
+                return str(result["error"])
+
+            def recorded() -> list[str]:
+                return [r["why"] for r in _trail_rows("update_repo") if r["evidence"]["updated_fields"] == ["plan_approval"]]
+
+            def unwritable() -> str:
+                mode = stat.S_IMODE(data.stat().st_mode)
+                data.chmod(0o500)
+                try:
+                    return refused(*change)
+                finally:
+                    data.chmod(mode)
+            before = _store(fx.home)
+            self.assertFalse((data / "plan-approval.lock").exists())
+            self.assertIn("nothing was changed", unwritable())
+            for name in ("plan-approval.lock", "repos.json.lock"):  # the locks open, then the write itself fails
+                (data / name).touch()
+            self.assertIn("could not be written; nothing was changed", unwritable())
+            self.assertEqual((_store(fx.home), recorded()), (before, []))
+            fx.policy("ask")
+            self.assertEqual(len(recorded()), 1)
+
+            broken = ValueError(f"{leak}/repos.json is unreadable")
+            with mock.patch.object(config, "_read_repos_store", side_effect=[*[_store(fx.home)] * 3, broken]):
+                self.assertIn("could not be confirmed as stored",
+                              refused("policy", "acme/svc", "--set", "auto", "--json"))
+            self.assertEqual(_store(fx.home)["acme-svc"]["plan_approval"], "auto", "the write landed before the failure")
+            self.assertEqual(sorted(recorded()), ["Owner turned plan approval to ask", "Owner turned plan approval to auto"])
+            fx.policy("ask")
+
+            choice = ("review", "acme/svc", WS, "--choice", "approve", "--json")
+            for error in (PermissionError(13, "denied", f"{leak}/plan-approval.lock"), broken):
+                with self.subTest(error=error), \
+                        mock.patch("factonio.orchestrator.plan_choice.plan_approval_lock", side_effect=error):
+                    self.assertIn("could not be confirmed as recorded", refused(*choice))
+            self.assertEqual(fx.decisions(), [])
+            self.assertTrue(fx.choose("approve")["ok"])
+
+    def test_a_stored_setting_is_reported_when_the_design_settings_are_invalid(self) -> None:
+        with _owner() as fx:
+            _set_repo_field("acme-svc", design_provider="unsupported")
+            design = "The Repository's Design settings are invalid."
+            change = ("policy", "acme/svc", "--set", "ask", "--json")
+            for error in (f"Plan approval was set to ask. {design}", design):  # the second run finds it already set
+                code, out, err = fx.owner(*change)
+                self.assertEqual((code, json.loads(out)), (1, {"ok": False, "error": error}))
+                self.assertNotIn(str(fx.home), out + err)
+                self.assertEqual(_store(fx.home)["acme-svc"]["plan_approval"], "ask")
+
+    def test_a_tampered_specification_copy_refuses_the_build(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            fx.defined()
+            version = fx.choose("approve")["version"]
+            copy = fx.dir / "plan" / version / "spec.md"
+            copy.parent.mkdir(parents=True)
+            for damage in (lambda: copy.write_text("Other."), lambda: copy.symlink_to(fx.dir / "spec.md")):
+                damage()
+                self.assertIn("could not be stored", fx.build()["error"])
+                copy.unlink()
+            self.assertEqual(_trail_rows("spawn_build"), [])
+            self.assertTrue(fx.build()["ok"])
+
+    def test_state_follows_only_the_newest_owner_choice_on_these_exact_terms(self) -> None:
+        target, producer = core.Target("/b", "acme/svc", WS), core.Producer("t_1", 1, core.DEFINE)
+        docs = (core.Document("spec.md", "a"), core.Document("acceptance.md", None))
+        version, period = core.plan_version(target, producer, docs), "a" * 32
+
+        def row(choice: str = "approve", **other: Any) -> dict[str, Any]:
+            evidence = {"schema": 1, "choice": choice, "version": version, "period": period, **other.pop("evidence", {})}
+            return {"id": "d_1", "decision": "plan_decision", "actor": "cli", "phase": "define", "repo_slug": "acme-svc",
+                    "evidence": evidence, **other}
+        cases: tuple[tuple[str, list[dict[str, Any]], str], ...] = (
+            ("none", [], "awaiting"), ("approve", [row()], "approved"), ("hold", [row("hold")], "held"),
+            ("later hold", [row(), row("hold")], "held"), ("later approve", [row("hold"), row()], "approved"),
+            ("other version", [row(evidence={"version": "f" * 64})], "awaiting"),
+            ("other period", [row(evidence={"period": "b" * 32})], "awaiting"),
+            ("newer choice on another version", [row(), row("hold", evidence={"version": "f" * 64})], "awaiting"),
+            ("unknown choice", [row(), row("maybe")], "awaiting"),
+            ("unknown schema", [row(), row(evidence={"schema": 2})], "awaiting"),
+            ("unreadable evidence", [row(), {**row(), "evidence": None}], "awaiting"),
+            ("agent", [row(actor="orchestrator")], "awaiting"), ("worker", [row(actor="worker")], "awaiting"),
+            ("another phase", [row(phase="build")], "awaiting"), ("another name", [row(decision="note")], "awaiting"),
+            ("another Repository", [row(repo_slug="acme-x")], "awaiting"),
+            ("unrelated later rows", [row(), row("hold", actor="human"), row("hold", decision="note")], "approved"),
+        )
+        for name, rows, state in cases:
+            with self.subTest(name):
+                choices = core.owner_choices(rows, "acme-svc")
+                plan = core.Plan(target, producer, docs, checkpoint=core.Checkpoint("ask", period, choices))
+                self.assertEqual(core.plan_state(plan), state)
+                self.assertEqual(core.build_refusal(plan) is None, state == "approved")
+                auto = core.Plan(target, producer, docs, checkpoint=core.Checkpoint("auto", None, choices))
+                self.assertEqual((core.plan_state(auto), core.build_refusal(auto)), ("auto", None))
+                self.assertEqual(core.choice_verdict(auto, "approve").code, "auto")
+                waiting = core.Plan(target, core.NotReady("Wait."), checkpoint=plan.checkpoint)
+                self.assertEqual((core.plan_state(waiting), core.build_refusal(waiting)), ("not_ready", "Wait."))
+                self.assertEqual(core.choice_verdict(waiting, "approve").code, "not_ready")
+                expected = {"awaiting": ("allowed", "allowed"), "held": ("allowed", "standing"),
+                            "approved": ("standing", "settled")}[state]
+                self.assertEqual(tuple(core.choice_verdict(plan, c).code for c in ("approve", "hold")), expected)
+                for verdict in (core.choice_verdict(p, c) for p in (plan, auto, waiting) for c in ("approve", "hold")):
+                    self.assertEqual(verdict.allowed, verdict.code == "allowed")
+        unknown = core.choice_verdict(plan, "maybe")
+        self.assertEqual((unknown.allowed, unknown.code), (False, "unknown_choice"))
+
+    def test_confirmation_terms_change_with_each_binding(self) -> None:
+        def digest(choice: str = "approve", board: str = "/b", repo: str = "acme/svc", run: int = 1, text: str = "a",
+                   period: str = "p", earlier: int = 0) -> str:
+            earlier_choices = (core.OwnerChoice("d", "hold", "v", "p"),) * earlier
+            plan = core.Plan(core.Target(board, repo, WS), core.Producer("t_1", run, core.DEFINE),
+                             (core.Document("spec.md", text),), checkpoint=core.Checkpoint("ask", period, earlier_choices))
+            return core_dh.intent_digest(core.choice_terms(plan, choice))
+        terms = [digest(), digest("hold"), digest(board="/c"), digest(repo="acme/x"), digest(run=2), digest(text="b"),
+                 digest(period="q"), digest(earlier=1)]
+        self.assertEqual(len(set(terms)), len(terms))
+        policy = [core_dh.intent_digest(core.policy_terms(*args)) for args in (
+            ("acme/svc", "auto", None, "ask"), ("acme/x", "auto", None, "ask"), ("acme/svc", "invalid", None, "ask"),
+            ("acme/svc", "ask", "p", "auto"), ("acme/svc", "ask", "q", "auto"))]
+        self.assertEqual(len(set(policy)), len(policy))
+        with self.assertRaises(ValueError):
+            core.policy_terms("acme/svc", "auto", None, "off")
 
 
 if __name__ == "__main__":

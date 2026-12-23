@@ -803,9 +803,15 @@ def read_workstream_rows(workstream: str, decisions: tuple[str, ...]) -> list[di
     sidecar is left behind; a missing or unreadable store raises ``sqlite3.Error`` or ``OSError``."""
     with guarded_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as conn:
         assert conn is not None  # `query_trail_ro` raises instead
-        sql = (f"SELECT * FROM decisions WHERE {workstream_column(conn, 'decisions')} = ? "
-               f"AND decision IN ({', '.join('?' for _ in decisions)}) ORDER BY rowid")
-        return [row_to_dict(row) for row in conn.execute(sql, (workstream, *decisions)).fetchall()]
+        return workstream_rows_on_conn(conn, workstream, decisions)
+
+
+def workstream_rows_on_conn(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, ...]
+                            ) -> list[dict[str, Any]]:
+    """`read_workstream_rows` on the caller's ``conn``, e.g. inside its append transaction."""
+    sql = (f"SELECT * FROM decisions WHERE {workstream_column(conn, 'decisions')} = ? "
+           f"AND decision IN ({', '.join('?' for _ in decisions)}) ORDER BY rowid")
+    return [row_to_dict(row) for row in conn.execute(sql, (workstream, *decisions)).fetchall()]
 
 
 def _superseded_by_map(conn: sqlite3.Connection, ids: Iterable[str]) -> dict[str, list[str]]:

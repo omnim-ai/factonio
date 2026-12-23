@@ -18,20 +18,22 @@ from typing import Any, Mapping, Optional, Union
 
 from ..arena.arena import MANIFEST_NAME, canonical_changed
 from ..arena.arena.manifests import load_manifest, runs_root
-from ..config.config import get_root_hermes_home_path
+from ..config.config import PLAN_APPROVAL_INVALID, get_root_hermes_home_path, stored_plan_approval
 from ..foundation.confined_fs import read_confined
 from ..foundation.store_kanban import (
     guarded_ro, open_kanban_ro, query_workstream_cards, read_snapshot, resolve_kanban_db_path,
 )
 from ..foundation.validators import safe_workstream_dirname, validate_workstream_slug
 from ..foundation.vocabulary import (
-    ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS, StateUnknown, contains_holdout_reference,
+    ORIGIN_DECISIONS, PLAN_DECISION, WORKSTREAM_PAUSE_DECISIONS, StateUnknown, contains_holdout_reference,
 )
+from ..repos.plan_policy import registered_repository
 from ..trail import read_workstream_rows
 from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
 from ..verification.plan_review import (
-    ACCEPTANCE_NAME, DEFINE, ORIGIN_KINDS, SPEC_NAME, SYNTHESIS, DefineFacts, Document, NotReady, Plan, PlanRefused,
-    Producer, Target, authorship_failure, current_producer, define_kind, proven_producers,
+    ACCEPTANCE_NAME, DEFINE, ORIGIN_KINDS, SPEC_NAME, SYNTHESIS, Checkpoint, DefineFacts, Document, NotReady, Plan,
+    PlanRefused, Producer, Target, authorship_failure, current_producer, define_kind, owner_choices, policy_command,
+    proven_producers,
 )
 from .common import facade
 from .define_guardrails import (
@@ -43,20 +45,11 @@ from .run_documents import DOCUMENT_MAX_BYTES, document_text
 _JUDGE_SPEC_RE = re.compile(r"^- Canonical spec output path: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 
 
-def _registered(repo_spec: str) -> dict[str, Any]:
-    try:
-        repo = facade().get_repo(repo_spec)
-    except Exception:  # any unreadable registry or settings file; its own text can name host paths
-        raise PlanRefused("The Repository registry could not be read.") from None
-    if not isinstance(repo, dict) or not all(isinstance(repo.get(k), str) and repo[k] for k in ("slug", "repo")):
-        raise PlanRefused("That Repository is not registered with Factonio.")
-    return repo
-
-
 @dataclass(frozen=True)
 class _Facts:
     board: str
     rows: list[dict[str, Any]]
+    choices: list[dict[str, Any]]
     cards: list[dict[str, Any]]
     runs: dict[str, list[dict[str, Any]]]
 
@@ -73,8 +66,10 @@ def _recorded_board(rows: list[dict[str, Any]]) -> Path:
 
 def _read_stores(workstream: str) -> _Facts:
     """The Workstream's origin rows, and its Cards on the board its Trail records."""
-    names = dict.fromkeys((*ORIGIN_KINDS, *ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS))
-    rows = read_workstream_rows(workstream, tuple(names))
+    names = dict.fromkeys((*ORIGIN_KINDS, *ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS, PLAN_DECISION))
+    found = read_workstream_rows(workstream, tuple(names))
+    rows = [row for row in found if row["decision"] != PLAN_DECISION]
+    choices = [row for row in found if row["decision"] == PLAN_DECISION]
     path = _recorded_board(rows)
     with guarded_ro(path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn, \
             read_snapshot(conn):
@@ -83,7 +78,7 @@ def _read_stores(workstream: str) -> _Facts:
         status, cards, runs = query_workstream_cards(path, workstream=workstream, conn=conn)
         if status != "ok":
             raise sqlite3.OperationalError("the board is unreadable")
-    return _Facts(os.path.realpath(path), rows, cards, runs)
+    return _Facts(os.path.realpath(path), rows, choices, cards, runs)
 
 
 def _card_repository(card: Mapping[str, Any]) -> Optional[str]:
@@ -184,6 +179,14 @@ def _documents(producer: Producer, arena_id: Optional[str], runs: list[dict[str,
                     "driving session for a corrected Define result.")
 
 
+def _checkpoint(repo: Mapping[str, Any], choices: list[dict[str, Any]]) -> Checkpoint:
+    setting = stored_plan_approval(repo)
+    if setting.policy == PLAN_APPROVAL_INVALID:
+        raise PlanRefused("The Repository's stored plan approval setting is invalid, so Build waits. The owner sets it "
+                          f"with `{policy_command(str(repo['repo']))} --set ask` or `--set auto`.")
+    return Checkpoint(setting.policy, setting.period, owner_choices(choices, str(repo["slug"])))
+
+
 def _observe(repo: Mapping[str, Any], workstream: str) -> Plan:
     facts = _read_stores(workstream)
     if not _belongs(facts, repo):
@@ -194,21 +197,22 @@ def _observe(repo: Mapping[str, Any], workstream: str) -> Plan:
                if (card := define_card_from_row(row)) is not None}
     cards = {card_id: _define_facts(row, card, facts.runs.get(card_id, [])) for card_id, (row, card) in defines.items()}
     producer = current_producer(list(cards.values()), proven_producers(facts.rows, str(repo["slug"])))
+    checkpoint = _checkpoint(repo, facts.choices)
     if isinstance(producer, NotReady):
-        return Plan(target, producer)
+        return Plan(target, producer, checkpoint=checkpoint)
     if not _delivers_here(*defines[producer.card_id], producer.kind, repo, run_dir):
         return Plan(target, NotReady(f"Define Card {producer.card_id} does not name this Repository and this "
                                      "Workstream's documents, so its result cannot be verified. Ask the Workstream's "
-                                     "driving session for a new Define result."))
+                                     "driving session for a new Define result."), checkpoint=checkpoint)
     documents = _documents(producer, cards[producer.card_id].arena_id, facts.runs[producer.card_id], run_dir)
     if isinstance(documents, NotReady):
-        return Plan(target, documents)
-    return Plan(target, producer, documents, _places(repo))
+        return Plan(target, documents, checkpoint=checkpoint)
+    return Plan(target, producer, documents, _places(repo), checkpoint)
 
 
 def current_plan(repo_spec: str, workstream: str) -> Plan:
     """The Workstream's current plan; `PlanRefused` for an unknown target or a store that cannot be read."""
-    repo = _registered(repo_spec)
+    repo = registered_repository(repo_spec, facade().get_repo)
     try:
         validate_workstream_slug(workstream)
     except ValueError:

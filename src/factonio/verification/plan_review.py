@@ -5,6 +5,10 @@ Only the newest canonical Define producer counts: an ordinary Define Card, a Def
 judge. Arena candidates and investigations never do. An unfinished, unproven or ambiguous newest producer makes the plan
 ``not_ready``; an older result never stands in for it. ``plan_version`` binds the board, Repository, Workstream, producing
 Card and run and the SHA-256 (or explicit absence) of each document, so any other bytes or run is another version.
+
+The checkpoint: under plan approval ``ask`` a Build needs the owner's newest ``plan_decision`` on the Workstream to be
+``approve`` for exactly the current version and the current enabling period. Any newer owner choice, version or period
+makes the plan wait again; ``auto`` never waits. The setting and the rows are facts the caller read.
 """
 
 from __future__ import annotations
@@ -16,10 +20,16 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
-from ..foundation.vocabulary import INVISIBLE_CODE_POINTS
+from ..foundation.vocabulary import INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, PLAN_DECISION
+from .decision_host import ALLOWED, Terms, Verdict, terms_digest
 from .panel_parts.stamps import ARENA_TAG_RE
 
-NOT_READY, READY = "not_ready", "ready"
+NOT_READY = "not_ready"
+AWAITING, HELD, APPROVED, AUTO = "awaiting", "held", "approved", "auto"
+ASK = "ask"
+APPROVE, HOLD = "approve", "hold"
+CHOICE_STATES: Mapping[str, str] = {APPROVE: APPROVED, HOLD: HELD}
+DECISION_SCHEMA = 1
 SPEC_NAME, ACCEPTANCE_NAME = "spec.md", "acceptance.md"
 DEFINE, SYNTHESIS, CANDIDATE, INVESTIGATION = "define", "synthesis", "candidate", "investigation"
 # Trail rows that name the Card they spawned as a canonical Define producer, by producer kind.
@@ -79,6 +89,25 @@ class Document:
 
 
 @dataclass(frozen=True)
+class OwnerChoice:
+    """One owner ``plan_decision`` row; fields it does not hold as text read as ``""`` and match nothing."""
+
+    row_id: str
+    choice: str
+    version: str
+    period: str
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """The plan approval setting and every owner choice on the Workstream, oldest first."""
+
+    policy: str = AUTO
+    period: Optional[str] = None
+    choices: tuple[OwnerChoice, ...] = ()
+
+
+@dataclass(frozen=True)
 class Plan:
     """One Workstream's current plan: ``result`` is its producer, or why none can be reviewed. ``places`` maps the host
     directories a display shortens to their labels."""
@@ -87,6 +116,11 @@ class Plan:
     result: Union[Producer, NotReady]
     documents: tuple[Document, ...] = ()
     places: Mapping[str, str] = field(default_factory=dict)
+    checkpoint: Checkpoint = Checkpoint()
+
+    @property
+    def version(self) -> Optional[str]:
+        return None if isinstance(self.result, NotReady) else plan_version(self.target, self.result, self.documents)
 
 
 def define_kind(header: str, mode: str) -> tuple[str, Optional[str]]:
@@ -169,12 +203,127 @@ def plan_version(target: Target, producer: Producer, documents: Sequence[Documen
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def plan_status(plan: Plan, review_command: str) -> dict[str, Any]:
-    """``{state, version, next_step}``: no document text."""
+def owner_choices(rows: Iterable[Mapping[str, Any]], repo_slug: str) -> tuple[OwnerChoice, ...]:
+    """The choices the owner's CLI recorded for ``repo_slug``, in the append order of ``rows``. An owner
+    row with unreadable evidence still counts as the newest choice, so nothing older revives behind it."""
+    found = []
+    for row in rows:
+        if (row.get("decision"), row.get("actor"), row.get("phase"), row.get("repo_slug")) != \
+                (PLAN_DECISION, "cli", "define", repo_slug):
+            continue
+        raw = row.get("evidence")
+        evidence = raw if isinstance(raw, Mapping) and raw.get("schema") == DECISION_SCHEMA else {}
+        choice, version, period = (str(evidence.get(key) or "") for key in ("choice", "version", "period"))
+        found.append(OwnerChoice(str(row["id"]), choice, version, period))
+    return tuple(found)
+
+
+def standing_choice(plan: Plan) -> Optional[OwnerChoice]:
+    """The newest owner choice, when it is about exactly this version in this enabling period."""
+    checkpoint = plan.checkpoint
+    newest = checkpoint.choices[-1] if checkpoint.choices else None
+    current = newest is not None and checkpoint.period is not None and \
+        (newest.version, newest.period) == (plan.version, checkpoint.period)
+    return newest if current else None
+
+
+def plan_state(plan: Plan) -> str:
     if isinstance(plan.result, NotReady):
-        return {"state": NOT_READY, "version": None, "next_step": plan.result.next_step}
-    return {"state": READY, "version": plan_version(plan.target, plan.result, plan.documents),
-            "next_step": f"The owner can read this exact plan in a terminal with `{review_command}`."}
+        return NOT_READY
+    if plan.checkpoint.policy == AUTO:
+        return AUTO
+    standing = standing_choice(plan)
+    return AWAITING if standing is None else CHOICE_STATES.get(standing.choice, AWAITING)
+
+
+def _next_step(plan: Plan, state: str) -> str:
+    review = review_command(plan.target.repository, plan.target.workstream)
+    if isinstance(plan.result, NotReady):
+        return plan.result.next_step
+    if state == AUTO:
+        return f"Build does not wait for the owner. The owner can read this exact plan in a terminal with `{review}`."
+    if state == APPROVED:
+        return ("The owner approved this exact plan. Continue the session that drives this Workstream; it can request "
+                "a Build now. Every other gate still applies.")
+    if plan.checkpoint.period is None:
+        return (f"Build waits for the owner's approval, but the setting was not turned on by the owner's command. The "
+                f"owner runs `{policy_command(plan.target.repository)} --set ask`, then `{review}`.")
+    waits = "The owner holds this plan, so Build waits." if state == HELD else "Build waits for the owner's approval."
+    return (f"{waits} The owner reads this exact plan in a terminal with `{review}` and decides with "
+            f"`{review} --choice approve` or `--choice hold`.")
+
+
+def plan_status(plan: Plan) -> dict[str, Any]:
+    """``{state, version, next_step}``: no document text."""
+    state = plan_state(plan)
+    return {"state": state, "version": plan.version, "next_step": _next_step(plan, state)}
+
+
+def review_command(repository: str, workstream: str) -> str:
+    return f"hermes factonio plan review {repository} {workstream}"
+
+
+def policy_command(repository: str) -> str:
+    return f"hermes factonio plan policy {repository}"
+
+
+def build_refusal(plan: Plan) -> Optional[str]:
+    """Why no Build of ``plan`` may be created now, or ``None``."""
+    state = plan_state(plan)
+    return None if state in (AUTO, APPROVED) else _next_step(plan, state)
+
+
+def choice_verdict(plan: Plan, choice: str) -> Verdict:
+    """Whether the owner may record ``choice`` on ``plan`` now. An approval settles its version; a hold does not."""
+    state = plan_state(plan)
+    if state == NOT_READY:
+        return Verdict(False, "not_ready", f"This plan is not ready for review. {_next_step(plan, state)}")
+    if state == AUTO:
+        return Verdict(False, "auto", "Plan approval is off for this Repository, so there is nothing to decide. The "
+                                      f"owner turns it on with `{policy_command(plan.target.repository)} --set ask`.")
+    if plan.checkpoint.period is None:
+        return Verdict(False, "no_period", _next_step(plan, state))
+    if choice not in CHOICE_STATES:
+        return Verdict(False, "unknown_choice", "Unknown choice.")
+    if state == CHOICE_STATES[choice]:
+        return Verdict(False, "standing", f"This exact plan is already {state}; nothing new was recorded.")
+    if state == APPROVED:
+        return Verdict(False, "settled", "The owner already approved this exact plan, which settles it. A new Define "
+                                         "result needs a fresh choice.")
+    return ALLOWED
+
+
+CHOICE_EFFECTS: Mapping[str, str] = {
+    APPROVE: ("Every eligible Unit of this exact plan may be built while plan approval stays on. This approves no "
+              "Design, waives no other gate, and starts, publishes and lands nothing."),
+    HOLD: "This plan keeps waiting and no new Build of it is created. You can review it and choose again later.",
+}
+
+
+def choice_terms(plan: Plan, choice: str) -> Terms:
+    """What one owner choice is bound to: the action and its effect, the target, the exact version and documents, the
+    enabling period and how many choices came before it."""
+    target, checkpoint = plan.target, plan.checkpoint
+    digest = terms_digest({"action": PLAN_DECISION, "effect": CHOICE_EFFECTS[choice], "board": target.board,
+                           "repository": target.repository, "workstream": target.workstream, "version": plan.version,
+                           "period": checkpoint.period, "documents": {d.name: d.sha256 for d in plan.documents}})
+    return Terms(f"plan:{target.repository}:{target.workstream}", len(checkpoint.choices), digest, choice, {}, "cli")
+
+
+POLICY_EFFECTS: Mapping[str, str] = {
+    ASK: ("Every new Build waits until the owner approves its exact plan; quick and skip-Define starts are refused. "
+          "Approvals given before now do not count. Work already created keeps running."),
+    AUTO: "Builds no longer wait for a plan approval. No plan is approved by this, and no other gate changes.",
+}
+
+
+def policy_terms(repository: str, old: str, period: Optional[str], new: str) -> Terms:
+    """What one owner change of the plan approval setting is bound to: the Repository, old and new values."""
+    if new not in PLAN_APPROVAL_POLICIES:
+        raise ValueError(f"plan_approval must be one of {', '.join(PLAN_APPROVAL_POLICIES)}")
+    digest = terms_digest({"action": "plan_policy", "effect": POLICY_EFFECTS[new], "repository": repository,
+                           "old": old, "period": period, "new": new})
+    return Terms(f"plan_policy:{repository}", 0, digest, new, {"old": old}, "cli")
 
 
 # --- inert display ---------------------------------------------------------------------------------------------------
@@ -206,18 +355,20 @@ def inert_lines(text: str, places: Mapping[str, str]) -> tuple[list[str], int]:
 _KIND_LABEL = {DEFINE: "Define Card", SYNTHESIS: "Define Arena synthesis Card"}
 
 
-def render_review(plan: Plan) -> str:
+def render_review(plan: Plan, choice: Optional[str] = None) -> str:
     """The whole review of a ready ``plan`` as inert text: identity first, then every line of every document behind ``| ``, so document
     text can never pass for the review's own lines."""
     target, producer, documents = plan.target, plan.result, plan.documents
     assert isinstance(producer, Producer)
     shown = {d.name: inert_lines(d.text, plan.places) for d in documents if d.text is not None}
     head = [
-        "Plan review: preview only. Nothing is recorded, approved or started.",
+        "Plan review: preview only. Nothing is recorded, approved or started." if choice is None else
+        f"Plan review: read this exact plan before you confirm '{choice}'. Nothing is recorded until you do.",
         f"Repository: {target.repository}",
         f"Workstream: {target.workstream}",
         f"Produced by: {_KIND_LABEL[producer.kind]} {producer.card_id}, run {producer.run_id}",
-        f"Version: {plan_version(target, producer, documents)}",
+        f"Version: {plan.version}",
+        f"State: {plan_state(plan)}",
     ]
     for d in documents:
         head.append(f"{d.name}: not delivered by this Define result" if d.text is None else
