@@ -419,7 +419,7 @@ def spawn_arena(
     }
 
 
-def _canonical_changed(path: Path, manifest: dict[str, Any]) -> bool:
+def canonical_changed(path: Path, manifest: dict[str, Any]) -> bool:
     """True when the canonical artifact was written after the arena was spawned."""
     raw = manifest.get("canonical_baseline")
     baseline: dict[str, Any] = raw if isinstance(raw, dict) else {}
@@ -436,6 +436,9 @@ def _canonical_changed(path: Path, manifest: dict[str, Any]) -> bool:
     if baseline.get("sha256") and digest != baseline["sha256"]:
         return True
     return mtime_ns > max(int(baseline.get("mtime_ns") or 0), created_ns(manifest))
+
+
+_canonical_changed = canonical_changed  # legacy private name
 
 
 def _evaluate_manifest_state(
@@ -473,7 +476,7 @@ def _evaluate_manifest_state(
     canonical_path = canonical_artifact_path(arena_workstream, target)
     canonical_info = file_info(canonical_path)
     canonical_exists = bool(canonical_info["exists"] and canonical_info["size_bytes"] > 0)
-    canonical_fresh = canonical_exists and _canonical_changed(canonical_path, manifest)
+    canonical_fresh = canonical_exists and canonical_changed(canonical_path, manifest)
     canonical_where = f" {canonical_info['path']}" if include_paths else ""
 
     ready = bool(candidates) and all(c["artifact_ready"] for c in candidates)

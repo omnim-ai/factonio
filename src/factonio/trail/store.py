@@ -33,6 +33,7 @@ from ..config.config import (
     PLUGIN_ID,
     StoreProblem,
     get_root_hermes_home_path,
+    guarded_ro,
     open_kanban_ro,
     resolve_kanban_db_path,
     sqlite_problem,
@@ -795,6 +796,16 @@ def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         else:
             out[key] = row[key]
     return out
+
+
+def read_workstream_rows(workstream: str, decisions: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Every row of ``workstream`` named in ``decisions`` in append order (never windowed), read `guarded_ro`, so no
+    sidecar is left behind; a missing or unreadable store raises ``sqlite3.Error`` or ``OSError``."""
+    with guarded_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as conn:
+        assert conn is not None  # `query_trail_ro` raises instead
+        sql = (f"SELECT * FROM decisions WHERE {workstream_column(conn, 'decisions')} = ? "
+               f"AND decision IN ({', '.join('?' for _ in decisions)}) ORDER BY rowid")
+        return [row_to_dict(row) for row in conn.execute(sql, (workstream, *decisions)).fetchall()]
 
 
 def _superseded_by_map(conn: sqlite3.Connection, ids: Iterable[str]) -> dict[str, list[str]]:
