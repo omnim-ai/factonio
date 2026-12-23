@@ -409,12 +409,19 @@ def _get_task(task_id: str):
     return task
 
 
+def _no_plugin_scan() -> contextlib.AbstractContextManager:
+    """Completing a Card fires a lifecycle hook, and the first hook in a fresh home makes Hermes scan and load every
+    bundled plugin (most of a small test's time). A home with no `config.yaml` enables no plugin, so skip the scan."""
+    enabled = (Path(os.environ["HERMES_HOME"]) / "config.yaml").exists()
+    return contextlib.nullcontext() if enabled else mock.patch.dict(os.environ, {"HERMES_SAFE_MODE": "1"})
+
+
 def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
     metadata = dict(meta) if verdict is None else {"verdict": verdict, **meta}
-    with connect_closing() as conn:
+    with _no_plugin_scan(), connect_closing() as conn:
         assert kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata), task_id
 
 
