@@ -1626,10 +1626,9 @@ class TestSpawnGate(unittest.TestCase):
             ok = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
                                          pr_gate_fn=_GateStub(_green(head)))
             self.assertTrue(ok["ok"], ok)
-            self.assertEqual(len(ok["spawned_cards"]), 4)
-            for lane in ok["panel"]["lanes"]:
-                for key in ("verify_code_task_id", "verify_behavior_task_id"):
-                    self.assertIn("## Mechanical Verification Receipt", _get_task(lane[key]).body)
+            self.assertEqual(len(ok["spawned_cards"]), 3)
+            for card_id in ok["spawned_cards"]:
+                self.assertIn("## Mechanical Verification Receipt", _get_task(card_id).body)
 
     def test_mechanical_checks_failure_blocks_with_actionable_public_errors(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -2132,10 +2131,10 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
                                           pr_gate_fn=_GateStub(_green(head)), unit="web")
             self.assertTrue(res["ok"], res)
-            self.assertEqual((res["unit"], res["mechanical_verify"]["unit"], len(res["spawned_cards"])), ("web", "web", 4))
-            for lane in res["panel"]["lanes"]:
-                bb = _get_task(lane["verify_behavior_task_id"]).body
-                self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{holdout_dir_path(WORKSTREAM) / 'web'}`")
+            self.assertEqual((res["unit"], res["mechanical_verify"]["unit"], len(res["spawned_cards"])), ("web", "web", 3))
+            bb = _get_task(res["verify_behavior_task_id"]).body
+            self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{holdout_dir_path(WORKSTREAM) / 'web'}`")
+            for lane in res["panel"]["lanes"][:-1]:
                 diff = _get_task(lane["verify_code_task_id"]).body
                 self.assertNotIn("Hidden Holdout directory", diff)
                 self.assertNotIn(str(holdout_dir_path(WORKSTREAM)), diff)

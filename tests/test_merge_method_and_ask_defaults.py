@@ -503,6 +503,12 @@ class TestMergePrHardening(unittest.TestCase):
         self._refused(res, gh, "Verification panel vp_abc123 consensus is inconclusive")
         _spawn_row(panel_id="vp_abc123", panel_lanes=lanes)
         self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
+        # The same pairs with one Behavior id lost never read as two Code Checks and one Behavior Check.
+        torn = [lanes[0], {k: v for k, v in lanes[1].items() if k != "verify_behavior_task_id"}]
+        for rows in (torn, [lanes[0], {**lanes[1], "verify_behavior_task_id": None}]):
+            _spawn_row(panel_id="vp_abc123", panel_lanes=rows)
+            res, gh = self._merge(workstream="t-m")
+            self._refused(res, gh, "Verification panel vp_abc123 consensus is inconclusive")
         _spawn_row(panel_id="vp_def456", panel_lanes=[])
         res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "no recorded lane roster")
@@ -882,6 +888,35 @@ class TestMergePrHardening(unittest.TestCase):
         self._refused(*self._merge(workstream="t-other"), f"Verify card {behavior} is done with verdict reject")
         _spawn_row(panel_id="vp_rej001", panel_lanes=self._panel("vp_rej001", {"openai": "reject", "google": "pass"}))
         self._refused(*self._merge(workstream="t-other"), "Verification panel vp_rej001 consensus is")
+
+    def test_one_behavior_check_panel_gates_the_change_as_a_whole(self):
+        from factonio.repos.publish_merge import verify_state_outcome
+        from tests._repo_fixtures import _complete
+
+        for n, (verdict, want) in enumerate((("pass", None), ("reject", "reject"), ("inconclusive", "inconclusive"))):
+            panel_id = f"vp_one00{n}"
+
+            def card(role: str, vendor: str, panel_id: str = panel_id) -> str:
+                return _verify_card(role, panel=f"- Verification panel: `{panel_id}` (rigor=`high`, vendor=`{vendor}`, "
+                                                "model=`m`)\n")
+
+            codes, behavior = [card("code", v) for v in ("openai", "google")], card("behavior", "unknown")
+            rows = [{"verify_code_task_id": c, "verify_behavior_task_id": None} for c in codes]
+            rows.append({"verify_code_task_id": None, "verify_behavior_task_id": behavior})
+            _spawn_row(panel_id=panel_id, panel_lanes=rows, expected_lane_ids=[*codes, behavior])
+            for code in codes:
+                _complete(code, "pass")
+            with self.subTest(verdict=verdict):
+                self._refused(*self._merge(workstream="t-m"), "Verification is pending: card(s)")
+                self.assertFalse(verify_state_outcome(REPO, 21, head_sha=SHA).countersignable)
+                _complete(behavior, verdict)
+                out = verify_state_outcome(REPO, 21, head_sha=SHA)
+                # A failing Behavior Check is excepted as this panel only, never as a Card of its own.
+                self.assertEqual((out.panel_consensus if want else out.refusal, out.failing_card_ids), (want, []))
+                self.assertEqual(out.countersignable, want is not None)
+                _spawn_row(panel_id=panel_id, panel_lanes=rows, expected_lane_ids=[*codes, behavior, "t_lost"])
+                out = verify_state_outcome(REPO, 21, head_sha=SHA)
+                self.assertEqual((out.refusal is None, out.countersignable), (False, False))
 
     def test_panel_cards_without_an_active_roster_fail_closed(self):
         from factonio import trail

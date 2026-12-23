@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from . import git_ops, pr_gate, repo_fields, worktrees
     from .close_archive import archive_workstream, close_pr
     from .base_refresh import kick_base_refresh
+    from .integration_fork import integration_view, resolve_integration_fork
     from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
     from .git_ops import (
         assess_trunk_drift,
@@ -84,6 +85,8 @@ if TYPE_CHECKING:
     )
     from .registry import (
         SPECIALIST_POLICY_OWNER_ONLY_ERROR,
+        OwnerOnlyFieldError,
+        RegistryUnavailableError,
         RepoNotFoundError,
         SpecialistPolicyConflictError,
         SpecialistPolicyOwnerOnlyError,
@@ -96,6 +99,7 @@ if TYPE_CHECKING:
     from .repo_fields import (
         AGENT_EDITABLE_REPO_FIELDS,
         EDITABLE_REPO_FIELDS,
+        INTEGRATION_FIELDS,
         OWNER_ONLY_REPO_FIELDS,
         owner_only_fields_error,
     )
@@ -137,6 +141,7 @@ else:
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
         ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
         "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",
+        ".integration_fork": "integration_view resolve_integration_fork",
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
         ".publish_change": "publish_pr",
@@ -144,10 +149,11 @@ else:
         ".countersign": "COUNTERSIGN_OWNER_ONLY_ERROR CountersignConflictError CountersignForgeError "
         "CountersignOwnerOnlyError CountersignUnavailableError countersign_change countersign_specialists "
         "revoke_countersign",
-        ".registry": "SPECIALIST_POLICY_OWNER_ONLY_ERROR RepoNotFoundError SpecialistPolicyConflictError "
+        ".registry": "SPECIALIST_POLICY_OWNER_ONLY_ERROR OwnerOnlyFieldError RegistryUnavailableError "
+        "RepoNotFoundError SpecialistPolicyConflictError "
         "SpecialistPolicyOwnerOnlyError SpecialistPolicyUnavailableError add_repo remove_repo update_repo "
         "write_specialist_policy",
-        ".repo_fields": "AGENT_EDITABLE_REPO_FIELDS EDITABLE_REPO_FIELDS OWNER_ONLY_REPO_FIELDS "
+        ".repo_fields": "AGENT_EDITABLE_REPO_FIELDS EDITABLE_REPO_FIELDS INTEGRATION_FIELDS OWNER_ONLY_REPO_FIELDS "
         "owner_only_fields_error _CLEARABLE_REPO_FIELDS=CLEARABLE_REPO_FIELDS "
         "_validate_publish_policy=validate_publish_policy",
         ".repo_github": "inspect_github_repo",
@@ -169,8 +175,13 @@ __all__ = [
     "revoke_countersign",
     "AGENT_EDITABLE_REPO_FIELDS",
     "EDITABLE_REPO_FIELDS",
+    "INTEGRATION_FIELDS",
     "OWNER_ONLY_REPO_FIELDS",
+    "integration_view",
+    "resolve_integration_fork",
     "WORKTREE_BUCKETS",
+    "OwnerOnlyFieldError",
+    "RegistryUnavailableError",
     "RepoNotFoundError",
     "SPECIALIST_POLICY_OWNER_ONLY_ERROR",
     "SpecialistPolicyConflictError",

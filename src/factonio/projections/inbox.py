@@ -18,7 +18,7 @@ import json
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
-from ..metrics.workstream_summary import dissent_lead, verdict_tone
+from ..metrics.workstream_summary.core import dissent_lead, verdict_tone
 from . import actions, interventions, retry_limit, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
@@ -146,7 +146,7 @@ def rejection_reason(unit: Mapping[str, Any]) -> str:
     for lane in map(_mapping, lanes if isinstance(lanes, list) else ()):
         bucket = _DISSENT_BUCKETS.get(str(verdict_tone(lane.get("verdict"))))
         if bucket is not None:
-            buckets[bucket].append({"panel_vendor": lane.get("vendor")})
+            buckets[bucket].append({"panel_vendor": lane.get("vendor"), "phase": lane.get("phase")})
     lead = dissent_lead(buckets) if panel.get("consensus") in ("reject", "inconclusive") else None
     line = f"{head}: {lead}" if lead else head
     return line if len(line) <= REASON_MAX and served_text(line, REASON_MAX) == line else head

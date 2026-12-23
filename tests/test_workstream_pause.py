@@ -392,10 +392,13 @@ class TestPauseCore(unittest.TestCase):
             self.assertEqual(any("Mechanical Verification failed" in s for s in plan["next_steps"]), not started)
 
     def test_a_round_counts_only_with_every_required_card(self):
-        from factonio.verification.pause import round_card_ids
+        from factonio.verification.pause import round_card_ids, round_ids_of
 
         lanes = [{"verify_code_task_id": "c1", "verify_behavior_task_id": "b1"},
                  {"verify_code_task_id": "c2", "verify_behavior_task_id": "b2"}]
+        single = [{"verify_code_task_id": "c1", "verify_behavior_task_id": None},
+                  {"verify_code_task_id": "c2", "verify_behavior_task_id": None},
+                  {"verify_code_task_id": None, "verify_behavior_task_id": "b1"}]  # one Behavior Check per round
         for evidence, ids in (
                 ({"verify_code_task_id": "c", "verify_behavior_task_id": "b"}, ["c", "b"]),
                 ({"verify_code_task_id": "c", "verify_behavior_task_id": None, "blackbox_mode": "mechanical_only"},
@@ -405,9 +408,16 @@ class TestPauseCore(unittest.TestCase):
                 ({"verify_code_task_id": "c1", "verify_behavior_task_id": "b1", "panel_lanes": lanes},
                  ["c1", "b1", "c2", "b2"]),
                 ({"panel_lanes": [lanes[0], {"verify_code_task_id": "c2"}]}, None),
+                ({"panel_lanes": single, "expected_lane_ids": ["c1", "c2", "b1"]}, ["c1", "c2", "b1"]),
+                ({"panel_lanes": single[:2], "rigor": "high"}, None), ({"panel_lanes": single[1:]}, None),
+                ({"panel_lanes": [lanes[0], single[1]]}, None),
+                ({"panel_lanes": single, "expected_lane_ids": ["c1", "c2", "b1", "b2"]}, None),
                 ({"panel_lanes": [lanes[0], "junk"]}, None)):
             with self.subTest(evidence=evidence):
                 self.assertEqual(round_card_ids(evidence), ids)
+        for spawned, ids in ((["c1", "c2", "b1"], ["c1", "c2", "b1"]), (["c1", "c2"], None), (None, None)):
+            with self.subTest(spawned=spawned):  # a new round's own result, confirmed by the Cards it reports
+                self.assertEqual(round_ids_of({"panel": {"lanes": single}, "spawned_cards": spawned}), ids)
         pair = {"verify_code_task_id": "c", "verify_behavior_task_id": "b"}
         required, advisory = {"role": "required", "card_id": "s1"}, {"role": "advisory", "card_id": None}
         for roster, ids in (({"reviewers": [required, advisory]}, ["c", "b", "s1"]),

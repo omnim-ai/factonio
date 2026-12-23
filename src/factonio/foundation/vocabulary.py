@@ -26,7 +26,7 @@ DESIGN_PROVIDERS: tuple[str, ...] = ("hermes", "claude-design", "off")
 LEGACY_DESIGN_PROVIDERS: tuple[str, ...] = ("auto",)
 DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
-PLAN_CHOICES: tuple[str, ...] = ("approve", "hold")
+PLAN_CHOICES: tuple[str, ...] = ("approve", "hold", "request-changes")
 # The owner's choice on one exact reviewed plan (`verification.plan_review`): written only by `hermes factonio plan`.
 PLAN_DECISION = "plan_decision"
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")

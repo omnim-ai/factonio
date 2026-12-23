@@ -19,6 +19,7 @@ from ...foundation.vocabulary import (
     contains_holdout_reference,
     normalize_card_phase,
 )
+from ...verification.panel_parts.stamps import BEHAVIOR_ROLE, CODE_ROLE, panel_shortfall
 
 
 Card = Mapping[str, Any]
@@ -367,34 +368,26 @@ def _lane_bucket(verdict: Any) -> Optional[str]:
     return "reject" if v in REJECT_VERDICTS else "pass" if v == "pass" else "inconclusive"
 
 
-def _known_vendor(value: Any) -> Optional[str]:
-    v = str(value or "").strip().lower()
-    return v if v and v not in ("unknown", "none") else None
-
-
-def _bucket_lanes(lanes: Sequence[Card]) -> tuple[dict[str, list[Card]], list[str], bool]:
+def _bucket_lanes(lanes: Sequence[Card]) -> tuple[dict[str, list[Card]], bool]:
     buckets: dict[str, list[Card]] = {"pass": [], "reject": [], "inconclusive": [], "pending": []}
-    vendors: list[str] = []
     incomplete = False
     for lane in lanes:
-        vendor = _known_vendor(lane.get("panel_vendor"))
-        if vendor and vendor not in vendors:
-            vendors.append(vendor)
         bucket = _lane_bucket(lane.get("verdict"))
         complete = lane.get("status") == "done" and bucket is not None
         incomplete = incomplete or not complete
         buckets[bucket if bucket is not None and (complete or bucket != "pass") else "pending"].append(lane)
-    return buckets, vendors, incomplete
+    return buckets, incomplete
 
 
-def _live_consensus(buckets: Mapping[str, list[Card]], incomplete: bool, lanes: int, vendors: int) -> str:
+def _live_consensus(buckets: Mapping[str, list[Card]], incomplete: bool, lanes: Sequence[Card]) -> str:
     if buckets["reject"]:
         return "reject"
     if buckets["inconclusive"]:
         return "inconclusive"
     if incomplete:
         return "pending"
-    return "pass" if lanes >= 2 and vendors >= 2 else "inconclusive"
+    shortfall = panel_shortfall((norm_phase(lane), lane.get("panel_vendor")) for lane in lanes)
+    return "pass" if shortfall is None else "inconclusive"
 
 
 def _lane_id(lane: Any) -> Optional[str]:
@@ -440,14 +433,24 @@ def _combined_consensus(live: str, recorded: Optional[str], stale: bool) -> str:
     return recorded if recorded and PANEL_SEVERITY[recorded] > PANEL_SEVERITY[consensus] else consensus
 
 
+_ROLE_LABELS = {CODE_ROLE: "Code Check", BEHAVIOR_ROLE: "Behavior Check"}
+
+
 def dissent_lead(buckets: Mapping[str, list[Card]]) -> Optional[str]:
+    """``<vendors> reject vs <vendors> pass``; a vendor whose own lanes disagree is named with each lane's check."""
     worst = "reject" if buckets["reject"] else "inconclusive"
     others = [b for b in ("pass", "reject", "inconclusive") if b != worst and buckets[b]]
     if not buckets[worst] or not others:
         return None
 
+    sides = [{str(lane.get("panel_vendor") or "unknown") for lane in buckets[b]} for b in (worst, *others)]
+
+    def name(lane: Card) -> str:
+        vendor, role = str(lane.get("panel_vendor") or "unknown"), _ROLE_LABELS.get(norm_phase(lane))
+        return f"{vendor} {role}" if role and sum(vendor in side for side in sides) > 1 else vendor
+
     def names(lanes: list[Card]) -> str:
-        return ", ".join(dict.fromkeys(str(lane.get("panel_vendor") or "unknown") for lane in lanes))
+        return ", ".join(dict.fromkeys(map(name, lanes)))
 
     return f"{names(buckets[worst])} {worst} vs " + ", ".join(f"{names(buckets[b])} {b}" for b in others)
 
@@ -459,8 +462,8 @@ def _panel_row(rows: Sequence[Mapping[str, Any]], panel_id: str) -> Optional[Map
 def _build_panel(panel_id: str, lanes: list[Card], consensus_rows: Sequence[Mapping[str, Any]],
                  spawn_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     lanes = sorted(lanes, key=chrono_key)
-    buckets, vendors, incomplete = _bucket_lanes(lanes)
-    live = _live_consensus(buckets, incomplete, len(lanes), len(vendors))
+    buckets, incomplete = _bucket_lanes(lanes)
+    live = _live_consensus(buckets, incomplete, lanes)
     row = _panel_row(consensus_rows, panel_id)
     result = row.get("result") if row is not None else None
     recorded = result if is_str_in(result, PANEL_SEVERITY) and result != "pending" else None

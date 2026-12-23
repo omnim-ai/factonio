@@ -200,9 +200,10 @@ class ReviewModel:
 
 @dataclass(frozen=True)
 class ReviewLane:
-    """One Code Check and its Behavior Check (``None``: earned Code-only)."""
+    """A standard round's Code Check and Behavior Check (``None``: earned Code-only). A Panel has one lane per Card,
+    the other role ``None``, so it never equals the Code and Behavior Check pairs recorded before."""
 
-    code: ReviewModel
+    code: Optional[ReviewModel]
     behavior: Optional[ReviewModel]
 
 
@@ -223,7 +224,7 @@ class ReviewPolicy:
     has_ui: Optional[bool]
     diff_mode: str
     exploratory_checks: bool
-    lanes: tuple[ReviewLane, ...]  # in Panel order; a repeated member counts
+    lanes: tuple[ReviewLane, ...]  # in Panel order (Code Checks, then Behavior); a repeated member counts
     specialists: tuple[ReviewSpecialist, ...]
 
 
@@ -330,8 +331,10 @@ def _started_cards(evidence: Mapping[str, Any], policy: ReviewPolicy) -> Optiona
     panel = str(evidence.get("panel_id")) if high else None
     started: list[_Started] = []
     for lane, wanted in zip(lanes, policy.lanes, strict=True):
+        code = lane.get("verify_code_task_id")
         behavior = lane.get("verify_behavior_task_id")
-        started.append((lane.get("verify_code_task_id"), "verify-code", panel, None))
+        if wanted.code is not None or code is not None:
+            started.append((code, "verify-code", panel, None))
         if wanted.behavior is not None or behavior is not None:
             started.append((behavior, "verify-behavior", panel, None))
     return started + [(r.get("card_id"), SPECIALIST_PHASE, None, str(r["id"])) for r in reviewers

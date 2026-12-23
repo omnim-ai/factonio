@@ -122,6 +122,26 @@ class TestDecideRound(unittest.TestCase):
         extra = _round(evidence={**evidence, "verify_behavior_task_id": "b"}, ids=("c",))
         self._refused("Card b is not on the board", _decide([extra], _card("c"), policy=policy))
 
+    def test_verify_reuse_progress_asymmetric_panel_checks_each_single_role_lane(self):
+        code_lane, beh_lane = r.ReviewLane(MODEL, None), r.ReviewLane(None, MODEL)
+        asym = dataclasses.replace(POLICY, rigor="high", lanes=(code_lane, code_lane, beh_lane), specialists=())
+        evidence: dict[str, Any] = {
+            "review_key": r.review_key(TARGET, asym),
+            "panel_id": "vp_1",
+            "panel_lanes": [
+                {"verify_code_task_id": "c", "verify_behavior_task_id": None},
+                {"verify_code_task_id": "c2", "verify_behavior_task_id": None},
+                {"verify_code_task_id": None, "verify_behavior_task_id": "b"},
+            ],
+            "expected_lane_ids": ["c", "c2", "b"],
+        }
+        ids = ("c", "c2", "b")
+        cards = [_card("c", "done", panel_id="vp_1"), _card("c2", "running", panel_id="vp_1"), _card("b", panel_id="vp_1")]
+        one = _round(evidence=evidence, ids=ids)
+        self.assertIs(_decide([one], *cards, policy=asym).reuse, one)
+        self._refused("Card b is not on the board", _decide([one], *cards[:2], policy=asym))
+        self._refused("Card c2 is not the", _decide([one], cards[0], _card("c2", phase="verify-behavior", panel_id="vp_1"), cards[2], policy=asym))
+
     def test_verify_reuse_progress_every_panel_position_is_checked(self):
         ids = ("c", "b", "c2", "b2")
         cards = [_card(i, "done", panel_id="vp_1") for i in ids[:3]] + [_card("b2", panel_id="vp_1")]
@@ -631,7 +651,7 @@ class TestVerifyReuseRace(unittest.TestCase):
             save_settings({"verify_panel": TWO_VENDORS})
             _set_repo_field("acme-svc", specialist_reviewers=SPECIALISTS)
 
-        self._assert_race("high", 6, configure)
+        self._assert_race("high", 5, configure)
 
 
 if __name__ == "__main__":

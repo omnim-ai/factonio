@@ -18,6 +18,8 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
    - Read the result with `hermes factonio plan review <repo> <workstream>` in your own terminal, with or without a Design. `plan status` says where the plan stands. A review alone is a preview and changes nothing.
    - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Build starts until you approve its exact plan with `plan review <repo> <workstream> --choice approve`. This covers further Units, stacked Builds and Retries. Quick and skip-Define starts are refused.
      - `--choice hold` keeps the plan waiting until you choose again. One approval covers every Unit of the unchanged plan.
+     - `--choice request-changes --why "<feedback>"` closes this exact plan to approval and returns it to Define in the same Workstream. One new Define Card gets your feedback, the original request and the obligations of its mode. Build waits until you approve the replacement, even if its text is the same. No Retry is spent.
+     - If that Card cannot be created yet, for example while other Cards of the Workstream are open or it is paused, the request stays recorded and `plan status` says `changes_requested`. Repeat the same command with the same feedback to finish the delivery. It never creates a second Card for one request.
      - Any edit to `spec.md` or `acceptance.md`, a new Define result, or turning the setting off and on needs a fresh approval.
      - Approving starts nothing. Continue the session that drives the Workstream, which requests the Build again. Work already created keeps running.
      - It is separate from `design_approval`: neither one stands in for the other. The checkpoint covers Build only, so a Design can still start before you approve the plan.
@@ -27,7 +29,7 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
 3. **Build, parallel (`factonio:build`)** runs each Unit as a `[build]` Card in its own Worktree. It reads `spec.md` and approved `design/`, never `holdout/`, and opens a Change (PR or MR).
 4. **Verify, isolated (`factonio:verify-code` + `factonio:verify-behavior`)** has two stages.
    - **Mechanical Verification (zero-LLM)** runs the [Harness](https://factonio.omnim.ai/docs/reference/glossary/#term-harness) (Doctor, required hooks, read-only probes, Gate Loosening checks) and **Formal Check** on the exact `head_sha` in a throwaway worktree, never the prose Holdouts.
-   - `gate_verify_on_ci` sets a CI pre-gate: `auto` waits for green CI only before `rigor: high` Verification Panels (multi-vendor check pairs), `always` before every AI check, `never` never. The **Merge Gate** still enforces CI.
+   - `gate_verify_on_ci` sets a CI pre-gate: `auto` waits for green CI only before `rigor: high` Verification Panels (multi-vendor Code Checks plus one Behavior Check), `always` before every AI check, `never` never. The **Merge Gate** still enforces CI.
    - Its `head_sha`-pinned `mechanical_verify` receipt goes to the Decision Trail (the decision log). A failed or pending one spawns no AI check.
    - A passing receipt earns the fast path: Behavior Check is skipped only when zero Holdouts exist.
    - **AI Verification** runs two isolated checks in parallel that skip what Mechanical Verification proved.
@@ -107,7 +109,7 @@ With `publish_policy: ask`, nothing reaches the forge until you approve. The [Ma
 
 ## Verification Panels (`rigor: high`)
 
-A high-Rigor Verify runs one isolated check pair per model of a multi-vendor `verify_panel`. The [Manual](https://factonio.omnim.ai/docs/learn/retries-panels-stacking-and-trail/#verification-panels) explains the consensus.
+A high-Rigor Verify runs one isolated Code Check per model of a multi-vendor `verify_panel` and one Behavior Check on the Verify model. It passes only when every lane does and the Code Checks span >= 2 known vendor families. Panels recorded earlier with a Behavior Check per model stay readable. The [Manual](https://factonio.omnim.ai/docs/learn/retries-panels-stacking-and-trail/#verification-panels) explains the consensus.
 
 - `rigor: "high"` applies per call or via `default_rigor: high`, failing closed below 2 vendor families.
 - `gate_verify_on_ci: auto` waits for green CI.

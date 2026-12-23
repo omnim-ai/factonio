@@ -11,11 +11,11 @@
     {"path": "src/factonio/foundation/registries.py", "tests": ["tests.test_mutation_hardening_reports", "tests.test_mutation_hardening", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/foundation/validators.py", "tests": ["tests.test_mutation_hardening", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/foundation/vocabulary.py", "tests": ["tests.test_mutation_hardening"]},
-    {"path": "src/factonio/verification/panel.py", "tests": ["tests.test_mutation_hardening", "tests.test_findings_ledger", "tests.test_round_charge"]},
+    {"path": "src/factonio/verification/panel.py", "tests": ["tests.test_mutation_hardening", "tests.test_mutation_hardening_panel", "tests.test_findings_ledger", "tests.test_round_charge"]},
     {"path": "src/factonio/verification/formal.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "src/factonio/verification/formal_parts/contracts.py", "tests": ["tests.test_mutation_hardening_core"]},
-    {"path": "src/factonio/verification/panel_parts/stamps.py", "tests": ["tests.test_mutation_hardening"]},
-    {"path": "src/factonio/verification/panel_parts/consensus.py", "tests": ["tests.test_mutation_hardening"]},
+    {"path": "src/factonio/verification/panel_parts/stamps.py", "tests": ["tests.test_mutation_hardening", "tests.test_mutation_hardening_panel"]},
+    {"path": "src/factonio/verification/panel_parts/consensus.py", "tests": ["tests.test_mutation_hardening", "tests.test_mutation_hardening_panel"]},
     {"path": "src/factonio/verification/panel_parts/refs.py", "tests": ["tests.test_mutation_hardening"]},
     {"path": "src/factonio/adapters/reports/junit.py", "tests": ["tests.test_mutation_hardening_reports"]},
     {"path": "src/factonio/harness/profiles.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles", "tests.test_mutation_hardening_arch_rules"]},
@@ -56,7 +56,7 @@
     {"path": "src/factonio/verification/retry_assessment.py", "tests": ["tests.test_retry_limit"]},
     {"path": "src/factonio/verification/review_correction.py", "tests": ["tests.review_correction_cases", "tests.test_findings_ledger"]},
     {"path": "src/factonio/verification/retry_wake_notice.py", "tests": ["tests.test_retry_limit"]},
-    {"path": "src/factonio/verification/plan_review.py", "tests": ["tests.test_plan_review"]},
+    {"path": "src/factonio/verification/plan_review.py", "tests": ["tests.test_plan_review.TestPlanCore"]},
     {"path": "src/factonio/projections/guarded_resume.py", "tests": ["tests.test_guarded_resume.TestDecision"]}
   ]
 }

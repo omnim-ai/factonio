@@ -33,7 +33,7 @@ from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
 from ..verification.plan_review import (
     ACCEPTANCE_NAME, DEFINE, ORIGIN_KINDS, SPEC_NAME, SYNTHESIS, Checkpoint, DefineFacts, Document, NotReady, Plan,
     PlanRefused, Producer, Target, authorship_failure, current_producer, define_kind, owner_choices, policy_command,
-    proven_producers,
+    proven_producers, revision_decision,
 )
 from .common import facade
 from .define_guardrails import (
@@ -100,9 +100,10 @@ def _same_file(declared: Optional[Path], canonical: Path) -> bool:
 
 
 def _define_facts(row: Mapping[str, Any], card: DefineCard, runs: list[dict[str, Any]]) -> DefineFacts:
-    kind, arena_id = define_kind(card_header_block(row.get("body")), card.mode)
+    header = card_header_block(row.get("body"))
+    kind, arena_id = define_kind(header, card.mode)
     return DefineFacts(card.card_id, str(row["status"]), kind, arena_id,
-                       tuple((int(run["id"]), run.get("outcome")) for run in runs))
+                       tuple((int(run["id"]), run.get("outcome")) for run in runs), revision_decision(header))
 
 
 def _delivers_here(row: Mapping[str, Any], card: DefineCard, kind: str, repo: Mapping[str, Any], run_dir: Path) -> bool:

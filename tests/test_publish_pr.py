@@ -1335,13 +1335,14 @@ class TestLocalVerifyCards(unittest.TestCase):
             self.assertEqual((res["rigor"], res["target_mode"], res["pr_number"]), ("high", "local", None))
             panel = res["panel"]
             self.assertEqual(panel["vendors"], ["anthropic", "openai"])
-            self.assertEqual(_task_count(), 4)
+            self.assertEqual(_task_count(), 3)
             holdout = str(holdout_dir_path("t-hl"))
-            for lane in panel["lanes"]:
-                diff, bb = _get_task(lane["verify_code_task_id"]), _get_task(lane["verify_behavior_task_id"])
+            bb = _get_task(res["verify_behavior_task_id"])
+            self.assertEqual(bb.title, "[verify:behavior] acme/svc@feat/x [panel:unknown]")
+            for lane in panel["lanes"][:-1]:
+                diff = _get_task(lane["verify_code_task_id"])
                 with self.subTest(vendor=lane["vendor"]):
                     self.assertEqual(diff.title, f"[verify:code] acme/svc@feat/x [panel:{lane['vendor']}]")
-                    self.assertEqual(bb.title, f"[verify:behavior] acme/svc@feat/x [panel:{lane['vendor']}]")
                     for task in (diff, bb):
                         self.assertIn(f"Verification panel: `{panel['panel_id']}`", task.body)
                         self.assertIn(f"- Local branch target: `feat/x` (base=`main`, head=`{SHA}`)", task.body)
@@ -1508,9 +1509,9 @@ class TestLocalTargetMetrics(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "branch"):
                 evaluate_verification_panel(branch="  ")
 
-            for lane in loc["panel"]["lanes"]:
+            for lane in loc["panel"]["lanes"][:-1]:
                 _complete(lane["verify_code_task_id"], "pass", branch="feat/x#12", head_sha=SHA)
-                _complete(lane["verify_behavior_task_id"], "pass", scenarios_run=2)
+            _complete(loc["verify_behavior_task_id"], "pass", scenarios_run=2)
             ev = evaluate_verification_panel(branch="feat/x#12")
             self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["recorded"]), ("pass", True, True))
             rows = _trail_rows("verify_panel_consensus", "t-lp")
@@ -1524,7 +1525,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertTrue(audit["clean"], audit["findings"])
             self.assertFalse(evaluate_verification_panel(branch="feat/x#12")["recorded"])
 
-            for lane in other["panel"]["lanes"]:
+            for lane in other["panel"]["lanes"][:-1]:
                 _complete(lane["verify_code_task_id"], "reject", findings=["bad"])
             rej = evaluate_verification_panel(branch="feat/other")
             self.assertEqual((rej["consensus"], rej["merge_allowed"]), ("reject", False))
@@ -1571,7 +1572,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("[acme/svc@feat/x#12]", text)
             self.assertIn("[acme/svc#9]", text)
-            self.assertIn(f"Panel {pid}: pass (4/4 lanes done) [acme/svc@feat/x#12]", text)
+            self.assertIn(f"Panel {pid}: pass (3/3 lanes done) [acme/svc@feat/x#12]", text)
             self.assertIn("Merge method (default_merge_method): squash", text)
             code, text, _ = run("--json", "status", "--workstream", "t-lp")
             self.assertEqual(code, 0)
@@ -1587,9 +1588,9 @@ class TestLocalTargetMetrics(unittest.TestCase):
             loc = spawn_verification_pair(
                 "acme/svc", "t-sh2", branch="feat/x", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS,
             )
-            for lane in loc["panel"]["lanes"]:
+            for lane in loc["panel"]["lanes"][:-1]:
                 _complete(lane["verify_code_task_id"], "pass", branch="feat/x", head_sha=SHA)
-                _complete(lane["verify_behavior_task_id"], "pass", scenarios_run=1)
+            _complete(loc["verify_behavior_task_id"], "pass", scenarios_run=1)
             pr = spawn_verification_pair("acme/svc", "t-sh2", 9, head_sha=SHA, rigor="high", panel_models=TWO_VENDORS)
             leaked = pr["panel"]["lanes"][0]["verify_code_task_id"]
             _complete(leaked, "pass", branch="feat/x", head_sha=SHA)
@@ -1601,7 +1602,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
             grouped = load_panel_lanes(home / "kanban.db", workstream="t-sh2")
             pr_lanes = grouped[pr["panel"]["panel_id"]]
-            self.assertEqual(len(pr_lanes), 4)
+            self.assertEqual(len(pr_lanes), 3)
             for lane in pr_lanes:
                 self.assertEqual(lane["pr"]["number"], 9)
                 self.assertIsNone(lane["local_target"])
