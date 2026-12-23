@@ -59,6 +59,12 @@ def seed(item: dict[str, Any], **evidence: Any) -> dict[str, Any]:
     return row
 
 
+def failures_of(item: dict[str, Any]) -> list[str]:
+    """The lines under ``Failures:`` in the served terms, which Desktop and the Dashboard review both show as is."""
+    lines = item["rejection_choice"]["terms"].split("\n")
+    return [line for line in lines[lines.index("Failures:") + 1:] if line.startswith("- ")]
+
+
 def sign_of(item: dict[str, Any]) -> dict[str, Any]:
     [sign] = [a for a in item["actions"] if a["kind"] == rd.COUNTERSIGN_KINDS[item["kind"]]]
     return dict(sign)
@@ -136,10 +142,37 @@ class TestBuiltInRejection(fresh._PanelBoard):
                      f"Revision: {HEAD}", "Review: AI review panel vp_cef2ca580a · Round 1",
                      f"Code Check (openai) · Rejected · {FIRST['openai'][0]}"):
             self.assertIn(line, choice["terms"])
+        self.assertEqual(choice["review"], "AI review panel vp_cef2ca580a · Round 1")
         self.assertEqual(item["intervention"]["who_can_act"], "The Repository owner.")  # not only by countersigning
         self.assertIn("does not accept the round, unlock landing or start a Retry", act["consequence_label"])
         self.assertNotIn("dismiss_rejection", [a["kind"] for a in item["actions"]])  # never a generic action
         self.assertEqual(items_of(self.client)["review_rejection"], item)  # stable for unchanged terms
+
+    def test_failures_list_only_the_rejected_and_inconclusive_lanes(self) -> None:
+        code, behavior = FIRST["openai"]
+        rejected = [f"- Code Check (openai) · Rejected · {code}", f"- Behavior Check (openai) · Rejected · {behavior}"]
+        self.assertCountEqual(failures_of(self._panel()), rejected)
+        doubted = FIRST["anthropic"][1]  # the other vendor's Code Check still passed
+        self.db.execute("UPDATE task_runs SET metadata=? WHERE task_id=?",
+                        (json.dumps({**fresh.TARGET, "verdict": "inconclusive"}), doubted))
+        self.db.commit()
+        self.assertCountEqual(failures_of(items_of(self.client)["review_rejection"]),
+                              [*rejected, f"- Behavior Check (anthropic) · Inconclusive · {doubted}"])
+
+    def test_a_loosening_word_in_the_unit_title_is_no_audit_finding_but_an_override_key_is(self) -> None:
+        from factonio.trail import audit_trail_evidence
+
+        self.db.execute("UPDATE tasks SET title='[build] Guard force merge on land' WHERE id='t_654ee448'")
+        self.db.commit()
+        quiet = [seed(self._panel())]
+        quiet.append(seed(items_of(self.client)["review_rejection"]))
+        self.assertEqual([r["decision"] for r in quiet], ["dismiss_rejection", "undo_rejection_dismissal"])
+        for row in quiet:
+            self.assertIn("Unit: Guard force merge on land", row["evidence"]["terms"])
+        loud = seed(items_of(self.client)["review_rejection"], force_merge=True)
+        found = {f["decision_id"]: f["tokens"] for f in audit_trail_evidence(workstream=WS)["findings"]
+                 if f["kind"] == "gate_loosening"}
+        self.assertEqual(found, {loud["id"]: ["force_merge"]})
 
     def test_dismissed_moves_to_being_handled_and_undo_restores_the_original_prompt(self) -> None:
         item = self._panel()
@@ -321,6 +354,29 @@ class TestSpecialistRejection(fresh._SpecialistBoard):
         self.status(cid, "done")
         self.assertEqual(items_of(client), {})
 
+    def test_a_rejected_panel_and_specialist_of_one_unit_are_told_apart_in_text(self) -> None:
+        from factonio.trail import log_decision
+
+        target = {"repo": self.lg.REPO, "pr_number": 21, "head_sha": self.lg.SHA}
+        lanes = {"openai": ("t_code1", "reject"), "anthropic": ("t_code2", "pass")}
+        fresh.v2s.fx._fixtures()[1]._insert_cards(self.db, fresh.v2s.WS, [
+            {"id": cid, "title": "[verify:code] Unit", "status": "done", "skill": "factonio:verify-code", "offset": 2,
+             "meta": {**target, "verdict": verdict},
+             "body": f"## Factonio Code Check Card\n- Verification panel: `vp_both` (rigor=`high`, vendor=`{vendor}`, "
+                     "model=`demo/model`)\n"} for vendor, (cid, verdict) in lanes.items()])
+        log_decision("spawn_verify", workstream=fresh.v2s.WS, repo_slug="acme-sample", result="spawned", evidence={
+            **target, "target_mode": "pr", "rigor": "high", "panel_id": "vp_both", "vendors": list(lanes),
+            "panel_lanes": [{"vendor": v, "verify_code_task_id": cid} for v, (cid, _) in lanes.items()]})
+        self._reject()  # the roster round follows the panel's
+        both = items_of(self._client())
+        self.assertEqual(len({i["title"] for i in both.values()}), 1)
+        self.assertEqual({k: i["rejection_choice"]["review"] for k, i in both.items()}, {
+            "review_rejection": "AI review panel vp_both · Round 1",
+            "specialist_rejection": "Required specialist reviews · Round 3"})
+        [name] = {r["name"] for r in self.lg.POLICY if r["id"] == "sdk"}
+        self.assertEqual(both["specialist_rejection"]["reason"], f"Specialist review rejected: {name}")
+        self.assertEqual(len(failures_of(both["specialist_rejection"])), 1)  # the passing reviewer is not a failure
+
     def test_dismissing_the_code_check_leaves_the_specialist_waiting_for_the_owner(self) -> None:
         fresh.v2s.fx._fixtures()[1]._insert_cards(self.db, fresh.v2s.WS, [
             {"id": "t_code", "title": "[verify:code] Unit", "status": "done", "skill": "factonio:verify-code", "offset": 2,
@@ -448,9 +504,9 @@ class TestDashboardReviewPage(unittest.TestCase):
                                                  "confirmed": True})
 
     def test_cancel_and_escape_decide_nothing(self) -> None:
-        for leave in ("button", "escape"):
-            api = Backend(served())
-            with self.subTest(leave), dashboard(api.forward) as review:
+        for choice, leave in (("dismiss", "button"), ("dismiss", "escape"), ("undo", "button"), ("undo", "escape")):
+            api = Backend(served(choice))
+            with self.subTest(choice=choice, leave=leave), dashboard(api.forward) as review:
                 review.state()
                 if leave == "button":
                     review.click("Cancel")

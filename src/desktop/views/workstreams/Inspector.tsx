@@ -22,7 +22,7 @@ import type { ActionV2, FramingStepV2, InboxItemV2, StageV2, TaxonomyResponse, U
 import { useGlobalInbox } from '../inbox/data'
 import { LaneGlyph } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
-import { RejectionChoice, besideChoice, isDismissed, rejectionChoice } from '../inbox/RejectionChoice'
+import { RejectionChoice, besideChoice, isDismissed, pairOf, rejectionChoice } from '../inbox/RejectionChoice'
 import { UnitDecisionPages } from '../rail/Decisions'
 import { StepTime, framingStepsOf } from '../rail/FramingRows'
 import { AuditLink } from '../rail/NavLink'
@@ -189,12 +189,21 @@ interface ActProps { ctx: PluginContext; actions: readonly ActionV2[]; item: Inb
 const ToReviews = ({ onReviews }: { onReviews: () => void }) =>
   <button type="button" className="fc2-link" data-action="open-specialist-reviews" onClick={onReviews}>{'Go to Specialist reviews'}</button>
 
+/** The unit's served actions, the built-in checks' choice paired with its Countersign alone. */
+function CheckActs({ ctx, check, acts }: { ctx: PluginContext; check: InboxItemV2 | undefined; acts: readonly ActionV2[] }) {
+  const [pair, rest] = pairOf(check, acts)
+  return <>
+    <RejectionChoice key="pair" ctx={ctx} item={check}>{pair.length > 0 ? <Actions ctx={ctx} actions={pair} /> : null}</RejectionChoice>
+    {rest.length > 0 ? <Actions key="rest" ctx={ctx} actions={rest} /> : null}
+  </>
+}
+
 /** A dismissed rejection's stamp and standing: the built-in checks' beside its undo here; a specialist's leads to its own. */
 function DismissedAct({ ctx, item, acts, check, onReviews }: Omit<ActProps, 'actions' | 'tone' | 'item'> & { item: InboxItemV2; acts: readonly ActionV2[] }) {
   return <div className="fc2-insp-act" data-lane={laneOf(item)} role="region" aria-label="Owner action">
     {item === check ? null : <p key="s">{[item.lane_reason, item.sentence].filter(Boolean).join(' ')}</p>}
     {item === check ? null : <ToReviews key="g" onReviews={onReviews} />}
-    <RejectionChoice key="c" ctx={ctx} item={check}>{acts.length > 0 ? <Actions ctx={ctx} actions={acts} /> : null}</RejectionChoice>
+    <CheckActs key="c" ctx={ctx} check={check} acts={acts} />
   </div>
 }
 
@@ -249,7 +258,7 @@ function ReviewsPointer({ ctx, item, acts, check, onReviews }: { ctx: PluginCont
     <p key="t">{effect === undefined ? item.sentence : item.context ?? item.sentence}</p>
     {effect === undefined ? null : <p key="e" className="fc2-help">{effect}</p>}
     <ToReviews key="g" onReviews={onReviews} />
-    <RejectionChoice key="a" ctx={ctx} item={check}>{acts.length > 0 ? <Actions ctx={ctx} actions={acts} /> : null}</RejectionChoice>
+    <CheckActs key="a" ctx={ctx} check={check} acts={acts} />
   </div>
 }
 

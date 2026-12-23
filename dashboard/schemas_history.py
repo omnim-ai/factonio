@@ -145,11 +145,11 @@ class RetryDecisionResponseV2(_Wire):  # `POST /retry-decision` 201: the one rec
 
 
 class RejectionChoiceV2(_Wire):
-    """The one owner choice open on a rejection item: ``terms`` (server-rendered review text) and the Dashboard-only
-    ``action`` confirmed at ``review_path`` (on the signed-in Hermes Dashboard). Never part of the item's ``actions``."""
+    """The one owner choice open on a rejection item: ``review`` (its kind and round, one line), ``terms``
+    (server-rendered review text) and the Dashboard-only ``action`` confirmed at ``review_path`` (on the signed-in Hermes Dashboard). Never part of the item's ``actions``."""
 
     review_path: str = Field(pattern=r"^/factonio\?rejection=[A-Za-z0-9_-]+&version=[A-Za-z0-9_-]+$")
-    terms: str; action: ActionV2
+    review: str = Field(min_length=1); terms: str; action: ActionV2
 
     @model_validator(mode="after")
     def _confirmable(self) -> "RejectionChoiceV2":

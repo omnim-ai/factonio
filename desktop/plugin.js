@@ -4037,6 +4037,11 @@ var NO_CHOICE = "Dismissal unavailable. Factonio cannot offer it for this round.
 var rejectionChoice = (item) => item?.rejection_choice ?? null;
 var isDismissed = (item) => rejectionChoice(item)?.action.pins["choice"] === "undo";
 var besideChoice = (item, actions) => isDismissed(item) ? actions.filter((a) => a.enabled) : actions;
+var SIGNS = new Set(["countersign", "countersign_specialists"]);
+function pairOf(item, actions) {
+  const acts = besideChoice(item, actions);
+  return rejectionChoice(item) === null ? [acts, []] : [acts.filter((a) => SIGNS.has(a.kind)), acts.filter((a) => !SIGNS.has(a.kind))];
+}
 var ownerInput = (status) => {
   const dashboard = status?.decision_support?.dashboard;
   return dashboard === undefined || dashboard.owner_input ? null : `Owner confirmation is unavailable on this Dashboard now. ${dashboard.reason ?? ""}`.trim();
@@ -4203,7 +4208,7 @@ function Choice({ ctx, item, choice, status, compact, children }) {
             type: "button",
             className: `fc2-btn${compact ? " fc2-btn--sm" : ""}`,
             "data-action": "review-rejection",
-            "aria-label": `${choice.action.label}: ${item.title}`,
+            "aria-label": `${choice.action.label}: ${item.title} · ${choice.review}`,
             "aria-describedby": `${id}-why`,
             "aria-expanded": open ? "true" : "false",
             "aria-controls": open ? id : undefined,
@@ -4770,9 +4775,10 @@ function revealControl(item, actions, compact) {
 function Respond({ ctx, item, actions, compact, onDone, focus, own }) {
   const fill = emphasis(item, actions);
   const takes = revealControl(item, actions, compact);
+  const [pair, rest] = pairOf(item, laneOf(item) === "handled" ? [] : actions);
   const acts = /* @__PURE__ */ jsx12(ServedActions, {
     ctx,
-    actions: laneOf(item) === "handled" ? [] : besideChoice(item, actions),
+    actions: pair,
     fill: fill.acts && !compact,
     onDone,
     compact,
@@ -4792,7 +4798,16 @@ function Respond({ ctx, item, actions, compact, onDone, focus, own }) {
     compact,
     children: acts
   }, "acts") : acts;
-  return fill.cleared ? [drafts, choice] : [choice, drafts];
+  const others = /* @__PURE__ */ jsx12(ServedActions, {
+    ctx,
+    actions: rest,
+    fill: false,
+    onDone,
+    compact,
+    target: item.title,
+    focus: undefined
+  }, "rest");
+  return fill.cleared ? [drafts, choice, others] : [choice, others, drafts];
 }
 function Body({ detail, slot, ...respond }) {
   const { item } = respond;
@@ -17799,6 +17814,25 @@ var ToReviews = ({ onReviews }) => /* @__PURE__ */ jsx64("button", {
   onClick: onReviews,
   children: "Go to Specialist reviews"
 });
+function CheckActs({ ctx, check, acts }) {
+  const [pair, rest] = pairOf(check, acts);
+  return /* @__PURE__ */ jsxs56(Fragment16, {
+    children: [
+      /* @__PURE__ */ jsx64(RejectionChoice, {
+        ctx,
+        item: check,
+        children: pair.length > 0 ? /* @__PURE__ */ jsx64(Actions, {
+          ctx,
+          actions: pair
+        }) : null
+      }, "pair"),
+      rest.length > 0 ? /* @__PURE__ */ jsx64(Actions, {
+        ctx,
+        actions: rest
+      }, "rest") : null
+    ]
+  });
+}
 function DismissedAct({ ctx, item, acts, check, onReviews }) {
   return /* @__PURE__ */ jsxs56("div", {
     className: "fc2-insp-act",
@@ -17812,13 +17846,10 @@ function DismissedAct({ ctx, item, acts, check, onReviews }) {
       item === check ? null : /* @__PURE__ */ jsx64(ToReviews, {
         onReviews
       }, "g"),
-      /* @__PURE__ */ jsx64(RejectionChoice, {
+      /* @__PURE__ */ jsx64(CheckActs, {
         ctx,
-        item: check,
-        children: acts.length > 0 ? /* @__PURE__ */ jsx64(Actions, {
-          ctx,
-          actions: acts
-        }) : null
+        check,
+        acts
       }, "c")
     ]
   });
@@ -17935,13 +17966,10 @@ function ReviewsPointer({ ctx, item, acts, check, onReviews }) {
       /* @__PURE__ */ jsx64(ToReviews, {
         onReviews
       }, "g"),
-      /* @__PURE__ */ jsx64(RejectionChoice, {
+      /* @__PURE__ */ jsx64(CheckActs, {
         ctx,
-        item: check,
-        children: acts.length > 0 ? /* @__PURE__ */ jsx64(Actions, {
-          ctx,
-          actions: acts
-        }) : null
+        check,
+        acts
       }, "a")
     ]
   });

@@ -964,7 +964,7 @@ describe('Work tab: a rejected round the owner does not accept', () => {
   const TERMS = `Repository: acme-api\nUnit: Export <b>invoices</b>\nFailures:\n- Code Check · Rejected · t_code`
   const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
   const choiceOf = (choice: 'dismiss' | 'undo', version = 'v1') => ({
-    review_path: PATH.replace('v1', version), terms: TERMS,
+    review_path: PATH.replace('v1', version), review: 'Code Check · Round 1', terms: TERMS,
     action: action({
       kind: choice === 'undo' ? 'undo_rejection_dismissal' : 'dismiss_rejection', label: choice === 'undo' ? 'Undo dismissal' : "Don't accept this round",
       consequence_label: `Effect of ${choice}.`, endpoint: `/v2/inbox/${REJ}/rejection`, confirmation: 'confirm', accepts_idempotency_key: true, pins: { workstream: WS, choice, version, intent: 'i1' },
@@ -984,7 +984,7 @@ describe('Work tab: a rejected round the owner does not accept', () => {
     const m = mountArea('page', { ctx: { os: { writeClipboard: (t: string) => { copied.push(t); return Promise.resolve(true) } } } })
     let g = show(m)
     const button = must(trigger(g)).node
-    expect([normText(button), button.props['aria-label'], button.props['aria-expanded'], button.props['className']]).toEqual(["Don't accept this round", "Don't accept this round: Export invoices", 'false', 'fc2-btn'])
+    expect([normText(button), button.props['aria-label'], button.props['aria-expanded'], button.props['className']]).toEqual(["Don't accept this round", "Don't accept this round: Export invoices · Code Check · Round 1", 'false', 'fc2-btn'])
     expect(normText(get(g, n => n.props['id'] === button.props['aria-describedby']))).toBe('Effect of dismiss.')
     expect([find(g, byAttr('data-part', 'sentence')), get(g, hasCls('fc2-item-act')).props['data-emphasis'], handoff(g)]).toEqual([null, undefined, null])
     fire(trigger(g))
@@ -1039,7 +1039,7 @@ describe('Work tab: a rejected round the owner does not accept', () => {
 
 describe('sidebar: a rejected round the owner does not accept', () => {
   const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
-  const choice = (kind: 'dismiss' | 'undo') => ({ review_path: '/factonio?rejection=rej&version=v1', terms: 'Failures:\n- Code Check · Rejected',
+  const choice = (kind: 'dismiss' | 'undo') => ({ review_path: '/factonio?rejection=rej&version=v1', review: 'Code Check · Round 1', terms: 'Failures:\n- Code Check · Rejected',
     action: action({ kind, label: kind === 'undo' ? 'Undo dismissal' : "Don't accept this round", consequence_label: 'Effect.', pins: { choice: kind, version: 'v1' } }) })
   const open = item({ id: 'rej', kind: 'review_rejection', actions: [SIGN], rejection_choice: choice('dismiss') })
   const row = (it: Rec, opened = false) => {
@@ -1050,6 +1050,18 @@ describe('sidebar: a rejected round the owner does not accept', () => {
     return expand({ type: InboxItem, props: { ctx, item: it, open: opened, onToggle: () => undefined, taxonomy: undefined, variant: 'rail' }, key: null })
   }
   const controls = (tree: unknown) => [findAll(tree, byAttr('data-action', 'review-rejection')).map(h => normText(h.node)), findAll(tree, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]
+
+  test('a rejected panel and a rejected specialist of one Unit: each closed row names its review and round and says what failed', () => {
+    const rows = [
+      { ...open, reason: 'AI review rejected', rejection_choice: { ...choice('dismiss'), review: 'AI review panel vp_1 · Round 2' } },
+      { ...open, id: 'sr', kind: 'specialist_rejection', reason: 'Specialist review rejected: SDK compatibility', rejection_choice: { ...choice('dismiss'), review: 'Required specialist reviews · Round 1' } },
+    ].map(it => row(it))
+    const title = String(open['title'])
+    expect(rows.map(t => [get(t, byAttr('data-action', 'review-rejection')).props['aria-label'], normText(get(t, byAttr('data-part', 'reason')))])).toEqual([
+      [`Don't accept this round: ${title} · AI review panel vp_1 · Round 2`, 'AI review rejected'],
+      [`Don't accept this round: ${title} · Required specialist reviews · Round 1`, 'Specialist review rejected: SDK compatibility'],
+    ])
+  })
 
   test('closed or opened, the row holds one pair in compact buttons with the effect in view', () => {
     for (const opened of [false, true]) {

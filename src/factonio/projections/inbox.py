@@ -152,6 +152,13 @@ def rejection_reason(unit: Mapping[str, Any]) -> str:
     return line if len(line) <= REASON_MAX and served_text(line, REASON_MAX) == line else head
 
 
+def specialist_reason(review: Mapping[str, Any], failing: Collection[str]) -> str:
+    """The one-line ``specialist_rejection`` reason: the ``failing`` required reviewers by their served names."""
+    rows = [r for r in review.get("reviewers") or () if r["id"] in failing]
+    word = "rejected" if any(r["state"] == "reject" for r in rows) else "inconclusive"
+    return f"Specialist review {word}: {', '.join(r['name'] for r in rows)}"
+
+
 def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
@@ -232,7 +239,8 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
     sign = [a for a in review.get("actions", ()) if a["kind"] == "countersign_specialists"]
     if sign:
         out.append(_rejection_item("specialist_rejection", ident, unit, sign[0], held.get("specialist_rejection"),
-                                   {**common, "context": review["reason"], "actions_": sign}))
+                                   {**common, "context": review["reason"], "actions_": sign,
+                                    "reason": specialist_reason(review, sign[0]["pins"]["specialist_reviewer_ids"])}))
     return out
 
 

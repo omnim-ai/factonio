@@ -22,6 +22,7 @@ from ..metrics.workstream_summary import change_lifecycle, norm_phase
 from ..metrics.workstream_summary.core import unit_slug
 from ..trail.rejection_dismissals import ACTOR, DECISIONS, DISMISS_DECISION, PHASE
 from ..verification.decision_host import Terms, intent_digest, terms_digest
+from ..verification.panel import verdict_bucket
 from . import actions, taxonomy
 from .served import served_text
 from .workstream_units import WorkstreamFacts
@@ -94,9 +95,11 @@ def _checks(unit: Row, sign: Row, facts: WorkstreamFacts, rounds: Sequence[Seque
     names = {str(c.get("id")): _PHASE_LABELS.get(str(norm_phase(c)), "Check") for c in (*failing, *lanes)}
     lines = [_line(names[str(c.get("id"))], c.get("verdict"), c.get("id"), facts.host_roots) for c in failing]
     lines += [_line(f"{names[str(c.get('id'))]} ({c.get('panel_vendor') or 'panel lane'})", c.get("verdict"),
-                    c.get("id"), facts.host_roots) for c in lanes]
+                    c.get("id"), facts.host_roots)
+              for c in lanes if verdict_bucket(c.get("verdict")) in ("reject", "inconclusive")]
     review = f"AI review panel {_text(panel, facts.host_roots)}" if panel is not None else \
         " and ".join(sorted(set(names.values())))
+    lines = lines or [f"{review} · Inconclusive"]  # every lane passed, yet the panel did not (one vendor)
     return _Rejection({"round": {
         "cards": sorted((_decided(c, facts) for c in failing), key=lambda c: c["card_id"]), "panel_id": panel,
         "lanes": sorted((_decided(c, facts) for c in lanes), key=lambda c: c["card_id"])}}, review, index, lines)
@@ -120,18 +123,22 @@ def _specialists(unit: Row, sign: Row, facts: WorkstreamFacts) -> Optional[_Reje
          for r in rows])
 
 
+def _review(rejection: _Rejection) -> str:
+    """The review and its round in one line; it tells one Unit's rejections apart."""
+    return rejection.review + ("" if rejection.round_index is None else f" · Round {rejection.round_index}")
+
+
 def _terms(unit: Row, rejection: _Rejection, target: Row, notice: Optional[str], roots: Sequence[str]) -> str:
     """The plain-text review terms the owner confirms: the scope, the round and every failure."""
     cid = target["change_id"]
     slugs = ", ".join(target["unit_stamps"])
     title = _text(unit.get("title") or unit["key"], roots)
-    index = rejection.round_index
     return "\n".join([
         f"Repository: {_text(target['repo'], roots)}", f"Workstream: {_text(target['workstream'], roots)}",
         f"Unit: {title}" + (f" ({_text(slugs, roots)})" if slugs else ""),
         f"Change: #{cid}" if type(cid) is int else f"Branch: {_text(cid, roots)}",
         f"Revision: {target['head_sha']}",
-        f"Review: {rejection.review}" + ("" if index is None else f" · Round {index}"),
+        f"Review: {_review(rejection)}",
         "Failures:", *(f"- {line}" for line in rejection.failures), *([notice] if notice else [])])
 
 
@@ -200,7 +207,7 @@ def _fact(unit: Row, kind: str, sign: Row, facts: WorkstreamFacts, rounds: Seque
     choice = choice_of(enabled=sign["enabled"], lifecycle=change_lifecycle(unit, facts.meta.get("change_gates")),
                        closed=closed, dismissed=was.dismissal is not None)
     terms = _terms(unit, found, target, notice, facts.host_roots)
-    return {"choice": choice, "notice": notice, "terms": terms, "generation": was.count, "target": target,
+    return {"choice": choice, "notice": notice, "review": _review(found), "terms": terms, "generation": was.count, "target": target,
             "target_sha256": sha, "predecessor_id": was.last_id,
             "dismissal_id": None if was.dismissal is None else str(was.dismissal["id"]),
             "version": terms_digest({"target": sha, "choice": choice, "terms": terms, "predecessor": was.last_id})}
@@ -252,7 +259,7 @@ def served_choice(item_id: str, fact: Row) -> Optional[dict[str, Any]]:
                          pins={"workstream": fact["target"]["workstream"], "choice": choice, "version": version,
                                "intent": intent_of(item_id, fact)})
     return {"review_path": f"/factonio?rejection={quote(item_id, safe='')}&version={quote(version, safe='')}",
-            "terms": fact["terms"], "action": {**act, "accepts_idempotency_key": True}}
+            "review": fact["review"], "terms": fact["terms"], "action": {**act, "accepts_idempotency_key": True}}
 
 
 def matches(item_id: str, fact: Row, request: Row) -> bool:

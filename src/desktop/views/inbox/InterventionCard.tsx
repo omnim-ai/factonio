@@ -19,7 +19,7 @@ import { useTaxonomy } from '../workstreams/data'
 import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
 import { itemSig, useOpenDiscs, useSnapshot } from './snapshot'
 import type { CardSnapshot, DetailState, Open } from './snapshot'
-import { RejectionChoice, besideChoice, isDismissed, rejectionChoice } from './RejectionChoice'
+import { RejectionChoice, isDismissed, pairOf, rejectionChoice } from './RejectionChoice'
 import { FileName, Tone, createdAgo } from './text'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
@@ -397,13 +397,15 @@ type RespondProps = Omit<BodyProps, 'detail' | 'slot'>
 function Respond({ ctx, item, actions, compact, onDone, focus, own }: RespondProps) {
   const fill = emphasis(item, actions)
   const takes = revealControl(item, actions, compact)
-  const acts = <ServedActions key="acts" ctx={ctx} actions={laneOf(item) === 'handled' ? [] : besideChoice(item, actions)} fill={fill.acts && !compact} onDone={onDone} compact={compact}
+  const [pair, rest] = pairOf(item, laneOf(item) === 'handled' ? [] : actions)
+  const acts = <ServedActions key="acts" ctx={ctx} actions={pair} fill={fill.acts && !compact} onDone={onDone} compact={compact}
     target={item.title} focus={takes === 'action' ? focus : undefined} />
   const drafts = offersDrafts(item, compact)
     ? <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} focus={takes === 'draft' ? focus : undefined} />
     : null
   const choice = own ? <RejectionChoice key="acts" ctx={ctx} item={item} compact={compact}>{acts}</RejectionChoice> : acts
-  return fill.cleared ? [drafts, choice] : [choice, drafts]
+  const others = <ServedActions key="rest" ctx={ctx} actions={rest} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
+  return fill.cleared ? [drafts, choice, others] : [choice, others, drafts]
 }
 
 /** The body under the header: what it says, the condition, the decision, the actions and drafts, the message start. */

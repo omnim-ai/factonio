@@ -1073,7 +1073,7 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
 describe('Unit Inspector: a rejected round the owner does not accept', () => {
   const CAPS_R = [...SR_CAPS, 'rejection_dismissal']
   const choiceOf = (id: string, choice: 'dismiss' | 'undo') => ({
-    review_path: `/factonio?rejection=${id}&version=v1`, terms: 'Failures:\n- Rejected',
+    review_path: `/factonio?rejection=${id}&version=v1`, review: 'Round 1', terms: 'Failures:\n- Rejected',
     action: action({ kind: choice === 'undo' ? 'undo_rejection_dismissal' : 'dismiss_rejection', label: choice === 'undo' ? 'Undo dismissal' : "Don't accept this round", consequence_label: `Effect of ${choice}.`, pins: { workstream: WS, choice, version: 'v1', intent: 'i' } }),
   })
   const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
@@ -1096,6 +1096,16 @@ describe('Unit Inspector: a rejected round the owner does not accept', () => {
     const r = openWith([CHECK, SPEC], [SIGN])
     expect([r.owner, r.specialist]).toEqual([[[DISMISS], ['countersign']], [[DISMISS], ['countersign_specialists']]])
     expect([...findAll(r.block, byAttr('data-emphasis', 'primary')), ...findAll(r.section, byAttr('data-emphasis', 'primary'))]).toEqual([])
+  })
+
+  test('Countersign alone is paired with the choice; Land and its reason stay outside, whichever item leads', () => {
+    const land = off(action({ kind: 'land_change', label: 'Land', endpoint: '/land' }))
+    for (const items of [[CHECK], [CHECK, SPEC], [SPEC, CHECK]]) {
+      const { block, owner } = openWith(items, [land, SIGN], [COUNTERSIGN_SR], String(items[0]?.['id']))
+      const pair = get(get(block, byAttr('data-rejection', CHECK.id)), hasCls('fc2-rej-row'))
+      expect([findAll(pair, n => n.type === 'button').map(h => normText(h.node)), owner]).toEqual([[DISMISS, 'Countersign'], [[DISMISS], ['countersign', 'land_change']]])
+      expect(normText(block)).toContain('You dismissed this round.')
+    }
   })
 
   test('one dismissed: its undo replaces its Countersign and the other prompt stays', () => {

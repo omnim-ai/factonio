@@ -168,10 +168,10 @@
   // What this page calls each choice: its title, its last button, what is recorded and what a refusal leaves standing.
   const WORDS = {
     dismiss: { title: "Review rejection", confirm: "Confirm dismissal", what: "dismissal was recorded",
-      cancelled: "Cancelled. No decision made.", kept: "This round still needs a decision.",
+      kept: "This round still needs a decision.",
       done: "See Being handled to undo." },
     undo: { title: "Undo dismissal", confirm: "Confirm undo", what: "dismissal was undone",
-      cancelled: "Cancelled. The dismissal remains in place.", kept: "The dismissal was not undone.",
+      kept: "The dismissal was not undone.",
       done: "Dismissal undone. This round is back in Needs you." },
   };
   const KINDS = { dismiss: "dismiss_rejection", undo: "undo_rejection_dismissal" };
@@ -284,9 +284,8 @@
     }
     function cancel() {
       if (busy || !open) return;
-      const { words } = open;
       close();
-      say(words.cancelled);
+      say("Cancelled. No decision made.");  // this page's action only: another tab may have decided meanwhile
       title.focus();
     }
     async function submit(choice) {

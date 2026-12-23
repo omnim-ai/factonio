@@ -29,6 +29,15 @@ export const isDismissed = (item: InboxItemV2 | undefined): boolean => rejection
 export const besideChoice = (item: InboxItemV2 | undefined, actions: readonly ActionV2[]): readonly ActionV2[] =>
   (isDismissed(item) ? actions.filter(a => a.enabled) : actions)
 
+const SIGNS: ReadonlySet<string> = new Set(['countersign', 'countersign_specialists'])
+
+/** `besideChoice`, split for an open choice: the Countersign it is paired with, then every other action (Land, …), which
+ * stays outside the pair. Without a choice nothing is split. */
+export function pairOf(item: InboxItemV2 | undefined, actions: readonly ActionV2[]): readonly [readonly ActionV2[], readonly ActionV2[]] {
+  const acts = besideChoice(item, actions)
+  return rejectionChoice(item) === null ? [acts, []] : [acts.filter(a => SIGNS.has(a.kind)), acts.filter(a => !SIGNS.has(a.kind))]
+}
+
 const ownerInput = (status: StatusResponse | undefined): string | null => {
   const dashboard = status?.decision_support?.dashboard
   return dashboard === undefined || dashboard.owner_input ? null : `Owner confirmation is unavailable on this Dashboard now. ${dashboard.reason ?? ''}`.trim()
@@ -124,7 +133,7 @@ function Choice({ ctx, item, choice, status, compact, children }: Props & { item
   return <div className="fc2-rej" data-rejection={item.id} data-choice={String(choice.action.pins['choice'])} {...focus}>
     <p key="l" id={`${id}-why`} className="fc2-help" data-part="rejection-line">{marked(lineOf(item, choice))}</p>
     <div key="r" className="fc2-rej-row">
-      <button key="b" ref={triggerRef} id={buttonId(item.id, compact)} type="button" className={`fc2-btn${compact ? ' fc2-btn--sm' : ''}`} data-action="review-rejection" aria-label={`${choice.action.label}: ${item.title}`}
+      <button key="b" ref={triggerRef} id={buttonId(item.id, compact)} type="button" className={`fc2-btn${compact ? ' fc2-btn--sm' : ''}`} data-action="review-rejection" aria-label={`${choice.action.label}: ${item.title} · ${choice.review}`}
         aria-describedby={`${id}-why`} aria-expanded={open ? 'true' : 'false'} aria-controls={open ? id : undefined} onClick={toggle}>{choice.action.label}</button>
       {children}
     </div>
