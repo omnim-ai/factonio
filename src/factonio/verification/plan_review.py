@@ -147,6 +147,21 @@ def current_producer(cards: Sequence[DefineFacts], proven: frozenset[tuple[str, 
     return Producer(newest.card_id, run_id, newest.kind)
 
 
+def authorship_failure(name: str, written_ns: int, run_started_at: Any, kind: str) -> Optional[str]:
+    """Why the producing run is not shown to have written the document last written at ``written_ns``, or ``None``. The
+    board keeps a run's start in whole seconds, so only a write after that whole second is provably the run's: one
+    within it may be an earlier Define's."""
+    result = "the Arena's synthesis" if kind == SYNTHESIS else "the Define run that completed"
+    if not isinstance(run_started_at, int) or run_started_at <= 0:
+        return f"{name} cannot be dated against {result}, whose start is not recorded"
+    written = written_ns // 1_000_000_000
+    if written < run_started_at:
+        return f"{name} is older than {result}"
+    if written == run_started_at:
+        return f"{name} is not shown to be written by {result}: it dates from the second that run started"
+    return None
+
+
 def plan_version(target: Target, producer: Producer, documents: Sequence[Document]) -> str:
     """The opaque version of one exact plan."""
     raw = json.dumps(["factonio-plan", 1, target.board, target.repository, target.workstream, producer.card_id,

@@ -65,11 +65,30 @@ class _Fixture:
         if acceptance is not None:
             (self.dir / "acceptance.md").write_text(acceptance, encoding="utf-8")
 
+    def complete(self, card: str) -> int:
+        """Complete ``card``'s run as a worker's that began a minute ago; the second the board says it started."""
+        _complete(card, None)
+        _board("UPDATE task_runs SET started_at = started_at - 60 WHERE id = (SELECT max(id) FROM task_runs WHERE task_id = ?)",
+               card)
+        with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
+            return int(conn.execute("SELECT started_at FROM task_runs WHERE task_id = ? ORDER BY id DESC", (card,)).fetchone()[0])
+
     def defined(self) -> str:
         card = self.start()
         self.write()
-        _complete(card, None)
+        self.complete(card)
         return card
+
+    def arena(self) -> tuple[str, str]:
+        """``(arena id, judge Card)`` of a Define Arena whose candidates are done."""
+        from factonio.arena.arena import evaluate_arena, spawn_arena
+
+        arena = spawn_arena("acme/svc", WS, "Move the ledger.", target="define", candidate_models=TWO_VENDORS,
+                            judge_model="google/gemini-2.5-pro", auto_judge=False)["arena_id"]
+        for cand in evaluate_arena(arena_id=arena, workstream=WS)["candidates"]:
+            Path(cand["artifact"]["path"]).write_text(SPEC, encoding="utf-8")
+            _complete(cand["task_id"], None)
+        return arena, evaluate_arena(arena_id=arena, workstream=WS, spawn_judge=True)["judge"]["task_id"]
 
     def status(self, repo: str = "acme/svc", workstream: str = WS) -> dict[str, Any]:
         code, out, err = self.run("plan", "status", repo, workstream, "--json")
@@ -109,7 +128,7 @@ class TestReview(unittest.TestCase):
             fx.not_ready(self, f"{card} has not completed")
             fx.write()
             fx.not_ready(self, f"{card} has not completed")
-            _complete(card, None)
+            fx.complete(card)
             before = _files(fx.home)
             status = fx.status()
             code, out, err = fx.review()
@@ -151,7 +170,8 @@ class TestReview(unittest.TestCase):
             self.assertEqual(fx.status()["version"], seen[0], "the same bytes from the same run are the same plan")
             _board("UPDATE tasks SET status = 'ready' WHERE id = ?", card)
             fx.not_ready(self, "has not completed")
-            _complete(card, None)
+            fx.write()
+            fx.complete(card)
             seen.append(fx.status()["version"])
         self.assertNotIn(None, seen)
         self.assertEqual(len(set(seen)), 4)
@@ -167,7 +187,8 @@ class TestReview(unittest.TestCase):
                 with self.subTest(status=status):
                     fx.not_ready(self, f"{second} has not completed")
             _board("UPDATE tasks SET status = 'ready' WHERE id = ?", second)
-            _complete(second, None)
+            fx.write()
+            fx.complete(second)
             self.assertNotIn(fx.status()["version"], (None, former), "even with unchanged text")
             _board("UPDATE tasks SET status = 'running' WHERE id = ?", first)
             fx.not_ready(self, "ambiguous")
@@ -337,7 +358,7 @@ class TestReview(unittest.TestCase):
             fx.not_ready(self, "has not been judged")
             judge = evaluate_arena(arena_id=arena["arena_id"], workstream=WS, spawn_judge=True)["judge"]["task_id"]
             fx.not_ready(self, f"{judge} has not completed")
-            _complete(judge, None)
+            fx.complete(judge)
             self.assertEqual(fx.status()["state"], "ready")
             code, out, _ = fx.review()
             self.assertEqual(code, 0)
@@ -348,9 +369,60 @@ class TestReview(unittest.TestCase):
             fx.not_ready(self, "acceptance.md is older than the Arena's synthesis")
             (fx.dir / "acceptance.md").unlink()
             os.utime(fx.dir / "spec.md", (1, 1))
-            self.assertEqual(fx.status()["state"], "ready", "no Specification existed before this Arena")
+            fx.not_ready(self, "spec.md is older than the Arena's synthesis")
+            fx.write(acceptance=None)
+            self.assertEqual(fx.status()["state"], "ready")
             (fx.dir / "arena" / arena["arena_id"] / "manifest.json").unlink()
             fx.not_ready(self, "not shown to be the Arena's synthesis")
+
+    def test_only_documents_the_completed_run_wrote_are_its_plan(self) -> None:
+        """The board keeps a run's start in whole seconds: an earlier Define's file from that second is not the run's."""
+        def stamp(path: Path, ns: int) -> None:
+            os.utime(path, ns=(ns, ns))
+
+        second = 1_000_000_000
+        for kind in (core.DEFINE, core.SYNTHESIS):
+            with _owner() as fx:
+                fx.defined()
+                fx.write(acceptance=ACCEPTANCE + "\nEarlier contract.\n")
+                card = fx.start() if kind == core.DEFINE else fx.arena()[1]
+                fx.write(spec=SPEC + "\nReplacement.\n", acceptance=None)
+                started = fx.complete(card) * second
+                for name in ("acceptance.md", "spec.md"):
+                    path = fx.dir / name
+                    for offset, needle in ((-1, "is older than"), (0, "is not shown to be written by"),
+                                           (3_077_500, "is not shown to be written by"),
+                                           (second - 1, "is not shown to be written by")):
+                        with self.subTest(kind=kind, name=name, offset=offset):
+                            stamp(path, started + offset)
+                            fx.not_ready(self, f"{name} {needle}")
+                            self.assertNotIn("Earlier contract", fx.review()[2])
+                    stamp(path, started + second)
+                    self.assertEqual(fx.status()["state"], "ready", "written after the run started")
+                fx.write(spec=SPEC, acceptance=ACCEPTANCE + "\nDelivered contract.\n")
+                shown = fx.review()[1]
+                self.assertIn("| Delivered contract.", shown)
+                self.assertNotIn("Earlier contract", shown)
+
+    def test_a_failed_attempts_documents_are_not_the_completed_runs(self) -> None:
+        with _owner() as fx:
+            card = fx.defined()
+            _board("UPDATE task_runs SET outcome = 'crashed' WHERE task_id = ?", card)
+            _board("UPDATE tasks SET status = 'ready' WHERE id = ?", card)
+            started = fx.complete(card)
+            for name in ("spec.md", "acceptance.md"):
+                os.utime(fx.dir / name, (started - 5, started - 5))
+            _board("UPDATE task_runs SET started_at = ? WHERE task_id = ? AND outcome = 'crashed'", started - 10, card)
+            fx.not_ready(self, "spec.md is older than the Define run that completed")
+            fx.write()
+            self.assertEqual(fx.status()["state"], "ready")
+
+    def test_authorship_needs_a_recorded_start(self) -> None:
+        for started in (None, 0, -1, "1798028911", 1.5):
+            with self.subTest(started=started):
+                self.assertIn("whose start is not recorded",
+                              core.authorship_failure("spec.md", 1 << 62, started, core.DEFINE) or "")
+        self.assertIsNone(core.authorship_failure("spec.md", 2_000_000_000, 1, core.DEFINE))
 
     def test_a_reregistered_repository_keeps_its_plan(self) -> None:
         with _owner() as fx:

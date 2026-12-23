@@ -31,14 +31,14 @@ from ..trail import read_workstream_rows
 from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
 from ..verification.plan_review import (
     ACCEPTANCE_NAME, DEFINE, ORIGIN_KINDS, SPEC_NAME, SYNTHESIS, DefineFacts, Document, NotReady, Plan, PlanRefused,
-    Producer, Target, current_producer, define_kind, proven_producers,
+    Producer, Target, authorship_failure, current_producer, define_kind, proven_producers,
 )
 from .common import facade
 from .define_guardrails import (
     DefineCard, HandoffState, define_card_from_row, references_scenarios, scan_scenarios, spec_failures,
     use_case_failures,
 )
-from .run_documents import DOCUMENT_MAX_BYTES
+from .run_documents import DOCUMENT_MAX_BYTES, document_text
 
 _JUDGE_SPEC_RE = re.compile(r"^- Canonical spec output path: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 
@@ -121,18 +121,22 @@ def _delivers_here(row: Mapping[str, Any], card: DefineCard, kind: str, repo: Ma
             and _same_file(card.acceptance_path, run_dir / ACCEPTANCE_NAME))
 
 
-def _synthesis_failure(arena_id: Optional[str], runs: list[dict[str, Any]], run_dir: Path) -> Optional[str]:
-    """Why the canonical files are not this judge's own result: the Specification is unchanged since before the Arena,
-    or an Acceptance Contract beside it is older than the judge's run."""
-    manifest = load_manifest(run_dir / "arena" / str(arena_id) / MANIFEST_NAME)
-    if manifest is None or not canonical_changed(run_dir / SPEC_NAME, manifest):
-        return f"{SPEC_NAME} is not shown to be the Arena's synthesis"
-    try:
-        written = os.lstat(run_dir / ACCEPTANCE_NAME).st_mtime
-    except FileNotFoundError:
-        return None
-    started = max(int(run.get("started_at") or 0) for run in runs)
-    return f"{ACCEPTANCE_NAME} is older than the Arena's synthesis" if int(written) < started else None
+def _origin_failure(producer: Producer, arena_id: Optional[str], runs: list[dict[str, Any]],
+                    documents: tuple[Document, ...], run_dir: Path) -> Optional[str]:
+    """Why the canonical files are not the producing run's own result: a delivered document that run is not shown to
+    have written, or a Specification unchanged since before the Arena."""
+    started = next((run.get("started_at") for run in runs if int(run["id"]) == producer.run_id), None)
+    for doc in documents:
+        if doc.text is not None:
+            written_ns = os.lstat(run_dir / doc.name).st_mtime_ns
+            failure = authorship_failure(doc.name, written_ns, started, producer.kind)
+            if failure is not None:
+                return failure
+    if producer.kind == SYNTHESIS:
+        manifest = load_manifest(run_dir / "arena" / str(arena_id) / MANIFEST_NAME)
+        if manifest is None or not canonical_changed(run_dir / SPEC_NAME, manifest):
+            return f"{SPEC_NAME} is not shown to be the Arena's synthesis"
+    return None
 
 
 def _read_document(run_dir: Path, name: str) -> Union[Document, str]:
@@ -143,13 +147,10 @@ def _read_document(run_dir: Path, name: str) -> Union[Document, str]:
         return Document(name, None)
     except OSError:
         return f"{name} is not a readable regular file"
-    if len(raw) > DOCUMENT_MAX_BYTES:
-        return f"{name} is larger than 1 MiB"
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return f"{name} is not valid UTF-8"
-    return Document(name, text) if text.strip() else f"{name} is blank"
+        return Document(name, document_text(raw))
+    except ValueError as exc:
+        return f"{name} {exc}"
 
 
 def _content_failure(documents: tuple[Document, ...], kind: str, run_dir: Path) -> Optional[str]:
@@ -175,8 +176,8 @@ def _documents(producer: Producer, arena_id: Optional[str], runs: list[dict[str,
     read = [_read_document(run_dir, name) for name in (SPEC_NAME, ACCEPTANCE_NAME)]
     documents = tuple(d for d in read if isinstance(d, Document))
     failure = next((d for d in read if isinstance(d, str)), None) or _content_failure(documents, producer.kind, run_dir)
-    if failure is None and producer.kind == SYNTHESIS:
-        failure = _synthesis_failure(arena_id, runs, run_dir)
+    if failure is None:
+        failure = _origin_failure(producer, arena_id, runs, documents, run_dir)
     if failure is None:
         return documents
     return NotReady(f"The result of Define Card {producer.card_id} cannot be reviewed: {failure}. Ask the Workstream's "
