@@ -1,6 +1,6 @@
 """Publish availability of the `/v2` Workstream views: the stored remote base observations of one read
 (`load`, one indexed snapshot), the facts each view decides Publish from (`workstream_units.PublishBases`) and the memo version
-of a view that read any (`versions`, `record`). What an observation proves is `verification.publish_remote`'s decision;
+of a view that read any (`versions`, `record`). What an observation proves is `repos.publish_rules`'s decision;
 nothing here runs Git or starts a refresh.
 """
 
@@ -12,7 +12,7 @@ from typing import Any, Hashable, Iterable, Mapping, NamedTuple
 
 from ..repos.publish_remote import base_target
 from ..trail import base_key, read_remote_bases
-from ..verification.publish_remote import UNKNOWN, observed_state
+from ..repos.publish_rules import UNKNOWN, observed_state
 from . import memo
 from .workstream_units import PublishBases
 

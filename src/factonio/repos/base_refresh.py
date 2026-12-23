@@ -14,7 +14,7 @@ from typing import Any, Iterable, Mapping
 
 from ..config.config import get_repo
 from ..trail import base_key, read_remote_bases, record_remote_base
-from ..verification.publish_remote import UNKNOWN, is_due
+from .publish_rules import UNKNOWN, is_due
 from .forge import entry_checkout
 from .publish_remote import base_target, check_base
 

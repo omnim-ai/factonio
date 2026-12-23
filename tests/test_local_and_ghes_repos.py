@@ -986,7 +986,7 @@ class TestForgeRouting(unittest.TestCase):
     def test_remote_base_facts_are_never_guessed(self):
         from factonio.foundation.ports import RepoIdentity
         from factonio.repos.repo_origin import remote_names_repo
-        from factonio.verification import publish_remote as core
+        from factonio.repos import publish_rules as core
 
         ref, sha = "refs/heads/main", "a" * 40
         for want, rc, out in (("present", 0, f"{sha}\t{ref}\n"), ("missing", 2, ""), ("unknown", 0, ""),

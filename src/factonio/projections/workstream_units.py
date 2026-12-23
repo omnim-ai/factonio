@@ -32,7 +32,7 @@ from ..metrics.workstream_summary.evidence import (
 from ..trail import base_key
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.panel import summarize_unit_retries
-from ..verification.publish_remote import UNAVAILABLE_WORDS, UNKNOWN
+from ..repos.publish_rules import UNAVAILABLE_WORDS, UNKNOWN
 from . import taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
@@ -680,7 +680,7 @@ def unit_activity(unit: Mapping[str, Any]) -> str:
     return "closed" if (unit["change"] or {}).get("state") == "closed" else "waiting"
 
 
-# The badge of a verified Unit whose Publish is unavailable -> its status line (`publish_remote.UNAVAILABLE_WORDS`).
+# The badge of a verified Unit whose Publish is unavailable -> its status line (`publish_rules.UNAVAILABLE_WORDS`).
 PUBLISH_HOLD_LINES: dict[str, str] = {badge: line for badge, _, line in UNAVAILABLE_WORDS.values()}
 
 

@@ -1,4 +1,4 @@
-"""Remote side of Publish (Git shell over `verification.publish_remote`): the live lookup of the exact base branch on
+"""Remote side of Publish (Git shell over `repos.publish_rules`): the live lookup of the exact base branch on
 the configured push destination, the push receipt and the one SHA-pinned removal of a branch this push created.
 """
 
@@ -13,7 +13,7 @@ from typing import Any, Mapping, Optional
 
 from ..foundation.validators import is_network_remote_url
 from ..trail import record_remote_base
-from ..verification import publish_remote as core
+from . import publish_rules as core
 from .forge import repo_identity
 from .repo_origin import remote_names_repo
 

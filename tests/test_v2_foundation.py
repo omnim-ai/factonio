@@ -1183,10 +1183,10 @@ class TestPublishAvailability(unittest.TestCase):
     def setUp(self) -> None:
         from factonio import repos, trail
         from factonio.repos import base_refresh
-        from factonio.verification import publish_remote
+        from factonio.repos import publish_rules
         from tests import _repo_fixtures as rf
 
-        self.repos, self.trail, self.refresh, self.core, self.rf = repos, trail, base_refresh, publish_remote, rf
+        self.repos, self.trail, self.refresh, self.core, self.rf = repos, trail, base_refresh, publish_rules, rf
         self.enterContext(rf._git_env())
         self.home = self.enterContext(isolated_hermes_home(stores=True))
         self.fx = rf.PublishFixture(self.home)

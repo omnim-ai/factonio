@@ -41,7 +41,7 @@ from .publish_remote import PushedBranch, check_base
 from .publish_verify import local_round_id, local_verification_refusal
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 from ..verification.land_gate import approval_status, publish_authorization
-from ..verification import publish_remote as remote_core
+from . import publish_rules as remote_core
 
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -365,7 +365,7 @@ def _publish_push(
 def _finish_create_failed(finish: _Finish, result: dict[str, Any], pushed: PushedBranch, tool: str,
                           certain: bool) -> dict[str, Any]:
     """No Change came of the push: settle the pushed branch first, then write the one row explaining both. The forge's
-    own output only decides ``certain`` (`publish_remote.creation_refused`) and is never repeated."""
+    own output only decides ``certain`` (`publish_rules.creation_refused`) and is never repeated."""
     result["rollback"] = pushed.roll_back(certain)
     return finish("error", "create_failed", remote_core.create_failed_error(
         tool=tool, repo=str(result["repo"]), base=pushed.base, remote=pushed.remote, branch=pushed.branch,

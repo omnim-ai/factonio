@@ -2,7 +2,7 @@
 `<root HERMES_HOME>/plugin-data/factonio/publish-bases/`, written by the live Publish check and the background refresh,
 read by the `/v2` Workstream reads. A target is ``{forge, host, repo, checkout, remote, base}``: the same branch name
 on another Repository, host, checkout or remote is another observation. What a state means is decided by
-`verification.publish_remote`.
+`repos.publish_rules`.
 """
 
 from __future__ import annotations

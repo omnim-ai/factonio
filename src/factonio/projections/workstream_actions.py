@@ -23,7 +23,7 @@ from ..metrics.workstream_summary import (
     verified_base,
 )
 from ..metrics.workstream_summary.core import unit_slug
-from ..verification.publish_remote import unavailable_reason
+from ..repos.publish_rules import unavailable_reason
 from . import actions
 from .served import served_text
 from .workstream_units import (Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold,
@@ -107,7 +107,7 @@ def publish_targets(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts, 
 
 def _publish(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
     """Publish of the verified branch onto its verified base, enabled only while that base is freshly confirmed on the
-    remote (`PublishBases`, `publish_remote.unavailable_reason`)."""
+    remote (`PublishBases`, `publish_rules.unavailable_reason`)."""
     found = publish_candidate(unit, facts, panels)
     if found is None:
         return []
