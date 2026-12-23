@@ -323,7 +323,8 @@ RESTACK_CHANGE_DESCRIPTION = (
     "Restack a stacked Change (or every open child of a parent Change) onto its new base after the parent lands: "
     "rebases in a throwaway worktree with `git rebase --onto`, pushes with --force-with-lease, retargets it on "
     "its forge (GitHub PR / GitLab MR), and reports `verdict_continuous` by comparing `git patch-id --stable` "
-    "before/after."
+    "before/after. With `rebase_only` it instead brings one published, unstacked Change up to date with its moved "
+    "default base: no Build, no Retry, and nothing but a Git-proven replay is pushed."
 )
 
 
@@ -343,8 +344,33 @@ RESTACK_CHANGE_PARAMETERS: dict[str, Any] = {
         "retarget": {"type": "boolean", "default": True, "description": "Retarget the Change base on its forge."},
         "dry_run": {"type": "boolean", "default": False, "description": "Refused when true, before anything runs: restack has no dry run (it fetches and may rebuild "
                     "generated files); use push=false and retarget=false."},
-        "workstream": {"type": "string", "description": "Workstream for the Decision Trail."},
-        "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail."},
+        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (required with rebase_only)."},
+        "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (with rebase_only: the Unit's newest completed Build Card, required)."},
+        "rebase_only": {
+            "type": "object",
+            "description": "Update change_id onto its default base without a Build or Retry. Takes only repo, change_id, "
+                           "workstream and card_id beside it. A text conflict returns `conflicts`; resubmit with a "
+                           "choice for each. Unrecorded edits, stale heads and unprovable replays are refused.",
+            "properties": {
+                "expected_head_sha": {"type": "string", "description": "The Change's recorded live head (full SHA)."},
+                "resolutions": {
+                    "type": "array",
+                    "description": "Choices for reported conflicts, accumulated across resubmissions.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "description": "Conflict id exactly as reported."},
+                            "choice": {"type": "string", "enum": ["base", "change", "both"],
+                                       "description": "Side kept in the conflicting hunks only; both puts base first."},
+                        },
+                        "required": ["id", "choice"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["expected_head_sha"],
+            "additionalProperties": False,
+        },
     },
     "required": ["repo"],
 }

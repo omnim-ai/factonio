@@ -48,6 +48,7 @@ from ..verification.pause import (
     missing_reviewers,
     needs_live_head,
     newest_builds,
+    published_build,
     resume_plan,
     round_card_ids,
     round_ids_of,
@@ -160,11 +161,12 @@ def _landed(repo: str) -> list[dict[str, Any]]:
 
 
 def _restacks(repo: str) -> list[dict[str, Any]]:
-    """Every sent restack of any Workstream (the owner CLI records them unscoped); a Build matches its own by
-    repository and target (`recorded_head`)."""
-    rows = [r for r in query_decisions_by_name("restack_change")
-            if r.get("result") in FORGE_DECISIONS["restack_change"] and not _evidence(r).get("dry_run")]
-    return [_change_fact(r, repo, _evidence(r).get("new_head_sha")) for r in rows]
+    """Every sent restack or base-only update of any Workstream (the owner CLI records them unscoped); a Build matches
+    its own by repository and target (`recorded_head`), or a base-only one by its Card (`published_build`)."""
+    rows = [r for name in ("restack_change", "rebase_change") for r in query_decisions_by_name(name)
+            if r.get("result") in FORGE_DECISIONS[name] and not _evidence(r).get("dry_run")]
+    return [{**_change_fact(r, repo, _evidence(r).get("new_head_sha")), "head_branch": _evidence(r).get("head_branch"),
+             "build_card_id": r.get("card_id") if r["decision"] == "rebase_change" else None} for r in rows]
 
 
 def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:
@@ -184,7 +186,8 @@ def _builds(conn: sqlite3.Connection, tasks: list[dict[str, Any]], repo: str, fa
                             if card_phase(t) == "build"])
     with board_errors(str(facts["workstream"])):
         runs = load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}
-    out = [_build_fact(b, list(runs.get(b["id"]) or []), repo) for b in builds]
+    out = [dict(published_build(_build_fact(b, list(runs.get(b["id"]) or []), repo), facts.get("restacks") or ()))
+           for b in builds]
     for fact in out:
         if needs_live_head(fact, facts):
             fact["live_head"] = live_head(fact, repo)
