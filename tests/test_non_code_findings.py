@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sqlite3
 import sys
 import threading
 import unittest
@@ -190,6 +191,34 @@ SYMPTOM = {"rule": "bounds are checked", "kind": "code", "severity": "non-blocki
 GAP = {**NC_SCENARIO, "kind": "verification", "severity": "non-blocking"}
 REVIEWERS = [{"id": "sdk", "name": "SDK", "role": "required", "brief": "PRIVATE-BRIEF sdk", "model": None},
              {"id": "api", "name": "API", "role": "advisory", "brief": "PRIVATE-BRIEF api", "model": None}]
+OTHER_HEAD = "b" * 40
+PULL, MERGE = "https://%s/%s/pull/%d", "https://%s/%s/-/merge_requests/%d"
+_FOREIGN_URLS = (PULL % ("elsewhere.example", REPO, 7), MERGE % ("gitlab.example", REPO, 7), MERGE % ("github.com", REPO, 7),
+                 PULL % ("github.com", "acme/other", 7), PULL % ("github.com", REPO, 8))
+_BAD_URLS = ("see the forge", "", 7, {}, f"https://github.com/{REPO}/pull/x", f"https://github.com/{REPO}/pull/7/files")
+_FOREIGN_REPOS = ("acme/other", f"https://elsewhere.example/{REPO}")
+_BAD_TEXT = ("", " ", 5, {})
+# identity field -> (matching value, contradictory values, malformed values) of a completion for `acme/svc` on github.com
+CHANGE_FIELDS: dict[str, tuple[Any, tuple[Any, ...], tuple[Any, ...]]] = {
+    "repo": (REPO, _FOREIGN_REPOS, _BAD_TEXT),
+    "published_pr": (PULL % ("github.com", REPO, 7), _FOREIGN_URLS, _BAD_URLS),
+    "pr_url": (PULL % ("github.com", REPO, 7), _FOREIGN_URLS, _BAD_URLS),
+    "pr_number": (7, (8,), ("7", 0, True, {})),
+    "change_id": (7, (8, "feat/x"), ("", True, {})),
+    "head_sha": (HEAD, (OTHER_HEAD,), ("", HEAD[:12], 7, {})),
+    "branch": ("feat/x", (), _BAD_TEXT),  # a numbered Change's identity has no branch or base to contradict
+    "base_branch": ("main", (), _BAD_TEXT),
+}
+LOCAL_FIELDS: dict[str, tuple[Any, tuple[Any, ...], tuple[Any, ...]]] = {
+    "repo": CHANGE_FIELDS["repo"],
+    "published_pr": (None, (PULL % ("github.com", REPO, 7), *_FOREIGN_URLS), _BAD_URLS),
+    "pr_url": (None, (PULL % ("github.com", REPO, 7), *_FOREIGN_URLS), _BAD_URLS),
+    "pr_number": (None, (7,), ("7", 0, True, {})),
+    "change_id": ("feat/x", ("feat/other", 7), ("", True, {})),
+    "head_sha": (None, (OTHER_HEAD,), ("", HEAD[:12], 7, {})),  # matching: the reviewed commit, already reported
+    "branch": ("feat/x", ("feat/other",), _BAD_TEXT),
+    "base_branch": ("main", ("release",), _BAD_TEXT),
+}
 PANEL = [{"provider": "anthropic", "model": "claude-opus-5-6"}, {"provider": "openai", "model": "gpt-5.5"}]
 
 
@@ -547,6 +576,69 @@ class TestFindingRetryBinding(FindingRetryCase):
         head = _commit_all(repo, "work")
         _git(repo, "checkout", "-q", "main")
         return repo, head
+
+    def identity_round(self, home: Any, local: bool) -> tuple[dict[str, str], Any]:
+        """``(Cards by surface, the checkout)`` of one round whose every completion states every matching field."""
+        repo, head = self.local_repo(home) if local else (None, HEAD)
+        said = {**{k: right for k, (right, _, _) in (LOCAL_FIELDS if local else CHANGE_FIELDS).items() if right is not None},
+                "head_sha": head}
+        out = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="B", body="b", unit="u1")
+        _complete(out["task_id"], said)
+        cards = self.verify(out["task_id"], head_sha=head,
+                            **({"branch": "feat/x", "base_branch": "main"} if local else {"change_id": 7}))
+        self.report(cards["code"], "pass", [{**CODE, "severity": "non-blocking"}], **said)
+        self.report(cards["behavior"], "inconclusive", [GAP], **said)
+        for who in ("sdk", "api"):
+            self.report(cards[who], "reject", ["Client.get lost its timeout"], reviewer_id=who, reason="r", **said)
+        return {"build": out["task_id"], **cards}, repo
+
+    def test_finding_retry_binding_every_identity_field_of_every_completion_names_the_registered_target(self):
+        """One round per completing Card; each case edits one field of that Card and undoes what its request wrote."""
+        from factonio.trail.store import resolve_db_path
+
+        def refs(repo: Any) -> str:
+            return _git(repo, "for-each-ref") if repo else ""
+
+        for local, who in ((local, who) for local in (False, True) for who in ("build", "code", "behavior", "sdk", "api")):
+            # the fields a completion must state; any other absent one contradicts nothing
+            owed = {"build": {"head_sha", "branch", "base_branch"} if local else {"head_sha"},
+                    "sdk": {"head_sha"}, "api": {"head_sha"}}.get(who, set())
+            cases = [("matching", None, None, True)]
+            for field, (_, contradictory, malformed) in (LOCAL_FIELDS if local else CHANGE_FIELDS).items():
+                cases += [("absent", field, None, field not in owed)]
+                cases += [("contradictory", field, value, False) for value in contradictory]
+                cases += [("malformed", field, value, False) for value in malformed]
+            with self.factory(reviewers=REVIEWERS, forge="github", host="github.com",
+                              publish_policy="ask" if local else "auto") as home:
+                cards, repo = self.identity_round(home, local)
+                fid = f"{cards[who if who in ('sdk', 'api') else 'code']}#1"
+                trail, saved = resolve_db_path(None), sqlite3.connect(":memory:")
+                self.addCleanup(saved.close)
+                with contextlib.closing(sqlite3.connect(trail)) as conn:
+                    conn.backup(saved)
+                with contextlib.closing(_db()) as conn:
+                    meta = conn.execute("SELECT metadata FROM task_runs WHERE task_id = ?", (cards[who],)).fetchone()[0]
+                before, tips = self.state(), refs(repo)
+                for kind, field, value, ok in cases:
+                    with self.subTest(local=local, card=who, kind=kind, field=field, value=value):
+                        if field is not None:
+                            self.edit("UPDATE task_runs SET metadata = json_set(metadata, ?, json(?)) WHERE task_id = ?",
+                                      f"$.{field}", json.dumps(value), cards[who])
+                        out = self.retry(fid)
+                        if ok:
+                            self.assert_built(out, fid)
+                            self.assertEqual(self.state()[1:], (before[1] + 1, before[2]))
+                        else:
+                            self.assert_refused(out, "No Build Card was created", before)
+                            self.assertEqual(refs(repo), tips)
+                    self.edit("UPDATE task_runs SET metadata = ? WHERE task_id = ?", meta, cards[who])
+                    if out["ok"]:
+                        self.edit("DELETE FROM tasks WHERE id = ?", out["task_id"])
+                        with contextlib.closing(sqlite3.connect(trail)) as conn:
+                            saved.backup(conn)
+                        if out.get("branch_seeded"):
+                            _git(repo, "branch", "-D", out["branch_name"])
+                    self.assertEqual((self.state(), refs(repo)), (before, tips))
 
     def test_finding_retry_binding_a_build_change_id_must_match_its_local_branch(self):
         for said, ok in ((None, True), ("feat/x", True), ("feat/other", False), ({}, False), ({"branch": "feat/x"}, False)):

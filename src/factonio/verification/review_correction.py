@@ -15,7 +15,8 @@ from the ids that owe a status.
   for a Retry (`retry_assessment.select_findings` decides eligibility). They are listed with their evidence and owe no
   ``corrections`` entry of their own.
 - **Delivery** (`delivery_target`, `reports_target`, `names_other_change`): the one Change or local branch a Build's
-  handoff delivered, and whether a completion's structured fields agree with it; free text never counts.
+  handoff delivered, and whether a completion's structured fields agree with it; free text never counts. Every claimed
+  Repository is read as one canonical `RepoIdentity` (forge, host, path) and must equal the registered one.
 - **History** (`render_review_history`): one lane's fixed findings, earlier coverage limits and (Code Check only) the
   newest Build's correction claims, as inert JSON string literals after the Information Barrier, whose hidden names
   come from every source report at once (a restricted path in one entry hides its basename in all). Code Check gets
@@ -30,7 +31,10 @@ import json
 import re
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import barrier_text, hidden_names, names_any
+# One Foundation edge: `registries` re-exports the vocabulary names.
+from ..foundation.registries import (
+    RepoIdentity, barrier_text, forge_repo_identity, hidden_names, names_any, resolve_repo_forge_id,
+)
 # Other names come through the `panel` facade (one edge, a stable module).
 from .panel import FULL_SHA_RE, local_target_from_metadata, parse_json_dict, parse_unit_slug
 from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block, evidence_id
@@ -53,7 +57,8 @@ _STAMP_TOKEN_RE = re.compile(rf"`({_FINDING_ID})`")
 SELECTED_FINDINGS_LABEL = "- Selected findings:"
 SELECTED_FINDINGS_HEADING = "## Selected Findings"
 _SELECTED_ID_RE = re.compile(r"t_[A-Za-z0-9_]{1,64}#[1-9][0-9]{0,5}")
-_CHANGE_URL_RE = re.compile(r"https?://[^/\s]+/([^\s?#]+?)/(?:pull|-/merge_requests)/([1-9][0-9]{0,17})/?")
+_CHANGE_URL_RE = re.compile(r"(https?://[^/\s]+/([^\s?#]+?))/(pull|-/merge_requests)/([1-9][0-9]{0,17})/?")
+_ROUTE_FORGES = {"pull": "github", "-/merge_requests": "gitlab"}
 WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 SEED_BRANCH_RE = re.compile(r"^- Seed branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 _TARGET_BASE_RE = re.compile(r"^- Target base branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
@@ -225,18 +230,48 @@ def build_corrections(card_id: str, runs: Any) -> Optional[dict[str, Any]]:
 # --- Selected findings: a Retry the Orchestrator requests for named findings ---------------------------------------
 
 
-def change_refs(meta: Mapping[str, Any]) -> tuple[set[Any], set[Any]]:
-    """``(repositories, Change numbers)`` ``meta`` states in structured fields; ``None`` stands for a malformed one."""
-    repos, numbers = set(), set()
-    for url in (meta[k] for k in ("published_pr", "pr_url") if meta.get(k) is not None):
-        found = _CHANGE_URL_RE.fullmatch(url) if isinstance(url, str) else None
-        repos.add(found[1].lower() if found else None)
-        numbers.add(int(found[2]) if found else None)
+def registered_repo(repo: Mapping[str, Any]) -> RepoIdentity:
+    """The registry entry's canonical identity, which every claimed Repository must equal."""
+    return forge_repo_identity(repo["repo"], resolve_repo_forge_id(repo), repo.get("host"))
+
+
+def _claimed_repo(value: Any, repo: Mapping[str, Any]) -> Optional[RepoIdentity]:
+    """The Repository a ``repo`` field names: the entry's slug, or a path or URL read on the entry's own forge and
+    host (a bare path states neither); ``None`` when malformed or on another host."""
+    name = value.strip() if isinstance(value, str) else ""
+    if name.lower() == str(repo["slug"]).lower():
+        return registered_repo(repo)
+    try:
+        return forge_repo_identity(name, resolve_repo_forge_id(repo), repo.get("host"))
+    except ValueError:
+        return None
+
+
+def _claimed_change(url: Any) -> tuple[Optional[RepoIdentity], Optional[int]]:
+    """``(Repository, number)`` of one GitHub PR or GitLab MR URL, whose route names the forge; else both ``None``."""
+    found = _CHANGE_URL_RE.fullmatch(url) if isinstance(url, str) else None
+    if found is None:
+        return None, None
+    try:
+        repo = forge_repo_identity(found[1], _ROUTE_FORGES[found[3]])
+    except ValueError:
+        return None, None
+    # the parser drops a clone URL's `.git` or trailing slash, which no Change URL carries
+    return (repo, int(found[4])) if repo.path == found[2].lower() else (None, None)
+
+
+def change_refs(meta: Mapping[str, Any], repo: Mapping[str, Any]) -> tuple[set[Any], set[Any]]:
+    """``(Repository identities, Change numbers)`` ``meta`` states in structured fields, read for the registry entry
+    ``repo``; ``None`` stands for a malformed claim (a malformed ``branch`` or ``base_branch`` counts as one)."""
+    urls = [_claimed_change(meta[k]) for k in ("published_pr", "pr_url") if meta.get(k) is not None]
+    repos, numbers = {r for r, _ in urls}, {n for _, n in urls}
     if meta.get("pr_number") is not None:
         number = meta["pr_number"]
         numbers.add(number if type(number) is int and number >= 1 else None)
     if meta.get("repo") is not None:
-        repos.add(meta["repo"].strip().lower() if isinstance(meta["repo"], str) else None)
+        repos.add(_claimed_repo(meta["repo"], repo))
+    if any(meta.get(k) is not None and not _nonblank(meta[k]) for k in ("branch", "base_branch")):
+        numbers.add(None)
     return repos, numbers
 
 
@@ -350,10 +385,10 @@ def delivery_target(facts: FindingFacts, build: Mapping[str, Any]) -> Optional[R
     """The target the Build's completed handoff delivered, from structured fields and its trusted header only;
     ``None`` when any part is missing, malformed or contradictory."""
     _, meta = completed_run(facts.runs, build)
-    repos, numbers = change_refs(meta)
+    repos, numbers = change_refs(meta, facts.repo)
     stamped_repo, stamped_workstream, _ = assessment_stamps(build.get("body"))
-    repos |= {stamped_repo.lower()} if stamped_repo is not None else set()
-    if not repos or not repos <= repo_names(facts.repo) or stamped_workstream not in (None, facts.workstream) \
+    repos |= {_claimed_repo(stamped_repo, facts.repo)} if stamped_repo is not None else set()
+    if repos != {registered_repo(facts.repo)} or stamped_workstream not in (None, facts.workstream) \
             or not _stamped_for(build.get("body"), facts.unit):
         return None
     if not numbers:
@@ -387,14 +422,15 @@ def names_other_change(meta: Mapping[str, Any], target: ReviewTarget) -> bool:
     return said is not None and not same
 
 
-def _contradicts(meta: Mapping[str, Any], names: set[str], target: ReviewTarget) -> bool:
-    """Does a reviewer's completion ``meta`` name another Repository, Change, branch, base or head than ``target``?"""
-    repos, numbers = change_refs(meta)
+def _contradicts(meta: Mapping[str, Any], repo: Mapping[str, Any], target: ReviewTarget) -> bool:
+    """Does a reviewer's completion ``meta`` name another Repository (forge, host and path), Change, branch, base
+    or head than ``target`` of the registry entry ``repo``, or state one of them malformed?"""
+    repos, numbers = change_refs(meta, repo)
     want = {"head_sha": target.head_sha,
             **({} if target.branch is None else {"branch": target.branch, "base_branch": target.base_branch})}
     said = {k: str(meta[k]) for k in want if meta.get(k) is not None}
-    return not repos <= names or not numbers <= {target.pr_number} - {None} or names_other_change(meta, target) \
-        or any((v.lower() if k == "head_sha" else v) != want[k] for k, v in said.items())
+    return not repos <= {registered_repo(repo)} or not numbers <= {target.pr_number} - {None} \
+        or names_other_change(meta, target) or any((v.lower() if k == "head_sha" else v) != want[k] for k, v in said.items())
 
 
 def reports_target(facts: FindingFacts, card: Mapping[str, Any], target: ReviewTarget) -> bool:
@@ -403,7 +439,7 @@ def reports_target(facts: FindingFacts, card: Mapping[str, Any], target: ReviewT
     run, meta = completed_run(facts.runs, card)
     kind = "change" if target.pr_number is not None else "branch"
     return bool(run) and _stamped_for(card.get("body"), facts.unit) \
-        and not _contradicts(meta, repo_names(facts.repo), target) and facts.identities.get(str(card["id"])) == {
+        and not _contradicts(meta, facts.repo, target) and facts.identities.get(str(card["id"])) == {
             "repo": str(facts.repo["repo"]).lower(), "workstream": facts.workstream, "round_id": None,
             "target": (kind, target.pr_number or target.branch, target.base_branch, target.head_sha)}
 

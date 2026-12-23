@@ -57,7 +57,7 @@ def board(*, local: bool = False, unit: Optional[str] = "u1") -> Board:
 def select(b: Board, *ids: str) -> tuple[ReviewTarget, Any, list[dict[str, Any]]]:
     ledger = fl.build_findings_ledger(b["tasks"], b["runs"], [], unit=b["unit"])
     return ra.select_findings(FindingFacts(
-        repo=ENTRY, workstream=WS, unit=b["unit"], tasks=b["tasks"], runs=b["runs"], rounds=b["rounds"],
+        repo=b.get("entry", ENTRY), workstream=WS, unit=b["unit"], tasks=b["tasks"], runs=b["runs"], rounds=b["rounds"],
         reviewers=b["reviewers"], identities=b["identities"], ledger=ledger, restricted_names=[]), ids)
 
 
@@ -94,7 +94,9 @@ class TestFindingRetryCore(unittest.TestCase):
     def test_valid_neighbours_of_a_refused_fact_still_qualify(self):
         for name, change in {
             "a URL-only handoff": lambda b: handoff(b, published_pr=f"https://github.com/{REPO}/pull/7"),
-            "a GitLab URL": lambda b: handoff(b, pr_url=f"https://git.example.com/{REPO}/-/merge_requests/7"),
+            "a self-hosted GitLab URL": lambda b: (
+                b.update(entry={**ENTRY, "forge": "gitlab", "host": "git.example.com"}),
+                handoff(b, pr_url=f"https://git.example.com/{REPO}/-/merge_requests/7")),
             "a slug repository": lambda b: handoff(b, repo="acme-svc", pr_number=7),
             "a header repository": lambda b: (handoff(b, repo=None, pr_number=7),
                                               header(b, "t_b", f"- Repository: `{REPO}` (`/x`)")),
@@ -125,6 +127,8 @@ class TestFindingRetryCore(unittest.TestCase):
             "another repository": {"pr_number": 7, "repo": "acme/other"}, "no repository": {"pr_number": 7, "repo": None},
             "a malformed repository": {"pr_number": 7, "repo": 5},
             "another URL repository": {"pr_url": "https://github.com/acme/other/pull/7"},
+            "another host": {"pr_number": 7, "published_pr": f"https://elsewhere.example/{REPO}/pull/7"},
+            "another forge": {"pr_number": 7, "pr_url": f"https://gitlab.example/{REPO}/-/merge_requests/7"},
             "a malformed URL": {"pr_number": 7, "published_pr": "see the forge"},
             "a URL that is no text": {"pr_number": 7, "pr_url": 7},
             "a malformed number": {"pr_number": "7"}, "a boolean number": {"pr_number": True},

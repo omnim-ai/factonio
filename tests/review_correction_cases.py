@@ -356,13 +356,53 @@ class TestReviewCorrectionSelection(unittest.TestCase):
         self.assertEqual(rc.selected_finding_ids("## Card\n- Mandatory findings: `t_x#1`\n"), set())
 
     def test_review_correction_selection_change_refs_mark_malformed_claims(self):
-        url = "https://github.com/Acme/Svc/pull/7"
-        for meta, want in (({}, (set(), set())), ({"pr_url": url, "pr_number": 7, "repo": " acme/svc "},
-                                                  ({"acme/svc"}, {7})),
+        url, entry = "https://github.com/Acme/Svc/pull/7", {"repo": "acme/svc", "slug": "acme-svc"}
+        same = rc.registered_repo(entry)
+        self.assertEqual((same.forge, same.host, same.path), ("github", None, "acme/svc"))
+        for meta, want in (({}, (set(), set())), ({"pr_url": url, "pr_number": 7, "repo": " acme/svc "}, ({same}, {7})),
                            ({"published_pr": url + "/files"}, ({None}, {None})), ({"pr_url": 7}, ({None}, {None})),
-                           ({"pr_number": 0}, (set(), {None})), ({"repo": 7}, ({None}, set()))):
+                           ({"pr_number": 0}, (set(), {None})), ({"pr_number": 1}, (set(), {1})),
+                           ({"repo": 7}, ({None}, set())), ({"branch": "feat/x", "base_branch": "main"}, (set(), set())),
+                           ({"branch": {}}, (set(), {None})), ({"base_branch": " "}, (set(), {None}))):
             with self.subTest(meta=meta):
-                self.assertEqual(rc.change_refs(meta), want)
+                self.assertEqual(rc.change_refs(meta, entry), want)
+
+    def test_review_correction_selection_a_claim_matches_only_the_registered_forge_host_and_path(self):
+        github = {"repo": "acme/svc", "slug": "acme-svc"}
+        pull, merge = "https://%s/acme/svc/pull/7", "https://%s/acme/svc/-/merge_requests/7"
+        for entry, right, wrong in (
+            (github, (pull % "github.com", pull % "GitHub.com" + "/"),
+             (pull % "elsewhere.example", merge % "gitlab.example", merge % "github.com", pull % "github.com:8443",
+              pull % "github.com.elsewhere.example", pull % "me@github.com", pull % "", "https://github.com/acme/svc.git/pull/7",
+              "https://github.com/acme/svc//pull/7", "https://github.com/x/acme/svc/pull/7", "ssh://git@github.com/acme/svc/pull/7")),
+            ({**github, "forge": "github", "host": "github.com"}, (pull % "github.com",), (pull % "elsewhere.example",)),
+            ({**github, "forge": "github", "host": "ghe.example"}, (pull % "ghe.example",),
+             (pull % "github.com", merge % "ghe.example")),
+            ({**github, "forge": "gitlab"}, (merge % "gitlab.com",), (merge % "gitlab.example", pull % "gitlab.com")),
+            ({**github, "forge": "gitlab", "host": "git.example:8443"}, (merge % "git.example:8443",),
+             (merge % "git.example", merge % "gitlab.com", pull % "git.example:8443")),
+            ({"repo": "grp/sub/svc", "slug": "grp-sub-svc", "forge": "gitlab"},
+             ("https://gitlab.com/grp/sub/svc/-/merge_requests/7",), (merge % "gitlab.com",)),
+            ({"repo": "local/svc", "slug": "local-svc", "local_only": True}, (), (pull % "github.com",)),
+        ):
+            same = {rc.registered_repo(entry)}
+            for key in ("published_pr", "pr_url"):
+                for url in right:
+                    with self.subTest(entry=entry, key=key, right=url):
+                        self.assertEqual(rc.change_refs({key: url}, entry), (same, {7}))
+                for url in wrong:
+                    with self.subTest(entry=entry, key=key, wrong=url):
+                        self.assertNotEqual(rc.change_refs({key: url}, entry)[0], same)
+        for entry, right, wrong in (
+            (github, ("acme/svc", "ACME-svc", "https://github.com/acme/svc"),
+             ("acme/other", "svc", "", "https://elsewhere.example/acme/svc", "x/acme/svc")),
+            ({**github, "forge": "gitlab", "host": "git.example"}, ("acme/svc", "https://git.example/acme/svc"),
+             ("https://gitlab.com/acme/svc", "x/acme/svc")),
+            ({"repo": "local/svc", "slug": "local-svc", "local_only": True}, ("local/svc",), ("https://github.com/local/svc",)),
+        ):
+            for said, ok in (*((x, True) for x in right), *((x, False) for x in wrong)):
+                with self.subTest(entry=entry, repo=said):
+                    self.assertIs(rc.change_refs({"repo": said}, entry)[0] == {rc.registered_repo(entry)}, ok)
 
     def test_review_correction_selection_renders_inert_evidence_and_the_change_to_continue(self):
         found = [{"id": "t_c1#1", "by": "lane `code`", "card_id": "t_c1", "run_id": 4,
