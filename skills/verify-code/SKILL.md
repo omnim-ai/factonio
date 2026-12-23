@@ -74,8 +74,9 @@ Under `Diff mode: \`fast_path\``, run only the **Gate-Integrity + Intent** pass:
 
 ## Verdict Rules
 
+- **Reachable:** a blocking bug names what triggers it: normal use, concurrency, a crash, an I/O failure or data a released version wrote. One that needs hand-edited state is `non-blocking`, unless it risks security or data loss.
 - A declared Merge Gate criterion is neither a finding nor a disclosed limit: the land gate enforces it.
-- Return `verdict: "pass"`, or `"reject"` for any run-proven correctness bug, security issue, missing Specification requirement, missing critical test coverage, or unauthorized Gate Loosening found by the Gate-Integrity Audit.
+- Return `verdict: "pass"`, or `"reject"` for any run-proven correctness bug a supported user or real system can trigger, security issue, data loss, missing Specification requirement, missing critical test coverage, or unauthorized Gate Loosening found by the Gate-Integrity Audit.
 
 ## Error Handling
 
