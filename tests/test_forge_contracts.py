@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -208,7 +209,7 @@ class TestGitHubAdapter(unittest.TestCase):
     def test_create_change_reads_back_the_exact_head(self) -> None:
         req = CreateChangeReq(self.repo, "feat", "main", SHA, "Title", "Body", draft=True)
         row = {"number": 9, "headRefName": "feat", "baseRefName": "main", "headRefOid": SHA, "title": "Title",
-               "url": "u", "isDraft": True}
+               "url": "https://github.com/acme/svc/pull/9", "isDraft": True, "headRepository": {"nameWithOwner": "acme/svc"}}
         created = (["gh", "pr", "create"], "https://github.com/acme/svc/pull/9\n")
         script = Script(created, (PR_VIEW + ["9"], row))
         summary = script.run(self.gh.create_change, req)
@@ -510,7 +511,8 @@ class TestGitLabAdapter(unittest.TestCase):
                 mr = _mr(source_project_id=99, target_project_id=10, head_pipeline=pipeline)
                 script = Script((GLAB_API + [MR], mr), (GLAB_API + [MR + "/approvals"], {"approved": True}),
                                 (GLAB_API + [endpoint + "?per_page=100&page=1"], jobs),
-                                (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []), PIPELINES)
+                                (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []), PIPELINES,
+                                (GLAB_API + ["projects/99"], {"id": 99, "path_with_namespace": "me/svc"}))
                 state = script.run(self.gl.inspect_change, self.repo, 7)
                 self.assertEqual([(c.name, c.status) for c in state.checks], [("unit", "pass")])
                 self.assertIs(state.is_cross_repository, True)  # a fork MR's head is never a same-named local branch
@@ -724,6 +726,210 @@ class TestGitLabAdapter(unittest.TestCase):
         self.assertEqual(self.gl.fetch_change_refspec(self.repo, 7),
                          "+refs/merge-requests/7/head:refs/factonio/change/7/head")
         self.assertEqual([c.tool for c in self.gl.doctor_checks()], ["glab", "glab"])
+
+
+def _pr(repo: str = "acme/svc", source: str = "acme/svc", host: str = "github.com", **over: Any) -> dict[str, Any]:
+    owner, name = source.split("/")
+    return {"number": 9, "state": "OPEN", "headRefName": "feat", "baseRefName": "main", "headRefOid": SHA, "title": "T",
+            "url": f"https://{host}/{repo}/pull/9", "isDraft": False, "isCrossRepository": repo != source,
+            "headRepository": {"name": name, "nameWithOwner": source}, "headRepositoryOwner": {"login": owner}, **over}
+
+
+class _ForgeAddressing(unittest.TestCase):
+    """An upstream and its fork on each forge, both on a named host with a port."""
+
+    def setUp(self) -> None:
+        self.gh, self.gl = GitHubForgeAdapter(), GitLabForgeAdapter()
+        self.gh_up, self.gh_fork = (self.gh.parse_spec(p, host="ghe.corp.io:8443") for p in ("acme/svc", "me/svc-fork"))
+        self.gl_up, self.gl_fork = (self.gl.parse_spec(p, host="gitlab.internal:8443")
+                                    for p in ("grp/sub/svc", "me/team/svc"))
+
+    def gh_pr(self, repo: str = "acme/svc", source: str = "me/svc-fork", **over: Any) -> dict[str, Any]:
+        return _pr(repo, source, "ghe.corp.io:8443", **over)
+
+    def gh_created(self, repo: str = "acme/svc") -> tuple[list[str], str]:
+        return ["gh", "pr", "create", "--repo", f"ghe.corp.io:8443/{repo}"], f"https://ghe.corp.io:8443/{repo}/pull/9\n"
+
+    def gl_cross_steps(self, readback: Any, created: Any = None) -> tuple[tuple[list[str], Any], ...]:
+        """Resolve source (id 20) and target (id 10), create on the source, read back on the target."""
+        return ((GLAB_API + ["projects/me%2Fteam%2Fsvc"], {"id": 20, "path_with_namespace": "me/team/svc"}),
+                (GLAB_API + ["projects/grp%2Fsub%2Fsvc"], {"id": 10, "path_with_namespace": "Grp/Sub/svc"}),
+                (["glab", "api", "--method", "POST", "projects/20/merge_requests"],
+                 _mr(source_project_id=20) if created is None else created),
+                *(() if readback is None else ((GLAB_API + [MR], readback),)))
+
+    def gl_cross_req(self, **over: Any) -> CreateChangeReq:
+        return CreateChangeReq(self.gl_up, "feat", "main", SHA, "T", "Private body\n/merge",
+                               **{"source_repo": self.gl_fork, **over})
+
+
+class TestForgeAddressingFlow(_ForgeAddressing):
+    def test_github_same_repository_creation_uses_a_bare_head_on_the_destination(self) -> None:
+        for repo, source in ((self.gh_up, None), (self.gh_fork, None), (self.gh_fork, self.gh_fork)):
+            with self.subTest(repo=repo.path, source=source):
+                script = Script(self.gh_created(repo.path), (PR_VIEW + ["9", "--repo", f"ghe.corp.io:8443/{repo.path}"],
+                                                             self.gh_pr(repo.path, repo.path)))
+                found = script.run(self.gh.create_change,
+                                   CreateChangeReq(repo, "feat", "main", SHA, "T", source_repo=source))
+                argv = script.calls[0][0]
+                self.assertEqual(argv[5:9], ["--base", "main", "--head", "feat"])
+                self.assertEqual((found.source_repo, found.target_repo, found.is_cross_repository),
+                                 (repo.path, repo.path, False))
+                self.assertTrue(all(kw["env"]["GH_HOST"] == "ghe.corp.io:8443" for _, kw in script.calls))
+
+    def test_github_cross_repository_creation_qualifies_the_head_with_the_fork_owner(self) -> None:
+        script = Script(self.gh_created(), (PR_VIEW + ["9", "--repo", "ghe.corp.io:8443/acme/svc"], self.gh_pr()))
+        found = script.run(self.gh.create_change,
+                           CreateChangeReq(self.gh_up, "feat", "main", SHA.upper(), "T", source_repo=self.gh_fork))
+        self.assertEqual(script.calls[0][0][5:9], ["--base", "main", "--head", "me:feat"])
+        self.assertEqual(found, ChangeSummary(
+            9, "feat", "main", SHA, "T", url="https://ghe.corp.io:8443/acme/svc/pull/9", is_cross_repository=True,
+            source_repo="me/svc-fork", target_repo="acme/svc"))
+
+    def test_gitlab_same_project_creation_stays_on_the_destination(self) -> None:
+        for source in (None, self.gl_fork):
+            with self.subTest(source=source):
+                mr = _mr(web_url="https://gitlab.internal:8443/me/team/svc/-/merge_requests/7")
+                script = Script((["glab", "mr", "create", "--repo", "https://gitlab.internal:8443/me/team/svc",
+                                  "--source-branch", "feat", "--target-branch", "main"], ""), (GLAB_API, [mr]))
+                found = script.run(self.gl.create_change,
+                                   CreateChangeReq(self.gl_fork, "feat", "main", SHA, "T", source_repo=source))
+                self.assertTrue(script.calls[1][0][4].startswith("projects/me%2Fteam%2Fsvc/merge_requests?"))
+                self.assertEqual((found.source_repo, found.target_repo, found.source_project_id,
+                                  found.target_project_id, found.is_cross_repository),
+                                 ("me/team/svc", "me/team/svc", 10, 10, False))
+
+    def test_gitlab_cross_project_creation_posts_from_the_source_and_reads_the_target(self) -> None:
+        script = Script(*self.gl_cross_steps(_mr(source_project_id=20)))
+        found = script.run(self.gl.create_change, self.gl_cross_req())
+        argv, kwargs = script.calls[2]
+        self.assertEqual(json.loads(kwargs["input"]), {
+            "source_branch": "feat", "target_project_id": 10, "target_branch": "main", "title": "T",
+            "description": "Private body\n/merge"})
+        self.assertFalse(any("Private" in arg for arg in argv), argv)
+        self.assertEqual((found.change_id, found.head_sha, found.head_branch, found.base_branch, found.source_repo,
+                          found.target_repo, found.source_project_id, found.target_project_id,
+                          found.is_cross_repository),
+                         (7, SHA, "feat", "main", "me/team/svc", "grp/sub/svc", 20, 10, True))
+        self.assertTrue(all(kw["env"]["GITLAB_HOST"] == "gitlab.internal:8443" for _, kw in script.calls))
+
+    def test_gitlab_cross_project_draft_prefixes_the_title_once(self) -> None:
+        for title, sent in (("T", "Draft: T"), ("draft: T", "draft: T"), ("Drafting T", "Draft: Drafting T")):
+            with self.subTest(title=title):
+                script = Script(*self.gl_cross_steps(_mr(source_project_id=20, draft=True)))
+                script.run(self.gl.create_change, CreateChangeReq(self.gl_up, "feat", "main", SHA, title, draft=True,
+                                                                  source_repo=self.gl_fork))
+                self.assertEqual(json.loads(script.calls[2][1]["input"])["title"], sent)
+
+    def test_github_live_readback_names_both_repositories(self) -> None:
+        state = Script((PR_VIEW, self.gh_pr()), (GRAPHQL, _threads([]))).run(self.gh.inspect_change, self.gh_up, 9)
+        self.assertEqual((state.source_repo, state.target_repo, state.is_cross_repository, state.head_branch,
+                          state.base_branch, state.head_sha), ("me/svc-fork", "acme/svc", True, "feat", "main", SHA))
+        script = Script((["gh", "pr", "list"], [self.gh_pr()]))
+        (row,) = script.run(self.gh.list_open_changes, self.gh_up)
+        self.assertEqual((row.source_repo, row.target_repo), ("me/svc-fork", "acme/svc"))
+        self.assertTrue({"headRepository", "headRepositoryOwner"} <= set(script.calls[0][0][-1].split(",")))
+
+    def test_gitlab_live_readback_resolves_the_source_project(self) -> None:
+        def inspect(source_id: int, *project: Any) -> Any:
+            return Script((GLAB_API + [MR], _mr(source_project_id=source_id)), (GLAB_API + [MR + "/approvals"], {}),
+                          (GLAB_API, []), PIPELINES, *((GLAB_API + ["projects/20"], p) for p in project)).run(
+                              self.gl.inspect_change, self.gl_up, 7)
+
+        state = inspect(20, {"id": 20, "path_with_namespace": "me/team/svc"})
+        self.assertEqual((state.source_repo, state.target_repo, state.source_project_id, state.target_project_id),
+                         ("me/team/svc", "grp/sub/svc", 20, 10))
+        self.assertEqual(inspect(10).source_repo, "grp/sub/svc")
+        for unreadable in ((1, "HTTP 404"), {"id": 21, "path_with_namespace": "other/svc"}, {"id": 20}):
+            with self.subTest(unreadable=unreadable):
+                hidden = inspect(20, unreadable)
+                self.assertEqual((hidden.source_repo, hidden.source_project_id, hidden.is_cross_repository),
+                                 (None, 20, True))
+
+
+class TestForgeAddressingGuard(_ForgeAddressing):
+    def test_unaddressable_sources_are_refused_before_any_call(self) -> None:
+        sibling = self.gh.parse_spec("ACME/other", host="ghe.corp.io:8443")
+        cases = [(self.gh, self.gh_up, sibling, "same owner"),
+                 (self.gh, self.gh_up, self.gh.parse_spec("me/svc-fork"), "forge and host"),
+                 (self.gh, self.gh_up, self.gl.parse_spec("me/svc-fork", host="ghe.corp.io:8443"), "forge and host"),
+                 (self.gl, self.gl_up, self.gl.parse_spec("me/team/svc"), "forge and host"),
+                 (LocalForgeAdapter(), LocalForgeAdapter().parse_spec("local/svc"),
+                  LocalForgeAdapter().parse_spec("local/fork"), "no cross-repository")]
+        for adapter, repo, source, why in cases:
+            with self.subTest(source=source), self.assertRaisesRegex((ValueError, ForgeError), why):
+                Script().run(adapter.create_change, CreateChangeReq(repo, "feat", "main", SHA, "T", source_repo=source))
+        with self.assertRaisesRegex(ValueError, "head_branch"):
+            self.gh.create_change(CreateChangeReq(self.gh_up, "me:feat", "main", SHA, "T"))
+
+    def test_github_refuses_every_mismatched_or_unknown_readback_but_keeps_the_created_change(self) -> None:
+        req = CreateChangeReq(self.gh_up, "feat", "main", SHA, "T", source_repo=self.gh_fork)
+        for readback in (self.gh_pr(headRefOid=SHA2), self.gh_pr(headRefOid=SHA[:12]), self.gh_pr(headRefName="other"),
+                         self.gh_pr(baseRefName="dev"), self.gh_pr(source="me/other"), self.gh_pr(source="acme/svc"),
+                         self.gh_pr(headRepository=None), self.gh_pr(isCrossRepository=False), self.gh_pr(number=8),
+                         self.gh_pr(repo="acme/moved"), self.gh_pr(url=""), self.gh_pr(state="CLOSED"),
+                         self.gh_pr(url="https://github.com/acme/svc/pull/9"), (1, "HTTP 503"), "not json"):
+            with self.subTest(readback=readback), self.assertRaises(ChangeCreatedError) as caught:
+                Script(self.gh_created(), (PR_VIEW, readback)).run(self.gh.create_change, req)
+            self.assertEqual((caught.exception.url, caught.exception.change_id),
+                             ("https://ghe.corp.io:8443/acme/svc/pull/9", 9))
+        with self.assertRaisesRegex(ChangeCreatedError, "not a draft"):
+            Script(self.gh_created(), (PR_VIEW, self.gh_pr())).run(self.gh.create_change, replace(req, draft=True))
+
+    def test_github_ordinary_creation_never_confirms_a_fork_head(self) -> None:
+        with self.assertRaisesRegex(ChangeCreatedError, "source repository 'me/svc-fork', expected 'acme/svc'"):
+            Script(self.gh_created(), (PR_VIEW, self.gh_pr())).run(
+                self.gh.create_change, CreateChangeReq(self.gh_up, "feat", "main", SHA, "T"))
+
+    def test_github_creation_failures_keep_what_gh_already_opened(self) -> None:
+        req = CreateChangeReq(self.gh_up, "feat", "main", SHA, "T", source_repo=self.gh_fork)
+        prefix, url = self.gh_created()
+        with self.assertRaisesRegex(ForgeError, "Head ref must be a branch") as refused:
+            Script((prefix, (1, "Head ref must be a branch"))).run(self.gh.create_change, req)
+        self.assertNotIsInstance(refused.exception, ChangeCreatedError)
+        partial = subprocess.CompletedProcess(prefix, 1, url, "pull request update failed")
+        with mock.patch.object(self.gh, "_gh", return_value=partial), self.assertRaises(ChangeCreatedError) as caught:
+            self.gh.create_change(req)
+        self.assertEqual((caught.exception.url, caught.exception.change_id), (url.strip(), 9))
+        self.assertIn("update failed", str(caught.exception))
+        with self.assertRaisesRegex(ChangeCreatedError, "is not on https://ghe.corp.io:8443/acme/svc"):
+            Script((prefix, "https://ghe.corp.io:8443/me/svc-fork/pull/9")).run(self.gh.create_change, req)
+
+    def test_gitlab_cross_project_refuses_every_mismatched_or_unknown_readback(self) -> None:
+        def mr(**over: Any) -> dict[str, Any]:
+            return _mr(**{"source_project_id": 20, **over})
+
+        for readback in (mr(sha=SHA2), mr(sha=None), mr(source_branch="other"), mr(target_branch="dev"),
+                         mr(source_project_id=21), mr(source_project_id="20"), mr(target_project_id=11),
+                         mr(target_project_id=None), mr(iid=8), mr(state="closed"), mr(web_url=None),
+                         mr(references={"full": "other/svc!7"}), (1, "HTTP 503"), "not json"):
+            with self.subTest(readback=readback), self.assertRaises(ChangeCreatedError) as caught:
+                Script(*self.gl_cross_steps(readback)).run(self.gl.create_change, self.gl_cross_req())
+            self.assertEqual((caught.exception.url, caught.exception.change_id), (_mr()["web_url"], 7))
+        for created, url in (("not json", None), ({"web_url": "u"}, "u")):
+            with self.subTest(created=created), self.assertRaises(ChangeCreatedError) as unread:
+                Script(*self.gl_cross_steps(None, created)).run(self.gl.create_change, self.gl_cross_req())
+            self.assertEqual((unread.exception.url, unread.exception.change_id), (url, None))
+        with self.assertRaises(ForgeError) as refused:
+            Script(*self.gl_cross_steps(None, (1, "HTTP 403"))).run(self.gl.create_change, self.gl_cross_req())
+        self.assertNotIsInstance(refused.exception, ChangeCreatedError)
+
+    def test_gitlab_unresolved_projects_create_nothing(self) -> None:
+        source, target = (GLAB_API + [f"projects/{p}"] for p in ("me%2Fteam%2Fsvc", "grp%2Fsub%2Fsvc"))
+        fork = {"id": 20, "path_with_namespace": "me/team/svc"}
+        for steps in (((source, (1, "HTTP 404")),), ((source, {**fork, "path_with_namespace": "grp/sub/svc"}),),
+                      ((source, {**fork, "id": True}),), ((source, {"id": 20}),),
+                      ((source, fork), (target, {"id": 20, "path_with_namespace": "grp/sub/svc"}))):
+            with self.subTest(steps=steps), self.assertRaises(ForgeError) as caught:
+                Script(*steps).run(self.gl.create_change, self.gl_cross_req())
+            self.assertNotIsInstance(caught.exception, ChangeCreatedError)
+
+    def test_gitlab_ordinary_creation_never_confirms_another_project(self) -> None:
+        req = CreateChangeReq(self.gl_up, "feat", "main", SHA, "T")
+        for row in (_mr(source_project_id=20), _mr(source_project_id=None), _mr(references={"full": "me/team/svc!7"}),
+                    _mr(source_branch="other")):
+            with self.subTest(row=row), self.assertRaisesRegex(ChangeCreatedError, "readback mismatch"):
+                Script((["glab", "mr", "create"], ""), (GLAB_API, [row])).run(self.gl.create_change, req)
 
 
 class TestLocalAdapter(unittest.TestCase):

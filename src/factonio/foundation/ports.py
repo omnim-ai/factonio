@@ -18,41 +18,19 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
+from .change_identity import (  # re-exported: every caller reads the forge port from here
+    ChangeCreatedError as ChangeCreatedError, ChangeEndpoints, ChangeId, ForgeError as ForgeError, RepoIdentity,
+)
 from .journey_contract import JourneyContract, JourneyEvidence
-
-ChangeId = Union[int, str]
 
 # Normalized vocabularies every adapter maps its forge's states onto.
 CHANGE_STATES: tuple[str, ...] = ("open", "merged", "closed")
 CHECK_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
 
 
-class ForgeError(RuntimeError):
-    """A forge command failed or returned something unusable (exit code, invalid JSON, readback mismatch)."""
-
-
-class ChangeCreatedError(ForgeError):
-    """The forge created the Change, but reading it back failed: callers must still report it as created."""
-
-    def __init__(self, message: str, *, url: Optional[str] = None) -> None:
-        super().__init__(message)
-        self.url = url
-
-
 def _require_member(value: str, allowed: tuple[str, ...], what: str) -> None:
     if value not in allowed:
         raise ValueError(f"{what} must be one of {', '.join(allowed)}; got {value!r}")
-
-
-@dataclass(frozen=True)
-class RepoIdentity:
-    """A repository on one forge; ``host`` is ``None`` on the forge's default host (and always on ``local``)."""
-
-    forge: str
-    host: Optional[str]
-    path: str
-    slug: str
-    local_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,7 +63,7 @@ class ReviewThread:
 
 
 @dataclass(frozen=True)
-class ChangeState:
+class ChangeState(ChangeEndpoints):
     """Live, read-only state of one Change. ``mergeable`` / ``approved`` are ``None`` when the forge cannot tell;
     ``had_previous_passing_ci`` is whether an earlier commit of the Change had passing CI (a flake signal).
     ``is_cross_repository`` is ``None`` when the forge cannot tell; callers treat that as a fork."""
@@ -115,6 +93,9 @@ class ChangeState:
 
 @dataclass(frozen=True)
 class CreateChangeReq:
+    """Open a Change on ``repo`` (the destination). ``source_repo`` is the repository holding ``head_branch`` when it is
+    another one on the same forge and host; ``None`` means ``repo`` itself."""
+
     repo: RepoIdentity
     head_branch: str
     base_branch: str
@@ -123,11 +104,13 @@ class CreateChangeReq:
     body: str = ""
     draft: bool = False
     checkout: Optional[Path] = None
+    source_repo: Optional[RepoIdentity] = None
 
 
 @dataclass(frozen=True)
-class ChangeSummary:
-    """One listed Change. ``is_cross_repository`` is ``None`` when the forge cannot tell; callers treat that as a fork."""
+class ChangeSummary(ChangeEndpoints):
+    """One listed or created Change. ``is_cross_repository`` is ``None`` when the forge cannot tell; callers treat that
+    as a fork."""
 
     change_id: ChangeId
     head_branch: str
@@ -307,7 +290,10 @@ class ForgeAdapter(Protocol):
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase: ...
 
-    def create_change(self, req: CreateChangeReq) -> ChangeSummary: ...
+    def create_change(self, req: CreateChangeReq) -> ChangeSummary:
+        """Open the Change and return it only when its live readback is exactly the requested one: both repositories,
+        both branches and the full head SHA. `ChangeCreatedError` when it was created but not so confirmed."""
+        ...
 
     def land_change(self, req: LandReq) -> LandResult: ...
 

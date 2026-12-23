@@ -336,6 +336,8 @@ class LocalForgeAdapter:
 
     def create_change(self, req: CreateChangeReq) -> ChangeSummary:
         """A local Change already exists as its branch: confirm it is exactly ``head_sha`` and describe it."""
+        if req.source_repo not in (None, req.repo):
+            raise ValueError("the local forge has no cross-repository Changes")
         cwd = _cwd(req.checkout)
         branch = str(validate_change_id(req.head_branch, forge=self.id, field="head_branch"))
         base = validate_branch_field(req.base_branch, "base_branch")
