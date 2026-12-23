@@ -764,6 +764,33 @@ class TestStackParent(unittest.TestCase):
                 self._parent(home, runs=runs)
                 self.assertEqual(self._reads(_client()[1]), [self.ORDINARY] * 2)
 
+    def test_a_build_recorded_under_its_registry_slug_alone_serves_its_change(self):
+        for name, target, number, slug in (("github", GITHUB, 568, "acme-api"), ("gitlab subgroup", GITLAB, 73, "group-sub-api"),
+                                           ("spelled otherwise", GITHUB, 568, " Acme-API ")):
+            with self.subTest(name), _home() as home:
+                self._parent(home, target, number, [{"repo": slug, "pr_number": number, "head_sha": HEAD}])
+                self.assertEqual(self._reads(_client()[1]), [self._linked(number, target)] * 2)
+
+    def test_a_slug_that_names_no_one_repository_serves_none(self):
+        """The registered slug links; one that is unregistered, another Repository's or shared by two entries does not."""
+        from factonio.config.config import list_repos, save_repos_store
+
+        for name, slug, extra, linked in (
+            ("registered", "acme-api", ("acme-web", "acme/web"), True), ("unregistered", "acme-app", None, False),
+            ("another Repository's", "acme-web", ("acme-web", "acme/web"), False),
+            ("shared, listed last", "acme-api", ("ACME-API", "acme/web"), False),
+            ("shared, listed first", "acme-api", ("acme-api", "acme/web"), False),
+            ("of a Repository registered twice", "acme-api", ("acme-two", "acme/api"), False),
+        ):
+            with self.subTest(name), _home() as home:
+                self._parent(home, runs=[{"repo": slug, "pr_number": 568, "head_sha": HEAD}])
+                if extra:
+                    own = list_repos()["acme-api"]
+                    save_repos_store({"ACME-API" if extra[0] == "acme-api" else "acme-api": own,
+                                      extra[0]: {**own, "slug": extra[0], "repo": extra[1]}})
+                    self.assertEqual(len(list_repos()), 2)
+                self.assertEqual(self._reads(_client()[1]), [self._linked(568) if linked else self.ORDINARY] * 2)
+
     def test_expiry_failure_and_replacement_show_on_the_next_warm_read(self):
         with _home() as home:
             self._pair(home)

@@ -316,7 +316,7 @@ def registered_repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
 _GATE_FORGES = ("github", "gitlab")
 
 
-def _remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
+def remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
     """Lowercase ``owner/repo`` and slug keys onto ``(slug, forge, owner/repo)`` of each registered GitHub / GitLab repository
     (local-forge, local-only and unreadable entries are left out)."""
     index: dict[str, tuple[str, str, str]] = {}
@@ -337,7 +337,7 @@ def _remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, st
 def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, Any]) -> list[dict[str, Any]]:
     """``{forge, repo, repo_slug, change_id, head_sha}`` of each distinct numbered remote Change (GitHub PR / GitLab MR) on
     ``cards`` whose repository is registered on a numbered forge; ``head_sha`` is the first full SHA in card order."""
-    index = _remote_repo_index(repos)
+    index = remote_repo_index(repos)
     out: dict[tuple[str, int], dict[str, Any]] = {}
     for card in cards:
         pr = card.get("pr")

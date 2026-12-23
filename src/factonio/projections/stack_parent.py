@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import is_local_only_entry, validate_change_id, validate_repo_path
 from ..foundation.vocabulary import VERIFY_PHASES, format_change_ref
+from ..metrics.card_repos import remote_repo_index
 from ..repos.forge import change_url, repo_forge_id
 from ..trail import is_gate_snapshot_due, merged_prs_from_trail
 from ..trail.live_progress import canonical_repo_key
@@ -56,7 +58,8 @@ def _repo(slug: str, info: Any) -> Optional[Repo]:
 
 
 def registered(registry: Mapping[str, Any]) -> dict[str, Repo]:
-    """Each registered remote Repository by its lowercase full path; a path registered twice names none."""
+    """Each registered remote Repository by every lowercase name `change_gate_targets` resolves to it (its full path and
+    its registry slug); a path registered twice, or a slug two entries share but for case, names none."""
     out: dict[str, Repo] = {}
     twice: set[str] = set()
     for slug, info in registry.items():
@@ -64,7 +67,10 @@ def registered(registry: Mapping[str, Any]) -> dict[str, Repo]:
         if repo is not None:
             twice |= {repo.path.lower()} & out.keys()
             out[repo.path.lower()] = repo
-    return {path: repo for path, repo in out.items() if path not in twice}
+    slugs = Counter(str(slug).lower() for slug in registry)
+    paths = {name: full.lower() for name, (_, _, full) in remote_repo_index(registry).items()}
+    return {name: out[path] for name, path in paths.items()
+            if path in out and path not in twice and (name == path or slugs[name] == 1)}
 
 
 def _once(lines: Sequence[str], label: str, pattern: re.Pattern[str]) -> Optional[re.Match[str]]:
@@ -103,32 +109,38 @@ def _candidate(repo: Repo, target: Mapping[str, Any], gate: Mapping[str, Any]) -
             "gate": {**{k: gate.get(k) for k in _GATE_KEYS}, "ci": {k: ci.get(k) for k in _CI_KEYS}}}
 
 
-def _recorded(row: Mapping[str, Any], repo: Repo) -> bool:
+def _recorded(row: Mapping[str, Any], repo: Repo, repos: Mapping[str, Repo]) -> bool:
     """Whether a Build's own runs (``pr_runs``, newest first) record its ``pr``, a Change of ``repo``: every PR field of
     the deciding run names exactly it, an unreadable or conflicting one proves nothing. The Card's text is never read:
     without a recorded target `panel.card_targets` falls back to a Change it names, its own stack parent included."""
     number = row["pr"]["number"]
-    url, names = change_url(repo.entry, number), (repo.path.lower(), repo.entry["slug"].lower())
+    url = change_url(repo.entry, number)
     for meta in reversed(row.get("pr_runs") or ()):
         urls = [meta[k] for k in ("published_pr", "pr_url") if meta.get(k) is not None]
         change, path = meta.get("pr_number"), meta.get("repo")
         if url is None or any(not isinstance(u, str) or u.lower() != url.lower() for u in urls) \
                 or (change is not None and (type(change) is not int or change != number)) \
-                or (path is not None and (not isinstance(path, str) or path.lower() not in names)):
+                or (path is not None and (not isinstance(path, str) or _named(path, repos) is not repo)):
             return False
         if urls or path is not None:
             return True
     return False
 
 
-def _serves(row: Mapping[str, Any], repo: Optional[Repo]) -> bool:
+def _serves(row: Mapping[str, Any], repos: Mapping[str, Repo]) -> bool:
     """Whether a Card itself works on its ``pr``: a Verify Card's stamped target, or a Build's `_recorded` one."""
-    phase = classify_phase(dict(row))
-    return phase in VERIFY_PHASES or (phase == "build" and repo is not None and _recorded(row, repo))
+    phase, repo = classify_phase(dict(row)), _named(row["pr"].get("repo"), repos)
+    return phase in VERIFY_PHASES or (phase == "build" and repo is not None and _recorded(row, repo, repos))
 
 
-def _key(pr: Any) -> tuple[str, Any]:
-    return (str(pr.get("repo")).lower(), pr.get("number")) if isinstance(pr, Mapping) else ("", None)
+def _named(name: Any, repos: Mapping[str, Repo]) -> Optional[Repo]:
+    return repos.get(str(name).strip().lower())
+
+
+def _key(pr: Any, repos: Mapping[str, Repo]) -> Optional[tuple[str, Any]]:
+    """``(lowercase repository path, Change number)`` of a Card's ``pr``, however it names its registered Repository."""
+    repo = _named(pr.get("repo"), repos) if isinstance(pr, Mapping) else None
+    return (repo.path.lower(), pr.get("number")) if repo is not None else None
 
 
 def evidence(rows: Sequence[Mapping[str, Any]], builds: Iterable[Mapping[str, Any]], targets: Iterable[Mapping[str, Any]],
@@ -140,7 +152,7 @@ def evidence(rows: Sequence[Mapping[str, Any]], builds: Iterable[Mapping[str, An
     ids = {b["id"] for b in builds}
     parents = {str(r["id"]): p for r in rows if str(r.get("id")) in ids and (p := stamped_parent(r)) is not None}
     wanted = set(parents.values())
-    served = {key for r in rows if (key := _key(r.get("pr"))) in wanted and _serves(r, repos.get(key[0]))}
+    served = {key for r in rows if (key := _key(r.get("pr"), repos)) in wanted and _serves(r, repos)}
     observed = {(g.get("repo_slug"), g.get("change_id")): g for g in gates} if served else {}
     found: dict[tuple[str, int], Candidate] = {}
     for target in targets if served else ():
