@@ -801,6 +801,7 @@
       "plan",
       "publish-change",
       "remove",
+      "resources",
       "restack-change",
       "resume",
       "retry-decision",

@@ -32,6 +32,7 @@ from .commands_admin import (
     print_doctor,
     print_init,
     print_issue_triage,
+    print_resources,
     print_telemetry,
     print_trail_export,
     render_trail_summary_text,
@@ -501,6 +502,29 @@ def _parser_cache(sub: Any) -> Any:
     return build_cache_parser(p)
 
 
+def _parser_resources(sub: Any) -> Any:
+    return sub.add_parser(
+        "resources",
+        help="Show the host's shared resource pools: slots in use and every waiting request with its reason (read-only).",
+    )
+
+
+def _handle_resources(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..harness.resource_queue import ResourceError
+    from ..harness.runtime_parts.resource_slots import read_pools
+
+    try:
+        pools = read_pools()
+    except ResourceError as exc:
+        emit_error_and_exit(exc, as_json)
+    rows = [{"name": pool.name, "capacity": pool.capacity, "in_use": pool.in_use,
+             "waiting": [{"slots": w.slots, "reason": w.reason} for w in pool.waiting]} for pool in pools]
+    if as_json:
+        emit_json({"ok": True, "resources": rows})
+    else:
+        print_resources(rows)
+
+
 def _parser_trail(sub: Any) -> Any:
     p = sub.add_parser("trail", help="Show the append-only Factonio Decision Trail (trail.db).")
     return build_trail_parser(p)
@@ -864,6 +888,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("resume", _parser_resume, handle_resume),
     CommandSpec("worktrees", _parser_worktrees, handle_worktrees),
     CommandSpec("cache", _parser_cache, handle_cache),
+    CommandSpec("resources", _parser_resources, _handle_resources),
     CommandSpec("trail", _parser_trail, _handle_trail, json_help="Output the {decisions, summary, filters} JSON contract."),
     CommandSpec("metrics", _parser_metrics, handle_metrics),
     CommandSpec("harness", _parser_harness, _handle_harness),
@@ -881,7 +906,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|retry-decision|decision-host|plan|close-change|archive|done|pause|resume|restack-change|worktrees|cache"
+    "|land-change|countersign|retry-decision|decision-host|plan|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -915,7 +940,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, plan, close-change, archive, pause, resume, restack-change, worktrees, cache, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, plan, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."
