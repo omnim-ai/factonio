@@ -16,6 +16,7 @@ from urllib.parse import quote, urlencode
 
 from ...foundation.git_cli import run_glab
 from ...foundation.ports import (
+    ChangeBase,
     ChangeCheck,
     ChangeCreatedError,
     ChangeId,
@@ -51,6 +52,7 @@ from .common import (
     close_outcome,
     command_error,
     dict_field,
+    forge_sha,
     json_list,
     json_object,
     list_field,
@@ -292,10 +294,7 @@ class GitLabForgeAdapter:
         state = _MR_STATES.get(text_field(mr, "state"))
         if state is None:
             raise ForgeError(f"glab api returned an unknown merge request state {mr.get('state')!r}")
-        try:
-            head_sha = validate_full_sha(mr.get("sha"), "sha")
-        except ValueError as exc:
-            raise ForgeError(str(exc)) from None
+        head_sha = forge_sha(mr.get("sha"), "sha")
         summary = _mr_summary(mr)
         return ChangeState(
             forge=self.id, change_id=iid, state=state, head_sha=head_sha, head_branch=summary.head_branch,
@@ -315,6 +314,18 @@ class GitLabForgeAdapter:
         if found.change_id != iid:
             raise ForgeError(f"glab api returned !{found.change_id}, not !{iid}")
         return found
+
+    def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
+        iid = self._iid(change_id)
+        mr = self._mr(repo, iid)
+        refs, base, head = dict_field(mr, "diff_refs"), text_field(mr, "target_branch"), forge_sha(mr.get("sha"), "sha")
+        if refs.get("head_sha") != mr.get("sha"):
+            raise ForgeError(f"the stored diff of !{iid} is not at its head yet")
+        path = f"/repository/branches/{quote(base, safe='')}"
+        branch = json_object(self._api(repo, path), "glab api branches")
+        return ChangeBase(
+            base_branch=base, base_sha=forge_sha(dict_field(branch, "commit").get("id"), "target branch commit.id"),
+            head_sha=head, diff_base_sha=forge_sha(refs.get("base_sha"), "diff_refs.base_sha"))
 
     def _had_previous_passing_ci(self, repo: RepoIdentity, iid: int, head_sha: str) -> bool:
         """The advisory flake signal; an unreadable pipelines list degrades to ``False`` instead of failing."""

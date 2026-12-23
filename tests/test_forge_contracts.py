@@ -27,7 +27,7 @@ from factonio.foundation import git_cli  # noqa: E402
 from factonio.adapters.forges import GitHubForgeAdapter, GitLabForgeAdapter, LocalForgeAdapter  # noqa: E402
 from factonio.adapters.forges.gitlab import had_previous_passing_pipeline  # noqa: E402
 from factonio.foundation.ports import (  # noqa: E402
-    ChangeCreatedError, ChangeSummary, CloseChangeReq, CreateChangeReq, ForgeError, LandReq,
+    ChangeBase, ChangeCreatedError, ChangeSummary, CloseChangeReq, CreateChangeReq, ForgeError, LandReq,
 )
 
 SHA = "ab" * 20
@@ -171,6 +171,22 @@ class TestGitHubAdapter(unittest.TestCase):
         self.assertNotIn("-f", script.calls[1][0][-2:])
         self.assertIn("ghe.corp.io:8443/acme/svc", script.calls[0][0])
         self.assertTrue(all(kw["env"]["GH_HOST"] == "ghe.corp.io:8443" for _, kw in script.calls))
+
+    def test_inspect_change_base_reads_the_live_base_branch_tip(self) -> None:
+        def pull(**over: Any) -> dict[str, Any]:
+            node = {"headRefOid": SHA.upper(), "baseRefName": "main", "baseRef": {"target": {"oid": SHA2}}, **over}
+            return {"data": {"repository": {"pullRequest": node}}}
+
+        script = Script((GRAPHQL, pull()))
+        self.assertEqual(script.run(self.gh.inspect_change_base, self.ghes, 7), ChangeBase("main", SHA2, SHA))
+        argv, kwargs = script.calls[0]
+        self.assertIn("baseRef{target{oid}}", " ".join(argv))
+        self.assertNotIn("baseRefOid", " ".join(argv))
+        self.assertEqual(kwargs["env"]["GH_HOST"], "ghe.corp.io:8443")
+        for bad in (pull(baseRef=None), pull(baseRef={"target": {"oid": SHA2[:12]}}), pull(headRefOid=None),
+                    {"data": {"repository": None}}, {**pull(), "errors": [{"message": "x"}]}, "not json", (1, "offline")):
+            with self.subTest(bad=bad), self.assertRaises(ForgeError):
+                Script((GRAPHQL, bad)).run(self.gh.inspect_change_base, self.repo, 7)
 
     def test_inspect_change_fails_closed_on_bad_payloads(self) -> None:
         ok = {"state": "OPEN", "headRefOid": SHA}
@@ -409,6 +425,21 @@ class TestGitLabAdapter(unittest.TestCase):
                           (False, None)])
         self.assertEqual([(t.thread_id, t.path, t.comment_id) for t in state.review_threads], [("d1", "a.py", 3)])
         self.assertTrue(all(kw["env"]["GITLAB_HOST"] == "gitlab.internal:8443" for _, kw in script.calls))
+
+    def test_inspect_change_base_reads_the_target_tip_and_the_stored_diff_base(self) -> None:
+        refs = {"head_sha": SHA, "base_sha": "ef" * 20}
+        branch = GLAB_API + ["projects/grp%2Fsub%2Fsvc/repository/branches/rel%2F1"]
+        mr = _mr(target_branch="rel/1", diff_refs=refs)
+        script = Script((GLAB_API + [MR], mr), (branch, {"commit": {"id": SHA2}}))
+        self.assertEqual(script.run(self.gl.inspect_change_base, self.repo, 7),
+                         ChangeBase("rel/1", SHA2, SHA, "ef" * 20))
+        for steps in (((GLAB_API + [MR], (1, "offline")),),
+                      ((GLAB_API + [MR], {**mr, "diff_refs": None}),),
+                      ((GLAB_API + [MR], {**mr, "diff_refs": {**refs, "head_sha": SHA2}}),),
+                      ((GLAB_API + [MR], {**mr, "diff_refs": {**refs, "base_sha": None}}), (branch, {"commit": {"id": SHA2}})),
+                      ((GLAB_API + [MR], mr), (branch, {"commit": None})), ((GLAB_API + [MR], mr), (branch, (1, "404")))):
+            with self.subTest(steps=steps), self.assertRaises(ForgeError):
+                Script(*steps).run(self.gl.inspect_change_base, self.repo, 7)
 
     def test_inspect_change_without_pipeline_and_bad_payloads(self) -> None:
         script = Script((GLAB_API + [MR], _mr("locked", detailed_merge_status="mergeable")),
@@ -718,6 +749,9 @@ class TestLocalAdapter(unittest.TestCase):
 
     def _advance_main(self) -> str:
         return _commit(self.cwd, {"b.txt": "b2\n"}, "main moves")
+
+    def test_a_local_branch_has_no_forge_diff_base(self) -> None:
+        self.assertRaises(ForgeError, self.local.inspect_change_base, self.repo, "feat/x")
 
     def test_identity_repo_and_inspect(self) -> None:
         self.assertEqual((self.repo.path, self.repo.slug, self.repo.local_only), ("local/svc", "local-svc", True))

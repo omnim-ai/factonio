@@ -1231,7 +1231,8 @@ class TestOfflineLocalFlow(unittest.TestCase):
                 res = spawn_verification_pair("local-app", "t-off", branch="feat/x", head_sha=sha)
             self.assertEqual((res["target_mode"], res["base_branch"], res["head_sha"]), ("local", "trunk", sha))
             diff = _get_task(res["verify_code_task_id"]).body
-            self.assertIn(f"diff refs/heads/trunk...{sha}", diff)
+            self.assertIn("`refs/heads/trunk`", diff)
+            self.assertIn(f"diff {_git(repo, 'rev-parse', 'refs/heads/trunk').strip()}...{sha}", diff)
             self.assertIn("local-only repository (no remote)", diff)
             self.assertNotIn("fetch origin", diff)
             self.assertNotIn("origin/trunk", diff)

@@ -146,7 +146,7 @@ def _stand_in_review(repo: Path, body: str) -> dict[str, Any]:
     target = re.search(r"- Local branch target: `[^`]+` \(base=`([^`]+)`, head=`([0-9a-f]{40})`\)", body)
     assert target is not None, "the Card names no local target"
     base, head = target.groups()
-    assert f"diff refs/heads/{base}...{head}" in body, "the Card carries its diff command"
+    assert f"diff {_git(repo, 'rev-parse', f'refs/heads/{base}').strip()}...{head}\n" in body, "the Card carries its diff command"
     brief = body.split(f"\n{BRIEF_HEADING}\n", 1)[1][:-1]
     rule = next(RULES[f] for f in RULES if (EXAMPLES / f).read_text(encoding="utf-8") == brief)
     changed = [p for p in _git(repo, "diff", "-z", "--name-only", f"{base}...{head}").split("\0") if p]

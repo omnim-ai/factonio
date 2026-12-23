@@ -133,7 +133,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
         from factonio.verification.panel import classify_phase, local_target_from_body
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home, specs=("t-std", "t-loc"))
+            _register(home, git_repo=True, specs=("t-std", "t-loc"))
             res = spawn_verification_pair("acme/svc", "t-std", 5, head_sha=SHA)
             for canon, legacy in DUAL_IDS + DUAL_MODELS:
                 self.assertNotIn(legacy, res, canon)

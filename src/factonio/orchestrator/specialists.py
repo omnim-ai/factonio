@@ -30,7 +30,7 @@ from ..trail import scrub_public
 from ..verification.panel import parse_unit_slug
 from ..verification.panel_parts.stamps import parse_specialist_stamp, specialist_stamp_line
 from .common import facade, phase_model_kwargs, require_unit_stamp, shell_block
-from .verify_cards import local_target_lines, local_verify_commands
+from .verify_cards import local_diff_against, local_target_lines, local_verify_commands
 
 SPECIALIST_SKILL = "factonio:verify-specialist"
 BRIEF_HEADING = "## Specialist Brief"
@@ -66,15 +66,9 @@ def _diff_section(ctx: Mapping[str, Any], base_branch: Optional[str]) -> str:
     local = common["local"]
     if local is not None:
         cmds = local_verify_commands(common["repo_path"], local)
-        if ctx["diff_forge"]["local_only"]:
-            how = f"against `refs/heads/{local['base_branch']}` only (no remote; never `git fetch` or `origin/`):\n" \
-                  f"{shell_block(cmds['diff_local'])}"
-        else:
-            how = (f"against `origin/{local['base_branch']}` when that remote-tracking ref exists (fetch it first):\n"
-                   f"{shell_block(cmds['fetch_base'] + chr(10) + cmds['diff_remote'])}"
-                   f"   otherwise against `refs/heads/{local['base_branch']}`:\n{shell_block(cmds['diff_local'])}")
         return (f"1. Confirm this prints exactly `{local['head_sha']}`; any other value is `head_drift` "
-                f"(block, never review a moving tip):\n{shell_block(cmds['rev_parse'])}2. Read the diff {how}")
+                f"(block, never review a moving tip):\n{shell_block(cmds['rev_parse'])}2. Read the diff "
+                f"{local_diff_against(common['repo_path'], local)}")
     diff = ctx["diff_forge"]["diff_command"] or f"git -C {shlex.quote(common['repo_path'])} diff"
     base = f" `{base_branch}`" if base_branch else ""
     pin = "Confirm the live head SHA equals the Expected HEAD SHA" if ctx["target_info"]["head_sha"] else \

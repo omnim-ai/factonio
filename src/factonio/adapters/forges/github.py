@@ -14,6 +14,7 @@ from typing import Any, Mapping, Optional
 
 from ...foundation.git_cli import run_gh
 from ...foundation.ports import (
+    ChangeBase,
     ChangeCheck,
     ChangeId,
     ChangeMerge,
@@ -48,6 +49,7 @@ from .common import (
     close_outcome,
     command_error,
     dict_field,
+    forge_sha,
     json_list,
     json_object,
     json_output,
@@ -65,6 +67,11 @@ _THREADS_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){"
     "pullRequest(number:$number){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} "
     "nodes{id isResolved path comments(first:1){nodes{databaseId body author{login __typename}}}}}}}}"
+)
+# `baseRef.target` is the branch tip right now; the PR's own `baseRefOid` can lag behind it.
+_BASE_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$number){headRefOid baseRefName baseRef{target{oid}}}}}"
 )
 _VIEW_FIELDS = "number,state,isDraft,headRefOid,headRefName,baseRefName,mergeable,reviewDecision,statusCheckRollup,url"
 _SUMMARY_FIELDS = "number,headRefName,baseRefName,headRefOid,title,url,isDraft"
@@ -104,13 +111,6 @@ def thread_from_node(node: Mapping[str, Any]) -> ReviewThread:
         is_review_bot=author.get("__typename") == "Bot" or login.endswith("[bot]"),
         comment_id=comment_id if isinstance(comment_id, int) and not isinstance(comment_id, bool) else None,
     )
-
-
-def _head_sha(value: Any, what: str) -> str:
-    try:
-        return validate_full_sha(value, what)
-    except ValueError as exc:
-        raise ForgeError(str(exc)) from None
 
 
 def merge_from_view(data: Mapping[str, Any]) -> ChangeMerge:
@@ -230,7 +230,7 @@ class GitHubForgeAdapter:
         if state is None:
             raise ForgeError(f"gh pr view returned an unknown state {data.get('state')!r}")
         return ChangeState(
-            forge=self.id, change_id=number, state=state, head_sha=_head_sha(data.get("headRefOid"), "headRefOid"),
+            forge=self.id, change_id=number, state=state, head_sha=forge_sha(data.get("headRefOid"), "headRefOid"),
             head_branch=text_field(data, "headRefName"), base_branch=text_field(data, "baseRefName"),
             draft=data.get("isDraft") is True, mergeable=_MERGEABLE.get(text_field(data, "mergeable")),
             approved=_REVIEW_DECISIONS.get(text_field(data, "reviewDecision")),
@@ -245,6 +245,14 @@ class GitHubForgeAdapter:
         if found.change_id != number:
             raise ForgeError(f"gh pr view returned #{found.change_id}, not #{number}")
         return found
+
+    def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
+        owner, name = repo.path.split("/", 1)
+        pull = self._pull_node(repo, ["api", "graphql", "-f", f"query={_BASE_QUERY}", "-f", f"owner={owner}",
+                                      "-f", f"name={name}", "-F", f"number={validate_change_id(change_id)}"])
+        return ChangeBase(
+            base_branch=text_field(pull, "baseRefName"), head_sha=forge_sha(pull.get("headRefOid"), "headRefOid"),
+            base_sha=forge_sha(dict_field(dict_field(pull, "baseRef"), "target").get("oid"), "baseRef.target.oid"))
 
     def _review_threads(self, repo: RepoIdentity, number: int) -> tuple[ReviewThread, ...]:
         owner, name = repo.path.split("/", 1)
@@ -262,13 +270,14 @@ class GitHubForgeAdapter:
                 return tuple(threads)
         raise ForgeError(f"review threads of #{number} exceed {MAX_THREAD_PAGES} pages")
 
-    def _threads_page(self, repo: RepoIdentity, args: list[str]) -> dict[str, Any]:
+    def _pull_node(self, repo: RepoIdentity, args: list[str]) -> dict[str, Any]:
         payload = json_object(self._gh(repo, args), "gh api graphql")
         if payload.get("errors"):
             raise ForgeError(f"gh api graphql returned errors: {payload['errors']!r}")
-        node: Any = payload
-        for key in ("data", "repository", "pullRequest", "reviewThreads"):
-            node = node.get(key) if isinstance(node, dict) else None
+        return dict_field(dict_field(dict_field(payload, "data"), "repository"), "pullRequest")
+
+    def _threads_page(self, repo: RepoIdentity, args: list[str]) -> dict[str, Any]:
+        node = self._pull_node(repo, args).get("reviewThreads")
         if not isinstance(node, dict):
             raise ForgeError("gh api graphql returned no pull request review threads")
         return node

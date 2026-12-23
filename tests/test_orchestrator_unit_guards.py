@@ -23,6 +23,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 # AI Verification-focused: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
+from tests._repo_fixtures import _register as _register_checkout
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -391,7 +392,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
         from factonio.verification.panel import parse_unit_slug
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home, specs=(WS,))
+            _register_checkout(home, REPO, git_repo=True, specs=(WS,))
             pr = spawn_verification_pair(REPO, WS, 5, unit="API-Guards")
             local = spawn_verification_pair(REPO, WS, branch="feat/x", head_sha=SHA, unit="api-guards")
             for res in (pr, local):
@@ -410,7 +411,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
         from factonio.orchestrator import spawn_verification_pair
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home, specs=(WS,))
+            _register_checkout(home, REPO, git_repo=True, specs=(WS,))
             for target in ({"pr_number": 5}, {"branch": "feat/x", "head_sha": SHA}):
                 res = spawn_verification_pair(REPO, WS, rigor="high", panel_models=TWO_VENDORS, unit="api-guards",
                                               **target)

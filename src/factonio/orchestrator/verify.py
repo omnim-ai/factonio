@@ -56,6 +56,7 @@ from .run_documents import require_linked_documents
 from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
+from .verify_identity import pin_change_base, pin_review_base, review_checks, review_key_evidence, review_target
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan, subscribe_specialists
 
@@ -312,6 +313,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
             sp = specialist_round(ctx, conn, specialists)
             record_spawn_verify(ctx, why=ctx["target_why"], evidence={
                 **verify_task_ids(diff_id, bb_id), **models, "rigor": "standard", **fields, **diff_mode,
+                **review_key_evidence(ctx, [models], specialists),
                 **({"specialists": sp["roster"]} if sp is not None else {}),
             })
         # A list, not a generator: every card is subscribed even after one subscription fails.
@@ -436,6 +438,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
                     {k: lane[k] for k in ("vendor", "label", *LANE_ID_KEYS, *LANE_MODEL_KEYS)}
                     for lane in lanes
                 ],
+                **review_key_evidence(ctx, lanes, specialists),
                 **({"specialists": sp["roster"]} if sp is not None else {}),
             })
         # A list, not a generator: every lane is subscribed even after one subscription fails.
@@ -502,7 +505,7 @@ def spawn_verification_pair(
     branch (``branch`` + full ``head_sha``, optional ``base_branch`` defaulting to the repo's default
     branch). Passing both, neither, a local target without a full SHA, an invalid branch ref, or
     ``branch == base`` raises ``ValueError`` before any card is created. Local cards verify the exact
-    local commit (Diff: ``git diff <base_ref>...<head_sha>``; Black-Box: a ``--no-hardlinks`` clone
+    local commit (Diff: ``git diff <base_sha>...<head_sha>``, `pin_review_base`; Black-Box: a ``--no-hardlinks`` clone
     detached at ``head_sha``) with the same barriers and panel fan-out as PR cards.
 
     The receipt-derived evidence (or, without a receipt, ``fast_path``) feeds
@@ -574,6 +577,7 @@ def spawn_verification_pair(
                 "spawned_cards": [], **verify_task_ids(None, None)}
     if not gate["ok"]:
         return mv_blocked(gate)
+    local = pin_review_base(repo, local)
     pinned = local["head_sha"] if local is not None else (head_sha or gate["head_sha"])
     mode, evidence = mv_spawn_inputs(gate, fast_path, effective_rigor)
     ctx = verify_context(repo, workstream, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
@@ -581,7 +585,10 @@ def spawn_verification_pair(
                          unit=clean_unit, mode=mode)
     ctx["resume_of"], ctx["resume_nonce"] = resume_of, uuid.uuid4().hex[:12]
     ctx["resume_decision"] = resume_decision_id(workstream, resume_of) if resume_of is not None else None
-    plan = specialist_plan(ctx, reviewers, local["base_branch"] if local is not None else gate.get("base_branch"))
+    base = local["base_branch"] if local is not None else gate.get("base_branch")
+    ctx["review_target"] = review_target(ctx, repo, base, pin_change_base(repo, pr, pinned, base))
+    ctx["review_checks"] = review_checks(ctx, gate, mode, rigor=effective_rigor, has_ui=ui)
+    plan = specialist_plan(ctx, reviewers, base)
     with board_lock(board):
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
         require_linked_documents(ctx, behavior=receipt is None)

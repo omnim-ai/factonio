@@ -19,6 +19,7 @@ from typing import Optional
 
 from ...foundation.git_cli import dirty_status_entries, run_git, run_git_ro
 from ...foundation.ports import (
+    ChangeBase,
     ChangeId,
     ChangeMerge,
     ChangeState,
@@ -473,6 +474,9 @@ class LocalForgeAdapter:
 
     def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
         raise ForgeError("a local branch has no forge merge record")
+
+    def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
+        raise ForgeError("a local branch has no forge diff")
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         return None

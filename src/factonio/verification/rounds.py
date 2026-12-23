@@ -4,15 +4,22 @@ The one implementation of round grouping (desktop `computeUnitRounds`); `metrics
 and the ledger reads which recorded run of a Card a later Card saw: `stamped_run_seen` from the source run and head the
 later Card's header recorded when its prior findings were read (`prior_sources_stamp`), else (a Card created before
 that stamp) `run_seen` from the board's run ids and timestamps.
+
+`review_key` names the work a Verify round was asked to do, so two rounds are equivalent exactly when their keys match.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
+from ..foundation.ports import RepoIdentity
+from ..foundation.validators import full_sha_or_none
 from ..foundation.vocabulary import normalize_card_phase
 
 Card = Mapping[str, Any]
@@ -158,3 +165,74 @@ def stamped_run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, 
         if run_id is not None and str(run.get("id")) == run_id and head_of(run) == head:
             return relation, None if relation == "bound" else run
     return "unknown", None
+
+
+REVIEW_KEY_VERSION = 1
+
+
+@dataclass(frozen=True)
+class ReviewTarget:
+    """What a Verify round reviews: a numbered ``change`` or a local ``branch``, never both. ``base_commit`` is the
+    live tip of a change's base branch on its forge, or the base Mechanical Verification checked for a local branch
+    (``None``: unresolved, which never equals a known commit). ``review_base`` is the commit a local branch's reviewers
+    diff against, or the base of a change's diff where its forge stores one (else ``None``)."""
+
+    repository: RepoIdentity
+    workstream: str
+    unit: Optional[str]
+    parent: Optional[str]
+    change: Optional[int]
+    branch: Optional[str]
+    base_branch: Optional[str]
+    base_commit: Optional[str]
+    review_base: Optional[str]
+    head_sha: Optional[str]
+
+
+@dataclass(frozen=True)
+class ReviewModel:
+    provider: Optional[str]
+    model: Optional[str]
+    reasoning_effort: Optional[str]
+
+
+@dataclass(frozen=True)
+class ReviewLane:
+    """One Code Check and its Behavior Check (``None``: earned Code-only)."""
+
+    code: ReviewModel
+    behavior: Optional[ReviewModel]
+
+
+@dataclass(frozen=True)
+class ReviewSpecialist:
+    id: str
+    role: str
+    brief_sha256: str
+    model: ReviewModel
+
+
+@dataclass(frozen=True)
+class ReviewPolicy:
+    """How a Verify round reviews, as resolved: never a raw override or where a value was configured."""
+
+    rigor: str
+    ci_policy: Optional[str]
+    has_ui: Optional[bool]
+    diff_mode: str
+    exploratory_checks: bool
+    lanes: tuple[ReviewLane, ...]  # in Panel order; a repeated member counts
+    specialists: tuple[ReviewSpecialist, ...]
+
+
+def review_key(target: ReviewTarget, policy: ReviewPolicy) -> Optional[str]:
+    """The opaque key of the review ``target`` and ``policy`` describe: equal for equivalent requests, different when
+    any field differs (the order of independent specialists does not count). ``None`` without a full head commit: an
+    unpinned request is never equivalent to another. It identifies work, never a Verdict or a permission."""
+    head = full_sha_or_none(target.head_sha)
+    if head is None:
+        return None
+    payload = {"v": REVIEW_KEY_VERSION, "target": {**asdict(target), "head_sha": head},
+               "policy": {**asdict(policy), "specialists": sorted(map(asdict, policy.specialists), key=lambda s: s["id"])}}
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return f"rk{REVIEW_KEY_VERSION}_{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
