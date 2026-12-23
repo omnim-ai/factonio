@@ -1240,5 +1240,38 @@ class TestV2InboxRouteProperties(unittest.TestCase):
                     self.assertEqual([n["item_id"] for n in summary["needs"]], [i["id"] for i in mine[:3]])
 
 
+class TestDefineDeadlineInbox(unittest.TestCase):
+    def test_deadline_without_checkout_does_not_accuse_define_of_edits(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from dashboard.plugin_api import router
+        from factonio import trail
+
+        with isolated_hermes_home(stores=True) as home, connect_closing(db_path=home / "kanban.db") as conn:
+            cid = kanban_db.create_task(conn, title="[define] Queue policy", assignee="factonio",
+                                        tenant="ws-deadline", skills=["factonio:define"])
+            run_id = kanban_db.claim_task(conn, cid).current_run_id
+            trail.log_decision("role_drift", workstream="ws-deadline", card_id=cid, phase="define", actor="worker",
+                               why="A Define Card reached its time limit without its primary output.", result="blocked",
+                               evidence={"run_id": run_id, "checkouts": [], "total": 0,
+                                         "primary_output": "spec.md", "limit_seconds": 1800})
+            self.assertTrue(kanban_db.block_task(conn, cid, reason="role_drift", kind="needs_input"))
+            app = FastAPI()
+            app.include_router(router, prefix="/api/plugins/factonio")
+            with TestClient(app) as client:
+                response = client.get("/api/plugins/factonio/v2/inbox")
+            self.assertEqual(response.status_code, 200, response.text)
+            [item] = [i for i in response.json()["items"] if i["card_id"] == cid]
+            brief = item["intervention"]
+            self.assertEqual(brief["condition"]["code"], "role_drift")
+            self.assertNotIn("modified tracked files", brief["headline"].lower())
+            self.assertNotIn("modified tracked files", brief["why"].lower())
+            self.assertIn("spec.md", brief["headline"] + " " + brief["why"])
+            self.assertNotIn("recheck_blocker", [action["kind"] for action in item["actions"]])
+
+
 if __name__ == "__main__":
     unittest.main()
