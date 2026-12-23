@@ -422,6 +422,16 @@ def names_other_change(meta: Mapping[str, Any], target: ReviewTarget) -> bool:
     return said is not None and not same
 
 
+def delivered_target(facts: FindingFacts, build: Mapping[str, Any]) -> ReviewTarget:
+    """The `delivery_target` of a done Build whose ``change_id`` agrees with it, else ``ValueError``."""
+    target = delivery_target(facts, build)
+    if target is None:
+        raise selection_refusal(f"Build {build['id']} records no single Repository, Change (or branch and base) and full head")
+    if names_other_change(completed_run(facts.runs, build)[1], target):
+        raise selection_refusal(f"Build {build['id']}'s `change_id` is malformed or is not the Change or branch it delivered")
+    return target
+
+
 def _contradicts(meta: Mapping[str, Any], repo: Mapping[str, Any], target: ReviewTarget) -> bool:
     """Does a reviewer's completion ``meta`` name another Repository (forge, host and path), Change, branch, base
     or head than ``target`` of the registry entry ``repo``, or state one of them malformed?"""

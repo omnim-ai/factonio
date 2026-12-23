@@ -64,7 +64,7 @@ from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .pause import round_card_ids, round_lane_ids
 from .review_correction import (
     SEED_BRANCH_RE, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, build_corrections, completed_run,
-    correction_failures, delivery_target, header_stamp as _one, lane_cards, names_other_change, repo_names, reports_target,
+    correction_failures, delivered_target, delivery_target, header_stamp as _one, lane_cards, repo_names, reports_target,
     round_target, selection_refusal, specialist_finding,
 )
 from .rounds import board_order, round_lanes
@@ -890,14 +890,9 @@ def _current_delivery(facts: FindingFacts) -> tuple[Mapping[str, Any], Mapping[s
     if not builds:
         raise selection_refusal("the Unit has no Build to continue")
     build = builds[-1]
-    run, handoff = completed_run(facts.runs, build)
-    if not run:
+    if not completed_run(facts.runs, build)[0]:
         raise selection_refusal(f"the Unit's newest Build {build['id']} is not done; an earlier Build's review is superseded")
-    target = delivery_target(facts, build)
-    if target is None:
-        raise selection_refusal(f"Build {build['id']} records no single Repository, Change (or branch and base) and full head")
-    if names_other_change(handoff, target):
-        raise selection_refusal(f"Build {build['id']}'s `change_id` is malformed or is not the Change or branch it delivered")
+    target = delivered_target(facts, build)
     row = next((r for r in reversed(facts.rounds) if r["evidence"].get("unit") == facts.unit
                 and not r.get("is_superseded")), None)
     if row is None:
