@@ -12,6 +12,7 @@ from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base, repo_identity
 from ..repos.git_ops import is_local_only_repo
 from ..trail import scrub_public
 from ..verification.rounds import ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, review_key
+from .common import effective_ui
 from .mechanical_verify import git_ok, mv_base_ref
 
 
@@ -82,7 +83,7 @@ def review_checks(ctx: Mapping[str, Any], gate: Mapping[str, Any], mode: Optiona
     """The `ReviewPolicy` fields that are not reviewers. No earned ``mode`` is the full review it stands for."""
     return {
         "rigor": rigor, "ci_policy": gate.get("gate_verify_on_ci"),
-        "has_ui": has_ui if isinstance(has_ui, bool) else None,
+        "has_ui": effective_ui(gate.get("receipt") or {}, has_ui),
         "diff_mode": "full" if mode is None else mode["diff_mode"],
         "exploratory_checks": not ctx["zero_scope"] and (mode is None or mode["exploratory_checks_required"] is not False),
     }

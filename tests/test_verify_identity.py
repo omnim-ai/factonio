@@ -343,6 +343,54 @@ class TestVerifyIdentityTarget(unittest.TestCase):
             self.assertEqual((len(set(keys)), key(base, base)), (3, keys[0]))
 
 
+class TestVerifyIdentityCachedUi(unittest.TestCase):
+    """The UI choice the key binds is the one the round reviews under, through real passing receipts and their reuse."""
+
+    def _rounds(self, shape: dict[str, Any], head: str, unit: str,
+                *choices: tuple[Any, Optional[bool]]) -> list[Optional[str]]:
+        """The key of each ``(requested, effective)`` UI choice, in order for ``unit``: every round rests on the first
+        one's receipt, and only a standard round effectively without UI is Code-only."""
+        from factonio.orchestrator import spawn_verification_pair
+
+        keys, receipts = [], set()
+        for requested, effective in choices:
+            res = spawn_verification_pair("acme/svc", WS, branch="feat", head_sha=head, unit=unit, has_ui=requested,
+                                          gate_verify_on_ci="never", **shape)
+            self.assertTrue(res["ok"], res)
+            receipts.add(res["mechanical_verify_decision_id"])
+            code_only = shape["rigor"] == "standard" and effective is False
+            self.assertEqual((res["blackbox_mode"], res["verification_mode"]["diff_mode"]),
+                             ("mechanical_only", "fast_path") if code_only else ("full", "full"), (unit, requested))
+            keys.append(_key())
+        self.assertEqual((len(receipts), None in receipts, None in keys), (1, False, False))
+        return keys
+
+    def test_verify_identity_policy_cached_ui_binds_the_effective_choice(self):
+        from factonio.config.config import run_data_dir
+
+        for shape in ({"rigor": "standard"}, {"rigor": "high", "panel_models": TWO_VENDORS}):
+            with isolated_hermes_home(stores=True) as home:
+                repo, _, head = _feature_repo(home, globs=["svc/*.py"])
+                _register_repo(repo, specs=(WS,))
+                for cached in (False, True):
+                    with self.subTest(rigor=shape["rigor"], cached=cached):
+                        first, omitted, again, other, after, malformed = self._rounds(
+                            shape, head, f"ui-{cached}".lower(), (cached, cached), (None, cached), (cached, cached),
+                            (not cached, not cached), (None, cached), ("false", None))
+                        self.assertEqual([omitted, again, after], [first] * 3)
+                        self.assertEqual(len({first, other, malformed}), 3, "a malformed choice is unknown")
+                with self.subTest(rigor=shape["rigor"], cached=None):
+                    unknown, again, ui, no_ui, after = self._rounds(
+                        shape, head, "ui-unknown", (None, None), (None, None), (True, True), (False, False), (None, None))
+                    self.assertEqual([again, after], [unknown] * 2)
+                    self.assertEqual(len({unknown, ui, no_ui}), 3)
+                with self.subTest(rigor=shape["rigor"], cached=False, design=True):
+                    _write(run_data_dir(WS), "design/DESIGN.md", "# Design\n")
+                    omitted, ui, no_ui = self._rounds(shape, head, "ui-false", (None, True), (True, True), (False, False))
+                    self.assertEqual(omitted, ui, "design artifacts outrank the receipt")
+                    self.assertNotEqual(no_ui, ui, "an explicit False outranks design artifacts")
+
+
 class TestVerifyIdentityPolicy(unittest.TestCase):
     """The recorded key over resolved review policy, with Mechanical Verification stubbed."""
 

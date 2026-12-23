@@ -30,7 +30,7 @@ from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechani
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
 from ..foundation.validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, WORK_ROOT_WARNING
-from .common import facade, mapping_or_empty, optional_unit, unit_field
+from .common import effective_ui, facade, mapping_or_empty, optional_unit, unit_field
 from .verify_cards import receipt_behavior_rule, resolve_verify_target, verification_mode, verify_task_ids
 
 MV_RECEIPT_FIELDS = (
@@ -142,7 +142,8 @@ def mv_mode(t: dict[str, Any], receipt: dict[str, Any], has_ui: Any, globs: Any)
     accepted a journey loosening)."""
     if receipt.get("status") != "pass" or receipt.get("harness_present") is not True or ACCEPTED_KEY in receipt:
         return None
-    return derive_fast_path_from_receipt(receipt, rigor=t["rigor"], has_ui=has_ui, pure_core_globs=globs)
+    ui = effective_ui(receipt, has_ui) is not False  # unknown reviews as a UI change: full verification
+    return derive_fast_path_from_receipt(receipt, rigor=t["rigor"], has_ui=ui, pure_core_globs=globs)
 
 
 def mv_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional[str], actor: str) -> str:
