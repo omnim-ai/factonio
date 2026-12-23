@@ -105,7 +105,8 @@ seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once a
            archived) and "verify" (a done build Card with a target). Archived Cards stay out of live lists.
     TARGET {"pr_number": N} (an open Change) or {"branch": "name"} (unpublished), plus "base_branch" and the full
            "head_sha", on the Workstream's repo; Workstreams of one repo naming the same pr_number agree on its
-           head_sha and base_branch (each Workstream's newest Build of it counts)
+           head_sha and base_branch (each Workstream's newest Build of it counts). Optional "stack_parent_pr": N
+           stamps only this Build as stacked on Change N; it seeds neither that Change nor its Merge Gate snapshot
     VERIFY {"code": LANE, "behavior": LANE} (standard) or {"panel": [{"vendor": "openai", "code": LANE,
            "behavior": LANE}, {"vendor": "anthropic", ...}]} (2 to 4 distinct vendors, rigor high), plus optional
            "specialists": [{"reviewer": "<policy id>", "id", "status", "verdict"}] naming each reviewer of the

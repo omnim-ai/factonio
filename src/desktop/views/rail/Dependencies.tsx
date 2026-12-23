@@ -3,6 +3,8 @@
 // card's lines under its line 2, the `Planned · No card yet` group and the reason lines `Why?` shows. Every Unit named
 // is its exact served title, a link that focuses its card in this workstream; a node with no card is plain text.
 import type { DependencyNodeV2, DependencyPlanV2, QueueReasonV2, UnitSummaryV2, WorkstreamSummaryV2 } from '../../types/api.generated'
+import type { PluginContext } from '@hermes/plugin-sdk'
+import { ReasonSentence } from '../../components/QueueReason'
 import { CHEVRON } from '../../components/Disclosure'
 
 /** The served plan; null when absent (an older backend), null (no usable plan) or outside the contract. */
@@ -41,9 +43,9 @@ function UnitRef({ units, onGo, unitKey, title }: Named & { unitKey: string | nu
 }
 
 /** A served reason: its sentence, then each Unit it names (a key with no served card is left out: no title to show). */
-export function ReasonLines({ reason, units, onGo }: Named & { reason: QueueReasonV2 }) {
+export function ReasonLines({ ctx, reason, units, onGo }: Named & { ctx: PluginContext; reason: QueueReasonV2 }) {
   return [
-    <p key="s" className="fc2-dep-why">{reason.sentence}</p>,
+    <p key="s" className="fc2-dep-why"><ReasonSentence ctx={ctx} reason={reason} /></p>,
     ...reason.on.filter(k => units.some(u => u.key === k)).map(k => <UnitRef key={`on/${k}`} units={units} onGo={onGo} unitKey={k} title={k} />),
   ]
 }
@@ -59,12 +61,12 @@ function Parents({ plan, node, units, onGo }: Named & { plan: DependencyPlanV2; 
 }
 
 /** An open `Dependencies` row's lines on one card: its served reason, then its plan parents or that it is outside. */
-export function UnitDependencies({ plan, unit, units, onGo }: Named & { plan: DependencyPlanV2; unit: UnitSummaryV2 }) {
+export function UnitDependencies({ ctx, plan, unit, units, onGo }: Named & { ctx: PluginContext; plan: DependencyPlanV2; unit: UnitSummaryV2 }) {
   const reason = reasonOf(unit)
   const node = plan.nodes.find(n => n.unit_key === unit.key)
   const outside = node === undefined && plan.outside_unit_keys.includes(unit.key)
   return <div className="fc2-dep" data-unit={unit.key}>
-    {reason === null ? null : <ReasonLines key="r" reason={reason} units={units} onGo={onGo} />}
+    {reason === null ? null : <ReasonLines key="r" ctx={ctx} reason={reason} units={units} onGo={onGo} />}
     {node === undefined ? null : <Parents key="p" plan={plan} node={node} units={units} onGo={onGo} />}
     {outside ? <p key="o" className="fc2-dep-note">{'This Unit is outside the plan.'}</p> : null}
   </div>

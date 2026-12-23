@@ -47,7 +47,7 @@ const INBOX = { scope: 'session', version: 'i', summary: { need_you_count: 0, ru
 
 let served: Rec = LIST()
 
-function mountRail(list: Rec): Mounted {
+function mountRail(list: Rec, ctx: Rec = {}): Mounted {
   served = list
   const status = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: { need_you_count: 0, running_count: 0, preview: [] } }
   env.queryData = { v2: (o: UseQueryOptions<unknown>) => {
@@ -55,7 +55,7 @@ function mountRail(list: Rec): Mounted {
     const k = (o.queryKey as QueryKey).slice(2).join('/')
     return (Object.hasOwn(answers, k) ? { data: answers[k], isLoading: false, isError: false } : { data: undefined, isLoading: true, isError: false }) as QueryResult
   } }
-  return mountArea('pane', { focused: S, storage: makeStorage() })
+  return mountArea('pane', { focused: S, storage: makeStorage(), ctx })
 }
 
 const section = (tree: unknown, id = 'alpha') => get(tree, n => n.type === 'section' && n.props['data-ws'] === id, `workstream ${id}`)
@@ -220,6 +220,26 @@ describe('rail Unit dependencies', () => {
     const alpha = section(m.render(), 'alpha')
     expect([depsRow(alpha), whys(alpha), find(alpha, hasCls('fc2-dep'))]).toEqual([null, [], null])
     expect(whys(section(m.render(), 'beta'))).toEqual([['pr:570', WHY], ['pr:568', WHY]])
+  })
+
+  test('a stacked Unit\'s reason links just its reference to the parent Change, with a plan (beside its plan links) and without one', async () => {
+    const url = 'https://github.com/omnim-ai/factonio/pull/568'
+    const stack = { kind: 'stack_parent', sentence: "Its Build passed. It's stacked on #568, which hasn't landed yet.", on: [], parent: { ref: '#568', url, unit_key: null } }
+    const units = [unit('pr:570', T4, 'Queued', { queue_reason: stack }), ...UNITS.slice(1)]
+    for (const plan of [PLAN, null]) {
+      const opened: string[] = []
+      const m = mountRail(LIST(ws('alpha', units, { dependency_plan: plan })), { os: { openExternal: async (u: string) => { opened.push(u); return true } } })
+      fire(find(card(section(m.render()), 'pr:570'), byAttr('data-action', 'why')))
+      const shown = must(lines(section(m.render()), 'pr:570')).node
+      const refs = findAll(shown, byAttr('data-action', 'open-parent')).map(h => h.node)
+      expect(refs.map(r => [r.type, normText(r), r.props['href']])).toEqual([['a', '#568', url]])
+      expect(normText(get(shown, hasCls('fc2-dep-why'))).replace(' ,', ',')).toBe(stack.sentence)
+      expect(linksIn(shown)).toEqual(plan === null ? [] : [[T2, 'pr:568'], [T3, 'pr:571']])
+      const before = env.navigations.length
+      fire(find(shown, byAttr('data-action', 'open-parent')))
+      await Promise.resolve(); await Promise.resolve()
+      expect([opened, env.navigations.length, must(lines(section(m.render()), 'pr:570')).node.type]).toEqual([[url], before, 'div'])
+    }
   })
 
   test('styles: wrapped full text, 24 px controls, a visible highlight, dashed planned frame', () => {

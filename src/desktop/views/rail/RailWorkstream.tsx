@@ -71,10 +71,10 @@ interface DepsState {
 type UnitsProps = SectionProps & { units: readonly UnitSummaryV2[]; detail: ScreenQuery<WorkstreamDetailResponse>; paused: boolean; deps: DepsState; listId: string }
 
 /** A Queued badge with a served reason: opens `Dependencies` at its card when the row exists, else its reason inline. */
-function whyOf(u: UnitSummaryV2, ws: WorkstreamSummaryV2, deps: DepsState): WhyLink | null {
+function whyOf(ctx: PluginContext, u: UnitSummaryV2, ws: WorkstreamSummaryV2, deps: DepsState): WhyLink | null {
   const reason = reasonOf(u)
   if (reason === null) return null
-  return { reason: <ReasonLines reason={reason} units={ws.units} onGo={deps.onGo} />, open: deps.plan === null ? null : () => deps.onWhy(u.key) }
+  return { reason: <ReasonLines ctx={ctx} reason={reason} units={ws.units} onGo={deps.onGo} />, open: deps.plan === null ? null : () => deps.onWhy(u.key) }
 }
 
 function Units({ ctx, ws, units, items, taxonomy, open, detail, paused, shown, deps, listId }: UnitsProps) {
@@ -85,8 +85,8 @@ function Units({ ctx, ws, units, items, taxonomy, open, detail, paused, shown, d
       const [status, fallback] = unitOpenRule(u)
       return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} id={id} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)}
         taxonomy={taxonomy} open={open.isOpen(id, status, fallback)} onOpen={next => open.set(id, status, fallback, next)} disclosure={open} focus={shown?.id === id ? shown.at : null}
-        jump={deps.jump?.key === u.key ? deps.jump.at : null} lit={deps.open && deps.lit?.key === u.key ? deps.lit.at : null} why={whyOf(u, ws, deps)}
-        deps={plan === null ? null : <UnitDependencies key="deps" plan={plan} unit={u} units={ws.units} onGo={deps.onGo} />} />
+        jump={deps.jump?.key === u.key ? deps.jump.at : null} lit={deps.open && deps.lit?.key === u.key ? deps.lit.at : null} why={whyOf(ctx, u, ws, deps)}
+        deps={plan === null ? null : <UnitDependencies key="deps" ctx={ctx} plan={plan} unit={u} units={ws.units} onGo={deps.onGo} />} />
     })}
   </ul>
 }

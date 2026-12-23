@@ -431,7 +431,7 @@ class TestRoutes(unittest.TestCase):
             self.assertEqual(plan["outside_unit_keys"], [])
             reasons = {u["key"]: u["queue_reason"] for u in detail["units"]}
             self.assertEqual(reasons[plan["nodes"][1]["unit_key"]],
-                             {"kind": "upstream_unit", "sentence": ONE, "on": [plan["nodes"][0]["unit_key"]]})
+                             {"kind": "upstream_unit", "sentence": ONE, "on": [plan["nodes"][0]["unit_key"]], "parent": None})
             self.assertEqual(reasons[plan["nodes"][2]["unit_key"]]["kind"], "verify_not_started")
             other_summary, other = _both(client, "ws-other")
             _agree(self, other_summary, other)
@@ -532,7 +532,8 @@ class TestRoutes(unittest.TestCase):
                 summary, detail = _both(_client()[1], "ws-q")
                 _agree(self, summary, detail)
                 self.assertEqual({u["key"]: u["queue_reason"] for u in detail["units"]},
-                                 {"pr:acme/api#1": {"kind": "upstream_unit", "sentence": ONE, "on": ["pr:acme/api#2"]},
+                                 {"pr:acme/api#1": {"kind": "upstream_unit", "sentence": ONE, "on": ["pr:acme/api#2"],
+                                                    "parent": None},
                                   "pr:acme/api#2": None})
 
     def test_unsafe_inputs_are_absent(self):
@@ -582,6 +583,454 @@ class TestRoutes(unittest.TestCase):
                 _both(client)
                 _both(client, "ws-other")
             self.assertEqual(_changed(before, enrichment_snapshot(home)), set())
+
+
+STACKED = "Its Build passed. It's stacked on {}, which hasn't landed yet."
+HEAD = "a" * 40
+GITHUB = ("acme/api", "https://github.com/acme/api/pull/{}", "github", "#{}")
+GITLAB = ("group/sub/api", "https://gitlab.example.com:8443/group/sub/api/-/merge_requests/{}", "gitlab", "!{}")
+
+
+def _stacked(cid: str, unit: str, parent: Optional[int], offset: int, repo: str = "acme/api", status: str = "done",
+             **meta: Any) -> dict[str, Any]:
+    """A Build Card whose header the product's own `stack_sections` stamps as stacked on ``parent`` (none: unstacked)."""
+    from factonio.orchestrator.build import stack_sections
+
+    row = _build(cid, unit, status, offset, **{"repo": repo, "head_sha": HEAD, **meta})
+    lines = stack_sections(full_repo=repo, target_base="feature/parent", default_branch="main", stack_parent_pr=parent,
+                           publish_policy="auto")[0] if parent is not None else ""
+    return {**row, "body": f"## Factonio Build Card\n- Repository: `{repo}` (`/srv/checkout`)\n- Unit: `{unit}`\n"
+                           f"{lines}\n## Unit\n- Stack parent Change: `{repo}#999`\n"}
+
+
+class TestStackParent(unittest.TestCase):
+    """`stack_parent` through the real routes: ``t_kid`` (passed Build, no Verify) stacks on a Change ``t_par`` serves."""
+
+    def setUp(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        self.t0 = datetime.now(timezone.utc).replace(microsecond=0)
+        self.after = lambda s: self.t0 + timedelta(seconds=s)
+        self.now = self.after(1)
+        clock = mock.patch("factonio.projections.ci_freshness.now_ms", lambda: int(self.now.timestamp() * 1000))
+        clock.start()
+        self.addCleanup(clock.stop)
+        forge = mock.patch("factonio.repos.kick_gate_refresh_if_due", return_value=None)  # `/cards` refreshes nothing
+        self.kick = forge.start()
+        self.addCleanup(forge.stop)
+
+    def _seed(self, home: Path, rows: list[dict[str, Any]], workstream: str = "ws-s", links: Any = ()) -> None:
+        _fixtures()[1]._insert_cards(home / "kanban.db", workstream, rows, links=links)
+
+    def _register(self, home: Path, target: Any = GITHUB) -> None:
+        from factonio.repos import add_repo
+
+        spec = target[0] if target is GITHUB else target[1].partition("/-/")[0]
+        add_repo(spec, local_path=str(home / "dev" / "api"), clone=False, inspect_remote=False, forge=target[2])
+
+    def _observe(self, number: int, target: Any = GITHUB, at: Any = None, state: str = "OPEN", ok: bool = True,
+                 head: Optional[str] = HEAD) -> None:
+        from factonio.trail.gate_snapshots import capture_gate_snapshot
+
+        gate = {"ok": ok, "repo": target[0], "state": state, "head_sha": head, "head_rollup_state": "SUCCESS",
+                "error": None if ok else "HTTP 502",
+                "check_details": [{"name": "ci", "status": "pass", "optional": False, "duration_s": 1.0}] if ok else []}
+        self.assertIsNotNone(capture_gate_snapshot(gate, repo_slug=target[0].replace("/", "-"), forge=target[2],
+                                                   change_id=number, url=target[1].format(number), now=at or self.t0))
+
+    def _land(self, number: int, slug: str, workstream: Optional[str]) -> None:
+        from factonio import trail
+
+        self.assertTrue(trail.log_decision("land_change", workstream=workstream, repo_slug=slug, phase="merge",
+                                           why="Landed", result="merged", evidence={"change_id": number})["id"])
+
+    def _reason(self, client: Any, workstream: str = "ws-s", title: str = "t_kid") -> dict[str, Any]:
+        summary, detail = _both(client, workstream)
+        _agree(self, summary, detail)
+        reason: dict[str, Any] = next(u["queue_reason"] for u in detail["units"] if u["title"] == title)
+        return reason
+
+    def _linked(self, number: int, target: Any = GITHUB) -> dict[str, Any]:
+        ref = target[3].format(number)
+        return {"kind": "stack_parent", "sentence": STACKED.format(ref), "on": [],
+                "parent": {"ref": ref, "url": target[1].format(number), "unit_key": None}}
+
+    ORDINARY = {"kind": "verify_not_started", "sentence": VERIFY, "on": [], "parent": None}
+
+    def _pair(self, home: Path, target: Any = GITHUB, parent: int = 568) -> None:
+        self._register(home, target)
+        self._seed(home, [_stacked("t_par", "par", None, 0, target[0], "running", pr_number=parent),
+                          _stacked("t_kid", "kid", parent, 1, target[0], pr_number=700)])
+
+    def test_an_open_github_parent_is_linked_in_every_scope_cold_warm_and_restarted(self):
+        from factonio.projections import memo, stack_parent
+
+        with _home() as home:
+            self._pair(home)
+            self._observe(568)
+            client = _client()[1]
+            self.assertEqual(self._reason(client), self._linked(568))
+            for params in ({"scope": "session", "session_id": "sess_repro"}, {"scope": "global", "limit": 1},
+                           {"scope": "global", "focus_session": "sess_repro"}, {"scope": "global", "repo": "acme-api"}):
+                with self.subTest(params):
+                    body = client.get(f"{API}/v2/workstreams", params=params).json()
+                    self.assertIn(self._linked(568), [u["queue_reason"] for u in body["workstreams"][0]["units"]])
+            memo.clear()  # a restarted process restores the persisted view
+            self.assertEqual(self._reason(client), self._linked(568))
+            self.now = self.after(180)  # restored and warm views expire at the gate deadline too, without a write
+            self.assertEqual(self._reason(client), self.ORDINARY)
+            self.assertEqual(stack_parent.at([], 0), {})
+
+    def test_a_closed_gitlab_parent_on_a_custom_host_is_linked_until_a_landing_is_recorded_anywhere(self):
+        for workstream in ("ws-s", "ws-elsewhere"):
+            with self.subTest(landed_by=workstream), _home() as home:
+                self._pair(home, GITLAB, 73)
+                self._observe(73, GITLAB, state="CLOSED")
+                client = _client()[1]
+                self.assertEqual(self._reason(client), self._linked(73, GITLAB))
+                self._land(74, "group-sub-api", workstream)
+                self.assertEqual(self._reason(client), self._linked(73, GITLAB))
+                self._land(73, "group-sub-api", workstream)
+                self.assertEqual(self._reason(client), self.ORDINARY)
+
+    def test_a_direct_upstream_wait_wins(self):
+        with _home() as home:
+            self._pair(home)
+            self._seed(home, [{"id": "t_fix", "title": "[verify:code] acme/api#700", "status": "todo",
+                               "skill": "factonio:verify-code", "offset": 2}], links=[("t_kid", "t_fix"), ("t_par", "t_fix")])
+            self._observe(568)
+            self.assertEqual(self._reason(_client()[1]), {"kind": "upstream_unit", "sentence": ONE,
+                                                          "on": ["pr:acme/api#568"], "parent": None})
+
+    def test_a_change_only_another_workstream_serves_is_never_named(self):
+        with _home() as home:
+            self._register(home)
+            self._seed(home, [_stacked("t_par", "par", None, 0, status="running", pr_number=568)], "ws-other")
+            self._seed(home, [_stacked("t_kid", "kid", 568, 1, pr_number=700),
+                              _stacked("t_twin", "twin", 568, 2, status="todo")])  # its text alone names #568
+            self._observe(568)
+            self.assertEqual(self._reason(_client()[1]), self.ORDINARY)
+
+    def _parent(self, home: Path, target: Any = GITHUB, number: int = 568, runs: Any = (), **row: Any) -> None:
+        """``t_par`` (a done Build in the header shape of Factonio's Cards: its own ``- Pull Request:`` line) whose
+        ``runs`` recorded these metadata (at `HEAD`, the observed head), oldest first, and ``t_kid`` stacked on ``number``."""
+        self._register(home, target)
+        par = _stacked("t_par", "par", None, 0, target[0])
+        par["body"] = par["body"].replace("- Unit:", f"- Pull Request: `{target[0]}#{number}`\n- Unit:", 1)
+        self._seed(home, [{**par, "meta": None, **row}, _stacked("t_kid", "kid", number, 1, target[0], pr_number=700)])
+        self._record(home, runs)
+        self._observe(number, target)
+
+    def _record(self, home: Path, runs: Any) -> None:
+        import sqlite3
+
+        with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+            for meta in runs:
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                             "VALUES ('t_par', 'factonio', 'completed', 1, 2, 'completed', ?)",
+                             (json.dumps({"head_sha": HEAD, **meta}),))
+            conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_par', 'completed', 2)")
+
+    def _reads(self, client: Any) -> list[dict[str, Any]]:
+        return [self._reason(client), self._reason(client)]  # cold, then warm; each a list and a detail read
+
+    def test_a_build_naming_its_own_recorded_change_still_serves_it(self):
+        url, record = GITHUB[1].format(568), {"repo": "acme/api", "pr_number": 568}
+        for name, row in {"its header": {}, "its title": {"title": "[build] acme/api#568"},
+                          "its result": {"result": f"Published {url}"},
+                          "another Change too": {"title": "[build] acme/api#570 follow-up"}}.items():
+            with self.subTest(name), _home() as home:
+                self._parent(home, runs=[record], **row)
+                self.assertEqual(self._reads(_client()[1]), [self._linked(568)] * 2)
+        for name, runs in {"its URL alone": [{"published_pr": url}], "every field": [{**record, "published_pr": url, "pr_url": url}],
+                           "its registry slug": [{"repo": "acme-api", "pr_number": 568, "published_pr": url}],
+                           "a newest run without a repository": [record, {"pr_number": 568}],
+                           "a Retry that corrected it": [{**record, "pr_number": 570}, record]}.items():
+            with self.subTest(name), _home() as home:
+                self._parent(home, runs=runs)
+                self.assertEqual(self._reads(_client()[1]), [self._linked(568)] * 2)
+        with _home() as home:  # a self-hosted forge
+            self._parent(home, GITLAB, 73, [{"repo": GITLAB[0], "pr_number": 73, "published_pr": GITLAB[1].format(73)}])
+            self.assertEqual(self._reads(_client()[1]), [self._linked(73, GITLAB)] * 2)
+
+    def test_a_build_whose_records_do_not_prove_the_change_its_text_names_serves_none(self):
+        url, record = GITHUB[1].format(568), {"repo": "acme/api", "pr_number": 568}
+        for name, runs in {
+            "no run": [], "no target": [{"head_sha": HEAD}], "a number without a repository": [{"pr_number": 568}],
+            "another number": [{**record, "pr_number": 570}], "another Change's URL": [{**record, "pr_url": GITHUB[1].format(570)}],
+            "a URL of another number": [{**record, "pr_number": 570, "published_pr": url}],
+            "a URL of another repository": [{**record, "repo": "acme/web", "published_pr": url}],
+            "two URLs": [{"published_pr": url, "pr_url": GITHUB[1].format(570)}],
+            "an unreadable URL": [{**record, "published_pr": "#568"}], "an unreadable number": [{"pr_number": "568", "published_pr": url}],
+            "a boolean number": [{"pr_number": True, "published_pr": url}], "an unreadable repository": [{**record, "repo": ["acme/api"], "pr_url": url}],
+            "an unreadable newest run": [record, {**record, "published_pr": 568}],
+        }.items():
+            with self.subTest(name), _home() as home:
+                self._parent(home, runs=runs)
+                self.assertEqual(self._reads(_client()[1]), [self.ORDINARY] * 2)
+
+    def test_a_build_recorded_under_its_registry_slug_alone_serves_its_change(self):
+        for name, target, number, slug in (("github", GITHUB, 568, "acme-api"), ("gitlab subgroup", GITLAB, 73, "group-sub-api"),
+                                           ("spelled otherwise", GITHUB, 568, " Acme-API ")):
+            with self.subTest(name), _home() as home:
+                self._parent(home, target, number, [{"repo": slug, "pr_number": number, "head_sha": HEAD}])
+                self.assertEqual(self._reads(_client()[1]), [self._linked(number, target)] * 2)
+
+    def test_a_slug_that_names_no_one_repository_serves_none(self):
+        """The registered slug links; one that is unregistered, another Repository's or shared by two entries does not."""
+        from factonio.config.config import list_repos, save_repos_store
+
+        for name, slug, extra, linked in (
+            ("registered", "acme-api", ("acme-web", "acme/web"), True), ("unregistered", "acme-app", None, False),
+            ("another Repository's", "acme-web", ("acme-web", "acme/web"), False),
+            ("shared, listed last", "acme-api", ("ACME-API", "acme/web"), False),
+            ("shared, listed first", "acme-api", ("acme-api", "acme/web"), False),
+            ("of a Repository registered twice", "acme-api", ("acme-two", "acme/api"), False),
+        ):
+            with self.subTest(name), _home() as home:
+                self._parent(home, runs=[{"repo": slug, "pr_number": 568, "head_sha": HEAD}])
+                if extra:
+                    own = list_repos()["acme-api"]
+                    save_repos_store({"ACME-API" if extra[0] == "acme-api" else "acme-api": own,
+                                      extra[0]: {**own, "slug": extra[0], "repo": extra[1]}})
+                    self.assertEqual(len(list_repos()), 2)
+                self.assertEqual(self._reads(_client()[1]), [self._linked(568) if linked else self.ORDINARY] * 2)
+
+    def _everywhere(self, client: Any) -> list[dict[str, Any]]:
+        """``t_kid``'s reason in the global list, the detail, a filtered page and a Session page."""
+        out = [self._reason(client)]
+        for params in ({"scope": "global", "repo": "acme-api", "limit": 1}, {"scope": "session", "session_id": "sess_repro"}):
+            body = client.get(f"{API}/v2/workstreams", params=params).json()
+            out += [u["queue_reason"] for w in body["workstreams"] for u in w["units"] if u["title"] == "t_kid"]
+        self.assertEqual(len(out), 3)
+        return out
+
+    def test_only_an_observation_of_the_served_parent_head_links_it(self):
+        """Each mismatch is well inside the refresh deadline a snapshot of another head still has."""
+        record, other = {"repo": "acme/api", "pr_number": 568}, "d" * 40
+        for name, served, observed in (("the Build moved on", other, HEAD), ("another head was observed", HEAD, other),
+                                       ("no head was observed", HEAD, None), ("the same head", HEAD, HEAD)):
+            for warm in (False, True):
+                with self.subTest(name, warm=warm), _home() as home:
+                    self.now = self.after(1)
+                    self._parent(home, runs=[record])
+                    client = _client()[1]
+                    if warm:
+                        self.assertEqual(self._everywhere(client), [self._linked(568)] * 3)
+                    if served != HEAD:
+                        self._record(home, [{**record, "head_sha": served}])
+                    if observed != HEAD:
+                        self._observe(568, at=self.after(1), head=observed)
+                    expected = self._linked(568) if served == observed else self.ORDINARY
+                    self.assertEqual(self._everywhere(client) + self._everywhere(client), [expected] * 6)
+                    memo.clear()  # a restarted process restores the persisted view
+                    self.assertEqual(self._everywhere(client), [expected] * 3)
+                    self._observe(568, at=self.after(2), head=served)
+                    self.now = self.after(3)
+                    self.assertEqual(self._everywhere(client) + self._everywhere(client), [self._linked(568)] * 6)
+
+    def test_a_parent_without_a_recorded_head_is_never_linked(self):
+        for head in (HEAD, None):
+            with self.subTest(observed=head), _home() as home:
+                self._parent(home, runs=[{"repo": "acme/api", "pr_number": 568, "head_sha": None}])
+                self._observe(568, at=self.after(1), head=head)
+                self.assertEqual(self._everywhere(_client()[1]), [self.ORDINARY] * 3)
+
+    def test_a_retried_parent_is_linked_at_its_newest_builds_head(self):
+        with _home() as home:
+            self._pair(home)
+            self._seed(home, [_stacked("t_retry", "par", None, 5, pr_number=568, head_sha="d" * 40)], links=[("t_par", "t_retry")])
+            self._observe(568, head="d" * 40)
+            self.assertEqual(self._everywhere(_client()[1]), [self._linked(568)] * 3)
+
+    def test_expiry_failure_and_replacement_show_on_the_next_warm_read(self):
+        with _home() as home:
+            self._pair(home)
+            client = _client()[1]
+            self.assertEqual(self._reason(client), self.ORDINARY)  # nothing observed yet
+            self._observe(568)
+            self.now = self.after(179.999)
+            self.assertEqual(self._reason(client), self._linked(568))
+            before = enrichment_snapshot(home)
+            self.now = self.after(180)
+            self.assertEqual(self._reason(client), self.ORDINARY)
+            self.assertEqual(_changed(before, enrichment_snapshot(home)), set())
+            self._observe(568, at=self.after(200))
+            self.now = self.after(201)
+            self.assertEqual(self._reason(client), self._linked(568))
+            self._observe(568, at=self.after(202), ok=False)  # a failed read keeps the last state, never the link
+            self.now = self.after(203)
+            self.assertEqual(self._reason(client), self.ORDINARY)
+            self._observe(568, at=self.after(204), state="MERGED")
+            self.now = self.after(205)
+            self.assertEqual(self._reason(client), self.ORDINARY)
+
+    def test_only_the_newest_builds_own_stamp_on_another_change_counts(self):
+        for name, newest in {"an older Build's stamp": _stacked("t_kid", "kid", None, 5, pr_number=570),
+                             "its own Change": _stacked("t_kid", "kid", 570, 5, pr_number=570),
+                             "a Retry stamped again": _stacked("t_kid", "kid", 568, 5, pr_number=570)}.items():
+            with self.subTest(name), _home() as home:
+                self._register(home)
+                self._seed(home, [_stacked("t_par", "par", None, 0, status="running", pr_number=568)])
+                self._seed(home, [_stacked("t_old", "kid", 568, 2, pr_number=570), newest], links=[("t_old", "t_kid")])
+                self._observe(568)
+                self._observe(570)
+                detail = _both(_client()[1], "ws-s")[1]
+                kid = next(u for u in detail["units"] if u["key"] == "pr:acme/api#570")
+                self.assertEqual(kid["queue_reason"], self._linked(568) if name.startswith("a Retry") else self.ORDINARY)
+
+    def test_an_unreadable_trail_is_no_proof_that_nothing_landed(self):
+        from factonio.trail.store import trail_db_path
+
+        with _home() as home:
+            self._pair(home)
+            self._observe(568)
+            client = _client()[1]
+            self.assertEqual(self._reason(client), self._linked(568))
+            for suffix in ("-wal", "-shm"):
+                Path(f"{trail_db_path()}{suffix}").unlink(missing_ok=True)
+            trail_db_path().write_bytes(b"not a database" * 99)
+            self.assertEqual(self._reason(client), self.ORDINARY)
+
+    def test_the_stamp_changes_only_the_reason(self):
+        """Actions, attention, refresh targets, `/cards` and the shared Verify / landing readers ignore the stamp."""
+        from unittest import mock
+
+        from factonio.verification.panel import card_targets
+
+        seen, at = [], self.t0.timestamp()
+        for parent in (568, None):
+            with _home() as home, mock.patch("time.time", return_value=at):
+                self._register(home)
+                kid = _stacked("t_kid", "kid", parent, 1, pr_number=700)
+                self._seed(home, [_stacked("t_par", "par", None, 0, status="running", pr_number=568), kid])
+                self._observe(568)
+                client = _client()[1]
+                _, detail = _both(client, "ws-s")
+                cards = client.get(f"{API}/cards", params={"workstream": "ws-s"}).json()
+                kicked = self.kick.call_args.args[0]
+                self.assertNotIn("stack", json.dumps(cards).lower())
+                inbox = client.get(f"{API}/v2/inbox").json()["items"]
+                units = [{k: v for k, v in u.items() if k not in ("queue_reason", "rounds")} for u in detail["units"]]
+                seen.append((units, detail["status"], detail["needs_you_count"], inbox, kicked,
+                             [(c["id"], c["status"], c["pr"], c["unit"]) for c in cards["cards"]],
+                             card_targets({"id": "t_kid", "title": kid["title"], "body": kid["body"]},
+                                          [{"metadata": kid["meta"]}])))
+        self.assertEqual(seen[0], seen[1])
+
+    def test_added_work_is_linear_in_builds_and_reads_the_trail_once(self):
+        from unittest import mock
+
+        from factonio.projections import stack_parent
+
+        def visits(children: int, parents: int) -> tuple[int, int, int]:
+            with _home() as home:
+                self._register(home)
+                for n in range(2):
+                    self._seed(home, [_stacked(f"t_p{n}_{i}", f"p{i}", None, i, status="running", pr_number=100 + i)
+                                      for i in range(parents)] + [row for i in range(children) for row in (
+                                          _stacked(f"t_o{n}_{i}", f"c{i}", 100 + i % parents, 50 + i, pr_number=500 + i),
+                                          _stacked(f"t_k{n}_{i}", f"c{i}", 100 + i % parents, 300 + i, pr_number=500 + i))],
+                               f"ws-{n}")
+                for i in range(parents):
+                    self._observe(100 + i)
+                with mock.patch.object(stack_parent, "stamped_parent", wraps=stack_parent.stamped_parent) as stamps, \
+                        mock.patch.object(stack_parent, "_candidate", wraps=stack_parent._candidate) as candidates, \
+                        mock.patch.object(stack_parent, "merged_prs_from_trail",
+                                          wraps=stack_parent.merged_prs_from_trail) as landings:
+                    body = _client()[1].get(f"{API}/v2/workstreams").json()
+                linked = [u for w in body["workstreams"] for u in w["units"]
+                          if (u["queue_reason"] or {}).get("kind") == "stack_parent"]
+                self.assertEqual(len(linked), 2 * children)
+                return stamps.call_count, candidates.call_count, landings.call_count
+
+        self.assertEqual(visits(4, 1), (2 * (2 * 4 + 1), 2, 1))
+        self.assertEqual(visits(16, 1), (2 * (2 * 16 + 1), 2, 1))  # many children of one parent
+        self.assertEqual(visits(16, 8), (2 * (2 * 16 + 8), 16, 1))
+
+    def test_landing_work_of_a_warm_list_is_linear_in_repositories(self):
+        """Every bytecode Factonio runs inside the one landing read, so no loop in it escapes the count."""
+        from unittest import mock
+
+        from factonio.projections import stack_parent
+        from factonio.repos import add_repo
+
+        def steps(n: int) -> int:
+            count = 0
+
+            def trace(frame: Any, event: str, arg: Any) -> Any:
+                nonlocal count
+                if "factonio" not in frame.f_globals.get("__name__", ""):
+                    return None
+                frame.f_trace_opcodes = True
+                count += event == "opcode"
+                return trace
+
+            def counted(*args: Any, **kwargs: Any) -> Any:
+                previous = sys.gettrace()
+                sys.settrace(trace)
+                try:
+                    return real(*args, **kwargs)
+                finally:
+                    sys.settrace(previous)
+
+            real = stack_parent.merged_prs_from_trail
+            with _home() as home:
+                for i in range(n):
+                    target = (f"acme/r{i:02}", f"https://github.com/acme/r{i:02}/pull/{{}}", "github", "#{}")
+                    add_repo(target[0], local_path=str(home / "dev" / f"r{i:02}"), clone=False, inspect_remote=False)
+                    self._seed(home, [_stacked(f"t_p{i}", "par", None, 0, target[0], pr_number=568),
+                                      _stacked(f"t_k{i}", "kid", 568, 1, target[0], pr_number=700)], f"ws-{i:02}")
+                    self._observe(568, target)
+                self._land(568, "acme-r00", "ws-elsewhere")
+                client = _client()[1]
+                client.get(f"{API}/v2/workstreams")
+                with mock.patch.object(stack_parent, "merged_prs_from_trail", side_effect=counted) as landings:
+                    body = client.get(f"{API}/v2/workstreams").json()
+                self.assertEqual(landings.call_count, 1)
+                linked = {w["workstream"] for w in body["workstreams"] for u in w["units"]
+                          if (u["queue_reason"] or {}).get("kind") == "stack_parent"}
+                self.assertEqual(linked, {f"ws-{i:02}" for i in range(1, n)})  # `ws-00`'s parent landed
+            return count
+
+        four, sixteen, thirty_two = steps(4), steps(16), steps(32)
+        self.assertGreater(sixteen, four)
+        self.assertLessEqual((thirty_two - sixteen) / 16, (sixteen - four) / 12 * 1.05)
+
+    def test_a_landing_matches_a_card_by_every_alias_of_its_repository(self):
+        """A slug-only landing whose repository is withheld still settles by each registered alias, never another's."""
+        from factonio import trail
+
+        with _home():
+            for number, slug in enumerate(("one", "TWO", "other"), start=1):
+                self._land(number, slug, None)
+            aliases = {"one": "Acme/holdout-x", "Two": "acme/HOLDOUT-x", "other": "acme/holdout-y"}
+            for repo, numbers in (("acme/Holdout-X", [1, 2]), ("acme/holdout-y", [3]), ("acme/z", [])):
+                cards = {"ws-a": [(repo, n) for n in (1, 2, 3)], "ws-b": []}
+                found = trail.merged_prs_from_trail(["ws-a", "ws-b"], card_prs_by_workstream=cards, repo_aliases=aliases,
+                                                    db_path=trail.trail_db_path())
+                self.assertEqual({ws: [(m["repo"], m["number"]) for m in rows] for ws, rows in found.items()},
+                                 {"ws-a": [(None, n) for n in numbers], "ws-b": []}, repo)
+
+    def test_the_wire_model_rejects_an_inconsistent_parent(self):
+        model = _schemas().QueueReasonV2
+        for target in (GITHUB, GITLAB):
+            self.assertEqual(model.model_validate(self._linked(73, target)).model_dump(), self._linked(73, target))
+        good, url = self._linked(568), GITHUB[1].format(568)
+        for name, bad in {
+            "no parent": {**good, "parent": None}, "another kind": {**self.ORDINARY, "parent": good["parent"]},
+            "another sentence": {**good, "sentence": STACKED.format("#569")}, "a Unit in on": {**good, "on": ["card:t_x"]},
+            "a parent Unit": {**good, "parent": {**good["parent"], "unit_key": "card:t_x"}},
+            "another number": {**good, "parent": {**good["parent"], "url": GITHUB[1].format(5680)}},
+            "a trailing newline": {**good, "parent": {**good["parent"], "url": f"{url}\n"}},
+            "a userinfo host": {**good, "parent": {**good["parent"], "url": url.replace("github.com", "a:b@github.com")}},
+            "http": {**good, "parent": {**good["parent"], "url": url.replace("https", "http")}},
+            "an MR URL": {**good, "parent": {**good["parent"], "url": GITLAB[1].format(568)}},
+        }.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                model.model_validate(bad)
+        self.assertIsNone(model.model_validate({k: v for k, v in self.ORDINARY.items() if k != "parent"}).parent)
 
 
 class TestWarmReuse(unittest.TestCase):

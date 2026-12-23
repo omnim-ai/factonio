@@ -9,6 +9,8 @@ with Unit dependencies and an ordinary one beside it, and lands on the first one
 - `dependencies-no-plan`: the same Units and reasons with `dependency_plan: null` (today's list plus reason lines).
 - `dependencies-stress`: twelve nodes with long titles and a one-character one (`A`, Change `#3`), several parents,
   Units waiting on two Units and a node that depends on an unspawned one.
+- `dependencies-stacked`, `dependencies-stacked-no-plan`: two Units whose passed Build is stacked on an unlanded Change
+  (one planned, one outside the plan), with the plan and without it.
 - `dependencies-legacy`: the `dependencies` Units from a backend before both fields (neither is served).
 
 Not a production route and not a README capture.
@@ -18,7 +20,8 @@ from __future__ import annotations
 
 import json
 
-WORK_DEPS_SCENES = ("dependencies", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy")
+WORK_DEPS_SCENES = ("dependencies", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy", "dependencies-stacked",
+                    "dependencies-stacked-no-plan")
 
 WORK_DEPS_SCENE_JS = r"""
 // ===== v2 fixtures: `?scene=dependencies*` (dashboard Work tab Unit dependencies) =====
@@ -47,6 +50,11 @@ const WD_UNITS = [
 const WD_PLAN = { nodes: [wdNode(1, 'Insights 1: worker observation', 'pr:556'), wdNode(2, 'Insights 2: performance summary API', 'pr:568', [1]),
   wdNode(3, 'Insights 3: performance detail API', 'pr:571', [2]), wdNode(4, 'Insights 4: performance plots in Insights', 'pr:570', [2]),
   wdNode(5, 'Performance inspector', null, [3, 4])], outside_unit_keys: ['pr:569'] };
+
+const wdStacked = n => ({ kind: 'stack_parent', sentence: `Its Build passed. It's stacked on #${n}, which hasn't landed yet.`, on: [],
+  parent: { ref: `#${n}`, url: `https://github.com/omnim-ai/factonio/pull/${n}`, unit_key: null } });
+const WD_STACKED_UNITS = [wdUnit('pr:571', 'Insights 3: performance detail API', 'queued', wdStacked(568)),
+  wdUnit('pr:569', 'Insights follow-up: one duplicate-JSON-key helper', 'queued', wdStacked(568)), ...WD_UNITS.filter(u => !['pr:569', 'pr:571'].includes(u.key))];
 
 const WD_LONG = ' so the owner can read the whole title wrapping across several lines without any clipping at narrow widths';
 const WD_STRESS_UNITS = [
@@ -81,8 +89,9 @@ export const WORK_DEPS_SCENES = __SCENES__;
 export function workDepsScene(scene) {
   if (!WORK_DEPS_SCENES.includes(scene)) return undefined;
   const stress = scene === 'dependencies-stress';
-  const main = railWs(WD_WS, stress ? 'Twelve-Unit platform rollout' : 'Insights performance plots', 'in_progress', stress ? WD_STRESS_UNITS : WD_UNITS,
-    { framing: { define: 'done', design: 'skipped' }, planned_units: stress ? 12 : 5, dependency_plan: scene === 'dependencies-no-plan' ? null : stress ? WD_STRESS_PLAN : WD_PLAN });
+  const units = stress ? WD_STRESS_UNITS : scene.startsWith('dependencies-stacked') ? WD_STACKED_UNITS : WD_UNITS;
+  const main = railWs(WD_WS, stress ? 'Twelve-Unit platform rollout' : 'Insights performance plots', 'in_progress', units,
+    { framing: { define: 'done', design: 'skipped' }, planned_units: stress ? 12 : 5, dependency_plan: scene.endsWith('-no-plan') ? null : stress ? WD_STRESS_PLAN : WD_PLAN });
   const list = railList('global', [main, WD_HOUSE_WS].map(w => (scene === 'dependencies-legacy' ? wdLegacy(w) : w)));
   const details = Object.fromEntries(list.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w)]));
   const answer = (route, query = '') => sceneRoute(route, query, { list: () => list, details });
