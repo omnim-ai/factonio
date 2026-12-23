@@ -1,0 +1,128 @@
+"""A repair addresses the source run in the issued Retry, not a recycled finding id."""
+
+from __future__ import annotations
+
+import contextlib
+import unittest
+from typing import Any
+
+from tests._env import isolated_hermes_home
+from tests._repeat_fixtures import BLOCKER
+from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run
+from tests.test_orchestrator_unit_guards import _call_tool, _tools
+from tests.test_retry_limit import _cards, _db, _rows
+from factonio.verification.retry_assessment import ledger_open_code_ids
+
+
+class TestCorrectionSourceRun(unittest.TestCase):
+    def test_only_the_finding_given_to_the_repair_can_repeat(self) -> None:
+        tools = _tools()
+        change = {"repo": REPO, "pr_number": 7}
+        fid = "t_original#1"
+
+        def request() -> dict[str, Any]:
+            return _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS,
+                              unit="u1", title="Repair", body="Fix the blocker")
+
+        def reject(issue: str) -> dict[str, Any]:
+            finding = {"kind": "code", "severity": "blocking", "location": "parser.py:9", "rule": "parse",
+                       "issue": issue, "repro": "parser test fails", "attribution": "introduced by this change",
+                       "fix": "validate the input"}
+            return run("reject", [finding], head_sha=SHA1)
+
+        def finish(cid: str, at: int, record: dict[str, Any]) -> None:
+            with contextlib.closing(_db()) as conn, conn:
+                conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (cid,))
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                             "VALUES (?, 'factonio', 'done', ?, ?, 'completed', ?)",
+                             (cid, at, at + 1, record["metadata"]))
+
+        def source_id() -> int:
+            with contextlib.closing(_db()) as conn:
+                return int(conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = 't_original'").fetchone()[0])
+
+        for rerun in ("never", "before issue", "after issue", "after completion"):
+            with self.subTest(rerun=rerun), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                original = {**card("t_original", "code", 2), "parents": ("t_first",)}
+                _seed([card("t_first", "build", 0), original],
+                      {"t_first": [run(**change, head_sha=SHA1)], "t_original": [reject("empty item")]})
+                if rerun == "before issue":
+                    finish("t_original", 105, reject("duplicate item"))
+                issued = source_id()
+                first = request()
+                self.assertIs(first["ok"], True, first)
+                repair = first["task_id"]
+                brief = _cards()[repair]["body"]
+                self.assertIn(f"- Mandatory findings: `{fid}`", brief)
+                self.assertIn(f'Card `t_original`, run "{issued}"', brief)
+                # Place the generated Card on the fixture clock; preserve the entire issued brief.
+                with contextlib.closing(_db()) as conn, conn:
+                    conn.execute("UPDATE tasks SET created_at = 110 WHERE id = ?", (repair,))
+                if rerun == "after issue":
+                    finish("t_original", 111, reject("duplicate item"))
+                finish(repair, 113, run(**change, head_sha=SHA2, corrections=[
+                    {"finding_ids": [fid], "scope": "input validation", "proof": "parser test passes"}]))
+                if rerun == "after completion":
+                    finish("t_original", 115, reject("duplicate item"))
+                selected = source_id()
+                self.assertEqual(selected != issued, rerun in ("after issue", "after completion"))
+                header = (f"- Prior findings: `{fid}`=code/blocking\n"
+                          f"- Prior finding sources: `{fid}`=`{selected}`@`{SHA1}`\n")
+                recheck = {**card("t_check", "code", 20, header=header), "parents": (repair,)}
+                _seed([recheck], {"t_check": [run("reject", [], head_sha=SHA2, prior_findings=[
+                    {"id": fid, "status": "open", "evidence": "failing parser case"}])]})
+                before = set(_cards())
+                out = request()
+                added = set(_cards()) - before
+                if selected != issued:
+                    self.assertIs(out["ok"], True, (out.get("error"), [_cards()[cid]["title"] for cid in added]))
+                    self.assertEqual((added, _rows("spawn_assessment")), ({out["task_id"]}, []))
+                    body = _cards()[out["task_id"]]["body"]
+                    self.assertIn(f"- Mandatory findings: `{fid}`", body)
+                    self.assertIn(f'Card `t_original`, run "{selected}"', body)
+                    self.assertIn("duplicate item", body)
+                else:
+                    self.assertIs(out["ok"], False, out)
+                    limit = out["retry_limit"]
+                    self.assertEqual((limit["awaiting"], limit["retries_used"], limit["max_retries"]),
+                                     ("assessment", 1, 3))
+                    self.assertEqual(added, {limit["assessment_task_id"]})
+                    self.assertIn(f"same blocking findings open ({fid})", out["error"])
+
+    def test_only_the_lane_whose_finding_run_is_unchanged_stops_the_retry(self) -> None:
+        tools = _tools()
+        change = {"repo": REPO, "pr_number": 7}
+        lanes = {"code": "t_code", "behavior": "t_beh"}
+        ids = [f"{cid}#1" for cid in lanes.values()]
+
+        def request() -> dict[str, Any]:
+            return _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, unit="u1", title="Repair",
+                              body="Fix both blockers")
+
+        for rerun, kept in (("behavior", "code"), ("code", "behavior")):
+            with self.subTest(rerun=rerun), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                checks = [{**card(cid, lane, n), "parents": ("t_first",)} for n, (lane, cid) in enumerate(lanes.items(), 2)]
+                rejected = run("reject", [BLOCKER], head_sha=SHA1)
+                _seed([card("t_first", "build", 0), *checks],
+                      {"t_first": [run(**change, head_sha=SHA1)], **{cid: [rejected] for cid in lanes.values()}})
+                repair = request()["task_id"]
+                with contextlib.closing(_db()) as conn, conn:
+                    conn.execute("UPDATE tasks SET created_at = 110, status = 'done' WHERE id = ?", (repair,))
+                    for cid, at, record in (
+                            (lanes[rerun], 111, rejected),
+                            (repair, 113, run(**change, head_sha=SHA2, corrections=[
+                                {"finding_ids": ids, "scope": "validation", "proof": "tests pass"}]))):
+                        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, "
+                                     "metadata) VALUES (?, 'factonio', 'done', ?, ?, 'completed', ?)",
+                                     (cid, at, at + 1, record["metadata"]))
+                _seed([{**card(f"{cid}2", lane, 20), "parents": (repair,)} for lane, cid in lanes.items()],
+                      {f"{cid}2": [run("reject", [], head_sha=SHA2, prior_findings=[
+                          {"id": f"{cid}#1", "status": "open", "evidence": "still fails"}])] for cid in lanes.values()})
+                out = request()
+                self.assertIs(out["ok"], False, out)
+                self.assertIn(f"same blocking findings open ({lanes[kept]}#1)", out["error"])
+                body = _cards()[out["retry_limit"]["assessment_task_id"]]["body"]
+                self.assertIn(f"- Repeated blockers: `{lanes[kept]}#1`\n", body)
+                self.assertEqual(ledger_open_code_ids(body), ids)

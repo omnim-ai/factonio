@@ -20,7 +20,7 @@ from ..verification.findings_ledger import (
 from ..verification.review_correction import (
     REVIEW_CONTRACT_STAMP, build_corrections, render_review_history, requires_review_contract,
 )
-from .guards import linked_cards, restricted_scenario_names, unit_label
+from .guards import finding_sources, linked_cards, restricted_scenario_names, unit_label
 
 
 def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[str]) -> dict[str, Any]:
@@ -50,18 +50,13 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
     return out
 
 
-def _sources(entries: list[dict[str, Any]]) -> dict[str, tuple[Any, Any]]:
-    """Each listed prior id's source run and head, from the same read as its text (`verify_round_inputs`)."""
-    return {e["id"]: (e["source"].get("run_id"), e["head_sha"]) for e in entries}
-
-
 def lane_additions(inputs: dict[str, Any], lane: str) -> tuple[str, str]:
     """``(header stamp lines, trailing sections)`` a ``lane`` Card adds: the Prior findings stamp, the source run and
     head each listed id was read from and the section when the lane has earlier Verdicts, then its review history,
     plus (Code Check) the ``repro_detail`` and review contract stamps and, in a Retry round, the public-surface rule."""
     entries = inputs.get(lane)
     stamp, sections = ("", "") if entries is None else (
-        prior_findings_stamp(entries) + prior_sources_stamp(_sources(entries)), render_prior_findings(entries))
+        prior_findings_stamp(entries) + prior_sources_stamp(finding_sources(entries)), render_prior_findings(entries))
     sections += (inputs.get("history") or {}).get(lane, "")
     stamp = (f"{REPRO_CONTRACT_STAMP}\n{REVIEW_CONTRACT_STAMP}\n" if lane == "code" else "") + stamp
     if lane == "code" and inputs.get("builds", 0) > 1:
@@ -84,7 +79,7 @@ def require_prior_stamp(body: str, inputs: dict[str, Any], lane: str) -> None:
     exists."""
     entries = inputs.get(lane)
     expected = None if entries is None else {e["id"]: (e["kind"], e["severity"]) for e in entries}
-    sources = None if entries is None else parse_prior_sources_stamp(prior_sources_stamp(_sources(entries)))
+    sources = None if entries is None else parse_prior_sources_stamp(prior_sources_stamp(finding_sources(entries)))
     if parse_prior_findings_stamp(body) != expected or requires_repro_detail(body) != (lane == "code") \
             or requires_review_contract(body) != (lane == "code") \
             or parse_prior_sources_stamp(body) != sources or set(sources or {}) != set(expected or {}):

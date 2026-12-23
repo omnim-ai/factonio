@@ -166,6 +166,29 @@ REPLACED_CONTROLS: dict[str, tuple[Edit, ...]] = {
 }
 
 
+def reran(ended: Optional[int], *edits: Edit, first: int = 11, lane: str = "code") -> list[str]:
+    """`confirmed_repeats` once ``t_v1`` has two rejecting runs: 5, then the selected 9, which ``ended`` then. The repair
+    Card is created at 102, its first run is ``first`` and a later attempt completes it; ``t_v2`` read run 9."""
+    facts, metas = repeat_facts(_header("t_v2", f"- Prior finding sources: `{F1}`=`9`@`{SHA1}`"), *edits, lane=lane)
+    tasks, runs = list(facts.values()), {cid: [run(**meta)] for cid, meta in metas.items()}
+    runs["t_v1"] = [{**runs["t_v1"][0], "id": 5, "ended_at": 101}, {**runs["t_v1"][0], "id": 9, "ended_at": ended}]
+    runs["t_b2"] = [{"id": first, "outcome": "crashed"}, {**runs["t_b2"][0], "id": 12}]
+    return ra.repeated_blockers(fl.build_findings_ledger(tasks, runs, [], unit="u1"), fl.review_reports(tasks, runs, unit="u1"),
+                                fl.unit_builds(tasks, "u1"), tasks, runs, repo=REPO)
+
+
+def _issued(value: str) -> Edit:
+    return _header("t_b2", f"- Prior finding sources: {value}")
+
+
+def _told(run_id: int) -> str:
+    return f"\n### Finding Evidence\n\n#### `{F1}`\n- group: g\n- source: Card `t_v1`, run \"{run_id}\", finding 1; lane `code`\n"
+
+
+def _body(text: str) -> Edit:
+    return lambda board: board[0]["t_b2"].update(body=board[0]["t_b2"]["body"] + text)
+
+
 class TestRepeatedBlockerCore(unittest.TestCase):
     """The pure decisions behind `TestEarlyAssessment`; without a board a failfast mutation run ends at once."""
 
@@ -193,6 +216,27 @@ class TestRepeatedBlockerCore(unittest.TestCase):
         for name, edits in CONTROLS.items():
             with self.subTest(name):
                 self.assertEqual(confirmed_repeats(*edits), [])
+
+    def test_only_a_repair_issued_for_the_selected_finding_run_confirms_a_repeat(self):
+        current, stale = f"`{F1}`=`9`@`{SHA1}`", f"`{F1}`=`5`@`{SHA1}`"
+        for name, expected, seen in (
+                ("stamped with the selected run, tied times", [F1], reran(102, _issued(current))),
+                ("a stale read inserted after the rerun", [], reran(101, _issued(stale))),
+                ("another head", [], reran(101, _issued(f"`{F1}`=`9`@`{SHA2}`"))),
+                ("no recorded run", [], reran(101, _issued(f"`{F1}`=none@`{SHA1}`"))),
+                ("stamped without the id", [], reran(101, _issued("none"))),
+                ("a malformed stamp", [], reran(101, _issued(current), _issued(current))),
+                ("unstamped, rerun ended before the repair was issued", [F1], reran(101)),
+                ("unstamped, tied", [], reran(102)), ("unstamped, ended later", [], reran(103)),
+                ("unstamped, end unknown", [], reran(None)),
+                ("unstamped, first attempt began before the rerun", [], reran(101, first=7)),
+                ("unstamped, its evidence names the selected run", [F1], reran(101, _body(_told(5) + _told(9)))),
+                ("unstamped, its evidence names the replaced run", [], reran(101, _body(_told(9) + _told(5)))),
+                ("unstamped, evidence cannot settle a tie", [], reran(102, _body(_told(9)))),
+                ("behavior, selected run", [F1], reran(102, _issued(current), lane="behavior")),
+                ("behavior, replaced run", [], reran(101, _issued(stale), lane="behavior"))):
+            with self.subTest(name):
+                self.assertEqual(seen, expected)
 
     def test_a_carried_finding_repeats_between_two_rejections_of_the_replacement(self):
         for lane in ("code", "behavior"):
