@@ -4,14 +4,13 @@ Decision Trail recorded since, and the repairs the Unit still owes. Reads only."
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
-from ..foundation.store_kanban import open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import full_sha_or_none
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
-from ..metrics import load_card_parents
+from ..metrics.card_scope import linked_cards
 from ..trail import query_decisions_by_name, query_decisions_in_append_order
 from ..trail.countersign import active_publications
 from ..verification.findings_ledger import GROUP_OPEN_CODE, build_findings_ledger, ledger_groups, unit_builds
@@ -91,12 +90,7 @@ def _updates(req: RebaseRequest, entry: Mapping[str, Any]) -> list[HeadUpdate]:
 
 def _open_repairs(tasks: list[dict[str, Any]], runs: Mapping[str, Any], workstream: str, unit: Optional[str]
                   ) -> tuple[str, ...]:
-    conn = open_kanban_ro(resolve_kanban_db_path(None), strict=True)
-    if conn is None:
-        raise RebaseRefused("kanban.db is missing; the Unit's findings cannot be read")
-    with closing(conn):
-        parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True)
-    linked = [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
+    linked = linked_cards(resolve_kanban_db_path(None), tasks)
     receipts = query_decisions_in_append_order(MECHANICAL_VERIFY_DECISIONS, workstream=workstream)
     ledger = build_findings_ledger(linked, runs, receipts, unit=unit, restricted_names=None)
     return tuple(str(e["id"]) for e in ledger_groups(ledger)[GROUP_OPEN_CODE])

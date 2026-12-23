@@ -83,6 +83,7 @@ from .card_scope import (
     arena_summaries,
     empty_counts,
     held_workstream_keys,
+    load_card_parents as load_card_parents,
     scope_running_count as scope_running_count,
     scope_workstream_ids as scope_workstream_ids,
     session_scope,
@@ -756,22 +757,6 @@ def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], 
     runs = decode_run_metadata(load_runs_by_task(conn, ids)) if ids else {}
     cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, load_card_parents(conn, ids) if ids else {})["cards"]
     return cards
-
-
-def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any], *, strict: bool = False) -> dict[str, list[str]]:
-    """Parent ids of ``task_ids`` from ``task_links`` (else legacy ``task_deps``); ``{}`` when neither is readable.
-    ``strict`` skips only a missing ``task_links`` and raises any other read error: ``{}`` means the read succeeded."""
-    for link_table in ("task_links", "task_deps"):
-        try:
-            parents_by_child: dict[str, list[str]] = {}
-            query = f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})"
-            for edge in chunked_in_query(conn, query, task_ids):
-                parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
-            return parents_by_child
-        except sqlite3.Error as exc:
-            if strict and (link_table == "task_deps" or str(exc) != "no such table: task_links"):
-                raise
-    return {}
 
 
 def _stamp_card_modes(

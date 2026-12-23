@@ -9,11 +9,12 @@ import json
 import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Optional
 
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, WORKER_PROFILE
 from ..verification.panel import card_verdict, classify_phase
 
@@ -190,3 +191,30 @@ def verdict_counts(cards: Iterable[Mapping[str, Any]]) -> dict[str, tuple[int, i
             inconclusive += 1
         out[key] = (rejected, inconclusive)
     return out
+
+
+def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any], *, strict: bool = False) -> dict[str, list[str]]:
+    """Parent ids of ``task_ids`` from ``task_links`` (else legacy ``task_deps``); ``{}`` when neither is readable.
+    ``strict`` skips only a missing ``task_links`` and raises any other read error: ``{}`` means the read succeeded."""
+    for link_table in ("task_links", "task_deps"):
+        try:
+            parents_by_child: dict[str, list[str]] = {}
+            query = f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})"
+            for edge in chunked_in_query(conn, query, task_ids):
+                parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
+            return parents_by_child
+        except sqlite3.Error as exc:
+            if strict and (link_table == "task_deps" or str(exc) != "no such table: task_links"):
+                raise
+    return {}
+
+
+def linked_cards(db_path: Path, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to;
+    ``sqlite3.Error`` when the board is missing or its links cannot be read."""
+    conn = open_kanban_ro(db_path, strict=True)
+    if conn is None:
+        raise sqlite3.OperationalError("the database is missing")
+    with closing(conn):
+        parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True)
+    return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
