@@ -442,7 +442,9 @@ def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, 
                       builds: Sequence[Mapping[str, Any]], tasks: Sequence[Mapping[str, Any]], runs: Mapping[str, Any],
                       *, repo: str) -> list[str]:
     """The open blocking ``code`` findings of a built-in lane that the Unit's newest Build reported corrected and that
-    the same lane's governing reject of that Build reports ``open``, by id, on another full head of the same Change.
+    the same lane's governing reject of that Build reports ``open``, by id, on another full head of the same Change
+    than an earlier reject of it: the one that recorded the finding, or a later round's governing reject that reported
+    it ``open`` (a carried finding keeps its id when a replacement Change takes over).
 
     ``ledger`` is `findings_ledger.build_findings_ledger`'s, ``reports`` `findings_ledger.review_reports`', ``builds``
     the Unit's Build Cards oldest first and ``repo`` the full name an unpublished target without one belongs to. Any
@@ -452,19 +454,22 @@ def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, 
         return []
     cards, by_card = {str(t["id"]): t for t in tasks}, {r["card_id"]: r for r in reports}
     repaired, roots = _repaired_ids(builds[-1], runs), _branch_roots(builds, runs)
-    rejects = _governing_rejects(reports, cards, len(builds))
+    rejects = {card_id for n in range(1, len(builds) + 1) for card_id in _governing_rejects(reports, cards, n)}
 
-    def moved(entry: Mapping[str, Any], report: Mapping[str, Any]) -> bool:
-        source = entry["source"]["card_id"]
-        change = _change([cards[source], builds[entry["round"] - 1]], runs, roots, repo)
-        return None not in (change, entry["head_sha"], report["head_sha"]) and entry["head_sha"] != report["head_sha"] \
-            and change == _change([cards[report["card_id"]], builds[-1]], runs, roots, repo)
+    def moved(first: Mapping[str, Any], last: Mapping[str, Any]) -> bool:
+        change = _change([cards[first["card_id"]], builds[first["round"] - 1]], runs, roots, repo)
+        return None not in (change, first["head_sha"], last["head_sha"]) and first["head_sha"] != last["head_sha"] \
+            and change == _change([cards[last["card_id"]], builds[-1]], runs, roots, repo)
+
+    def repeats(entry: Mapping[str, Any]) -> bool:
+        seen = [r for r in entry["status_reports"]
+                if r["status"] == "open" and r["relation"] == "bound" and r["card_id"] in rejects]
+        earlier = [{**entry, "card_id": entry["source"]["card_id"]}, *(r for r in seen if r["round"] < len(builds))]
+        return any(moved(first, last) for last in seen if last["round"] == len(builds) for first in earlier)
 
     return [e["id"] for e in ledger_groups(ledger)[GROUP_OPEN_CODE]
             if e["lane"] in VERIFY_LANES and e["id"] in repaired
-            and _rejects(by_card.get(e["source"]["card_id"]))
-            and any(r["status"] == "open" and r["relation"] == "bound" and r["card_id"] in rejects and moved(e, r)
-                    for r in e["status_reports"])]
+            and _rejects(by_card.get(e["source"]["card_id"])) and repeats(e)]
 
 
 def repeat_reason(repeats: Sequence[str]) -> str:

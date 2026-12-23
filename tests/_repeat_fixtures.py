@@ -6,7 +6,7 @@ from __future__ import annotations
 import unittest
 from typing import Any, Callable, Optional
 
-from tests.test_findings_ledger import REPO, SHA1, SHA2, _seed, card, run
+from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, _seed, card, run
 from factonio.verification import findings_ledger as fl, retry_assessment as ra  # its import puts src/ on the path
 
 BLOCKER = {"rule": "r1", "kind": "code", "severity": "blocking", "location": "a.py:1", "issue": "bad", "input": "i",
@@ -122,6 +122,50 @@ CONTROLS: dict[str, tuple[Edit, ...]] = {
 }
 
 
+def replaced(*edits: Edit, lane: str = "code") -> list[str]:
+    """`confirmed_repeats` once PR #8 replaced PR #7: ``t_v2`` and, after the repair ``t_b3`` on a new head, ``t_v3``
+    both reject PR #8 with PR #7's ``F1`` open."""
+    return confirmed_repeats(
+        _meta("t_b2", pr_number=8), _add("t_b3", "build", 10, pr_number=8, repo=REPO, head_sha=SHA3, corrections=_corrects(F1)),
+        _add("t_v3", lane, 11, "t_b3", verdict="reject", prior_findings=_open(F1), head_sha=SHA3), *edits, lane=lane)
+
+
+_OTHER_RUN = f"- Prior finding sources: `{F1}`=`99`@`{SHA1}`"
+_LATER = (_add("t_b4", "build", 20, pr_number=8, repo=REPO, head_sha="4" * 40, corrections=_corrects(F1)),
+          _add("t_v4", "code", 21, "t_b4", verdict="reject", prior_findings=_open(F1), head_sha="4" * 40))
+# `replaced` histories that still confirm the repeat of ``F1``, once.
+REPLACED: dict[str, tuple[Edit, ...]] = {
+    "several earlier rejections": _LATER,
+    "a silent round between": (_meta("t_v3", findings=[BLOCKER], prior_findings=[]), *_LATER),
+    "the original Change too": (_meta("t_b2", pr_number=7), _meta("t_b3", pr_number=7)),
+    "a seeded local Retry": (_local("t_b2", "f/one"), _local("t_b3", "f/two"), _header("t_b3", "- Seed branch: `f/one`")),
+}
+# `replaced` histories with one link of the pair on PR #8 missing.
+REPLACED_CONTROLS: dict[str, tuple[Edit, ...]] = {
+    "first carried without a report": (_meta("t_v2", findings=[BLOCKER], prior_findings=[]),),
+    "first reported twice": (_meta("t_v2", prior_findings=_open(F1, F1)),),
+    "first reported fixed": (_meta("t_v2", findings=[BLOCKER], prior_findings=FIXED),),
+    "first on another source run": (_header("t_v2", _OTHER_RUN),),
+    "first Verdict no reject": (_meta("t_v2", verdict="inconclusive"),),
+    "first superseded by a pass": (_add("t_v2b", "code", 4, "t_b2", verdict="pass", head_sha=SHA2, prior_findings=FIXED),),
+    "first in another lane": (_add("t_v2", "behavior", 3, "t_b2", verdict="reject", findings=[BLOCKER], head_sha=SHA2,
+                                   prior_findings=_open(F1)),),
+    "first on a third PR": (_meta("t_b2", pr_number=9),),
+    "first check of another Change": (_header("t_v2", f"- Pull Request: `{REPO}#9`"),),
+    "first head unknown": (_meta("t_v2", head_sha="abc"),),
+    "same head": (_meta("t_b3", head_sha=SHA2), _meta("t_v3", head_sha=SHA2)),
+    "two panel reports of one round": (
+        _meta("t_v2", findings=[BLOCKER], prior_findings=[]), _header("t_v3", _PANEL),
+        _add("t_v3b", "code", 12, "t_b3", f"{_PANEL}\n", verdict="reject", prior_findings=_open(F1), head_sha="4" * 40)),
+    "latest on another source run": (_header("t_v3", _OTHER_RUN),),
+    "latest on a third PR": (_meta("t_b3", pr_number=9),),
+    "latest Verdict no reject": (_meta("t_v3", verdict="inconclusive"),),
+    "latest head unknown": (_meta("t_v3", head_sha=None),),
+    "latest repair without a correction": (_meta("t_b3", corrections=None),),
+    "correction only before the first": (_meta("t_b2", corrections=_corrects(F1)), _meta("t_b3", corrections=None)),
+}
+
+
 class TestRepeatedBlockerCore(unittest.TestCase):
     """The pure decisions behind `TestEarlyAssessment`; without a board a failfast mutation run ends at once."""
 
@@ -149,3 +193,14 @@ class TestRepeatedBlockerCore(unittest.TestCase):
         for name, edits in CONTROLS.items():
             with self.subTest(name):
                 self.assertEqual(confirmed_repeats(*edits), [])
+
+    def test_a_carried_finding_repeats_between_two_rejections_of_the_replacement(self):
+        for lane in ("code", "behavior"):
+            with self.subTest(lane):
+                self.assertEqual(replaced(lane=lane), [F1])
+        for name, edits in REPLACED.items():
+            with self.subTest(name):
+                self.assertEqual(replaced(*edits), [F1])
+        for name, edits in REPLACED_CONTROLS.items():
+            with self.subTest(name):
+                self.assertEqual(replaced(*edits), [])
