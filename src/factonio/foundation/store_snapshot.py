@@ -306,20 +306,24 @@ def _recovered(path: Path, opener: Opener, wal: BinaryIO, header: bytes, before:
         with closing(source), closing(sqlite3.connect(private)) as copy:
             copy.execute("PRAGMA synchronous = OFF")
             _back_up(source, copy)
-        with _ORDER:  # what is copied is the newest state right now
+        with _ORDER:  # a commit may land in the frames being copied: no other ticket falls before the last of them
             at, held = ticket(), os.fstat(wal.fileno())
-        now = file_token(Path(f"{path.resolve()}-wal"))
-        if now is None or now[:2] != (held.st_dev, held.st_ino) or (file_token(path) or ())[:2] != (before or ())[:2]:
-            return None, None
-        wal.seek(0)
-        with open(f"{private}-wal", "wb") as out:
-            left = held.st_size  # every frame a checkpoint wrote so far is before this; later ones are later commits
-            while left > 0 and (chunk := wal.read(min(left, _CHUNK))):
-                left -= out.write(chunk)
+            now = file_token(Path(f"{path.resolve()}-wal"))
+            if now is None or now[:2] != (held.st_dev, held.st_ino) or (file_token(path) or ())[:2] != (before or ())[:2]:
+                return None, None
+            _copy_wal(wal, held.st_size, Path(f"{private}-wal"))
         wal.seek(0)
         if wal.read(_WAL_HEADER) != header:
             return None, None
         return at, _live(opener(private, False))  # open files outlive the directory; SQLite's go with the connection
+
+
+def _copy_wal(wal: BinaryIO, size: int, to: Path) -> None:
+    """The first ``size`` bytes: every frame a checkpoint wrote so far is before them; later ones are later commits."""
+    wal.seek(0)
+    with open(to, "wb") as out:
+        while size > 0 and (chunk := wal.read(min(size, _CHUNK))):
+            size -= out.write(chunk)
 
 
 def _settled(path: Path) -> bool:

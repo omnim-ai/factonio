@@ -278,24 +278,39 @@ class TestSnapshot(unittest.TestCase):
                         self.assertGreater(tries.captured[self.db.resolve()].at, earlier[0])
 
     def test_no_read_is_placed_between_the_ticket_of_a_capture_and_the_state_it_holds(self) -> None:
-        self._create("WAL")
-        older, newer, placed = ss.Tries(), ss.Tries(), list[tuple[int, bool]]()
-        real, asked = os.fstat, threading.Thread(target=lambda: placed.append(older.instant(ss.stat_token)))
-        with self._writer() as writer:
-            with ss.snapshot_ro(self.db, _open, older) as conn:
-                self.assertEqual(_rows(conn), [0, 1])
-
-            def fstat(fd: int) -> os.stat_result:
-                if not asked.ident:
-                    asked.start()
-                    asked.join(0.3)  # answered now, or only once this capture knows its state
-                    writer.execute("INSERT INTO marks VALUES (2, '')")
+        """Another read asks whether its state is still current, then a commit lands: before this capture sizes the WAL,
+        or once it did, inside that size (a reused WAL keeps its length)."""
+        for owner, name in ((ss.os, "fstat"), (ss, "file_token")):
+            with self.subTest(before=name):
+                self.db.unlink(missing_ok=True)
+                self._create("WAL")
+                with self._writer() as writer:
+                    writer.executemany("INSERT INTO marks VALUES (1, ?)", [("w" * 4000,)] * 20)
                     writer.commit()
-                return real(fd)
+                    writer.execute("PRAGMA wal_checkpoint(RESTART)").fetchall()
+                    writer.execute("UPDATE marks SET n = 1")
+                    writer.commit()
+                    self._place_beside(writer, owner, name)
 
-            with mock.patch.object(ss.os, "fstat", fstat), ss.snapshot_ro(self.db, _open, newer) as conn:
-                self.assertEqual(_rows(conn), [0, 1, 2])
-            asked.join(5)
+    def _place_beside(self, writer: sqlite3.Connection, owner: Any, name: str) -> None:
+        older, newer, placed = ss.Tries(), ss.Tries(), list[tuple[int, bool]]()
+        real, asked = getattr(owner, name), threading.Thread(target=lambda: placed.append(older.instant(ss.stat_token)))
+        with ss.snapshot_ro(self.db, _open, older) as conn:
+            self.assertNotIn(2, _rows(conn))
+        size = os.path.getsize(f"{self.db}-wal")
+
+        def look(at: Any) -> Any:
+            if not asked.ident and (isinstance(at, int) or str(at).endswith("-wal")):
+                asked.start()
+                asked.join(0.3)  # answered now, or only once this capture holds its state
+                writer.execute("INSERT INTO marks VALUES (2, '')")
+                writer.commit()
+            return real(at)
+
+        with mock.patch.object(owner, name, look), ss.snapshot_ro(self.db, _open, newer) as conn:
+            self.assertIn(2, _rows(conn))
+        asked.join(5)
+        self.assertEqual(os.path.getsize(f"{self.db}-wal"), size)
         self.assertGreater(newer.captured[self.db.resolve()].at, placed[0][0])
 
     def test_each_store_that_is_still_current_counts_as_captured_now(self) -> None:
