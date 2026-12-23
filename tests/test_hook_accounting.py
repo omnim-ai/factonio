@@ -76,10 +76,67 @@ class TestTally(unittest.TestCase):
         lint = _need("static_check", "lint")
         for results, passed in (([_done(True, "static_check", "lint")] * 3, 1),
                                 ([_done(True, None, "lint"), _done(False, None, "lint")], 0),
-                                ([_done(True, "static_check", "other")], 0), ([_done(True, CUSTOM, "lint")], 0)):
+                                ([_done(True, CUSTOM, "lint")], 0)):
             with self.subTest(results=results):
                 self.assertEqual(ha.tally_hooks([lint], results)[:2], (passed, 1))
         self.assertEqual(ha.tally_hooks([_need(CUSTOM), _need(CUSTOM, optional=True)], [_done(True, CUSTOM)])[:2], (0, 1))
+
+    def test_a_recorded_result_the_inventory_omits_is_one_more_requirement(self) -> None:
+        lint, model, hidden = _need(CUSTOM, "lint"), _need(FORMAL), _need(CUSTOM, None)
+        ok, bad, listed = _done(True, CUSTOM, "test"), _done(False, CUSTOM, "test"), _done(True, CUSTOM, "lint")
+        for hooks, results, counts in (
+            ([lint], [listed, bad], (1, 2, 1, 2)), ([lint], [listed, ok], (2, 2, 2, 2)),
+            ([lint], [listed, ok, ok], (2, 2, 2, 2)), ([lint], [listed, ok, bad], (1, 2, 1, 2)),
+            ([lint], [ok], (1, 2, 1, 2)), ([lint, _need(CUSTOM, "test")], [listed, bad], (1, 2, 1, 2)),
+            ([lint], [listed, _done(False, None, "test")], (1, 2, 1, 2)),
+            ([lint, _need(CUSTOM, "x", optional=True)], [listed, bad], (1, 2, 1, 2)),
+            ([lint, _need(CUSTOM, None, optional=True)], [listed, bad], (1, 2, 1, 2)),
+            # Withheld labels: one result per hook, whatever its label hides.
+            ([lint], [listed, _done(False, CUSTOM)], (1, 2, 1, 2)), ([lint], [listed, _done(False, CUSTOM, None)], (1, 2, 1, 2)),
+            ([_need(CUSTOM)], [_done(True, CUSTOM), _done(False, CUSTOM)], (1, 2, 1, 2)),
+            ([model], [_done(True, FORMAL), _done(False, CUSTOM)], (1, 2, 0, 1)),
+            ([model], [_done(True), _done(False)], (1, 2, 0, 1)),
+            # A withheld requirement without a result may be the unlisted one: neither counted twice nor credited.
+            ([lint, hidden], [listed, ok], (1, 2, 1, 2)), ([lint, hidden], [listed, bad], (1, 2, 1, 2)),
+            ([lint, hidden], [listed, _done(True, CUSTOM, None), bad], (2, 3, 2, 3)),
+            ([lint, _need(FORMAL, None)], [listed, bad], (1, 3, 1, 2)),
+        ):
+            for order in itertools.permutations(results):
+                with self.subTest(hooks=hooks, results=order):
+                    self.assertEqual(ha.tally_hooks(hooks, list(order))[:4], counts)
+
+    def test_every_older_run_keeps_its_proven_results_and_never_completes_over_a_failure(self) -> None:
+        """Older receipts of every small manifest: a kindless hook missing from the inventory, a padded name withheld
+        there only, untyped results and an early stop."""
+        shapes = [(label, kind, typed, padded) for label in (R, None, "")
+                  for kind, typed in ((CUSTOM, True), (CUSTOM, False), (FORMAL, True))
+                  for padded in ((False,) if label is None else (False, True))]
+        for size in (2, 3):
+            for hooks in itertools.combinations_with_replacement(shapes, size):
+                names = [f"h{i}" if label == "" else label for i, (label, *_) in enumerate(hooks)]
+                inventory = [_need(kind, None if padded else name)
+                             for name, (_, kind, typed, padded) in zip(names, hooks, strict=True) if typed]
+                if not inventory:
+                    continue
+                for oks in itertools.product((True, False, None), repeat=size):
+                    ran = [(name, kind, ok) for name, (_, kind, *_), ok in zip(names, hooks, oks, strict=True)
+                           if ok is not None]
+                    known = len(inventory) + sum(ok is not None and not hook[2] for ok, hook in zip(oks, hooks, strict=True))
+                    for with_kind in (True, False):
+                        tally = ha.tally_hooks(
+                            inventory, [_done(ok, kind if with_kind else None, name) for name, kind, ok in ran])
+                        with self.subTest(hooks=hooks, oks=oks, with_kind=with_kind):
+                            self.assertLessEqual(tally.passed, oks.count(True))
+                            self.assertLessEqual(tally.total, known)
+                            if with_kind:
+                                self.assertLessEqual(tally.harness_passed, sum(ok for _, kind, ok in ran if kind != FORMAL))
+                            if any(not ok for _, _, ok in ran):
+                                self.assertLess(tally.passed, tally.total)
+                            if with_kind and any(kind != FORMAL and not ok for _, kind, ok in ran):
+                                self.assertLess(tally.harness_passed, tally.harness_total)
+                            # Exact unless the receipt cannot tell which hook of a shared label never ran.
+                            if not any(padded for *_, padded in hooks) and (None not in oks or not {R, None} & {*names}):
+                                self.assertEqual((tally.passed, tally.total), (oks.count(True), known))
 
     def test_older_evidence_without_an_inventory_or_kinds_stays_countable(self) -> None:
         for missing in (None, [], "x"):
@@ -293,6 +350,22 @@ class TestRecordedReads(unittest.TestCase):
                                evidence={**_receipt(), **fields}, result="fail")
             gate, = trail.mechanical_verify_from_trail(["t1"])["t1"]
             return gate
+
+    def test_a_required_result_missing_from_an_older_inventory_counts_on_both_reads(self) -> None:
+        from factonio.projections.unit_history import mechanical_run
+
+        lint = _need(CUSTOM, "lint")
+        for name, ok in itertools.product(("test", R), (True, False)):
+            for required, results in itertools.product(
+                    ([lint], [lint, _need(CUSTOM, name)]),
+                    itertools.permutations([_done(True, CUSTOM, "lint"), _done(ok, CUSTOM, name)])):
+                with self.subTest(name=name, ok=ok, required=required, results=results):
+                    gate = self._gate(required_hooks=required, hook_results=list(results))
+                    run = mechanical_run(gate)
+                    self.assertEqual((gate["counts"]["harness_passed"], gate["counts"]["harness_total"]), (1 + ok, 2))
+                    self.assertEqual((run["harness_passed"], run["harness_total"]), (1 + ok, 2))
+        gate = self._gate(required_hooks=[_need(CUSTOM)], hook_results=[_done(True, CUSTOM), _done(False, CUSTOM)])
+        self.assertEqual([h["status"] for h in gate["hooks"]], ["pass", "fail"])
 
     def test_withheld_results_count_without_a_row_and_an_optional_one_never_replaces_them(self) -> None:
         gate = self._gate(

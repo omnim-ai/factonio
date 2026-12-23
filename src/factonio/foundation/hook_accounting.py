@@ -2,7 +2,9 @@
 
 `tally_hooks` reconciles a required inventory with the recorded results. Public labels may collide once names are
 suppressed, so a result is credited by its label and kind, and an association the evidence does not settle earns only
-what holds under every reading. `formal_outcome` decides the Formal status of hooks whose individual states are known.
+what holds under every reading. Older writers left a required hook without a ``kind`` out of the inventory but kept
+its result, so a result no declared hook can account for proves one more requirement. `formal_outcome` decides
+the Formal status of hooks whose individual states are known.
 """
 
 from __future__ import annotations
@@ -78,18 +80,40 @@ def _certain(target: int, others: int, hits: int, misses: int) -> int:
     return max(0, min(hits - others, target - misses))
 
 
+def _omitted(held: Counter[Slot], outcomes: Sequence[Outcome]) -> Counter[Slot]:
+    """The required hooks missing from the inventory: one per result of a distinct hook beyond the ``held`` slots,
+    typed when only its kind is short of them."""
+    added: Counter[Slot] = Counter()
+    if all(kind is not None for kind, _ in held):
+        for kind, count in Counter(kind for kind, _ in outcomes if kind is not None).items():
+            added[(kind, False)] = max(0, count - held[(kind, False)] - held[(kind, True)])
+    added[(None, False)] = max(0, len(outcomes) - sum(held.values()) - sum(added.values()))
+    return +added
+
+
+def _one_hook(outcomes: Sequence[Outcome]) -> Outcome:
+    """The outcome of the one hook behind every result of a public name: passed only when none failed."""
+    kinds = {kind for kind, _ in outcomes if kind is not None}
+    return next(iter(kinds)) if len(kinds) == 1 else None, all(ok for _, ok in outcomes)
+
+
 class _Group:
     """The declared hooks and the results sharing one label: typed results settle their kind first, the rest are
     credited against the slots still open."""
 
-    def __init__(self, slots: Counter[Slot], outcomes: Sequence[Outcome]) -> None:
-        self.slots = slots
+    def __init__(self, declared: Counter[Slot], outcomes: Sequence[Outcome], omitted: Counter[Slot]) -> None:
+        self.declared = sum(declared.values())
+        self.slots = slots = declared + omitted
+        self.required = sum(n for (_, optional), n in slots.items() if not optional)
+        self.formal = slots[(FORMAL_KIND, False)]
         self.open = Counter(slots)
         self.passed = self.harness = self.formal_failed = self.formal_possible = 0
         kinds = {kind for kind, _ in slots}
         for kind in sorted({k for k, _ in outcomes if k is not None and k in kinds}):
             self._settle(kind, [ok for k, ok in outcomes if k == kind])
-        self._credit_loose([ok for kind, ok in outcomes if kind is None or (kind not in kinds and None in kinds)])
+        loose = [ok for kind, ok in outcomes if kind is None or (kind not in kinds and None in kinds)]
+        self._credit_loose(loose)
+        self.loose = len(loose)
 
     def _settle(self, kind: str, oks: Sequence[bool]) -> None:
         required, optional = self.slots[(kind, False)], self.slots[(kind, True)]
@@ -116,20 +140,28 @@ class _Group:
         self.formal_failed += _certain(formal, slots - formal, fails, passes)
         self.formal_possible += min(formal, passes)
 
+    def unmet(self) -> Counter[Slot]:
+        """The required slots no result of this label fills, of an unknown kind when an untyped one filled any."""
+        slots: Counter[Slot] = Counter({slot: n for slot, n in self.open.items() if not slot[1]})
+        if self.loose:
+            slots = Counter({(None, False): sum(self.open.values()) - self.loose})
+        return +slots
+
     def row(self, kind: Optional[str], position: int) -> ResultRow:
         open_kinds = {k for (k, _), n in self.open.items() if n > 0}
         if kind is None and len(open_kinds) == 1:
             kind = next(iter(open_kinds))
         same = [slot for slot in self.slots if slot[0] == kind] or list(self.slots)
         return ResultRow(kind, bool(same) and all(optional for _, optional in same),
-                         position >= max(1, sum(self.slots.values())))
+                         position >= max(1, self.declared))
 
 
 def tally_hooks(required_hooks: Any, hook_results: Any) -> HookTally:
-    """The `HookTally` of recorded ``hook_results`` against the ``required_hooks`` inventory. Totals are the
-    inventory's, so unstarted and withheld hooks count; without one (older evidence) each result is its own
-    requirement. A result that matches no requirement, or that another reading would give to an optional hook or
-    another kind, is never credited there."""
+    """The `HookTally` of recorded ``hook_results`` (required hooks only) against the ``required_hooks`` inventory.
+    Totals are the inventory's, so unstarted and withheld hooks count, plus the hooks it omits (`_omitted`): a public
+    name is one hook however often it is repeated, a withheld label one per result. Without an inventory (older
+    evidence) each result is its own requirement. A result that contradicts its declared kind, or that another reading
+    would give to another hook, is never credited."""
     results = _entries(hook_results)
     inventory = _entries(required_hooks) or results
     slots: dict[Optional[str], Counter[Slot]] = {}
@@ -141,14 +173,26 @@ def tally_hooks(required_hooks: Any, hook_results: Any) -> HookTally:
         found = outcomes.setdefault(_name(result), [])
         places.append(len(found))
         found.append((hook_kind(result), result.get("ok") is True))
-    groups = {name: _Group(slots.get(name, Counter()), outcomes.get(name, ())) for name in {**slots, **outcomes}}
-    required = [hook_kind(hook) for hook in inventory if hook.get("optional") is not True]
-    formal = required.count(FORMAL_KIND)
+    none: Counter[Slot] = Counter()
+    withheld = _Group(slots.get(None, none), outcomes.get(None, ()),
+                      _omitted(slots.get(None, none), outcomes.get(None, ())))
+    # Older writers also withheld a padded name in the inventory only: its result may be under any other label.
+    unmet = withheld.unmet()
+    groups: dict[Optional[str], _Group] = {None: withheld}
+    for name in {**slots, **outcomes}.keys() - {None}:
+        declared, recorded = slots.get(name, none), outcomes.get(name, ())
+        groups[name] = _Group(declared, recorded,
+                              _omitted(declared + unmet, recorded) if name == HOLDOUT_REDACTED else none)
+    unlisted = [_one_hook(found) for name, found in outcomes.items()
+                if name not in slots and name not in (None, HOLDOUT_REDACTED)]
+    rivals = Counter({(kind, True): n for (kind, _), n in unmet.items()})  # counted already: never in this total
+    counted = [*groups.values(), _Group(rivals, unlisted, _omitted(rivals, unlisted))]
+    total, formal = sum(g.required for g in counted), sum(g.formal for g in counted)
     return HookTally(
-        passed=sum(g.passed for g in groups.values()), total=len(required),
-        harness_passed=sum(g.harness for g in groups.values()), harness_total=len(required) - formal,
-        formal_failed=any(g.formal_failed for g in groups.values()),
-        formal_unproven=sum(g.formal_possible for g in groups.values()) < formal,
+        passed=sum(g.passed for g in counted), total=total,
+        harness_passed=sum(g.harness for g in counted), harness_total=total - formal,
+        formal_failed=any(g.formal_failed for g in counted),
+        formal_unproven=sum(g.formal_possible for g in counted) < formal,
         rows=tuple(groups[_name(r)].row(hook_kind(r), at) for r, at in zip(results, places, strict=True)))
 
 

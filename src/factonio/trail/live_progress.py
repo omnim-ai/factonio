@@ -765,13 +765,13 @@ def _public_hook(res: Any, kind: Optional[str], optional: bool) -> Optional[dict
 
 def _public_hooks(ev: Mapping[str, Any], tally: HookTally) -> list[dict[str, Any]]:
     """Per-hook ``{name, kind, optional, status, duration_s, timeout_s}`` of a receipt's ``hook_results`` (typed by
-    `tally_hooks`; a repeat beyond the declared hooks of its label is dropped) then its executed
+    `tally_hooks`; a repeat of a public name beyond its declared hooks is dropped) then its executed
     ``optional_hook_results`` (``optional: true``; a public name already listed is not repeated). Hooks sharing the
     redacted label stay separate rows; a path-like name has none. Strictly typed: no commands, output or errors."""
     required, extra = ev.get("hook_results"), ev.get("optional_hook_results")
-    rows = [_public_hook(res, row.kind, row.optional) for res, row in
-            zip(required if isinstance(required, (list, tuple)) else [], tally.rows, strict=True) if not row.repeated]
-    out = [hook for hook in rows if hook is not None]
+    rows = [(_public_hook(res, row.kind, row.optional), row.repeated) for res, row in
+            zip(required if isinstance(required, (list, tuple)) else [], tally.rows, strict=True)]
+    out = [hook for hook, repeated in rows if hook is not None and (hook["name"] == HOLDOUT_REDACTED or not repeated)]
     for res in extra if isinstance(extra, list) else []:
         hook = _public_hook(res, hook_kind(res) if isinstance(res, Mapping) else None, True)
         if hook is not None and (hook["name"] == HOLDOUT_REDACTED or all(h["name"] != hook["name"] for h in out)):
