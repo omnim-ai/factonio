@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -37,7 +38,7 @@ from .git_ops import (
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_forge_id, repo_identity
 from .pr_gate import comment_id
 from .pause_gate import forge_pause_refusal
-from .publish_remote import PushedBranch, check_base
+from .publish_remote import PushedBranch, check_base, publication_lock
 from .publish_verify import local_round_id, local_verification_refusal
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 from ..verification.land_gate import approval_status, publish_authorization
@@ -473,19 +474,6 @@ def _paused_refusal(result: dict[str, Any], paused: dict[str, Any], slug: list[s
     return result
 
 
-def _admitted_checkout(
-    finish: _Finish, result: dict[str, Any], spec: str, slug: list[str], *, workstream: Optional[str], branch: str,
-    card_id: Optional[str], actor: Optional[str],
-) -> tuple[Any, Optional[Path], str, Optional[dict[str, Any]]]:
-    """`_resolve_publish_checkout`, then the pause gate (`forge_pause_refusal`) on the resolved Repository."""
-    entry, cwd, full_repo, stop = _resolve_publish_checkout(finish, result, spec, slug)
-    if stop is None and cwd is not None:
-        paused = forge_pause_refusal(workstream, full_repo, branch, "publishing")
-        if paused is not None:
-            stop = _paused_refusal(result, paused, slug, card_id=card_id, actor=actor)
-    return entry, cwd, full_repo, stop
-
-
 def _resolve_publish_checkout(
     finish: _Finish, result: dict[str, Any], spec: str, slug: list[str],
 ) -> tuple[Any, Optional[Path], str, Optional[dict[str, Any]]]:
@@ -596,6 +584,43 @@ def _create_and_verify_pr(
     return _finish_published(finish, result, entry, clean_branch, live_head)
 
 
+def _publish_locked(
+    finish: _Finish, result: dict[str, Any], entry: dict[str, Any], cwd: Path, *, full_repo: str, clean_branch: str,
+    clean_remote: str, sha: str, clean_title: str, clean_base: Optional[str], body: Optional[str],
+    body_file: Optional[str], draft: bool, workstream: Optional[str], consent: dict[str, Any],
+) -> dict[str, Any]:
+    """The publication from its local checks to its recorded outcome, any rollback included, under `publication_lock`."""
+    body_text, stop = _publish_body_text(finish, body, body_file, cwd)
+    if stop is not None:
+        return stop
+    stop = _publish_barrier_refusal(finish, clean_title, body_text)
+    if stop is not None:
+        return stop
+    target_base, stop = _publish_target_base(finish, result, entry, cwd, clean_branch, clean_base)
+    if stop is not None:
+        return stop
+    stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha, consent)
+    if stop is not None:
+        return stop
+    stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
+                                          target_base=target_base, workstream=workstream, consent=consent)
+    if stop is not None:
+        return stop
+
+    pushed, stop = _publish_push(finish, result, entry, cwd, remote=clean_remote, sha=sha, branch=clean_branch,
+                                 target_base=target_base)
+    if stop is not None or pushed is None:
+        return stop or result
+
+    if not is_github(entry):
+        return _create_via_forge(finish, result, body_text, entry, target_base=target_base, clean_branch=clean_branch,
+                                 clean_title=clean_title, draft=draft, sha=sha, pushed=pushed)
+    return _create_and_verify_pr(
+        finish, result, body_text, entry, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
+        clean_title=clean_title, draft=draft, sha=sha, pushed=pushed, host=repo_host(entry),
+    )
+
+
 def publish_pr(
     repo_spec: str,
     branch: str,
@@ -633,6 +658,8 @@ def publish_pr(
     ``ask`` and the head its one-shot human approval names; any other policy refuses with ``check: publish_policy``).
     While its Workstream (``workstream``, else each one whose Build Card recorded the branch) is paused, or its state
     is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``).
+    Publications of one branch run one after another (`repos.publish_remote.publication_lock`), so a failed one never
+    removes the branch a concurrent one published.
     """
     result: dict[str, Any] = {
         "ok": False,
@@ -663,37 +690,22 @@ def publish_pr(
     except ValueError as exc:
         return finish("refused", "invalid_input", str(exc))
 
-    entry, cwd, full_repo, stop = _admitted_checkout(finish, result, spec, slug, workstream=workstream,
-                                                     branch=clean_branch, card_id=card_id, actor=actor)
+    entry, cwd, full_repo, stop = _resolve_publish_checkout(finish, result, spec, slug)
     if stop is not None or cwd is None:
         return stop or result
-    body_text, stop = _publish_body_text(finish, body, body_file, cwd)
-    if stop is not None:
-        return stop
-    stop = _publish_barrier_refusal(finish, clean_title, body_text)
-    if stop is not None:
-        return stop
-    target_base, stop = _publish_target_base(finish, result, entry, cwd, clean_branch, clean_base)
-    if stop is not None:
-        return stop
-    consent = {"publish_policy": publish_policy, "approval": approval_status(approved_head_sha, sha)}
-    stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha, consent)
-    if stop is not None:
-        return stop
-    stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
-                                          target_base=target_base, workstream=workstream, consent=consent)
-    if stop is not None:
-        return stop
-
-    pushed, stop = _publish_push(finish, result, entry, cwd, remote=clean_remote, sha=sha, branch=clean_branch,
-                                 target_base=target_base)
-    if stop is not None or pushed is None:
-        return stop or result
-
-    if not is_github(entry):
-        return _create_via_forge(finish, result, body_text, entry, target_base=target_base, clean_branch=clean_branch,
-                                 clean_title=clean_title, draft=draft, sha=sha, pushed=pushed)
-    return _create_and_verify_pr(
-        finish, result, body_text, entry, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
-        clean_title=clean_title, draft=draft, sha=sha, pushed=pushed, host=repo_host(entry),
-    )
+    with ExitStack() as held:
+        try:
+            held.enter_context(publication_lock(entry, clean_branch))
+        except OSError:
+            return finish("error", "publish_lock_failed", f"Could not take the publish lock of '{clean_branch}' on "
+                                                          f"{full_repo}. Nothing was pushed.")
+        # Decided only now: the Workstream may have been paused, or the branch moved, while another publication ran.
+        paused = forge_pause_refusal(workstream, full_repo, clean_branch, "publishing")
+        if paused is not None:
+            return _paused_refusal(result, paused, slug, card_id=card_id, actor=actor)
+        return _publish_locked(
+            finish, result, entry, cwd, full_repo=full_repo, clean_branch=clean_branch, clean_remote=clean_remote, sha=sha,
+            clean_title=clean_title, clean_base=clean_base, body=body, body_file=body_file, draft=draft,
+            workstream=workstream, consent={"publish_policy": publish_policy,
+                                            "approval": approval_status(approved_head_sha, sha)},
+        )

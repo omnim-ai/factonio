@@ -20,6 +20,7 @@ REFRESH_AFTER_MS, VALID_FOR_MS = 1000 * PENDING_TTL_S, 1000 * TERMINAL_TTL_S
 # Push ownership of the Unit branch, from this push's own `--porcelain` receipt.
 NEW, EXISTING, UNPROVEN = "new", "existing", "unproven"
 DELETED, RETAINED, FAILED = "deleted", "retained", "failed"
+_UNCONFIRMED = "a Change may exist for it"
 
 # ``(badge, tone, status line)`` of a verified Unit whose Publish is unavailable.
 UNAVAILABLE_WORDS: Mapping[str, tuple[str, str, str]] = {
@@ -140,10 +141,17 @@ def retained_reason(ownership: str, creation_certain: bool) -> Optional[str]:
     """Why the pushed branch must stay, else ``None``: it may be removed only when this push created it and no Change
     can exist."""
     if not creation_certain:
-        return "a Change may exist for it"
+        return _UNCONFIRMED
     if ownership == EXISTING:
         return "it existed before this attempt"
     return None if ownership == NEW else "this push could not be shown to have created it"
+
+
+def may_have_change(result: Any, evidence: Mapping[str, Any]) -> bool:
+    """Whether a recorded ``publish_change`` attempt opened a Change or could not rule one out."""
+    gate, rollback = evidence.get("gate"), evidence.get("rollback")
+    return result == "published" or (isinstance(gate, Mapping) and bool(gate.get("created"))) \
+        or (isinstance(rollback, Mapping) and rollback.get("reason") == _UNCONFIRMED)
 
 
 def create_failed_error(*, tool: str, repo: str, base: str, remote: str, branch: str, creation_certain: bool,

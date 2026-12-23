@@ -13,15 +13,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import ANY
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, seed_local_verification
+from tests._repo_fixtures import (
+    PublishFixture, PublishGh, _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, seed_local_verification,
+)
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -78,6 +81,48 @@ class _GitSpy:
 
     def any(self, verb: str) -> bool:
         return any(verb in call for call in self.calls)
+
+
+class _OverlapForge:
+    """`gh` / `glab` seam that opens each Change, but refuses the first creation after running ``during`` inside it."""
+
+    def __init__(self, forge: str, sha: str, during: Optional[Callable[[], Any]] = None) -> None:
+        self.forge, self.sha, self.during = forge, sha, during
+        self.repo, self.remote = ("acme/sample", "origin") if forge == "github" else ("grp/sub/app", "pushme")
+        self.seam = "factonio.repos._run_gh" if forge == "github" else "factonio.adapters.forges.gitlab.run_glab"
+
+    def __call__(self, args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        during, creating = self.during, args[:2] in (["pr", "create"], ["mr", "create"])
+        if creating and during is not None:
+            self.during = None
+            during()
+            return _proc("", 1, "HTTP 403: Forbidden" if self.forge == "github" else
+                         "POST https://gitlab.com/api/v4/projects/grp/sub/app/merge_requests: 403 {message: 403 Forbidden}.")
+        if self.forge == "github":
+            return PublishGh(head=self.sha)(args, **kw)
+        url = "https://gitlab.com/grp/sub/app/-/merge_requests/4"
+        return _proc(url if creating else json.dumps(
+            [{"iid": 4, "source_branch": "feat/x", "target_branch": "main", "sha": self.sha, "web_url": url}]))
+
+    def publish(self) -> dict[str, Any]:
+        from factonio.repos import publish_pr
+
+        return publish_pr(self.repo, "feat/x", expected_head_sha=self.sha, title="T", remote=self.remote)
+
+
+# Another process that publishes the branch once its parent reads "ready"; the forge accepts it.
+_OVERLAP_CHILD = """
+import json, os, sys
+from unittest import mock
+home = dict(os.environ)  # importing `tests` isolates the process: return to the parent's home
+from tests.test_local_and_ghes_repos import _OverlapForge
+os.environ.update(home)
+import factonio.repos
+forge = _OverlapForge(*sys.argv[1:])
+print("ready", flush=True)
+with mock.patch(forge.seam, forge):
+    print(json.dumps(forge.publish()))
+"""
 
 
 class TestValidateGithubHost(unittest.TestCase):
@@ -1076,7 +1121,6 @@ class TestForgeRouting(unittest.TestCase):
 
     def test_rollback_only_reaches_the_destination_that_was_pushed_to(self):
         from factonio import repos
-        from tests._repo_fixtures import PublishFixture
 
         def refuse(checkout: Path, repoint: list[str]) -> Any:
             """The forge refuses the creation; meanwhile ``repoint`` changes the remote's configuration."""
@@ -1101,6 +1145,96 @@ class TestForgeRouting(unittest.TestCase):
                 self.assertEqual(fx.origin_ref("feat/x"), None if status == "deleted" else fx.sha)
                 self.assertEqual(pub["remote"], "origin")
                 self.assertNotIn(str(home), json.dumps(pub))
+
+    def _overlapped(self, forge: str, home: Path, other: Callable[[_OverlapForge], Callable[[], Any]]) -> tuple[Any, Any, str, str]:
+        """``(refused publication, other's result, remote tip of feat/x or "", SHA)``: ``other`` starts inside the refused
+        creation and returns how to wait for its result."""
+        if forge == "github":
+            with _git_env():
+                fx = PublishFixture(home)
+            remote, sha = fx.origin, fx.sha
+        else:
+            _checkout, remote, sha = self._gitlab_publish_fixture(home)
+        waits: list[Callable[[], Any]] = []
+        fake = _OverlapForge(forge, sha, lambda: waits.append(other(fake)))
+        with mock.patch(fake.seam, fake):
+            first = fake.publish()
+            second = waits[0]()
+        self.assertEqual((first["check"], first["pushed"], first["created"]), ("create_failed", True, False), first)
+        return first, second, _git(remote, "for-each-ref", "--format=%(objectname)", "refs/heads/feat/x").strip(), sha
+
+    def _in_thread(self, fake: _OverlapForge) -> Callable[[], Any]:
+        done: list[dict[str, Any]] = []
+        thread = threading.Thread(target=lambda: done.append(fake.publish()), daemon=True)
+        thread.start()
+        thread.join(1)
+        self.assertEqual(done, [], "it did not wait for the first publication")
+
+        def wait() -> dict[str, Any]:
+            thread.join(60)
+            return done[0]
+        return wait
+
+    def _in_process(self, fake: _OverlapForge) -> Callable[[], Any]:
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+        child = subprocess.Popen([sys.executable, "-c", _OVERLAP_CHILD, fake.forge, fake.sha], env=env, cwd=PLUGIN_ROOT,
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.kill)
+        assert child.stdout is not None
+        self.assertEqual(child.stdout.readline(), "ready\n")
+        with self.assertRaises(subprocess.TimeoutExpired, msg="it did not wait for the first publication"):
+            child.wait(1)
+        return lambda: json.loads(child.communicate(timeout=60)[0])
+
+    def test_overlapping_publications_never_remove_a_published_branch(self):
+        """The refused publication started first. A nested one (same thread) completes inside it; any other waits until
+        the refused one has removed its own branch, then publishes."""
+        def nested(fake: _OverlapForge) -> Callable[[], Any]:
+            pub = fake.publish()
+            return lambda: pub
+
+        for forge in ("github", "gitlab"):
+            for name, other, rollback in (("nested", nested, "retained"), ("thread", self._in_thread, "deleted"),
+                                          ("process", self._in_process, "deleted")):
+                with self.subTest(forge=forge, other=name), isolated_hermes_home(stores=True) as home:
+                    first, second, tip, sha = self._overlapped(forge, home, other)
+                    self.assertTrue(second["published"], second)
+                    self.assertEqual((first["rollback"]["status"], tip), (rollback, sha), first)
+                    self.assertIs("another publication" in first["error"], name == "nested")
+            with self.subTest(forge=forge, other="none"), isolated_hermes_home(stores=True) as home:
+                first, _none, tip, _sha = self._overlapped(forge, home, lambda _fake: lambda: None)
+                self.assertEqual((first["rollback"]["status"], tip), ("deleted", ""), first)
+
+    def test_rollback_and_push_fail_closed_without_the_trail_or_the_lock(self):
+        from factonio.trail.store import resolve_db_path
+
+        with isolated_hermes_home(stores=True) as home:
+            def damage(_fake: _OverlapForge) -> Callable[[], Any]:
+                resolve_db_path(None).unlink()
+                return lambda: None
+
+            first, _none, tip, sha = self._overlapped("github", home, damage)
+            self.assertEqual((first["rollback"]["status"], tip), ("retained", sha), first)
+            self.assertIn("could not be read", first["error"])
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            fx = PublishFixture(home)
+            (home / "plugin-data" / "factonio" / "publish-locks").write_text("", encoding="utf-8")
+            pub = _OverlapForge("github", fx.sha).publish()
+            self.assertEqual((pub["check"], pub["refused"], pub["pushed"]), ("publish_lock_failed", False, False), pub)
+            self.assertIsNone(fx.origin_ref("feat/x"))
+            self.assertNotIn(str(home), json.dumps(pub))
+
+    def test_only_an_attempt_that_may_have_opened_a_change_holds_the_branch(self):
+        from factonio.repos.publish_rules import may_have_change, retained_reason
+
+        for want, result, evidence in (
+            (True, "published", {}), (True, "error", {"gate": {"created": True}}),
+            (True, "error", {"gate": {"created": False}, "rollback": {"reason": retained_reason("new", False)}}),
+            (False, "error", {"gate": {"created": False}, "rollback": {"reason": retained_reason("existing", True)}}),
+            (False, "error", {"gate": None, "rollback": None}), (False, "refused", {}),
+        ):
+            with self.subTest(result=result, evidence=evidence):
+                self.assertIs(may_have_change(result, evidence), want)
 
     def test_a_destination_git_would_resolve_again_is_uncertain(self):
         from factonio.config.config import get_repo
