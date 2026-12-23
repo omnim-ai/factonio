@@ -1,8 +1,9 @@
 """Git shell of the base-only Change update: replay a Change's commits onto a pinned base from immutable objects only.
 
 Each step merges three committed trees path by path (`rebase_core.plan_step`) and writes the result through a private
-index, so no checkout, hook, merge driver, rerere record or generator can contribute a byte. New objects stay
-unreferenced in the registered clone unless the caller pushes them.
+index, so no checkout, hook, merge driver, rerere record or generator can contribute a byte. Git's own merge of the same
+commits then only vetoes: a conflict it reports and the plan does not know refuses. New objects stay unreferenced in the
+registered clone unless the caller pushes them.
 """
 
 from __future__ import annotations
@@ -10,16 +11,18 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Optional, Sequence
+from typing import AbstractSet, Iterable, Mapping, Optional, Sequence
 
 from ..foundation.git_cli import INERT_GIT_CONFIG, run_git
-from .git_ops import classify_generated_paths
+from .generated import classify_generated_in_any
+from .git_ops import run_git_isolated
 from .rebase_core import (
-    COUNTED_PATH, Conflict, ContentMerge, Entry, RebaseRefused, conflict_of, only_parent, plan_step, replayed_commit,
-    require_all_used, require_choices, show,
+    COUNTED_PATH, ContentMerge, Entry, RebaseRefused, conflict_of, only_parent, plan_step, replayed_commit,
+    require_all_used, require_choices, require_git_agrees, show,
 )
 
 MAX_COMMITS = 200
+_RENAME_LIMIT = 100_000  # Git's default silently stops looking for edited renames in a large merge
 _FAVOR = {"base": "--ours", "change": "--theirs", "both": "--union"}
 _INERT = [arg for key, value in INERT_GIT_CONFIG for arg in ("-c", f"{key}={value}")]
 
@@ -31,6 +34,7 @@ class Replay:
     new_head_sha: str
     steps: list[dict[str, str]] = field(default_factory=list)
     resolved: list[dict[str, str]] = field(default_factory=list)
+    chosen_paths: set[bytes] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -99,17 +103,35 @@ class Replayer:
             raise RebaseRefused(f"{show(merge.path)}: the two edits cannot be merged as text; {COUNTED_PATH}")
         return bytes(proc.stdout), proc.returncode != 0
 
-    def _require_authored(self, conflicts: Sequence[Conflict]) -> None:
-        generated, checked = classify_generated_paths(self.cwd, self.target_sha, [c.path for c in conflicts])
+    def _require_git_agrees(self, base: str, ours: str, theirs: str, text_conflicts: Optional[AbstractSet[bytes]]) -> None:
+        """Refuse when Git's own merge of the three commits finds a conflict other than ``text_conflicts``."""
+        objects = os.fsdecode(self.git("rev-parse", "--path-format=absolute", "--git-path", "objects")).rstrip("\n")
+        proc = run_git_isolated(objects, [
+            "-c", f"merge.renameLimit={_RENAME_LIMIT}", "merge-tree", "--write-tree", "-z", "--name-only",
+            f"--merge-base={base}", ours, theirs], timeout=120, sha256=len(ours) == 64)
+        if proc.returncode not in (0, 1):
+            raise RebaseRefused(f"Git could not check the replay for conflicts; {COUNTED_PATH}")
+        if proc.returncode:
+            require_git_agrees(proc.stdout, text_conflicts)
+
+    def _require_authored(self, paths: Iterable[bytes], sources: Iterable[str]) -> None:
+        """Refuse a conflict in a file that any of the commits ``sources`` marks as generated."""
+        generated, checked = classify_generated_in_any(self.cwd, sources, paths)
         if generated or not checked:
             raise RebaseRefused("a generated file conflicts (or could not be classified) and its rebuild cannot be proven; "
                                 f"{COUNTED_PATH}")
 
-    def _merged_entries(self, commit: str, merges: Sequence[ContentMerge], replay: Replay) -> dict[bytes, Entry]:
+    def _merged_entries(self, commit: str, merges: Sequence[ContentMerge], replay: Replay, *, parent: str,
+                        change: tuple[str, str]) -> dict[bytes, Entry]:
+        """The merged files of ``commit`` (whose parent is ``parent``) in the Change ``change`` (its base and head)."""
         self._require_text_rule(commit, merges)
         merged = {m.path: self._merge_file(m) for m in merges}
         conflicts = {m.path: conflict_of(self.scope, commit, m) for m in merges if merged[m.path][1]}
-        self._require_authored(list(conflicts.values()))
+        self._require_authored(conflicts, (self.target_sha, change[1], commit))
+        self._require_git_agrees(parent, replay.new_head_sha, commit, conflicts.keys())
+        if not replay.steps:
+            # The whole Change at once shows a rename split over several commits. Its text conflicts are each step's to judge.
+            self._require_git_agrees(change[0], self.target_sha, change[1], None)
         require_choices(list(conflicts.values()), self.choices, [r["id"] for r in replay.resolved])
         entries: dict[bytes, Entry] = {}
         for m in merges:
@@ -119,6 +141,7 @@ class Replayer:
                 choice = self.choices[conflict.id]
                 content = self._merge_file(m, _FAVOR[choice])[0]
                 replay.resolved.append({**conflict.public(), "choice": choice})
+                replay.chosen_paths.add(m.path)
             entries[m.path] = (m.mode, self.git("hash-object", "-w", "-t", "blob", "--stdin", stdin=content).strip())
         return entries
 
@@ -132,10 +155,11 @@ class Replayer:
         """Replay ``commits`` (oldest first, the first on ``base``) onto the target; every step's tree is read back
         and must be exactly the planned one, and a step that changes nothing refuses."""
         out, before, ours = Replay(self.target_sha), self.tree(base), self.tree(self.target_sha)
+        parent, change = base, (base, commits[-1][0])
         for sha, raw in commits:
             after = self.tree(sha)
             plan = plan_step(before, ours, after)
-            entries = {**plan.entries, **self._merged_entries(sha, plan.merges, out)}
+            entries = {**plan.entries, **self._merged_entries(sha, plan.merges, out, parent=parent, change=change)}
             if entries == ours:
                 raise RebaseRefused(f"commit {sha} changes nothing on the current base (empty or already there); "
                                     f"{COUNTED_PATH}")
@@ -145,6 +169,7 @@ class Replayer:
             commit = replayed_commit(raw, tree, out.new_head_sha)
             out.new_head_sha = self.git("hash-object", "-w", "-t", "commit", "--stdin", stdin=commit).decode("ascii").strip()
             out.steps.append({"commit_sha": sha, "replayed_sha": out.new_head_sha, "tree_sha": tree})
-            before, ours = after, entries
+            parent, before, ours = sha, after, entries
         require_all_used(self.choices, [r["id"] for r in out.resolved])
+        self._require_authored(out.chosen_paths, (out.new_head_sha,))  # both sides' attributes together
         return out

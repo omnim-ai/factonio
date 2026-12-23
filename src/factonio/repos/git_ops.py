@@ -345,7 +345,7 @@ def parse_check_attr_z(stdout: bytes) -> Optional[set[bytes]]:
 
 
 def _isolated_attr_env(home: str, objects_dir: str) -> dict[str, str]:
-    """Environment for a `git check-attr` that reads no config or attribute file outside the source tree.
+    """Environment for a git command that reads no config or attribute file outside the source tree.
 
     Drops every inherited ``GIT_*`` variable and ``XDG_CONFIG_HOME``, points ``HOME`` at an empty directory,
     disables system/global config and system attributes, and serves objects from the real object store.
@@ -372,25 +372,35 @@ def _resolve_attr_source(cwd: Path, ref: str) -> Optional[tuple[str, str]]:
     return commit, objects_dir
 
 
-def _check_attr_isolated(commit: str, objects_dir: str, stdin: bytes) -> Optional[bytes]:
-    """Run `check-attr` against ``commit``'s tree in a throwaway config-less ``GIT_DIR``; stdout or ``None``.
+def run_git_isolated(
+    objects_dir: str, args: list[str], *, stdin: Optional[bytes] = None, timeout: int = 60, sha256: bool = False,
+) -> subprocess.CompletedProcess:
+    """Run git over the objects of ``objects_dir`` in a throwaway config-less ``GIT_DIR``; byte output, never raises.
 
-    The temporary ``GIT_DIR`` holds only ``HEAD`` and ``refs/`` (no ``config``, no ``info/attributes``) so
-    neither the registered checkout's ``.git/info/attributes`` nor its working tree, repo, global or system
-    configuration can add or strip an attribute; the checkout itself is never touched.
+    The temporary ``GIT_DIR`` holds only ``HEAD`` and ``refs/`` (no ``info/attributes``, and no ``config`` unless the
+    objects are ``sha256``) so neither the registered checkout's ``.git/info/attributes`` nor its working tree, repo,
+    global or system configuration can change the result; the checkout itself is never touched.
     """
     with _facade.tempfile.TemporaryDirectory(prefix="factonio-attr-") as tmp:
         git_dir = os.path.join(tmp, "git")
         os.makedirs(os.path.join(git_dir, "refs"))
         with open(os.path.join(git_dir, "HEAD"), "w", encoding="ascii") as fh:
             fh.write("ref: refs/heads/main\n")
-        proc = run_git(
+        if sha256:
+            with open(os.path.join(git_dir, "config"), "w", encoding="ascii") as fh:
+                fh.write("[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n")
+        return run_git(
             [f"--git-dir={git_dir}", "--no-optional-locks", "-c", "core.bare=true",
-             "-c", f"core.attributesFile={os.devnull}", "check-attr", f"--source={commit}", "--stdin", "-z",
-             "linguist-generated", "--"],
-            cwd=tmp, input_text=stdin, timeout=60, text=False, capture_errors=True,
+             "-c", f"core.attributesFile={os.devnull}", *args],
+            cwd=tmp, input_text=stdin, timeout=timeout, text=False, capture_errors=True,
             env=_isolated_attr_env(tmp, objects_dir),
         )
+
+
+def _check_attr_isolated(commit: str, objects_dir: str, stdin: bytes) -> Optional[bytes]:
+    """Run `check-attr` against ``commit``'s tree (`run_git_isolated`); stdout or ``None``."""
+    proc = run_git_isolated(objects_dir, ["check-attr", f"--source={commit}", "--stdin", "-z", "linguist-generated", "--"],
+                            stdin=stdin, sha256=len(commit) == 64)
     if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
         return None
     return proc.stdout

@@ -95,7 +95,7 @@ def _disposition(req: RebaseRequest, target: _Target, base: str, replay: Replay)
     """Patch ids and whether existing Verdicts stay eligible; refuses when a configured rebuild of overlapping generated
     files would be owed."""
     old, new, cwd = req.expected_head_sha, replay.new_head_sha, target.cwd
-    overlap, checked = classify_restack_overlap(cwd, target.base_sha, old, base)
+    overlap, checked = classify_restack_overlap(cwd, target.base_sha, old, base, also=(old, new))
     if (overlap or not checked) and resolve_generated_rebuild_command(target.entry):
         raise RebaseRefused(f"generated files changed on both sides need the Repository's rebuild, which cannot be proven; "
                             f"{COUNTED_PATH}")

@@ -11,7 +11,7 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from ..foundation.git_cli import minimal_subprocess_env, run_command, run_git
 from .git_ops import classify_generated_paths, diff_name_bytes, display_paths
@@ -357,12 +357,21 @@ def recover_generated_conflicts(
     return f"generated conflict recovery exceeded {MAX_REBUILD_STEPS} replayed commits"
 
 
+def classify_generated_in_any(cwd: Path, sources: Iterable[str], paths: Iterable[bytes]) -> tuple[set[bytes], bool]:
+    """`classify_generated_paths` over several commits: generated where any of ``sources`` marks a path so, checked only
+    when every one could be read."""
+    wanted = set(paths)
+    found = [classify_generated_paths(cwd, source, wanted) for source in dict.fromkeys(sources)]
+    return set().union(*(generated for generated, _ in found)), all(checked for _, checked in found)
+
+
 def classify_restack_overlap(
-    wt: Path, target_ref: str, old_head: str, old_base_commit: Optional[str]
+    wt: Path, target_ref: str, old_head: str, old_base_commit: Optional[str], *, also: Iterable[str] = ()
 ) -> tuple[set[bytes], bool]:
     """Generated paths changed by both ``anchor..target_ref`` and ``anchor..old_head``; ``(generated, checked)``.
 
-    ``anchor`` is ``old_base_commit`` or the merge-base; any git failure reports ``checked=False``.
+    ``anchor`` is ``old_base_commit`` or the merge-base; any git failure reports ``checked=False``. The attributes are
+    ``target_ref``'s and those of each commit in ``also``.
     """
     anchor = old_base_commit
     if not anchor:
@@ -374,7 +383,7 @@ def classify_restack_overlap(
         overlap = diff_name_bytes(wt, f"{anchor}..{target_ref}") & diff_name_bytes(wt, f"{anchor}..{old_head}")
     except (RuntimeError, OSError, subprocess.SubprocessError):
         return set(), False
-    return classify_generated_paths(wt, target_ref, overlap)
+    return classify_generated_in_any(wt, (target_ref, *also), overlap)
 
 
 def amend_rebuilt_tip(wt: Path) -> Optional[str]:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
+from typing import AbstractSet, Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.validators import validate_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
@@ -21,6 +21,7 @@ _REQUEST_KEYS = frozenset({"repo", "change_id", "workstream", "card_id", "rebase
 _CONFLICT_ID_RE = re.compile(r"[0-9a-f]{64}")
 _FILE_MODES = frozenset({b"100644", b"100755"})
 _SIGNATURE_HEADERS = (b"gpgsig", b"gpgsig-sha256")
+_TEXT_CONFLICT = b"CONFLICT (contents)"
 
 Entry = tuple[bytes, bytes]  # (mode, object id)
 Tree = Mapping[bytes, Entry]
@@ -213,7 +214,8 @@ def _require_placeable(paths: Iterable[bytes], base: Tree, ours: Tree, theirs: T
 
 def plan_step(base: Tree, ours: Tree, theirs: Tree) -> StepPlan:
     """Three-way merge by path: ``base`` the original parent's tree, ``theirs`` the original commit's and ``ours`` the
-    replay so far. Renames are never guessed: one that meets an edit on the other side refuses."""
+    replay so far. Renames are never guessed: one that meets an edit on the other side refuses here, one that meets a
+    rename or delete in `require_git_agrees`."""
     entries: dict[bytes, Entry] = {}
     merges: list[ContentMerge] = []
     for path in sorted({*base, *ours, *theirs}):
@@ -225,6 +227,31 @@ def plan_step(base: Tree, ours: Tree, theirs: Tree) -> StepPlan:
             entries[path] = picked
     _require_placeable([*entries, *(m.path for m in merges)], base, ours, theirs)
     return StepPlan(entries, merges)
+
+
+def require_git_agrees(output: bytes, text_conflicts: Optional[AbstractSet[bytes]]) -> None:
+    """Refuse every conflict in ``git merge-tree --write-tree -z --name-only`` output that is not an ordinary text
+    conflict at one of ``text_conflicts`` (``None``: at any path). `plan_step` merges path by path, so only Git's rename
+    detection sees a rename that meets another rename or a delete. Output that cannot be read refuses too."""
+    head, _, messages = output.partition(b"\0\0")
+    paths, fields = head.split(b"\0")[1:], iter(messages.split(b"\0")[:-1])
+    kinds: dict[bytes, list[bytes]] = {}
+    try:
+        for count in fields:
+            named = [next(fields) for _ in range(int(count))]
+            kinds.setdefault(next(fields), named)
+            next(fields)  # the sentence for people
+    except (StopIteration, ValueError):
+        kinds = {}
+    unsupported = next((k for k in kinds if k not in (_TEXT_CONFLICT, b"Auto-merging")), None)
+    if unsupported is not None:
+        raise RebaseRefused(f"{', '.join(map(show, kinds[unsupported]))}: Git reports {show(unsupported)}, which a choice "
+                            f"cannot resolve; {COUNTED_PATH}")
+    if not paths or _TEXT_CONFLICT not in kinds:
+        raise RebaseRefused(f"Git reported a conflict that could not be read; {COUNTED_PATH}")
+    unknown = sorted(set(paths) - text_conflicts) if text_conflicts is not None else []
+    if unknown:
+        raise RebaseRefused(f"{show(unknown[0])}: Git reports a conflict this replay did not find; {COUNTED_PATH}")
 
 
 @dataclass(frozen=True)

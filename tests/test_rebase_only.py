@@ -38,6 +38,13 @@ def edit(text: str, **lines: str) -> str:
     return "".join(out)
 
 
+def commit(repo: Path, files: dict[str, Optional[str]], message: str) -> str:
+    """`_commit` where a ``None`` content deletes the path, so ``{old: None, new: text}`` is a rename."""
+    for path in [p for p, text in files.items() if text is None]:
+        _git(repo, "rm", "-q", path)
+    return _commit(repo, {p: text for p, text in files.items() if text is not None}, message)
+
+
 class Forge:
     """`gh` answering the GraphQL gate from the bare origin's live branch head."""
 
@@ -56,7 +63,7 @@ class Forge:
 class Fixture:
     """Bare origin, an upstream ``seed`` clone and the registered clone; Build ``t_b1`` of Unit ``u1`` recorded #7."""
 
-    def __init__(self, home: Path, change: list[dict[str, str]]) -> None:
+    def __init__(self, home: Path, change: list[dict[str, Optional[str]]]) -> None:
         self.home, self.origin, self.seed, self.local = home, home / "o.git", home / "seed", home / "dev" / "sample"
         _git(home, "init", "-q", "--bare", "-b", "main", str(self.origin))
         _git(home, "clone", "-q", str(self.origin), str(self.seed))
@@ -64,7 +71,7 @@ class Fixture:
         self.root = _commit(self.seed, {"a.txt": LINES, "dir/k.txt": "k\n"}, "init")
         _git(self.seed, "push", "-q", "origin", "main")
         _git(self.seed, "checkout", "-q", "-b", BRANCH)
-        self.commits = [_commit(self.seed, files, f"change {n}") for n, files in enumerate(change, 1)]
+        self.commits = [commit(self.seed, files, f"change {n}") for n, files in enumerate(change, 1)]
         self.head = self.commits[-1]
         _git(self.seed, "push", "-q", "origin", BRANCH)
         _git(self.seed, "checkout", "-q", "main")
@@ -82,9 +89,9 @@ class Fixture:
         return subprocess.run(["git", "show", f"{rev}:{path}"], cwd=self.origin, capture_output=True, text=True,
                               check=True).stdout
 
-    def move_base(self, files: dict[str, str], message: str = "trunk") -> str:
+    def move_base(self, files: dict[str, Optional[str]], message: str = "trunk") -> str:
         _git(self.seed, "checkout", "-q", "main")
-        sha = _commit(self.seed, files, message)
+        sha = commit(self.seed, files, message)
         _git(self.seed, "push", "-q", "origin", "main")
         return sha
 
@@ -108,7 +115,7 @@ def handoff(head: str, **extra: Any) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def fixture(*change: dict[str, str], tasks: Optional[list[dict[str, Any]]] = None,
+def fixture(*change: dict[str, Optional[str]], tasks: Optional[list[dict[str, Any]]] = None,
             runs: Optional[Any] = None, **repo: Any) -> Iterator[Fixture]:
     from factonio import trail
     from factonio.repos import add_repo
@@ -302,6 +309,62 @@ class TestRebaseOnlyConflict(_Case):
                     res = fx.call()
                 self.assert_refused(fx, res, pattern)
                 self.assertFalse(res["conflict"], res)
+
+    def test_rebase_only_conflict_of_renames_is_refused_and_never_offered_as_a_choice(self):
+        mine, theirs, gone = {"a.txt": None, "mine.txt": LINES}, {"a.txt": None, "theirs.txt": LINES}, {"a.txt": None}
+        clash, kept = {"dir/k.txt": "change\n"}, {"b.txt": "b\n"}
+        cases: dict[str, tuple[list[dict[str, Optional[str]]], dict[str, Optional[str]], str]] = {
+            "delete, renamed by the base": ([{**gone, **kept}], theirs, "rename/delete"),
+            "rename, deleted by the base": ([mine], {**gone, "t.txt": "t\n"}, "rename/delete"),
+            "two renames": ([mine], theirs, "rename/rename"),
+            "an edited rename": ([{"a.txt": None, "mine.txt": edit(LINES, l3="c")}], {**gone, "t.txt": "t\n"}, "rename/delete"),
+            "beside a text conflict": ([{**mine, **clash}], {**theirs, "dir/k.txt": "trunk\n"}, "rename/rename"),
+            "in a later commit": ([kept, mine], theirs, "rename/rename"),
+            "split over two commits": ([{**gone, **kept}, {"mine.txt": LINES}], {**gone, "t.txt": "t\n"}, "rename/delete"),
+        }
+        for name, (change, base, pattern) in cases.items():
+            with self.subTest(name), fixture(*change) as fx:
+                before = retries()
+                fx.move_base(base)
+                with self.unpublished(fx):
+                    res = fx.call()
+                self.assert_refused(fx, res, pattern)
+                self.assertEqual((res["conflict"], res["conflicts"], res["proof"], retries()), (False, [], None, before))
+
+    def test_rebase_only_conflict_free_renames_and_deletions_still_replay(self):
+        mine, gone, other = {"a.txt": None, "mine.txt": LINES}, {"a.txt": None}, {"b.txt": "b\n"}
+        cases: dict[str, tuple[dict[str, Optional[str]], dict[str, Optional[str]], list[str]]] = {
+            "the Change renames": (mine, {"t.txt": "t\n"}, ["dir/k.txt", "mine.txt", "t.txt"]),
+            "the base renames": (other, mine, ["b.txt", "dir/k.txt", "mine.txt"]),
+            "both rename alike": ({**mine, **other}, mine, ["b.txt", "dir/k.txt", "mine.txt"]),
+            "the Change deletes": (gone, {"t.txt": "t\n"}, ["dir/k.txt", "t.txt"]),
+            "both delete": ({**gone, **other}, gone, ["b.txt", "dir/k.txt"]),
+        }
+        for name, (change, base, files) in cases.items():
+            with self.subTest(name), fixture(change) as fx:
+                fx.move_base(base)
+                res = fx.call()
+                self.assertEqual((res["ok"], res["pushed"], (res["proof"] or {}).get("kind")), (True, True, "clean_replay"), res)
+                self.assertEqual(_git(fx.origin, "ls-tree", "-r", "--name-only", BRANCH).splitlines(), files)
+
+    def test_rebase_only_conflict_in_a_file_the_change_marks_generated_is_refused(self):
+        mark = {".gitattributes": "a.txt linguist-generated=true\n"}
+        mine, trunk = {"a.txt": edit(LINES, l10="change 10")}, {"a.txt": edit(LINES, l10="trunk 10")}
+        for name, change in (("with the edit", [{**mine, **mark}]), ("in a later commit", [mine, mark]),
+                             ("only until a later commit", [{**mine, **mark}, {".gitattributes": "# none\n"}])):
+            with self.subTest(name), fixture(*change) as fx:
+                fx.move_base(trunk)
+                with self.unpublished(fx):
+                    res = fx.call()
+                self.assert_refused(fx, res, "generated file")
+                self.assertEqual((res["conflict"], res["conflicts"]), (False, []))
+        # Neither side alone marks the file: the base defines the macro and the Change applies it.
+        with fixture({"dir/k.txt": "change\n", "dir/.gitattributes": "k.txt built\n"}) as fx:
+            fx.move_base({"dir/k.txt": "trunk\n", ".gitattributes": "[attr]built linguist-generated=true\n"})
+            with self.unpublished(fx):
+                [conflict] = fx.call()["conflicts"]
+                res = fx.call(resolutions=[{"id": conflict["id"], "choice": "both"}])
+            self.assert_refused(fx, res, "generated file")
 
     def test_rebase_only_conflict_ignores_ambient_merge_configuration(self):
         with fixture({"a.txt": edit(LINES, l10="change 10")}) as fx:
@@ -602,6 +665,13 @@ class TestRebaseOnlyVerify(_Case):
             res = fx.call()
             self.assertEqual((res["ok"], res["before_patch_id"] == res["after_patch_id"], res["reverify_required"]),
                              (True, True, True), res)
+        with fixture({"a.txt": edit(LINES, l18="c"), ".gitattributes": "a.txt linguist-generated=true\n"},
+                     tasks=round_cards(), runs=verified) as fx:
+            record_round(fx.head)
+            fx.move_base({"a.txt": edit(LINES, l2="t")})
+            res = fx.call()
+            self.assertEqual((res["ok"], res["before_patch_id"] == res["after_patch_id"], res["reverify_required"]),
+                             (True, True, True), res)
 
     def test_rebase_only_verify_noop_and_repeat_push_nothing(self):
         with fixture(tasks=round_cards(), runs=verified) as fx:
@@ -708,6 +778,24 @@ class TestRebaseOnlyCore(unittest.TestCase):
         self.assertEqual(core.plan_step(base, {**base, b"o": one}, new).entries, {**new, b"o": one})
         with self.assertRaisesRegex(core.RebaseRefused, "removed or renamed"):
             core.plan_step(base, {b"o/k": one}, new)
+
+    def test_rebase_only_conflict_git_reports_must_be_known_text_ones(self):
+        def output(*paths: bytes, kinds: tuple[bytes, ...]) -> bytes:
+            return b"\0".join([b"tree", *paths, b"", *(f for k in kinds for f in (b"1", paths[0], k, b"why\n")), b""])
+        text, auto = b"CONFLICT (contents)", b"Auto-merging"
+        core.require_git_agrees(output(b"p", kinds=(auto, text)), {b"p", b"q"})
+        core.require_git_agrees(output(b"p", kinds=(text,)), None)
+        for out, known, pattern in (
+            (output(b"p", b"q", kinds=(text,)), {b"p"}, "q: Git reports a conflict this replay did not find"),
+            (output(b"p", kinds=(text, b"CONFLICT (rename/delete)")), {b"p"}, "p: Git reports CONFLICT .rename/delete"),
+            (output(b"p", kinds=(b"a kind Git adds later",)), None, "Git reports a kind"),
+            (output(b"p", kinds=(auto,)), {b"p"}, "could not be read"),
+            (output(b"p", kinds=(text,))[:-8], {b"p"}, "could not be read"),
+            (b"tree\0\0" + b"1\0p\0" + text + b"\0why\0", None, "could not be read"),
+            (b"", {b"p"}, "could not be read"), (b"tree\0p\0\0x\0", {b"p"}, "could not be read"),
+        ):
+            with self.subTest(out), self.assertRaisesRegex(core.RebaseRefused, pattern):
+                core.require_git_agrees(out, known)
 
     def test_rebase_only_conflict_id_binds_every_input(self):
         merge = core.ContentMerge(b"p", b"100644", b"1", b"2", b"3")
