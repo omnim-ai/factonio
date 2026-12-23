@@ -353,7 +353,10 @@ class TestReviewCorrectionSelection(unittest.TestCase):
         stamp = rc.selected_findings_stamp(["t_c1#1", "t_s1#2"])
         self.assertEqual(rc.selected_finding_ids(f"## Card\n{stamp}\n## Unit\n- Selected findings: `t_x#1`\n"),
                          {"t_c1#1", "t_s1#2"})
-        self.assertEqual(rc.selected_finding_ids("## Card\n- Mandatory findings: `t_x#1`\n"), set())
+        for line in ("- Mandatory findings: `t_x#1`", "- Selected findings: ", "- Selected findings: `d_x#1`",
+                     "- Selected findings: `t_x#1` and more", stamp + stamp):
+            with self.subTest(line=line):
+                self.assertEqual(rc.selected_finding_ids(f"## Card\n{line}\n"), set())
 
     def test_review_correction_selection_change_refs_mark_malformed_claims(self):
         url, entry = "https://github.com/Acme/Svc/pull/7", {"repo": "acme/svc", "slug": "acme-svc"}

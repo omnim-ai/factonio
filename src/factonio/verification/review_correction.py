@@ -37,7 +37,10 @@ from ..foundation.registries import (
 )
 # Other names come through the `panel` facade (one edge, a stable module).
 from .panel import FULL_SHA_RE, local_target_from_metadata, parse_json_dict, parse_unit_slug
-from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block, evidence_id
+from .panel_parts.stamps import (
+    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, SELECTED_FINDINGS_LABEL, SELECTED_ID_PATTERN, card_header_block,
+    evidence_id, selected_finding_ids,
+)
 
 REVIEW_CONTRACT_STAMP = "- Review contract: `coverage.checked`, `cause`, `regression`"
 CAUSE_FIELDS = ("cause", "regression")
@@ -54,9 +57,8 @@ REVIEW_RULE = ("- every blocking finding also needs non-blank `cause` (the mecha
 _FINDING_ID = r"[td]_[A-Za-z0-9_]+#[1-9][0-9]*"
 _FINDING_ID_RE = re.compile(_FINDING_ID)
 _STAMP_TOKEN_RE = re.compile(rf"`({_FINDING_ID})`")
-SELECTED_FINDINGS_LABEL = "- Selected findings:"
 SELECTED_FINDINGS_HEADING = "## Selected Findings"
-_SELECTED_ID_RE = re.compile(r"t_[A-Za-z0-9_]{1,64}#[1-9][0-9]{0,5}")
+_SELECTED_ID_RE = re.compile(SELECTED_ID_PATTERN)
 _CHANGE_URL_RE = re.compile(r"(https?://[^/\s]+/([^\s?#]+?))/(pull|-/merge_requests)/([1-9][0-9]{0,17})/?")
 _ROUTE_FORGES = {"pull": "github", "-/merge_requests": "gitlab"}
 WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
@@ -307,12 +309,6 @@ def selected_findings_stamp(ids: Sequence[str]) -> str:
     return f"{SELECTED_FINDINGS_LABEL} {' '.join(f'`{i}`' for i in ids)}\n"
 
 
-def selected_finding_ids(body: Any) -> set[str]:
-    """The ids of a Build Card header's `selected_findings_stamp` (empty without one)."""
-    return {i for line in card_header_block(body).splitlines() if line.startswith(SELECTED_FINDINGS_LABEL)
-            for i in _STAMP_TOKEN_RE.findall(line)}
-
-
 def render_selected_findings(full_repo: str, target: ReviewTarget, build_id: str,
                              findings: Sequence[Mapping[str, Any]]) -> str:
     """The ``## Selected Findings`` section: the Change to continue and each selected finding's source and
@@ -414,6 +410,17 @@ def round_reviewed(facts: FindingFacts, row: Mapping[str, Any], builds: Sequence
     twins = [] if linked else [b for b in builds[:-1] if delivery_target(facts, b) == target]
     return linked in ("", str(builds[-1]["id"])) and not twins and round_target(row["evidence"]) == target \
         and str(row.get("repo_slug") or "").lower() in repo_names(facts.repo)
+
+
+def round_mismatch(facts: FindingFacts, row: Mapping[str, Any], builds: Sequence[Mapping[str, Any]],
+                   target: ReviewTarget) -> str:
+    """Why a round that is not `round_reviewed` funds no selection. Another Verify helps unless only the head differs:
+    a head that moved after its Build meets the same mismatch again."""
+    build_id, seen = builds[-1]["id"], round_target(row["evidence"])
+    moved = seen is not None and round_reviewed(facts, row, builds, seen) and seen._replace(head_sha=target.head_sha) == target
+    return f"the Unit's newest Verify round did not review exactly what Build {build_id} delivered; " + (
+        "the Change's head differs from the one that Build delivered, so its findings cannot be selected" if moved
+        else "run Verify on that Build")
 
 
 def lane_cards(evidence: Mapping[str, Any]) -> dict[str, str]:

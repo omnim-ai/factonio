@@ -18,7 +18,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
-from tests._mechanical_verify import skipped_mechanical_verify
+from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import (
     TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows,
 )
@@ -831,8 +831,8 @@ class TestCheckpoint(unittest.TestCase):
             self.assertEqual(_task_count(), cards)
 
     def test_a_selected_finding_retry_waits_for_the_approval_and_its_replay_names_the_same_selection(self) -> None:
-        with _owner() as fx, mock.patch("factonio.orchestrator.run_mechanical_verify",
-                                        side_effect=skipped_mechanical_verify):
+        with _owner() as fx, change_base_stub(), mock.patch("factonio.orchestrator.run_mechanical_verify",
+                                                            side_effect=skipped_mechanical_verify):
             define, head = fx.defined(), "a" * 40
             build = fx.build(unit="ledger-copy")["task_id"]
             _complete(build, None, repo="acme/svc", pr_number=7, head_sha=head)

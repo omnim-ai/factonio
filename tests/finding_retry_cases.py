@@ -177,6 +177,12 @@ class TestFindingRetryCore(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.assert_refused(change, "did not review exactly")
+        moved = "Change's head differs from the one that Build delivered, so its findings cannot be selected"
+        for local in (False, True):
+            self.assert_refused(evidence(head_sha=SHA1), moved, local=local)
+        for change in (row(card_id="t_a"), evidence(pr_number=8), evidence(pr_number=8, head_sha=SHA1),
+                       lambda b: (row(card_id="")(b), evidence(head_sha=SHA1)(b))):  # the older Build delivered SHA1
+            self.assert_refused(change, "run Verify on that Build")
         for change in (evidence(branch="feat/y"), evidence(base_branch="dev")):
             self.assert_refused(change, "did not review exactly", local=True)
         self.assert_refused(evidence(verify_behavior_task_id=None), "incomplete or malformed")

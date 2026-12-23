@@ -43,6 +43,11 @@ _UNTRUSTED_HEADING_RE = re.compile(
 # Evidence keys naming a spawned Code Check / Behavior Check card: canonical first, then legacy.
 CODE_TASK_KEYS: tuple[str, ...] = ("verify_code_task_id", "verify_diff_task_id")
 BEHAVIOR_TASK_KEYS: tuple[str, ...] = ("verify_behavior_task_id", "verify_blackbox_task_id")
+# The findings an Orchestrator named as the reason for a Retry (`review_correction.selected_findings_stamp` writes it).
+SELECTED_FINDINGS_LABEL = "- Selected findings:"
+SELECTED_ID_PATTERN = r"t_[A-Za-z0-9_]{1,64}#[1-9][0-9]{0,5}"
+_SELECTED_STAMP_RE = re.compile(
+    rf"^{SELECTED_FINDINGS_LABEL} (`{SELECTED_ID_PATTERN}`(?: `{SELECTED_ID_PATTERN}`)*)[ \t]*$", re.MULTILINE)
 _BEHAVIOR_CARD_KEYS: tuple[str, ...] = (*BEHAVIOR_TASK_KEYS, "behavior_card_id", "blackbox_card_id")
 
 
@@ -96,6 +101,12 @@ def _first_heading_after_start(text: str) -> int:
             return start
         pos = text.find("\n", i) + 1
     return len(text)
+
+
+def selected_finding_ids(body: Any) -> set[str]:
+    """The ids of the one well-formed ``- Selected findings:`` stamp of the trusted card header, else empty."""
+    found = _SELECTED_STAMP_RE.findall(card_header_block(body))
+    return set(found[0].replace("`", "").split()) if len(found) == 1 else set()
 
 
 def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:

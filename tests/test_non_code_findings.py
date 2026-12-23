@@ -24,7 +24,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
 from factonio.verification.review_correction import parse_mandatory_findings  # noqa: E402
 from tests._harness_fixtures import _commit_all, _git, _write  # noqa: E402
-from tests._mechanical_verify import skipped_mechanical_verify  # noqa: E402
+from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify  # noqa: E402
 from tests._repo_fixtures import _set_repo_field  # noqa: E402
 from tests.test_findings_ledger import (  # noqa: E402
     NC_SCENARIO, REPO, WS, _bodies, _register, _seed, card, nc_first_round, nc_reverified, run, status,
@@ -231,7 +231,7 @@ class FindingRetryCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def factory(self, *, reviewers: Optional[list[dict[str, Any]]] = None, **repo: Any) -> Iterator[Any]:
-        with isolated_hermes_home() as home, \
+        with isolated_hermes_home() as home, change_base_stub(), \
                 mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify):
             _register(home, **{"max_retries": 3, "publish_policy": "auto", **repo})
             _set_repo_field("acme-svc", specialist_reviewers=reviewers or [])
@@ -240,6 +240,9 @@ class FindingRetryCase(unittest.TestCase):
     def build(self, *, unit: Optional[str] = "u1", number: int = 7, head: str = HEAD, **extra: Any) -> str:
         out = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="B", body="Do it",
                          **({"unit": unit} if unit else {}), **extra)
+        return self.delivered(out, number, head)
+
+    def delivered(self, out: dict[str, Any], number: int = 7, head: str = HEAD) -> str:
         self.assertIs(out["ok"], True, out)
         _complete(out["task_id"], {"repo": REPO, "pr_number": number, "head_sha": head,
                                    "published_pr": f"https://github.com/{REPO}/pull/{number}"})
@@ -724,6 +727,59 @@ class TestFindingRetryLimits(FindingRetryCase):
                                  (False, "assessment", 1), out)
             self.assertEqual((self.state()[1:]), (before[1], 1))
             self.assertEqual(self.state()[0] - before[0], {out["retry_limit"]["assessment_task_id"]})
+
+    def next_round(self, build_id: str, **findings: Any) -> list[str]:
+        """Verify ``build_id`` and report ``findings``: their ids. Every earlier Card gets an older creation second, so
+        the board order of the rounds is their creation order."""
+        self.edit("UPDATE tasks SET created_at = created_at - 10")
+        cards = self.verify(build_id)
+        self.reviewed(cards, **findings)
+        self.edit("UPDATE tasks SET created_at = created_at - 10")
+        return [f"{cards[name]}#{n}" for name, found in findings.items() for n, f in enumerate(found, start=1)
+                if f is not GAP]
+
+    def assert_limit(self, ids: list[str], limit: int) -> None:
+        before, waits = self.state(), []
+        for _ in range(2):
+            out = self.retry(*ids)
+            self.assertIs(out["ok"], False, out)
+            self.assertEqual((out["retry_limit"]["awaiting"], out["retry_limit"]["retries_used"]), ("assessment", limit), out)
+            waits.append(out["retry_limit"]["assessment_task_id"])
+        self.assertEqual((self.state()[0] - before[0], self.state()[1:], waits[0]), ({waits[1]}, (before[1], 1), waits[1]))
+
+    def test_finding_retry_limits_every_selected_retry_spends_one_whatever_its_round_said(self):
+        advice = {**CODE, "severity": "non-blocking"}
+        passed, rejected = {"code": [advice, advice]}, {"code": [CODE]}
+        for name, reviewers, rounds in (  # the findings of each round; the last entry repeats
+            ("optional code after a pass", [], [passed]), ("an advisory specialist", REVIEWERS[1:], [{"api": ["lost timeout"]}]),
+            ("a required specialist", REVIEWERS[:1], [{"sdk": ["lost timeout"]}]), ("a reject", [], [rejected]),
+            ("an inconclusive round", [], [{"code": [advice], "behavior": [GAP]}]),
+            ("a pass, then a reject", [], [passed, rejected]), ("a reject, then a pass", [], [rejected, passed]),
+        ):
+            for limit in (1, 2):
+                with self.subTest(name, limit=limit), self.factory(reviewers=reviewers, max_retries=limit):
+                    build = self.build()
+                    for n in range(1, limit + 1):
+                        ids = self.next_round(build, **rounds[min(n, len(rounds)) - 1])
+                        out = self.retry(*ids, idempotency_key=f"k{n}")
+                        self.assertIn(f"this is Retry {n} of max_retries {limit}.", self.assert_built(out, *ids))
+                        cards = set(_bodies())
+                        self.assertEqual(self.retry(*ids, idempotency_key=f"k{n}")["task_id"], out["task_id"])
+                        self.assertEqual(set(_bodies()), cards)
+                        build = self.delivered(out)
+                    self.assert_limit(self.next_round(build, **rounds[min(limit + 1, len(rounds)) - 1]), limit)
+
+    def test_finding_retry_limits_an_unselected_build_after_a_pass_stays_free(self):
+        with self.factory(max_retries=1):
+            build = self.build()
+            for _ in range(2):
+                self.next_round(build)
+                build = self.build()
+            advice = {**CODE, "severity": "non-blocking"}
+            ids = self.next_round(build, code=[advice])
+            out = self.retry(*ids)
+            self.assertIn("this is Retry 1 of max_retries 1.", self.assert_built(out, *ids))
+            self.assert_limit(self.next_round(self.delivered(out), code=[advice]), 1)
 
     def test_finding_retry_limits_a_repeated_blocker_still_waits_for_its_assessment(self):
         with self.factory():
