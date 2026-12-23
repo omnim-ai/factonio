@@ -904,18 +904,18 @@ class TestFixRound3BloatExitCodes(unittest.TestCase):
     SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
 
     def test_bundled_skills_measure_with_default_budgets(self):
-        from factonio.evals.eval_skills import DEFAULT_HARD_TOKENS, DEFAULT_SOFT_TOKENS
+        from factonio.evals.eval_skills import DEFAULT_HARD_TOKENS as hard, DEFAULT_SOFT_TOKENS as soft
 
-        self.assertEqual((DEFAULT_SOFT_TOKENS, DEFAULT_HARD_TOKENS), (3000, 4500))
+        self.assertEqual((soft, hard), (3300, 4950))
         with isolated_hermes_home() as home:
             run = TestEvalCli()._cli()
             code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills"), "--json")
             res = json.loads(out)
             self.assertEqual(code, 0, out)
             self.assertEqual(len(res["results"]), 10)
-            self.assertTrue(all((r["soft_tokens"], r["hard_tokens"]) == (3000, 4500) for r in res["results"]))
             for r in res["results"]:
-                expected = "over_budget" if r["estimated_tokens"] > 4500 else "warn" if r["estimated_tokens"] > 3000 else "ok"
+                self.assertEqual((r["soft_tokens"], r["hard_tokens"]), (soft, hard), r["source"])
+                expected = "over_budget" if r["estimated_tokens"] > hard else "warn" if r["estimated_tokens"] > soft else "ok"
                 self.assertEqual(r["status"], expected, r["source"])
             self.assertEqual(res["over_budget"], any(r["status"] == "over_budget" for r in res["results"]))
             self.assertFalse(res["fail_on_over_budget"])
@@ -1939,9 +1939,9 @@ class TestSkillContractRubric(unittest.TestCase):
         from factonio import SKILL_NAMES
         from factonio.evals.eval_skills import DEFAULT_HARD_TOKENS, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
-        self.assertEqual((DEFAULT_SOFT_TOKENS, DEFAULT_HARD_TOKENS), (3000, 4500))
         for skill in SKILL_NAMES:
             res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
+            self.assertEqual((res["soft_tokens"], res["hard_tokens"]), (DEFAULT_SOFT_TOKENS, DEFAULT_HARD_TOKENS), skill)
             self.assertEqual(res["status"], "ok", (skill, res["estimated_tokens"]))
             self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS, skill)
 

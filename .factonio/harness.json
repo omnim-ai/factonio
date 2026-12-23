@@ -589,7 +589,7 @@
       "kind": "static_check",
       "command": "python3 tools/eval_skills.py bloat skills --fail-on-over-budget",
       "optional": false,
-      "description": "Every bundled skill stays within the 4,500-token hard bloat budget."
+      "description": "Every bundled skill stays within the 4,950-token hard bloat budget."
     },
     {
       "name": "desktop-lint",

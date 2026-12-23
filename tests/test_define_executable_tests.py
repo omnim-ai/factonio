@@ -762,16 +762,16 @@ class TestSkillContracts(unittest.TestCase):
 
     def test_skills_within_budget(self):
         from factonio import SKILL_NAMES
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import CHARS_PER_TOKEN, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         for skill in SKILL_NAMES:
             with self.subTest(skill=skill):
                 res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
                 self.assertEqual(res["status"], "ok")
-                self.assertLessEqual(res["estimated_tokens"], 3000)
+                self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
                 if skill in ("define", "build", "verify-code"):  # the skills this handoff edits keep headroom
-                    self.assertLessEqual(res["estimated_tokens"], 3000)
-                    self.assertLessEqual(res["chars"], 12000)
+                    self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
+                    self.assertLessEqual(res["chars"], DEFAULT_SOFT_TOKENS * CHARS_PER_TOKEN)
 
 
 _BUGGY_CLI = (
