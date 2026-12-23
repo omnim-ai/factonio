@@ -139,11 +139,14 @@ class TestOwnerChoice(_Admitted, fresh._PanelBoard):
         self.assertEqual((codes, len(decisions(self.client, WS))), ([201, 409, 409, 409], 1))
 
     def test_an_unavailable_store_is_503_without_a_path_or_a_row(self) -> None:
-        with mock.patch("factonio.trail.rejection_dismissals.log_decision_once",
-                        side_effect=sqlite3.OperationalError("/home/x/trail.db is locked")):
-            status, out = post(self.client, self.id, body_of(self.item))
-        self.assertEqual((status, out["detail"]["code"]), (503, "store_unavailable"))
-        self.assertNotIn("/home", out["detail"]["message"])
+        from factonio.projections.watermark import StoreUnavailableError
+
+        for seam, exc in (("trail.rejection_dismissals.log_decision_once", sqlite3.OperationalError("/home/x/trail.db is locked")),
+                          ("projections.workstreams.load_scope", StoreUnavailableError("/home/x/kanban.db"))):
+            with self.subTest(seam=seam), mock.patch(f"factonio.{seam}", side_effect=exc):
+                status, out = post(self.client, self.id, body_of(self.item))
+                self.assertEqual((status, out["detail"]["code"]), (503, "store_unavailable"))
+                self.assertNotIn("/home", out["detail"]["message"])
         self.assertEqual((decisions(self.client, WS), item_of(self.client)), ([], self.item))
 
     def test_worker_agent_and_automation_callers_are_refused(self) -> None:

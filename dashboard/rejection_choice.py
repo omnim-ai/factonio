@@ -18,7 +18,6 @@ from . import bootstrap, decision_host, validation
 
 _inbox = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.inbox")
 _dismissal = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.rejection_dismissal")
-_watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 _store = importlib.import_module(f"{bootstrap.PKG_NAME}.trail.rejection_dismissals")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
 _validators = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.validators")
@@ -63,8 +62,10 @@ def _current(item_id: str, body: Mapping[str, Any], views: Any, error: Error) ->
     return {"repo_slug": fact["target"]["repo"], "evidence": _dismissal.evidence_of(item_id, fact)}
 
 
-def choose(item_id: str, payload: Any, load_views: Views, error: Error) -> tuple[int, dict[str, Any]]:
-    """``(201 | 200 replay, {ok, decision_id, choice, replayed})``."""
+def choose(item_id: str, payload: Any, load_views: Views, unreadable: type[Exception], error: Error
+           ) -> tuple[int, dict[str, Any]]:
+    """``(201 | 200 replay, {ok, decision_id, choice, replayed})``; ``load_views`` raises ``unreadable`` when a store
+    cannot be read."""
     if not _inbox.is_item_id(item_id):
         raise error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
     body = _request(payload)
@@ -76,7 +77,7 @@ def choose(item_id: str, payload: Any, load_views: Views, error: Error) -> tuple
             current=lambda: _current(item_id, pins, load_views(), error), idempotency_key=body["idempotency_key"])
     except _trail.IdempotencyConflictError:
         raise error(409, "conflict", "idempotency_key was already used for a different request.") from None
-    except (_watermark.StoreUnavailableError, sqlite3.Error, OSError):
+    except (unreadable, sqlite3.Error, OSError):
         raise error(503, "store_unavailable", _UNCHECKED) from None
     return (200 if replayed else 201), {"ok": True, "decision_id": str(row["id"]), "choice": body["choice"],
                                         "replayed": replayed}
