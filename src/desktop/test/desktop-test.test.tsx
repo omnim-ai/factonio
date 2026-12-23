@@ -446,6 +446,57 @@ describe('submission locks', () => {
     expect([phase(await attempt('decline')), sent]).toEqual(['uncertain', [ID]])
   })
 
+  // The pinned host's plugin storage: values are JSON text, and text that does not parse reads as an absent key.
+  const COPY = `desktop-test.attempt-copy.${ID}`
+  const hostStorage = (raw: Map<string, string>) => ({
+    get: (k: string, fb: unknown): unknown => { try { return JSON.parse(must(raw.get(k))) } catch { return fb } },
+    set: (k: string, v: unknown) => { raw.set(k, JSON.stringify(v)) },
+  })
+  const damages: readonly ((text: string) => string)[] = [text => text.slice(0, 40), () => '', () => 'null', () => '{}']
+
+  test('a damaged attempt keeps both choices locked after a restart and is left as it was', async () => {
+    for (const damage of damages) {
+      for (const key of [LOCK, COPY]) {
+        const raw = new Map<string, string>()
+        const { sent, attempt } = losing(hostStorage(raw))
+        const waiting = await attempt('none')
+        expect([phase(waiting), sent]).toEqual(['ready', []])
+        await attempt('confirm')
+        raw.set(key, damage(must(raw.get(key))))
+        const evidence = [raw.get(LOCK), raw.get(COPY)]
+        const later = await attempt('decline')
+        await click(later, 'check-again')
+        await click(waiting, 'decline')
+        for (const m of [later, waiting]) expect([phase(m), actions(m)]).toEqual(['uncertain', ['check-again']])
+        expect(said(later)).toStartWith('Outcome uncertain · confirm')
+        expect([sent, [raw.get(LOCK), raw.get(COPY)]]).toEqual([[ID], evidence])
+        const { expires_at } = (JSON.parse(must(raw.get(key === LOCK ? COPY : LOCK))) as { terms: { expires_at: string } }).terms
+        for (const [choice, want] of [['decline', 'mismatch'], ['confirm', 'recorded']] as const) {
+          const settled = await reviewed(serving(() => ({ request: decided(probe({ expires_at }), { choice }) }), { ctx: { storage: hostStorage(raw) } }))
+          expect([phase(settled), posts(settled)]).toEqual([want, []])
+        }
+        const other = 'd_000000000001'
+        expect([phase(await attempt('decline', other)), sent]).toEqual(['uncertain', [ID, other]])
+      }
+    }
+  })
+
+  test('two copies stored as null still lock the test', async () => {
+    const raw = new Map([[LOCK, 'null'], [COPY, 'null']])
+    const { sent, attempt } = losing(hostStorage(raw))
+    expectNoLock(await attempt('decline'))
+    expect([sent, raw.get(LOCK), raw.get(COPY)]).toEqual([[], 'null', 'null'])
+  })
+
+  test('a choice is not sent when only one copy of its lock can be saved, and stays locked', async () => {
+    const kept = makeStorage()
+    const { sent, attempt } = losing({ get: kept.get, set: (k: string, v: unknown) => { if (k !== COPY) kept.set(k, v) } })
+    for (const choice of ['confirm', 'decline']) {
+      const m = await attempt(choice)
+      expect([phase(m), actions(m), sent]).toEqual(['uncertain', ['check-again'], []])
+    }
+  })
+
   test('a refusal that cannot be saved still leaves the test locked', async () => {
     const kept = makeStorage()
     let working = true

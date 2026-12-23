@@ -103,9 +103,11 @@ function parseReview(body: unknown): Review | null {
 
 // --- submissions ----------------------------------------------------------------------
 
-/** One key per test, so saving one attempt never rewrites another's.
- * shortcut: attempts are never pruned (about 500 bytes each); prune by age if owners ever run thousands of tests. */
-const attemptKey = (id: string): string => `desktop-test.attempt.${id}`
+/** Two copies per test under its own keys: the host reads a damaged value as an absent one, so a single copy could vanish
+ * unnoticed, and saving one test never rewrites another's.
+ * shortcut: losing both copies of one test looks like a fresh test; detecting that needs a host read that reports damage.
+ * shortcut: attempts are never pruned (about 1 KB each); prune by age if owners ever run thousands of tests. */
+const attemptKeys = (id: string): readonly string[] => [`desktop-test.attempt.${id}`, `desktop-test.attempt-copy.${id}`]
 const CHECK_KEY = 'desktop-test.storage-check'
 /** This window's own attempts by test ID, which outlive a storage failure after they were saved. */
 const held = new WeakMap<object, Map<string, Attempt>>()
@@ -115,14 +117,19 @@ function isAttempt(v: unknown): v is Attempt {
     && typeof v['refused'] === 'boolean' && isRecord(v['terms']) && parseTerms(v['terms']) !== null
 }
 
-/** The attempt on test `id` by any window, run or profile; null when none is stored, 'unreadable' when that is unknown. */
+/** The value under `key`: undefined when the host reports none, null (never a stored attempt) when the read fails. */
+function stored(ctx: Ctx, key: string): unknown {
+  try { return ctx.storage.get<unknown>(key, undefined) } catch { return null }
+}
+
+/** The attempt on test `id` by any window, run or profile, from either copy; null when neither copy is stored,
+ * 'unreadable' when that is unknown. */
 function lockOf(ctx: Ctx, id: string): Attempt | 'unreadable' | null {
   const mine = held.get(ctx)?.get(id)
   if (mine !== undefined) return mine
-  try {
-    const v: unknown = ctx.storage.get<unknown>(attemptKey(id), null) ?? null
-    return v === null || (isAttempt(v) && v.id === id) ? v : 'unreadable'
-  } catch { return 'unreadable' }
+  const copies = attemptKeys(id).map(key => stored(ctx, key))
+  const intact = copies.find((v): v is Attempt => isAttempt(v) && v.id === id)
+  return intact ?? (copies.every(v => v === undefined) ? null : 'unreadable')
 }
 
 function attemptOn(ctx: Ctx, id: string): Attempt | undefined {
@@ -143,6 +150,9 @@ function saved(ctx: Ctx, key: string, value: unknown): boolean {
     return JSON.stringify(ctx.storage.get<unknown>(key, null)) === JSON.stringify(value)
   } catch { return false }
 }
+
+/** Save both copies of `attempt`; false as soon as one is not kept. */
+const savedAttempt = (ctx: Ctx, attempt: Attempt): boolean => attemptKeys(attempt.id).every(key => saved(ctx, key, attempt))
 
 /** Whether test `id` is known to have no attempt. A failed read looks like an absent key, so storage first has to return
  * a value it was just given. */
@@ -231,7 +241,7 @@ export function claimChoice(ctx: Ctx, scope: string, review: Review, choice: Cho
   if (!isUnclaimed(ctx, review.id)) return false
   const { version, question, effect, expires_at, terms_digest } = review
   const attempt: Attempt = { scope, id: review.id, choice, terms: { version, question, effect, expires_at, terms_digest }, refused: false }
-  if (!saved(ctx, attemptKey(review.id), attempt)) return false
+  if (!savedAttempt(ctx, attempt)) return false
   hold(ctx, attempt)
   return true
 }
@@ -253,7 +263,7 @@ export async function submitChoice(ctx: Ctx, scope: string, review: Review, choi
     if (attempt !== undefined) {
       const refused = { ...attempt, refused: true }
       hold(ctx, refused)
-      saved(ctx, attemptKey(review.id), refused) // when it is not, the attempt stays locked as uncertain
+      savedAttempt(ctx, refused) // when it is not, the attempt stays locked as uncertain
     }
     return { ...lost, phase: 'refused', reason: '' }
   }

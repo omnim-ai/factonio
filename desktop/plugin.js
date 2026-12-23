@@ -19808,22 +19808,26 @@ function parseReview(body) {
   const state = parseState(v);
   return terms && state && { id: v["id"], ...terms, ...state };
 }
-var attemptKey = (id) => `desktop-test.attempt.${id}`;
+var attemptKeys = (id) => [`desktop-test.attempt.${id}`, `desktop-test.attempt-copy.${id}`];
 var CHECK_KEY = "desktop-test.storage-check";
 var held = new WeakMap;
 function isAttempt(v) {
   return isRecord5(v) && typeof v["scope"] === "string" && typeof v["id"] === "string" && isChoice(v["choice"]) && typeof v["refused"] === "boolean" && isRecord5(v["terms"]) && parseTerms(v["terms"]) !== null;
 }
+function stored(ctx, key) {
+  try {
+    return ctx.storage.get(key, undefined);
+  } catch {
+    return null;
+  }
+}
 function lockOf(ctx, id) {
   const mine = held.get(ctx)?.get(id);
   if (mine !== undefined)
     return mine;
-  try {
-    const v = ctx.storage.get(attemptKey(id), null) ?? null;
-    return v === null || isAttempt(v) && v.id === id ? v : "unreadable";
-  } catch {
-    return "unreadable";
-  }
+  const copies = attemptKeys(id).map((key) => stored(ctx, key));
+  const intact = copies.find((v) => isAttempt(v) && v.id === id);
+  return intact ?? (copies.every((v) => v === undefined) ? null : "unreadable");
 }
 function attemptOn(ctx, id) {
   const lock = lockOf(ctx, id);
@@ -19841,6 +19845,7 @@ function saved(ctx, key, value) {
     return false;
   }
 }
+var savedAttempt = (ctx, attempt) => attemptKeys(attempt.id).every((key) => saved(ctx, key, attempt));
 var isUnclaimed = (ctx, id) => saved(ctx, CHECK_KEY, newIdempotencyKey()) && lockOf(ctx, id) === null;
 function hold(ctx, attempt) {
   held.set(ctx, new Map(held.get(ctx)).set(attempt.id, attempt));
@@ -19913,7 +19918,7 @@ function claimChoice(ctx, scope, review, choice) {
     return false;
   const { version, question, effect, expires_at, terms_digest } = review;
   const attempt = { scope, id: review.id, choice, terms: { version, question, effect, expires_at, terms_digest }, refused: false };
-  if (!saved(ctx, attemptKey(review.id), attempt))
+  if (!savedAttempt(ctx, attempt))
     return false;
   hold(ctx, attempt);
   return true;
@@ -19934,7 +19939,7 @@ async function submitChoice(ctx, scope, review, choice) {
     if (attempt !== undefined) {
       const refused = { ...attempt, refused: true };
       hold(ctx, refused);
-      saved(ctx, attemptKey(review.id), refused);
+      savedAttempt(ctx, refused);
     }
     return { ...lost, phase: "refused", reason: "" };
   }
