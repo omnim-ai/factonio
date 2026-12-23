@@ -27,6 +27,7 @@ from ..foundation.validators import safe_workstream_dirname, validate_workstream
 from ..foundation.vocabulary import (
     ORIGIN_DECISIONS, PLAN_DECISION, WORKSTREAM_PAUSE_DECISIONS, StateUnknown, contains_holdout_reference,
 )
+from ..repos.plan_policy import registered_repository
 from ..trail import read_workstream_rows
 from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
 from ..verification.plan_review import (
@@ -42,16 +43,6 @@ from .define_guardrails import (
 from .run_documents import DOCUMENT_MAX_BYTES, document_text
 
 _JUDGE_SPEC_RE = re.compile(r"^- Canonical spec output path: `([^`\n]+)`[ \t]*$", re.MULTILINE)
-
-
-def _registered(repo_spec: str) -> dict[str, Any]:
-    try:
-        repo = facade().get_repo(repo_spec)
-    except Exception:  # any unreadable registry or settings file; its own text can name host paths
-        raise PlanRefused("The Repository registry could not be read.") from None
-    if not isinstance(repo, dict) or not all(isinstance(repo.get(k), str) and repo[k] for k in ("slug", "repo")):
-        raise PlanRefused("That Repository is not registered with Factonio.")
-    return repo
 
 
 @dataclass(frozen=True)
@@ -221,7 +212,7 @@ def _observe(repo: Mapping[str, Any], workstream: str) -> Plan:
 
 def current_plan(repo_spec: str, workstream: str) -> Plan:
     """The Workstream's current plan; `PlanRefused` for an unknown target or a store that cannot be read."""
-    repo = _registered(repo_spec)
+    repo = registered_repository(repo_spec, facade().get_repo)
     try:
         validate_workstream_slug(workstream)
     except ValueError:

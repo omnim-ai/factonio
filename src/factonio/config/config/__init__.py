@@ -213,6 +213,24 @@ def _read_repos_store() -> dict[str, dict[str, Any]]:
     return dict(data)
 
 
+@contextlib.contextmanager
+def _file_lock(path: Path, *, exclusive: bool = True) -> Iterator[None]:
+    """Hold an advisory ``flock`` on the owner-only lockfile ``path``, created when missing and never through a
+    symlink. Each holder opens its own descriptor, which is what makes ``flock`` exclude across processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX if exclusive else _fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 _REPOS_STORE_THREAD_LOCK = threading.RLock()
 _REPOS_STORE_LOCK_STATE = threading.local()
 
@@ -223,9 +241,7 @@ def repos_store_lock() -> Iterator[None]:
 
     Acquires an in-process re-entrant lock plus an exclusive ``fcntl.flock`` on a sibling
     ``repos.json.lock`` file so writers in other threads *and* other processes are
-    serialized. Re-entrant within the same thread: nested acquisitions reuse the outer
-    lock (the lockfile is opened once per outermost acquisition so each holder has its
-    own open file description, which is what makes ``flock`` exclude across processes).
+    serialized. Re-entrant within the same thread: nested acquisitions reuse the outer lock.
     """
     with _REPOS_STORE_THREAD_LOCK:
         depth = getattr(_REPOS_STORE_LOCK_STATE, "depth", 0)
@@ -237,36 +253,20 @@ def repos_store_lock() -> Iterator[None]:
                 _REPOS_STORE_LOCK_STATE.depth -= 1
             return
 
-        lock_path = repos_store_lock_path()
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            if _fcntl is not None:
-                _fcntl.flock(fd, _fcntl.LOCK_EX)
+        with _file_lock(repos_store_lock_path()):
             _REPOS_STORE_LOCK_STATE.depth = 1
             try:
                 yield
             finally:
                 _REPOS_STORE_LOCK_STATE.depth = 0
-                if _fcntl is not None:
-                    _fcntl.flock(fd, _fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 @contextlib.contextmanager
 def plan_approval_lock(*, exclusive: bool = False) -> Iterator[None]:
     """Hold the plan approval setting still: admissions and owner choices share it (on any boards at once), a change
     takes it ``exclusive``. Not re-entrant; taken after `kanban_spawn_lock` and before `repos_store_lock`."""
-    path = repos_store_file().with_name("plan-approval.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        if _fcntl is not None:
-            _fcntl.flock(fd, _fcntl.LOCK_EX if exclusive else _fcntl.LOCK_SH)
+    with _file_lock(repos_store_file().with_name("plan-approval.lock"), exclusive=exclusive):
         yield
-    finally:
-        os.close(fd)  # closing the only descriptor releases the flock
 
 
 _SPAWN_THREAD_LOCKS: dict[str, threading.Lock] = {}

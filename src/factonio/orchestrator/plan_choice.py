@@ -85,7 +85,7 @@ def record_plan_choice(shown: Plan, choice: str, *, typed: str, caller: Caller,
                 raise PlanRefused(_STALE)
             decision_id = _append_choice(live, terms, str(facade().get_repo(target.repository)["slug"]))
             return facade().current_plan(target.repository, target.workstream), decision_id
-    except (StateUnknown, sqlite3.Error, OSError):
+    except (StateUnknown, sqlite3.Error, OSError, ValueError):  # an unreadable registry is a ValueError
         raise PlanRefused("The choice could not be confirmed as recorded. Check `hermes factonio plan status "
                           f"{target.repository} {target.workstream}` and the Decision Trail before choosing "
                           "again.") from None

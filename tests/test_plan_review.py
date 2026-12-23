@@ -902,6 +902,52 @@ class TestCheckpoint(unittest.TestCase):
                     set_plan_policy("acme/svc", "ask", shown=shown, typed=typed, caller=caller, support=support)
             self.assertEqual(_store(fx.home), store)
 
+    def test_a_failed_read_or_write_is_a_safe_refusal_that_reports_what_was_stored(self) -> None:
+        from factonio.config import config
+
+        with _owner() as fx:
+            fx.defined()
+            data, leak = config.repos_store_file().parent, str(fx.home)
+            change = ("policy", "acme/svc", "--set", "ask", "--json")
+
+            def refused(*argv: str) -> str:
+                code, out, err = fx.owner(*argv)
+                result = json.loads(out)
+                self.assertEqual((code, result["ok"], set(result)), (1, False, {"ok", "error"}))
+                self.assertNotIn(leak, out + err)
+                return str(result["error"])
+
+            def unwritable() -> str:
+                mode = stat.S_IMODE(data.stat().st_mode)
+                data.chmod(0o500)
+                try:
+                    return refused(*change)
+                finally:
+                    data.chmod(mode)
+            before = _store(fx.home)
+            self.assertFalse((data / "plan-approval.lock").exists())
+            self.assertIn("nothing was changed", unwritable())
+            for name in ("plan-approval.lock", "repos.json.lock"):  # the locks open, then the write itself fails
+                (data / name).touch()
+            self.assertIn("could not be written; nothing was changed", unwritable())
+            self.assertEqual(_store(fx.home), before)
+            fx.policy("ask")
+
+            broken = ValueError(f"{leak}/repos.json is unreadable")
+            with mock.patch.object(config, "_read_repos_store", side_effect=[*[_store(fx.home)] * 3, broken]):
+                self.assertIn("could not be confirmed as stored",
+                              refused("policy", "acme/svc", "--set", "auto", "--json"))
+            self.assertEqual(_store(fx.home)["acme-svc"]["plan_approval"], "auto", "the write landed before the failure")
+            fx.policy("ask")
+
+            choice = ("review", "acme/svc", WS, "--choice", "approve", "--json")
+            for error in (PermissionError(13, "denied", f"{leak}/plan-approval.lock"), broken):
+                with self.subTest(error=error), \
+                        mock.patch("factonio.orchestrator.plan_choice.plan_approval_lock", side_effect=error):
+                    self.assertIn("could not be confirmed as recorded", refused(*choice))
+            self.assertEqual(fx.decisions(), [])
+            self.assertTrue(fx.choose("approve")["ok"])
+
     def test_a_tampered_specification_copy_refuses_the_build(self) -> None:
         with _owner() as fx:
             fx.policy("ask")
