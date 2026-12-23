@@ -753,8 +753,8 @@ class TestGuardedResume(unittest.TestCase):
     def test_guard_fault_code_that_differs_from_its_source_file_is_refused(self):
         source = b"class C:\n    def f(self): return 1\n\ndef g(x: int) -> int:\n    return x + 1\n"
         module = types.ModuleType("sample")
-        module.__file__ = "sample.py"
-        exec(compile(source, "sample.py", "exec", dont_inherit=True), vars(module))
+        module.__file__ = "<sample>"  # in memory: a source path here would be measured by coverage
+        exec(compile(source, module.__file__, "exec", dont_inherit=True), vars(module))
         self.assertTrue(shell._runs_source(module, source))
         self.assertFalse(shell._runs_source(module, source.replace(b"x + 1", b"x + 2")))
         with mock.patch.object(module, "g", mock.Mock()):
