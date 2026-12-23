@@ -587,11 +587,3 @@ def mv_spawn_inputs(gate: dict[str, Any], fast_path: Optional[Mapping[str, Any]]
     mode = gate.get("verification_mode")
     local = mapping_or_empty(receipt).get("mechanical_checks")
     return mode, ({"mechanical_checks_result": local} if mode is not None else None)
-
-
-def mv_spawned(res: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]:
-    panel = res.get("panel") or {}
-    lanes = panel.get("lanes") or [res]
-    ids = [lane.get(k) for lane in lanes for k in ("verify_code_task_id", "verify_behavior_task_id")]
-    return {**res, "mechanical_verify_status": gate["status"], "mechanical_verify_decision_id": gate["decision_id"],
-            "mechanical_verify": mv_summary(gate), "spawned_cards": [i for i in ids if i]}
