@@ -52,7 +52,7 @@ from ..verification.land_gate import (
 )
 # The `deferred_criteria` core through the `panel` facade, which already applies its supersession rule.
 from ..verification.panel import (
-    card_targets, deferral_ci_status, deferred_kinds, local_target_from_body, parse_json_dict,
+    card_targets, deferral_ci_status, deferred_kinds, local_target_from_body, parse_json_dict, recorded_lane_ids,
 )
 from ..verification.deferred_criteria import store_loss_refusal
 from ..verification.findings_ledger import card_target_head
@@ -867,11 +867,8 @@ def _tracked(entry: Mapping[str, Any], target: Target, links: Mapping[str, list[
 def _round_cards(row: Optional[Mapping[str, Any]]) -> frozenset[str]:
     """Every Code / Behavior Check card id a ``spawn_verify`` ``row`` names (standard lanes and panel roster)."""
     ev = row["evidence"] if row is not None else {}
-    lanes = ev.get("panel_lanes")
-    keys = (*CODE_TASK_KEYS, *BEHAVIOR_TASK_KEYS)
-    return frozenset(src[k].strip() for src in (ev, *(lane for lane in (lanes if isinstance(lanes, list) else [])
-                                                      if isinstance(lane, Mapping)))
-                     for k in keys if isinstance(src.get(k), str) and src[k].strip())
+    own = (ev.get(k) for k in (*CODE_TASK_KEYS, *BEHAVIOR_TASK_KEYS))
+    return frozenset(i.strip() for i in own if isinstance(i, str) and i.strip()) | frozenset(recorded_lane_ids(ev))
 
 
 def _card_head(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[str]:

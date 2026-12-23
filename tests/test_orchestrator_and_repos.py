@@ -389,8 +389,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
 
         lanes = (ver.get("panel") or {}).get("lanes") or [ver]
         with connect_closing() as conn:
-            diffs = [kb.get_task(conn, lane["verify_code_task_id"]).body or "" for lane in lanes]
-            bbs = [kb.get_task(conn, lane["verify_behavior_task_id"]).body or "" for lane in lanes]
+            diffs, bbs = ([kb.get_task(conn, lane[key]).body or "" for lane in lanes if lane[key]]
+                          for key in ("verify_code_task_id", "verify_behavior_task_id"))
         return diffs, bbs
 
     def _repo(self, home: Path) -> Path:
@@ -455,7 +455,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                     ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
                     self.assertEqual((ev.get("acceptance_contract"), "acceptance_path" in ev), (True, False))
                     diffs, bbs = self._bodies(ver)
-                    self.assertGreaterEqual(len(bbs), 1 if "panel" not in label else 2)
+                    self.assertEqual((len(diffs), len(bbs)), (2 if "panel" in label else 1, 1))
                     for bb in bbs:
                         self.assertIn(f"- Acceptance Contract: `{acceptance}` {self._BB_ACCEPTANCE_NOTE}", bb)
                         self.assertNotIn("spec.md", bb)

@@ -15,7 +15,7 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import UNIT_SLUG_RE
 from ..foundation.vocabulary import contains_holdout_reference
-from ..metrics.workstream_summary import norm_phase
+from ..metrics.workstream_summary.core import norm_phase
 from ..verification.rounds import card_age_key
 
 Card = Mapping[str, Any]

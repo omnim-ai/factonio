@@ -198,6 +198,10 @@ class TestWorkstreamItems(unittest.TestCase):
         self.assertEqual(reason(unit("reject", *split)), "AI review rejected: openai reject vs anthropic pass")
         self.assertEqual(reason(unit("inconclusive", ("grok", "inconclusive"), (None, "pass"))),
                          "AI review inconclusive: grok inconclusive vs unknown pass")
+        mixed = unit("reject", ("openai", "pass"), ("xai", "pass"), ("openai", "reject"))
+        for lane, phase in zip(mixed["panel"]["lanes"], ("verify-code", "verify-code", "verify-behavior"), strict=True):
+            lane["phase"] = phase
+        self.assertEqual(reason(mixed), "AI review rejected: openai Behavior Check reject vs openai Code Check, xai pass")
         self.assertEqual(reason(unit("reject", *split, disagree=False)), "AI review rejected")
         self.assertEqual(reason(unit("pass", *split)), "AI review rejected")
         self.assertEqual(reason(unit("reject", *((f"vendor{i}", "reject") for i in range(9)), ("x", "pass"))),

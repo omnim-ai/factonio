@@ -53,6 +53,7 @@ class TestReviewKeyCore(unittest.TestCase):
             {"rigor": "high"}, {"ci_policy": "never"}, {"has_ui": True}, {"has_ui": False}, {"diff_mode": "fast_path"},
             {"exploratory_checks": False}, {"specialists": ()},
             {"lanes": (r.ReviewLane(MODEL, None),)}, {"lanes": (r.ReviewLane(other, MODEL),)},
+            {"lanes": (r.ReviewLane(MODEL, None), r.ReviewLane(None, MODEL))},
             {"lanes": (r.ReviewLane(MODEL, other),)}, {"lanes": (LANE, LANE)},
             {"lanes": (LANE, r.ReviewLane(other, other))}, {"lanes": (r.ReviewLane(other, other), LANE)},
             *({"specialists": (dataclasses.replace(SPECIALIST, **change),)} for change in (
@@ -492,6 +493,13 @@ class TestVerifyIdentityPolicy(unittest.TestCase):
             others = [self._key(rigor="standard"), self._key(panel_models=TWO_VENDORS[::-1]),
                       self._key(panel_models=[*TWO_VENDORS, TWO_VENDORS[1]])]
             self.assertEqual(len({key, *others}), 4)
+            # The one Behavior Check's model and effort count, wherever they are set; a `verify_behavior` override does not.
+            _set_repo_field("acme-svc", models={"verify_behavior": {"provider": "openai", "model": "gpt-6"}})
+            self.assertEqual(self._key(), key)
+            for model in ({"model": "gpt-6"}, {"model": "gpt-6", "reasoning_effort": "low"}):
+                _set_repo_field("acme-svc", models={"verify": {"provider": "openai", **model}})
+                others.append(self._key())
+            self.assertEqual(len({key, *others}), 6)
 
     def test_verify_identity_target_unpinned_and_older_rounds_have_no_key_and_stay_readable(self):
         with isolated_hermes_home(stores=True) as home:

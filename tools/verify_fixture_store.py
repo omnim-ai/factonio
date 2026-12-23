@@ -270,7 +270,8 @@ def roster(ws: Workstream, rnd: Round) -> dict[str, Any]:
 
 
 def spawn_evidence(ws: Workstream, rnd: Round) -> dict[str, Any]:
-    """The round's `spawn_verify` evidence, as `orchestrator.verify.record_spawn_verify` records it."""
+    """The round's `spawn_verify` evidence, as `orchestrator.verify.record_spawn_verify` records it (a panel in the
+    historical shape: one Code and Behavior Check pair per vendor)."""
     t = rnd.target
     ev: dict[str, Any] = {
         "pr_number": t.pr_number, "target_mode": "local" if t.branch else "pr", "branch": t.branch,

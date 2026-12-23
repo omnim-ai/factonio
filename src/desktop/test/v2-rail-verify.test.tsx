@@ -114,6 +114,18 @@ describe('rail verification clarity', () => {
     }
   })
 
+  test('a panel with one Behavior Check: two Code Check lanes, one Behavior Check lane, none invented; a lost one is missing', () => {
+    const ls = [card('ca', 'verify-code', 'done', 'pass', 'gpt', 134), card('cb', 'verify-code', 'done', 'pass', 'grok', 120), card('da', 'verify-behavior', 'ready', null, 'gpt', null)]
+    const unit = (cards: Rec[], consensus: string, ai: string) => detailUnit({ panel: panelOf(cards, consensus, { expected_lanes: 3 }), rounds: [...EARLIER, round(5, [build('b5'), ...cards], null)], stage_flow: flow(ai, 'pass') })
+    const m = open(unit(ls, 'pending', 'pending'), 320)
+    expect(normText(get(stageLi(m, 'ai_verification'), hasCls('fc2-sp-live')))).toBe('Consensus: Pending 2 of 3 lanes decided Behavior Check Lane 1 Queued —')
+    openStage(m, 'ai_verification')
+    const rows = findAll(get(body(m), hasCls('fc2-sp-peek')), hasCls('fc2-ln')).map(h => [h.node.props['data-id'], normText(h.node)])
+    expect(rows).toEqual([['ca', 'Lane 1 Pass 2m 14s'], ['cb', 'Lane 2 Pass 2m 0s'], ['da', 'Lane 1 Queued —']])
+    const lost = open(unit(ls.slice(0, 2), 'inconclusive', 'warn'), 320)
+    expect(normText(get(stageLi(lost, 'ai_verification'), hasCls('fc2-pn')))).toBe('Consensus: Inconclusive 2 of 3 lanes decided 1 lane missing')
+  })
+
   test('missing lanes and the served dissent are said once; without the counts no count or shortfall is claimed', () => {
     const three = QUEUED.slice(0, 3).map(l => ({ ...l, status: 'done', verdict: 'pass', active_seconds: 100 }))
     const missing = detailUnit({ panel: { ...panelOf(three, 'inconclusive'), expected_lanes: 4 }, stage_flow: flow('warn', 'pass') })

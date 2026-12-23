@@ -152,9 +152,9 @@ class TestVerifyCardBodies(unittest.TestCase):
             res = _spawn(rigor="high", panel_models=TWO_VENDORS)
             bodies = _bodies()
         lanes = res["panel"]["lanes"]
-        self.assertEqual(len(lanes), 2)
-        for lane in lanes:
-            code, behavior = bodies[lane["verify_code_task_id"]], bodies[lane["verify_behavior_task_id"]]
+        self.assertEqual(len(lanes), 3)
+        for lane in lanes[:-1]:
+            code, behavior = bodies[lane["verify_code_task_id"]], bodies[res["verify_behavior_task_id"]]
             self.assertEqual(fl.parse_prior_findings_stamp(code), {"t_code#1": BLOCKER, "t_code#2": BLOCKER})
             self.assertEqual(fl.parse_prior_findings_stamp(behavior), {"t_beh#1": BLOCKER})
             self.assertIn(fl.SURFACE_RULE, code)
@@ -286,9 +286,8 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
                 _register(home)
                 _seed([card("t_b1", "build", 0)], {})
                 res = _spawn(**spawn)
-                lanes = [lane["verify_behavior_task_id"] for lane in res["panel"]["lanes"]] if spawn \
-                    else [res["verify_behavior_task_id"]]
-                for beh_id, (verdict, items) in [(b, v) for b in lanes for v in found.items()]:
+                beh_id = res["verify_behavior_task_id"]
+                for verdict, items in found.items():
                     for value in bad:
                         with self.subTest(spawn=bool(spawn), verdict=verdict, value=value):
                             out = self._complete(hook, beh_id, meta(verdict, items, deferred_criteria=value))
