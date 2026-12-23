@@ -129,6 +129,25 @@ class TestRoundCharge(unittest.TestCase):
             passed = [{**_said("inconclusive")[0], "ended_at": 3}, {**_said("pass")[0], "ended_at": ended}]
             self.assertEqual(_retries([build, check, queued], {"c": passed}), 0)
 
+    def test_round_charge_cards_api_agrees_with_the_unit(self):
+        from tests.test_watchdog_metrics_api import _api, _seed_unit_cards
+
+        for verdict, charge in (("reject", 1), ("inconclusive", 1), ("pass", 0)):
+            with self.subTest(verdict=verdict), isolated_hermes_home(stores=True) as home:
+                _seed_unit_cards(home / "kanban.db", [
+                    {"id": "t_b1", "unit": "u", "runs": [{}, {}, {}]},
+                    {"id": "t_c1", "unit": "u", "skills": json.dumps(["factonio:verify-code"]),
+                     "runs": [{"verdict": verdict}]},
+                    {"id": "t_b2", "unit": "u", "status": "running", "created": 1_700_000_000, "runs": [{}, {}]},
+                ], 1_700_000_000)
+                client = _api()
+                # A clipped page still charges from the complete Workstream.
+                for query, ids in (("", {"t_b1", "t_c1", "t_b2"}), ("&limit=1", {"t_b2"})):
+                    body = client.get(f"/api/plugins/factonio/cards?workstream=ws-u{query}").json()
+                    self.assertEqual({c["id"]: c["retries"] for c in body["cards"]},
+                                     {cid: charge if cid == "t_b2" else 0 for cid in ids})
+                    self.assertEqual(body["workstreams"]["ws-u"]["units"]["u"]["retries"], charge)
+
     def test_round_charge_by_card_is_each_cards_own_charge(self):
         tasks = [_card("b1"), _card("c1", "verify-code"), _card("b2"), _card("c2", "verify-code"), _card("b3"),
                  _card("o1", unit="other"), _card("legacy", unit=None), _card("b4", status="ready")]

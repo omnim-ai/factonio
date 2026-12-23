@@ -3003,11 +3003,11 @@ class TestThreadCardUnitFields(unittest.TestCase):
                 {"id": "t_hold", "body": "- Unit: `holdout`\n", "runs": [{}, {}]},
             ], now)
             cards = {c["id"]: c for c in metrics.thread_cards(db, workstream="ws-u")["cards"]}
-            self.assertEqual((cards["t_a"]["unit"], cards["t_a"]["retries"], cards["t_a"]["runs"]), ("auth-flow", 2, 3))
+            self.assertEqual((cards["t_a"]["unit"], cards["t_a"]["retries"], cards["t_a"]["runs"]), ("auth-flow", 0, 3))
             self.assertEqual((cards["t_legacy"]["unit"], cards["t_legacy"]["retries"]), (None, 0))
             self.assertEqual((cards["t_bad"]["unit"], cards["t_bad"]["retries"]), (None, 0))
             self.assertIsNone(cards["t_conflict"]["unit"])
-            self.assertEqual((cards["t_hold"]["unit"], cards["t_hold"]["retries"]), (None, 1))
+            self.assertEqual((cards["t_hold"]["unit"], cards["t_hold"]["retries"]), (None, 0))
 
     def test_cards_api_surfaces_unit_and_workstream_units(self):
         now = time.time()
@@ -3016,7 +3016,7 @@ class TestThreadCardUnitFields(unittest.TestCase):
             client = _api()
             body = client.get("/api/plugins/factonio/cards?workstream=ws-u").json()
             self.assertEqual(body["cards"][0]["unit"], "u1")
-            self.assertEqual(body["cards"][0]["retries"], 1)
+            self.assertEqual(body["cards"][0]["retries"], 0)
             ws = body["workstreams"]["ws-u"]
             self.assertEqual(ws["units"]["u1"]["retries"], 0)
             self.assertEqual((ws["closed"], ws["closed_reason"]), (False, None))

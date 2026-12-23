@@ -488,13 +488,16 @@ def _load_thread_cards(
     with closing(conn) if conn is not None and not strict else nullcontext(), read_snapshot(conn):
         result, card_modes, run_starts, scope_workstreams = _thread_card_page(
             conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
-            workstreams=workstreams, strict=strict, memo=memo,
-        )
+            workstreams=workstreams, strict=strict, memo=memo)
         # A session-scoped query never surfaces context for a workstream outside its own cards.
         queried = {workstream} if workstream and session_id is None else set()
         workstream_ids = sorted({str(c["workstream"]) for c in result["cards"] if c.get("workstream")} | queried | scope_workstreams)
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee, strict=strict, memo=memo)
         complete = _complete_live_cards(conn, result["cards"], snapshots, assignee, strict=strict, memo=memo)
+    charges = {cid: charge for rows, runs in filter(None, snapshots.values())
+               for cid, charge in summarize_unit_retries(with_units(rows, memo), runs)["by_card"].items()}
+    for card in result["cards"]:
+        card["retries"] = charges.get(str(card["id"]), 0)
     page_ids = {id(c) for c in result["cards"]}
     promote_published_groups(workstream_ids, trail_db, result["cards"],
                        [c for cards in complete.values() for c in cards if id(c) not in page_ids],
@@ -502,8 +505,7 @@ def _load_thread_cards(
     metas = _resolve_workstreams(
         workstream_ids, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
         snapshots=snapshots, gate_targets=gate_targets, trail_conn=trail_conn, live_checks=live_checks, memo=memo,
-        closure_inputs=closure_inputs,
-    )
+        closure_inputs=closure_inputs)
     return result, metas, workstream_ids, run_starts, complete
 
 
@@ -841,8 +843,7 @@ def _thread_card(
         "block_reason": r.get("result") if st in ("blocked", "triage") else None,
         "pr": pr_ref,
         "local_target": local_target,
-        "runs": len(runs),
-        "retries": max(0, len(runs) - 1),
+        "runs": len(runs), "retries": 0,  # `_load_thread_cards` sets the Card's own charge from its complete Workstream
         **header_stamps(header),
         "elapsed_seconds": elapsed,
         "created_at": created,
