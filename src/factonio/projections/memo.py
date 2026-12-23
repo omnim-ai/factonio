@@ -2,13 +2,18 @@
 `store` may `seed` it with persisted entries under their stored versions).
 
 Concurrent misses on one exact ``(key, version)`` are coalesced (singleflight): one thread computes, the others wait
-for its value or its exception; an exception is never stored."""
+for its value or its exception; an exception is never stored.
+
+A key holds the version stored last. Only a version another batch stored while this one was running stays beside it, so
+a read that finishes late never costs the reads after it a recompute; each retained version counts toward `MAX_ENTRIES`
+and the next store of the key that did not overlap it drops it."""
 
 from __future__ import annotations
 
 import threading
 from collections import OrderedDict
 from collections.abc import Hashable, Iterable, Mapping
+from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Callable, Generic, Optional, TypeVar
 
@@ -16,8 +21,17 @@ MAX_ENTRIES = 512
 _T = TypeVar("_T")
 _N = TypeVar("_N", bound=Hashable)
 _LOCK = threading.Lock()
-_ENTRIES: OrderedDict[Hashable, tuple[Hashable, Any]] = OrderedDict()
+_ENTRIES: OrderedDict[Hashable, tuple[Hashable, Any, int]] = OrderedDict()  # (version, value, its `_STORES` count)
+_STORES = [0]  # batches that stored something so far: tells which entries were stored while a batch was running
 _ABSENT = object()  # a claimed name the computation left out: neither stored nor served
+
+
+@dataclass(frozen=True)
+class _Overlapped:
+    """The `_ENTRIES` slot of a version of ``key`` that an overlapping batch's version followed."""
+
+    key: Hashable
+    version: Hashable
 
 
 class _Flight:
@@ -52,6 +66,8 @@ class Batch(Generic[_N]):
         self._mine: list[tuple[_N, _Flight]] = []
         self._waits: list[tuple[_N, _Flight]] = []
         self._computed: dict[_N, Any] = {}
+        with _LOCK:
+            self._since = _STORES[0]  # before the caller reads any input
 
     def __enter__(self) -> Batch[_N]:
         return self
@@ -63,10 +79,10 @@ class Batch(Generic[_N]):
         with _LOCK:
             for name, (key, version) in entries.items():
                 self._keys[name] = (key, version)
-                hit = _ENTRIES.get(key)
-                if hit is not None and hit[0] == version:
-                    _ENTRIES.move_to_end(key)
-                    self.values[name] = hit[1]
+                slot = _slot(key, version)
+                if slot is not None:
+                    _ENTRIES.move_to_end(slot)
+                    self.values[name] = _ENTRIES[slot][1]
                     continue
                 flight = _FLIGHTS.get((key, version))
                 if flight is None:
@@ -84,8 +100,8 @@ class Batch(Generic[_N]):
                  tb: Optional[TracebackType]) -> None:
         computed = {} if exc is not None else self._computed
         with _LOCK:
-            for name, value in computed.items():
-                _store(*self._keys[name], value)
+            if computed:
+                _store([(*self._keys[name], value) for name, value in computed.items()], self._since)
             for name, flight in self._mine:
                 del _FLIGHTS[self._keys[name]]
                 flight.value, flight.error = computed.get(name, _ABSENT), exc
@@ -103,12 +119,30 @@ class Batch(Generic[_N]):
                 self.values[name] = flight.value
 
 
-def _store(key: Hashable, version: Hashable, value: Any) -> None:
-    """``value`` as the newest entry (the caller holds `_LOCK`); least recently used beyond `MAX_ENTRIES` go."""
-    _ENTRIES[key] = (version, value)
-    _ENTRIES.move_to_end(key)
-    while len(_ENTRIES) > MAX_ENTRIES:
-        _ENTRIES.popitem(last=False)
+def _slot(key: Hashable, version: Hashable) -> Optional[Hashable]:
+    """The `_ENTRIES` slot holding ``key`` at exactly ``version``, if any (the caller holds `_LOCK`)."""
+    hit = _ENTRIES.get(key)
+    if hit is not None and hit[0] == version:
+        return key
+    overlapped = _Overlapped(key, version)
+    return overlapped if overlapped in _ENTRIES else None
+
+
+def _store(items: list[tuple[Hashable, Hashable, Any]], since: int) -> None:
+    """Each ``(key, version, value)`` as the newest entries (the caller holds `_LOCK`), replacing every version of its
+    key but those stored after ``since``; least recently used beyond `MAX_ENTRIES` go."""
+    _STORES[0] += 1
+    keys = {key for key, _, _ in items}
+    for slot in [s for s, e in _ENTRIES.items() if isinstance(s, _Overlapped) and s.key in keys and e[2] <= since]:
+        del _ENTRIES[slot]
+    for key, version, value in items:
+        last = _ENTRIES.pop(key, None)
+        if last is not None and last[2] > since:
+            _ENTRIES[_Overlapped(key, last[0])] = last
+        _ENTRIES.pop(_Overlapped(key, version), None)
+        _ENTRIES[key] = (version, value, _STORES[0])
+        while len(_ENTRIES) > MAX_ENTRIES:
+            _ENTRIES.popitem(last=False)
 
 
 def get_or_compute(key: Hashable, version: Hashable, fn: Callable[[], _T]) -> _T:
@@ -152,8 +186,8 @@ def coalesce(key: Hashable, fn: Callable[[], _T]) -> _T:
 def peek(key: Hashable, version: Hashable) -> Any:
     """The value memoized for ``key`` at exactly ``version``, else ``None`` (never computes, waits or reorders)."""
     with _LOCK:
-        hit = _ENTRIES.get(key)
-    return hit[1] if hit is not None and hit[0] == version else None
+        slot = _slot(key, version)
+        return _ENTRIES[slot][1] if slot is not None else None
 
 
 def seed(items: Iterable[tuple[Hashable, Hashable, Any]]) -> int:
@@ -163,7 +197,7 @@ def seed(items: Iterable[tuple[Hashable, Hashable, Any]]) -> int:
     with _LOCK:
         for key, version, value in items:
             if key not in _ENTRIES and len(_ENTRIES) < MAX_ENTRIES:
-                _ENTRIES[key] = (version, value)
+                _ENTRIES[key] = (version, value, 0)  # never counts as overlapping
                 _ENTRIES.move_to_end(key, last=False)
                 stored += 1
     return stored
