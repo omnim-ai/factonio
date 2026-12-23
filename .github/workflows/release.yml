@@ -56,6 +56,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read  # declared by ci.yml's pull-request-only media job, which a release skips
+      actions: read  # declared by ci.yml's code-health job for its pull-request-only timing report
     # A job-level `./` call already resolves to this run's commit, never the runner filesystem; `$/` would satisfy
     # zizmor but the required actionlint gate rejects it.
     uses: ./.github/workflows/ci.yml  # zizmor: ignore[self-repository]
