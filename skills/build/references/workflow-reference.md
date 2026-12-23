@@ -264,46 +264,6 @@ A Retry Card stamped `- Mandatory findings:` (its `Open: fix in this Change` ids
 
 One proof may cover several ids; name relevant limits. For every id, `scope` and `proof` together explain the reach and the kept exceptions and show the original case, a related case and a legitimate control behaving per `spec.md`, or say what limits that proof. List only mandatory ids (earlier fixes and advisories go in the text). The gate checks coverage and shape only: whether the proof is adequate is for independent review, which rechecks against `spec.md` rather than your claim.
 
-### Worked example and correction exercise
-
-Finding `t_c1#1`: `POST /items` with an empty body returns 201 (`spec.md`: item bodies are required; oversized bodies return 413, an earlier fix; `POST /ping` takes no body). Suggested fix: reject an empty body in `create_item`. Reading the source shows `create_item` and `update_item` both call `parse_item`, which accepts an empty or whitespace-only body, so `PUT /items/1` fails the same rule unreported; `ping` never calls `parse_item`. The rule is decided in `parse_item`, so the cohesive fix rejects there and keeps its size check; scope: both item routes through `parse_item`, `ping` exempt by `spec.md`; proof: the probes below.
-
-| ID | Probe | Expected |
-| --- | --- | --- |
-| `original` | `POST /items` with an empty body | 400 |
-| `sibling` | `PUT /items/1` with a whitespace-only body | 400 |
-| `near-neighbor` | `POST /items` with a valid body | 201 |
-| `exception` | `POST /ping` with an empty body | 200 |
-| `earlier-fix` | `POST /items` with an oversized body | 413 |
-
-| Candidate repair | Probes failed | Outcome |
-| --- | --- | --- |
-| `route-guard`: the suggested check in `create_item` only | `sibling` | rejected: symptom only |
-| `middleware`: refuse every blank request body | `exception` | rejected: overbroad |
-| `rewrite-parse`: `parse_item` rewritten without its size check | `earlier-fix` | rejected: regresses an earlier fix |
-| `parse-item`: reject a blank body in `parse_item` | none | accepted |
-| `required-schema`: mark the item body required in the schema `parse_item` validates | none | accepted |
-
-The two accepted repairs differ in code; both decide the rule once where both routes read it, keep the exception and the earlier fix, and pass every probe.
-
-## Contrast correction exercise
-
-The kiln latch of the Code Check reference's contrast exercise (`tests/test_skill_outcome_guidance.py`) carries the round-1 report to this Retry: owed ids for `bare` and `stale` (one cause, a trip never resets the cooled flag) and `off-duty` (the acknowledging operator is never compared with the one on duty). Their safe facts name the histories, the failing `timer` route carried in the `bare` finding, and the controls `fresh` (`trip > read:600 > ack:ana` restarts) and `handoff` (`handoff:bo > trip > read:600 > ack:bo` restarts); the masked probe sources are never needed, and the one intact probe is vetted before it runs. Candidate repairs, judged by the probes of that exercise:
-
-| Candidate repair | Probes failed | Outcome |
-| --- | --- | --- |
-| `panel-guard + on-duty`: check freshness in the panel handler only | `timer` | rejected: one path only |
-| `first-trip-only + on-duty`: reset the flag only when a running kiln trips | `re-trip` | rejected: misses an interaction |
-| `hold-for-maintenance + on-duty`: refuse every restart after a trip | `fresh`, `handoff` | rejected: overbroad |
-| `reset-on-trip + no-ack-after-handoff`: ignore acknowledgements after a handoff | `handoff` | rejected: breaks a valid path |
-| `reset-on-trip + any-operator`: fix the shared cause only | `off-duty` | rejected: leaves an independent cause |
-| `reset-on-trip + on-duty`: reset the flag on every trip; compare the operator | none | accepted |
-| `reading-after-trip + on-duty`: require a reading newer than the latest trip | none | accepted |
-
-The reported cases and controls alone already reject the path-only, overbroad, valid-path-breaking and half repairs; `first-trip-only` passes every reported case and fails only `re-trip`, the interaction the report missed, so its own `scope` must reach repeated trips. Each accepted repair differs in code and passes every probe. Shape validation accepts the corrections of a partial repair just as readily, so adequacy is shown by results, never by the report's form. A narrow fix with one path and no material interaction needs no invented siblings: `scope` says why the class is that small.
-
-For `reset-on-trip + on-duty`, one `proof` can serve `t_c1#1` and `t_c1#2` because it shows each id's own case: "ran `trip > ack:ana` -> held, the same through the timer -> held, `read:600 > trip > ack:ana` -> held, related `trip > read:600 > trip > ack:ana` -> held, control `trip > read:600 > ack:ana` -> restarts". "Examples pass" is a claim, not proof; under `first-trip-only` the same reported runs hold and the unrun `re-trip` still fails.
-
 ## Completion metadata payloads
 
 Published PR:
