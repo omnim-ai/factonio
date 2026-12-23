@@ -719,11 +719,10 @@ def extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: 
 
 
 def _card_pr_aliases(
-    card_prs: Iterable[tuple[str, int]], repo_aliases: Mapping[str, str]
+    card_prs: Iterable[tuple[str, int]], names: Mapping[str, Sequence[str]]
 ) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
-    """``(canonical, alias)`` lowercase ``(repo, number)`` keys for the PRs on one workstream's cards."""
-    canonical: set[tuple[str, int]] = set()
-    alias: set[tuple[str, int]] = set()
+    """``(canonical, alias)`` lowercase ``(repo, number)`` keys for the PRs on a workstream's cards; ``names``: each repo's aliases."""
+    canonical, alias = set[tuple[str, int]](), set[tuple[str, int]]()
     for item in card_prs:
         repo, number = item if isinstance(item, tuple) and len(item) == 2 else (None, None)
         if not isinstance(repo, str) or not repo.strip() or type(number) is not int or number < 1:
@@ -731,7 +730,7 @@ def _card_pr_aliases(
         key = repo.strip().lower()
         canonical.add((key, number))
         alias.add((key, number))
-        alias.update((a, number) for a, full in repo_aliases.items() if full.lower() == key)
+        alias.update((a, number) for a in names.get(key, ()))
         try:
             alias.add((parse_forge_repo_spec(repo.strip(), default_host=None)[1], number))
         except ValueError:
@@ -790,8 +789,10 @@ def merged_prs_from_trail(
     if rows is None:
         return {}
     aliases = {str(k).lower(): str(v) for k, v in (repo_aliases or {}).items()}
-    by_card = card_prs_by_workstream or {}
-    keys = {t: _card_pr_aliases(by_card.get(t) or (), aliases) for t in wanted}
+    names: dict[str, list[str]] = {}
+    for name, full in aliases.items():
+        names.setdefault(full.lower(), []).append(name)
+    keys = {t: _card_pr_aliases((card_prs_by_workstream or {}).get(t) or (), names) for t in wanted}
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     for row in rows:
         entry = extract_merged_pr(row, aliases)

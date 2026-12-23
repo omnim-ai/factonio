@@ -706,6 +706,59 @@ class TestStackParent(unittest.TestCase):
             self._observe(568)
             self.assertEqual(self._reason(_client()[1]), self.ORDINARY)
 
+    def _parent(self, home: Path, target: Any = GITHUB, number: int = 568, runs: Any = (), **row: Any) -> None:
+        """``t_par`` (a done Build in the header shape of Factonio's Cards: its own ``- Pull Request:`` line) whose
+        ``runs`` recorded these metadata, oldest first, and ``t_kid`` stacked on ``number``."""
+        import sqlite3
+
+        self._register(home, target)
+        par = _stacked("t_par", "par", None, 0, target[0])
+        par["body"] = par["body"].replace("- Unit:", f"- Pull Request: `{target[0]}#{number}`\n- Unit:", 1)
+        self._seed(home, [{**par, "meta": None, **row}, _stacked("t_kid", "kid", number, 1, target[0], pr_number=700)])
+        with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+            for meta in runs:
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                             "VALUES ('t_par', 'factonio', 'completed', 1, 2, 'completed', ?)", (json.dumps(meta),))
+        self._observe(number, target)
+
+    def _reads(self, client: Any) -> list[dict[str, Any]]:
+        return [self._reason(client), self._reason(client)]  # cold, then warm; each a list and a detail read
+
+    def test_a_build_naming_its_own_recorded_change_still_serves_it(self):
+        url, record = GITHUB[1].format(568), {"repo": "acme/api", "pr_number": 568}
+        for name, row in {"its header": {}, "its title": {"title": "[build] acme/api#568"},
+                          "its result": {"result": f"Published {url}"},
+                          "another Change too": {"title": "[build] acme/api#570 follow-up"}}.items():
+            with self.subTest(name), _home() as home:
+                self._parent(home, runs=[record], **row)
+                self.assertEqual(self._reads(_client()[1]), [self._linked(568)] * 2)
+        for name, runs in {"its URL alone": [{"published_pr": url}], "every field": [{**record, "published_pr": url, "pr_url": url}],
+                           "its registry slug": [{"repo": "acme-api", "pr_number": 568, "published_pr": url}],
+                           "a newest run without a repository": [record, {"pr_number": 568}],
+                           "a Retry that corrected it": [{**record, "pr_number": 570}, record]}.items():
+            with self.subTest(name), _home() as home:
+                self._parent(home, runs=runs)
+                self.assertEqual(self._reads(_client()[1]), [self._linked(568)] * 2)
+        with _home() as home:  # a self-hosted forge
+            self._parent(home, GITLAB, 73, [{"repo": GITLAB[0], "pr_number": 73, "published_pr": GITLAB[1].format(73)}])
+            self.assertEqual(self._reads(_client()[1]), [self._linked(73, GITLAB)] * 2)
+
+    def test_a_build_whose_records_do_not_prove_the_change_its_text_names_serves_none(self):
+        url, record = GITHUB[1].format(568), {"repo": "acme/api", "pr_number": 568}
+        for name, runs in {
+            "no run": [], "no target": [{"head_sha": HEAD}], "a number without a repository": [{"pr_number": 568}],
+            "another number": [{**record, "pr_number": 570}], "another Change's URL": [{**record, "pr_url": GITHUB[1].format(570)}],
+            "a URL of another number": [{**record, "pr_number": 570, "published_pr": url}],
+            "a URL of another repository": [{**record, "repo": "acme/web", "published_pr": url}],
+            "two URLs": [{"published_pr": url, "pr_url": GITHUB[1].format(570)}],
+            "an unreadable URL": [{**record, "published_pr": "#568"}], "an unreadable number": [{"pr_number": "568", "published_pr": url}],
+            "a boolean number": [{"pr_number": True, "published_pr": url}], "an unreadable repository": [{**record, "repo": ["acme/api"], "pr_url": url}],
+            "an unreadable newest run": [record, {**record, "published_pr": 568}],
+        }.items():
+            with self.subTest(name), _home() as home:
+                self._parent(home, runs=runs)
+                self.assertEqual(self._reads(_client()[1]), [self.ORDINARY] * 2)
+
     def test_expiry_failure_and_replacement_show_on_the_next_warm_read(self):
         with _home() as home:
             self._pair(home)
@@ -810,6 +863,70 @@ class TestStackParent(unittest.TestCase):
         self.assertEqual(visits(4, 1), (2 * (2 * 4 + 1), 2, 1))
         self.assertEqual(visits(16, 1), (2 * (2 * 16 + 1), 2, 1))  # many children of one parent
         self.assertEqual(visits(16, 8), (2 * (2 * 16 + 8), 16, 1))
+
+    def test_landing_work_of_a_warm_list_is_linear_in_repositories(self):
+        """Every bytecode Factonio runs inside the one landing read, so no loop in it escapes the count."""
+        from unittest import mock
+
+        from factonio.projections import stack_parent
+        from factonio.repos import add_repo
+
+        def steps(n: int) -> int:
+            count = 0
+
+            def trace(frame: Any, event: str, arg: Any) -> Any:
+                nonlocal count
+                if "factonio" not in frame.f_globals.get("__name__", ""):
+                    return None
+                frame.f_trace_opcodes = True
+                count += event == "opcode"
+                return trace
+
+            def counted(*args: Any, **kwargs: Any) -> Any:
+                previous = sys.gettrace()
+                sys.settrace(trace)
+                try:
+                    return real(*args, **kwargs)
+                finally:
+                    sys.settrace(previous)
+
+            real = stack_parent.merged_prs_from_trail
+            with _home() as home:
+                for i in range(n):
+                    target = (f"acme/r{i:02}", f"https://github.com/acme/r{i:02}/pull/{{}}", "github", "#{}")
+                    add_repo(target[0], local_path=str(home / "dev" / f"r{i:02}"), clone=False, inspect_remote=False)
+                    self._seed(home, [_stacked(f"t_p{i}", "par", None, 0, target[0], pr_number=568),
+                                      _stacked(f"t_k{i}", "kid", 568, 1, target[0], pr_number=700)], f"ws-{i:02}")
+                    self._observe(568, target)
+                self._land(568, "acme-r00", "ws-elsewhere")
+                client = _client()[1]
+                client.get(f"{API}/v2/workstreams")
+                with mock.patch.object(stack_parent, "merged_prs_from_trail", side_effect=counted) as landings:
+                    body = client.get(f"{API}/v2/workstreams").json()
+                self.assertEqual(landings.call_count, 1)
+                linked = {w["workstream"] for w in body["workstreams"] for u in w["units"]
+                          if (u["queue_reason"] or {}).get("kind") == "stack_parent"}
+                self.assertEqual(linked, {f"ws-{i:02}" for i in range(1, n)})  # `ws-00`'s parent landed
+            return count
+
+        four, sixteen, thirty_two = steps(4), steps(16), steps(32)
+        self.assertGreater(sixteen, four)
+        self.assertLessEqual((thirty_two - sixteen) / 16, (sixteen - four) / 12 * 1.05)
+
+    def test_a_landing_matches_a_card_by_every_alias_of_its_repository(self):
+        """A slug-only landing whose repository is withheld still settles by each registered alias, never another's."""
+        from factonio import trail
+
+        with _home():
+            for number, slug in enumerate(("one", "TWO", "other"), start=1):
+                self._land(number, slug, None)
+            aliases = {"one": "Acme/holdout-x", "Two": "acme/HOLDOUT-x", "other": "acme/holdout-y"}
+            for repo, numbers in (("acme/Holdout-X", [1, 2]), ("acme/holdout-y", [3]), ("acme/z", [])):
+                cards = {"ws-a": [(repo, n) for n in (1, 2, 3)], "ws-b": []}
+                found = trail.merged_prs_from_trail(["ws-a", "ws-b"], card_prs_by_workstream=cards, repo_aliases=aliases,
+                                                    db_path=trail.trail_db_path())
+                self.assertEqual({ws: [(m["repo"], m["number"]) for m in rows] for ws, rows in found.items()},
+                                 {"ws-a": [(None, n) for n in numbers], "ws-b": []}, repo)
 
     def test_the_wire_model_rejects_an_inconsistent_parent(self):
         model = _schemas().QueueReasonV2

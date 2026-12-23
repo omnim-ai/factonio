@@ -21,7 +21,6 @@ from ..foundation.vocabulary import VERIFY_PHASES, format_change_ref
 from ..repos.forge import change_url, repo_forge_id
 from ..trail import is_gate_snapshot_due, merged_prs_from_trail
 from ..trail.live_progress import canonical_repo_key
-from ..verification.panel_parts.refs import pr_ref_from_text
 from ..verification.panel_parts.stamps import card_header_block, classify_phase
 from .watermark import StoreChangedError, open_trail
 
@@ -104,12 +103,28 @@ def _candidate(repo: Repo, target: Mapping[str, Any], gate: Mapping[str, Any]) -
             "gate": {**{k: gate.get(k) for k in _GATE_KEYS}, "ci": {k: ci.get(k) for k in _CI_KEYS}}}
 
 
-def _serves(row: Mapping[str, Any]) -> bool:
-    """Whether a Card itself works on its ``pr``: a Verify Card's stamped target, or a Build's recorded one. A Build that
-    recorded none falls back to a Change its text names (`panel.card_targets`), its own stack parent included."""
+def _recorded(row: Mapping[str, Any], repo: Repo) -> bool:
+    """Whether a Build's own runs (``pr_runs``, newest first) record its ``pr``, a Change of ``repo``: every PR field of
+    the deciding run names exactly it, an unreadable or conflicting one proves nothing. The Card's text is never read:
+    without a recorded target `panel.card_targets` falls back to a Change it names, its own stack parent included."""
+    number = row["pr"]["number"]
+    url, names = change_url(repo.entry, number), (repo.path.lower(), repo.entry["slug"].lower())
+    for meta in reversed(row.get("pr_runs") or ()):
+        urls = [meta[k] for k in ("published_pr", "pr_url") if meta.get(k) is not None]
+        change, path = meta.get("pr_number"), meta.get("repo")
+        if url is None or any(not isinstance(u, str) or u.lower() != url.lower() for u in urls) \
+                or (change is not None and (type(change) is not int or change != number)) \
+                or (path is not None and (not isinstance(path, str) or path.lower() not in names)):
+            return False
+        if urls or path is not None:
+            return True
+    return False
+
+
+def _serves(row: Mapping[str, Any], repo: Optional[Repo]) -> bool:
+    """Whether a Card itself works on its ``pr``: a Verify Card's stamped target, or a Build's `_recorded` one."""
     phase = classify_phase(dict(row))
-    named = pr_ref_from_text(dict(row)) if phase == "build" else None
-    return phase in VERIFY_PHASES or (phase == "build" and (named is None or _key(named) != _key(row["pr"])))
+    return phase in VERIFY_PHASES or (phase == "build" and repo is not None and _recorded(row, repo))
 
 
 def _key(pr: Any) -> tuple[str, Any]:
@@ -125,7 +140,7 @@ def evidence(rows: Sequence[Mapping[str, Any]], builds: Iterable[Mapping[str, An
     ids = {b["id"] for b in builds}
     parents = {str(r["id"]): p for r in rows if str(r.get("id")) in ids and (p := stamped_parent(r)) is not None}
     wanted = set(parents.values())
-    served = {_key(r.get("pr")) for r in rows if _key(r.get("pr")) in wanted and _serves(r)}
+    served = {key for r in rows if (key := _key(r.get("pr"))) in wanted and _serves(r, repos.get(key[0]))}
     observed = {(g.get("repo_slug"), g.get("change_id")): g for g in gates} if served else {}
     found: dict[tuple[str, int], Candidate] = {}
     for target in targets if served else ():
