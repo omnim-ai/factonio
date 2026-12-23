@@ -191,6 +191,12 @@ def create_judge_card(
     admitted: Optional[AdmittedDesign] = None,
 ) -> str:
     canonical_spec = admitted.spec_path if admitted else spec_file_path(workstream)
+    canonical_design = None
+    if admitted is not None:
+        canonical_design = admitted.design_dir
+        canonical_design.mkdir(parents=True)
+    elif target == "design":
+        canonical_design = design_dir_path(workstream)
     body = _judge_body(
         target=target,
         arena_id=arena_id,
@@ -203,7 +209,7 @@ def create_judge_card(
         request=request,
         canonical_spec=canonical_spec,
         canonical_holdout=holdout_dir_path(workstream) if target == "define" else None,
-        canonical_design=design_dir_path(workstream) if target == "design" else None,
+        canonical_design=canonical_design,
         plan_line=admitted.card_line if admitted else "",
     )
     return create_workstream_task(

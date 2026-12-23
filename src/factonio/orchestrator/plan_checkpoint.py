@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
@@ -22,7 +23,8 @@ from ..foundation.store_kanban import create_workstream_task, query_workstream_c
 from ..foundation.validators import safe_workstream_dirname
 from ..harness.checked_directory import publish_new_file
 from ..verification.plan_review import (
-    ASK, AUTO, SPEC_NAME, Plan, PlanRefused, build_refusal, plan_line, policy_command, review_command, standing_choice,
+    ASK, AUTO, DESIGNS_DIR, SPEC_NAME, Plan, PlanRefused, build_refusal, plan_line, policy_command, review_command,
+    standing_choice,
 )
 from .common import facade
 from .run_documents import DOCUMENT_MAX_BYTES
@@ -73,13 +75,14 @@ def approved_plan(repo: Mapping[str, Any], workstream: str, work: str) -> Option
 
 def admit_design(repo: Mapping[str, Any], workstream: str) -> Optional[AdmittedDesign]:
     """The approval new Design Cards are bound to (`approved_plan`), its Specification copy stored; ``None`` when plan
-    approval is ``auto``."""
+    approval is ``auto``. Each admission names a new Design directory, so no other Card ever writes there."""
     admitted = approved_plan(repo, workstream, "Design")
     if admitted is None:
         return None
     approved = admitted[1]
     pin_approved_spec(workstream, approved, "Design")
-    return AdmittedDesign(approved.version, approved_spec_path(workstream, approved), approved.card_line, approved.evidence)
+    return AdmittedDesign(approved.version, approved_spec_path(workstream, approved), approved.card_line, approved.evidence,
+                          runs_root() / safe_workstream_dirname(workstream) / DESIGNS_DIR / secrets.token_hex(6))
 
 
 def admit_replay(repo: Mapping[str, Any], workstream: str, board: Optional[str], card_id: str,

@@ -11,7 +11,8 @@ Workstream to be ``approve`` for exactly the current version and the current ena
 version or period makes the plan wait again; ``auto`` never waits. The setting and the rows are facts the caller read.
 
 Design stays its own decision (`due_design`): a Build of an approved plan whose Design is due also needs the newest
-Design Card, made for exactly this version, completed and, under Design approval ``ask``, approved on that Card.
+Design Card, made for exactly this version, completed and, under Design approval ``ask``, approved on that Card. Its
+content is only what lies in that Card's own directory, named by a key in its header (`design_key`).
 
 A ``request-changes`` choice closes its version to approval for good. Its delivery is one Define Card stamped with the
 decision (`revision_stamp`), due while that choice stands and every recorded pin still matches (`request_due`).
@@ -24,7 +25,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Optional, Sequence, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, TypeVar, Union
 
 from ..foundation.vocabulary import (
     DESIGN_DECISION_CHOICES, INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, PLAN_DECISION, barrier_text, is_utf8_text,
@@ -46,6 +47,10 @@ DEFINE, SYNTHESIS, CANDIDATE, INVESTIGATION = "define", "synthesis", "candidate"
 ORIGIN_KINDS: Mapping[str, str] = {"start_workstream": DEFINE, "spawn_amendment": DEFINE, "spawn_revision": DEFINE,
                                    "spawn_arena": SYNTHESIS, "spawn_arena_judge": SYNTHESIS}
 _SETTLED = ("done", "archived")
+DESIGNS_DIR = "designs"
+_DESIGN_KEY_RE = re.compile(
+    rf"^- (?:Design output|Canonical design output|Approved Design) directory: `[^`\n]*/{DESIGNS_DIR}/([0-9a-f]{{12}})`",
+    re.MULTILINE)
 _PLAN_LINE_RE = re.compile(r"^- Approved plan: version `([0-9a-f]{64})`", re.MULTILINE)
 
 
@@ -75,10 +80,14 @@ class DesignFacts(DefineFacts):
 
     version: Optional[str]  # the approved plan its header names (`plan_line`)
     follows_define: bool  # created after the Define Card that produced the current plan
+    key: Optional[str]  # its own directory (`design_key`); None: it was given the shared one
 
     @property
     def withdrawn(self) -> bool:
         return self.status == "archived" and (self.kind == CANDIDATE or self.last_run[1] != "completed")
+
+
+AnyFacts = TypeVar("AnyFacts", bound=DefineFacts)
 
 
 @dataclass(frozen=True)
@@ -201,32 +210,36 @@ _REPORT_ONLY = "This Workstream is a report-only investigation; it has no Specif
 _ARENA_OPEN = "A Define Arena has not been judged yet; wait for its synthesis, then check the status again."
 
 
-def _overlapping(older: Sequence[DefineFacts], run_id: int) -> Optional[DefineFacts]:
-    """The first of the ``older`` Cards that is open, or ran again after run ``run_id`` of the newest one."""
-    return next((card for card in older
-                 if card.status not in (*_SETTLED, "blocked") or card.last_run[0] > run_id), None)
+def _results(cards: Sequence[AnyFacts]) -> tuple[list[AnyFacts], bool]:
+    """The Cards that deliver a result, oldest first, and whether a newer Arena still waits for its judge."""
+    made = [i for i, card in enumerate(cards) if card.kind in (DEFINE, SYNTHESIS)]
+    return [cards[i] for i in made], _unjudged_arena(cards[made[-1] + 1:] if made else cards)
+
+
+def _completed(card: DefineFacts) -> bool:
+    return card.status in _SETTLED and card.last_run[1] == "completed"
 
 
 def current_producer(cards: Sequence[DefineFacts], proven: frozenset[tuple[str, str]]) -> Union[Producer, NotReady]:
     """The one Card and run whose documents are the Workstream's current plan, from its Define ``cards`` (oldest
     first)."""
-    producers = [i for i, card in enumerate(cards) if card.kind in (DEFINE, SYNTHESIS)]
-    if _unjudged_arena(cards[producers[-1] + 1:] if producers else cards):
+    producers, unjudged = _results(cards)
+    if unjudged:
         return NotReady(_ARENA_OPEN)
     if not producers:
         return NotReady(_REPORT_ONLY if cards and cards[-1].kind == INVESTIGATION else _NO_PRODUCER)
-    newest = cards[producers[-1]]
-    run_id, outcome = newest.last_run
-    if newest.status not in _SETTLED or outcome != "completed":
+    newest = producers[-1]
+    run_id = newest.last_run[0]
+    if not _completed(newest):
         if newest.decision_id is not None and (newest.card_id, newest.kind) in proven:
             return NotReady(f"Define Card {newest.card_id} revises this plan as the owner requested (decision "
                             f"{newest.decision_id}) and has not completed. {_REDEFINE}",
                             Revision(newest.card_id, newest.decision_id))
         return NotReady(f"The newest Define Card {newest.card_id} has not completed. {_REDEFINE}")
-    older = _overlapping([cards[i] for i in producers[:-1]], run_id)
-    if older is not None:
-        return NotReady(f"The earlier Define Card {older.card_id} is open or ran again after {newest.card_id}, so "
-                        f"which result is current is ambiguous. {_REDEFINE}")
+    for older in producers[:-1]:
+        if older.status not in (*_SETTLED, "blocked") or older.last_run[0] > run_id:
+            return NotReady(f"The earlier Define Card {older.card_id} is open or ran again after {newest.card_id}, so "
+                            f"which result is current is ambiguous. {_REDEFINE}")
     if (newest.card_id, newest.kind) not in proven:
         return NotReady(f"The Decision Trail does not record Factonio creating Define Card {newest.card_id}, so its "
                         "origin cannot be verified. Ask the Workstream's driving session for a new Define result.")
@@ -372,6 +385,12 @@ def stamped_version(header: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def design_key(header: str) -> Optional[str]:
+    """The key of the one Design Card's directory a Design Card's ``header`` writes to, or a Build Card's links."""
+    match = _DESIGN_KEY_RE.search(header)
+    return match.group(1) if match else None
+
+
 def ui_signal(metadata: Mapping[str, Any]) -> Optional[bool]:
     """Define's ``has_ui`` from its completed run's ``metadata``: ``None`` when it reported none; only a literal
     ``false`` reads as no UI."""
@@ -391,22 +410,17 @@ def _decision_wait(card_id: str, choice: Optional[str], approval: str) -> Option
 
 def _newest_design(version: Optional[str], designs: Sequence[DesignFacts]) -> DesignFacts:
     """The completed Design of plan ``version``: only the newest Design counts, never an older one behind it."""
-    made = [i for i, card in enumerate(designs) if card.kind != CANDIDATE]
-    if _unjudged_arena(designs[made[-1] + 1:] if made else designs):
+    made, unjudged = _results(designs)
+    if unjudged:
         raise PlanRefused("A Design Arena has not been judged yet. Wait for its synthesis or start a new Design.")
     if not made:
         raise PlanRefused("This plan needs a Design before Build and has none. Start its Design first.")
-    newest = designs[made[-1]]
+    newest = made[-1]
     if newest.version != version:
         raise PlanRefused(f"The newest Design Card {newest.card_id} was not made for this exact approved plan. Start a "
                           "new Design.")
-    run_id, outcome = newest.last_run
-    if newest.status not in _SETTLED or outcome != "completed":
+    if not _completed(newest):
         raise PlanRefused(f"The newest Design Card {newest.card_id} has not completed. Finish it or start a new Design.")
-    older = _overlapping([designs[i] for i in made[:-1]], run_id)
-    if older is not None:
-        raise PlanRefused(f"The earlier Design Card {older.card_id} is open or ran again after {newest.card_id}, so "
-                          "which Design is current is ambiguous. Finish or archive it, or start a new Design.")
     return newest
 
 
@@ -416,8 +430,10 @@ def due_design(version: Optional[str], designs: Sequence[DesignFacts], choices: 
     the reason while a due one is missing, unfinished or undecided.
 
     It is due when Define signalled UI work (``ui``) and the provider is ``enabled``, or when one was commissioned and
-    not withdrawn: for the current Define result, or for any when Define left ``ui`` unknown. ``designs`` are oldest
-    first; ``choices`` maps a Design Card to its effective canonical decision."""
+    not withdrawn: for the current Define result, or for any when Define left ``ui`` unknown. With the provider off, only
+    a Design of this exact plan counts. ``designs`` are oldest first; ``choices`` maps a Design Card to its effective
+    canonical decision."""
+    designs = [card for card in designs if enabled or card.version == version]
     commissioned = any(not card.withdrawn and (card.follows_define or ui is None) for card in designs)
     if not commissioned and not (ui and enabled):
         return None
@@ -426,6 +442,16 @@ def due_design(version: Optional[str], designs: Sequence[DesignFacts], choices: 
     if wait is not None:
         raise PlanRefused(wait)
     return design
+
+
+def linked_design(key: Optional[str], designs: Sequence[DesignFacts], choices: Mapping[str, str]) -> Optional[DesignFacts]:
+    """The completed Design whose directory ``key`` a Build links, ``None`` once the owner asked for its revision."""
+    return next((card for card in designs if key is not None and card.key == key and _completed(card)
+                 and _decision_wait(card.card_id, choices.get(card.card_id), AUTO) is None), None)
+
+
+def newest_completed(designs: Sequence[DesignFacts]) -> Optional[DesignFacts]:
+    return next((card for card in reversed(designs) if card.kind != CANDIDATE and _completed(card)), None)
 
 
 def _closed_verdict(plan: Plan, choice: str, why: Optional[str]) -> Verdict:
@@ -463,14 +489,17 @@ def choice_verdict(plan: Plan, choice: str, why: Optional[str] = None) -> Verdic
     return ALLOWED
 
 
+# Part of the terms a recorded request is matched against until it is delivered (`request_due`): a new REQUEST_CHANGES
+# text strands the requests recorded under this one. Explain more in `CHOICE_NOTES`, which binds nothing.
 CHOICE_EFFECTS: Mapping[str, str] = {
     APPROVE: ("The Design of this exact plan may start and every eligible Unit of it may be built while plan approval "
               "stays on. This approves no Design, waives no other gate, and starts, publishes and lands nothing."),
     HOLD: "This plan keeps waiting and no new Design or Build of it is created. You can review it and choose again later.",
     REQUEST_CHANGES: ("This exact plan can no longer be approved. The whole plan goes back to Define in this Workstream as "
-                      "one new Define Card with this feedback and the original request, and new Design and Build "
-                      "work waits until you approve its replacement. No Build starts, no Retry is spent and no other approval changes."),
+                      "one new Define Card with this feedback and the original request, and Build waits until you "
+                      "approve its replacement. No Build starts, no Retry is spent and no other approval changes."),
 }
+CHOICE_NOTES: Mapping[str, str] = {REQUEST_CHANGES: " New Design work waits with Build."}
 
 
 def feedback_failure(why: Any) -> Optional[str]:

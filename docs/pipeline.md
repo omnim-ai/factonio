@@ -34,7 +34,7 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
      | `auto` | either | No plan stop, and Design works as described above |
 
      - Every Build of that plan waits, because Factonio cannot tell which of its Units touch the UI. A plan with no UI, or with `design_provider: off`, skips Design but never the plan approval.
-     - Only the newest Design counts, made for the approved plan. After a revision request or a changed plan, a new Design is needed. Files left in `design/` release nothing.
+     - Only the newest Design counts, made for the approved plan. After a revision request or a changed plan, a new Design is needed. Each such Design Card writes its own `designs/<key>/` directory. Build links only that Card's directory, and Verify only the one its Build was given, unless you asked for a revision of it. Files left in `design/` release nothing.
    - Design delivers the smallest design you can approve and Build can implement without guessing: a binding `DESIGN.md`, self-contained HTML previews and rendered screenshots, scaled to the change.
 3. **Build, parallel (`factonio:build`)** runs each Unit as a `[build]` Card in its own Worktree. It reads `spec.md` and approved `design/`, never `holdout/`, and opens a Change (PR or MR).
 4. **Verify, isolated (`factonio:verify-code` + `factonio:verify-behavior`)** has two stages.

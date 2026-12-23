@@ -326,7 +326,6 @@ def spawn_arena(
     full_repo = str(repo["repo"])
 
     created_at_ns = time.time_ns()
-    canonical_baseline = _canonical_baseline(canonical_artifact_path(workstream, canon_target))
 
     advisories = list(panel.get("advisories") or [])
     if judge.get("advisory"):
@@ -343,7 +342,8 @@ def spawn_arena(
         with kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock(), open_board(board) as conn:
             check_card_creation(conn, workstream)
             admitted = admit_design_cards(repo, workstream) if canon_target == "design" else None
-            canonical = arena_canonical(workstream, canon_target)
+            canonical = arena_canonical(workstream, canon_target, admitted.design_dir if admitted else None)
+            canonical_baseline = _canonical_baseline(canonical_artifact_path(workstream, canon_target, canonical))
             arena_dir = arena_dir_path(workstream, arena_id)
             manifest_path = arena_dir / MANIFEST_NAME
             candidates = prepare_candidate_slots(panel["entries"], arena_dir, canon_target)
@@ -488,7 +488,7 @@ def _evaluate_manifest_state(
 
     judge_out = judge_state(judge_row, manifest_judge, advisories)
 
-    canonical_path = canonical_artifact_path(arena_workstream, target)
+    canonical_path = canonical_artifact_path(arena_workstream, target, manifest.get("canonical"))
     canonical_info = file_info(canonical_path)
     canonical_exists = bool(canonical_info["exists"] and canonical_info["size_bytes"] > 0)
     canonical_fresh = canonical_exists and canonical_changed(canonical_path, manifest)
@@ -547,6 +547,14 @@ def _admit_judge(manifest: dict[str, Any], repo: dict[str, Any], workstream: str
         raise ValueError("No Design judge was created: the candidates of this Arena were not made for the plan the owner "
                          "approved. Start a new Design Arena.")
     return admitted
+
+
+def _judge_canonical(manifest: dict[str, Any], workstream: str, admitted: Optional[AdmittedDesign]) -> dict[str, Any]:
+    """The manifest fields of the directory a new Design judge writes, when it is not the one the manifest names."""
+    canonical = arena_canonical(workstream, "design", admitted.design_dir if admitted else None)
+    if canonical == manifest.get("canonical"):
+        return {}
+    return {"canonical": canonical, "canonical_baseline": _canonical_baseline(canonical_artifact_path(workstream, "design", canonical))}
 
 
 def _spawn_judge_card_txn(
@@ -608,6 +616,7 @@ def _spawn_judge_card_txn(
                             "task_id": judge_id,
                         },
                         "strict_cross_vendor": effective_strict,
+                        **(_judge_canonical(manifest, arena_workstream, admitted) if target == "design" else {}),
                     }
                     _write_json_atomic(manifest_path, updated_manifest)
             committed = True

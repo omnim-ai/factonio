@@ -88,7 +88,9 @@ def _decide(shown: Plan, choice: str, why: Optional[str], owner: tuple[Any, Any]
     """``(plan now, decision id)`` of the owner's choice; one that already stands is returned without asking."""
     from ..orchestrator.plan_choice import record_plan_choice
     from ..orchestrator.plan_revision import original_brief
-    from ..verification.plan_review import CHOICE_EFFECTS, choice_terms, choice_verdict, render_review, standing_choice
+    from ..verification.plan_review import (
+        CHOICE_EFFECTS, CHOICE_NOTES, choice_terms, choice_verdict, render_review, standing_choice,
+    )
 
     verdict, standing = choice_verdict(shown, choice, why), standing_choice(shown)
     if verdict.code == "standing" and standing is not None:
@@ -100,7 +102,7 @@ def _decide(shown: Plan, choice: str, why: Optional[str], owner: tuple[Any, Any]
     _show(render_review(shown, choice), display, as_json)
     caller, support = owner
     now: tuple[Plan, str] = _confirmed(
-        choice_terms(shown, choice, why), CHOICE_EFFECTS[choice],
+        choice_terms(shown, choice, why), CHOICE_EFFECTS[choice] + CHOICE_NOTES.get(choice, ""),
         lambda typed: record_plan_choice(shown, choice, typed=typed, caller=caller, support=support, why=why),
         f"hermes factonio plan status {shown.target.repository} {shown.target.workstream}", display, as_json)
     return now

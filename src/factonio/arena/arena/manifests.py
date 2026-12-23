@@ -55,17 +55,21 @@ def arena_dir_path(workstream: str, arena_id: str) -> Path:
     return run_data_dir(workstream) / "arena" / arena_id
 
 
-def canonical_artifact_path(workstream: str, target: str) -> Path:
+def canonical_artifact_path(workstream: str, target: str, canonical: Any = None) -> Path:
+    """The file the judge writes: a Design judge's is in the ``design_dir`` its manifest's ``canonical`` names."""
     runs = runs_root() / safe_workstream(workstream)
-    return runs / "spec.md" if target == "define" else runs / "design" / "DESIGN.md"
+    if target == "define":
+        return runs / "spec.md"
+    named = canonical.get("design_dir") if isinstance(canonical, dict) else None
+    return (Path(named) if isinstance(named, str) and named else runs / "design") / "DESIGN.md"
 
 
-def arena_canonical(workstream: str, canon_target: str) -> dict[str, Any]:
+def arena_canonical(workstream: str, canon_target: str, design_dir: Optional[Path] = None) -> dict[str, Any]:
     canonical: dict[str, Any] = {"spec_path": str(spec_file_path(workstream))}
     if canon_target == "define":
         canonical["holdout_dir"] = str(holdout_dir_path(workstream))
     else:
-        canonical["design_dir"] = str(design_dir_path(workstream))
+        canonical["design_dir"] = str(design_dir or design_dir_path(workstream))
     return canonical
 
 

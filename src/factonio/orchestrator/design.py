@@ -27,6 +27,7 @@ from ..foundation.validators import validate_workstream_slug
 from .common import facade, phase_model_kwargs, strict_flag
 from .guards import guard_closed_workstream
 from .plan_checkpoint import admit_design, admit_replay, create_admitted_task
+from .plan_design import replayed_design_dir
 
 
 def _provider_instruction(provider: str, design_dir: Any) -> str:
@@ -114,7 +115,13 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
         )
 
     spec_path = admitted.spec_path if admitted else spec_file_path(workstream)
-    design_dir = design_dir_path(workstream)
+    if replay is not None:
+        design_dir = replayed_design_dir(workstream, board, replay)
+    elif admitted is not None:
+        design_dir = admitted.design_dir
+        design_dir.mkdir(parents=True)
+    else:
+        design_dir = design_dir_path(workstream)
     model_info = phase_model_kwargs("design", slug)
     short_title = (title or f"UI/UX design for {workstream}").strip()[:108]
     brief_block = f"\n## Design Brief\n{brief.strip()}\n" if (brief and brief.strip()) else ""

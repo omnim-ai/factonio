@@ -1,26 +1,29 @@
 """A new Build's admission (Domain Operations): the plan approval of `plan_checkpoint` and, for an approved plan, its own
-Design, from the board, Trail and file facts of `verification.plan_review.due_design`. Read-only. With plan approval
-``auto`` no Design is waited for here and linking follows the files alone (`common.has_design_artifacts`).
+Design, from the board, Trail and file facts of `verification.plan_review.due_design`. Read-only.
+
+A Design Card made under plan approval ``ask`` writes a directory no other Card is given (``designs/<key>``, the key in
+its header), so its content is found through the Card alone: never by a file's date, nor by what lies in the shared
+``design/`` directory of Designs made under ``auto``.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional
 
 from ..arena.arena.manifests import runs_root
-from ..config.config import live_plan_approval, resolve_design_provider
+from ..config.config import design_dir_path, live_plan_approval, resolve_design_provider
 from ..foundation.confined_fs import read_confined
-from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import RunsByTask, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
 from ..metrics.design_decision import effective_choices
 from ..trail import governing_decisions_from_trail
 from ..verification.panel_parts.refs import parse_json_dict
 from ..verification.panel_parts.stamps import card_header_block, classify_phase
 from ..verification.plan_review import (
-    AUTO, DesignFacts, Plan, PlanRefused, Producer, define_kind, due_design, stamped_version, ui_signal,
+    AUTO, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, Producer, define_kind, design_key, due_design, linked_design,
+    newest_completed, stamped_version, ui_signal,
 )
 from .common import has_design_artifacts
 from .plan_checkpoint import ApprovedPlan, PlanApprovalRequired, approved_plan
@@ -29,35 +32,49 @@ from .run_documents import DOCUMENT_MAX_BYTES
 DESIGN_LINE = "- Approved Design directory: `"
 
 
-def _design_facts(cards: Sequence[Mapping[str, Any]], runs: Mapping[str, list[dict[str, Any]]],
-                  define_id: str) -> list[DesignFacts]:
-    found, follows = [], False
+class _Designs(NamedTuple):
+    cards: list[DesignFacts]
+    headers: dict[str, str]  # of every Card of the Workstream
+    runs: RunsByTask
+
+
+def _designs(db_path: Path, workstream: str, define_id: str = "") -> _Designs:
+    status, cards, runs = query_workstream_cards(db_path, workstream=workstream)
+    if status != "ok":
+        raise PlanRefused("The board could not be read, so the state of the plan's Design is unknown.")
+    found, follows, headers = [], False, {}
     for card in cards:
         card_id = str(card["id"])
+        headers[card_id] = header = card_header_block(card.get("body"))
         follows = follows or card_id == define_id
         if classify_phase(dict(card)) != "design":
             continue
-        header = card_header_block(card.get("body"))
         kind, arena_id = define_kind(header, "")
         found.append(DesignFacts(card_id, str(card["status"]), kind, arena_id,
                                  tuple((int(run["id"]), run.get("outcome")) for run in runs.get(card_id, [])),
-                                 stamped_version(header), follows))
-    return found
+                                 stamped_version(header), follows, design_key(header)))
+    return _Designs(found, headers, runs)
 
 
-def _design_dir(workstream: str, card_id: str, created_at: int) -> Path:
-    """The Workstream's ``design/`` directory when its `DESIGN.md` is a regular file written since Design Card
-    ``card_id`` was created: files an earlier Design left there never pass for this one's."""
+def _choices(workstream: str) -> dict[str, str]:
+    rows = governing_decisions_from_trail([workstream]).get(workstream)
+    if rows is None:
+        raise PlanRefused("The Decision Trail could not be read, so the state of the plan's Design is unknown.")
+    return effective_choices(rows)
+
+
+def _design_dir(workstream: str, design: DesignFacts) -> Path:
+    """The own directory of a completed ``design``; `PlanRefused` unless it holds a readable, nonblank `DESIGN.md`."""
     run_dir = runs_root() / safe_workstream_dirname(workstream)
-    path = run_dir / "design" / "DESIGN.md"
     try:
-        text = read_confined(run_dir.parent, f"{run_dir.name}/design/{path.name}", DOCUMENT_MAX_BYTES)
-        own = bool(text.strip()) and int(os.lstat(path).st_mtime) >= created_at
+        written = design.key is not None and bool(read_confined(
+            run_dir.parent, f"{run_dir.name}/{DESIGNS_DIR}/{design.key}/DESIGN.md", DOCUMENT_MAX_BYTES).strip())
     except OSError:
-        own = False
-    if not own:
-        raise PlanRefused(f"Design Card {card_id} completed without writing its own readable DESIGN.md. Start a new Design.")
-    return path.parent
+        written = False
+    if not written:
+        raise PlanRefused(f"Design Card {design.card_id} completed without writing its own readable DESIGN.md. Start a "
+                          "new Design.")
+    return run_dir / DESIGNS_DIR / str(design.key)
 
 
 def design_for_build(repo: Mapping[str, Any], plan: Plan) -> Optional[Path]:
@@ -65,22 +82,22 @@ def design_for_build(repo: Mapping[str, Any], plan: Plan) -> Optional[Path]:
     while a due one is missing, unfinished, made for another plan, rejected or undecided."""
     assert isinstance(plan.result, Producer)
     workstream, define = plan.target.workstream, plan.result
-    status, cards, runs = query_workstream_cards(Path(plan.target.board), workstream=workstream)
-    rows = governing_decisions_from_trail([workstream]).get(workstream)
-    if status != "ok" or rows is None:
-        raise PlanRefused("The board or the Decision Trail could not be read, so the state of its Design is unknown.")
+    designs, _, runs = _designs(Path(plan.target.board), workstream, define.card_id)
+    choices = _choices(workstream)
     try:
         settings = resolve_design_provider(repo_slug=str(repo["slug"]))
     except ValueError:
         raise PlanRefused("The Repository's Design settings are invalid.") from None
     metadata = next((run.get("metadata") for run in runs[define.card_id] if int(run["id"]) == define.run_id), None)
-    design = due_design(plan.version, _design_facts(cards, runs, define.card_id), effective_choices(rows),
-                        ui=ui_signal(parse_json_dict(metadata)), enabled=settings["effective"] != "off",
-                        approval=str(settings["approval"]))
-    if design is None:
-        return None
-    created_at = next(int(card["created_at"]) for card in cards if card["id"] == design.card_id)
-    return _design_dir(workstream, design.card_id, created_at)
+    enabled = settings["effective"] != "off"
+    try:
+        design = due_design(plan.version, designs, choices, ui=ui_signal(parse_json_dict(metadata)), enabled=enabled,
+                            approval=str(settings["approval"]))
+        return None if design is None else _design_dir(workstream, design)
+    except PlanRefused as exc:
+        if enabled:
+            raise
+        raise PlanRefused(f"{exc} The design provider is off, so a new Design must name its `provider`.") from None
 
 
 def admit_build(repo: Mapping[str, Any], workstream: str) -> Optional[ApprovedPlan]:
@@ -96,13 +113,40 @@ def admit_build(repo: Mapping[str, Any], workstream: str) -> Optional[ApprovedPl
         raise PlanApprovalRequired(f"No Build was created: the plan is approved, but its Design comes first. {exc}") from None
 
 
+def design_files(workstream: str, board: Optional[str]) -> Optional[Path]:
+    """The design files at hand, whatever was decided on them (plan approval ``auto``): the own directory of the newest
+    completed Design when it was given one, else the shared ``design/``."""
+    try:
+        newest = newest_completed(_designs(resolve_kanban_db_path(board), workstream).cards)
+        if newest is not None and newest.key is not None:
+            return _design_dir(workstream, newest)
+    except PlanRefused:
+        return None
+    return has_design_artifacts(workstream)
+
+
+def replayed_design_dir(workstream: str, board: Optional[str], card_id: str) -> Path:
+    """The directory the existing Design Card ``card_id`` writes."""
+    key = design_key(_designs(resolve_kanban_db_path(board), workstream).headers.get(card_id, ""))
+    return design_dir_path(workstream) if key is None else \
+        runs_root() / safe_workstream_dirname(workstream) / DESIGNS_DIR / key
+
+
 def design_for_verify(repo: Mapping[str, Any], workstream: str, board: Optional[str],
                       build_card_id: Optional[str]) -> Optional[Path]:
-    """The design directory Verify Cards link. While plan approval is required it is the one the verified Build linked,
-    so a rejected or outdated Design is never checked against."""
-    design_dir = has_design_artifacts(workstream)
-    if design_dir is None or not build_card_id or live_plan_approval(str(repo["slug"])).policy == AUTO:
-        return design_dir
-    _, cards, _ = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
-    header = next((card_header_block(card.get("body")) for card in cards if card["id"] == build_card_id), DESIGN_LINE)
-    return design_dir if DESIGN_LINE in header else None
+    """The design directory Verify Cards link: the one the verified Build was bound to, unless the owner asked for a
+    revision of that Design since. Without such a Build, `design_files` under plan approval ``auto``; under ``ask``
+    nothing, or with no Build named the Design a new Build would be bound to now."""
+    auto = live_plan_approval(str(repo["slug"])).policy == AUTO
+    try:
+        designs = _designs(resolve_kanban_db_path(board), workstream)
+        key = design_key(designs.headers.get(build_card_id or "", ""))
+        if key is not None:
+            design = linked_design(key, designs.cards, _choices(workstream))
+            return None if design is None else _design_dir(workstream, design)
+        if auto:
+            return design_files(workstream, board)
+        admitted = None if build_card_id else admit_build(repo, workstream)
+    except (PlanRefused, PlanApprovalRequired):
+        return None
+    return admitted.design if admitted else None

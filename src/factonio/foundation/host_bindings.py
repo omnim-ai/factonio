@@ -20,12 +20,13 @@ def add_listener(listeners: list[Listener], listener: Listener) -> None:
 
 class AdmittedDesign(NamedTuple):
     """The approved plan new Design Cards are bound to: its version, the read-only Specification copy they read, their
-    header line and their Trail evidence."""
+    header line and Trail evidence, and the directory of the one Card that delivers the Design (its creator makes it)."""
 
     version: str
     spec_path: Path
     card_line: str
     evidence: dict[str, str]
+    design_dir: Path
 
 
 # ``(repository entry, workstream) -> AdmittedDesign``, or ``None`` when plan approval is ``auto``; it raises while the

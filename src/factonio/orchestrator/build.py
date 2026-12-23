@@ -41,7 +41,6 @@ from .common import (
     enqueue_unit_name,
     facade,
     forge_publication_section,
-    has_design_artifacts,
     local_only_delivery_section,
     optional_unit,
     phase_model_kwargs,
@@ -62,7 +61,7 @@ from .guards import guard_closed_workstream, guard_non_code_only, retry_findings
 from .plan_checkpoint import (
     ApprovedPlan, admit_replay, approved_spec_path, create_admitted_task, pin_approved_spec,
 )
-from .plan_design import DESIGN_LINE, admit_build
+from .plan_design import DESIGN_LINE, admit_build, design_files
 from .retry_limit import guard_retry_limit
 from .verify_cards import ref_check_cwd, validate_local_branch
 
@@ -332,7 +331,7 @@ def spawn_build_locked(
     repo_path = str(repo["path"])
     project_slug = str(repo.get("project_slug") or slug)
     spec_path = approved_spec_path(workstream, approved) if approved else spec_file_path(workstream)
-    design_dir = approved.design if approved else has_design_artifacts(workstream)
+    design_dir = approved.design if approved else design_files(workstream, board)
     model_info = phase_model_kwargs("build", slug)
     publish_policy = resolve_publish_policy(repo=repo)
     contract = completion_contract_for_repo(repo)

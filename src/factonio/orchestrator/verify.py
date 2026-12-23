@@ -26,7 +26,6 @@ from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
 from .common import (
     facade,
-    has_design_artifacts,
     mapping_or_empty,
     optional_unit,
     phase_model_kwargs,
@@ -52,7 +51,7 @@ from .verify_cards import (
     verify_models,
     verify_task_ids,
 )
-from .plan_design import design_for_verify
+from .plan_design import design_files, design_for_verify
 from .run_documents import require_linked_documents
 from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
@@ -520,7 +519,7 @@ def spawn_verification_pair(
         panel = resolve_verify_panel(repo_slug=slug, override=panel_models)
         if not panel["valid"]:
             raise ValueError(panel["warning"])
-    ui = has_ui if has_ui is not None else (True if has_design_artifacts(workstream) else None)
+    ui = has_ui if has_ui is not None else (True if design_files(workstream, board) else None)
     guard_recurrences(workstream, board, clean_unit)
     gate = facade().run_mechanical_verify(
         repo_spec, workstream, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
