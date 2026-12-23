@@ -46,9 +46,9 @@ def _retries(tasks: list[dict[str, Any]], runs: dict[str, Any], **kw: Any) -> in
 
 class TestRoundCharge(unittest.TestCase):
     def _after(self, *checks: tuple[dict[str, Any], Any]) -> int:
-        """Retries once a second Build Card follows ``checks`` (each a Verify Card and its runs)."""
+        """Retries once a second Build Card follows a much-restarted one and ``checks`` (Verify Cards and their runs)."""
         tasks = [_card("b1"), *(card for card, _ in checks), _card("b2", status="ready")]
-        return _retries(tasks, {"b1": [{}], **{card["id"]: runs for card, runs in checks}})
+        return _retries(tasks, {"b1": TWELVE_RUNS, **{card["id"]: runs for card, runs in checks}})
 
     def test_round_charge_twelve_runs_of_one_build_spend_nothing(self):
         for limit in (1, 5):
