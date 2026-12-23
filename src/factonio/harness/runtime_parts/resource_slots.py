@@ -178,6 +178,16 @@ def _live_tickets(queue: int, pool: Optional[str], *, reap: bool) -> dict[str, l
     return tickets
 
 
+def _settled_tickets(queue: int) -> dict[str, list[Ticket]]:
+    """Every pool's live tickets at one instant. Owners release without the queue lock, so one scan can keep an early
+    ticket yet miss a later one released after it. Under that lock tickets only disappear: two equal scans prove the
+    set was live between them, and each repeat has lost a ticket."""
+    tickets = _live_tickets(queue, None, reap=False)
+    while (again := _live_tickets(queue, None, reap=False)) != tickets:
+        tickets = again
+    return tickets
+
+
 def _write_ticket(fd: int, ticket: Ticket) -> None:
     data = encode_ticket(ticket)  # an admitted record is always longer than the waiting one it overwrites
     if os.pwrite(fd, data, 0) != len(data):
@@ -275,4 +285,4 @@ def read_pools() -> tuple[PoolState, ...]:
         except FileNotFoundError:  # nothing was ever queued
             return pool_states(_read_policy(data), {})
         with _queue(data, write=False) as queue:
-            return pool_states(_read_policy(data), _live_tickets(queue, None, reap=False))
+            return pool_states(_read_policy(data), _settled_tickets(queue))

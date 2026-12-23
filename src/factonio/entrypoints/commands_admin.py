@@ -570,6 +570,26 @@ def build_telemetry_parser(p: Any) -> Any:
     return p
 
 
+_WAIT_TEXT = {
+    "capacity": "not enough free slots",
+    "fifo": "behind an older request",
+    "ready": "eligible to start",
+}
+
+
+def _slots(count: int) -> str:
+    return f"{count} slot" if count == 1 else f"{count} slots"
+
+
+def print_resources(rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        print("No resource pools are configured on this host.")
+    for row in rows:
+        print(f"{row['name']}: {row['in_use']} of {_slots(row['capacity'])} in use, {len(row['waiting'])} waiting")
+        for place, waiter in enumerate(row["waiting"], 1):
+            print(f"  {place}. {_slots(waiter['slots'])}: {waiter['reason']} ({_WAIT_TEXT[waiter['reason']]})")
+
+
 def print_telemetry(res: dict[str, Any]) -> None:
     if res["updated"]:
         print(f"Updated {', '.join(res['updated'])}")
