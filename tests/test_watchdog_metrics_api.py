@@ -1771,7 +1771,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
             missing = status(home / "nope.db", repo="acme/svc", branch="feat/x", head_sha=_SHA)
             self.assertEqual((missing["verified"], missing["mode"]), (False, "none"))
             self.assertFalse((home / "nope.db").exists())
-            _cp_register(home, specs=("ws-loc",))
+            _cp_register(home, git_repo=True, specs=("ws-loc",))
             self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"])
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             pending = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
@@ -1788,7 +1788,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            _cp_register(home, specs=("ws-loc",))
+            _cp_register(home, git_repo=True, specs=("ws-loc",))
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             _cp_complete(pair["verify_code_task_id"], "pass")
             _cp_complete(pair["verify_behavior_task_id"], "pass")
@@ -1813,7 +1813,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            _cp_register(home, specs=("ws-p",))
+            _cp_register(home, git_repo=True, specs=("ws-p",))
             loc = spawn_verification_pair("acme/svc", "ws-p", branch="feat/p", head_sha=_SHA, rigor="high",
                                           panel_models=TWO_VENDORS)
             lanes = loc["panel"]["lanes"]
@@ -1883,7 +1883,7 @@ class TestPublishPrApi(unittest.TestCase):
         from unittest import mock
 
         with isolated_hermes_home(stores=True) as home:
-            _cp_register(home, specs=("ws-pub",))
+            _cp_register(home, git_repo=True, specs=("ws-pub",))
             mod = _load_plugin_api()
             client = _client(mod)
             with mock.patch.object(mod._repos, "publish_pr", side_effect=AssertionError("must not publish")), \
@@ -1912,7 +1912,7 @@ class TestPublishPrApi(unittest.TestCase):
         from unittest import mock
 
         with isolated_hermes_home(stores=True) as home:
-            _cp_register(home, specs=("ws-pub",))
+            _cp_register(home, git_repo=True, specs=("ws-pub",))
             self._verified(home)
             mod = _load_plugin_api()
             client = _client(mod)

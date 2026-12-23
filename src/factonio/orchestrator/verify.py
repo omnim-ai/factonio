@@ -56,7 +56,7 @@ from .run_documents import require_linked_documents
 from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
-from .verify_identity import review_checks, review_key_evidence, review_target
+from .verify_identity import pin_review_base, review_checks, review_key_evidence, review_target
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan, subscribe_specialists
 
@@ -505,7 +505,7 @@ def spawn_verification_pair(
     branch (``branch`` + full ``head_sha``, optional ``base_branch`` defaulting to the repo's default
     branch). Passing both, neither, a local target without a full SHA, an invalid branch ref, or
     ``branch == base`` raises ``ValueError`` before any card is created. Local cards verify the exact
-    local commit (Diff: ``git diff <base_ref>...<head_sha>``; Black-Box: a ``--no-hardlinks`` clone
+    local commit (Diff: ``git diff <base_sha>...<head_sha>``, `pin_review_base`; Black-Box: a ``--no-hardlinks`` clone
     detached at ``head_sha``) with the same barriers and panel fan-out as PR cards.
 
     The receipt-derived evidence (or, without a receipt, ``fast_path``) feeds
@@ -577,6 +577,7 @@ def spawn_verification_pair(
                 "spawned_cards": [], **verify_task_ids(None, None)}
     if not gate["ok"]:
         return mv_blocked(gate)
+    local = pin_review_base(repo, local)
     pinned = local["head_sha"] if local is not None else (head_sha or gate["head_sha"])
     mode, evidence = mv_spawn_inputs(gate, fast_path, effective_rigor)
     ctx = verify_context(repo, workstream, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,

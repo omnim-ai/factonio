@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -13,7 +14,9 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._harness_fixtures import _commit_all, _git, _write
 from tests._mechanical_verify import _feature_repo, _register_repo, skipped_mechanical_verify
-from tests.test_verify_panel import SPECIALISTS, TWO_VENDORS, _cli, _complete, _register, _set_repo_field, _tools
+from tests.test_verify_panel import (
+    SPECIALISTS, TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _task_count, _tools,
+)
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -143,13 +146,65 @@ class TestVerifyIdentityTarget(unittest.TestCase):
             self.assertEqual(self._spawn(branch="feat", head_sha=head), keys[1], "the remote is where origin/main is")
             _git(origin, "fetch", "-q", str(repo), again)
             _git(origin, "update-ref", "refs/heads/main", again)
-            keys.append(self._spawn(branch="feat", head_sha=head))
+            self.assertEqual(self._spawn(branch="feat", head_sha=head), keys[1], "the reviewers' base did not move")
             self.assertEqual(_git(repo, "rev-parse", "origin/main"), moved, "recording a key updates no ref")
-            _git(repo, "fetch", "-q", "origin", "main")  # what the round's own reviewers run
-            self.assertEqual(self._spawn(branch="feat", head_sha=head), keys[2])
+            _git(repo, "fetch", "-q", "origin", "main")  # the default refspec refreshes origin/main
+            keys.append(self._spawn(branch="feat", head_sha=head))
             self.assertEqual(_git(repo, "rev-parse", "main"), base)
             self.assertNotIn(None, keys)
             self.assertEqual(len(set(keys)), len(keys))
+
+    def test_verify_identity_target_and_prescribed_diffs_share_one_base_under_a_custom_refspec(self):
+        with isolated_hermes_home(stores=True) as home:
+            repo, base, head = _feature_repo(home, harness=False)
+            _register_repo(repo, specs=(WS,))
+            _set_repo_field("acme-svc", specialist_reviewers=SPECIALISTS)
+            origin = home / "origin.git"
+            _git(repo, "init", "-q", "--bare", str(origin))
+            _git(repo, "remote", "add", "origin", str(origin))
+            _git(repo, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/mirror/*")
+            _git(repo, "push", "-q", "origin", f"{base}:refs/heads/main")
+
+            def spawn(want: str) -> Optional[str]:
+                """The new round's key, once every reviewer's Card prescribes exactly the diff from ``want``."""
+                key = self._spawn(branch="feat", head_sha=head)
+                evidence = _rows()[0]["evidence"]
+                cards = [evidence["verify_code_task_id"], *(r["card_id"] for r in evidence["specialists"]["reviewers"])]
+                self.assertEqual(len(cards), 1 + len(SPECIALISTS))
+                for card in cards:
+                    body = _get_task(card).body
+                    self.assertEqual(re.findall(r"^git -C .* (?:diff|fetch) .*$", body, re.MULTILINE),
+                                     [f"git -C {repo} diff {want}...{head}"])
+                return key
+
+            first = spawn(base)
+            self.assertIsNotNone(first)
+            _git(repo, "push", "-q", "origin", f"{head}:refs/heads/main")
+            self.assertEqual(spawn(base), first, "only the remote moved")
+            _git(repo, "fetch", "-q", "origin", "main")
+            self.assertEqual(_git(repo, "rev-parse", "mirror/main", "origin/main").split(), [head, base])
+            self.assertEqual(spawn(base), first, "this refspec's fetch leaves origin/main alone")
+            _git(repo, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+            self.assertNotIn(spawn(head), (None, first))
+            self.assertEqual(_git(repo, "rev-parse", "main"), base)
+
+    def test_verify_identity_target_refuses_a_round_whose_review_base_does_not_resolve(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, base, head = _feature_repo(home, harness=False)
+            _register_repo(repo, specs=(WS,))
+            origin = home / "origin.git"
+            _git(repo, "clone", "-q", "--bare", str(repo), str(origin))
+            _git(repo, "remote", "add", "origin", str(origin))
+            blob = _git(repo, "rev-parse", f"{base}:{_git(repo, 'ls-tree', '--name-only', base).splitlines()[0]}")
+            (repo / ".git" / "refs" / "remotes" / "origin" / "main").write_text(f"{blob}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "review base 'origin/main' does not resolve to a commit"):
+                spawn_verification_pair("acme/svc", WS, branch="feat", head_sha=head, gate_verify_on_ci="never")
+            self.assertEqual((_rows(), _task_count()), ([], 0))
+            _git(repo, "update-ref", "-d", "refs/remotes/origin/main")  # no tracking ref: the local base is prescribed
+            self.assertIsNotNone(self._spawn(branch="feat", head_sha=head))
+            self.assertIn(f"diff {base}...{head}", _get_task(_rows()[0]["evidence"]["verify_code_task_id"]).body)
 
     def test_verify_identity_target_binds_change_base_unit_and_build(self):
         from factonio.orchestrator import spawn_build_card

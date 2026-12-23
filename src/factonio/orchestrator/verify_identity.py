@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any, Optional
 
 from ..config.config.specialists import brief_sha256
 from ..foundation.validators import full_sha_or_none
 from ..repos.forge import repo_identity
-from ..repos.git_ops import remote_branch_commit
+from ..repos.git_ops import is_local_only_repo
 from ..verification.rounds import ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, review_key
 from .mechanical_verify import git_ok, mv_base_ref
 
@@ -18,15 +17,25 @@ def _commit(path: str, ref: str) -> Optional[str]:
     return full_sha_or_none(git_ok(path, ["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"]))
 
 
-def _review_base(ctx: Mapping[str, Any], path: str, base_branch: str) -> Optional[str]:
-    """The commit a local branch's Cards diff against (`verify_cards.local_verify_commands`): ``origin/<base>`` once
-    they fetched it, so the remote's live commit, else the tracking ref; without either, or local-only, the local base.
-
-    shortcut: assumes origin's default fetch refspec and a base that does not move before the reviewers fetch; pin the
-    commit in the Card's diff command if either must hold."""
-    remote = None if ctx["diff_forge"]["local_only"] else (
-        remote_branch_commit(Path(path), "origin", base_branch) or _commit(path, f"refs/remotes/origin/{base_branch}"))
-    return remote or _commit(path, f"refs/heads/{base_branch}")
+def pin_review_base(repo: Mapping[str, Any], local: Optional[dict[str, str]]) -> Optional[dict[str, str]]:
+    """``local`` plus the one base its reviewers diff against, resolved once so the key and every Card share it:
+    ``review_base_ref`` (``origin/<base>`` when the checkout has that tracking ref, else, or local-only, the local base)
+    and its commit ``review_base``. Never asks the remote; ``ValueError`` when the ref resolves to no commit.
+    A Change (``None``) is diffed by its forge."""
+    if local is None:
+        return None
+    path, base = str(repo["path"]), local["base_branch"]
+    ref, full = f"refs/heads/{base}", f"refs/heads/{base}"
+    if not is_local_only_repo(repo):
+        tracking = f"refs/remotes/origin/{base}"
+        found = git_ok(path, ["for-each-ref", "--format=%(refname)", tracking])
+        if found is None or tracking in found.splitlines():  # an unreadable checkout is refused below, never guessed
+            ref, full = f"origin/{base}", tracking
+    commit = _commit(path, full)
+    if commit is None:
+        raise ValueError(f"Verify created no Cards: the review base {ref!r} does not resolve to a commit in the "
+                         "registered checkout. Fetch or create that branch there, then verify again.")
+    return {**local, "review_base_ref": ref, "review_base": commit}
 
 
 def review_target(ctx: Mapping[str, Any], repo: Mapping[str, Any], base_branch: Optional[str]) -> ReviewTarget:
@@ -37,11 +46,11 @@ def review_target(ctx: Mapping[str, Any], repo: Mapping[str, Any], base_branch: 
     info, path = ctx["target_info"], str(repo["path"])
     base_commit = None if base_branch is None else _commit(
         path, mv_base_ref({"target_mode": info["target_mode"], "base_branch": base_branch}))
-    review_base = None if base_branch is None or info["target_mode"] != "local" else _review_base(ctx, path, base_branch)
+    local = ctx["common"]["local"]
     return ReviewTarget(
         repository=repo_identity(repo), workstream=ctx["workstream"], unit=ctx["unit"],
         parent=ctx["impl_card_id"] or None, change=ctx["pr"], branch=info["branch"], base_branch=base_branch,
-        base_commit=base_commit, review_base=review_base, head_sha=info["head_sha"])
+        base_commit=base_commit, review_base=None if local is None else local["review_base"], head_sha=info["head_sha"])
 
 
 def review_checks(ctx: Mapping[str, Any], gate: Mapping[str, Any], mode: Optional[Mapping[str, Any]], *, rigor: str,

@@ -92,15 +92,8 @@ def diff_card_body(
     if local is not None:
         branch, base, sha = local["branch"], local["base_branch"], local["head_sha"]
         cmds = local_verify_commands(repo_path, local)
-        diff_step = (
-            f"2. This is a local-only repository (no remote): audit the diff against `refs/heads/{base}` only "
-            f"(never `git fetch` or `origin/`):\n{shell_block(cmds['diff_local'])}"
-            if local_only else
-            f"2. Audit the diff against `origin/{base}` when that remote-tracking ref exists (fetch it first):\n"
-            f"{shell_block(cmds['fetch_base'] + chr(10) + cmds['diff_remote'])}"
-            f"   otherwise against `refs/heads/{base}`:\n"
-            f"{shell_block(cmds['diff_local'])}"
-        )
+        lead = "This is a local-only repository (no remote): audit" if local_only else "Audit"
+        diff_step = f"2. {lead} the diff {local_diff_against(repo_path, local)}"
         return (
             f"## Factonio Code Check Card (local branch target)\n"
             f"- Repository: `{full_repo}` (`{repo_path}`)\n"
@@ -288,16 +281,21 @@ def local_verify_commands(repo_path: str, local: dict[str, str]) -> dict[str, st
     ``feat/x;id`` or ``feat/$(id)`` are valid refs, so quoting is required independently.
     """
     q = shlex.quote
-    repo, branch, base, sha = q(str(repo_path)), local["branch"], local["base_branch"], local["head_sha"]
+    repo, branch, sha = q(str(repo_path)), local["branch"], local["head_sha"]
     return {
         # The owner's resume verifies the recorded commit itself: its branch may have moved or been deleted since.
         "rev_parse": (f"git -C {repo} rev-parse --verify {q(f'{sha}^{{commit}}')}" if local.get("exact_commit")
                       else f"git -C {repo} rev-parse {q(f'refs/heads/{branch}')}"),
-        "fetch_base": f"git -C {repo} fetch origin {q(base)}",
-        "diff_remote": f"git -C {repo} diff {q(f'origin/{base}...{sha}')}",
-        "diff_local": f"git -C {repo} diff {q(f'refs/heads/{base}...{sha}')}",
         "checkout": f"git clone --no-hardlinks {repo} app && cd app && git checkout --detach {q(sha)}",
     }
+
+
+def local_diff_against(repo_path: str, local: Mapping[str, str]) -> str:
+    """The base a local target's reviewers diff against and their command, on the commit `review_key` holds
+    (`verify_identity.pin_review_base`)."""
+    diff = f"git -C {shlex.quote(str(repo_path))} diff {local['review_base']}...{local['head_sha']}"
+    return (f"against `{local['review_base_ref']}`, pinned to its commit when this round was created "
+            f"(do not `git fetch` or use a newer base):\n{shell_block(diff)}")
 
 
 def local_target_lines(local: dict[str, str]) -> str:

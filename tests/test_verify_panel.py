@@ -1358,7 +1358,8 @@ class TestSpecialistSpawn(unittest.TestCase):
             self.assertEqual((roster["specialists"]["base_branch"], roster["branch"], roster["head_sha"]),
                              ("main", "feat/x", sha))
             self.assertIn(f"- Local branch target: `feat/x` (base=`main`, head=`{sha}`)", tasks[0].body)
-            self.assertIn(f"refs/heads/main...{sha}", tasks[0].body)
+            self.assertIn("against `refs/heads/main`", tasks[0].body)
+            self.assertIn(f"git -C {repo} diff {sha}...{sha}\n", tasks[0].body)  # main is where feat/x was cut
 
     def test_policy_files_committed_in_the_checkout_are_never_read(self):
         """Spec Policy: nothing in a checkout, branch or proposed Change is read as policy (registry-only)."""

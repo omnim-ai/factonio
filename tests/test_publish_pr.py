@@ -1209,7 +1209,7 @@ class TestLocalVerifyTargetValidation(unittest.TestCase):
 
     def test_tool_passes_raw_inputs_and_schema(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, git_repo=True)
             write_spec("t-tool")
             tool = _tools()["factonio_spawn_verify"]
             params = tool["schema"]["parameters"]
@@ -1242,6 +1242,8 @@ class TestLocalVerifyCards(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo = _register(home, git_repo=True)
+            base = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "update-ref", "refs/remotes/origin/develop", base)
             write_spec("t-loc")
             bootstrap_verify_harness("acme/svc")
             res = spawn_verification_pair(
@@ -1264,10 +1266,10 @@ class TestLocalVerifyCards(unittest.TestCase):
 
             self.assertEqual(diff.skills, ["factonio:verify-code"])
             self.assertIn(f"```sh\ngit -C {repo} rev-parse refs/heads/feat/x\n```", diff.body)
-            self.assertIn(f"git -C {repo} fetch origin develop\ngit -C {repo} diff origin/develop...{SHA256}\n", diff.body)
-            self.assertIn(f"git -C {repo} diff refs/heads/develop...{SHA256}\n", diff.body)
-            self.assertIn("`origin/develop`", diff.body)
-            self.assertIn("`refs/heads/develop`", diff.body)
+            self.assertIn(f"against `origin/develop`, pinned to its commit when this round was created (do not `git fetch` "
+                          f"or use a newer base):\n```sh\ngit -C {repo} diff {base}...{SHA256}\n```", diff.body)
+            self.assertEqual(diff.body.count(f"git -C {repo} diff "), 1)
+            self.assertNotIn(f"git -C {repo} fetch", diff.body)
             self.assertIn("skip the forge diff, `factonio_change_gate`", diff.body)
             self.assertNotIn("gh pr diff feat", diff.body)
             self.assertNotIn(holdout, diff.body)
@@ -1314,6 +1316,7 @@ class TestLocalVerifyCards(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo = _register(home, git_repo=True)
+            base = _git(repo, "rev-parse", "main")
             write_spec("t-hl")
             bootstrap_verify_harness("acme/svc")
             with self.assertRaisesRegex(ValueError, "single vendor family"):
@@ -1340,7 +1343,7 @@ class TestLocalVerifyCards(unittest.TestCase):
                         self.assertIn(f"- Local branch target: `feat/x` (base=`main`, head=`{SHA}`)", task.body)
                         self.assertIn("## Verification Panel Lane", task.body)
                     self.assertNotIn(holdout, diff.body)
-                    self.assertIn(f"git -C {repo} diff origin/main...{SHA}", diff.body)
+                    self.assertIn(f"git -C {repo} diff {base}...{SHA}", diff.body)
                     self.assertIn(holdout, bb.body)
                     self.assertIn("## Repo Verification Harness", bb.body)
                     self.assertIn("--no-hardlinks", bb.body)
@@ -1382,10 +1385,12 @@ class TestLocalVerifyCards(unittest.TestCase):
             diff_body = _get_task(res["verify_code_task_id"]).body
             bb_body = _get_task(res["verify_behavior_task_id"]).body
             diff_cmds, bb_cmds = fences.findall(diff_body), fences.findall(bb_body)
-            self.assertEqual(len(diff_cmds), 3, diff_body)
+            self.assertEqual(len(diff_cmds), 2, diff_body)
             self.assertEqual(len(bb_cmds), 1, bb_body)
             q = shlex.quote
             self.assertEqual(diff_cmds[0], f"git -C {q(str(repo))} rev-parse {q('refs/heads/' + branch)}")
+            pinned = _git(repo, "rev-parse", f"refs/heads/{base}")
+            self.assertEqual(diff_cmds[1], f"git -C {q(str(repo))} diff {pinned}...{sha}")
 
             scratch = home / "scratch dir"
             scratch.mkdir()
@@ -1395,15 +1400,12 @@ class TestLocalVerifyCards(unittest.TestCase):
 
             proc = sh(diff_cmds[0])
             self.assertEqual((proc.returncode, proc.stdout.strip()), (0, sha), proc.stderr)
-            expected_remote = subprocess.run(
+            expected = subprocess.run(
                 ["git", "-C", str(repo), "diff", f"refs/heads/{base}...{sha}"], capture_output=True, text=True, check=True
             ).stdout
-            self.assertIn("b.txt", expected_remote)
+            self.assertIn("b.txt", expected)
             proc = sh(diff_cmds[1])
-            self.assertEqual((proc.returncode, proc.stdout), (0, expected_remote), proc.stderr)
-            self.assertEqual(_git(repo, "rev-parse", f"refs/remotes/origin/{base}"), _git(repo, "rev-parse", f"refs/heads/{base}"))
-            proc = sh(diff_cmds[2])
-            self.assertEqual((proc.returncode, proc.stdout), (0, expected_remote), proc.stderr)
+            self.assertEqual((proc.returncode, proc.stdout), (0, expected), proc.stderr)
             proc = sh(bb_cmds[0] + " && git rev-parse HEAD")
             self.assertEqual((proc.returncode, proc.stdout.strip()), (0, sha), proc.stderr)
             self.assertTrue((scratch / "app" / "b.txt").is_file())
@@ -1471,7 +1473,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair, workstream_status
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, git_repo=True)
             write_spec("t-lp")
             pr_panel = spawn_verification_pair("acme/svc", "t-lp", 9, rigor="high", panel_models=TWO_VENDORS)
             loc = spawn_verification_pair(
@@ -1576,7 +1578,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, git_repo=True)
             write_spec("t-sh2")
             loc = spawn_verification_pair(
                 "acme/svc", "t-sh2", branch="feat/x", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS,
