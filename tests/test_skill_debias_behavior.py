@@ -99,12 +99,12 @@ class TestHermesHomeGate(unittest.TestCase):
 
 class TestBehaviorSkillBudgetAndGlossary(unittest.TestCase):
     def test_skill_keeps_headroom(self):
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import CHARS_PER_TOKEN, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         res = measure_skill_bloat(PLUGIN_ROOT / SKILL)
         self.assertEqual(res["status"], "ok", res)
-        self.assertLessEqual(res["estimated_tokens"], 3000)
-        self.assertLessEqual(res["chars"], 12000)
+        self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
+        self.assertLessEqual(res["chars"], DEFAULT_SOFT_TOKENS * CHARS_PER_TOKEN)
 
     def test_glossary_prose_and_no_foreign_skill_view(self):
         self.assertTrue(RETIRED_PROSE.search(CODE_SPAN.sub("", "the per-repo Blackbox pass")))
