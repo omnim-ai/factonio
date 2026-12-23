@@ -639,6 +639,12 @@ def harness_setup(path: str | Path, timeout: Optional[int | float] = None) -> di
             "stdout": tail(res.get("stdout")), "stderr": tail(res.get("stderr"))}
 
 
+def _not_run(hook: dict[str, Any], stderr: str = "") -> dict[str, Any]:
+    """The failed command result of a ``hook`` whose command never started."""
+    return {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
+            "stderr": stderr}
+
+
 def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   caches: tuple[str, Optional[str], Optional[Mapping[str, str]], Optional[Collection[str]]],
                   session: Optional[EnvSession], opt_outs: Collection[str] = (),
@@ -658,8 +664,7 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
         try:
             cache_vars = stack.enter_context(hook_cache_vars(session, cache_env, cache_root, scratch_dir, root, slotted))
         except ValueError as exc:
-            return {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
-                    "stderr": f"hook did not run: {exc}"}
+            return _not_run(hook, f"hook did not run: {exc}")
         scratch = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
         env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref, quarantined_tests, changed_files_file, journeys), scratch), **cache_vars,
                                 **({} if HOST_LOCK_ENV in opt_outs else held_lock_env())}, opt_outs)
@@ -668,6 +673,24 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
         if invocations is not None:
             invocations.append(captured)
         return res
+
+
+def _finish_hook(hook: dict[str, Any], public: dict[str, Any], entry: dict[str, Any], attempts: list[dict[str, Any]],
+                 progress_cb: Optional[ProgressCallback]) -> dict[str, Any]:
+    """``entry``, the final result of ``hook``, once its ``hook_finished`` event and `record_hook_run` are out."""
+    emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": entry["ok"] is True,
+                                "duration_s": entry["duration_s"]})
+    record_hook_run(hook, attempts)
+    return entry
+
+
+def _refuse_resource_hook(hook: dict[str, Any], public: dict[str, Any],
+                          progress_cb: Optional[ProgressCallback]) -> dict[str, Any]:
+    """The failed result of a hook declaring ``resource``, which never starts: nothing here can reserve its slots."""
+    why = f"hook did not run: this Factonio version cannot reserve host resource {hook['resource']['name']}"
+    with unscheduled_hook() as host:
+        entry = {**_not_run(hook, why), **public, "duration_s": 0.0, "host": host}
+    return _finish_hook(hook, public, entry, [], progress_cb)
 
 
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
@@ -686,8 +709,11 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     A report declaring ``journeys`` gets `journey_env` (contracts and the checkout ``HEAD`` resolved once, read-only,
     before any attempt) and is judged on that ``HEAD`` and ``as_of`` (`reports.JourneyRun`). The whole scheduled hook (every
     attempt and its report gate) holds the `host_hook_lock` (exclusive for an ``exclusive`` hook, else shared); its
-    facts land in ``host``, its wait never counts toward ``duration_s``, and a hook that cannot take it never runs."""
+    facts land in ``host``, its wait never counts toward ``duration_s``, and a hook that cannot take it never runs.
+    A hook declaring ``resource`` never starts (`_refuse_resource_hook`)."""
     public = hook_public(hook, hook_timeout)
+    if "resource" in hook:
+        return _refuse_resource_hook(hook, public, progress_cb)
     emit_progress(progress_cb, {"event": "hook_started", **public})
     config = report_config(hook)
     quarantined = active_quarantined_tests(config, as_of) if config is not None and config.quarantined_tests else None
@@ -701,8 +727,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
         blocked = check_preexisting_report(root, config) if config is not None else None
         invocations: list[list[tuple[str, str]]] = []
         res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
-                            opt_outs, quarantined, changed_files_file, journeys, invocations) if blocked is None else {
-            "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
+                            opt_outs, quarantined, changed_files_file, journeys, invocations) if blocked is None else _not_run(hook)
         meta: dict[str, Any] = {}
         report: Optional[dict[str, Any]] = None
         if config is not None:
@@ -724,17 +749,14 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                 res, report, _ = attempt()
             duration = round(time.monotonic() - started, 3)
     except HostLockUnavailable as exc:
-        res, host, duration = {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False,
-                               "stdout": "", "stderr": f"{LOCK_UNAVAILABLE_PREFIX}{exc}"}, exc.host, 0.0
+        res, host, duration = _not_run(hook, f"{LOCK_UNAVAILABLE_PREFIX}{exc}"), exc.host, 0.0
     entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
              "timeout_s": hook_timeout, "duration_s": duration, "host": host}
     if report is not None:  # never let a passing report override a failing command
         entry.update(ok=res["ok"] is True and report["ok"] is True, report=report)
     if flake is not None:  # a flaky hook fails even when its last attempt passed
         entry.update(ok=entry["ok"] is True and not flake["flaky"], flake_runs=flake)
-    emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": entry["ok"] is True, "duration_s": duration})
-    record_hook_run(hook, attempts)
-    return entry
+    return _finish_hook(hook, public, entry, attempts, progress_cb)
 
 
 def _run_batches(hooks: Sequence[Mapping[str, Any]], batches: Optional[Sequence[Sequence[str]]], parallel: bool,
@@ -802,7 +824,7 @@ def run_harness_hooks(
 
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
     best effort; serialized under parallel runs) receives ``hooks_planned`` once, then ``hook_started`` /
-    ``hook_finished`` per hook; events carry only the public ``name`` / ``kind`` / ``optional`` / ``timeout_s``
+    ``hook_finished`` per hook (only ``hook_finished`` for a refused ``resource`` hook); events carry only the public ``name`` / ``kind`` / ``optional`` / ``timeout_s``
     (+ ``ok`` / ``duration_s``), never commands or output."""
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None

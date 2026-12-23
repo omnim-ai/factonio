@@ -1,48 +1,23 @@
-"""Host resource pools (pure core): owner policy, request validation, strict FIFO admission and slot allocation.
+"""Host resource pools (pure core): owner policy, strict FIFO admission and slot allocation.
 
 A pool is a named number of slots the host owner declares. A request takes several slots at once. Only the oldest
 waiting request of a pool may be admitted, and only when it fits whole, so a large request is never starved by
-smaller ones behind it. `runtime_parts/resource_slots.py` is the filesystem shell.
+smaller ones behind it. `schema_parts/resource_request.py` defines the
+request; `runtime_parts/resource_slots.py` is the filesystem shell.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.validators import no_duplicate_keys
+from .schema_parts.resource_request import (
+    MAX_SLOTS, RESOURCE_NAME_RE, ResourceError, ResourceRequest, valid_resource_name, valid_slot_count,
+)
 
-MAX_SLOTS = 4096
-RESOURCE_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 WAIT_CAPACITY, WAIT_FIFO, WAIT_READY = "capacity", "fifo", "ready"
-
-
-class ResourceError(Exception):
-    """A resource request, the host policy or the scheduling state is unusable: the work must not run."""
-
-
-def valid_resource_name(value: Any) -> bool:
-    return isinstance(value, str) and RESOURCE_NAME_RE.fullmatch(value) is not None
-
-
-def valid_slot_count(value: Any) -> bool:
-    return type(value) is int and 1 <= value <= MAX_SLOTS
-
-
-@dataclass(frozen=True)
-class ResourceRequest:
-    """``slots`` slots of the pool ``name``; `ResourceError` when either is malformed."""
-
-    name: str
-    slots: int
-
-    def __post_init__(self) -> None:
-        if not valid_resource_name(self.name):
-            raise ResourceError(f"resource name must match {RESOURCE_NAME_RE.pattern}")
-        if not valid_slot_count(self.slots):
-            raise ResourceError(f"resource slots must be an integer from 1 through {MAX_SLOTS}")
 
 
 @dataclass(frozen=True)

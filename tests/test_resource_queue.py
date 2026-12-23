@@ -20,6 +20,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from factonio.harness import resource_queue as rq
 from factonio.harness.resource_queue import ResourceError, ResourceRequest, Ticket, Waiter
 from factonio.harness.runtime_parts import resource_slots as rs
+from factonio.harness.schema_parts.resource_request import parse_request
 
 
 class TestQueueCore(unittest.TestCase):
@@ -34,6 +35,12 @@ class TestQueueCore(unittest.TestCase):
         for count in (0, -1, 4097, True, 1.0, "1", None, float("nan"), float("inf")):
             with self.subTest(slots=count), self.assertRaisesRegex(ResourceError, "from 1 through 4096"):
                 ResourceRequest("a", count)  # type: ignore[arg-type]
+
+    def test_policy_request_declaration_has_exactly_its_two_fields(self) -> None:
+        self.assertEqual(parse_request({"slots": 2, "name": "a"}), ResourceRequest("a", 2))
+        for bad in (None, ["name", "slots"], "a", {}, {"name": "a"}, {"name": "a", "slots": 1, "capacity": 2}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ResourceError, "exactly `name` and `slots`"):
+                parse_request(bad)
 
     def test_policy_document_is_strict(self) -> None:
         self.assertEqual(rq.parse_policy(b'{"browser":2,"fixed_port":1,"big":4096}'),

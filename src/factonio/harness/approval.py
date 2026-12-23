@@ -166,6 +166,19 @@ def hook_batch_plan(manifest: Any, hooks: Iterable[Any]) -> dict[str, Any]:
             "hook_batch_members": [hook_batch_member(h) for h in hooks if isinstance(h, dict)]}
 
 
+def hook_resource_entry(hook: dict[str, Any]) -> dict[str, Any]:
+    """The approval identity ``{"hook": name, "command": command, "resource": request}`` of a hook declaring
+    ``resource``: its (stripped) command and the raw request, never this host's capacity."""
+    return {"hook": str(hook.get("name") or "").strip(), "command": _stripped(hook.get("command")),
+            "resource": hook["resource"]}
+
+
+def hook_resources(hooks: Any) -> list[dict[str, Any]]:
+    """`hook_resource_entry` of every dict hook declaring ``resource`` (manifest order)."""
+    items = hooks if isinstance(hooks, list) else []
+    return [hook_resource_entry(h) for h in items if isinstance(h, dict) and "resource" in h]
+
+
 def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text: Optional[str] = None
                              ) -> dict[str, Any]:
     """The 6 auto-executed command sources of a harness: ``setup_command``, Doctor (``phases.doctor``), every hook
@@ -175,7 +188,8 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     canonical form, so raw is normalized) plus its `dep_cache_identity` (only when declared and not ``null``, so a
     ``dep_cache``-free digest is unchanged), so editing any of them invalidates the approval; when any hook declares a
     ``report``, ``hook_reports`` adds each one's `hook_report_entry` (absent otherwise, so a report-free digest is
-    unchanged), and likewise ``hook_flake_runs`` each `hook_flake_runs_entry`; a declared ``gap_waivers`` adds its
+    unchanged), and likewise ``hook_flake_runs`` each `hook_flake_runs_entry` and
+    ``hook_resources`` each `hook_resource_entry`; a declared ``gap_waivers`` adds its
     raw value (absent otherwise), so adding, editing or removing a waiver needs re-approval, and a declared
     ``hook_batches`` adds its `hook_batch_plan` (never an executable command). Hooks and Doctor follow the same
     per-field harness.json /
@@ -189,6 +203,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     probes = data.get("sensitivity_probes")
     v3 = {key: data.get(key) for key in V3_COMMAND_SOURCES} if declares_v3_execution(raw) else {}
     reports, flake_runs = hook_report_entries(hooks), hook_flake_runs(hooks)
+    resources = hook_resources(hooks)
     dep_cache = dep_cache_identity(data) if declares_v3_execution(raw) else None
     return {
         "setup_command": data.get("setup_command"),
@@ -203,6 +218,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
         **({"dep_cache": dep_cache} if dep_cache is not None else {}),
         **({"hook_reports": reports} if reports else {}),
         **({"hook_flake_runs": flake_runs} if flake_runs else {}),
+        **({"hook_resources": resources} if resources else {}),
         **({"gap_waivers": data["gap_waivers"]} if "gap_waivers" in data else {}),
         **hook_batch_plan(data, hooks),
     }
@@ -251,6 +267,7 @@ def flatten_commands(commands: Any) -> list[Any]:
                                     dep_cache=commands.get("dep_cache")))
     flat.extend(commands.get("hook_reports") or [])
     flat.extend(commands.get("hook_flake_runs") or [])
+    flat.extend(commands.get("hook_resources") or [])
     return flat
 
 
@@ -307,14 +324,20 @@ def batch_plan_mismatch(commands: Any, hooks: Optional[Iterable[Any]], batch_pla
     return f"hook(s) {', '.join(map(repr, foreign))} differ from the approved hook_batches plan" if foreign else None
 
 
+def omitted_resource_hooks(commands: Any, hooks: Optional[Iterable[Any]]) -> list[str]:
+    """`_omitted_gate_hooks` for ``resource``: running such a copy would bypass the approved host resource limit."""
+    return _omitted_gate_hooks(commands, hooks, "hook_resources", "resource")
+
+
 def evaluate_approval_match(live_digest: str, record: Any, *, required_commands: Optional[Iterable[Any]] = None,
                             hooks: Optional[Iterable[Any]] = None, cache_env: Optional[tuple[Any]] = None,
                             batch_plan: Optional[dict[str, Any]] = None) -> tuple[bool, Optional[str]]:
     """``(approved, reason)``: ``record`` must carry a well-formed digest equal to ``live_digest``, the raw
     ``cache_env`` (when given as ``(value,)``; ``None`` = absent) must equal the approved one exactly, every one of
     ``required_commands`` (when given) must belong to the approved command set, no hook of ``hooks`` may drop
-    the ``report`` / ``flake_runs`` its approved form declares (`omitted_report_hooks` / `omitted_flake_hooks`), and
-    ``hooks`` / ``batch_plan`` must match the approved batch plan (`batch_plan_mismatch`)."""
+    the ``report`` / ``flake_runs`` / ``resource`` its approved form declares (`omitted_report_hooks` /
+    `omitted_flake_hooks` / `omitted_resource_hooks`), and ``hooks`` / ``batch_plan`` must match the approved batch
+    plan (`batch_plan_mismatch`)."""
     digest = record.get("digest") if isinstance(record, dict) else None
     if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
         return False, "no owner approval is recorded"
@@ -328,12 +351,11 @@ def evaluate_approval_match(live_digest: str, record: Any, *, required_commands:
         missing = [c for c in required_commands if command_key(c) not in approved]
         if missing:
             return False, f"{len(missing)} command(s) to run are not in the approved command set"
-    omitted = omitted_report_hooks(record.get("commands"), hooks)
-    if omitted:
-        return False, f"hook(s) {', '.join(map(repr, omitted))} omit the `report` their approved form declares"
-    omitted = omitted_flake_hooks(record.get("commands"), hooks)
-    if omitted:
-        return False, f"hook(s) {', '.join(map(repr, omitted))} omit the `flake_runs` their approved form declares"
+    for key, omitted_hooks in (("report", omitted_report_hooks), ("flake_runs", omitted_flake_hooks),
+                               ("resource", omitted_resource_hooks)):
+        omitted = omitted_hooks(record.get("commands"), hooks)
+        if omitted:
+            return False, f"hook(s) {', '.join(map(repr, omitted))} omit the `{key}` their approved form declares"
     mismatch = batch_plan_mismatch(record.get("commands"), hooks, batch_plan)
     return mismatch is None, mismatch
 
@@ -344,13 +366,13 @@ def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
                       setup_steps: Any = None, cache_env: Any = None, runtime: Any = None,
                       dep_cache: Any = None) -> Optional[list[Any]]:
     """Every command an entrypoint is about to run (hook dicts contribute their ``command`` and, when they declare
-    one, their `hook_report_entry` / `hook_flake_runs_entry`; v3 ``setup_steps`` / ``cache_env`` / ``runtime`` /
+    one, their `hook_report_entry` / `hook_flake_runs_entry` / `hook_resource_entry`; v3 ``setup_steps`` / ``cache_env`` / ``runtime`` /
     ``dep_cache`` their `v3_required_entries`), or None when the caller named none (a digest-only check)."""
     v3 = v3_required_entries(setup_steps, cache_env, runtime, dep_cache=dep_cache)
     hook_list = list(hooks) if hooks is not None else None
     # Hooks always run through `validate_command` (stripped), exactly like their approved form.
     groups = (doctor_commands, [*(_stripped(h.get("command")) for h in hook_list if isinstance(h, dict)),
-                                *hook_report_entries(hook_list), *hook_flake_runs(hook_list)]
+                                *hook_report_entries(hook_list), *hook_flake_runs(hook_list), *hook_resources(hook_list)]
               if hook_list is not None else None,
               read_only_probe_commands, [setup_command] if setup_command is not None else None, extra_commands,
               v3 or None)
