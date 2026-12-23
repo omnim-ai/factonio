@@ -9,12 +9,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+from unittest.mock import patch
 
 from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import harness_cli
 
-from factonio.harness.resource_queue import ResourceRequest
+from factonio.harness.resource_queue import ResourceRequest, Ticket
+from factonio.harness.runtime_parts import resource_slots
 from factonio.harness.runtime_parts.resource_slots import ResourceLease, enqueue
 
 CLI = (sys.executable, "-m", "hermes_cli.main", "factonio", "resources", "--json")
@@ -77,6 +79,44 @@ class TestResourceStatus(unittest.TestCase):
         self.assertIn("  1. 1 slot: ready (eligible to start)\n", harness_cli()("resources")[1])
         self.assertEqual(small.poll(), (2,))
         self.assertEqual(self.rows(), [{"name": "browser", "capacity": 4, "in_use": 3, "waiting": []}, port])
+
+    def rows_during(self, leases: list[ResourceLease], releases: dict[tuple[int, int], tuple[int, int]]) -> Any:
+        """The browser row read while the nth probe of ticket ``seq`` is followed by two releases, in order."""
+        probe, probes = resource_slots._probe, dict.fromkeys(range(1, len(leases) + 1), 0)
+
+        def interleaved(queue: int, name: str, seq: int, reap: bool) -> Optional[Ticket]:
+            ticket = probe(queue, name, seq, reap)
+            probes[seq] += 1
+            for released in releases.get((seq, probes[seq]), ()):
+                leases[released - 1].close()
+            return ticket
+
+        with patch.object(resource_slots, "_probe", interleaved):
+            return self.rows()[0]
+
+    def test_jobs_finishing_during_the_read_never_show_an_occupancy_that_never_existed(self) -> None:
+        for slots, releases, occupancies in (
+            ((1, 2), {(1, 1): (1, 2)}, (3, 2, 0)),
+            ((1, 2, 4, 8), {(1, 1): (1, 2), (3, 2): (3, 4)}, (15, 14, 12, 8, 0)),  # the repeated read changes too
+        ):
+            with self.subTest(slots=slots):
+                self.policy(json.dumps({"browser": sum(slots) + 1}))
+                leases = [self.enqueue(n) for n in slots]
+                self.assertTrue(all(lease.poll() for lease in leases))
+                self.assertEqual(self.rows()[0]["in_use"], occupancies[0])
+                row = self.rows_during(leases, releases)
+                self.assertIn(row["in_use"], occupancies)
+                self.assertEqual(row["waiting"], [])
+                self.assertEqual(self.rows()[0]["in_use"], 0)
+
+    def test_waiting_requests_and_holders_come_from_the_same_moment(self) -> None:
+        self.policy('{"browser":4}')
+        leases = [self.enqueue(n) for n in (4, 3, 1)]
+        self.assertEqual([lease.poll() for lease in leases], [(0, 1, 2, 3), (), ()])
+        row = self.rows_during(leases, {(1, 1): (1, 2)})  # the holder finishes, then the first waiter withdraws
+        self.assertIn((row["in_use"], row["waiting"]), (
+            (4, _waiting((3, "capacity"), (1, "fifo"))), (0, _waiting((3, "ready"), (1, "fifo"))),
+            (0, _waiting((1, "ready")))))
 
     def test_waiting_list_is_never_clipped(self) -> None:
         self.policy('{"browser":1}')
