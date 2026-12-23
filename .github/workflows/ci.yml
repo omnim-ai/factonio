@@ -466,7 +466,7 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         continue-on-error: true
         working-directory: factonio
-        run: python3 tools/test_time.py "$RUNNER_TEMP/factonio-coverage" "$RUNNER_TEMP"/main-runs/*/ >> "$GITHUB_STEP_SUMMARY"
+        run: python3 tools/test_time.py "$RUNNER_TEMP/factonio-coverage" "$RUNNER_TEMP"/main-runs/*/ | tee -a "$GITHUB_STEP_SUMMARY"
 
   result:
     name: CI passed

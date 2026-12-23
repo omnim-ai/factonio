@@ -725,6 +725,18 @@ class TestTimings(unittest.TestCase):
         self.assertEqual(json.loads(res.cases), {"ran": ["test_m.Main.test_outer"], "skipped": []})
         self.assertNotIn("lost check", self._report(json.loads(res.cases), [{"ran": ["test_m.Main.test_outer"]}] * 5))
 
+    def test_a_test_may_define_members_the_recorder_could_mistake_for_its_own(self):
+        body = ("import helper_m, unittest\nclass T(unittest.TestCase):\n    def setUp(self): self.id = 5\n"
+                "    def test_case(self): pass\n    def test_skip(self): self.skipTest('x')\n"
+                "    def test_sub(self):\n        with self.subTest(i=1): self.skipTest('x')\n")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"PYTHONSAFEPATH": "1"}):
+            (Path(tmp) / "src").mkdir()
+            _write_module(Path(tmp), "test_m", body)
+            _write_module(Path(tmp) / "src", "helper_m", "")
+            res = rt.run_module(sys.executable, Path(tmp), "test_m", rt._build_env(Path(tmp)), recorder=Path(tmp) / "r.py")
+        self.assertEqual((res.returncode, json.loads(res.cases)), (0, {
+            "ran": ["test_m.T.test_case", "test_m.T.test_sub"], "skipped": ["test_m.T.test_skip", "test_m.T.test_sub"]}), res.output)
+
     def _report(self, pr: dict, mains: list[dict], damage=None) -> str:
         with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
                 mock.patch("sys.stderr", new_callable=io.StringIO):

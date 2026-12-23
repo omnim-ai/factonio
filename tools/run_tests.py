@@ -160,14 +160,14 @@ import contextlib, json, os, sys, unittest
 started, whole, skipped = set(), set(), set()
 class Recorder(unittest.TextTestResult):
     def startTest(self, test):
-        started.add(test.id())
+        started.add(unittest.TestCase.id(test))  # a test may define its own ``id`` or ``test_case``
         super().startTest(test)
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
-        case = getattr(test, "test_case", test)
-        if case.id() in started:
-            skipped.add(case.id())
-            whole.update([case.id()] if case is test else [])
+        case = test.test_case if isinstance(test, unittest.case._SubTest) else test
+        if isinstance(case, unittest.TestCase):  # not a class or module level skip
+            skipped.add(unittest.TestCase.id(case))
+            whole.update([unittest.TestCase.id(case)] if case is test else [])
     def stopTestRun(self):
         super().stopTestRun()
         with contextlib.suppress(OSError), open(__file__[:-2] + "json", "w", encoding="utf-8") as fh:
@@ -175,7 +175,9 @@ class Recorder(unittest.TextTestResult):
 class Runner(unittest.TextTestRunner):
     resultclass = Recorder
 if __name__ == "__main__":  # a multiprocessing spawn child re-imports this script
-    sys.path[0] = os.getcwd()
+    if not sys.flags.safe_path:  # then sys.path[0] is this script's directory
+        del sys.path[0]
+    sys.path.insert(0, os.getcwd())
     sys.argv[0] = "python -m unittest"
     unittest.main(module=None, testRunner=Runner)
 """

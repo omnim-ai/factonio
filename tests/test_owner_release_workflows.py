@@ -569,8 +569,9 @@ class TestCiShellSteps(unittest.TestCase):
                    "RUNNER_TEMP": str(self.tmp), "GITHUB_STEP_SUMMARY": str(summary)}
             self.assertEqual(_bash(fetch["run"], env, self.tmp).returncode, 0, fail)
             self.assertEqual(len(log.read_text().splitlines()), calls, fail)
-            self.assertEqual(_bash(f"cd '{PLUGIN_ROOT}'\n{show['run']}", env, self.tmp).returncode, 0, fail)
-            self.assertTrue(summary.read_text().endswith("timing unavailable\n"))
+            shown = _bash(f"cd '{PLUGIN_ROOT}'\n{show['run']}", env, self.tmp)
+            self.assertEqual((shown.returncode, shown.stdout[-19:]), (0, "timing unavailable\n"), fail)
+            self.assertTrue(summary.read_text().endswith(shown.stdout))
         _, listed, first, _ = log.read_text().splitlines()
         self.assertTrue(listed.startswith("run list -R o/r -w ci.yml -b main -e push -s success -L 5 --json databaseId"))
         self.assertEqual(first, f"run download 11 -R o/r -p coverage-shard-* -D {self.tmp}/main-runs/11")
