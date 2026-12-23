@@ -23,9 +23,10 @@ from ..verification.panel import (
     parse_workstream_mode,
 )
 from ..verification.findings_ledger import (
-    build_findings_ledger, has_build_card, open_non_code_only, render_findings_ledger, unfinished_verify_cards,
+    build_findings_ledger, has_build_card, open_non_code_only, render_findings_ledger, review_reports,
+    unfinished_verify_cards, unit_builds,
 )
-from ..verification.retry_assessment import PROMISE_APPROVAL_DECISION, AmendmentStamps, promise_approved
+from ..verification.retry_assessment import PROMISE_APPROVAL_DECISION, AmendmentStamps, promise_approved, repeated_blockers
 from .common import facade
 
 
@@ -228,6 +229,17 @@ def guard_non_code_only(workstream: str, board: Optional[str], unit: Optional[st
             "finding is open; they go to a scenario fix or a verification fix, never a Build Retry. No Build Card "
             "was created."
         )
+
+
+def confirmed_repeats(workstream: str, board: Optional[str], repository: str, unit: Optional[str],
+                      tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> list[str]:
+    """The Unit's `repeated_blockers`, read-only; ``[]`` while a Verify Card is unfinished (its own guard refuses)."""
+    if unfinished_verify_cards(tasks, unit):
+        return []
+    linked = linked_cards(board, tasks)
+    ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)
+    return repeated_blockers(ledger, review_reports(linked, runs, unit=unit), unit_builds(tasks, unit), linked, runs,
+                             repo=repository)
 
 
 def promise_approval_recorded(card_id: str, workstream: str, unit: Optional[str],
