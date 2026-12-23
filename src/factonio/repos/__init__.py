@@ -99,6 +99,7 @@ if TYPE_CHECKING:
         owner_only_fields_error,
     )
     from .repo_github import inspect_github_repo
+    from .rebase_only import rebase_change
     from .restack import inspect_pr_patch_id, restack_pr, restack_stack
     from .worktrees import audit_worktrees, prune_safe_worktrees, strip_regenerable_worktrees
 
@@ -148,6 +149,7 @@ else:
         "owner_only_fields_error _CLEARABLE_REPO_FIELDS=CLEARABLE_REPO_FIELDS "
         "_validate_publish_policy=validate_publish_policy",
         ".repo_github": "inspect_github_repo",
+        ".rebase_only": "rebase_change",
         ".restack": "inspect_pr_patch_id restack_pr restack_stack",
         ".worktrees": "audit_worktrees prune_safe_worktrees strip_regenerable_worktrees "
         "_dirty_inventory=dirty_inventory _guarded_cleanup=guarded_cleanup _branch_housekeeping=housekeep_branch "
@@ -193,6 +195,7 @@ __all__ = [
     "parse_status_z",
     "prune_safe_worktrees",
     "publish_pr",
+    "rebase_change",
     "refresh_change_gate",
     "remove_repo",
     "restack_pr",

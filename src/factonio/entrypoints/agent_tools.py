@@ -753,8 +753,12 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
 
 
 def _tool_restack(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    from ..repos import restack_pr, restack_stack
+    from ..repos import rebase_change, restack_pr, restack_stack
 
+    if "rebase_only" in args:
+        if in_worker_context():
+            raise PermissionError("rebase_only is an orchestrator action and refused in Kanban worker runs")
+        return rebase_change(args, actor=runtime_actor(kwargs.get("plugin_ctx")))
     trail = _trail_context(args)
     common = {
         "new_base": args.get("new_base") or None,

@@ -36,6 +36,7 @@ FORGE_DECISIONS: Mapping[str, frozenset[str]] = {
     "publish_change": frozenset({"published"}),
     "land_change": frozenset({"merged", "queued"}),
     "restack_change": frozenset({"continuous", "reverify_required"}),
+    "rebase_change": frozenset({"continuous", "reverify_required"}),
 }
 TERMINAL_STATUSES = frozenset({"done", "archived"})
 # The result the owner's resume completes a pause's hold Card with: only such a hold marks that resume finished.
@@ -283,6 +284,16 @@ def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]]) -> 
     return _target(build) is not None and any(_same_change(row, build) for row in landed)
 
 
+def published_build(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """``build`` with its Change as target when it recorded only a local branch and a base-only update of the Change
+    published from that branch (``build_card_id``, ``head_branch``) was recorded for it: that head is on the Change."""
+    if build.get("pr_number") is not None or not build.get("branch"):
+        return build
+    row = next((r for r in restacks if r.get("build_card_id") == build.get("card_id") and _repo(r) == _repo(build)
+                and r.get("head_branch") == build["branch"]), None)
+    return build if row is None else {**build, "branch": None, "base_branch": None, "pr_number": row.get("pr_number")}
+
+
 def recorded_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> Optional[str]:
     """The head the Build recorded: the ``new_head_sha`` of the newest restack of its Change recorded after it finished
     (``restacks``: ``repo``, ``pr_number``, ``head_sha``, ``ts``), else the full ``head_sha`` of its handoff."""
@@ -520,7 +531,7 @@ __all__ = [
     "forge_operations", "forge_write_intent", "hold_pause", "incomplete_result", "is_hold", "open_hold_pauses", "open_holds",
     "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
-    "pause_state", "pending_step", "counted", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
+    "pause_state", "pending_step", "counted", "published_build", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key",
 ]
 

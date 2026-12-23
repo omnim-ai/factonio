@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
-from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import (
-    current_board, open_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path,
-)
+from ..metrics import card_scope, define_planned_units, merged_prs_from_trail, workstream_modes_from_trail
+from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
@@ -164,16 +161,11 @@ def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
 
 
 def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to."""
+    """`card_scope.linked_cards` on ``board``; ``ValueError`` when it cannot be read."""
     try:
-        conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
-        if conn is None:
-            raise sqlite3.OperationalError("the database is missing")
-        with closing(conn):
-            parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True)
+        return card_scope.linked_cards(resolve_kanban_db_path(board), tasks)
     except sqlite3.Error as exc:
         raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
-    return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
 
 
 def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
