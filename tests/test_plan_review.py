@@ -518,7 +518,8 @@ class TestPlanCore(unittest.TestCase):
                     found = core.due_design("v", designs, choices, **known)
                     result = found and found.card_id
                 except core.PlanRefused as exc:
-                    self.assertIn(expected or "nothing refuses this", str(exc))
+                    self.assertNotIn(expected, (None, "t_1"), f"nothing refuses this: {exc}")
+                    self.assertIn(str(expected), str(exc))
                     continue
                 self.assertEqual(result, expected)
         self.assertEqual([core.ui_signal(m) for m in ({}, {"has_ui": None}, {"has_ui": False}, {"has_ui": True},
