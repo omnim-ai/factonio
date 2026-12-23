@@ -1374,7 +1374,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "stateful_core_audit", "harness_gap_report", "feature_flags",
               "o11y_starters", "python_architecture_rules", "journey_contracts", "journey_loosening",
               "harness_init_declared_starters", "host_contention", "mv_failure_evidence", "checked_directory",
-              "resource_queue"),
+              "resource_queue", "job_lifetime"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",

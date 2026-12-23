@@ -126,6 +126,13 @@ def capture_full_streams() -> Iterator[list[tuple[str, str]]]:
         _FULL_STREAMS.reset(token)
 
 
+def publish_full_streams(stdout: str, stderr: str) -> None:
+    """Hand one command's complete streams to the open `capture_full_streams`, if any."""
+    sink = _FULL_STREAMS.get()
+    if sink is not None:
+        sink.append((stdout, stderr))
+
+
 def _communicate(proc: subprocess.Popen[Any], timeout: Union[int, float], mod: Any) -> tuple[bytes, bytes, bool]:
     """``(stdout, stderr, timed_out)``; a timeout kills the process group and appends a note to ``stderr``."""
     try:
@@ -182,9 +189,7 @@ def run_process_captured(
             code = None if timed_out else proc.returncode
         finally:
             _release(proc)
-    sink = _FULL_STREAMS.get()
-    if sink is not None:
-        sink.append((_decode(out), _decode(err)))
+    publish_full_streams(_decode(out), _decode(err))
     return {
         "command": command,
         "exit_code": code,
