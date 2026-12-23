@@ -2,8 +2,8 @@
 
 The watermark is the newest non-heartbeat `kanban.db` ``task_events`` id (``k``), the newest `trail.db` ``decisions``
 rowid (``t``), ``os.stat`` fingerprints (``f``) of `pr-gates/`, `repos.json`, `harness_approvals.json` and the root
-`config.yaml`, and the lineage (``l``) of both databases. Every store is opened ``mode=ro``; nothing is created,
-migrated, locked for writing or spawned.
+`config.yaml`, and the lineage (``l``) of both databases. Every store is opened read-only (``mode=ro``, or
+``query_only`` in `_pinned`); nothing is created, migrated, locked for writing or spawned.
 
 Lineage: per database, ``<store>i`` digests the file's ``(st_dev, st_ino)`` and ``<store>a`` anchors the row at the
 watermark's own maximum (the ``k`` event / ``t`` decision). Both are stable across appends, WAL writes and checkpoints;
@@ -20,7 +20,8 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Hashable, Iterable, Mapping
+import stat
+from collections.abc import Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -37,7 +38,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import no_duplicate_keys
 from ..harness.approval import APPROVALS_FILE
-from ..trail.store import enrich as enrich, query_trail_ro, trail_db_exists as trail_db_exists
+from ..trail.store import busy_timeout_ms, enrich as enrich, query_trail_ro, trail_db_exists as trail_db_exists
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 512
@@ -150,6 +151,56 @@ def open_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextMan
         return None
 
     return guarded_ro(trail.trail_db_path(), opener)
+
+
+def _open_wal(path: Path, table: str, timeout: float) -> Optional[sqlite3.Connection]:
+    """A ``query_only`` connection to the WAL store at ``path``, or ``None`` when it is not a readable WAL store holding
+    ``table`` that this process may write. ``mode=rw`` only so that SQLite removes the ``-wal`` / ``-shm`` it created
+    when the last connection closes (a ``mode=ro`` one leaves them behind). A rollback journal is left to the store's
+    writer: opening the store here could roll it back."""
+    try:
+        real = path.resolve()
+        if not stat.S_ISREG(os.stat(real).st_mode) or os.path.lexists(f"{real}-journal") \
+                or not os.access(real, os.R_OK | os.W_OK) or not os.access(real.parent, os.W_OK | os.X_OK):
+            return None
+        conn = sqlite3.connect(f"{real.as_uri()}?mode=rw", uri=True, timeout=timeout)
+    except (OSError, sqlite3.Error):
+        return None
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        conn.row_factory = sqlite3.Row
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal" and has_table(conn, table):
+            return conn
+    except sqlite3.Error:
+        pass
+    conn.close()
+    return None
+
+
+@contextlib.contextmanager
+def _pinned(path: Path, table: str, timeout: float,
+            fallback: contextlib.AbstractContextManager[Optional[sqlite3.Connection]]
+            ) -> Iterator[Optional[sqlite3.Connection]]:
+    """One store for a read too long to redo: inside its read snapshot, commits and checkpoints neither change what it
+    sees nor wait for it (an ``immutable=1`` read holds no snapshot, so a checkpoint discards it). ``fallback`` (a
+    `guarded_ro` read, with its errors) serves any store `_open_wal` declines. A store replaced at ``path`` meanwhile
+    is no commit: `StoreChangedError` discards everything read."""
+    before = _file_identity(path)
+    conn = _open_wal(path, table, timeout)
+    with fallback if conn is None else contextlib.closing(conn) as opened:
+        yield opened
+    if opened is not None and _file_identity(path) != before:
+        raise StoreChangedError(f"{path.name} was replaced during a read")
+
+
+def pin_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+    """`open_kanban` for one long read that worker commits must not discard (`_pinned`)."""
+    return _pinned(resolve_kanban_db_path(), "tasks", 3.0, open_kanban())
+
+
+def pin_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+    """`open_trail` for one long read that Decision Trail appends must not discard (`_pinned`)."""
+    return _pinned(trail.trail_db_path(), "decisions", busy_timeout_ms() / 1000, open_trail(unreadable_absent))
 
 
 def host_roots(registry: Mapping[str, Any]) -> tuple[str, ...]:
