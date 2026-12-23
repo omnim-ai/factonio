@@ -694,22 +694,22 @@ def _round_passed(checks: list[Mapping[str, Any]], runs: Mapping[Any, Any], cuto
     """Did the Verify Cards that followed a Build Card pass it, so the next Build Card (created at ``cutoff``) is free?
 
     Any recorded rejection (a required specialist's too) says no, whatever passed later. Otherwise the newest
-    uncancelled Card of every lane (phase, plus vendor in a panel) must be completed with an explicit pass, and there
-    must be one. A run that ended after ``cutoff`` never counts as a pass: it cannot refund the charge.
+    uncancelled Card of every lane (phase, plus vendor in a panel) must have recorded an explicit pass, and there must
+    be one. Runs decide, never whether the Card is open: reopening it changes no charge. A run that ended after
+    ``cutoff`` never counts as a pass: it cannot refund the charge.
     """
     lanes: dict[tuple[str, Optional[str]], bool] = {}
     for card in checks:
-        phase, status = classify_phase_from_card(card), _card_status(card)
+        phase = classify_phase_from_card(card)
         if phase == SPECIALIST_PHASE and (_parse_specialist_stamp(card.get("body")) or {}).get("role") != "required":
             continue
         _, _, listed = newest_verdict_run(runs.get(card["id"]))
         if any(verdict_bucket(explicit_verify_verdict([run])) == "reject" for run in listed):
             return False
-        if phase in VERIFY_PHASES and status != "cancelled":
+        if phase in VERIFY_PHASES and _card_status(card) != "cancelled":
             panel = parse_panel_tag(card.get("body"))
             verdict, _, _ = newest_verdict_run([run for run in listed if not _ended_after(run, cutoff)])
-            lanes[phase, panel["vendor"] if panel else None] = (
-                verdict_bucket(verdict) == "pass" and status in ("done", "archived"))
+            lanes[phase, panel["vendor"] if panel else None] = verdict_bucket(verdict) == "pass"
     return bool(lanes) and all(lanes.values())
 
 

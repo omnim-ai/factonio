@@ -95,6 +95,8 @@ class TestRoundCharge(unittest.TestCase):
         self.assertEqual(self._after((code, [{"metadata": {"verdict": "pass"}}, None, CRASH])), 0)
         self.assertEqual(self._after((code, _said("inconclusive")), (_card("c2", "verify-code"), _said("pass"))), 0)
         self.assertEqual(self._after((_card("x", "verify-code", status="cancelled"), []), (code, _said("pass"))), 0)
+        # A Card that runs again keeps its last completed Verdict.
+        self.assertEqual(self._after((_card("c", "verify-code", status="running"), [*_said("pass"), {"outcome": None}])), 0)
 
     def test_round_charge_no_visible_pass_charges_the_next_build(self):
         code, behavior = _card("c", "verify-code"), _card("v", "verify-behavior")
@@ -103,7 +105,7 @@ class TestRoundCharge(unittest.TestCase):
         self.assertEqual(self._after((code, _said("pass")), (behavior, _said("inconclusive"))), 1)
         self.assertEqual(self._after((code, [{"outcome": "completed"}])), 1)  # done without a Verdict
         self.assertEqual(self._after((code, "oops")), 1)
-        self.assertEqual(self._after((_card("c", "verify-code", status="running"), _said("pass"))), 1)
+        self.assertEqual(self._after((_card("c", "verify-code", status="running"), [{"outcome": None}])), 1)
         self.assertEqual(self._after((_card("c", "verify-code", status="cancelled"), _said("pass"))), 1)
         self.assertEqual(self._after((_card("d", "define"), _said("pass"))), 1)
 
@@ -128,6 +130,54 @@ class TestRoundCharge(unittest.TestCase):
         for ended in (3, 4):
             passed = [{**_said("inconclusive")[0], "ended_at": 3}, {**_said("pass")[0], "ended_at": ended}]
             self.assertEqual(_retries([build, check, queued], {"c": passed}), 0)
+
+    def test_round_charge_survives_a_reopened_verify_card_on_a_real_board(self):
+        import importlib.util
+        from pathlib import Path
+
+        import hermes_cli
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from tests.test_watchdog_metrics_api import _api, _seed_unit_cards
+
+        source = Path(hermes_cli.__file__).parents[1] / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
+        spec = importlib.util.spec_from_file_location("round_charge_kanban_api", source)
+        assert spec is not None and spec.loader is not None
+        kanban = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = kanban  # its request models resolve by module name
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(kanban)
+        app = FastAPI()
+        app.include_router(kanban.router)
+
+        for verdict, charge in (("pass", 0), ("reject", 1)):
+            with self.subTest(verdict=verdict), isolated_hermes_home(stores=True) as home:
+                db, now = home / "kanban.db", 1_700_000_000
+                _seed_unit_cards(db, [
+                    {"id": "t_b1", "unit": "u", "runs": [{}]},
+                    {"id": "t_c1", "unit": "u", "skills": json.dumps(["factonio:verify-code"]),
+                     "runs": [{"verdict": verdict}]},
+                    {"id": "t_b2", "unit": "u", "status": "ready", "created": now},
+                ], now)
+
+                def charges() -> tuple[int, int]:
+                    body = _api().get("/api/plugins/factonio/cards?workstream=ws-u").json()
+                    return (next(c["retries"] for c in body["cards"] if c["id"] == "t_b2"),
+                            body["workstreams"]["ws-u"]["units"]["u"]["retries"])
+
+                self.assertEqual(charges(), (charge, charge), "queued")
+                reopened = TestClient(app).patch("/tasks/t_c1", json={"status": "ready"})
+                self.assertEqual((reopened.status_code, reopened.json()["task"]["status"]), (200, "ready"))
+                self.assertEqual(charges(), (charge, charge), "reopened")
+                with connect_closing(db_path=db) as conn:
+                    self.assertIsNotNone(kb.claim_task(conn, "t_c1"))
+                self.assertEqual(charges(), (charge, charge), "running again")
+                with connect_closing(db_path=db) as conn:
+                    self.assertTrue(kb.complete_task(conn, "t_c1", summary="ok", metadata={"verdict": "pass"}))
+                self.assertEqual(charges(), (charge, charge), "passed again")
 
     def test_round_charge_cards_api_agrees_with_the_unit(self):
         from tests.test_watchdog_metrics_api import _api, _seed_unit_cards
