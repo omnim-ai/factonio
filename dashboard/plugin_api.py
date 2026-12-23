@@ -929,8 +929,7 @@ def _refuse_rejection_caller(request: Request) -> None:
     201: {"model": _schemas.RejectionDecisionResponse}, **{code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}},
     dependencies=[Depends(_refuse_rejection_caller)])  # 403 before the body or the item is read
 def v2_inbox_rejection(item_id: str, request: Request, response: Response, payload: Any = Depends(_v2_json_body)):
-    """The owner's Dashboard-only dismissal of one rejected round, or its undo: the served ``rejection_choice`` pins,
-    ``confirmed: true`` and an ``idempotency_key``. ``201``, ``200`` replay; ``403`` first; refusals write nothing."""
+    """The owner's Dashboard-only dismissal of one rejected round, or its undo (`rejection_choice`): ``201``, ``200`` replay."""
     _v2_query(request, ())
     with _as_v2_error():
         response.status_code, body = _rejection_choice.choose(
