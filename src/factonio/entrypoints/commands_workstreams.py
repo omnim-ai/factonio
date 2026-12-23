@@ -287,7 +287,8 @@ def _print_verify(res: dict[str, Any]) -> None:
     if res.get("blocked_by"):
         print("Blocked: no Verify Cards were spawned.")
     elif res.get("spawned_cards"):
-        print("Spawned: " + ", ".join(res["spawned_cards"]))
+        label = "Reused the active round (no new Cards)" if res.get("round_reused") else "Spawned"
+        print(f"{label}: " + ", ".join(res["spawned_cards"]))
     for reviewer in (res.get("specialists") or {}).get("reviewers") or []:
         print(f"Specialist {reviewer['id']} ({reviewer['role']}): {reviewer['card_id'] or 'not started'}")
 

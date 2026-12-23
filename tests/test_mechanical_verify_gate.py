@@ -39,7 +39,7 @@ from tests._mechanical_verify import (
     _store, start_change_base_stub,
 )
 from tests._repo_fixtures import SHA as PR_SHA
-from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
+from tests._repo_fixtures import TWO_VENDORS, _cli, _complete, _get_task, _task_count, _tools, _trail_rows
 
 setUpModule = approval_stubbed(start_change_base_stub)
 
@@ -2296,8 +2296,8 @@ class TestSurfaces(unittest.TestCase):
                     self.assertEqual((full["verification_mode"]["diff_mode"], full["blackbox_mode"]),
                                      ("full", "full"))
                     self.assertEqual((len(full["spawned_cards"]), _task_count() - before), (2, 2))
-            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--head-sha", head,
-                               "--no-ui")
+            _complete(fast["verify_code_task_id"], "pass", head_sha=head)  # newer rounds replaced this one while it ran
+            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target[:-1], "--no-ui")
             self.assertEqual(code, 0, out)
             self.assertIn("Verification: diff_mode=fast_path blackbox_mode=mechanical_only", out)
             code, _, err = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target, "--no-ui", "--has-ui")
