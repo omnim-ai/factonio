@@ -387,15 +387,19 @@ class TestSpecialistRejection(fresh._SpecialistBoard):
         from factonio.trail import log_decision
 
         target = {"repo": self.lg.REPO, "pr_number": 21, "head_sha": self.lg.SHA}
-        lanes = {"openai": ("t_code1", "reject"), "anthropic": ("t_code2", "pass")}
+        lanes = (("code", "openai", "t_code1", "reject"), ("code", "anthropic", "t_code2", "pass"),
+                 ("behavior", "openai", "t_behavior", "pass"))  # one Code Check per member and one Behavior Check
+        rows = [{"vendor": vendor, **{f"verify_{role}_task_id": cid if role == lane else None for role in ("code", "behavior")},
+                 **{f"{role}_model": "demo/model" if role == lane else None for role in ("code", "behavior")}}
+                for lane, vendor, cid, _ in lanes]
         fresh.v2s.fx._fixtures()[1]._insert_cards(self.db, fresh.v2s.WS, [
-            {"id": cid, "title": "[verify:code] Unit", "status": "done", "skill": "factonio:verify-code", "offset": 2,
+            {"id": cid, "title": f"[verify:{lane}] Unit", "status": "done", "skill": f"factonio:verify-{lane}", "offset": 2,
              "meta": {**target, "verdict": verdict},
-             "body": f"## Factonio Code Check Card\n- Verification panel: `vp_both` (rigor=`high`, vendor=`{vendor}`, "
-                     "model=`demo/model`)\n"} for vendor, (cid, verdict) in lanes.items()])
+             "body": f"## Factonio {lane.title()} Check Card\n- Verification panel: `vp_both` (rigor=`high`, "
+                     f"vendor=`{vendor}`, model=`demo/model`)\n"} for lane, vendor, cid, verdict in lanes])
         log_decision("spawn_verify", workstream=fresh.v2s.WS, repo_slug="acme-sample", result="spawned", evidence={
-            **target, "target_mode": "pr", "rigor": "high", "panel_id": "vp_both", "vendors": list(lanes),
-            "panel_lanes": [{"vendor": v, "verify_code_task_id": cid} for v, (cid, _) in lanes.items()]})
+            **target, "target_mode": "pr", "rigor": "high", "panel_id": "vp_both", "vendors": ["openai", "anthropic"],
+            "panel_lanes": rows, "expected_lane_ids": [cid for _, _, cid, _ in lanes]})
         self._reject()  # the roster round follows the panel's
         both = items_of(self._client())
         self.assertEqual(len({i["title"] for i in both.values()}), 1)
