@@ -17,19 +17,13 @@ from ..verification.decision_host import (
     Caller, Terms, caller_verdict, intent_digest, intent_verdict, typed_prefix_verdict,
 )
 from ..verification.plan_review import (
-    CHOICE_STATES, DECISION_SCHEMA, Plan, PlanRefused, Producer, choice_terms, choice_verdict, owner_choices,
-    standing_choice,
+    CHOICE_STATES, REQUEST_CHANGES, Plan, PlanRefused, Producer, choice_terms, choice_verdict, decision_evidence,
+    owner_choices, standing_choice,
 )
 from .common import facade
+from .plan_revision import require_feedback
 
 _STALE = "The plan, its setting or its owner choice changed since it was shown; nothing was recorded. Review it again."
-
-
-def _evidence(plan: Plan, terms: Terms, producer: Producer) -> dict[str, Any]:
-    return {"schema": DECISION_SCHEMA, "choice": terms.choice, "version": plan.version,
-            "period": plan.checkpoint.period, "generation": terms.generation, "run_id": producer.run_id,
-            "documents": {d.name: d.sha256 for d in plan.documents}, "inputs": dict(terms.inputs),
-            "terms_digest": terms.terms_digest, "intent": intent_digest(terms), "surface": terms.audience}
 
 
 def _append_choice(plan: Plan, terms: Terms, repo_slug: str) -> str:
@@ -50,7 +44,7 @@ def _append_choice(plan: Plan, terms: Terms, repo_slug: str) -> str:
         PLAN_DECISION, existing=unchanged, row_id=row_id, actor="cli", phase="define",
         workstream=plan.target.workstream, repo_slug=repo_slug, card_id=plan.result.card_id,
         why=f"Owner choice on the exact reviewed plan: {terms.choice}", result=CHOICE_STATES[terms.choice],
-        evidence=_evidence(plan, terms, plan.result))
+        evidence=decision_evidence(plan, terms))
     return str(row["id"])
 
 
@@ -59,15 +53,19 @@ def _same_plan(shown: Plan, live: Plan) -> bool:
 
 
 def record_plan_choice(shown: Plan, choice: str, *, typed: str, caller: Caller,
-                       support: Mapping[str, Mapping[str, Any]]) -> tuple[Plan, str]:
-    """Record the owner's ``choice`` on the plan they were ``shown`` after they typed its confirmation:
+                       support: Mapping[str, Mapping[str, Any]], why: Optional[str] = None) -> tuple[Plan, str]:
+    """Record the owner's ``choice`` (a request for changes with its feedback ``why``) on the plan they were ``shown`` after they typed its confirmation:
     ``(the plan now, decision id)``. `PlanRefused` with nothing written for a caller who is not the owner, a
     confirmation of other terms, or a plan, setting or choice that changed since. Repeating a choice that already
     stands returns it and writes nothing."""
     verdict = caller_verdict(caller, support)
     if not verdict.allowed:
         raise PlanRefused(f"{verdict.reason} Nothing was recorded.")
-    terms = choice_terms(shown, choice)
+    if (choice == REQUEST_CHANGES) != (why is not None):
+        raise PlanRefused("Only a request for changes carries feedback, and it must. Nothing was recorded.")
+    if why is not None:
+        require_feedback(shown.target.workstream, why)
+    terms = choice_terms(shown, choice, why)
     verdict = typed_prefix_verdict(typed, terms)
     if not verdict.allowed:
         raise PlanRefused(verdict.reason)
@@ -78,10 +76,10 @@ def record_plan_choice(shown: Plan, choice: str, *, typed: str, caller: Caller,
             if not _same_plan(shown, live):
                 raise PlanRefused(_STALE)
             standing = standing_choice(live)
-            if standing is not None and standing.choice == choice:
+            if standing is not None and (standing.choice, standing.why) == (choice, why):
                 return live, standing.row_id
-            if not choice_verdict(live, choice).allowed or \
-                    not intent_verdict(intent_digest(terms), choice_terms(live, choice)).allowed:
+            if not choice_verdict(live, choice, why).allowed or \
+                    not intent_verdict(intent_digest(terms), choice_terms(live, choice, why)).allowed:
                 raise PlanRefused(_STALE)
             decision_id = _append_choice(live, terms, str(facade().get_repo(target.repository)["slug"]))
             return facade().current_plan(target.repository, target.workstream), decision_id

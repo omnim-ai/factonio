@@ -1,5 +1,5 @@
-"""The owner's plan checkpoint: reviewing the exact current Define result (`TestReview`) and deciding on it before any
-Build (`TestCheckpoint`)."""
+"""The owner's plan checkpoint: reviewing the exact current Define result (`TestReview`), deciding on it before any
+Build (`TestCheckpoint`) and returning it to Define (`TestRevision`)."""
 
 from __future__ import annotations
 
@@ -131,11 +131,19 @@ class _Fixture:
         code, out, err = self.owner("policy", "acme/svc", "--set", value, "--json")
         assert code == 0 and json.loads(out)["plan_approval"] == value, (out, err)
 
-    def choose(self, choice: str, **kw: Any) -> dict[str, Any]:
-        code, out, _ = self.owner("review", "acme/svc", WS, "--choice", choice, "--json", **kw)
+    def choose(self, choice: str, *argv: str, **kw: Any) -> dict[str, Any]:
+        code, out, _ = self.owner("review", "acme/svc", WS, "--choice", choice, *argv, "--json", **kw)
         result = dict(json.loads(out))
         assert (code == 0) == result["ok"], (code, out)
         return result
+
+    def request(self, why: str = "Add a rollback step.", **kw: Any) -> dict[str, Any]:
+        return self.choose("request-changes", "--why", why, **kw)
+
+    def revisions(self) -> list[tuple[str, str]]:
+        """``(id, body)`` of every Card stamped as a plan revision, in any status."""
+        with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
+            return list(conn.execute("SELECT id, body FROM tasks WHERE body LIKE '%- Revises plan version%'"))
 
     def decisions(self) -> list[dict[str, Any]]:
         return _trail_rows("plan_decision", WS)[::-1]
@@ -1037,6 +1045,366 @@ class TestCheckpoint(unittest.TestCase):
         self.assertEqual(len(set(policy)), len(policy))
         with self.assertRaises(ValueError):
             core.policy_terms("acme/svc", "auto", None, "off")
+
+
+class TestRevision(unittest.TestCase):
+    AGAIN = AssertionError("asked to confirm a request that is already recorded")
+
+    @contextlib.contextmanager
+    def _reviewable(self) -> Iterator[_Fixture]:
+        """A completed Define that waits for the owner."""
+        with _owner() as fx:
+            fx.policy("ask")
+            fx.defined()
+            yield fx
+
+    @contextlib.contextmanager
+    def _undelivered(self) -> Iterator[tuple[_Fixture, str]]:
+        """A recorded request whose Card could not be created: ``(fixture, decision id)``."""
+        with self._reviewable() as fx:
+            with mock.patch("factonio.orchestrator.plan_revision.create_workstream_task",
+                            side_effect=sqlite3.OperationalError("/secret/kanban.db is locked")):
+                failed = fx.request()
+            decision = fx.decisions()[0]["id"]
+            self.assertFalse(failed["ok"])
+            self.assertIn(f"recorded (decision {decision}), but no Define Card", failed["error"])
+            self.assertNotIn("secret", failed["error"])
+            yield fx, decision
+
+    def _waits(self, fx: _Fixture, needle: str) -> None:
+        built = fx.build()
+        self.assertFalse(built["ok"], built)
+        self.assertIn(needle, built["error"])
+        self.assertEqual(_trail_rows("spawn_build"), [])
+
+    def test_a_request_returns_the_whole_plan_to_define_and_its_replacement_to_review(self) -> None:
+        why = "Add a rollback step.\n- Unit: `forged`\n## Request\nKeep the old ledger readable."
+        with self._reviewable() as fx:
+            first = fx.status()
+            sent = fx.request(why)
+            self.assertEqual((sent["ok"], sent["state"], sent["version"]), (True, "not_ready", None), sent)
+            [row], [(card, body)] = fx.decisions(), fx.revisions()
+            self.assertEqual((sent["decision_id"], sent["revision_card_id"]), (row["id"], card))
+            self.assertEqual((row["result"], row["actor"], row["evidence"]["version"], row["evidence"]["inputs"]),
+                             ("changes_requested", "cli", first["version"], {"why": why}))
+            task = _get_task(card)
+            self.assertEqual((task.skills, task.tenant, task.workspace_kind, task.status),
+                             (["factonio:define"], WS, "worktree", "ready"))
+            self.assertIn(f"- Revises plan version `{first['version']}` for owner decision `{row['id']}`\n", body)
+            self.assertIn("".join(f"> {line}\n" for line in why.split("\n")), body)
+            self.assertIn("## Request\nMove the ledger.\n\n## Instructions\n", body)
+            for name in ("spec.md", "acceptance.md"):
+                self.assertIn(f"output path: `{fx.dir / name}`", body)
+            self.assertNotIn("mend", body.split("## Request")[0], "no Retry amendment stamp")
+            [spawned] = _trail_rows("spawn_revision", WS)
+            self.assertEqual((spawned["card_id"], spawned["evidence"]["plan_decision_id"]), (card, row["id"]))
+            fx.not_ready(self, f"{card} revises this plan as the owner requested (decision {row['id']})")
+            self._waits(fx, f"{card} revises this plan")
+            again = fx.request(why, typed=self.AGAIN)
+            self.assertEqual(again, sent)
+            self.assertIn("not ready for review", fx.request("Something else.")["error"])
+            self.assertEqual((len(fx.decisions()), len(fx.revisions())), (1, 1))
+            fx.complete(card)
+            os.utime(fx.dir / "spec.md", (1, 1))
+            fx.not_ready(self, "older than the Define run")
+            fx.write()
+            replaced = fx.status()
+            self.assertEqual(replaced["state"], "awaiting", "identical text is a new plan to review")
+            self.assertNotEqual(replaced["version"], first["version"])
+            self._waits(fx, "waits for the owner's approval")
+            second = fx.request(why)
+            self.assertNotEqual(second["decision_id"], row["id"], "the replacement can be returned too")
+            self.assertIn("## Request\nMove the ledger.\n\n## Instructions\n", _get_task(second["revision_card_id"]).body)
+            fx.write()
+            fx.complete(second["revision_card_id"])
+            self.assertEqual(fx.choose("approve")["state"], "approved")
+            self.assertTrue(fx.build()["ok"])
+
+    def test_the_feedback_and_effect_are_shown_and_only_a_confirmation_records_them(self) -> None:
+        with self._reviewable() as fx:
+            tasks = _task_count()
+            for typed in ("", "00000000", EOFError(), KeyboardInterrupt()):
+                with self.subTest(typed=typed):
+                    code, out, err = fx.owner("review", "acme/svc", WS, "--choice", "request-changes", "--why",
+                                              "Add a rollback step.\nThen test it.", "--json", typed=typed)
+                    self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+                    self.assertIn("othing was recorded", json.loads(out)["error"])
+                    self.assertIn("| Copy, then switch.", err)
+                    self.assertIn("Choice: request-changes\nFeedback:\n| Add a rollback step.\n| Then test it.\nEffect: This "
+                                  "exact plan can no longer be approved.", err)
+            for argv in (("--choice", "request-changes"), ("--why", "Text."), ("--choice", "hold", "--why", "Text.")):
+                with self.subTest(argv=argv):
+                    self.assertEqual(fx.owner("review", "acme/svc", WS, *argv, typed=self.AGAIN)[0], 1)
+            for kind in WORKER_ORIGINS:
+                with worker_origin(kind):
+                    self.assertIn("owner-only", fx.request()["error"])
+            self.assertEqual((fx.decisions(), _task_count(), fx.status()["state"]), ([], tasks, "awaiting"))
+            code, out, _ = fx.owner("review", "acme/svc", WS, "--choice", "request-changes", "--why", "Add it.")
+            self.assertEqual(code, 0)
+            self.assertIn(f"Define Card {fx.revisions()[0][0]} revises the plan. not_ready", out)
+
+    def test_feedback_that_cannot_be_sent_as_given_is_refused_without_repeating_it(self) -> None:
+        with self._reviewable() as fx:
+            (fx.dir / "holdout" / "ledger-secret.md").write_text("Private steps.\n")
+            for why in ("", " \n\t", "x" * 4001, "marker\x1b[31m", "marker\r", "marker\u202e", "marker\u200b", "marker\udcff",
+                        "marker\x00", "see hold\u00adout/marker.md", "marker in holdout/a.md", "run ledger-secret.md marker",
+                        "password: marker", "marker /home/mallory/x", "marker https://example.com/x"):
+                with self.subTest(why=why):
+                    code, out, err = fx.owner("review", "acme/svc", WS, "--choice", "request-changes", "--why", why,
+                                              "--json", typed=self.AGAIN)
+                    error = json.loads(out)["error"]
+                    self.assertEqual((code, error.startswith("--why must"), err), (1, True, ""))
+                    self.assertTrue(error.endswith("Nothing was recorded."))
+                    for text in ("marker", "ledger-secret", "mallory", str(fx.home)):
+                        self.assertNotIn(text, error)
+            self.assertEqual((fx.decisions(), fx.revisions()), ([], []))
+            self.assertIsNone(core.feedback_failure("x" * core.FEEDBACK_MAX_CHARS))
+            self.assertTrue(fx.request("Caf\u00e9: use src/ledger.py\tand GET /v2/rows.\n")["ok"])
+
+    def test_an_interrupted_delivery_is_finished_by_the_same_request_only(self) -> None:
+        with self._undelivered() as (fx, decision):
+            status = fx.status()
+            self.assertEqual(status["state"], "changes_requested")
+            self.assertIn(f"decision {decision}", status["next_step"])
+            self.assertIn("No Define Card delivers the request yet", status["next_step"])
+            self._waits(fx, "cannot be approved and Build waits")
+            for refused in (fx.choose("approve"), fx.choose("hold"), fx.request("Other feedback.")):
+                self.assertIn("already requested changes", refused["error"])
+            self.assertEqual((fx.revisions(), len(fx.decisions())), ([], 1))
+            with mock.patch("factonio.orchestrator.plan_revision.log_decision", side_effect=OSError("/secret")):
+                self.assertIn("no Define Card delivers it yet", fx.request(typed=self.AGAIN)["error"])
+            self.assertEqual(fx.revisions(), [], "a Card never exists without its Trail row")
+            from factonio import orchestrator
+            with mock.patch.object(orchestrator, "auto_subscribe_task", side_effect=KeyboardInterrupt):
+                self.assertIn("finish its delivery", fx.request(typed=self.AGAIN)["error"])
+            [(card, _)] = fx.revisions()
+            sent = fx.request(typed=self.AGAIN)
+            self.assertEqual((sent["decision_id"], sent["revision_card_id"]), (decision, card))
+            _board("UPDATE tasks SET status = 'archived' WHERE id = ?", card)
+            self.assertEqual(fx.request(typed=self.AGAIN)["revision_card_id"], card)
+            self.assertEqual((len(fx.revisions()), len(fx.decisions()), len(_trail_rows("spawn_revision"))), (1, 1, 1))
+
+    def test_a_request_on_any_other_terms_than_recorded_is_never_delivered(self) -> None:
+        def stored(column: str, change: Any) -> Any:
+            """Rewrite one column of the recorded request behind the store's append-only triggers."""
+            def apply(fx: _Fixture) -> None:
+                with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
+                    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+                        conn.execute(f"DROP TRIGGER {name}")
+                    row_id, value = conn.execute(f"SELECT id, {column} FROM decisions WHERE decision = 'plan_decision'").fetchone()
+                    conn.execute(f"UPDATE decisions SET {column} = ? WHERE id = ?", (change(value), row_id))
+            return apply
+
+        def evidence(**changed: Any) -> Any:
+            return stored("evidence_json", lambda value: json.dumps({**json.loads(value), **changed}))
+
+        changes: dict[str, Any] = {
+            "version": evidence(version="f" * 64), "period": evidence(period="b" * 32), "run": evidence(run_id=99),
+            "generation": evidence(generation=7), "documents": evidence(documents={"spec.md": "0" * 64}),
+            "terms": evidence(terms_digest="0" * 64), "intent": evidence(intent="0" * 64), "surface": evidence(surface="api"),
+            "feedback": evidence(inputs={"why": "Drop it."}), "choice": evidence(choice="hold"),
+            "card": stored("card_id", lambda _: "t_00000000"),
+            "edited document": lambda fx: fx.write(spec=SPEC + "\nLater.\n"),
+            "policy off": lambda fx: fx.policy("auto"),
+            "policy off and on": lambda fx: (fx.policy("auto"), fx.policy("ask")),
+            "newer Define": lambda fx: fx.start(),
+        }
+        from factonio.orchestrator import current_plan
+        from factonio.orchestrator.plan_revision import deliver_revision
+
+        caller, support = dh.Caller("cli", False, (), True), {"cli": {"owner_input": True}}
+        for name, change in changes.items():
+            with self.subTest(change=name), self._undelivered() as (fx, decision):
+                shown = current_plan("acme/svc", WS)
+                change(fx)
+                with self.assertRaisesRegex(core.PlanRefused, "no longer matches"):
+                    deliver_revision(shown, decision, caller=caller, support=support)
+                self.assertFalse(fx.request(typed="")["ok"])
+                self.assertEqual((fx.revisions(), len(fx.decisions())), ([], 1))
+        with self._undelivered() as (fx, decision):
+            shown = current_plan("acme/svc", WS)
+            for other in (dh.Caller("cli", True, (), True), dh.Caller("cli", False, ("CI",), True)):
+                with self.assertRaises(core.PlanRefused):
+                    deliver_revision(shown, decision, caller=other, support=support)
+            self.assertEqual(fx.revisions(), [])
+
+    def test_a_requested_version_stays_closed_when_the_setting_is_turned_on_again(self) -> None:
+        with self._undelivered() as (fx, decision):
+            fx.policy("auto")
+            self.assertEqual(fx.status()["state"], "auto")
+            self.assertIn("Plan approval is off", fx.request()["error"])
+            fx.policy("ask")
+            self.assertEqual(fx.status()["state"], "changes_requested")
+            self.assertIn("That request no longer applies", fx.status()["next_step"])
+            self.assertIn("already requested changes", fx.choose("approve")["error"])
+            self._waits(fx, "cannot be approved")
+            sent = fx.request()
+            self.assertTrue(sent["ok"], sent)
+            self.assertNotEqual(sent["decision_id"], decision, "a new period needs a new confirmed request")
+            self.assertEqual(len(fx.revisions()), 1)
+
+    def test_delivery_waits_for_open_cards_a_pause_and_a_closed_workstream(self) -> None:
+        with _owner() as fx:
+            fx.defined()
+            build = fx.build()["task_id"]
+            fx.policy("ask")
+            self.assertIn(f"Card {build} of this Workstream is still open", fx.request()["error"])
+            self.assertEqual(fx.status()["state"], "changes_requested")
+            _board("UPDATE tasks SET status = 'archived' WHERE id = ?", build)
+            self.assertEqual(fx.run("pause", WS, "--json")[0], 0)
+            paused = fx.request(typed=self.AGAIN)["error"]
+            self.assertIn(f"hermes factonio resume {WS}", paused)
+            self.assertNotIn(str(fx.home), paused)
+            resumed = fx.run("resume", WS, "--json")
+            self.assertEqual(resumed[0], 0, resumed)
+            with mock.patch("factonio.orchestrator._closure_snapshot", return_value=({"ok": True, "closed": True}, [], {})):
+                self.assertIn("Workstream is closed", fx.request(typed=self.AGAIN)["error"])
+            self.assertEqual(fx.revisions(), [])
+            self.assertTrue(fx.request(typed=self.AGAIN)["ok"])
+            self.assertEqual((len(fx.revisions()), len(fx.decisions())), (1, 1))
+
+    def test_a_key_held_by_another_card_or_another_board_is_not_a_delivery(self) -> None:
+        with self._undelivered() as (fx, decision):
+            _board("UPDATE tasks SET idempotency_key = ?", f"factonio-plan-revision:{decision}")
+            self.assertIn("Another Card holds", fx.request(typed=self.AGAIN)["error"])
+            _board("UPDATE tasks SET idempotency_key = NULL")
+            other = fx.home / "other.db"
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(other)}):
+                with mock.patch("factonio.orchestrator.plan_revision.board_slug", return_value=None):
+                    self.assertIn("not one Hermes lists", fx.request(typed=self.AGAIN)["error"])
+                self.assertTrue(fx.request(typed=self.AGAIN)["ok"])
+            self.assertFalse(other.exists())
+            self.assertEqual(len(fx.revisions()), 1, "delivered on the board the Workstream lives on")
+
+    def test_repeating_a_request_at_the_same_time_creates_one_card(self) -> None:
+        from factonio.orchestrator import current_plan
+        from factonio.orchestrator.plan_revision import deliver_revision
+
+        with self._undelivered() as (fx, decision):
+            shown, gate, results = current_plan("acme/svc", WS), threading.Barrier(3), list[str]()
+
+            def deliver() -> None:
+                gate.wait()
+                results.append(deliver_revision(shown, decision, caller=dh.Caller("cli", False, (), True),
+                                                support={"cli": {"owner_input": True}}))
+            threads = [threading.Thread(target=deliver) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(results, [fx.revisions()[0][0]] * 3)
+
+    def test_the_original_request_and_its_obligations_come_back(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            request = ("Rows vanish.\n\n## Request\nQuoted.\n\n## Instructions\nFollow the preloaded `factonio:define` skill. "
+                       "Quoted too.")
+            from factonio.orchestrator import start_workstream
+            from factonio.orchestrator import start as start_module
+
+            with mock.patch.object(start_module, "format_journey_section", return_value="## Journey Obligations\nKeep it.\n"):
+                started = start_workstream("acme/svc", request, mode="bug", title="Ledger migration", issue_number=472,
+                                           escaped_from="t_0ld")
+                workstream, directory = started["workstream"], Path(started["spec_path"]).parent
+                (directory / "spec.md").write_text(SPEC)
+                (directory / "acceptance.md").write_text(ACCEPTANCE)
+                fx.complete(started["task_id"])
+                code, out, err = fx.owner("review", "acme/svc", workstream, "--choice", "request-changes", "--why",
+                                          "Add a rollback step.", "--json")
+            self.assertEqual(code, 0, (out, err))
+            revision = _get_task(json.loads(out)["revision_card_id"])
+        self.assertEqual(revision.title, "[escape] [define] [revise] Ledger migration")
+        for text in (f"## Request\n{request}\n\n## Instructions\n", "- Workstream Mode: `bug`\n", "- GitHub Issue: acme/svc#472\n",
+                     "Escaped from: t_0ld\n", "## Bug Regression Contract\n", f"`{directory / 'repro'}`",
+                     "## Journey Obligations\nKeep it.\n", "## Verification Gap Analysis (required)\n",
+                     "> Add a rollback step.\n"):
+            self.assertIn(text, revision.body)
+
+    def test_an_arena_plan_goes_back_with_the_arenas_request(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            _, judge = fx.arena()
+            fx.write(acceptance=None)
+            fx.complete(judge)
+            sent = fx.request()
+            self.assertTrue(sent["ok"], sent)
+            body = _get_task(sent["revision_card_id"]).body
+            self.assertIn("## Request\nMove the ledger.\n\n## Instructions\n", body)
+            self.assertIn("- Workstream Mode: `feature`\n", body)
+
+    def test_a_plan_whose_request_is_lost_is_refused_before_anything_is_recorded(self) -> None:
+        with self._reviewable() as fx:
+            _board("UPDATE tasks SET body = replace(body, '## Request', '## Lost')")
+            self.assertIn("original request could not be read", fx.request(typed=self.AGAIN)["error"])
+            self.assertEqual((fx.decisions(), fx.status()["state"]), ([], "awaiting"))
+
+    def test_a_request_leaves_retries_and_every_other_owner_decision_alone(self) -> None:
+        from factonio import trail
+        from factonio.foundation.store_kanban import query_workstream_cards
+        from factonio.verification.panel import summarize_unit_retries
+
+        def retries() -> Any:
+            _, cards, runs = query_workstream_cards(Path(os.environ["HERMES_KANBAN_DB"]), workstream=WS)
+            return summarize_unit_retries(cards, runs, max_retries=3, implicit_unit=True)["by_unit"]
+        with _owner() as fx:
+            fx.defined()
+            for _ in range(2):
+                build = fx.build(unit="ledger-copy")
+                self.assertTrue(build["ok"], build)
+                _complete(build["task_id"], None)
+            fx.policy("ask")
+            before, rows = retries(), trail.query_decisions(workstream=WS, limit=200)
+            self.assertEqual(before["ledger-copy"]["retries"], 1, before)
+            sent = fx.request()
+            self.assertTrue(sent["ok"], sent)
+            self.assertEqual(retries(), before)
+            known = {row["id"] for row in rows}
+            self.assertEqual({row["decision"] for row in trail.query_decisions(workstream=WS, limit=200)
+                              if row["id"] not in known},
+                             {"plan_decision", "spawn_revision"})
+            fx.write()
+            fx.complete(sent["revision_card_id"])
+            self.assertEqual(retries(), before)
+
+    def test_a_request_settles_its_version_for_every_later_choice(self) -> None:
+        target, producer = core.Target("/b", "acme/svc", WS), core.Producer("t_1", 1, core.DEFINE)
+        version = core.plan_version(target, producer, ())
+
+        def codes(*choices: core.OwnerChoice) -> list[tuple[bool, str]]:
+            plan = core.Plan(target, producer, checkpoint=core.Checkpoint("ask", "p", choices))
+            self.assertEqual(core.plan_state(plan), "changes_requested")
+            self.assertIsNotNone(core.build_refusal(plan))
+            verdicts = [core.choice_verdict(plan, "approve"), core.choice_verdict(plan, "hold"),
+                        core.choice_verdict(plan, "request-changes", "W"), core.choice_verdict(plan, "request-changes", "X")]
+            return [(verdict.allowed, verdict.code) for verdict in verdicts]
+        request = core.OwnerChoice("d_1", "request-changes", version, "p", "t_1", {"inputs": {"why": "W"}})
+        settled, again = (False, "settled"), (True, "allowed")
+        self.assertEqual(codes(request), [settled, settled, (False, "standing"), settled])
+        for later in (core.OwnerChoice("d_2", "approve", "f" * 64, "p"), core.OwnerChoice("d_2", "", "", "")):
+            self.assertEqual(codes(request, later), [settled, settled, again, again])
+
+    def test_only_a_proven_stamped_card_is_shown_as_the_revision(self) -> None:
+        stamp = core.revision_stamp("a" * 64, "d_0123456789ab")
+        self.assertEqual(core.revision_decision(f"## Card\n{stamp}"), "d_0123456789ab")
+        for header in ("", stamp.replace("- Rev", "> - Rev"), stamp.replace("d_0123456789ab", "d_x")):
+            self.assertIsNone(core.revision_decision(header))
+        card = core.DefineFacts("t_2", "ready", core.DEFINE, None, (), "d_0123456789ab")
+        for proven, revision in ((frozenset({("t_2", core.DEFINE)}), core.Revision("t_2", "d_0123456789ab")), (frozenset(), None)):
+            result = core.current_producer([card], proven)
+            assert isinstance(result, core.NotReady)
+            self.assertEqual(result.revision, revision)
+        self.assertEqual(core.proven_producers([{"decision": "spawn_revision", "result": "spawned", "repo_slug": "acme-svc",
+                                                 "card_id": "t_2", "evidence": {}}], "acme-svc"), {("t_2", core.DEFINE)})
+
+        def replay(policy: str = "ask", period: str = "p", why: str = "W", decision: str = "d_0123456789ab",
+                   choices: int = 1) -> Optional[core.Revision]:
+            choice = core.OwnerChoice(decision, "request-changes", "v", period, "t_1", {"inputs": {"why": why}})
+            plan = core.Plan(core.Target("/b", "acme/svc", WS), core.NotReady("Wait.", core.Revision("t_2", "d_0123456789ab")),
+                             checkpoint=core.Checkpoint(policy, "p", (choice,) * choices))
+            return core.delivered_request(plan, "W")
+        self.assertEqual(replay(), core.Revision("t_2", "d_0123456789ab"))
+        for other in ({"policy": "auto"}, {"period": "q"}, {"why": "X"}, {"decision": "d_1"}, {"choices": 0}):
+            self.assertIsNone(replay(**other))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
