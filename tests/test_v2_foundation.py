@@ -1364,7 +1364,7 @@ class TestPublishAvailability(unittest.TestCase):
         res = self.client.post(url, json=pins)
         self.assertEqual((res.status_code, res.json()["detail"]["check"], res.json()["detail"]["pushed"]),
                          (409, "base_missing", False))
-        self.assertEqual(res.json()["detail"]["error"], "Base branch 'main' does not exist on acme/sample")
+        self.assertEqual(res.json()["detail"]["error"], "Base branch 'main' does not exist on acme/sample. Nothing was pushed.")
         self.assertEqual(self._served(), self.BLOCKED)  # the refusal is the newest observation
 
         fx.origin.rename(fx.origin.with_name("gone.git"))
@@ -1381,11 +1381,12 @@ class TestPublishAvailability(unittest.TestCase):
         with mock.patch.object(self.repos, "_run_gh", self.rf.PublishGh(head=fx.sha, create_rc=1)):
             res = self.client.post(url, json=pins)
         detail = res.json()["detail"]
-        self.assertEqual((res.status_code, detail["check"], detail["rollback"]["status"], detail["remote"]),
-                         (502, "create_failed", "deleted", "origin"))
-        self.assertIn("The remote branch origin/feat/x was deleted", detail["error"])
-        self.assertIsNone(fx.origin_ref("feat/x"))
-        self.assertEqual((row()["why"], row()["evidence"]["rollback"]), (detail["error"], detail["rollback"]))
+        self.assertEqual((res.status_code, detail["check"], detail["remote"], detail["branch"], detail["head_sha"]),
+                         (502, "create_failed", "origin", "feat/x", fx.sha))
+        self.assertEqual(detail["error"], "Kept origin/feat/x. GitHub could not open the pull request because there are no "
+                                          "commits between main and feat/x.")
+        self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
+        self.assertEqual(row()["why"], detail["error"])
         with mock.patch.object(self.repos, "_run_gh", self.rf.PublishGh(head=fx.sha)):
             self.assertEqual(self.client.post(url, json=pins).status_code, 200)
 

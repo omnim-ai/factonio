@@ -52,8 +52,8 @@ function useActionRun(ctx: PluginContext, action: ActionV2, { error, set: setErr
   return { busy: busy || executor.busy(action), error, fields, run }
 }
 
-const ErrorLine = ({ error }: { error: V2ClientError | null }) =>
-  error ? <p className="fc2-err" role="alert">{marked(error.message)}</p> : null
+const ErrorLine = ({ error, id }: { error: V2ClientError | null; id?: string | undefined }) =>
+  error ? <p id={id} className="fc2-err" role="alert">{marked(error.message)}</p> : null
 
 /** `compact`: the sidebar's small buttons. */
 export type ActionDensity = 'regular' | 'compact'
@@ -100,11 +100,14 @@ export function InputField({ id, input, value, error, onChange, inputRef }: { id
 
 function DisabledAction({ action, failure, compact, name, focus }: Omit<Shared, 'ctx'>) {
   const reason = domId(action, 'reason')
+  const why = action.disabled_reason ?? 'Not available right now.'
+  // A failure that opens with the reason already explains the disabled button: say it once.
+  const said = failure.error?.message.startsWith(why) === true
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   return <div className="fc2-act" data-kind={action.kind} data-state="disabled" data-density={density(compact)}>
     <button key="b" ref={ref} type="button" className={btn(compact)} disabled aria-label={name} aria-describedby={reason}>{marked(action.label)}</button>
-    <p key="r" id={reason} className="fc2-act-reason">{marked(action.disabled_reason ?? 'Not available right now.')}</p>
-    <ErrorLine key="e" error={failure.error?.message === action.disabled_reason ? null : failure.error} />
+    {said ? null : <p key="r" id={reason} className="fc2-act-reason">{marked(why)}</p>}
+    <ErrorLine key="e" id={said ? reason : undefined} error={failure.error} />
   </div>
 }
 

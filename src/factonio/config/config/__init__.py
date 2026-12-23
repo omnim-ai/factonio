@@ -214,7 +214,7 @@ def _read_repos_store() -> dict[str, dict[str, Any]]:
 
 
 @contextlib.contextmanager
-def file_lock(path: Path, *, exclusive: bool = True) -> Iterator[None]:
+def _file_lock(path: Path, *, exclusive: bool = True) -> Iterator[None]:
     """Hold an advisory ``flock`` on the owner-only lockfile ``path``, created when missing and never through a
     symlink. Each holder opens its own descriptor, which is what makes ``flock`` exclude across processes."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -253,7 +253,7 @@ def repos_store_lock() -> Iterator[None]:
                 _REPOS_STORE_LOCK_STATE.depth -= 1
             return
 
-        with file_lock(repos_store_lock_path()):
+        with _file_lock(repos_store_lock_path()):
             _REPOS_STORE_LOCK_STATE.depth = 1
             try:
                 yield
@@ -265,7 +265,7 @@ def repos_store_lock() -> Iterator[None]:
 def plan_approval_lock(*, exclusive: bool = False) -> Iterator[None]:
     """Hold the plan approval setting still: admissions and owner choices share it (on any boards at once), a change
     takes it ``exclusive``. Not re-entrant; taken after `kanban_spawn_lock` and before `repos_store_lock`."""
-    with file_lock(repos_store_file().with_name("plan-approval.lock"), exclusive=exclusive):
+    with _file_lock(repos_store_file().with_name("plan-approval.lock"), exclusive=exclusive):
         yield
 
 

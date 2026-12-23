@@ -1,26 +1,23 @@
 """Publish-remote decisions (pure), shared by the live publication and the `/v2` read models: whether the exact remote
-base is ``present``, ``missing`` or ``unknown``, how long an observation counts, the public sentences, and whether a
-remote Unit branch may be removed after a failed Change creation. Consent stays with `land_gate.publish_authorization`;
-this is a later operational precondition. No Git, storage or clock reads; no raw command output in any sentence.
+base is ``present``, ``missing`` or ``unknown``, how long an observation counts, and the public sentences, the reason a
+Change could not be opened included. Consent stays with `land_gate.publish_authorization`; this is a later operational
+precondition. No Git, storage or clock reads; no raw command output in any sentence.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, Mapping, Optional
+import subprocess
+from typing import Any, Mapping, Optional
 
 from ..foundation.validators import FULL_SHA_RE
+from ..foundation.vocabulary import contains_holdout_reference
 from ..trail import PENDING_TTL_S, TERMINAL_TTL_S
 
 PRESENT, MISSING, UNKNOWN = "present", "missing", "unknown"
 LOCAL_ONLY = "local_only"  # never observed: the Repository has no remote to publish to
 # The Merge Gate refresh cadence: an observation is re-checked once older than the first, and never served past the second.
 REFRESH_AFTER_MS, VALID_FOR_MS = 1000 * PENDING_TTL_S, 1000 * TERMINAL_TTL_S
-
-# Push ownership of the Unit branch, from this push's own `--porcelain` receipt.
-NEW, EXISTING, UNPROVEN = "new", "existing", "unproven"
-DELETED, RETAINED, FAILED = "deleted", "retained", "failed"
-_UNCONFIRMED = "a Change may exist for it"
 
 # ``(badge, tone, status line)`` of a verified Unit whose Publish is unavailable.
 UNAVAILABLE_WORDS: Mapping[str, tuple[str, str, str]] = {
@@ -60,6 +57,10 @@ def missing_error(base: str, repo: str) -> str:
     return f"Base branch '{base}' does not exist on {repo}"
 
 
+def base_missing_error(base: str, repo: str) -> str:
+    return f"{missing_error(base, repo)}. Nothing was pushed."
+
+
 def check_failed_error(base: str, repo: str) -> str:
     return f"Could not check base branch '{base}' on {repo}. Nothing was pushed."
 
@@ -76,91 +77,112 @@ def unavailable_reason(state: str, base: Optional[str], repo: str) -> Optional[s
     return missing_error(base, repo) if state == MISSING else f"Base branch '{base}' has not yet been confirmed on {repo}."
 
 
-# --- cleanup after a failed creation --------------------------------------------------------------------------------
+# --- failed creation ------------------------------------------------------------------------------------------------
+
+_CHECK_FIRST = " It is not confirmed whether the {change} was opened: check {forge} before trying again."
+_NOT_OPENED = "The {change} was not opened because "
+_COULD_NOT = "{forge} could not open the {change} because "
+# Why opening a Change failed: a code -> its public sentence.
+CREATE_CAUSES: Mapping[str, str] = {
+    "timeout": "{forge} timed out before confirming whether the {change} was opened. Check {forge} before trying again.",
+    "interrupted": "{tool} was stopped before it reported a result." + _CHECK_FIRST,
+    "unreachable": "{tool} could not complete its connection to {forge}." + _CHECK_FIRST,
+    "server_error": "{forge} answered with an error (HTTP {status})." + _CHECK_FIRST,
+    "incomplete": "{forge} reported an error while returning the {change}." + _CHECK_FIRST,
+    "unreadable": "{tool} returned a response that could not be read." + _CHECK_FIRST,
+    "unknown": "{tool} failed (exit {status}) without a recognized reason." + _CHECK_FIRST,
+    "not_installed": _NOT_OPENED + "{tool} is not installed.",
+    "not_started": _NOT_OPENED + "{tool} could not be started.",
+    "not_prepared": _NOT_OPENED + "its request could not be prepared.",
+    "signed_out": _COULD_NOT + "{tool} is not signed in.",
+    "rate_limited": _COULD_NOT + "its rate limit was reached. Try again later.",
+    "existing": "A {change} from {branch} to {base} already exists on {repo}.",
+    "missing_ref": _COULD_NOT + "it did not find both {base} and {branch} on {repo}.",
+    "no_commits": _COULD_NOT + "there are no commits between {base} and {branch}.",
+    "denied": "{forge} denied permission to open a {change} on {repo}.",
+    "not_found": _COULD_NOT + "it did not find {repo}, or this account cannot see it.",
+    "rejected": "{forge} rejected the {change} (HTTP {status}).",
+}
+Cause = tuple[str, Optional[int]]  # a `CREATE_CAUSES` code and its HTTP status or exit code
+
+_GH_SIGNED_OUT = 4  # `gh help exit-codes`
+_SPAWN_FAILED = 128  # `git_cli.run_command` with ``capture_errors``: its own error text, which may repeat the command
+_HTTP_STATUS_RE = re.compile(r"(?:\bHTTP|\S:) ([45]\d\d)\b")
+_STATUS_CAUSES = {401: "signed_out", 403: "denied", 404: "not_found", 429: "rate_limited"}
 
 
-def _ref_flags(stdout: str, spec: str) -> list[str]:
-    """The flag of every ``git push --porcelain`` row whose ``<from>:<to>`` field is ``spec``."""
-    rows = (line.split("\t") for line in stdout.splitlines())
-    return [row[0] for row in rows if len(row) == 3 and row[1] == spec]
+def _said(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern, re.IGNORECASE)
 
 
-def push_ownership(stdout: str, sha: str, branch: str) -> str:
-    """Whether this push created ``branch``: ``new`` only for one unambiguous new-ref row of exactly ``sha``."""
-    flags = _ref_flags(stdout, f"{sha}:refs/heads/{branch}")
-    if len(flags) != 1:
-        return UNPROVEN
-    return {"*": NEW, "=": EXISTING, " ": EXISTING}.get(flags[0], UNPROVEN)
+# First match wins, answers that leave the outcome open before refusals. Every phrase holds a space or punctuation no
+# branch or Repository name can, because the CLIs echo those names.
+_OPEN_PHRASES = (
+    (_said(r"\(createPullRequest\."), "incomplete"),  # an error below the mutation's result: the Change may exist
+    (_said(r"timed out|i/o timeout|handshake timeout|net/http: timeout|deadline exceeded"), "timeout"),
+    (_said(r"error connecting to|connection re(?:set|fused)|no such host|network is unreachable|unexpected EOF|: EOF"),
+     "unreachable"),
+    (_said(r"invalid character '|unexpected end of JSON|failed to parse"), "unreadable"),
+)
+_REFUSAL_PHRASES = (
+    (_said(r"\brate limit"), "rate_limited"),
+    (_said(r"\b(?:a|another)(?: open)? (?:pull|merge) request (?:for .{1,700}? )?already exists"), "existing"),
+    (_said(r"\b(?:head|base) (?:ref must be a branch|sha can't be blank)"), "missing_ref"),
+    (_said(r"\bno commits between "), "no_commits"),
+    (_said(r"resource not accessible|correct permissions to execute|must be a collaborator|SAML enforcement"), "denied"),
+    (_said(r"could not resolve to a repository"), "not_found"),
+)
 
 
-def deletion_confirmed(returncode: int, stdout: str, branch: str) -> bool:
-    return returncode == 0 and _ref_flags(stdout, f":refs/heads/{branch}") == ["-"]
+def _phrase_cause(text: str, phrases: tuple[tuple[re.Pattern[str], str], ...]) -> Optional[Cause]:
+    return next(((cause, None) for pattern, cause in phrases if pattern.search(text)), None)
 
 
-_EXISTING_CHANGE_RE = re.compile(r"already\s+exists|/pull/\d+|/merge_requests/\d+|(?<!\w)!\d+", re.IGNORECASE)
-# A failure as `gh` / `glab` report it: on its own line, after at most their own "... failed: " prefixes. Nothing they echo
-# (a progress line, a branch, a title) starts a line this way.
-_FAILURE = r"^[^\w\n]*(?:[\w ]+: )*"
-# `glab` wraps its lines, inside the request URL too.
-_HTTP_STATUS_RE = re.compile(
-    _FAILURE + r"(?:HTTP |[A-Z]+ https?://\S+(?:\s*\n\s*\S+){0,9}?:\s+)(\d{3})\b", re.MULTILINE)
-_GRAPHQL_ERROR_RE = re.compile(_FAILURE + r"GraphQL: .*$", re.MULTILINE)
-# Refused on the mutation itself, or on a lookup `gh` makes before it: once `gh` has sent the mutation, it reports every
-# error as "pull request create failed: ".
-_NOT_CREATED_RE = re.compile(
-    r"\(createPullRequest\)$|^(?:error checking for existing pull request: )?GraphQL: .*\(repository(?:\.[\w.]+)?\)$")
-_NOT_STARTED_RE = re.compile(_FAILURE + r"\[Errno (?:2|13)\] ", re.MULTILINE)  # `run_command`: no such command, or not executable
-_COMPARED_RE = re.compile(r"\bbetween \S+ and \S+")  # "No commits between <base> and <head>"
-_AMBIGUOUS_RE = re.compile(
-    r"time[d -]*out|deadline|cancell?ed|connection|network|gateway|unavailable|internal|something went wrong|try again|"
-    r"createPullRequest\.",  # an error below the mutation's own result: the Change itself was created
-    re.IGNORECASE)
-
-
-def creation_refused(returncode: int, output: str, names: Iterable[str]) -> bool:
-    """Whether a failed create command proves that no Change can exist: the forge answered with an HTTP 4xx (but 408) or
-    a GraphQL error on ``createPullRequest`` itself or on a lookup before it, or the command never started. Everything
-    else is uncertain: a signal, a lost or unreadable answer, any sign of an existing Change. ``names`` (Repository,
-    base, branch) may be echoed and decide nothing; only a name with a ``/`` is dropped, which no sign of uncertainty
-    contains."""
+def failed_cause(returncode: int, output: str) -> Cause:
+    """Why a ``gh`` / ``glab`` create command that exited non-zero with ``output`` opened no confirmed Change. The output
+    only selects a sentence; what it does not clearly say stays ``unknown``."""
+    text = " ".join(output.split())  # `glab` wraps its lines
     if returncode < 0:
-        return False
-    for name in names:
-        if "/" in name:
-            output = re.sub(rf"(?<![\w./-]){re.escape(name)}(?![\w/-])", "", output)
-    if _EXISTING_CHANGE_RE.search(output):
-        return False
-    statuses, errors = _HTTP_STATUS_RE.findall(output), [e.rstrip() for e in _GRAPHQL_ERROR_RE.findall(output)]
-    if any(s[0] != "4" or s == "408" for s in statuses) \
-            or any(not _NOT_CREATED_RE.search(e) or _AMBIGUOUS_RE.search(_COMPARED_RE.sub("", e)) for e in errors):
-        return False
-    return bool(statuses or errors or _NOT_STARTED_RE.search(output))
+        return "interrupted", None
+    if returncode == _GH_SIGNED_OUT:
+        return "signed_out", None
+    if returncode == _SPAWN_FAILED:
+        if re.search(r" timed out after [\d.]+ seconds$", text):
+            return "timeout", None
+        if text.startswith("[Errno "):
+            return "not_installed" if text.startswith("[Errno 2]") else "not_started", None
+    statuses = [int(s) for s in _HTTP_STATUS_RE.findall(text)]
+    broken = next((s for s in statuses if s >= 500 or s == 408), None)
+    if broken is not None:
+        return "server_error", broken
+    said = _phrase_cause(text, _OPEN_PHRASES) or _phrase_cause(text, _REFUSAL_PHRASES)
+    if said is not None:
+        return said
+    return (_STATUS_CAUSES.get(statuses[0], "rejected"), statuses[0]) if statuses else ("unknown", returncode)
 
 
-def retained_reason(ownership: str, creation_certain: bool) -> Optional[str]:
-    """Why the pushed branch must stay, else ``None``: it may be removed only when this push created it and no Change
-    can exist."""
-    if not creation_certain:
-        return _UNCONFIRMED
-    if ownership == EXISTING:
-        return "it existed before this attempt"
-    return None if ownership == NEW else "this push could not be shown to have created it"
+def raised_cause(exc: BaseException) -> Cause:
+    """`failed_cause` of a create call that raised ``exc`` instead of returning a result."""
+    if isinstance(exc.__cause__, subprocess.CalledProcessError):
+        failed = exc.__cause__
+        return failed_cause(failed.returncode, f"{failed.stderr or ''}\n{failed.stdout or ''}".strip())
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "timeout", None
+    if isinstance(exc, OSError):
+        return "not_installed" if isinstance(exc, FileNotFoundError) else "not_started", None
+    # Any other ``ValueError`` is a request refused before it was sent.
+    return "not_prepared" if isinstance(exc, ValueError) and not isinstance(exc, UnicodeDecodeError) else "unreadable", None
 
 
-def may_have_change(result: Any, evidence: Mapping[str, Any]) -> bool:
-    """Whether a recorded ``publish_change`` attempt opened a Change or could not rule one out."""
-    gate, rollback = evidence.get("gate"), evidence.get("rollback")
-    return result == "published" or (isinstance(gate, Mapping) and bool(gate.get("created"))) \
-        or (isinstance(rollback, Mapping) and rollback.get("reason") == _UNCONFIRMED)
+def create_failed_error(cause: Cause, *, github: bool, repo: str, base: str, remote: str, branch: str) -> str:
+    """The whole explanation of a pushed branch without a Change: the branch that stays, then ``cause``. A name the public
+    scrubber would redact is described instead, so the explanation around it survives."""
+    def name(value: str, instead: str) -> str:
+        return instead if contains_holdout_reference(value) else value
 
-
-def create_failed_error(*, tool: str, repo: str, base: str, remote: str, branch: str, creation_certain: bool,
-                        rollback: Mapping[str, str]) -> str:
-    """The whole explanation of a pushed branch without a Change: the failure, then the branch's actual disposition."""
-    ref = f"{remote}/{branch}"
-    cause = f"Pushed {ref}, but could not create a Change against '{base}' on {repo}. {tool} failed." \
-        if creation_certain else \
-        f"Pushed {ref}, but creation of a Change against '{base}' on {repo} could not be confirmed."
-    done = {DELETED: "was deleted", RETAINED: "was retained", FAILED: "could not be confirmed as deleted"}
-    tail = "" if rollback["status"] == DELETED else f" Inspect {ref}."
-    return f"{cause} The remote branch {ref} {done[rollback['status']]}: {rollback['reason']}.{tail}"
+    forge, tool, change = ("GitHub", "gh", "pull request") if github else ("GitLab", "glab", "merge request")
+    code, status = cause
+    why = CREATE_CAUSES[code].format(
+        forge=forge, tool=tool, change=change, status=status, repo=name(repo, "the Repository"),
+        base=name(base, "the base branch"), branch=name(branch, "the pushed branch"))
+    return f"Kept {name(f'{remote}/{branch}', 'the pushed branch')}. {why}"

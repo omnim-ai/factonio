@@ -3045,7 +3045,8 @@ function useActionRun(ctx, action, { error, set: setError }, onDone) {
   };
   return { busy: busy || executor.busy(action), error, fields, run };
 }
-var ErrorLine = ({ error }) => error ? /* @__PURE__ */ jsx6("p", {
+var ErrorLine = ({ error, id }) => error ? /* @__PURE__ */ jsx6("p", {
+  id,
   className: "fc2-err",
   role: "alert",
   children: marked(error.message)
@@ -3092,6 +3093,8 @@ function InputField({ id, input, value, error, onChange, inputRef }) {
 }
 function DisabledAction({ action, failure, compact, name, focus }) {
   const reason = domId(action, "reason");
+  const why = action.disabled_reason ?? "Not available right now.";
+  const said = failure.error?.message.startsWith(why) === true;
   const ref = useFocusWhen(focus);
   return /* @__PURE__ */ jsxs3("div", {
     className: "fc2-act",
@@ -3108,13 +3111,14 @@ function DisabledAction({ action, failure, compact, name, focus }) {
         "aria-describedby": reason,
         children: marked(action.label)
       }, "b"),
-      /* @__PURE__ */ jsx6("p", {
+      said ? null : /* @__PURE__ */ jsx6("p", {
         id: reason,
         className: "fc2-act-reason",
-        children: marked(action.disabled_reason ?? "Not available right now.")
+        children: marked(why)
       }, "r"),
       /* @__PURE__ */ jsx6(ErrorLine, {
-        error: failure.error?.message === action.disabled_reason ? null : failure.error
+        id: said ? reason : undefined,
+        error: failure.error
       }, "e")
     ]
   });

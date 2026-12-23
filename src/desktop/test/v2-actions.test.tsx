@@ -217,11 +217,13 @@ describe('ActionControl', () => {
   test('publish: pins (base included) post once, and the whole failure stays readable once a refresh disables the action', async () => {
     const reason = "Base branch 'redesign' does not exist on acme/api"
     const lookup = "Could not check base branch 'redesign' on acme/api. Nothing was pushed."
-    const orphan = "Pushed origin/feat/x, but could not create a Change against 'redesign' on acme/api. gh pr create failed. The remote branch origin/feat/x was retained: it existed before this attempt. Inspect origin/feat/x."
+    const missing = `${reason}. Nothing was pushed.`
+    const kept = 'Kept origin/feat/x. GitHub could not open the pull request because there are no commits between redesign and feat/x.'
+    const unconfirmed = "Base branch 'redesign' has not yet been confirmed on acme/api."
     const pins = { repo: 'acme/api', branch: 'feat/x', expected_head_sha: HEAD, base_branch: 'redesign' }
     const alerts = (tree: unknown) => findAll(tree, byAttr('role', 'alert')).map(a => normText(a.node))
     for (const [status, message, disabled, shown] of [
-      [409, reason, reason, []], [502, lookup, "Base branch 'redesign' has not yet been confirmed on acme/api.", [lookup]], [502, orphan, null, [orphan]],
+      [409, missing, reason, [missing]], [409, reason, reason, [reason]], [502, lookup, unconfirmed, [lookup]], [502, kept, null, [kept]], [502, kept, unconfirmed, [kept]],
     ] as const) {
       const gate = deferred<unknown>()
       let served = action({ kind: 'publish_change', label: 'Publish change', endpoint: '/publish-change', confirmation: 'hold_or_sha', pins })
@@ -237,8 +239,22 @@ describe('ActionControl', () => {
       expect(alerts(tree)).toEqual([...shown])
       expect(normText(tree).split(message)).toHaveLength(2)
       expect(bodies(m.calls)).toEqual([{ ...pins, confirmed: true }])
-      if (disabled !== null) expect([find(tree, byAttr('data-action', 'sha')), get(tree, n => n.type === 'button').props['disabled']]).toEqual([null, true])
+      if (disabled !== null) {
+        const off = get(tree, n => n.type === 'button')
+        expect([find(tree, byAttr('data-action', 'sha')), off.props['disabled']]).toEqual([null, true])
+        expect(normText(get(tree, byAttr('id', String(off.props['aria-describedby']))))).toBe(message.startsWith(disabled) ? message : disabled)
+        expect(normText(tree).split(disabled)).toHaveLength(2)
+      }
     }
+  })
+
+  test('publish on a local-only Repository: disabled with its lasting reason, no typed alternative, no alert, nothing sent', () => {
+    const reason = 'district-tools is a local-only Repository: it has no remote to publish to.'
+    const m = mountControl(action({ kind: 'publish_change', label: 'Publish change', endpoint: '/publish-change', confirmation: 'hold_or_sha', enabled: false, disabled_reason: reason }))
+    const tree = m.render()
+    const off = get(tree, n => n.type === 'button')
+    expect([off.props['disabled'], normText(get(tree, byAttr('id', String(off.props['aria-describedby']))))]).toEqual([true, reason])
+    expect([find(tree, byAttr('data-action', 'type-sha')), find(tree, byAttr('role', 'alert')), m.calls]).toEqual([null, null, []])
   })
 
   test('confirm opens an inline step with the consequence and inputs (required, max_length); Cancel posts nothing', async () => {
