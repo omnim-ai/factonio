@@ -59,7 +59,7 @@ REVIEWER_KEYS: Keys = (frozenset({"id", "name", "role", "brief"}), frozenset())
 WORKSTREAM_KEYS: Keys = (frozenset({"name", "cards"}), frozenset({"repo", "trail"}))
 CARD_KEYS: Keys = (frozenset({"id", "phase", "status"}),
                    frozenset({"title", "unit", "parents", "verdict", "target", "verify"}))
-TARGET_KEYS: Keys = (frozenset({"base_branch", "head_sha"}), frozenset({"pr_number", "branch"}))
+TARGET_KEYS: Keys = (frozenset({"base_branch", "head_sha"}), frozenset({"pr_number", "branch", "stack_parent_pr"}))
 LANE_KEYS: Keys = (frozenset({"id", "status"}), frozenset({"verdict"}))
 SPECIALIST_LANE_KEYS: Keys = (frozenset({"reviewer", "id", "status"}), frozenset({"verdict"}))
 PANEL_PAIR_KEYS: Keys = (frozenset({"vendor", "code", "behavior"}), frozenset())
@@ -91,6 +91,7 @@ class Target:
     branch: Optional[str]
     base_branch: str
     head_sha: str
+    stack_parent_pr: Optional[int] = None  # the Change number the Build's own header is stamped as stacked on
 
 
 @dataclasses.dataclass(frozen=True)
@@ -358,12 +359,13 @@ def _target(value: Any, where: str, scope: _Scope) -> Target:
         raise SeedError(f"{where} needs the Workstream's repo")
     head = _checked(validate_full_sha, obj["head_sha"], f"{where}.head_sha", "a full 40- or 64-hex commit SHA")
     base = _branch(obj["base_branch"], f"{where}.base_branch")
+    parent = _pr_number(obj["stack_parent_pr"], f"{where}.stack_parent_pr") if "stack_parent_pr" in obj else None
     if "branch" in obj:
         branch = _branch(obj["branch"], f"{where}.branch")
         if branch == base:
             raise SeedError(f"{where}.branch must differ from base_branch")
-        return Target(None, branch, base, head)
-    return Target(_pr_number(obj["pr_number"], f"{where}.pr_number"), None, base, head)
+        return Target(None, branch, base, head, parent)
+    return Target(_pr_number(obj["pr_number"], f"{where}.pr_number"), None, base, head, parent)
 
 
 def parse_card(item: Any, where: str, scope: _Scope) -> None:

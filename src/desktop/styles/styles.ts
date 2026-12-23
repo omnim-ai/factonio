@@ -271,6 +271,15 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-unit-row:has(> .fc2-unit-text) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
 .fc2-unit-text > .fc2-unit-title { line-height: 20px; }
 .fc2-unit-reason { display: block; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); white-space: normal; overflow-wrap: anywhere; }
+/* A linked reference in a reason sentence: a 24px target on the sentence's own line height. */
+.fc2-link.fc2-parent-ref { justify-content: center; min-width: 24px; margin: -5px 0; white-space: nowrap; }
+/* A row whose reason holds a link: the title button covers the row, the link sits above it. */
+.fc2-unit-row--link { position: relative; box-sizing: border-box; }
+.fc2-unit-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; line-height: 20px; text-align: left; cursor: pointer; }
+.fc2-unit-open::after { content: ""; position: absolute; inset: 0; }
+.fc2-unit-open:focus-visible { outline: none; }
+.fc2-unit-open:focus-visible::after { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-unit-row--link .fc2-parent-ref { position: relative; z-index: 1; }
 .fc2-unit-ref { color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-deps { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
 .fc2-deps th { padding: 4px 8px; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-2); text-align: left; white-space: nowrap; }
@@ -394,7 +403,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-pick-text { flex: 1 1 auto; min-width: 0; }
 .fc2-pick-title { display: block; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc2-pick-sub { display: block; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc2-unit-row[aria-current="true"], .fc2-ws[data-current="true"] > .fc2-ws-head { background: var(--fc2-sel); }
+.fc2-unit-row:is([aria-current="true"], [data-current="true"]), .fc2-ws[data-current="true"] > .fc2-ws-head { background: var(--fc2-sel); }
 .fc2-ws[data-current="true"] > .fc2-ws-head { border-radius: var(--fc2-r2); }
 .fc2-work-item { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-work-item[data-needs="true"] { border-color: color-mix(in srgb, var(--fc2-warn) 35%, var(--fc2-line)); }
@@ -411,7 +420,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
   .fc2-work[data-picked="true"] > .fc2-work-list { display: none; }
   .fc2-work[data-picked="false"] > .fc2-work-detail { display: none; }
   /* Stacked: the default selection has no detail on screen, so no row reads as current. */
-  .fc2-work[data-picked="false"] :is(.fc2-pick, .fc2-unit-row)[aria-current="true"]:not(:hover) { background: none; }
+  .fc2-work[data-picked="false"] :is(.fc2-pick, .fc2-unit-row):is([aria-current="true"], [data-current="true"]):not(:hover) { background: none; }
 }
 @media (forced-colors: active) {
   .fc2-picks, .fc2-work-item, .fc2-report { border-color: CanvasText; }

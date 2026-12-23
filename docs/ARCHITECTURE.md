@@ -240,6 +240,10 @@ contract: every label, state, eligibility and change notification a `/v2` client
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.
   Age and eligibility come from `trail.gate_snapshot_ttl_s`, the refresher's own policy. It is display only, never a
   gate verdict, landing or refresh.
+- `stack_parent.py` explains a Queued Unit whose passed Build is stacked on an unlanded PR or MR of its own
+  Workstream (`queue_reason` `stack_parent`). The view memoizes clock-free candidates. The router decides per request
+  which still hold, by the stored Merge Gate snapshot's own deadline and one Decision Trail read of recorded landings.
+  Unclear evidence keeps the ordinary reason. It is display only.
 - `workstream_pause.py` serves `paused` on both reads, `null` when the pause state cannot be established. It is read
   per request, outside every memo. The list reads only its page's rows, in one batch (`orchestrator.listed_paused`).
   After owner status's store checks, one chunked Trail query and one hold Card query feed

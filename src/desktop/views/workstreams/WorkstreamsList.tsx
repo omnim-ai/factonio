@@ -43,7 +43,7 @@ function WorkstreamCard({ ctx, w, labels, go, current }: { ctx: PluginContext; w
     </header>
     <AuditLink key="a" count={w.audit_count} workstream={w.workstream} />
     {w.units.length > 0
-      ? <UnitList key="u" units={w.units} byKey={byKey} labels={labels} doneId={domId('wldone', w.workstream)} current={key => here && current.unit === key} onOpen={key => go({ ws: w.workstream, unit: key, stage: null })} />
+      ? <UnitList key="u" ctx={ctx} units={w.units} byKey={byKey} labels={labels} doneId={domId('wldone', w.workstream)} current={key => here && current.unit === key} onOpen={key => go({ ws: w.workstream, unit: key, stage: null })} />
       : <p key="u" className="fc2-help fc2-ws-pad">{noUnitsCopy(w.framing)}</p>}
   </article>
 }
