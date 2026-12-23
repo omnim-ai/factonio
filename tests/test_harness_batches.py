@@ -168,14 +168,12 @@ class TestBatchApproval(unittest.TestCase):
         for approved in plans:
             for live in plans:
                 with self.subTest(approved=approved.get("hook_batches"), live=live.get("hook_batches")):
-                    def enforce() -> dict[str, Any]:
-                        return ha.enforce_harness_approval("/unused", approval=_held(approved), hooks=approved["hooks"],
-                                                           batch_plan=_plan(live))
-                    if approved is live:
-                        self.assertTrue(enforce()["approved"])
-                    else:
-                        with self.assertRaisesRegex(ha.HarnessApprovalError, "hook_batches plan changed"):
-                            enforce()
+                    outcome = contextlib.nullcontext() if approved is live else self.assertRaisesRegex(
+                        ha.HarnessApprovalError, "hook_batches plan changed")
+                    with outcome:
+                        verdict = ha.enforce_harness_approval("/unused", approval=_held(approved),
+                                                              hooks=approved["hooks"], batch_plan=_plan(live))
+                        self.assertTrue(verdict["approved"])
 
     def test_a_batched_verdict_covers_each_name_only_as_approved(self) -> None:
         batched = _manifest(hook_batches=SPLIT)
