@@ -148,14 +148,15 @@ class TestRetryAllowance(unittest.TestCase):
         self.assertFalse(ra.retry_allowance([], None, gov, True, budget=(True, ""), runs={})["allowed"])
         self.assertFalse(ra.retry_allowance([], 0, gov, True, budget=(True, ""), runs={})["allowed"])
 
-    def test_an_amended_budget_counts_dispatcher_reruns_of_stamped_builds_except_interruptions(self):
-        crashed, limited = {"outcome": "crashed"}, {"outcome": "rate_limited"}
+    def test_an_amended_budget_counts_stamped_builds_never_their_reruns(self):
+        crashed = {"outcome": "crashed"}
         for choice in ra.AMENDMENT_CHOICES:
             with self.subTest(choice=choice):
-                rerun = self.allowance([build(D1)], decision(D1, choice), True, runs={"b": [crashed] * 3})
+                stamped = [build(D1, card_id) for card_id in ("b", "b2", "b3")]
+                rerun = self.allowance(stamped, decision(D1, choice), True)
                 self.assertEqual((rerun["allowed"], rerun["limit"], rerun["decision_id"]), (False, True, D1))
                 self.assertIn("Retry budget exhausted: 2 of 2 retries used", rerun["reason"])
-                spared = self.allowance([build(D1)], decision(D1, choice), True, runs={"b": [crashed, limited, limited]})
+                spared = self.allowance(stamped[:2], decision(D1, choice), True, runs={"b": [crashed] * 9})
                 self.assertTrue(spared["allowed"])
                 self.assertTrue(self.allowance([build(D2)], decision(D1, choice), True, runs={"b": [crashed] * 3})["allowed"])
 
@@ -235,7 +236,8 @@ class TestQuickDirectedCore(unittest.TestCase):
             cases = {  # no rejection of the newest Build in any of them
                 "one Retry left": ([build(), one], {}, "owner why", ("verify", False)),
                 "spent by a Retry": ([build(), one, two], {}, "owner why", (None, True)),
-                "spent by re-runs": ([build(), one], {"b1": [crashed] * 2}, "owner why", (None, True)),
+                # Re-runs of one Build Card never spend a Retry (Build Cards are counted, not runs).
+                "re-runs leave the Retry": ([build(), one], {"b1": [crashed] * 2}, "owner why", ("verify", False)),
                 "blank reason, one Retry left": ([build(), one], {}, " \n", ("none", False)),
                 "blank reason, spent": ([build(), one, two], {}, " \n", ("none", False)),
             }
@@ -746,7 +748,7 @@ class TestOwnerDecision(unittest.TestCase):
             spent = _spawn(tools)["retry_limit"]
             self.assertEqual((spent["decision_id"], spent["awaiting"]), (decision_id, "verify"))
 
-    def test_a_re_run_stamped_build_spends_the_fresh_budget(self):
+    def test_a_repeat_stamped_build_spends_the_fresh_budget_and_its_re_runs_do_not(self):
         tools = _tools()
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
@@ -756,6 +758,7 @@ class TestOwnerDecision(unittest.TestCase):
                 for outcome in ("crashed", "crashed"):
                     conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome) "
                                  "VALUES (?, 'factonio', 'failed', 1, 2, ?)", (first, outcome))
+            self.assertIs(_spawn(tools)["ok"], True)
             before = set(_cards())
             spent = _spawn(tools)
             self.assertIs(spent["ok"], False, spent)
@@ -1711,11 +1714,14 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
             with self.subTest(limit=limit), isolated_hermes_home() as home:
                 _register(home, max_retries=limit)
                 advisory_board("code")
-                receipt = _mechanical_failure()
+                receipts = [_mechanical_failure()]
+                if limit == 1:  # a failed third Build spends the one Retry: its round has no Verify Card
+                    _seed([card("t_b3", "build", 6), card("t_b4", "build", 7)], {})
+                    receipts.append(_mechanical_failure("t_b4"))
                 out = _spawn(tools)
                 card_id = out["task_id"] if limit == 3 else out["retry_limit"]["assessment_task_id"]
                 body = _cards()[card_id]["body"]
-                self.assertEqual(ra.ledger_open_code_ids(body), [f"{receipt}#1"])
+                self.assertEqual(ra.ledger_open_code_ids(body), [f"{receipt}#1" for receipt in receipts])
                 self.assertIn("`t_c1#1`", body.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
                 self.assertEqual(_persisted()[1:], (1, 0) if limit == 3 else (0, 1))
         cases = {"clean ledger": (None, None),

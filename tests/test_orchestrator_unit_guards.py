@@ -303,12 +303,12 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Retry budget exhausted"):
                 spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
 
-    def test_known_interruptions_spend_no_retry_but_unknown_crashes_do(self):
+    def test_runs_spend_no_retry_but_repeat_build_cards_do(self):
         from factonio.orchestrator import spawn_build_card
         from tests.test_glossary_read_compat import EXEMPT_RUNS, insert_task_runs
 
         with isolated_hermes_home() as home:
-            _register(home, max_retries=1)
+            _register(home, max_retries=2)
             _seed([("t_a", "[implement] A", WS, "done", {}), ("t_b", "[implement] A", WS, "blocked", None)],
                   body=UNIT_STAMP)
             insert_task_runs(_board(), "t_b", EXEMPT_RUNS)
@@ -317,7 +317,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
                              {r["card_id"]: r["evidence"] for r in _rows("spawn_build")}[retry["task_id"]])
             insert_task_runs(_board(), retry["task_id"], [{"outcome": "crashed", "error": "pid 9 exited with code 1"},
                                                           EXEMPT_RUNS[2]])
-            with self.assertRaisesRegex(ValueError, r"Retry budget exhausted: 1 of 1 retries used"):
+            with self.assertRaisesRegex(ValueError, r"Retry budget exhausted: 2 of 2 retries used"):
                 spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
             self.assertEqual(len(_tasks()), 3)
 

@@ -10,16 +10,21 @@ import itertools
 import json
 import os
 import sys
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio import summaries  # noqa: E402
 from factonio.projections import dependencies as deps  # noqa: E402
+from factonio.projections import memo  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 from tests.test_v2_workstreams import (  # noqa: E402
     API, T0, _card, _changed, _client, _facts, _fixtures, _home, _pr, _schemas, enrichment_snapshot,
@@ -577,6 +582,104 @@ class TestRoutes(unittest.TestCase):
                 _both(client)
                 _both(client, "ws-other")
             self.assertEqual(_changed(before, enrichment_snapshot(home)), set())
+
+
+class TestWarmReuse(unittest.TestCase):
+    """Reads of ``ws-dag`` while an earlier one is paused inside its projection (it already took its own plan)."""
+
+    def _plan(self, home: Path, units: int) -> None:
+        _spec_path(home, "ws-dag").write_text(_dag(*(f"{n}. `unit-{n}`: x (depends on: none)"
+                                                     for n in range(1, units + 1))), encoding="utf-8")
+
+    def _read(self, client: Any) -> tuple[dict[str, Any], int]:
+        """The detail and how many Workstreams its read projected."""
+        with mock.patch.object(ws, "project_view", side_effect=ws.project_view) as project:
+            response = client.get(f"{API}/v2/workstreams/ws-dag")
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json(), project.call_count
+
+    def _overlap(self, home: Path, client: Any, meanwhile: Callable[[], None] = lambda: None
+                 ) -> tuple[dict[str, Any], dict[str, Any], int]:
+        """``(late detail, current detail, projections)``: a read of plan 1 finishing after a whole read of plan 2."""
+        entered, release, calls, real = threading.Event(), threading.Event(), list[str](), ws.project_view
+
+        def project(facts: Any) -> Any:
+            calls.append(facts.workstream)
+            if len(calls) == 1:
+                entered.set()
+                self.assertTrue(release.wait(15))
+            return real(facts)
+
+        def get() -> dict[str, Any]:
+            response = client.get(f"{API}/v2/workstreams/ws-dag")
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        with mock.patch.object(ws, "project_view", project), ThreadPoolExecutor(2) as pool:
+            self._plan(home, 1)
+            late = pool.submit(get)
+            try:
+                self.assertTrue(entered.wait(10))
+                self._plan(home, 2)
+                current = pool.submit(get).result(10)
+                meanwhile()
+            finally:
+                release.set()
+            return late.result(10), current, len(calls)
+
+    def test_warm_reuse_after_overlap_projects_only_new_plans(self):
+        with _seeded() as (home, client):
+            self._read(client)
+            late, current, work = self._overlap(home, client)
+            (first, n1), (quiet, n2) = self._read(client), self._read(client)
+            self._plan(home, 3)
+            (changed, n3), (again, n4) = self._read(client), self._read(client)
+            self.assertEqual([work, n1, n2, n3, n4], [2, 0, 0, 1, 0])
+            self.assertEqual((first, quiet, again), (current, current, changed))
+            for units, body in enumerate((late, current, changed), 1):
+                self.assertEqual(len(body["dependency_plan"]["nodes"]), units)
+                memo.clear()
+                self._plan(home, units)
+                self.assertEqual(self._read(client), (body, 1))
+
+    def _name(self, card: str) -> None:
+        """A first `summaries.db` row for ``card``, which must move the store; ``ws-dag`` reads only ``t_docs``."""
+        before = ws._stat_token(summaries.summaries_db_path())
+        summaries.put_ready_sync("card_name", card, {"title": f"[build] {card}"}, {"name": f"Named {card}"})
+        self.assertNotEqual(ws._stat_token(summaries.summaries_db_path()), before)
+
+    def test_warm_reuse_after_overlap_outlives_unrelated_summary_writes_only(self):
+        def write() -> None:
+            self._name("t_x")
+
+        def nothing() -> None:
+            pass
+
+        for during, after in ((write, nothing), (nothing, write)):
+            with self.subTest(during=during.__name__), _seeded() as (home, client):
+                self._name("t_w")  # creating the store re-keys every view
+                self._read(client)
+                _, current, _ = self._overlap(home, client, during)
+                after()
+                self.assertEqual([self._read(client) for _ in range(2)], [(current, 0)] * 2)
+                self._name("t_y")  # the evidence of the current plan is checked again, not trusted
+                self.assertEqual(self._read(client), (current, 0))
+                self._name("t_docs")
+                changed, work = self._read(client)
+                self.assertEqual((work, self._read(client)), (1, (changed, 0)))
+                memo.clear()
+                self.assertEqual(self._read(client), (changed, 1))
+
+    def test_warm_reuse_after_overlap_never_serves_a_raced_projection(self):
+        with _seeded() as (home, client):
+            self._read(client)
+            self._overlap(home, client, lambda: self._name("t_docs"))
+            for units in (2, 1):  # the write landed after plan 2 was read and while plan 1 was projecting
+                self._plan(home, units)
+                body, work = self._read(client)
+                self.assertEqual((work, self._read(client)), (1, (body, 0)))
+                memo.clear()
+                self.assertEqual(self._read(client), (body, 1))
 
 
 if __name__ == "__main__":

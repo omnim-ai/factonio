@@ -22,6 +22,17 @@ def resolve_calling_session_id(explicit: Optional[str] = None) -> Optional[str]:
     return None
 
 
+def calling_session_identity(explicit: Optional[str] = None) -> tuple[str, ...]:
+    """What tells one calling chat session from another: the explicit session id and the chat its Cards subscribe to.
+    The message id is left out, so a later message of the same chat is the same caller."""
+    try:
+        from gateway.session_context import get_session_env
+    except ImportError:
+        return (explicit or "",)
+    names = ("HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_THREAD_ID", "HERMES_SESSION_KEY")
+    return (explicit or "", *(get_session_env(name, "") or "" for name in names))
+
+
 def _auto_subscribe_enabled() -> bool:
     """``kanban.auto_subscribe_on_create`` (default ``True``; an unreadable config keeps the default)."""
     try:

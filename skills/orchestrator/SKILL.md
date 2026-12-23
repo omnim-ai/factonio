@@ -48,6 +48,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 1. For a finished Change, call `factonio_spawn_verify(repo, workstream, change_id, impl_card_id, head_sha, unit)`. Two stages:
    - **Mechanical Verification (zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `mechanical_verify` receipt. `fail` / `pending` fails fast with zero cards: route `public_errors` to a Retry. `holdout/` is never executed.
+   - **Read `state` first:** `running` is no Verdict; the same Verify finishes on its own. Follow it with `factonio_status(verify_run_id=...)`, never a second start. Finished `pending` CI is a block: start again once CI settles. Lost handle: check Trail and Cards first ([reference](references/workflow-reference.md)).
    - **AI Verification:** `factonio:verify-code` (Code Check: `spec.md` + diff, never `holdout/`) and `factonio:verify-behavior` (Behavior Check, Exploratory Checks only: artifact + acceptance + `holdout/`, never source); neither repeats Mechanical Verification checks.
 2. `.factonio/verify.md` is Behavior Check's playbook and Build's contract, never Code Check's. Bootstrap with `factonio_bootstrap_verify` (`action=init`); refresh on `severity: stale`.
    - **Formal upkeep:** on `stale_formal_specs`, run `factonio:verify-formal` upkeep before trusting it.

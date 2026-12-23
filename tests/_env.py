@@ -79,6 +79,13 @@ def _join_gate_refresher() -> None:
                 worker.join()
 
 
+def _join_verify_runs() -> None:
+    """Wait for a Verify the spawn tool left running past its reply: it writes to this home's stores."""
+    for thread in threading.enumerate():
+        if thread.name == "factonio-verify-run":
+            thread.join()
+
+
 ANYIO_WORKER = "AnyIO worker thread"  # TestClient runs sync routes on it; it exits when its request loop closes
 
 
@@ -167,6 +174,7 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
                 yield home
         finally:
             _join_gate_refresher()
+            _join_verify_runs()
             for k, v in saved.items():
                 if v is None:
                     os.environ.pop(k, None)

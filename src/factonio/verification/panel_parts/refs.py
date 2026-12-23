@@ -128,7 +128,8 @@ def _terminal_provider_proven(run: Mapping[str, Any]) -> bool:
 
 
 def run_spends_retry(run: Any) -> bool:
-    """Does this run consume the Unit's Retry budget? Only a proven provider or operator interruption does not."""
+    """Is this run a budgeted execution of an unstamped Build Card (`kpi.unit_executions`)? Only a proven provider or
+    operator interruption is not. A Unit's Retry budget counts Build Cards (`summarize_unit_retries`), never runs."""
     if not isinstance(run, Mapping):
         return True
     outcome, error = run.get("outcome"), run.get("error")
@@ -140,17 +141,19 @@ def run_spends_retry(run: Any) -> bool:
 
 
 def task_budgeted_runs(runs_by_task: Mapping[Any, Any], task_id: Any) -> int:
-    """A Build card's budgeted executions: its runs that spend a Retry; a card with no runs yet reserves one."""
+    """An unstamped Build Card's `run_spends_retry` runs; a card with no runs yet reserves one."""
     runs = runs_by_task.get(task_id)
     if not isinstance(runs, (list, tuple)) or not runs:
         return 1
     return sum(1 for run in runs if run_spends_retry(run))
 
 
-def retry_entry(workstream: str, unit: Optional[str], card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int]) -> dict[str, Any]:
+def retry_entry(workstream: str, unit: Optional[str], card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int],
+                retries: int) -> dict[str, Any]:
+    """One Unit's budget entry: ``executions`` is the free first Build Card plus the ``retries`` charged later ones;
+    ``run_count`` stays raw history."""
     run_count = sum(task_run_count(runs, tid) for tid in card_ids)
-    executions = sum(task_budgeted_runs(runs, tid) for tid in card_ids)
-    retries = max(0, executions - 1)
+    executions = retries + 1
     return {
         "workstream": workstream,
         "unit": unit,

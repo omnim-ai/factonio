@@ -72,7 +72,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
-    "harness/flags.py", "harness/o11y_starter.py", "harness/arch_starter.py",
+    "harness/flags.py", "harness/resource_queue.py", "harness/o11y_starter.py", "harness/arch_starter.py",
     "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py",
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
     "verification/rounds.py", "verification/retry_assessment.py", "verification/review_correction.py",
@@ -1030,6 +1030,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                          {p: dep if p.endswith("dep_policy.py") else reports if "/reports" in p else
                           ["tests.test_v2_taxonomy"] if p.endswith("projections/taxonomy.py") else
                           ["tests.test_harness_gap_report"] if p.endswith("harness/gaps.py") else
+                          ["tests.test_resource_queue.TestQueueCore"] if p.endswith("harness/resource_queue.py") else
                           ["tests.test_feature_flags"] if p.endswith("harness/flags.py") else
                           ["tests.test_o11y_starters"] if p.endswith("harness/o11y_starter.py") else
                           ["tests.test_python_architecture_rules"] if p.endswith("harness/arch_starter.py") else
@@ -1043,7 +1044,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                           if p.endswith("/review_correction.py") else
                           ["tests.test_retry_limit"] if p.endswith(("/retry_assessment.py", "/retry_wake_notice.py")) else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
-                             *(["tests.test_mutation_hardening", *(["tests.test_findings_ledger"]
+                             *(["tests.test_mutation_hardening", *(["tests.test_findings_ledger", "tests.test_round_charge"]
                                                                        if p.endswith("/panel.py") else [])]
                                if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]

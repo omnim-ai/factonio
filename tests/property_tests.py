@@ -1440,8 +1440,7 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         self.assertEqual(out["max_retries"], valid)
         for entry in out["by_unit"].values():
             self.assertEqual(entry["retries"], max(0, entry["executions"] - 1))
-            self.assertGreaterEqual(entry["executions"], entry["card_count"])
-            self.assertGreaterEqual(entry["executions"], entry["run_count"])
+            self.assertEqual(entry["executions"], entry["card_count"])  # no Verdict passed: every repeat is charged
             allowed, _ = verification.check_unit_retry_budget(entry, limit)
             self.assertEqual(allowed, valid is not None and entry["executions"] <= valid)
             if valid is not None:

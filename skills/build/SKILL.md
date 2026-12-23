@@ -77,6 +77,7 @@ The diff against `origin/<base>` is clean:
 - **Behavioral tests:** assert observable behavior, not helper calls.
 - **Small verifiable commits:** prefer commits that build, pass and do one thing; moves apart from behavior.
 - **Test placement (suggested):** the owning domain suite and shared fixtures, each rule tested once at its lowest layer (pure core); only a `spec.md`/`repro/` destination binds.
+- **Test cost:** a permanent test fails for a wrong behavior you can name; temporary probes don't ship. A full setup (Repository, server, browser, landing) repeats only for cases a cheaper check cannot show.
 - **Mutation-hardening tests:** with a `mutation` hook, a dedicated test file (e.g. `tests/test_mutation_hardening.py`) can hold mutant-killing tests.
 
 ### 2c. Stacked Units
