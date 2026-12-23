@@ -23,7 +23,8 @@ from ..verification.retry_assessment import RETRY_LIMIT_DECISION
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
-_RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha", "block_kind")
+_RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha", "block_kind", "id",
+               "unreadable")
 # What `unit_history.crash_stop` reads: crashes, the breaker's give-up, and whatever replaces or clears it.
 STOP_EVENTS = ("crashed", "timed_out", "protocol_violation", "gave_up", "blocked", "block_loop_detected", "unblocked",
                "completed")
@@ -31,17 +32,20 @@ STOP_EVENTS = ("crashed", "timed_out", "protocol_violation", "gave_up", "blocked
 
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
     """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded, the kind of
-    the block that ended it and only the budget evidence `run_spends_retry` reads: the error of a crashed or reclaimed run, a crashed run's metadata) and
-    its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
+    the block that ended it, its id, whether its metadata is ``unreadable`` (present but no JSON object; absent is not)
+    and only the budget evidence `run_spends_retry` reads: the error of a crashed or reclaimed run, a crashed run's
+    metadata) and its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
     error = "CASE WHEN r.outcome IN ('crashed', 'reclaimed') THEN r.error END" \
         if "error" in table_columns(conn, "task_runs") else "NULL"
     block = "CASE WHEN r.outcome = 'blocked' THEN (SELECT CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, " \
             "'$.kind') END FROM task_events e WHERE e.run_id = r.id AND e.task_id = t.id AND e.kind IN ('blocked', " \
             "'block_loop_detected') ORDER BY e.id DESC LIMIT 1) END" if has_table(conn, "task_events") else "NULL"
+    unreadable = "CASE WHEN r.metadata IS NULL THEN 0 WHEN json_valid(r.metadata) THEN json_type(r.metadata) <> 'object' " \
+                 "ELSE 1 END"
     rows = chunked_in_query(conn, f"SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, {error}, CASE WHEN "
                             "r.outcome = 'crashed' THEN r.metadata END, CASE WHEN json_valid(r.metadata) THEN "
-                            f"json_extract(r.metadata, '$.head_sha') END, {block} FROM tasks t LEFT JOIN task_runs r ON "
-                            f"r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
+                            f"json_extract(r.metadata, '$.head_sha') END, {block}, {unreadable} FROM tasks t LEFT JOIN "
+                            f"task_runs r ON r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
                             "ORDER BY t.rowid, r.id", list(names))
     runs: dict[str, list[dict[str, Any]]] = {}
     seq: dict[str, int] = {}
@@ -49,7 +53,8 @@ def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str,
         seq[str(row[0])] = int(row[1])
         if row[2] is not None:
             head = row[8].lower() if isinstance(row[8], str) and FULL_SHA_RE.fullmatch(row[8].lower()) else None
-            runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, (*row[3:8], head, row[9]), strict=True)))
+            values = (*row[3:8], head, row[9], row[2], bool(row[10]))
+            runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, values, strict=True)))
     return runs, seq
 
 

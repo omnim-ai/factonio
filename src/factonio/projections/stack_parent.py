@@ -143,13 +143,21 @@ def _key(pr: Any, repos: Mapping[str, Repo]) -> Optional[tuple[str, Any]]:
     return (repo.path.lower(), pr.get("number")) if repo is not None else None
 
 
+def _doubt(row: Mapping[str, Any], runs: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether a run with ``unreadable`` metadata is newer (by run id) than the Build's last run that readably names its
+    target (``target_run``): what the Build then worked on is unknown."""
+    return max((r["id"] for r in runs if r["unreadable"]), default=0) > (row.get("target_run") or 0)
+
+
 def evidence(rows: Sequence[Mapping[str, Any]], builds: Iterable[Mapping[str, Any]], targets: Iterable[Mapping[str, Any]],
-             gates: Iterable[Mapping[str, Any]], repos: Mapping[str, Repo]) -> dict[str, Candidate]:
+             gates: Iterable[Mapping[str, Any]], repos: Mapping[str, Repo],
+             runs: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, Candidate]:
     """``{Build id: candidate}`` of one Workstream: each of its Build Cards (``builds``: `card_memo.build_stamps` of
     the snapshot ``rows``) stamped on a Change the Workstream itself serves (a Card of ``rows`` works on it, `_serves`)
-    whose stored observation in ``gates`` proves it unmerged at its ``targets`` head (`change_gate_targets`). Every
-    collection is read once."""
+    whose stored observation in ``gates`` proves it unmerged at its ``targets`` head (`change_gate_targets`). A Build in
+    `_doubt` over its ``runs`` (`workstream_reads.load_runs`) neither waits nor serves. Every collection is read once."""
     ids = {b["id"] for b in builds}
+    rows = [r for r in rows if str(r.get("id")) not in ids or not _doubt(r, runs.get(str(r.get("id")), ()))]
     parents = {str(r["id"]): p for r in rows if str(r.get("id")) in ids and (p := stamped_parent(r)) is not None}
     wanted = set(parents.values())
     served = {key for r in rows if (key := _key(r.get("pr"), repos)) in wanted and _serves(r, repos)}

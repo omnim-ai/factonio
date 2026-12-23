@@ -752,7 +752,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
             batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stop_events=stops, stacks=stack_parent.evidence(
-                snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes))
+                snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
     if reviewed is not None:
