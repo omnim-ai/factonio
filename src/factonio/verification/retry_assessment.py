@@ -32,6 +32,9 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   Non-goals), which the Define handoff gate compares with the amended ``spec.md``.
 - **Promise approval** (`promise_approved`): the owner's ``promise_approval`` row authorizes exactly one amendment
   Card (id, Workstream, Unit, stamped digest) to hand off a changed promise, and nothing else.
+- **Selected findings** (`select_findings`): the Orchestrator may name current open findings as the reason for a Retry;
+  each must come from the newest recorded round of the Unit's newest done Build. A selection is only a reason: the
+  allowance above, mandatory corrections and every gate stay as they are.
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one; a header whose
   amendment stamps are duplicated or malformed fails closed (`amendment_stamps`).
 """
@@ -46,17 +49,24 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import (
     AMENDMENT_REASONS as AMENDMENT_REASONS, ASSESS_PHASE, REJECT_VERDICTS, RETRY_OUTCOMES as OUTCOMES,
-    contains_holdout_reference,
+    SPECIALIST_PHASE, VERIFY_PHASES, contains_holdout_reference,
 )
 from .findings_ledger import (
-    GROUP_OPEN_CODE, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, ledger_groups, repair_saw,
+    GROUP_OPEN_CODE, LANE_VERDICTS, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, card_lane, finding_failures,
+    ledger_groups, repair_saw, unfinished_verify_cards, unit_builds,
 )
+from .land_gate import SPECIALIST_VERDICTS
 from .panel import (
-    card_targets, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug,
+    card_targets, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug,
     summarize_unit_retries,
 )
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
-from .review_correction import build_corrections, correction_failures
+from .pause import round_card_ids, round_lane_ids
+from .review_correction import (
+    SEED_BRANCH_RE, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, build_corrections, completed_run,
+    correction_failures, delivery_target, header_stamp as _one, lane_cards, repo_names, reports_target, round_target,
+    selection_refusal, specialist_finding,
+)
 from .rounds import board_order, round_lanes
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
@@ -74,8 +84,6 @@ _DECISION_ID = r"d_[0-9a-f]{12}"
 _RETRY_DECISION_RE = re.compile(rf"^- Retry decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _ENTRY_ID_RE = re.compile(r"^- `([^`\n]+)` \(lane `", re.MULTILINE)
-_WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
-_SEED_BRANCH_RE = re.compile(r"^- Seed branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 _PREVIOUS_BUILD_RE = re.compile(r"^- Previous Build Card: `([^`\n]+)`", re.MULTILINE)
 REPEATED_LABEL = "- Repeated blockers:"
 _REPEATED_RE = re.compile(rf"^{REPEATED_LABEL} (`[^`\n]+`(?: `[^`\n]+`)*)[ \t]*$", re.MULTILINE)
@@ -92,11 +100,6 @@ PROMISE_APPROVAL_SURFACE = ("`hermes factonio retry-decision <repo> --workstream
 
 
 # --- Trusted header stamps ---------------------------------------------------------------------------------------
-
-
-def _one(pattern: re.Pattern[str], body: Any) -> Optional[str]:
-    found = pattern.findall(card_header_block(body))
-    return found[0] if len(found) == 1 else None
 
 
 def parse_retry_decision_stamp(body: Any) -> Optional[str]:
@@ -185,11 +188,6 @@ def governing_decision(rows: Sequence[Any], unit: Optional[str]) -> Optional[dic
 def _assessment_card(tasks: Sequence[Any], card_id: str) -> Optional[Mapping[str, Any]]:
     card = next((t for t in tasks if isinstance(t, Mapping) and str(t.get("id")) == card_id), None)
     return card if card is not None and classify_phase_from_card(card) == ASSESS_PHASE else None
-
-
-def assessment_stamps(body: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """The ``(Repository, Workstream, Unit)`` an assessment Card's trusted header is stamped for."""
-    return _one(REPO_LINE_RE, body), _one(_WORKSTREAM_RE, body), parse_unit_slug(body)
 
 
 def bound_amendments(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], workstream: str,
@@ -402,7 +400,7 @@ def _branch_roots(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any]) 
     for build in builds:
         local = card_targets({}, list(runs.get(build["id"]) or []))[1]
         if local is not None:
-            source = _one(_SEED_BRANCH_RE, build.get("body")) or local["branch"]
+            source = _one(SEED_BRANCH_RE, build.get("body")) or local["branch"]
             roots[local["branch"]] = roots.get(source, source)
     return roots
 
@@ -716,7 +714,7 @@ def amendment_binding_failures(card: Optional[Mapping[str, Any]], *, workstream:
     body = card.get("body")
     out = [] if classify_phase_from_card(card) == "define" else [f"{card.get('id')} is no Define Card"]
     stamps = amendment_stamps(body)[1]
-    got = (_one(_WORKSTREAM_RE, body), parse_unit_slug(body), stamps.reason if stamps else None,
+    got = (_one(WORKSTREAM_RE, body), parse_unit_slug(body), stamps.reason if stamps else None,
            stamps.decision_id if stamps else None)
     if got != (workstream, unit, reason, decision_id):
         out.append(f"{card.get('id')} is stamped for Workstream {got[0]!r}, Unit {got[1]!r}, amendment {got[2]!r} "
@@ -880,3 +878,116 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
         f"## Brief\n{brief.strip()}\n"
         f"{ledger}"
     )
+
+
+# --- Selected findings: a Retry the Orchestrator requests for named findings ---------------------------------------
+
+
+def _current_delivery(facts: FindingFacts) -> tuple[Mapping[str, Any], Mapping[str, Any], ReviewTarget]:
+    """``(newest Build, its governing round's row, their one target)``; ``ValueError`` when the Unit's newest Build
+    is not done, delivered no exact target, or is not what the newest recorded round reviewed."""
+    builds = unit_builds(facts.tasks, facts.unit)
+    if not builds:
+        raise selection_refusal("the Unit has no Build to continue")
+    build = builds[-1]
+    if not completed_run(facts.runs, build)[0]:
+        raise selection_refusal(f"the Unit's newest Build {build['id']} is not done; an earlier Build's review is superseded")
+    target = delivery_target(facts, build)
+    if target is None:
+        raise selection_refusal(f"Build {build['id']} records no single Repository, Change (or branch and base) and full head")
+    row = next((r for r in reversed(facts.rounds) if r["evidence"].get("unit") == facts.unit
+                and not r.get("is_superseded")), None)
+    if row is None:
+        raise selection_refusal(f"no recorded Verify round of the Unit covers Build {build['id']}; run Verify first")
+    linked = str(row.get("card_id") or "")
+    twins = [] if linked else [b for b in builds[:-1] if delivery_target(facts, b) == target]
+    if linked not in ("", str(build["id"])) or twins or round_target(row["evidence"]) != target \
+            or str(row.get("repo_slug") or "").lower() not in repo_names(facts.repo):
+        raise selection_refusal(f"the Unit's newest Verify round did not review exactly what Build {build['id']} delivered; "
+                          "run Verify on that Build")
+    return build, row, target
+
+
+def _reviewed(facts: FindingFacts, card_id: str, build: Mapping[str, Any], target: ReviewTarget) -> bool:
+    """Is ``card_id`` a Card of exactly this Build's round: it `reports_target`, one active round names it, it is
+    linked to no other Build and is newer than this one?"""
+    order = [str(t["id"]) for t in board_order(facts.tasks)]
+    card = next((t for t in facts.tasks if str(t["id"]) == card_id), None)
+    rostering = [r for r in facts.rounds if not r.get("is_superseded") and card_id in round_lane_ids(r["evidence"])]
+    others = {str(t["id"]) for t in facts.tasks if classify_phase_from_card(t) == "build"} - {str(build["id"])}
+    return card is not None and reports_target(facts, card, target) and len(rostering) == 1 \
+        and not others & {str(p) for p in card.get("parents") or ()} \
+        and order.index(card_id) > order.index(str(build["id"]))
+
+
+def _lane_reported(facts: FindingFacts, card_id: str, lane: str, row: Mapping[str, Any]) -> bool:
+    """Did built-in Card ``card_id`` report a Verdict of its own ``lane`` (and Panel)?"""
+    card = next(t for t in facts.tasks if str(t["id"]) == card_id)
+    _, meta = completed_run(facts.runs, card)
+    panel = parse_panel_tag(card.get("body")) or {}
+    return card_lane(card) == lane and panel.get("panel_id") == row["evidence"].get("panel_id") \
+        and meta.get("verdict") in LANE_VERDICTS[lane]
+
+
+def _unrecorded_reviews(facts: FindingFacts, build: Mapping[str, Any]) -> list[str]:
+    """The Unit's Verify Cards newer than ``build`` that no recorded round names: which review is current is unknown."""
+    order = board_order(facts.tasks)
+    newer = order[[str(t["id"]) for t in order].index(str(build["id"])) + 1:]
+    named = {i for r in facts.rounds for i in round_lane_ids(r["evidence"])}
+    return [str(t["id"]) for t in newer if parse_unit_slug(t.get("body")) == facts.unit
+            and classify_phase_from_card(t) in (*VERIFY_PHASES, SPECIALIST_PHASE)
+            and str(t.get("status") or "").strip().lower() not in ("archived", "cancelled") and str(t["id"]) not in named]
+
+
+def _current_round(facts: FindingFacts) -> tuple[Mapping[str, Any], ReviewTarget, dict[str, str], dict[str, Any]]:
+    """``(newest Build, target, built-in lanes by Card id, rostered reviewers by Card id)`` of the Unit's current
+    round, once every built-in lane and required reviewer finished on it (an unselected advisory is never waited on)."""
+    build, row, target = _current_delivery(facts)
+    needed, roster = round_card_ids(row["evidence"]), facts.reviewers.get(str(row["id"]))
+    if needed is None or roster is None:
+        raise selection_refusal("the newest Verify round's record is incomplete or malformed; run a fresh Verify")
+    lanes, reviewers = lane_cards(row["evidence"]), {str(r["card_id"]): r for r in roster if r["card_id"]}
+    open_cards = unfinished_verify_cards(facts.tasks, facts.unit) or _unrecorded_reviews(facts, build)
+    bad = open_cards or [i for i in needed if not _reviewed(facts, i, build, target) or not (
+        _lane_reported(facts, i, lanes[i], row) if i in lanes else reviewers[i]["state"] in SPECIALIST_VERDICTS)]
+    if bad:
+        raise selection_refusal(f"required review {', '.join(bad)} is unfinished or not bound to Build {build['id']}'s round; "
+                          "finish it or run a fresh Verify")
+    return build, target, lanes, reviewers
+
+
+def _code_finding(facts: FindingFacts, fid: str, lane: str, item: Any) -> dict[str, Any]:
+    entry = next((e for e in facts.ledger["entries"] if e["id"] == fid), None)
+    kind = item.get("kind") if isinstance(item, Mapping) else None
+    if kind in ("scenario", "verification"):
+        raise selection_refusal(f"{fid} is a {kind} finding; it needs a scenario or verification fix and re-Verify, not a Build")
+    if entry is None or entry["status"] != "open" or kind != "code" or finding_failures(lane, 1, item):
+        raise selection_refusal(f"{fid} is not an open, valid `code` finding of its {lane} lane")
+    return {"id": fid, "by": f"lane `{lane}`", "evidence": {"severity": entry["severity"], **entry["evidence"]}}
+
+
+def select_findings(facts: FindingFacts, ids: Sequence[str]) -> tuple[ReviewTarget, Mapping[str, Any], list[dict[str, Any]]]:
+    """``(reviewed target, the Build that delivered it, the selected findings)`` when every id of ``ids`` is current
+    open evidence a Build can repair, else ``ValueError`` for the whole selection.
+
+    Only the Unit's newest done Build and the newest recorded round of exactly its target count: an open ``code``
+    finding of a built-in lane (either severity) or a finding of any specialist's ``reject``. This permits a Retry;
+    it makes nothing mandatory and changes no Verdict, gate or allowance."""
+    build, target, lanes, reviewers = _current_round(facts)
+    cards = {str(t["id"]): t for t in facts.tasks}
+    out = []
+    for fid in ids:
+        card_id, _, ordinal = fid.partition("#")
+        if card_id not in lanes and (card_id not in reviewers or not _reviewed(facts, card_id, build, target)):
+            raise selection_refusal(f"{fid} is not from the current Verify round of Build {build['id']}, or its Card reports "
+                                    "another target")
+        run, meta = completed_run(facts.runs, cards[card_id])
+        recorded = meta.get("findings")
+        found: list[Any] = recorded if isinstance(recorded, list) else []
+        if int(ordinal) > len(found):
+            raise selection_refusal(f"{fid} is past the findings Card {card_id} currently records")
+        item = found[int(ordinal) - 1]
+        finding = _code_finding(facts, fid, lanes[card_id], item) if card_id in lanes else \
+            specialist_finding(facts, fid, reviewers[card_id], item)
+        out.append({**finding, "card_id": card_id, "run_id": run.get("id")})
+    return target, build, out

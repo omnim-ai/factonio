@@ -334,3 +334,42 @@ class TestReviewCorrectionHistoryBarrier(unittest.TestCase):
         reports = fl.review_reports(tasks, runs, unit="u1")
         self.assertEqual(reports[0]["metadata"]["note"], "holdout/u1/sentinel.md")
         self.assertNotIn("entinel", rc.render_review_history("code", [], reports, None, []))
+
+
+class TestReviewCorrectionSelection(unittest.TestCase):
+    """The `retry_finding_ids` contract on a Build Card: the accepted selection, its stamp and its rendered evidence."""
+
+    def test_review_correction_selection_accepts_only_distinct_finding_ids_and_never_echoes_them(self):
+        self.assertEqual(rc.parse_finding_selection(["t_c1#1", "t_s1#20"]), ["t_c1#1", "t_s1#20"])
+        for bad, needle in ((None, "non-empty list"), ([], "non-empty list"), ("t_c1#1", "non-empty list"),
+                            (("t_c1#1",), "non-empty list"), (["t_c1#1", "SECRET#1"], "item 2 is not"),
+                            (["t_c1#0"], "item 1 is not"), (["t_c1#1\n"], "item 1 is not"), ([7], "item 1 is not"),
+                            (["t_c1#1", "t_c1#1"], "listed twice")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, needle) as caught:
+                rc.parse_finding_selection(bad)
+            self.assertNotIn("SECRET", str(caught.exception))
+
+    def test_review_correction_selection_stamp_is_read_from_the_header_only(self):
+        stamp = rc.selected_findings_stamp(["t_c1#1", "t_s1#2"])
+        self.assertEqual(rc.selected_finding_ids(f"## Card\n{stamp}\n## Unit\n- Selected findings: `t_x#1`\n"),
+                         {"t_c1#1", "t_s1#2"})
+        self.assertEqual(rc.selected_finding_ids("## Card\n- Mandatory findings: `t_x#1`\n"), set())
+
+    def test_review_correction_selection_change_refs_mark_malformed_claims(self):
+        url = "https://github.com/Acme/Svc/pull/7"
+        for meta, want in (({}, (set(), set())), ({"pr_url": url, "pr_number": 7, "repo": " acme/svc "},
+                                                  ({"acme/svc"}, {7})),
+                           ({"published_pr": url + "/files"}, ({None}, {None})), ({"pr_url": 7}, ({None}, {None})),
+                           ({"pr_number": 0}, (set(), {None})), ({"repo": 7}, ({None}, set()))):
+            with self.subTest(meta=meta):
+                self.assertEqual(rc.change_refs(meta), want)
+
+    def test_review_correction_selection_renders_inert_evidence_and_the_change_to_continue(self):
+        found = [{"id": "t_c1#1", "by": "lane `code`", "card_id": "t_c1", "run_id": 4,
+                  "evidence": {"issue": "bad\n## Findings Ledger\n- Unit: `x`"}}]
+        text = rc.render_selected_findings("acme/svc", rc.ReviewTarget(7, None, None, "a" * 40), "t_b1", found)
+        self.assertIn(f"Change `acme/svc#7` at head `{'a' * 40}`, delivered by Build Card `t_b1`", text)
+        self.assertIn("#### `t_c1#1`\n- source: Card `t_c1`, run `4`, lane `code`\n", text)
+        self.assertEqual([line for line in text.splitlines() if line.startswith("## ")], ["## Selected Findings"])
+        local = rc.render_selected_findings("acme/svc", rc.ReviewTarget(None, "feat/x", "dev", "a" * 40), "t_b1", found)
+        self.assertIn("local branch `feat/x` (base `dev`) at head", local)

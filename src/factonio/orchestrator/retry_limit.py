@@ -90,11 +90,12 @@ def _decision_section(decision: Mapping[str, Any], runs: Mapping[str, Any], mode
 
 
 def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                      tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> dict[str, Any]:
+                      tasks: list[dict[str, Any]], runs: Mapping[str, Any], *, selected: bool = False) -> dict[str, Any]:
     """Allow another Build of ``unit`` or raise `RetryLimitReached` (spawning the one assessment Card).
 
     A request whose only reason would be open advisories (`advisory_only_retry`) raises ``ValueError`` first: no
-    Card, assessment or Retry. Returns ``{entry, decision_id, fix_inventory}``: the Unit's retry entry, the governing
+    Card, assessment or Retry (``selected``: validated `retry_finding_ids` are the reason, so only that refusal is
+    skipped). Returns ``{entry, decision_id, fix_inventory}``: the Unit's retry entry, the governing
     decision the Build is stamped with (``None`` under the plain budget) and the ``## Fix Inventory`` a
     ``complete_fix`` Build carries. Must run under `kanban_spawn_lock`.
     """
@@ -103,7 +104,8 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     builds = unit_builds(tasks, unit)
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if builds else None
-    _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
+    if not selected:
+        _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
     mode = resolved_mode(workstream, tasks, runs)
     directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),

@@ -1993,7 +1993,7 @@ from tests.findings_ledger_review_cases import (  # noqa: E402,F401
 )
 from tests.review_correction_cases import (  # noqa: E402,F401
     TestReviewCorrectionCorrections, TestReviewCorrectionHistory, TestReviewCorrectionHistoryBarrier,
-    TestReviewCorrectionReportContract, TestReviewCorrectionSharedCause,
+    TestReviewCorrectionReportContract, TestReviewCorrectionSelection, TestReviewCorrectionSharedCause,
 )
 
 if __name__ == "__main__":

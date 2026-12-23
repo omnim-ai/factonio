@@ -830,7 +830,7 @@ def _shown_id(value: str) -> str:
     return f"`{value}`" if _FINDING_ID_RE.fullmatch(value) else "an id that is not a finding id"
 
 
-def _finding_failures(lane: str, n: int, item: Any) -> list[str]:
+def finding_failures(lane: str, n: int, item: Any) -> list[str]:
     if not isinstance(item, Mapping):
         return [f"findings[{n}] must be an object with rule, severity and kind"]
     out = [] if _nonblank(item.get("rule")) else [f"findings[{n}].rule must be a non-blank string"]
@@ -933,7 +933,7 @@ def verify_handoff_failures(lane: str, prior: Optional[Mapping[str, tuple[str, s
     if not isinstance(findings, list):
         failures.append("findings must be a list of finding objects (empty when there is none)")
         findings = []
-    failures += [line for n, item in enumerate(findings, start=1) for line in _finding_failures(lane, n, item)]
+    failures += [line for n, item in enumerate(findings, start=1) for line in finding_failures(lane, n, item)]
     if repro_detail and lane == "code":
         failures += [line for n, item in enumerate(findings, start=1) for line in _repro_failures(n, item)]
     failures += _coverage_failures(meta.get("coverage"))
