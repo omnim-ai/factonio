@@ -172,6 +172,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-item-act { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 400px; padding: 6px 8px; }
 .fc2-item-body { display: flex; flex-direction: column; gap: 12px; margin: 4px 4px 0; padding: 12px 8px 8px 33px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); }
 .fc2-item-context { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; }
+/* A rejection's review and round, over what failed. */
+.fc2-item-review { display: block; color: var(--fc2-fg-1); font-weight: 600; overflow-wrap: anywhere; }
 .fc2-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 /* The one filled action of a page detail: the first served action of the selected needs-you item. */
 :is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"] > .fc2-act:first-child:not(.fc2-confirm) .fc2-btn:is([data-action="run"], [data-action="hold"], [data-action="open-confirm"]) { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }

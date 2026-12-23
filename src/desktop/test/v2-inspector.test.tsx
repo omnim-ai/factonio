@@ -1108,6 +1108,16 @@ describe('Unit Inspector: a rejected round the owner does not accept', () => {
     }
   })
 
+  test('a dismissal drops only the disabled Countersign: Land stays, disabled, with its reason', () => {
+    const land = { ...off(action({ kind: 'land_change', label: 'Land', endpoint: '/land' })), disabled_reason: 'The unit is not ready to land (Rejected).' }
+    for (const items of [[dismissed(CHECK)], [dismissed(CHECK), SPEC]]) {
+      const { block, owner } = openWith(items, [land, off(SIGN)], [COUNTERSIGN_SR], items.length > 1 ? SPEC.id : null)
+      expect(owner).toEqual([['Undo dismissal'], ['land_change']])
+      expect(normText(block)).toContain('The unit is not ready to land (Rejected).')
+      expect(normText(block)).not.toContain('You dismissed this round.')
+    }
+  })
+
   test('one dismissed: its undo replaces its Countersign and the other prompt stays', () => {
     const check = openWith([dismissed(CHECK), SPEC], [off(SIGN)], [COUNTERSIGN_SR], SPEC.id)
     expect([check.owner, check.specialist]).toEqual([[['Undo dismissal'], []], [[DISMISS], ['countersign_specialists']]])

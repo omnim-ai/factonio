@@ -627,6 +627,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-item-act { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 400px; padding: 6px 8px; }
 .fc2-item-body { display: flex; flex-direction: column; gap: 12px; margin: 4px 4px 0; padding: 12px 8px 8px 33px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); }
 .fc2-item-context { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; }
+/* A rejection's review and round, over what failed. */
+.fc2-item-review { display: block; color: var(--fc2-fg-1); font-weight: 600; overflow-wrap: anywhere; }
 .fc2-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 /* The one filled action of a page detail: the first served action of the selected needs-you item. */
 :is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"] > .fc2-act:first-child:not(.fc2-confirm) .fc2-btn:is([data-action="run"], [data-action="hold"], [data-action="open-confirm"]) { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }
@@ -4036,8 +4038,8 @@ var OLDER = "Dismissal unavailable. Update Factonio, then reload Hermes.";
 var NO_CHOICE = "Dismissal unavailable. Factonio cannot offer it for this round.";
 var rejectionChoice = (item) => item?.rejection_choice ?? null;
 var isDismissed = (item) => rejectionChoice(item)?.action.pins["choice"] === "undo";
-var besideChoice = (item, actions) => isDismissed(item) ? actions.filter((a) => a.enabled) : actions;
 var SIGNS = new Set(["countersign", "countersign_specialists"]);
+var besideChoice = (item, actions) => isDismissed(item) ? actions.filter((a) => a.enabled || !SIGNS.has(a.kind)) : actions;
 function pairOf(item, actions) {
   const acts = besideChoice(item, actions);
   return rejectionChoice(item) === null ? [acts, []] : [acts.filter((a) => SIGNS.has(a.kind)), acts.filter((a) => !SIGNS.has(a.kind))];
@@ -4734,6 +4736,22 @@ function emphasis(item, actions) {
   return { cleared, acts: needs && !cleared && rejectionChoice(item) === null, drafts: needs && (cleared || actions.length === 0) };
 }
 var saysSentence = (item) => laneOf(item) === "needs_you" && rejectionChoice(item) === null;
+function GateContext({ item }) {
+  const review = rejectionChoice(item)?.review;
+  return /* @__PURE__ */ jsxs7(Fragment3, {
+    children: [
+      review === undefined ? null : /* @__PURE__ */ jsx12("p", {
+        className: "fc2-item-context fc2-item-review",
+        "data-part": "review",
+        children: marked(review)
+      }, "r"),
+      item.context === null ? null : /* @__PURE__ */ jsx12("p", {
+        className: "fc2-item-context",
+        children: marked(item.context)
+      }, "ctx")
+    ]
+  });
+}
 function Says({ item }) {
   const iv = ivOf(item);
   const notice = noticeOf(item);
@@ -4756,9 +4774,8 @@ function Says({ item }) {
         "data-part": "sentence",
         children: marked(item.sentence)
       }, "s") : null,
-      gateContext && item.context !== null ? /* @__PURE__ */ jsx12("p", {
-        className: "fc2-item-context",
-        children: marked(item.context)
+      gateContext ? /* @__PURE__ */ jsx12(GateContext, {
+        item
       }, "ctx") : null
     ]
   });
@@ -12475,7 +12492,26 @@ function headSub(item, rail, open, taxonomy) {
     return item.lane_reason || item.sentence;
   return rail && lane === "needs_you" ? railSummary(item, taxonomy) : item.sentence;
 }
-var headCtx = (item, open, rail) => open || rail ? null : item.context;
+function headCtx(item, open, rail) {
+  const review = rejectionChoice(item)?.review;
+  if (open || rail && review === undefined)
+    return null;
+  if (review === undefined)
+    return item.context;
+  return /* @__PURE__ */ jsxs34(Fragment6, {
+    children: [
+      /* @__PURE__ */ jsx42("span", {
+        className: "fc2-item-review",
+        "data-part": "review",
+        children: marked(review)
+      }, "r"),
+      item.context ? /* @__PURE__ */ jsx42("span", {
+        "data-part": "failures",
+        children: marked(item.context)
+      }, "f") : null
+    ]
+  });
+}
 var railTitle = (item) => item.kind === RETRY_KIND ? item.title : presentedIntervention(item)?.headline ?? item.title;
 function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef, taxonomy }) {
   const ref = useFocusWhen(open && !rail, focus);

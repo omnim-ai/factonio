@@ -1042,12 +1042,12 @@ describe('sidebar: a rejected round the owner does not accept', () => {
   const choice = (kind: 'dismiss' | 'undo') => ({ review_path: '/factonio?rejection=rej&version=v1', review: 'Code Check · Round 1', terms: 'Failures:\n- Code Check · Rejected',
     action: action({ kind, label: kind === 'undo' ? 'Undo dismissal' : "Don't accept this round", consequence_label: 'Effect.', pins: { choice: kind, version: 'v1' } }) })
   const open = item({ id: 'rej', kind: 'review_rejection', actions: [SIGN], rejection_choice: choice('dismiss') })
-  const row = (it: Rec, opened = false) => {
+  const row = (it: Rec, opened = false, variant: 'rail' | 'page' = 'rail') => {
     v2Env(LOADING, { caps: [...CAPS, 'rejection_dismissal'] })
     env.hooks = new Hooks()
     env.client = makeClient()
     const ctx = { rest: () => Promise.resolve({}), onDispose: () => undefined, storage: makeStorage() }
-    return expand({ type: InboxItem, props: { ctx, item: it, open: opened, onToggle: () => undefined, taxonomy: undefined, variant: 'rail' }, key: null })
+    return expand({ type: InboxItem, props: { ctx, item: it, open: opened, onToggle: () => undefined, taxonomy: undefined, variant }, key: null })
   }
   const controls = (tree: unknown) => [findAll(tree, byAttr('data-action', 'review-rejection')).map(h => normText(h.node)), findAll(tree, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]
 
@@ -1061,6 +1061,23 @@ describe('sidebar: a rejected round the owner does not accept', () => {
       [`Don't accept this round: ${title} · AI review panel vp_1 · Round 2`, 'AI review rejected'],
       [`Don't accept this round: ${title} · Required specialist reviews · Round 1`, 'Specialist review rejected: SDK compatibility'],
     ])
+  })
+
+  test('sidebar, Work Inbox and item detail: the review, its round and what failed are visible text, dismissed or not', () => {
+    const held = { needs_you: false, lane: 'handled', lane_reason: 'Dismissed by owner · today.', sentence: 'Not accepted.' }
+    for (const [review, context] of [['AI review panel vp_1 · Round 2', 'Code Check (openai) · Rejected; Behavior Check (openai) · Inconclusive'], ['Required specialist reviews · Round 1', 'SDK compatibility · Rejected']]) {
+      for (const over of [{ rejection_choice: { ...choice('dismiss'), review } }, { ...held, rejection_choice: { ...choice('undo'), review } }]) {
+        const it = { ...open, context, ...over }
+        for (const variant of ['rail', 'page'] as const) {
+          for (const opened of [false, true]) {
+            const said = normText(row(it, opened, variant))
+            expect([variant, opened, said.split(String(review)).length - 1, said.split(String(context)).length - 1]).toEqual([variant, opened, 1, 1])
+          }
+        }
+      }
+    }
+    // Without a current choice a row keeps its own text.
+    expect(findAll(row({ ...open, rejection_choice: null }), byAttr('data-part', 'review'))).toEqual([])
   })
 
   test('closed or opened, the row holds one pair in compact buttons with the effect in view', () => {

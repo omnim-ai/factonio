@@ -25,11 +25,12 @@ export const rejectionChoice = (item: InboxItemV2 | undefined): RejectionChoiceV
 /** Whether the item is a dismissed rejection: its open choice is the undo. */
 export const isDismissed = (item: InboxItemV2 | undefined): boolean => rejectionChoice(item)?.action.pins['choice'] === 'undo'
 
-/** `actions` beside the item's choice: a dismissed round shows its undo in place of the served disabled Countersign. */
-export const besideChoice = (item: InboxItemV2 | undefined, actions: readonly ActionV2[]): readonly ActionV2[] =>
-  (isDismissed(item) ? actions.filter(a => a.enabled) : actions)
-
 const SIGNS: ReadonlySet<string> = new Set(['countersign', 'countersign_specialists'])
+
+/** `actions` beside the item's choice: a dismissed round shows its undo in place of the served disabled Countersign; any
+ * other disabled action keeps its place and reason. */
+export const besideChoice = (item: InboxItemV2 | undefined, actions: readonly ActionV2[]): readonly ActionV2[] =>
+  (isDismissed(item) ? actions.filter(a => a.enabled || !SIGNS.has(a.kind)) : actions)
 
 /** `besideChoice`, split for an open choice: the Countersign it is paired with, then every other action (Land, …), which
  * stays outside the pair. Without a choice nothing is split. */

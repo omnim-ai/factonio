@@ -1,5 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { RefObject } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import { useFocusWhen } from '../../api/host'
 import { RETRY_KIND, inboxItemHref, itemHref, pageHref } from '../../api/routes'
 import { host } from '../../api/runtime'
@@ -17,7 +17,7 @@ import type { ActionV2, InboxItemV2, InterventionConditionV2, TaxonomyResponse }
 import { NavLink } from '../rail/NavLink'
 import { ArchiveWorkstream } from '../rail/WorkstreamMenu'
 import { InterventionCard, presentedIntervention, revealControl, typeLabel } from './InterventionCard'
-import { RejectionChoice, besideChoice, isDismissed } from './RejectionChoice'
+import { RejectionChoice, besideChoice, isDismissed, rejectionChoice } from './RejectionChoice'
 import { createdAgo } from './text'
 
 interface ItemLink { readonly label: string; readonly href: string }
@@ -122,8 +122,14 @@ function headSub(item: InboxItemV2, rail: boolean, open: boolean, taxonomy: Taxo
   return rail && lane === 'needs_you' ? railSummary(item, taxonomy) : item.sentence
 }
 
-/** The served context under a closed page item (the rail shows it in the expanded body). */
-const headCtx = (item: InboxItemV2, open: boolean, rail: boolean) => (open || rail ? null : item.context)
+/** The served context under a closed page item (the rail shows it in the expanded body); a closed rejection the owner
+ * can dismiss or restore names its review and round, then what failed, in the rail too (opened, its card does). */
+function headCtx(item: InboxItemV2, open: boolean, rail: boolean): ReactNode {
+  const review = rejectionChoice(item)?.review
+  if (open || (rail && review === undefined)) return null
+  if (review === undefined) return item.context
+  return <><span key="r" className="fc2-item-review" data-part="review">{marked(review)}</span>{item.context ? <span key="f" data-part="failures">{marked(item.context)}</span> : null}</>
+}
 
 /** A rail row's title: the served decision question or blocker in full (an intervention's `headline`), else the
  * item's title; a Retry-limit decision names its Unit in full (its question is decided in the dashboard). */

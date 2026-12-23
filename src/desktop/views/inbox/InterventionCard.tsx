@@ -358,6 +358,15 @@ function emphasis(item: InboxItemV2, actions: readonly ActionV2[]) {
 /** Whether the served sentence is said here: a rejection with an open choice says that choice's effect instead. */
 const saysSentence = (item: InboxItemV2) => laneOf(item) === 'needs_you' && rejectionChoice(item) === null
 
+/** A gate's served context, a rejection's under its review and round. */
+function GateContext({ item }: { item: InboxItemV2 }) {
+  const review = rejectionChoice(item)?.review
+  return <>
+    {review === undefined ? null : <p key="r" className="fc2-item-context fc2-item-review" data-part="review">{marked(review)}</p>}
+    {item.context === null ? null : <p key="ctx" className="fc2-item-context">{marked(item.context)}</p>}
+  </>
+}
+
 /** What the card says before the decision: the missing-context notice, a quiet lane's reason, the served sentence (a
  * gate, an older backend) and a gate's served context. */
 function Says({ item }: { item: InboxItemV2 }) {
@@ -369,7 +378,7 @@ function Says({ item }: { item: InboxItemV2 }) {
     {notice === null ? null : <p key="n" className="fc2-note" data-tone="muted" role="status" data-part="notice">{notice}</p>}
     <QuietReason key="q" item={item} />
     {plain && saysSentence(item) ? <p key="s" className="fc2-iv-text" data-part="sentence">{marked(item.sentence)}</p> : null}
-    {gateContext && item.context !== null ? <p key="ctx" className="fc2-item-context">{marked(item.context)}</p> : null}
+    {gateContext ? <GateContext key="ctx" item={item} /> : null}
   </>
 }
 
