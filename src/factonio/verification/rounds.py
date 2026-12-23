@@ -173,7 +173,8 @@ REVIEW_KEY_VERSION = 1
 @dataclass(frozen=True)
 class ReviewTarget:
     """What a Verify round reviews: a numbered ``change`` or a local ``branch``, never both. ``base_commit`` is
-    ``None`` when the base ref could not be resolved, which never equals a known commit."""
+    the base Mechanical Verification checked, ``None`` when its ref could not be resolved, which never equals a known
+    commit. ``review_base`` is the commit a local branch's reviewers diff against (``None`` for a change)."""
 
     repository: RepoIdentity
     workstream: str
@@ -183,6 +184,7 @@ class ReviewTarget:
     branch: Optional[str]
     base_branch: Optional[str]
     base_commit: Optional[str]
+    review_base: Optional[str]
     head_sha: Optional[str]
 
 
@@ -219,7 +221,6 @@ class ReviewPolicy:
     diff_mode: str
     exploratory_checks: bool
     lanes: tuple[ReviewLane, ...]  # in Panel order; a repeated member counts
-    policy_revision: Optional[str]  # stamped on the Cards and required by the Merge Gate, so it binds the round
     specialists: tuple[ReviewSpecialist, ...]
 
 

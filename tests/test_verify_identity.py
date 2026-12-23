@@ -27,9 +27,10 @@ MODEL = r.ReviewModel("openai", "gpt-5", "high")
 LANE = r.ReviewLane(MODEL, MODEL)
 SPECIALIST = r.ReviewSpecialist("maint", "advisory", "1" * 64, MODEL)
 TARGET = r.ReviewTarget(repository=RepoIdentity("github", None, "acme/svc", "acme-svc"), workstream=WS, unit=None,
-                        parent=None, change=7, branch=None, base_branch="main", base_commit="b" * 40, head_sha=HEAD)
+                        parent=None, change=7, branch=None, base_branch="main", base_commit="b" * 40, review_base=None,
+                        head_sha=HEAD)
 POLICY = r.ReviewPolicy(rigor="standard", ci_policy="auto", has_ui=None, diff_mode="full", exploratory_checks=True,
-                        lanes=(LANE,), policy_revision=None, specialists=(SPECIALIST,))
+                        lanes=(LANE,), specialists=(SPECIALIST,))
 
 
 class TestReviewKeyCore(unittest.TestCase):
@@ -37,7 +38,7 @@ class TestReviewKeyCore(unittest.TestCase):
         changes: dict[str, Any] = {
             "repository": dataclasses.replace(TARGET.repository, host="git.acme.dev"), "workstream": "t-other",
             "unit": "u1", "parent": "t_build", "change": 8, "branch": "feat", "base_branch": "stack-base",
-            "base_commit": None, "head_sha": "c" * 40}
+            "base_commit": None, "review_base": "b" * 40, "head_sha": "c" * 40}
         self.assertEqual(set(changes), {f.name for f in dataclasses.fields(r.ReviewTarget)})
         keys = [r.review_key(dataclasses.replace(TARGET, **{k: v}), POLICY) for k, v in changes.items()]
         self.assertEqual(len({*keys, r.review_key(TARGET, POLICY)}), len(changes) + 1)
@@ -46,7 +47,7 @@ class TestReviewKeyCore(unittest.TestCase):
         other = dataclasses.replace(MODEL, reasoning_effort="low")
         changes: list[dict[str, Any]] = [
             {"rigor": "high"}, {"ci_policy": "never"}, {"has_ui": True}, {"has_ui": False}, {"diff_mode": "fast_path"},
-            {"exploratory_checks": False}, {"policy_revision": "2" * 64}, {"specialists": ()},
+            {"exploratory_checks": False}, {"specialists": ()},
             {"lanes": (r.ReviewLane(MODEL, None),)}, {"lanes": (r.ReviewLane(other, MODEL),)},
             {"lanes": (r.ReviewLane(MODEL, other),)}, {"lanes": (LANE, LANE)},
             {"lanes": (LANE, r.ReviewLane(other, other))}, {"lanes": (r.ReviewLane(other, other), LANE)},
@@ -61,7 +62,7 @@ class TestReviewKeyCore(unittest.TestCase):
         self.assertRegex(str(key), r"\Ark1_[0-9a-f]{64}\Z")
         self.assertEqual(r.review_key(dataclasses.replace(TARGET, head_sha=HEAD.upper()), POLICY), key)
         # Recorded keys outlive a release: a change to what or how the key hashes must bump `REVIEW_KEY_VERSION`.
-        self.assertEqual(key, "rk1_43ca208f64d9a5537037fc873baf1ffbccfee590f193efd08387b033cb0f3b82")
+        self.assertEqual(key, "rk1_3e23971893ad81ea2bb6b0043a381fd154b9191333036caf65fdd072283dfbf3")
         for head in (None, "", HEAD[:12], "main"):
             self.assertIsNone(r.review_key(dataclasses.replace(TARGET, head_sha=head), POLICY), head)
 
@@ -125,6 +126,30 @@ class TestVerifyIdentityTarget(unittest.TestCase):
             self.assertNotEqual(_commit_all(repo, "move the base"), base)
             self.assertTrue(json.loads(verify(request, session_id="other"))["ok"])
             self.assertNotIn(_key(), (None, first))
+
+    def test_verify_identity_target_tracks_the_base_a_local_branchs_reviewers_diff_against(self):
+        with isolated_hermes_home(stores=True) as home:
+            repo, base, head = _feature_repo(home, harness=False)
+            _register_repo(repo, specs=(WS,))
+            moved = _git(repo, "commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "moved")
+            again = _git(repo, "commit-tree", f"{base}^{{tree}}", "-p", moved, "-m", "moved again")
+            keys = [self._spawn(branch="feat", head_sha=head)]
+            _git(repo, "update-ref", "refs/remotes/origin/main", moved)
+            keys.append(self._spawn(branch="feat", head_sha=head))
+            origin = home / "origin.git"
+            _git(repo, "init", "-q", "--bare", str(origin))
+            _git(repo, "remote", "add", "origin", str(origin))
+            _git(repo, "push", "-q", "origin", f"{moved}:refs/heads/main")
+            self.assertEqual(self._spawn(branch="feat", head_sha=head), keys[1], "the remote is where origin/main is")
+            _git(origin, "fetch", "-q", str(repo), again)
+            _git(origin, "update-ref", "refs/heads/main", again)
+            keys.append(self._spawn(branch="feat", head_sha=head))
+            self.assertEqual(_git(repo, "rev-parse", "origin/main"), moved, "recording a key updates no ref")
+            _git(repo, "fetch", "-q", "origin", "main")  # what the round's own reviewers run
+            self.assertEqual(self._spawn(branch="feat", head_sha=head), keys[2])
+            self.assertEqual(_git(repo, "rev-parse", "main"), base)
+            self.assertNotIn(None, keys)
+            self.assertEqual(len(set(keys)), len(keys))
 
     def test_verify_identity_target_binds_change_base_unit_and_build(self):
         from factonio.orchestrator import spawn_build_card
@@ -194,6 +219,25 @@ class TestVerifyIdentityPolicy(unittest.TestCase):
             self.assertEqual(len(set(keys)), len(keys))
             text = json.dumps([row["evidence"] for row in _rows()])
             self.assertNotIn("-BRIEF", text)
+
+    def test_verify_identity_policy_ignores_how_a_required_reviewers_model_was_selected(self):
+        model = {"provider": "openai", "model": "gpt-5", "reasoning_effort": None}
+        required = {**SPECIALISTS[1], "model": None}
+        with isolated_hermes_home(stores=True) as home:
+            self._home(home)
+            _set_repo_field("acme-svc", models={"verify": model})
+
+            def key(**change: Any) -> Optional[str]:
+                _set_repo_field("acme-svc", specialist_reviewers=[{**required, **change}])
+                return self._key()
+
+            first = key()
+            self.assertEqual([key(model=model), key()], [first, first])
+            self.assertEqual(len({row["evidence"]["specialists"]["policy_revision"] for row in _rows()}), 2)
+            others = [key(model={**model, "model": "gpt-6"}), key(model={**model, "provider": "azure"}),
+                      key(model={**model, "reasoning_effort": "low"}), key(role="advisory"), key(brief="Changed.")]
+            self.assertNotIn(None, [first, *others])
+            self.assertEqual(len({first, *others}), len(others) + 1)
 
     def test_verify_identity_policy_explicit_panel_matches_the_default_after_the_round_ended(self):
         from factonio.config.config import save_settings
