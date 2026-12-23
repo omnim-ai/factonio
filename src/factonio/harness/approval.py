@@ -151,6 +151,21 @@ def hook_flake_runs(hooks: Any) -> list[dict[str, Any]]:
     return [hook_flake_runs_entry(h) for h in items if isinstance(h, dict) and "flake_runs" in h]
 
 
+def hook_batch_member(hook: dict[str, Any]) -> dict[str, Any]:
+    """What ``hook``'s name stands for in a batch plan: its raw name, (stripped) command and ``optional`` flag."""
+    return {"hook": hook.get("name"), "command": _stripped(hook.get("command")),
+            "optional": hook.get("optional", False)}
+
+
+def hook_batch_plan(manifest: Any, hooks: Iterable[Any]) -> dict[str, Any]:
+    """The approval identity of a manifest declaring ``hook_batches``: that raw value and the `hook_batch_member` of
+    every declared hook (manifest order); ``{}`` for a manifest without the key."""
+    if not isinstance(manifest, dict) or "hook_batches" not in manifest:
+        return {}
+    return {"hook_batches": manifest["hook_batches"],
+            "hook_batch_members": [hook_batch_member(h) for h in hooks if isinstance(h, dict)]}
+
+
 def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text: Optional[str] = None
                              ) -> dict[str, Any]:
     """The 6 auto-executed command sources of a harness: ``setup_command``, Doctor (``phases.doctor``), every hook
@@ -161,7 +176,9 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     ``dep_cache``-free digest is unchanged), so editing any of them invalidates the approval; when any hook declares a
     ``report``, ``hook_reports`` adds each one's `hook_report_entry` (absent otherwise, so a report-free digest is
     unchanged), and likewise ``hook_flake_runs`` each `hook_flake_runs_entry`; a declared ``gap_waivers`` adds its
-    raw value (absent otherwise), so adding, editing or removing a waiver needs re-approval. Hooks and Doctor follow the same per-field harness.json /
+    raw value (absent otherwise), so adding, editing or removing a waiver needs re-approval, and a declared
+    ``hook_batches`` adds its `hook_batch_plan` (never an executable command). Hooks and Doctor follow the same
+    per-field harness.json /
     verify.md fallback as discovery (``verify_md_text`` None = no verify.md). Metadata (``sync_commit``,
     ``base_commit``, ``generated_at``, ``paths``, ``scenarios``, ``bounds``, ``discovered_surfaces``, Launch / Drive /
     Evidence / Cleanup prose, ...) is never part of the result."""
@@ -187,6 +204,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
         **({"hook_reports": reports} if reports else {}),
         **({"hook_flake_runs": flake_runs} if flake_runs else {}),
         **({"gap_waivers": data["gap_waivers"]} if "gap_waivers" in data else {}),
+        **hook_batch_plan(data, hooks),
     }
 
 
@@ -272,13 +290,31 @@ def omitted_flake_hooks(commands: Any, hooks: Optional[Iterable[Any]]) -> list[s
     return _omitted_gate_hooks(commands, hooks, "hook_flake_runs", "flake_runs")
 
 
+def batch_plan_mismatch(commands: Any, hooks: Optional[Iterable[Any]], batch_plan: Optional[dict[str, Any]]
+                        ) -> Optional[str]:
+    """Why the approved ``commands`` do not cover the batch plan about to run, else None: ``batch_plan`` (the
+    `hook_batch_plan` of the discovered manifest; ``None`` = not checked) differs from the approved one, or a hook of
+    ``hooks`` is not the command and ``optional`` flag its name has in the approved plan."""
+    source = commands if isinstance(commands, dict) else {}
+    approved = {key: source[key] for key in ("hook_batches", "hook_batch_members") if key in source}
+    if batch_plan is not None and _canonical(batch_plan) != _canonical(approved):
+        return "the hook_batches plan changed since the owner approved it"
+    if not approved or hooks is None:
+        return None
+    members = {_canonical(member) for member in approved.get("hook_batch_members") or []}
+    foreign = [str(h.get("name")) for h in hooks if isinstance(h, dict)
+               and _canonical(hook_batch_member(h)) not in members]
+    return f"hook(s) {', '.join(map(repr, foreign))} differ from the approved hook_batches plan" if foreign else None
+
+
 def evaluate_approval_match(live_digest: str, record: Any, *, required_commands: Optional[Iterable[Any]] = None,
-                            hooks: Optional[Iterable[Any]] = None, cache_env: Optional[tuple[Any]] = None
-                            ) -> tuple[bool, Optional[str]]:
+                            hooks: Optional[Iterable[Any]] = None, cache_env: Optional[tuple[Any]] = None,
+                            batch_plan: Optional[dict[str, Any]] = None) -> tuple[bool, Optional[str]]:
     """``(approved, reason)``: ``record`` must carry a well-formed digest equal to ``live_digest``, the raw
     ``cache_env`` (when given as ``(value,)``; ``None`` = absent) must equal the approved one exactly, every one of
-    ``required_commands`` (when given) must belong to the approved command set, and no hook of ``hooks`` may drop
-    the ``report`` / ``flake_runs`` its approved form declares (`omitted_report_hooks` / `omitted_flake_hooks`)."""
+    ``required_commands`` (when given) must belong to the approved command set, no hook of ``hooks`` may drop
+    the ``report`` / ``flake_runs`` its approved form declares (`omitted_report_hooks` / `omitted_flake_hooks`), and
+    ``hooks`` / ``batch_plan`` must match the approved batch plan (`batch_plan_mismatch`)."""
     digest = record.get("digest") if isinstance(record, dict) else None
     if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
         return False, "no owner approval is recorded"
@@ -298,7 +334,8 @@ def evaluate_approval_match(live_digest: str, record: Any, *, required_commands:
     omitted = omitted_flake_hooks(record.get("commands"), hooks)
     if omitted:
         return False, f"hook(s) {', '.join(map(repr, omitted))} omit the `flake_runs` their approved form declares"
-    return True, None
+    mismatch = batch_plan_mismatch(record.get("commands"), hooks, batch_plan)
+    return mismatch is None, mismatch
 
 
 def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
@@ -846,13 +883,15 @@ def require_harness_approved(
     extra_commands: Optional[Iterable[Any]] = None,
     snapshot: Optional[tuple[Optional[dict[str, Any]], Optional[str]]] = None,
     setup_steps: Any = None, cache_env: Any = None, runtime: Any = None, dep_cache: Any = None,
+    batch_plan: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Fail-closed approval verdict before any repository command runs: the live digest of ``manifest`` /
     ``verify_md_text`` (default: the checkout's `.factonio/` files) must be granted under
     ``approval_key`` (default `resolve_approval_key(repo_path)`), and every command about to run must be in the
     approved set. ``snapshot`` is the exact ``(manifest, verify_md_text)`` a caller already discovered: the digest
     is then computed from it (``None`` halves included) and `.factonio/` is never re-read, so the approved plan is
-    the one that runs. Nothing to run is trivially approved. Read-only."""
+    the one that runs. ``batch_plan`` is the `hook_batch_plan` of the manifest the caller schedules ``hooks`` from,
+    which must be the approved one. Nothing to run is trivially approved. Read-only."""
     key = approval_key or resolve_approval_key(repo_path)
     hooks = list(hooks) if hooks is not None else None
     required = required_commands(doctor_commands=doctor_commands, hooks=hooks, read_only_probe_commands=read_only_probe_commands,
@@ -869,7 +908,8 @@ def require_harness_approved(
     record = load_approval_record(key, digest) or {}
     if required is not None:
         required = [*required, *active_runtime_entries(manifest, runtime)]
-    approved, reason = evaluate_approval_match(digest, record, required_commands=required, hooks=hooks)
+    approved, reason = evaluate_approval_match(digest, record, required_commands=required, hooks=hooks,
+                                               batch_plan=batch_plan)
     return {"approved": approved, "approval_key": key, "live_digest": digest,
             "approved_digest": record.get("digest"), "commands": record.get("commands") if approved else None,
             "error": None if approved else approval_error(key, digest, reason)}
@@ -880,7 +920,7 @@ def enforce_harness_approval(repo_path: str | Path, *, approval: Optional[dict[s
     """`require_harness_approved`, raising `HarnessApprovalError` unless approved. A caller that already holds an
     approved verdict passes it as ``approval``: only its command set is re-checked against the commands to run, and
     a passed raw ``cache_env`` (``None`` = absent) must equal the approved one exactly, so adding, changing, nulling
-    or removing it after approval fails closed."""
+    or removing it after approval fails closed, as does a passed ``batch_plan`` other than the approved one."""
     if approval is None:
         verdict = require_harness_approved(repo_path, **kwargs)
     else:
@@ -898,7 +938,7 @@ def _recheck(approval: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]
         return approval
     record = {"digest": approval.get("approved_digest"), "commands": approval.get("commands")}
     ok, reason = evaluate_approval_match(str(approval.get("live_digest")), record, required_commands=required,
-                                         hooks=kwargs.get("hooks"),
+                                         hooks=kwargs.get("hooks"), batch_plan=kwargs.get("batch_plan"),
                                          cache_env=(kwargs["cache_env"],) if "cache_env" in kwargs else None)
     if ok:
         return approval
