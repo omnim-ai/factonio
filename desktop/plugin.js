@@ -13431,6 +13431,15 @@ var harnessRunState = (m) => {
   return "pass";
 };
 var checksOf = (u, group) => u.checks.filter((c) => c.group === group);
+function keyedChecks(checks) {
+  const seen = new Map;
+  return checks.map((c) => {
+    const id = `${c.group}/${c.name}`;
+    const n = (seen.get(id) ?? 0) + 1;
+    seen.set(id, n);
+    return [`${n}/${id}`, c];
+  });
+}
 var HARNESS_ORDER = ["fail", "running", "warn", "pending"];
 var harnessState = (checks) => HARNESS_ORDER.find((s) => checks.some((c) => c.state === s)) ?? "pass";
 var currentReceipt = (u) => u.rounds.at(-1)?.mechanical;
@@ -14165,7 +14174,7 @@ function CheckList({ ctx, checks, last = null }) {
   const old = last?.historical === true;
   return /* @__PURE__ */ jsx55("ul", {
     className: "fc2-ck-list",
-    children: checks.map((c) => /* @__PURE__ */ jsxs47("li", {
+    children: keyedChecks(checks).map(([key, c]) => /* @__PURE__ */ jsxs47("li", {
       className: "fc2-ck",
       "data-state": old ? "pending" : c.state,
       "data-name": c.name,
@@ -14198,7 +14207,7 @@ function CheckList({ ctx, checks, last = null }) {
           children: lastOf(last, stateWord(c.state))
         }, "l") : null
       ]
-    }, `${c.group}/${c.name}`))
+    }, key))
   });
 }
 function OpenChecks({ ctx, checks, last = null }) {
@@ -14379,11 +14388,11 @@ function MechDetail({ ctx, unit }) {
       ctx,
       checks: open
     }, "l"),
-    ...open.filter((c) => c.repro_command).map((c) => /* @__PURE__ */ jsx55(CopyCommand, {
+    ...keyedChecks(open.filter((c) => c.repro_command)).map(([key, c]) => /* @__PURE__ */ jsx55(CopyCommand, {
       ctx,
       command: c.repro_command ?? "",
       what: "repro command"
-    }, `r/${c.name}`)),
+    }, `r/${key}`)),
     unit.fast_path ? /* @__PURE__ */ jsx55(More2, {
       children: "Fast path earned: Code Check runs in fast-path mode."
     }, "f") : null,
@@ -16069,11 +16078,11 @@ function MechanicalPanel({ ctx, unit, ci }) {
       past,
       /* @__PURE__ */ jsx59("ul", {
         className: "fc2-checks",
-        children: unit.checks.map((c) => /* @__PURE__ */ jsx59(CheckRow, {
+        children: keyedChecks(unit.checks).map(([key, c]) => /* @__PURE__ */ jsx59(CheckRow, {
           ctx,
           check: c,
           last: ci.view
-        }, `${c.group}/${c.name}`))
+        }, key))
       }, "c")
     ]
   });
