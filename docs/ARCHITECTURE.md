@@ -80,7 +80,11 @@ Factonio enforces itself count once their host prerequisites hold: review everyw
 the Dashboard's Factonio page (`/factonio?probe=<id>` in the signed-in Dashboard tab). That page reaches the API only
 through the host plugin SDK's `authedFetch`, because a browser navigation to an API route carries no host sign-in. Desktop owner input and exact-session continuation depend on how the host
 forwards or delivers them. They count only after the owner demonstrates them on a real configuration and the evidence
-is recorded in `DEMONSTRATED`. A simulated channel never does. Mobile is deferred to
+is recorded in `DEMONSTRATED`. A simulated channel never does. One exception lets the owner witness a first
+Desktop choice without enabling real ones: a Desktop caller may answer a Desktop test before that demonstration. The
+owner CLI opens it (`decision-host open --desktop`) from a fixed, sessionless template whose purpose is part of the
+digested terms. Every other prerequisite and caller check still applies, no other surface can answer it,
+and its receipt changes no support: `surface: desktop` names the audience, not a verified sender. Mobile is deferred to
 [#675](https://github.com/omnim-ai/factonio/issues/675) pending upstream Hermes support: it reports `unavailable`
 with every capability false, and Factonio registers no chat command and posts no chat message.
 
@@ -94,7 +98,9 @@ adapters. The reserved `decision_host_probe`, `decision_host_choice` and `decisi
 ([trail/decision_host.py](../src/factonio/trail/decision_host.py)) hold at most one choice per probe. A new choice
 makes one attempt to queue a fixed notice for the session key the owner named when opening the probe, through the
 host's keyed `inject_message`, never to another session. A classic CLI host routes to its own REPL, so it gets no
-attempt. A replay sends nothing. HTTP owner input checks the process chain
+attempt. A replay sends nothing. A Desktop test makes no notice attempt, and its
+opening is checked again inside the write transaction. Settings → Plugins → Factonio reviews it
+([desktopTest.ts](../src/desktop/api/desktopTest.ts)): one submission per test, then readback only. HTTP owner input checks the process chain
 that started the server, not the gateway's own environment, which gains agent session keys as it runs turns. A
 committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).

@@ -36,7 +36,7 @@ def caller(request: Request, query: Mapping[str, str]) -> Any:
 
 def refuse_caller(request: Request, query: Mapping[str, str], error: Error) -> None:
     """The ``403`` before any body or probe read."""
-    verdict = _core.caller_verdict(caller(request, query), _dh.support())
+    verdict = _dh.submission(caller(request, query))
     if not verdict.allowed:
         raise error(403, "forbidden", verdict.reason)
 
@@ -48,13 +48,14 @@ def _domain(error: Error, call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         raise error(exc.status, exc.code, exc.message) from None
 
 
-def view(probe_id: str, query: Mapping[str, str], error: Error) -> dict[str, Any]:
+def view(probe_id: str, request: Request, query: Mapping[str, str], error: Error) -> dict[str, Any]:
     """`GET /v2/decision-host/probes/{probe_id}`: ``{request}``. The owner reviews it on the Dashboard's Factonio page
-    (`dashboard/review.js`, ``/factonio?probe=<id>``), which reads and submits through the host SDK."""
+    (`dashboard/review.js`, ``/factonio?probe=<id>``), which reads and submits through the host SDK. A Desktop
+    test offers its choices only for ``surface=desktop``, to a request that may answer it now."""
     surface = _surface(query)
     if surface not in _core.HTTP_SURFACES:  # an intent bound to any other audience could never be confirmed
         raise error(422, "invalid_request", "surface must be desktop or dashboard.")
-    return {"request": _domain(error, lambda: _dh.probe_view(probe_id, surface))}
+    return {"request": _domain(error, lambda: _dh.probe_view(probe_id, surface, caller=caller(request, query)))}
 
 
 def _choice_body(payload: Any, error: Error) -> dict[str, Any]:

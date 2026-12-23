@@ -12,6 +12,10 @@ attempt to queue a fixed notice for the session key the owner named when opening
 ``inject_message``, never retried. Host acceptance is recorded as accepted, never as proof that the session acted; a
 lost outcome reads ``unknown``. Mobile is deferred (omnim-ai/factonio#675): no chat command, chat message or phone page
 is offered.
+
+A Desktop test (``open --desktop``) is the one probe Hermes Desktop may answer before Desktop owner input is
+demonstrated. It names no session, notifies nothing and changes no support: its receipt says a choice was recorded for
+the Desktop audience, never who or which app sent it.
 """
 
 from __future__ import annotations
@@ -30,25 +34,33 @@ from ..summaries import get_plugin_host, inject_session_notice
 from ..trail import decision_host as store
 from ..trail import scrub_public
 from ..verification.decision_host import (
+    DESKTOP_TEST,
     HTTP_SURFACES,
     INTENT_PREFIX_CHARS,
+    INVALID,
     PROBE_CHOICES,
+    PROBE_QUESTION,
     Caller,
     HostFacts,
     Terms,
     Verdict,
     caller_environs,
     caller_verdict,
+    choice_evidence,
+    desktop_test_evidence,
+    desktop_test_verdict,
     env_markers,
     http_markers,
     intent_digest,
+    probe_purpose,
     request_verdict,
+    submission_verdict,
     support_report,
+    target_verdict,
     terms_digest,
 )
 
 PROBE_TTL = timedelta(minutes=30)
-PROBE_QUESTION = "Confirm this harmless decision-host probe?"
 PROBE_EFFECTS = {False: "Records your choice on the Decision Trail. No session is notified; nothing else changes.",
                  True: ("Records your choice on the Decision Trail, then makes one attempt to queue a fixed notice for "
                         "the session named when the probe was opened (delivery is not guaranteed and is never "
@@ -145,6 +157,8 @@ def _now() -> datetime:
 
 _UNAVAILABLE = "The Decision Trail is unavailable; nothing was recorded."
 _UNVERIFIED = "The Decision Trail could not be read, so this probe and any recorded choice could not be checked."
+_INCONSISTENT = ("The stored opening or receipt of this Desktop test is inconsistent, so the test cannot be shown or "
+                 "answered.")
 _UNCHECKED = ("The Decision Trail is unavailable, so this choice could not be checked or recorded now; an earlier "
               "submission of it may already be recorded. Check the probe's status before choosing again.")
 
@@ -155,13 +169,20 @@ def _valid_session(driver_session: Optional[str]) -> bool:
                                       and scrub_public(driver_session) == driver_session)
 
 
-def _open(driver_session: Optional[str], actor: str, surface: str, now: Callable[[], datetime]) -> dict[str, Any]:
+def _probe_evidence(driver_session: Optional[str], expires: str) -> dict[str, Any]:
+    return {"generation": 1, "question": PROBE_QUESTION, "choices": list(PROBE_CHOICES),
+            "effect": PROBE_EFFECTS[driver_session is not None], "expires_at": expires, "driver_session": driver_session}
+
+
+def _open(driver_session: Optional[str], desktop_test: bool, actor: str, surface: str,
+          now: Callable[[], datetime]) -> dict[str, Any]:
+    if desktop_test and driver_session is not None:
+        raise DecisionRefused(422, "invalid_request", "A Desktop test takes no session; nothing was recorded.")
     if not _valid_session(driver_session):
         raise DecisionRefused(422, "invalid_request", "The session key is malformed; nothing was recorded.")
     expires = (now() + PROBE_TTL).isoformat()
     try:
-        row = store.open_probe({"generation": 1, "question": PROBE_QUESTION, "choices": list(PROBE_CHOICES),
-                                "effect": PROBE_EFFECTS[driver_session is not None], "expires_at": expires, "driver_session": driver_session},
+        row = store.open_probe(desktop_test_evidence(expires) if desktop_test else _probe_evidence(driver_session, expires),
                                actor=actor)
     except (sqlite3.Error, OSError):
         raise DecisionRefused(503, "store_unavailable", _UNAVAILABLE) from None
@@ -169,10 +190,12 @@ def _open(driver_session: Optional[str], actor: str, surface: str, now: Callable
     return _view(_load(probe_id, _UNREAD_OPEN.format(probe_id=probe_id)), surface, now())
 
 
-def open_probe(caller: Caller, *, driver_session: Optional[str], now: Callable[[], datetime] = _now) -> dict[str, Any]:
-    """Open one disposable probe for the owner (refused like a decision for any non-owner caller)."""
+def open_probe(caller: Caller, *, driver_session: Optional[str], desktop_test: bool = False,
+               now: Callable[[], datetime] = _now) -> dict[str, Any]:
+    """Open one disposable probe for the owner (refused like a decision for any non-owner caller). ``desktop_test``
+    opens the sessionless one that only Hermes Desktop can answer."""
     _refuse(caller_verdict(caller, support()), 403)
-    return _open(driver_session, "cli" if caller.surface == "cli" else "human", caller.surface, now)
+    return _open(driver_session, desktop_test, "cli" if caller.surface == "cli" else "human", caller.surface, now)
 
 
 @dataclass(frozen=True)
@@ -187,10 +210,20 @@ class _Probe:
     def id(self) -> str:
         return str(self.record["probe"]["id"])
 
+    @property
+    def purpose(self) -> str:
+        return probe_purpose(self.evidence, self.record["probe"].get("actor"))
+
+    @property
+    def replaced(self) -> bool:
+        """A Desktop test whose opening was superseded before any choice."""
+        return self.purpose == DESKTOP_TEST and self.record["choice"] is None and bool(self.record["probe"]["is_superseded"])
+
     def digest(self) -> str:
         e = self.evidence
-        return terms_digest({k: e.get(k) for k in ("probe_id", "generation", "question", "choices", "effect",
-                                                   "expires_at")} | {"driver": e.get("driver_session") is not None})
+        bound = {k: e.get(k) for k in ("probe_id", "generation", "question", "choices", "effect", "expires_at")}
+        purpose = {"purpose": e["purpose"]} if "purpose" in e else {}
+        return terms_digest(bound | purpose | {"driver": e.get("driver_session") is not None})
 
     def terms(self, choice: str, surface: str) -> Terms:
         return Terms(self.id, int(self.evidence["generation"]), self.digest(), choice, {}, surface)
@@ -229,23 +262,45 @@ def _continuation(probe: _Probe) -> str:
     return "accepted" if outcome["evidence"].get("accepted") is True else "not_delivered"
 
 
-def _view(probe: _Probe, surface: str, now: datetime) -> dict[str, Any]:
+def _consistent(probe: _Probe) -> bool:
+    """Whether a purpose-bound opening is exactly a Desktop test and any choice row is that test's own receipt."""
+    choice = probe.record["choice"]
+    if probe.purpose != DESKTOP_TEST or choice is None:
+        return probe.purpose != INVALID
+    stored = {k: v for k, v in choice["evidence"].items() if k != "probe_id"}
+    return any(stored == choice_evidence(probe.terms(c, "desktop")) for c in PROBE_CHOICES)
+
+
+def _desktop_test_fields(probe: _Probe, state: str, caller: Optional[Caller]) -> dict[str, bool]:
+    """The additive fields of a Desktop test's view (none for an ordinary probe); ``can_submit`` is this request's."""
+    if probe.purpose != DESKTOP_TEST:
+        return {}
+    return {"desktop_test": True, "can_submit": caller is not None and state == "open" and not probe.replaced
+            and desktop_test_verdict(caller, host_facts()).allowed}
+
+
+def _view(probe: _Probe, surface: str, now: datetime, caller: Optional[Caller] = None) -> dict[str, Any]:
+    if not _consistent(probe):
+        raise DecisionRefused(503, "store_unavailable", _INCONSISTENT)
     state, choice = probe.state(now), probe.record["choice"]
+    extra = _desktop_test_fields(probe, state, caller)
     choices = [{"id": c, "label": c.capitalize(), "intent": intent_digest(probe.terms(c, surface))}
-               for c in probe.evidence["choices"]] if state == "open" else []
+               for c in probe.evidence["choices"]] if state == "open" and extra.get("can_submit", True) else []
     receipt = None if choice is None else {"id": choice["id"], "choice": choice["evidence"].get("choice"),
                                            "surface": choice["evidence"].get("surface"), "recorded_at": choice["ts"]}
     return {"id": probe.id, "version": str(probe.evidence["generation"]), "kind": "decision_host_probe",
             "state": state, "question": probe.evidence["question"], "effect": probe.evidence["effect"],
             "expires_at": probe.evidence["expires_at"], "terms_digest": probe.digest(),
             "driver": probe.evidence.get("driver_session") is not None, "choices": choices,
-            "intent_prefix_chars": INTENT_PREFIX_CHARS, "receipt": receipt, "continuation": _continuation(probe)}
+            "intent_prefix_chars": INTENT_PREFIX_CHARS, "receipt": receipt, "continuation": _continuation(probe), **extra}
 
 
-def probe_view(probe_id: str, surface: str, now: Callable[[], datetime] = _now) -> dict[str, Any]:
+def probe_view(probe_id: str, surface: str, now: Callable[[], datetime] = _now,
+               caller: Optional[Caller] = None) -> dict[str, Any]:
     """The public view of one probe for ``surface`` (each open choice carries its binding ``intent``). An unreadable
-    Trail is a 503 that cannot say whether a choice was recorded."""
-    return _view(_load(probe_id, _UNVERIFIED), surface, now())
+    Trail is a 503 that cannot say whether a choice was recorded. A Desktop test serves choices only to a ``caller``
+    that may answer it now; every submission is checked again."""
+    return _view(_load(probe_id, _UNVERIFIED), surface, now(), caller)
 
 
 def result_text(probe_id: str, receipt: Mapping[str, Any]) -> str:
@@ -275,12 +330,20 @@ def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> Optional[dict[str, Any]]
     return None
 
 
-def _record(probe: _Probe, terms: Terms, intent: str, key: Any, now: Callable[[], datetime]) -> tuple[Any, bool]:
-    evidence = {"generation": terms.generation, "terms_digest": terms.terms_digest, "choice": terms.choice,
-                "surface": terms.audience, "intent": intent}
+def submission(caller: Caller) -> Verdict:
+    """Whether ``caller`` may submit a choice at all (`submission_verdict` on this installation)."""
+    return submission_verdict(caller, host_facts())
+
+
+def _record(probe: _Probe, terms: Terms, key: Any, now: Callable[[], datetime]) -> tuple[Any, bool]:
+    def still_current(opening: Mapping[str, Any]) -> bool:
+        current = _Probe({**probe.record, "probe": opening})
+        return current.purpose == DESKTOP_TEST and current.terms(terms.choice, terms.audience) == terms
+
     try:
-        return store.record_choice(probe.id, evidence, expires_at=str(probe.evidence["expires_at"]),
-                                   actor="cli" if terms.audience == "cli" else "human", idempotency_key=key, now=now)
+        return store.record_choice(probe.id, choice_evidence(terms), expires_at=str(probe.evidence["expires_at"]),
+                                   actor="cli" if terms.audience == "cli" else "human", idempotency_key=key, now=now,
+                                   still_current=still_current if probe.purpose == DESKTOP_TEST else None)
     except store.ProbeChoiceConflict as exc:
         raise DecisionRefused(409, "conflict", str(exc)) from None
     except ValueError as exc:  # a malformed idempotency key, refused before any write
@@ -289,35 +352,45 @@ def _record(probe: _Probe, terms: Terms, intent: str, key: Any, now: Callable[[]
         raise DecisionRefused(503, "store_unavailable", _UNCHECKED) from None
 
 
-def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempotency_key: Any,
-           confirm: Callable[[Terms], Verdict], now: Callable[[], datetime] = _now) -> dict[str, Any]:
-    """Record the owner's one choice on probe ``probe_id``: ``{request, receipt, replayed}``.
-
-    The caller is refused (403) before the probe is read; then an unknown probe is 404, an unknown choice or a
-    malformed version 422, a changed version or a confirmation that does not match these exact terms 409
-    ``stale_snapshot``, a malformed idempotency key 422, an existing choice, expiry or reused key 409 ``conflict``.
-    Every refusal writes nothing. An unavailable Trail is 503 ``_UNCHECKED``: it cannot rule out that an earlier
-    submission of this choice committed. Once the choice commits the answer is its receipt, even when the Trail
-    cannot be read back afterwards."""
-    _refuse(caller_verdict(caller, support()), 403)
-    probe = _load(probe_id, _UNCHECKED)
-    if choice not in probe.evidence["choices"] or not isinstance(version, str):
-        raise DecisionRefused(422, "invalid_request", "Unknown choice or malformed version; nothing was recorded.")
-    if version != str(probe.evidence["generation"]):
-        raise DecisionRefused(409, "stale_snapshot", "The probe changed; review it again.")
-    if probe.state(now()) == "expired":
-        raise DecisionRefused(409, "stale_snapshot", request_verdict("expired").reason)
-    terms = probe.terms(choice, caller.surface)
-    _refuse(confirm(terms), 409)
-    row, replayed = _record(probe, terms, intent_digest(terms), idempotency_key, now)
+def _finish(probe: _Probe, row: Mapping[str, Any], replayed: bool) -> Mapping[str, Any]:
+    """The record that answers a committed (or replayed) choice. A Desktop test wakes nothing and is answered from its
+    own commit. Any other probe makes its notice attempt, then reads back."""
+    if probe.purpose == DESKTOP_TEST:
+        return {**probe.record, "choice": row}
     outcome = None if replayed else _wake(probe, row)
     try:
-        record = store.read_probe(probe_id)
+        record = store.read_probe(probe.id)
     except (sqlite3.Error, OSError):
         record = None
     if record is None or record["choice"] is None:
         # The choice committed but the Trail could not be read back: answer from the commit itself, so a recorded
         # choice is never reported as failed or unknown. A replay keeps the notice outcome its first read saw.
-        record = {**probe.record, "choice": row, "continuation": probe.record["continuation"] if replayed else outcome}
-    view = _view(_Probe(record), caller.surface, now())
+        return {**probe.record, "choice": row, "continuation": probe.record["continuation"] if replayed else outcome}
+    return record
+
+
+def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempotency_key: Any,
+           confirm: Callable[[Terms], Verdict], now: Callable[[], datetime] = _now) -> dict[str, Any]:
+    """Record the owner's one choice on probe ``probe_id``: ``{request, receipt, replayed}``.
+
+    The caller is refused (403) before the probe is read; then an unknown probe is 404, a target this caller may not
+    answer (`target_verdict`: a Desktop test only from Desktop, and there nothing else) 403, an unknown choice or a
+    malformed version 422, a changed version or a confirmation that does not match these exact terms 409
+    ``stale_snapshot``, a malformed idempotency key 422, an existing choice, expiry or reused key 409 ``conflict``.
+    Every refusal writes nothing. An unavailable Trail is 503 ``_UNCHECKED``: it cannot rule out that an earlier
+    submission of this choice committed. Once the choice commits the answer is its receipt, even when the Trail
+    cannot be read back afterwards."""
+    _refuse(submission(caller), 403)
+    probe = _load(probe_id, _UNCHECKED)
+    _refuse(target_verdict(probe.purpose, caller, host_facts()), 403)
+    if choice not in probe.evidence["choices"] or not isinstance(version, str):
+        raise DecisionRefused(422, "invalid_request", "Unknown choice or malformed version; nothing was recorded.")
+    if version != str(probe.evidence["generation"]) or probe.replaced:
+        raise DecisionRefused(409, "stale_snapshot", "The probe changed; review it again.")
+    if probe.state(now()) == "expired":
+        raise DecisionRefused(409, "stale_snapshot", request_verdict("expired").reason)
+    terms = probe.terms(choice, caller.surface)
+    _refuse(confirm(terms), 409)
+    row, replayed = _record(probe, terms, idempotency_key, now)
+    view = _view(_Probe(_finish(probe, row, replayed)), caller.surface, now())
     return {"request": view, "receipt": view["receipt"], "replayed": replayed}

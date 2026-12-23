@@ -292,6 +292,16 @@ class TestAuthorityPage(unittest.TestCase):
         self.assertEqual(page.posts(), 1, "a recheck only reads; nothing is resent")
         self.assertEqual((rows.count(("decision_host_choice", "human")), len(host.calls)), (1, 1))
 
+    def test_authority_page_sends_a_desktop_test_to_desktop_without_a_control(self):
+        api = _Http()
+        with owner_home() as home:
+            probe_id = dh.open_probe(owner_cli(), driver_session=None, desktop_test=True)["id"]
+            with review(api, probe_id) as page:
+                state = page.settled(1)
+            self.assertEqual(trail_rows(home), [("decision_host_probe", "cli")])
+        self.assertIn("Only Hermes Desktop can answer this test", state["status"])
+        self.assertEqual((state["choices"], state["recheck"]), ([], []))
+
     def test_authority_page_an_unreadable_check_after_a_lost_answer_stays_unknown_and_never_unlocks(self):
         api = _Http()
         with owner_home():

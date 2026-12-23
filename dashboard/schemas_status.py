@@ -58,7 +58,9 @@ class DecisionHostReceiptV1(_Wire): id: str; choice: str; surface: str; recorded
 
 
 class DecisionHostProbeV1(_Wire):
-    """A disposable decision-host probe: harmless question, exact terms digest, open choices, receipt, continuation."""
+    """A disposable decision-host probe: harmless question, exact terms digest, open choices, receipt, continuation.
+    ``desktop_test`` and ``can_submit`` are served only for a Desktop test (absent on every other probe); ``can_submit``
+    is this request's eligibility, never authorization of a later one."""
 
     id: str; version: str; kind: Literal["decision_host_probe"]
     state: Literal["open", "decided", "expired"]
@@ -66,6 +68,7 @@ class DecisionHostProbeV1(_Wire):
     choices: list[DecisionHostChoiceV1]; intent_prefix_chars: int = Field(ge=1)
     receipt: Optional[DecisionHostReceiptV1]
     continuation: Literal["not_requested", "not_started", "accepted", "not_delivered", "unknown"]
+    desktop_test: bool = False; can_submit: bool = False
 
 
 class DecisionHostProbeResponse(_Wire): request: DecisionHostProbeV1

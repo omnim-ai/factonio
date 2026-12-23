@@ -465,10 +465,11 @@ def _v2_query(request: Request, allowed: tuple[str, ...]) -> dict[str, str]:
     return {key: params[key] for key in params.keys() if key in allowed}
 
 
-def _v2_public(model: Any, payload: Any) -> dict[str, Any]:
-    """``payload`` validated through ``model``, barrier-scrubbed, then re-validated (a redaction never breaks shape)."""
-    scrubbed = _validation.scrub_public(model.model_validate(payload).model_dump(mode="json"))
-    return dict(model.model_validate(scrubbed).model_dump(mode="json"))
+def _v2_public(model: Any, payload: Any, *, omit_unset: bool = False) -> dict[str, Any]:
+    """``payload`` validated through ``model``, barrier-scrubbed, then re-validated (a redaction never breaks shape);
+    with ``omit_unset``, optional fields the payload omits stay absent."""
+    scrubbed = _validation.scrub_public(model.model_validate(payload).model_dump(mode="json", exclude_unset=omit_unset))
+    return dict(model.model_validate(scrubbed).model_dump(mode="json", exclude_unset=omit_unset))
 
 
 @router.get("/v2/meta/taxonomy")
@@ -941,8 +942,8 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
 def v2_decision_host_probe(probe_id: str, request: Request):
     """One disposable decision-host probe ``{request}`` for ``?surface=`` (default ``dashboard``): each open choice
     carries its binding ``intent``. Read-only; ``404``, ``422``, ``503``."""
-    body = _decision_host.view(probe_id, _v2_query(request, ("surface",)), _v2_error)
-    return _v2_public(_schemas.DecisionHostProbeResponse, body)
+    body = _decision_host.view(probe_id, request, _v2_query(request, ("surface",)), _v2_error)
+    return _v2_public(_schemas.DecisionHostProbeResponse, body, omit_unset=True)
 
 
 def _refuse_decision_caller(request: Request) -> None:
@@ -961,7 +962,7 @@ def v2_decision_host_choice(probe_id: str, request: Request, response: Response,
     ``422``, ``503``; refusals write nothing."""
     status, body = _decision_host.choose(probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error)
     response.status_code = status
-    return _v2_public(_schemas.DecisionHostChoiceResponse, body)
+    return _v2_public(_schemas.DecisionHostChoiceResponse, body, omit_unset=True)
 
 
 @router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{

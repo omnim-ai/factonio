@@ -101,7 +101,8 @@
       } else if (pending) {
         unsure(`Last check: ${p.state}, no receipt yet.`);
       } else {
-        say(p.state === "open" ? "Choose once." : `This probe is ${p.state}; nothing can be recorded.`);
+        say(p.desktop_test ? "Only Hermes Desktop can answer this test: Settings > Plugins > Factonio."
+          : p.state === "open" ? "Choose once." : `This probe is ${p.state}; nothing can be recorded.`);
       }
     }
     async function load() {

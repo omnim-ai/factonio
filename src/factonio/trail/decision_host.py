@@ -12,6 +12,7 @@ same idempotency key returns the original receipt.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -31,10 +32,11 @@ CONTINUATION_DECISION = "decision_host_continuation"
 PROBE_SCHEMA_VERSION = 1
 PHASE = "decision_host"
 OWNER_ACTORS = ("cli", "human")
+OpeningCheck = Callable[[Mapping[str, Any]], bool]
 
 
 class ProbeChoiceConflict(ValueError):
-    """The probe already has an owner choice, or it expired before this one committed."""
+    """The probe already has an owner choice, or it expired or changed before this one committed."""
 
 
 def open_probe(evidence: Mapping[str, Any], *, actor: str, db_path: Optional[Path] = None) -> dict[str, Any]:
@@ -82,27 +84,45 @@ def _choice_exists(conn: sqlite3.Connection, probe_id: str) -> bool:
                         (CHOICE_DECISION, PHASE, *OWNER_ACTORS, probe_id)).fetchone() is not None
 
 
-def _claim(probe_id: str, expires_at: str, now: Callable[[], datetime]) -> Callable[[sqlite3.Connection], None]:
-    """The in-transaction once-only check: an existing choice or an expired probe writes nothing."""
+def _opening(conn: sqlite3.Connection, probe_id: str) -> Optional[dict[str, Any]]:
+    """The in-transaction twin of `read_probe`'s opening, or ``None`` when it is gone or superseded."""
+    row = conn.execute("SELECT phase, actor, evidence_json FROM decisions d WHERE id = ? AND decision = ? AND NOT EXISTS "
+                       "(SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id)", (probe_id, PROBE_DECISION)).fetchone()
+    if row is None:
+        return None
+    opening = {"id": probe_id, "phase": row[0], "actor": row[1], "evidence": json.loads(row[2])}
+    return opening if genuine(opening) else None
+
+
+def _claim(probe_id: str, expires_at: str, now: Callable[[], datetime],
+           still_current: Optional[OpeningCheck]) -> Callable[[sqlite3.Connection], None]:
+    """The in-transaction once-only check: an existing choice, an opening ``still_current`` no longer accepts or an
+    expired probe writes nothing."""
     def existing(conn: sqlite3.Connection) -> None:
         if _choice_exists(conn, probe_id):
             raise ProbeChoiceConflict("This probe already has an owner choice.")
+        if still_current is not None:
+            opening = _opening(conn, probe_id)
+            if opening is None or not still_current(opening):
+                raise ProbeChoiceConflict("This probe changed before the choice was recorded.")
         if now() >= datetime.fromisoformat(expires_at):
             raise ProbeChoiceConflict("This probe expired before the choice was recorded.")
     return existing
 
 
 def record_choice(probe_id: str, evidence: Mapping[str, Any], *, expires_at: str, actor: str, idempotency_key: Any,
-                  now: Callable[[], datetime], db_path: Optional[Path] = None) -> tuple[dict[str, Any], bool]:
+                  now: Callable[[], datetime], still_current: Optional[OpeningCheck] = None,
+                  db_path: Optional[Path] = None) -> tuple[dict[str, Any], bool]:
     """Append the probe's one ``decision_host_choice`` receipt: ``(row, replayed)``. A committed ``idempotency_key``
     with the same request replays its receipt; a changed request with that key, an existing choice or an expired
     probe is `ProbeChoiceConflict`; a missing or malformed key is ``ValueError`` (the Trail's key is optional, the
-    probe's is required). Every refusal writes nothing."""
+    probe's is required). ``still_current`` re-checks the opening row inside the write transaction. Every refusal
+    writes nothing."""
     if idempotency_key is None:  # `log_decision_once` validates every other key; only ``None`` would skip it
         raise ValueError("idempotency_key is required")
     try:
         row, status = log_decision_once(
-            CHOICE_DECISION, existing=_claim(probe_id, expires_at, now), actor=actor, phase=PHASE,
+            CHOICE_DECISION, existing=_claim(probe_id, expires_at, now, still_current), actor=actor, phase=PHASE,
             why="Owner choice on a disposable decision-host probe.", evidence={**evidence, "probe_id": probe_id},
             idempotency_key=idempotency_key, db_path=db_path)
     except IdempotencyConflictError as exc:
