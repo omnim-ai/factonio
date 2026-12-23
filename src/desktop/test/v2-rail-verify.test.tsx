@@ -110,7 +110,7 @@ describe('rail verification clarity', () => {
       // Open: every lane in served order under its check as Lane 1, Lane 2 (parallel peers, never reruns), no model name.
       const lanes = findAll(get(body(m), hasCls('fc2-sp-peek')), hasCls('fc2-ln')).map(h => normText(h.node))
       expect(lanes).toEqual(['Lane 1 Pass 2m 14s', 'Lane 2 Queued —', 'Lane 1 Pass 3m 6s', 'Lane 2 Queued —'])
-      expect([find(body(m), hasCls('fc2-ln-sub')), normText(body(m))]).toEqual([null, expect.not.stringMatching(/\b(gpt|grok|sonnet|openai|xai)\b|Rerun/)])
+      expect([find(body(m), hasCls('fc2-rc')), normText(body(m))]).toEqual([null, expect.not.stringMatching(/\b(gpt|grok|sonnet|openai|xai)\b|Reran/)])
     }
   })
 

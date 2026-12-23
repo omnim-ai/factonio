@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import sys
 import time
 import unittest
@@ -22,7 +23,7 @@ from factonio.metrics.workstream_summary.evidence import round_plan  # noqa: E40
 from factonio.projections import memo  # noqa: E402
 from factonio.projections import unit_history as uh  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
-from factonio.projections.workstream_reads import load_runs  # noqa: E402
+from factonio.projections.workstream_reads import load_runs, load_stop_events  # noqa: E402
 from factonio.trail import receipt_history_from_trail  # noqa: E402
 from tests.test_v2_workstreams import (  # noqa: E402
     API, OTHER_SHA, SHA, T0, _card, _client, _facts, _gate, _home, _kinds, _pr, _schemas, _verified_pr_unit,
@@ -241,7 +242,7 @@ class TestRoundMechanical(unittest.TestCase):
         self.assertEqual(first, {"state": "pass", "harness_passed": 2, "harness_total": 2, "formal": "pass",
                                  "duration_seconds": 60.0, "earlier_runs": [
                                      {"state": "fail", "harness_passed": 1, "harness_total": 2, "formal": "pass",
-                                      "duration_seconds": 60.0}]})
+                                      "duration_seconds": 60.0}], "run_counts": _counts(1)})
         self.assertIsNone(second)
         self.assertEqual(unit["stage_flow"][1]["status"], "pending")  # agrees: no current receipt
         self.assertEqual(unit["retry_summary"]["reruns"], 1)
@@ -448,7 +449,7 @@ class TestWireSchemas(unittest.TestCase):
         self.assertTrue({"superseded", "earlier_runs"} <= set(schemas["CardV2"]["properties"]))
         self.assertIn("mechanical", schemas["RoundV2"]["properties"])
         self.assertEqual(set(schemas["MechanicalRoundV2"]["properties"]) - set(schemas["MechanicalRunV2"]["properties"]),
-                         {"earlier_runs"})
+                         {"earlier_runs", "run_counts"})
         for path, model in ((f"{API}/v2/workstreams", "WorkstreamListResponse"),
                             (f"{API}/v2/workstreams/{{workstream}}", "WorkstreamDetailResponse")):
             responses = spec["paths"][path]["get"]["responses"]
@@ -528,6 +529,155 @@ class TestStoreBackedRoutes(unittest.TestCase):
             self.assertEqual(client.get(f"{API}/v2/workstreams/ws-none").status_code, 404)
             bad = client.get(f"{API}/v2/workstreams", params={"limit": "0"})
             self.assertEqual((bad.status_code, bad.json()["detail"]["code"]), (422, "invalid_request"))
+
+
+def _counts(restarts: int, crashed: int = 0, waits: int = 0) -> dict[str, int]:
+    return {"restarts": restarts, "crashed": crashed, "waits": waits}
+
+
+class TestQuietRunHistory(unittest.TestCase):
+    """Per stage row the served `run_counts` of its current Card, and the dispatcher's crash stop."""
+
+    def _card(self, unit: dict[str, Any], cid: str) -> dict[str, Any]:
+        return next(c for r in unit["rounds"] for c in r["cards"] if c["id"] == cid)
+
+    def test_quiet_run_history_twelve_runs_are_eleven_restarts_and_every_run_stays_in_detail(self):
+        ends = ["review_requested", "blocked", "crashed", "changes_requested", "blocked", "crashed", "review_requested",
+                "timed_out", "blocked", "blocked", "crashed"]
+        kinds = iter(["needs_input", "capability", "needs_input", "transient"])
+        runs = [_run(T0 + 10 * i, T0 + 10 * i + 5, end, block_kind=next(kinds) if end == "blocked" else None)
+                for i, end in enumerate(ends)]
+        build = _card("t_b1", "build", "running", T0, pr=_pr(), completed_at=None)
+        unit = _unit([build], {"t_b1": [*runs, _run(T0 + 500, None, None)]})
+        card = self._card(unit, "t_b1")
+        self.assertEqual((card["run_counts"], len(card["earlier_runs"]), card["crash_stop"]), (_counts(11, 4, 3), 11, None))
+        self.assertEqual(unit["retry_summary"]["used"], 0)
+        # Queued again: its last run is history too.
+        queued = _unit([{**build, "status": "ready"}], {"t_b1": runs})
+        self.assertEqual(self._card(queued, "t_b1")["run_counts"], _counts(11, 4, 3))
+
+    def test_quiet_run_history_a_clean_build_and_unevidenced_blocks_count_nothing_extra(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
+        self.assertEqual(self._card(_unit(cards), "t_b1")["run_counts"], _counts(0))
+        runs = [_run(T0 + 1, T0 + 2, "blocked"), _run(T0 + 3, T0 + 4, "mystery"), _run(T0 + 5, T0 + 6)]
+        self.assertEqual(self._card(_unit(cards, {"t_b1": runs}), "t_b1")["run_counts"], _counts(2))
+
+    def test_quiet_run_history_a_check_rerun_counts_on_its_own_lane_whether_restarted_or_replaced(self):
+        build, code, behavior = (_card("t_b1", "build", "done", T0, pr=_pr()),
+                                 _card("t_vc", "verify-code", "done", T0 + 100, pr=_pr(), parents=["t_b1"], verdict="pass"),
+                                 _card("t_vb", "verify-behavior", "done", T0 + 101, pr=_pr(), parents=["t_b1"], verdict="pass"))
+        three = [_run(T0 + 110 + i, T0 + 111 + i) for i in range(3)]
+        restarted = _unit([build, code, behavior], {**_done_runs([build, behavior]), "t_vc": three})
+        old = [_card(f"t_o{i}", "verify-code", "done", T0 + 50 + i, pr=_pr(), parents=["t_b1"], verdict="inconclusive")
+               for i in range(2)]
+        replaced = _unit([build, *old, code, behavior])
+        for unit in (restarted, replaced):
+            self.assertEqual([self._card(unit, c)["run_counts"] for c in ("t_b1", "t_vc", "t_vb")],
+                             [_counts(0), _counts(2), _counts(0)])
+        self.assertIsNone(self._card(replaced, "t_o0")["run_counts"])
+
+    def test_quiet_run_history_peer_lanes_rounds_and_receipts_keep_their_own_counts(self):
+        build = _card("t_b1", "build", "done", T0, pr=_pr())
+        lanes = [_card(f"t_l{i}", "verify-code", "done", T0 + 10 + i, pr=_pr(), parents=["t_b1"], verdict="pass",
+                       panel_id="vp_1", vendor=v, panel_vendor=v) for i, v in enumerate(("openai", "anthropic"))]
+        runs = {**_done_runs([build, *lanes]), "t_l1": [_run(T0 + 12, T0 + 13, "crashed"), _run(T0 + 14, T0 + 15)]}
+        unit = _unit([build, *lanes], runs, receipts=[_receipt(T0 + 5, "fail", decision="d1"), _receipt(T0 + 6, decision="d2")])
+        self.assertEqual([self._card(unit, c)["run_counts"] for c in ("t_l0", "t_l1")], [_counts(0), _counts(1, 1)])
+        self.assertEqual(unit["rounds"][0]["mechanical"]["run_counts"], _counts(1))
+        cards = _two_rounds()
+        retried = _unit(cards, {**_done_runs(cards), "t_b1": [_run(T0 + 1, T0 + 2, "crashed"), _run(T0 + 3, T0 + 4)]})
+        self.assertEqual([self._card(retried, c)["run_counts"] for c in ("t_b1", "t_b2")], [_counts(1, 1), _counts(0)])
+
+    def test_quiet_run_history_only_a_standing_give_up_after_crashes_is_a_crash_stop(self):
+        crash, trip = ("crashed", {}), ("gave_up", {"failures": 2, "trigger_outcome": "crashed"})
+        slow = ("gave_up", {"failures": 2, "trigger_outcome": "timed_out"})
+        ask, clear = ("blocked", {"kind": "needs_input"}), ("unblocked", {})
+        exits = ("gave_up", {"failures": 1, "protocol_violations": 3, "trigger_outcome": "crashed"})
+        for events, crashes in (
+                ([crash, crash, trip], 2), ([crash, ("timed_out", {}), slow], 2),
+                ([crash, crash, trip, clear, crash, crash, trip], 2), ([("protocol_violation", {})] * 3 + [exits], 3),
+                ([crash, crash, trip, ("blocked", {"kind": "needs_input", "classified_in_place": True})], 2),
+                ([crash, ("completed", {}), crash, trip], 1),
+                ([crash, crash], None), ([crash, crash, trip, clear], None), ([crash, crash, trip, clear, ask], None),
+                ([crash, crash, ask], None), ([ask], None), ([crash, crash, trip, ask], None),
+                ([crash, crash, trip, ("block_loop_detected", {"kind": "capability"})], None),
+                ([("gave_up", {"failures": 2, "trigger_outcome": "spawn_failed"})], None),
+                ([crash, ("gave_up", {"trigger_outcome": "crashed"})], None), ([trip], None), ([], None)):
+            with self.subTest(events=events):
+                self.assertEqual(uh.crash_stop("blocked", events), crashes and {"crashes": crashes})
+                self.assertIsNone(uh.crash_stop("ready", events))
+
+    def test_quiet_run_history_schemas_reject_impossible_counts_and_accept_older_payloads(self):
+        from pydantic import ValidationError
+
+        s = _schemas()
+        for bad in (_counts(1, 1, 1), _counts(-1), {"restarts": 1, "crashed": 0}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                s.RunCountsV2.model_validate(bad)
+        with self.assertRaises(ValidationError):
+            s.CrashStopV2.model_validate({"crashes": 0})
+        card = dict(self._card(_unit([_card("t_b1", "build", "done", T0, pr=_pr())]), "t_b1"))
+        del card["run_counts"], card["crash_stop"]
+        old = s.CardV2.model_validate(card)
+        self.assertEqual((old.run_counts, old.crash_stop), (None, None))
+
+    def test_quiet_run_history_stop_events_tolerate_a_board_without_events_and_malformed_payloads(self):
+        conn = sqlite3.connect(":memory:")
+        blocked = [{"id": "t_1", "status": "blocked"}, {"id": "t_2", "status": "done"}]
+        self.assertEqual(load_stop_events(conn, blocked), {})
+        conn.execute("CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT)")
+        conn.executemany("INSERT INTO task_events (task_id, kind, payload) VALUES (?, ?, ?)",
+                         [("t_1", "crashed", "{oops"), ("t_1", "heartbeat", None), ("t_1", "gave_up", "[1]"),
+                          ("t_2", "gave_up", "{}")])
+        self.assertEqual(load_stop_events(conn, blocked), {"t_1": [("crashed", {}), ("gave_up", {})]})
+
+
+class TestQuietRunHistoryOnARealBoard(unittest.TestCase):
+    def test_quiet_run_history_a_real_give_up_after_two_crashes_is_a_crash_stop_until_unblocked(self):
+        from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        def served(client: Any) -> tuple[str, dict[str, Any]]:
+            unit = client.get(f"{API}/v2/workstreams/ws-q").json()["units"][0]
+            return unit["badge"], unit["rounds"][-1]["cards"][0]
+
+        with _home() as home, mock.patch.dict("os.environ", {"HERMES_KANBAN_CRASH_GRACE_SECONDS": "0"}), \
+                connect_closing(db_path=home / "kanban.db") as conn:
+            tid = kb.create_task(conn, title="[build] u-1", assignee="factonio", tenant="ws-q", skills=["factonio:build"],
+                                 body="- Repository: `acme/sample`\n- Unit: `u-1`\n")
+            _, client = _client()
+
+            def crash() -> None:
+                self.assertIsNotNone(kb.claim_task(conn, tid))
+                with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as worker:
+                    dispatch._set_worker_pid(conn, tid, worker.pid)
+                    worker.kill()
+                self.assertEqual(dispatch.detect_crashed_workers(conn), [tid])
+
+            def ask(kind: str) -> None:
+                self.assertIsNotNone(kb.claim_task(conn, tid))
+                self.assertTrue(kb.block_task(conn, tid, reason="Which port?", kind=kind))
+
+            ask("needs_input")
+            badge, card = served(client)
+            self.assertEqual((badge, card["status"], card["crash_stop"]), ("Needs reply", "blocked", None))
+            kb.unblock_task(conn, tid)
+            crash()
+            self.assertEqual((served(client)[1]["crash_stop"], served(client)[1]["run_counts"]), (None, _counts(2, 1, 1)))
+            crash()
+            badge, card = served(client)
+            # The question answered before the crashes no longer reads as what blocks the Card.
+            self.assertEqual((badge, card["status"], card["crash_stop"]), ("Blocked", "blocked", {"crashes": 2}))
+            self.assertEqual(client.get(f"{API}/v2/inbox").json()["items"], [])
+            self.assertEqual(card["run_counts"], _counts(2, 1, 1))  # the last crash is the current run
+            kb.unblock_task(conn, tid)
+            card = served(client)[1]
+            self.assertEqual((card["status"], card["crash_stop"], card["run_counts"]), ("ready", None, _counts(3, 2, 1)))
+            ask("capability")
+            card = served(client)[1]
+            self.assertEqual((card["status"], card["crash_stop"]), ("blocked", None))
+            kb.unblock_task(conn, tid)
+            self.assertEqual(served(client)[1]["run_counts"], _counts(4, 2, 2))
 
 
 if __name__ == "__main__":

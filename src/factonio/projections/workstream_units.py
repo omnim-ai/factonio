@@ -192,6 +192,7 @@ class WorkstreamFacts:
     specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
     spec_text: Optional[str] = None  # the workstream's own `spec.md` (`workstream_grains.spec_input`); None: absent
     runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # card id -> kanban runs, oldest first
+    stop_events: Mapping[str, Sequence[tuple[str, Mapping[str, Any]]]] = field(default_factory=dict)  # `load_stop_events`
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
     retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
     builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)

@@ -1,14 +1,14 @@
 // One row grammar for Build, Mechanical Verification and AI Verification in the open Unit: the current run of each
-// thing a stage runs (glyph, name, word, time), and its earlier runs in the same round folded into one quiet
-// `Rerun K · after …` line under that row, oldest first (toned glyph, neutral word). Renders served fields only: the
-// server decides which Cards were replaced (`superseded`), which Card runs came earlier (`earlier_runs`) and which
-// receipt governs a round (`rounds[].mechanical`); an older backend without them folds only what the spec allows.
+// thing a stage runs (glyph, name, word, time) and one quiet counts line under it (`run_counts`; every earlier run is
+// in the Inspector). Renders served fields only: the server decides which Cards were replaced (`superseded`), what the
+// counts are and which receipt governs a round (`rounds[].mechanical`).
 import type { ReactNode } from 'react'
 import { ToneGlyph } from '../../components/Cell'
+import { RunCountsLine } from '../../components/RunHistory'
 import { StateGlyph, stageStateWord } from '../../components/Spine'
 import { fmtDur, plural } from '../../pure/formatters'
-import type { CardV2, CheckV2, EarlierRunV2, MechanicalRunV2, PanelV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
-import { EarlierGlyph, LaneRow, aiLanes, cardLane, isBuild, isVerify, laneWord, newestCards, phaseName, phaseOrder, verdictLabel, verdictTone } from './SpineLanes'
+import type { CardV2, CheckV2, MechanicalRunV2, PanelV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
+import { LaneRow, aiLanes, cardLane, isBuild, isVerify, newestCards, phaseName, phaseOrder, verdictLabel, verdictTone } from './SpineLanes'
 import type { LaneView, Tax } from './SpineLanes'
 
 type State = CheckV2['state']
@@ -25,27 +25,14 @@ export const Was = ({ glyph, word, secs }: { glyph: ReactNode; word: string; sec
   return <span className="fc2-was">{glyph}{t === null ? word : `${word} ${t}`}</span>
 }
 
-/** The one quiet line under a current row: the count, then each earlier outcome oldest first; nothing without any. */
-export function Rerun({ runs }: { runs: readonly ReactNode[] }) {
-  if (runs.length === 0) return null
-  return <span className="fc2-ln-sub" data-rerun={runs.length}><b key="n">{`Rerun ${runs.length}`}</b><span key="a">{'\u00b7 after'}</span>{runs}</span>
-}
-
-/** A served list, or none (an older backend without the field). */
-const listOf = <T,>(v: readonly T[] | undefined): readonly T[] => (Array.isArray(v) ? v : [])
-
-/** A Card's own served earlier runs (restarts in place), oldest first. */
-const cardRuns = (c: CardV2, key: string) => listOf<EarlierRunV2>(c.earlier_runs).map((e, i) =>
-  <Was key={`${key}/${i}`} glyph={<ToneGlyph tone={e.tone} />} word={e.label} secs={e.active_seconds} />)
-
 export const Rows = ({ children, timed = true, label }: { children: ReactNode; timed?: boolean; label?: string }) =>
   <div className="fc2-lanes" data-timed={timed ? undefined : 'false'}><ul className="fc2-lanes-l" aria-label={label}>{children}</ul></div>
 
-/** Build: its Card's current run; a Card restarted in place folds its served earlier runs under it. */
+/** Build: its Card's current run. */
 export function BuildRows({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Tax }) {
   const cards = newestCards(unit).filter(isBuild)
   if (cards.length === 0) return null
-  return <Rows label="Build runs">{cards.map(c => <LaneRow key={c.id} lane={cardLane(c)} taxonomy={taxonomy} check={false} sub={<Rerun runs={cardRuns(c, c.id)} />} />)}</Rows>
+  return <Rows label="Build runs">{cards.map(c => <LaneRow key={c.id} lane={cardLane(c)} taxonomy={taxonomy} check={false} />)}</Rows>
 }
 
 /** A plain current row (Harness, Formal): glyph, name, word and an optional time; `span`: the word (its state) sits
@@ -77,11 +64,10 @@ export const harnessState = (checks: readonly CheckV2[]): State => HARNESS_ORDER
 /** The newest round's served receipt; `undefined` from an older backend (no field), `null` when none is attributable. */
 export const currentReceipt = (u: UnitDetailV2) => u.rounds.at(-1)?.mechanical
 
-/** Mechanical Verification from the round's governing receipt: Harness (with its replaced receipts folded), Formal. */
+/** Mechanical Verification from the round's governing receipt: Harness (with its counts line), Formal. */
 function ReceiptRows({ m }: { m: NonNullable<RoundV2['mechanical']> }) {
-  const runs = listOf(m.earlier_runs).map((e, i) => <Was key={String(i)} glyph={<StateGlyph state={harnessRunState(e)} />} word={ratio(e)} secs={e.duration_seconds} />)
   return <Rows label="Mechanical Verification runs">
-    <PlainRow key="h" state={harnessRunState(m)} name="Harness" word={ratio(m)} secs={m.duration_seconds} sub={<Rerun runs={runs} />} />
+    <PlainRow key="h" state={harnessRunState(m)} name="Harness" word={ratio(m)} secs={m.duration_seconds} sub={<RunCountsLine counts={m.run_counts} verification />} />
     {m.formal === null ? null : <PlainRow key="f" state={m.formal} name="Formal" word={stateWord(m.formal)} span />}
   </Rows>
 }
@@ -112,24 +98,14 @@ function earlierOf(mine: readonly CardV2[], served: boolean, panel: boolean): re
   return foldable.slice(0, -1)
 }
 
-/** A replaced Card in the fold: its own earlier runs, then its outcome. */
-const wasCard = (c: CardV2, taxonomy: Tax) => {
-  const l = cardLane(c)
-  return [...cardRuns(c, c.id), <Was key={c.id} glyph={<EarlierGlyph lane={l} taxonomy={taxonomy} />} word={laneWord(l, taxonomy, true)} secs={l.active} />]
-}
-
-/** AI Verification without a Panel: each check's current run, its earlier runs in this round folded under it, oldest
- * first: replaced Cards (each after its own earlier runs) under the last current row, then each row's own restarts. */
+/** AI Verification without a Panel: each check's current run (a replaced Card stays in the Inspector). */
 export function CheckRows({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Tax }) {
   const cards = newestCards(unit).filter(isVerify)
   const served = cards.every(c => typeof (c as { superseded?: unknown }).superseded === 'boolean')
   const rows = phaseOrder(cards.map(c => c.phase ?? '')).flatMap(phase => {
     const mine = cards.filter(c => (c.phase ?? '') === phase)
     const earlier = earlierOf(mine, served, unit.panel !== null)
-    const current = mine.filter(c => !earlier.includes(c))
-    const replaced = earlier.flatMap(c => wasCard(c, taxonomy))
-    return current.map((c, i) => <LaneRow key={c.id} lane={cardLane(c)} taxonomy={taxonomy} check
-      sub={<Rerun runs={[...(i === current.length - 1 ? replaced : []), ...cardRuns(c, c.id)]} />} />)
+    return mine.filter(c => !earlier.includes(c)).map(c => <LaneRow key={c.id} lane={cardLane(c)} taxonomy={taxonomy} check />)
   })
   return rows.length === 0 ? null : <Rows label="AI Verification runs">{rows}</Rows>
 }

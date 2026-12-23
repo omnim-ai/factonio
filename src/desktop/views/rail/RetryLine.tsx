@@ -1,8 +1,8 @@
 // The Unit head's third line: the one home of its round and retry counts, on a closed and an open Unit alike, from
 // the served `retry_summary` (the list summary: no detail read). `Round N · Retries U of L` through the limit,
 // `Round N · Retries U · limit L` past it, `Round N · Retries U` without a known limit, each with one mark per served
-// round, oldest first; `Round N · Reruns K` with reruns alone; nothing on a clean first pass. An older backend
-// without the field: only an open Unit says `Round N of M` (served `retry`) or `Round N`; never a count or a mark.
+// round, oldest first (zero Retries included: restarts are counted under their stage row); nothing on a clean first
+// pass. An older backend without the field: only an open Unit says `Round N of M` (served `retry`) or `Round N`; never a count or a mark.
 import { StateGlyph, stageStateWord } from '../../components/Spine'
 import type { RetrySummaryV2, UnitDetailV2, UnitSummaryV2 } from '../../types/api.generated'
 
@@ -50,9 +50,5 @@ export function RetryLine({ unit, detail }: { unit: UnitSummaryV2; detail: UnitD
   if (s === undefined) return <LegacyRound detail={detail} />
   if (s === null) return null
   const n = s.rounds.length > 0 ? s.rounds.length : 1
-  if (s.used > 0) return <Retries s={s} n={n} />
-  if (s.reruns === 0) return null
-  return <p className="fc2-rt" data-count="reruns">
-    <span>{'Round '}<b key="n">{String(n)}</b>{' \u00b7 Reruns '}<b key="k">{String(s.reruns)}</b></span>
-  </p>
+  return <Retries s={s} n={n} />
 }
