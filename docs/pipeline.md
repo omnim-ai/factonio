@@ -80,7 +80,7 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
   - Never delete the worktree of a running Card: a missing worktree or a failing `git status` fails closed.
   - Untracked files, new commits and a moved `HEAD` never count. `role_drift guard failed closed`: git or the Card read failed, fix it.
   - A worker ending its turn without `kanban_block` is respawned and refused. Three in a row park the Card `blocked` (sticky) with a `protocol_violation` error.
-  - The `role_drift` row carries the worker's run id, so the block that follows is served as a guard `blocker`.
+  - The `role_drift` row carries the worker's run id, so the block that follows is served as a guard `blocker` that names what the guard reported: modified tracked files, the missed output deadline or both. Only reported files offer `Check again`, which does not check the output.
 - **`kanban_block` handoff check:** on a Card carrying a `factonio:*` skill, a worker's `kanban_block` with kind `needs_input` is refused, with instructions, until `factonio_request_intervention` recorded a request in the same run. It refuses at most twice per worker process (overlapping checks run one at a time, so the count and numbering stay exact), then the block proceeds. Hermes tells overlapping hook calls apart by their `tool_call_id`. Calls sent without one are one call to Hermes, and Hermes refuses the overlapping ones itself (`timed out or is still running`) before Factonio sees them. It never refuses other kinds, a run without `HERMES_KANBAN_RUN_ID`, a process whose calls the `role_drift` guard refused, or when its own read fails.
 
 ## Needs you: intervention cards

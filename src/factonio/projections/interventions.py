@@ -21,7 +21,8 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any, Optional, TypeGuard
+from pathlib import PureWindowsPath
+from typing import Any, NamedTuple, Optional, TypeGuard
 
 from ..foundation.vocabulary import contains_holdout_reference
 from . import taxonomy
@@ -67,6 +68,23 @@ RESUME_DRAFT = "The reported condition was checked again and is cleared. Please 
 COPY_UNCHECKED_WHY = " That report has not been re-checked: the copy may have changed since."
 ROLE_DRIFT_WHO = ("The Repository owner, or whoever changed files in that checkout. Factonio changes nothing "
                   "there.")
+OVERDUE_HEADLINE = "A guard stopped this card: its primary output {name} missed the {limit}-second deadline"
+OVERDUE_WHY = ("A Define card must write its primary output within its time limit. When the guard ran, it reported "
+               "{name} missing or empty past the {limit}-second limit and refused the card's tool calls. The output "
+               "may have changed since.")
+OVERDUE_WHO = "The Repository owner, by reviewing the stalled Define run."
+# The deadline half of a report that also names modified tracked files (appended to `ROLE_DRIFT_TEXT`).
+ALSO_OVERDUE_HEADLINE = " and a missed {limit}-second deadline for its primary output {name}"
+ALSO_OVERDUE_WHY = " It also reported the primary output {name} missing or empty past the {limit}-second limit."
+FILES_ONLY = " A re-check reads only the checkout's files, not the primary output."
+ALSO_OVERDUE_CHECK_WHY: dict[str, str] = {check: text + FILES_ONLY for check, text in {
+    **ROLE_DRIFT_CHECK_WHY, "cleared": " A re-check found no modified tracked files in the checkout."}.items()}
+ALSO_OVERDUE_RESUME = ("The checkout was checked again and has no modified tracked files. The primary output {name} "
+                       "was not checked. Please resume this card.")
+UNKNOWN_DRIFT_TEXT = ("A guard stopped this card",
+                      "When the guard ran, it refused the card's tool calls. Its report does not hold a cause that can "
+                      "be shown here.")
+UNKNOWN_DRIFT_WHO = "The Repository owner, by reviewing the stopped Define run."
 OPTION_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 # (min, max) characters of each request string after whitespace folding.
 LIMITS: dict[str, tuple[int, int]] = {"headline": (1, 300), "why": (1, 600), "id": (1, 40), "label": (1, 80),
@@ -340,12 +358,12 @@ def with_generic(card_id: Optional[str], title: Optional[str], drafts: Sequence[
     return [*({**d, "generic": False} for d in drafts), *message_responses(card_id, title, [d["id"] for d in drafts])]
 
 
-def resume_responses(card_id: Optional[str], title: Optional[str]) -> list[dict[str, Any]]:
-    """The one draft of a ``blocker`` whose re-check reads ``cleared``: a resume request naming the card."""
+def resume_responses(card_id: Optional[str], title: Optional[str], text: str) -> list[dict[str, Any]]:
+    """The one draft of a ``blocker`` whose re-check reads ``cleared``: the resume request ``text`` naming the card."""
     if card_id is None:
         return []
     return [{"id": "resume", "label": "Draft resume request", "effect": EFFECT,
-             "draft": f"{_draft_head(card_id, title)}\n{RESUME_DRAFT}", "generic": False}]
+             "draft": f"{_draft_head(card_id, title)}\n{text}", "generic": False}]
 
 
 def decision_responses(card_id: Optional[str], title: Optional[str], options: Sequence[Mapping[str, Any]]
@@ -417,6 +435,47 @@ def _reported(checkout: Mapping[str, Any]) -> tuple[list[str], int]:
     return names, max(len(stored) - len(names) + 1, count - len(names) if _int(count) else 0)
 
 
+def overdue_output(evidence: Mapping[str, Any]) -> Optional[tuple[str, int]]:
+    """``(file name, limit in seconds)`` of the missed primary-output deadline in ``role_drift`` evidence, else
+    ``None``: ``primary_output`` must be a printable bare file name (no separator of either kind, drive or dot segment)
+    that `serve_path` serves, and ``limit_seconds`` a positive integer. One bad member rejects both."""
+    name, limit = evidence.get("primary_output"), evidence.get("limit_seconds")
+    if not isinstance(name, str) or not _int(limit) or limit < 1:
+        return None
+    if not name.strip() or not name.isprintable() or name == ".." or PureWindowsPath(name).name != name:
+        return None
+    served = serve_path(name.encode("utf-8"))  # printable: never a lone surrogate
+    return (served, limit) if served is not None else None
+
+
+class DriftReport(NamedTuple):
+    """What one ``role_drift`` row says, for the current brief and for the headline of an earlier block."""
+
+    headline: str
+    why: str
+    who: str
+    check_why: Mapping[str, str]  # condition.check -> how the why ends (nothing when absent)
+    resume: str = RESUME_DRAFT
+
+
+def drift_report(evidence: Mapping[str, Any]) -> DriftReport:
+    """The one reading of ``role_drift`` evidence: a reported copy first, then modified checkouts with or without a
+    missed deadline (`overdue_output`), the deadline alone, else a stop whose cause is unknown."""
+    if evidence.get("copies"):
+        return DriftReport(*ROLE_DRIFT_TEXT[True], ROLE_DRIFT_WHO, {"not_checked": COPY_UNCHECKED_WHY})
+    overdue = overdue_output(evidence)
+    said = {"name": overdue[0], "limit": overdue[1]} if overdue is not None else None
+    if any(isinstance(c, Mapping) for c in evidence.get("checkouts") or ()):
+        headline, why = ROLE_DRIFT_TEXT[False]
+        if said is None:
+            return DriftReport(headline, why, ROLE_DRIFT_WHO, ROLE_DRIFT_CHECK_WHY)
+        return DriftReport(headline + ALSO_OVERDUE_HEADLINE.format(**said), why + ALSO_OVERDUE_WHY.format(**said),
+                           ROLE_DRIFT_WHO, ALSO_OVERDUE_CHECK_WHY, ALSO_OVERDUE_RESUME.format(**said))
+    if said is None:
+        return DriftReport(*UNKNOWN_DRIFT_TEXT, UNKNOWN_DRIFT_WHO, {})
+    return DriftReport(OVERDUE_HEADLINE.format(**said), OVERDUE_WHY.format(**said), OVERDUE_WHO, {})
+
+
 def _condition(row: Mapping[str, Any], roots: Sequence[str], rows: Sequence[Mapping[str, Any]] = ()
                ) -> dict[str, Any]:
     """The ``role_drift`` condition: reported time, the registered slug every reported checkout resolves to (the
@@ -434,7 +493,7 @@ def _condition(row: Mapping[str, Any], roots: Sequence[str], rows: Sequence[Mapp
     out = {"code": ROLE_DRIFT_DECISION, "reported_ms": row.get("ts_ms"), "check": "not_checked",
            "checked_ms": None, "repo": served_text(repo, 100, roots), "facts": facts,
            "facts_withheld": withheld + sum(missing for _, missing in reported)}
-    latest = None if evidence.get("copies") else latest_recheck(rows, str(row.get("id")))
+    latest = None if evidence.get("copies") or not checkouts else latest_recheck(rows, str(row.get("id")))
     if latest is None:
         return out
     if latest["check"] != "unavailable":
@@ -471,12 +530,12 @@ def reply_brief(status: Any, card_id: Optional[str], title: Optional[str], block
     if row is None:
         out = _base("message", "legacy", responses=message_responses(card_id, title))
     elif row["decision"] == ROLE_DRIFT_DECISION:
-        copies = bool(row["evidence"].get("copies"))
-        headline, why = ROLE_DRIFT_TEXT[copies]
+        report = drift_report(row["evidence"])
         condition = _condition(row, roots, block.get("rows") or ())
-        out = _base("blocker", "structured", headline=headline, who_can_act=ROLE_DRIFT_WHO, condition=condition,
-                    why=why + (COPY_UNCHECKED_WHY if copies else ROLE_DRIFT_CHECK_WHY[condition["check"]]),
-                    responses=resume_responses(card_id, title) if condition["check"] == "cleared" else [])
+        out = _base("blocker", "structured", headline=report.headline, who_can_act=report.who,
+                    condition=condition, why=report.why + report.check_why.get(condition["check"], ""),
+                    responses=resume_responses(card_id, title, report.resume) if condition["check"] == "cleared"
+                    else [])
     else:
         request, errors = validate_request(row["evidence"])
         if request is None:
@@ -694,7 +753,7 @@ def _asked(event: Mapping[str, Any], rows: Sequence[Mapping[str, Any]], roots: S
     if row is None:
         return "message", None
     if row["decision"] == ROLE_DRIFT_DECISION:
-        return "blocker", ROLE_DRIFT_TEXT[bool(row["evidence"].get("copies"))][0]
+        return "blocker", drift_report(row["evidence"]).headline
     request, _ = validate_request(row["evidence"])
     headline = _served_all([request["headline"]], roots) if request is not None else None
     return (request["kind"], headline[0]) if request is not None and headline else ("message", None)
