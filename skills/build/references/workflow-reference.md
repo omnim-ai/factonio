@@ -72,19 +72,6 @@ Working rules:
 - Code changes are minimal and traced directly to the Unit, with no unrelated refactors.
 - The Repository's build, lint/typecheck, and test commands all pass at the head.
 
-### Smallest-complete-change ladder (6 rungs)
-
-Prefer the lowest rung that fully meets the Unit, including its edge cases and tests:
-
-1. **Skip it:** skip if unnecessary (the behavior already exists, or the Unit is satisfied without code).
-2. **Reuse:** reuse existing Repository helper/component/pattern when one already does it; call or extend that.
-3. **Stdlib/platform:** a stdlib/platform feature does it, unless the Repository has its own (then use the Repository's wrapper).
-4. **Installed dependency:** a dependency already in the lockfile does it. Never add a dependency for a few lines of code.
-5. **One readable line:** a single clear expression does it.
-6. **Minimum working code:** write the least new code that is complete and correct.
-
-"Smallest" never means "incomplete": a rung only counts when the result is fully working.
-
 ### Minimal diff & root-cause discipline
 
 - No unrequested abstractions, wrappers, options, config, or speculative boilerplate; a single caller does not need an interface.

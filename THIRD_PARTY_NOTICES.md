@@ -74,7 +74,7 @@ SOFTWARE.
 - Used in: the bundled Build skill (`skills/build/SKILL.md` and `skills/build/references/workflow-reference.md`).
 - Adapted patterns:
   - scope before writing: list every place a change must reach and what it could break, and skip unrequested features, options, and abstractions.
-  - the smallest-complete-change ladder: skip, reuse, stdlib/platform, installed dependency, one readable line, minimum working code.
+  - the smallest complete change: add nothing that was not asked for.
   - minimal diff and root-cause discipline: no speculative abstractions, deletion over addition, fix the root cause once in shared code, keep error handling and validation when moving code.
   - explicit `shortcut: <the limit>, <when to upgrade>` comments for deliberate shortcuts.
   - the never-cut safety floor: trust-boundary validation, data-loss error handling, security, accessibility, and tests for new non-trivial logic.

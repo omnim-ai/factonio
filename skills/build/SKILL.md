@@ -40,7 +40,7 @@ Rules: **Idempotency** (check before creating); **Minimize Reader Load** (result
 
 New behavior has tests that fail without it; the full suite passes at the head.
 
-**Smallest-complete-change ladder** (lowest working rung): (1) skip if unnecessary, (2) reuse a Repository helper/component/pattern, (3) stdlib/platform feature, (4) installed dependency, (5) one readable line, (6) minimum working code.
+**Smallest complete change:** make the smallest complete change, and add nothing that wasn't asked for.
 
 **Minimal diff & root-cause discipline:** no unrequested abstractions, wrappers, options, config or speculative boilerplate; deletion beats addition; bugs get one root-cause fix in shared code covering every caller; moved/merged code keeps error handling and validation.
 
@@ -138,7 +138,7 @@ Bucket every unresolved thread and reply:
 
 ### 3c. Retry Outcome (Findings Ledger)
 
-A Retry Card's `## Findings Ledger` is evidence, not a patch: recover each guarantee from `spec.md` and the safe facts (vet intact probes; never rebuild masked or partial ones: check independently or state the gap); fix each `Open: fix in this Change` cause (each with a test or a stated proof) for its whole affected class, interacting states included, sparing valid exceptions (proof: original, related case, valid control, or limits; reviewed, run or observed); keep `Fixed in earlier rounds (keep fixed)` fixed. Report `corrections` for each `- Mandatory findings:` id. The method is yours.
+A Retry Card's `## Findings Ledger` is evidence, not a patch: recover each guarantee from `spec.md` and the safe facts (vet intact probes; never rebuild masked or partial ones: check independently or state the gap); fix each `Open: fix in this Change` cause (each with a test or a stated proof) for its whole affected class, interacting states included, sparing valid exceptions (proof: original, related case, valid control, or limits; reviewed, run or observed); keep `Fixed in earlier rounds (keep fixed)` fixed. Report `corrections` for each `- Mandatory findings:` id. Prefer removing or narrowing code. If a repair needs a new mechanism, or would double the Change's added lines since its first review, stop first: `kanban_block(kind="needs_input")` with a smaller version, what it drops and what still works. The method is yours.
 
 ### 4. Complete the Card
 

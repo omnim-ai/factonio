@@ -222,6 +222,23 @@ class TestQuickDirectedCore(unittest.TestCase):
             self.assertIn("records no reason", refused["reason"])
         self.assertTrue(self.allowance([build()], "complete_fix", why="")["allowed"])
 
+    def test_quick_inconclusive_waits_with_budget_left_and_reaches_the_limit_once_spent(self):
+        crashed = {"outcome": "crashed"}
+        for choice in ra.AMENDMENT_CHOICES:
+            one, two = build(D1, "b1"), build(D1, "b2")
+            cases = {  # no rejection of the newest Build in any of them
+                "one Retry left": ([build(), one], {}, "owner why", ("verify", False)),
+                "spent by a Retry": ([build(), one, two], {}, "owner why", (None, True)),
+                "spent by re-runs": ([build(), one], {"b1": [crashed] * 2}, "owner why", (None, True)),
+                "blank reason, one Retry left": ([build(), one], {}, " \n", ("none", False)),
+                "blank reason, spent": ([build(), one, two], {}, " \n", ("none", False)),
+            }
+            for name, (builds, runs, why, expected) in cases.items():
+                with self.subTest(choice=choice, case=name):
+                    refused = self.allowance(builds, choice, why=why, runs=runs)
+                    self.assertEqual((refused["awaiting"], refused["limit"]), expected)
+                    self.assertEqual((refused["allowed"], refused["decision_id"]), (False, D1))
+
     def test_quick_newest_build_rejected_needs_a_done_build_a_reject_and_no_unfinished_verify(self):
         done, running = {"id": "b", "status": " Done "}, {"id": "b", "status": "running"}
         self.assertTrue(ra.newest_build_rejected([running, done], ["pass", "reject"], []))
