@@ -89,11 +89,6 @@ def apply(payload: Mapping[str, Any], clocked: Mapping[str, Optional[Served]]) -
     return {**payload, "units": [{**u, "ci_freshness": clocked.get(u["key"])} for u in payload["units"]]}
 
 
-def clocked(view: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """``payload`` (one view's detail) with every Unit's freshness at the Dashboard's clock now."""
-    return apply(payload, at(view, now_ms()))
-
-
 def page_key(clocks: Mapping[str, Mapping[str, Optional[Served]]]) -> tuple[Any, ...]:
     """A hashable digest of every served freshness of one list read (part of its rendered-page memo key)."""
     return tuple(sorted((ws, key, tuple(sorted((s or {}).items()))) for ws, c in clocks.items() for key, s in c.items()))
