@@ -40,7 +40,7 @@ from ..foundation.git_cli import (
 from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import ENV_RUNNER_REGISTRY
 from ..config.config import get_root_hermes_home_path
-from .approval import HarnessApprovalError, enforce_harness_approval, resolve_approval_key
+from .approval import HarnessApprovalError, enforce_harness_approval, hook_batch_plan, resolve_approval_key
 from .failure_log import hook_attempt, hook_capture, record_hook_run
 from .reports import (
     JourneyRun, active_quarantined_tests, check_preexisting_report, gate_report, report_config,
@@ -758,7 +758,8 @@ def run_harness_hooks(
     hook no queued hook starts while those that already finished stay in the report). Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved the live harness digest of ``approval_key``
     (default: the checkout's key), every selected hook command, explicit ``hooks`` included, and the discovered
-    manifest's active ``runtime``; ``approval`` is a verdict the caller already holds (`enforce_harness_approval`).
+    manifest's active ``runtime`` and ``hook_batches`` plan; ``approval`` is a verdict the caller already
+    holds (`enforce_harness_approval`).
     Hooks run in the caller's ``runner_session``, else in ONE session of that runtime opened after approval
     (`runner_session_scope`). ``base_ref``
     reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base, and on a non-container
@@ -781,14 +782,16 @@ def run_harness_hooks(
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
     as_of = datetime.now(timezone.utc).date()  # the one host UTC day every quarantine of this run is judged on
-    manifest = discover_harness(root)["manifest"]
+    info = discover_harness(root)  # the one plan whose hooks, schema and batches this run is held to
+    manifest = info["manifest"]
     if cache_env is None and hooks is None:
         effective = effective_stack_metadata(manifest)
         cache_env = effective["cache_env"]
         slotted_cache_env = effective["slotted_cache_env"] if slotted_cache_env is None else slotted_cache_env
-    hook_list = selected_hooks(root, hooks, kinds, manifest)
+    hook_list = selected_hooks(root, hooks, kinds, manifest, info)
     opt_outs = effective_cache_env_opt_outs(manifest) if cache_env_opt_outs is None else cache_env_opt_outs
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
+                                       batch_plan=hook_batch_plan(manifest, info["hooks"]),
                                        **execution_approval_kwargs(manifest, []))
     scheduled = requires_host_lock(verdict.get("approval_key"), manifest, hook_list)
     if not scheduled:
