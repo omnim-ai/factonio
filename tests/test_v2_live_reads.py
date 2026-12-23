@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sqlite3
+import threading
 import time
 import unittest
 from collections.abc import Callable
@@ -20,6 +22,7 @@ from tests.test_v2_workstreams import API, _client, _home
 
 from factonio import metrics, trail
 from factonio.foundation.store_kanban import StoreChangedError, read_snapshot
+from factonio.orchestrator import pause, pause_owner
 from factonio.projections import memo, watermark
 from factonio.projections.workstream_grains import VIEW
 
@@ -183,6 +186,112 @@ class TestCommitsDuringReads(unittest.TestCase):
         if status == 503:
             self.assertEqual((res.json()["detail"]["code"], _views()), ("store_unavailable", []))
         self.assertEqual(client.get(f"{API}{route}").json()["title"], f"Board {times - 1}")
+
+
+class TestOverlappingReads(unittest.TestCase):
+    def test_a_change_feed_read_that_outlasts_a_detail_read_leaves_no_sidecar(self) -> None:
+        for commit in (False, True):
+            with self.subTest(commit=commit), isolated_hermes_home() as home:
+                self._detail_then_events(home, commit)
+
+    def _detail_then_events(self, home: Path, commit: bool) -> None:
+        """Detail pauses in its card fetch, ``/v2/events`` opens both stores and outlasts it."""
+        _seed_cards(home, time.time())
+        _, client = _client()
+        memo.clear()
+        files = _files(home)
+        self.assertEqual([f for f in files if f.endswith(("-wal", "-shm"))], [])
+        reached, resume = ({n: threading.Event() for n in ("detail", "events")} for _ in range(2))
+        responses: dict[str, Any] = {}
+        fetch, mark_on = metrics.thread_cards, watermark.watermark_on
+
+        def pause(name: str) -> None:
+            reached[name].set()
+            self.assertTrue(resume[name].wait(30), f"{name} was never resumed")
+
+        def paused_fetch(*args: Any, **kwargs: Any) -> Any:
+            pause("detail")
+            return fetch(*args, **kwargs)
+
+        def paused_mark(*args: Any, **kwargs: Any) -> Any:
+            mark = mark_on(*args, **kwargs)
+            pause("events")
+            return mark
+
+        def get(name: str, path: str) -> threading.Thread:
+            def run() -> None:
+                responses[name] = client.get(f"{API}{path}")
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            self.assertTrue(reached[name].wait(30), f"{name} never reached its pause")
+            return thread
+
+        with mock.patch.object(metrics, "thread_cards", side_effect=paused_fetch), \
+                mock.patch.object(watermark, "watermark_on", side_effect=paused_mark):
+            try:
+                detail = get("detail", f"/v2/workstreams/{OTHER}")
+                if commit:
+                    _rename(home / "kanban.db", "[define] Renamed")
+                events = get("events", "/v2/events")
+                for name, thread in (("detail", detail), ("events", events)):
+                    resume[name].set()
+                    thread.join(30)
+                    self.assertFalse(thread.is_alive(), name)
+            finally:
+                for event in resume.values():
+                    event.set()
+        left = _files(home)  # before any other read
+        self.assertEqual({n: r.status_code for n, r in responses.items()}, {"detail": 200, "events": 200})
+        self.assertEqual(responses["detail"].json()["title"], "Other work")
+        self.assertEqual(left, files)
+
+    def test_the_pause_reads_of_a_list_or_detail_that_outlast_a_scope_read_leave_no_sidecar(self) -> None:
+        for pin, module, last_read in ((watermark.pin_trail, pause, "histories_on"),
+                                       (watermark.pin_kanban, pause_owner, "board_file")):
+            with self.subTest(last_read=last_read), isolated_hermes_home() as home, contextlib.ExitStack() as scope:
+                _seed_cards(home, time.time())
+                files, read = _files(home), getattr(module, last_read)
+                scope.enter_context(pin())
+
+                def scope_ends_first(*args: Any, read: Any = read, scope: Any = scope) -> Any:
+                    scope.close()
+                    return read(*args)
+
+                with mock.patch.object(module, last_read, side_effect=scope_ends_first) as reads:
+                    self.assertIn(OTHER, pause.listed_states([OTHER]))
+                self.assertTrue(reads.called)
+                self.assertEqual(_files(home), files)
+
+    def test_a_read_that_fails_under_an_overlapping_one_is_released_with_it(self) -> None:
+        with isolated_hermes_home() as home:
+            _seed_cards(home, time.time())
+            board, files = home / "kanban.db", _files(home)
+            with contextlib.ExitStack() as other:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O"), watermark.pin_kanban() as conn, \
+                        read_snapshot(conn):
+                    other.enter_context(watermark.open_kanban())
+                    raise sqlite3.OperationalError("disk I/O")
+                _rename(board, "[define] Newer")  # no snapshot is left to hold the checkpoint back
+                with closing(sqlite3.connect(board, timeout=0)) as writer:
+                    self.assertEqual(writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            self.assertEqual(_files(home), files)
+
+    def test_an_idle_read_is_not_discarded_by_the_checkpoint_of_an_overlapping_one(self) -> None:
+        """The commit reaches the board file only once the read that began on the idle board has finished."""
+        with isolated_hermes_home() as home:
+            _seed_cards(home, time.time())
+            board, files = home / "kanban.db", _files(home)
+            with watermark.open_kanban() as idle:
+                assert idle is not None
+                with watermark.pin_kanban():
+                    _rename(board, "[define] Newer")
+                title = idle.execute("SELECT title FROM tasks WHERE id = 't_other'").fetchone()[0]
+            self.assertEqual((title, _files(home)), ("[define] Other work", files))
+            with watermark.open_kanban() as after:
+                assert after is not None
+                self.assertEqual(after.execute("SELECT title FROM tasks WHERE id = 't_other'").fetchone()[0],
+                                 "[define] Newer")
 
 
 class TestPinnedStore(unittest.TestCase):
