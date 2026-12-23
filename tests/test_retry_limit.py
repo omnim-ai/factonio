@@ -10,7 +10,6 @@ import os
 import sqlite3
 import sys
 import unittest
-from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
@@ -1163,7 +1162,7 @@ def _handoff(spec: Optional[str], stamps: str, *, approved: bool = False) -> tup
               "stamps": stamps, "change": "none"}
     body = ra.render_amendment_card(header=header, decision=None, assessment={}, brief="b", ledger="")
     card = dg.define_card_from_row({"id": "t_am", "title": "[define] [amend] u1", "body": body, "workstream": WS,
-                                    "skills": json.dumps(["factonio:define"])}, scratch_root=Path("/s"))
+                                    "skills": json.dumps(["factonio:define"])})
     assert card is not None
     return dg.define_handoff_failures(card, dg.HandoffState(spec_text=spec, acceptance_text=ACCEPTANCE, report_ok=True,
                                                             scenario_entries=(("s1.md", "file"),),
@@ -1450,7 +1449,7 @@ class TestAmendmentSpawning(unittest.TestCase):
         self.assertEqual(set(_cards()) - before, {first["task_id"]})
         row = _cards()[first["task_id"]]
         self.assertTrue(row["title"].startswith("[define] [amend] u1: approach"))
-        self.assertEqual((json.loads(row["skills"]), row["workspace_kind"]), (["factonio:define"], "dir"))
+        self.assertEqual((json.loads(row["skills"]), row["workspace_kind"]), (["factonio:define"], "worktree"))
         self.assertEqual((ra.parse_amendment_stamp(row["body"]), ra.parse_promise_digest(row["body"]),
                           ra.parse_amendment_reason(row["body"])), (decision_id, ra.promise_digest(SPEC), "approach"))
         for needle in ("- Unit: `u1`", "- Mode: `feature`", f"- Current Change: `{REPO}#7`", "## Brief\nUse approach B",

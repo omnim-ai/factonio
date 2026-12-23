@@ -36,7 +36,8 @@ EMPTY_GLOBAL_LIST = "value ws=global:0"
 SCENES: dict[str, tuple[str, ...]] = {
     "dependencies": ("dependencies", "dependencies-open", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy",
                      "dependencies-ids"),
-    "work-deps": ("dependencies", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy"),
+    "work-deps": ("dependencies", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy", "dependencies-stacked",
+                  "dependencies-stacked-no-plan"),
     "cards": ("cards",),
     "verify": tuple(f"verify-{n}" for n in ("pending", "running", "pass", "disagreement", "failure", "missing", "plain", "blocked",
                                              "stale", "fastpath", "legacy", "local")),
@@ -296,9 +297,9 @@ class TestCaptureSceneRouting(unittest.TestCase):
 
     def test_fixture_entries_are_pinned_without_collisions(self):
         first = self.runs["direct"][0]
-        self.assertEqual((first["fixtures"], first["distinct"]), (203, 203))
+        self.assertEqual((first["fixtures"], first["distinct"]), (209, 209))
         fixtures = {k: v for k, v in self.cases.items() if k.startswith("fixtures ")}
-        self.assertEqual(len(fixtures), 203)
+        self.assertEqual(len(fixtures), 209)
         self.assertEqual([k for k, v in fixtures.items() if v.startswith(("undefined", "rejected", "pending"))], [])
 
     def test_a_status_query_answers_the_empty_global_list_in_every_family(self):

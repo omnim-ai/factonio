@@ -60,7 +60,7 @@ def candidate_body(
             f"## Request\n{request}\n\n"
             f"{isolation}"
             f"## Instructions\n"
-            f"Follow the preloaded `factonio:define` skill. From the repository at `{repo_path}`, write "
+            f"Follow the preloaded `factonio:define` skill. From this Card's own worktree, never the registered checkout, write "
             f"`{cand['spec_path']}` (goals and acceptance criteria, non-goals, technical approach, verification "
             f"commands, and task DAG), and write "
             f"hidden black-box verification scenarios under `{cand['holdout_dir']}` (never referenced inside the spec). "
@@ -120,7 +120,7 @@ def _judge_body(
         canonical = f"`{canonical_spec}` (and the merged hidden scenarios under `{canonical_holdout}`, never referenced or quoted inside `spec.md`)"
         skill = "factonio:define"
         switcher = ""
-        barrier = ""
+        barrier = "Read the repository in this Card's own worktree, never the registered checkout.\n\n"
         canonical_path = str(canonical_spec)
     else:
         outputs = (
@@ -204,7 +204,7 @@ def create_judge_card(
         body=body,
         assignee=WORKER_PROFILE,
         created_by=PLUGIN_ID,
-        workspace_kind="dir",
+        workspace_kind="worktree" if target == "define" else "dir",
         workspace_path=str(repo["path"]),
         project_id="",
         workstream=workstream,

@@ -566,7 +566,7 @@ def _spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Opti
     body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger)
     task_id = _create_worker_card(repo, workstream, board, title=f"[define] [amend] {unit or workstream}: {reason}",
                                   body=body, key=key, skill="factonio:define", session_id=session_id,
-                                  workspace_kind="dir", workspace_path=str(repo["path"]), goal_mode=True)
+                                  workspace_kind="worktree", workspace_path=str(repo["path"]), goal_mode=True)
     record_transition("spawn_amendment", workstream=workstream, repo_slug=str(repo["slug"]), phase="define",
                       card_id=task_id, why=f"{reason} amendment of {unit_label(unit)}", result="spawned",
                       evidence={"reason": reason, "decision_id": decision_id, "promise_digest": digest,

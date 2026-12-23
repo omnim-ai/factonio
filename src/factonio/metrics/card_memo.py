@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Pattern
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
 from ..verification.panel import (card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode,
                                   unit_slug_anywhere)
-from ..verification.panel_parts.stamps import REPO_LINE_RE, UNIT_BARE_RE, UNIT_STAMP_RE, card_header_block, classify_phase
+from ..verification.panel_parts.stamps import REPO_LINE_RE, UNIT_BARE_RE, UNIT_STAMP_RE, card_header_block, classify_phase, has_pr_metadata
 from .workstream_summary.core import barrier_str
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
@@ -77,6 +77,12 @@ def targets_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optiona
 
     pr, local = _once(memo, ("targets", task["id"]), resolve)
     return (None if pr is None else dict(pr), None if local is None else dict(local))
+
+
+def pr_runs(runs: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The metadata of each run that records a PR, oldest first (read-only): what tells a Card's recorded ``pr`` from
+    one only its text names (`card_targets`)."""
+    return [meta for run in runs if has_pr_metadata(meta := parse_json_dict(run.get("metadata")))]
 
 
 def workstream_mode_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]

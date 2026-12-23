@@ -48,6 +48,7 @@ _spec.loader.exec_module(vf)
 
 import verify_fixture_examples as vfx  # noqa: E402  (tools/, on sys.path once the fixture module loaded)
 import verify_fixture_seed as vfs  # noqa: E402
+import verify_fixture_store as vfstore  # noqa: E402
 
 WORKER_KEYS = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_PROFILE", "HERMES_DELEGATED_CHILD_CONTEXT")
 
@@ -695,6 +696,10 @@ def _bad_seeds() -> dict[str, tuple[Any, str]]:
         "target on a Design": (_repo_ws([_card(phase="design", status="done", target=sha)]), "only on a build Card"),
         "target while ready": (_repo_ws([_card(target=sha)]), "only on a build Card"),
         "boolean PR": (_repo_ws([_card(status="done", target={**sha, "pr_number": True})]), "positive integer"),
+        "zero stack parent": (_repo_ws([_card(status="done", target={**sha, "stack_parent_pr": 0})]),
+                              r"target\.stack_parent_pr must be a positive integer"),
+        "text stack parent": (_repo_ws([_card(status="done", target={**sha, "stack_parent_pr": f"8` {SECRET}"})]),
+                              r"target\.stack_parent_pr must be a positive integer"),
         "zero PR": (_repo_ws([_card(status="done", target={**sha, "pr_number": 0})]), "positive integer"),
         "short head": (_repo_ws([_card(status="done", target={**sha, "head_sha": "abc"})]), "full 40- or 64-hex"),
         "PR and branch": (_repo_ws([_card(status="done", target={**sha, "branch": "f"})]), "exactly one of"),
@@ -788,6 +793,14 @@ class TestSeedContract(unittest.TestCase):
         self.assertEqual(ws.cards[0].target, vfs.Target(None, "feat/x", "main", HEAD))
         self.assertEqual([c.title for c in ws.cards[3:]], ["[specialist:sdk] acme/sample@feat/x",
                                                           "[specialist:maint] acme/sample@feat/x"])
+
+    def test_a_stack_parent_stamps_only_its_own_build_header(self):
+        seed = _repo_ws([_round(_pair()), _card("t_00000009", status="done", target={
+            "pr_number": 10, "base_branch": "feature/nine", "head_sha": HEAD, "stack_parent_pr": 9})])
+        ws, = vfs.parse_seed(json.dumps(seed).encode(), _identity).workstreams
+        stamp = "- Stack parent Change: `acme/sample#9`\n"
+        self.assertEqual([c.id for c in ws.cards if stamp in vfstore.card_body(ws, c, None)], ["t_00000009"])
+        self.assertEqual(sorted(vfs.pr_builds(ws)), [9, 10])
 
     def test_every_status_and_phase_is_accepted(self):
         cards = [_card(f"t_1{i:07x}", phase=vfs.PHASES[i % len(vfs.PHASES)], status=status)

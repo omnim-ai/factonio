@@ -1735,6 +1735,62 @@
   "/v2/workstreams?scope=session": "value ws=global:2 61948f495adb",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
  },
+ "composed work-deps:dependencies-stacked-no-plan/dashboard": {
+  "/status": "value 3ac235a72902",
+  "/v2/events": "value 423463abeb36",
+  "/v2/inbox": "value items=global:5 cf82b7063b94",
+  "/v2/inbox/approve_design%3Aomnim-ai-factonio%3Apill": "value 17a8de92fbbe",
+  "/v2/inbox/approve_design-2c5f8e0a91b4d736": "value b4db6755d494",
+  "/v2/inbox/approve_harness-8c1d0e7a2b9f4a63": "value cc984dcd7c1c",
+  "/v2/inbox/land_change%3Aomnim-ai-factonio%3A352": "value 13d951ce3a1b",
+  "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "value a3b932c1afa1",
+  "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
+  "/v2/inbox/reply_blocked%3Aomnim-ai-factonio%3Aidem": "value 38f09b693ea7",
+  "/v2/inbox/reply_blocked-7a2e4c91d0b35f86": "value 999c92461b6a",
+  "/v2/inbox/review_rejection%3Aomnim-ai-factonio%3A68": "value 26b189f73822",
+  "/v2/inbox/review_rejection-51b7e09c3a2d8f14": "value 71ce0ae645b6",
+  "/v2/inbox?scope=global": "value items=global:5 cf82b7063b94",
+  "/v2/inbox?scope=session": "value items=session:4 dd7279d10c31",
+  "/v2/meta/taxonomy": "value a10c1e7cf7ae",
+  "/v2/refresh": "value 388e5e7963a1",
+  "/v2/repos": "value ced48214138a",
+  "/v2/trail": "value items=-:3 1d3b46a8633b",
+  "/v2/workstreams": "value ws=global:2 2a038fc924c2",
+  "/v2/workstreams/not-a-workstream": "undefined 64a56855c1f0",
+  "/v2/workstreams/omnim-ai-factonio-insights-performance-plots": "value units=5 95c403d59bc9",
+  "/v2/workstreams/omnim-ai-factonio-repository-housekeeping": "value units=3 a6c5025bc872",
+  "/v2/workstreams?scope=global": "value ws=global:2 2a038fc924c2",
+  "/v2/workstreams?scope=session": "value ws=global:2 2a038fc924c2",
+  "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
+ },
+ "composed work-deps:dependencies-stacked/dashboard": {
+  "/status": "value 3ac235a72902",
+  "/v2/events": "value 423463abeb36",
+  "/v2/inbox": "value items=global:5 cf82b7063b94",
+  "/v2/inbox/approve_design%3Aomnim-ai-factonio%3Apill": "value 17a8de92fbbe",
+  "/v2/inbox/approve_design-2c5f8e0a91b4d736": "value b4db6755d494",
+  "/v2/inbox/approve_harness-8c1d0e7a2b9f4a63": "value cc984dcd7c1c",
+  "/v2/inbox/land_change%3Aomnim-ai-factonio%3A352": "value 13d951ce3a1b",
+  "/v2/inbox/land_change-3f9a1c2b7d4e5f60": "value a3b932c1afa1",
+  "/v2/inbox/not-an-item": "rejected 404 792386b3691e",
+  "/v2/inbox/reply_blocked%3Aomnim-ai-factonio%3Aidem": "value 38f09b693ea7",
+  "/v2/inbox/reply_blocked-7a2e4c91d0b35f86": "value 999c92461b6a",
+  "/v2/inbox/review_rejection%3Aomnim-ai-factonio%3A68": "value 26b189f73822",
+  "/v2/inbox/review_rejection-51b7e09c3a2d8f14": "value 71ce0ae645b6",
+  "/v2/inbox?scope=global": "value items=global:5 cf82b7063b94",
+  "/v2/inbox?scope=session": "value items=session:4 dd7279d10c31",
+  "/v2/meta/taxonomy": "value a10c1e7cf7ae",
+  "/v2/refresh": "value 388e5e7963a1",
+  "/v2/repos": "value ced48214138a",
+  "/v2/trail": "value items=-:3 1d3b46a8633b",
+  "/v2/workstreams": "value ws=global:2 274fd31f1bfa",
+  "/v2/workstreams/not-a-workstream": "undefined 64a56855c1f0",
+  "/v2/workstreams/omnim-ai-factonio-insights-performance-plots": "value units=5 dca80d324b5b",
+  "/v2/workstreams/omnim-ai-factonio-repository-housekeeping": "value units=3 a6c5025bc872",
+  "/v2/workstreams?scope=global": "value ws=global:2 274fd31f1bfa",
+  "/v2/workstreams?scope=session": "value ws=global:2 274fd31f1bfa",
+  "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6"
+ },
  "composed work-deps:dependencies-stress/dashboard": {
   "/status": "value 3ac235a72902",
   "/v2/events": "value 423463abeb36",
@@ -3282,6 +3338,38 @@
  "direct work-deps:dependencies-nope": {
   ":scene": "undefined 64a56855c1f0"
  },
+ "direct work-deps:dependencies-stacked": {
+  "/status": "undefined 64a56855c1f0",
+  "/v2/inbox": "undefined 64a56855c1f0",
+  "/v2/inbox?scope=global": "undefined 64a56855c1f0",
+  "/v2/inbox?scope=session": "undefined 64a56855c1f0",
+  "/v2/meta/taxonomy": "undefined 64a56855c1f0",
+  "/v2/trail": "undefined 64a56855c1f0",
+  "/v2/workstreams": "value ws=global:2 83191bb092f2",
+  "/v2/workstreams/not-a-workstream": "undefined 64a56855c1f0",
+  "/v2/workstreams/omnim-ai-factonio-insights-performance-plots": "value units=5 a14f9896c83b",
+  "/v2/workstreams/omnim-ai-factonio-repository-housekeeping": "value units=3 84367eac7782",
+  "/v2/workstreams?scope=global": "value ws=global:2 83191bb092f2",
+  "/v2/workstreams?scope=session": "value ws=global:2 83191bb092f2",
+  "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
+  ":scene": "value 81f3ee58f7a9"
+ },
+ "direct work-deps:dependencies-stacked-no-plan": {
+  "/status": "undefined 64a56855c1f0",
+  "/v2/inbox": "undefined 64a56855c1f0",
+  "/v2/inbox?scope=global": "undefined 64a56855c1f0",
+  "/v2/inbox?scope=session": "undefined 64a56855c1f0",
+  "/v2/meta/taxonomy": "undefined 64a56855c1f0",
+  "/v2/trail": "undefined 64a56855c1f0",
+  "/v2/workstreams": "value ws=global:2 fb16a0c15345",
+  "/v2/workstreams/not-a-workstream": "undefined 64a56855c1f0",
+  "/v2/workstreams/omnim-ai-factonio-insights-performance-plots": "value units=5 b873dfc53ef9",
+  "/v2/workstreams/omnim-ai-factonio-repository-housekeeping": "value units=3 84367eac7782",
+  "/v2/workstreams?scope=global": "value ws=global:2 fb16a0c15345",
+  "/v2/workstreams?scope=session": "value ws=global:2 fb16a0c15345",
+  "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
+  ":scene": "value 81f3ee58f7a9"
+ },
  "direct work-deps:dependencies-stress": {
   "/status": "undefined 64a56855c1f0",
   "/v2/inbox": "undefined 64a56855c1f0",
@@ -3594,6 +3682,16 @@
  "fixtures work:dependencies-no-plan": {
   "/v2/workstreams": "value 0b547be16a2f",
   "/v2/workstreams/omnim-ai-factonio-insights-performance-plots": "value ffe657d50291",
+  "/v2/workstreams/omnim-ai-factonio-repository-housekeeping": "value 32e66a5561c1"
+ },
+ "fixtures work:dependencies-stacked": {
+  "/v2/workstreams": "value f4719577f500",
+  "/v2/workstreams/omnim-ai-factonio-insights-performance-plots": "value e6521c33df18",
+  "/v2/workstreams/omnim-ai-factonio-repository-housekeeping": "value 32e66a5561c1"
+ },
+ "fixtures work:dependencies-stacked-no-plan": {
+  "/v2/workstreams": "value 581da8cc5c85",
+  "/v2/workstreams/omnim-ai-factonio-insights-performance-plots": "value 033d24f9a777",
   "/v2/workstreams/omnim-ai-factonio-repository-housekeeping": "value 32e66a5561c1"
  },
  "fixtures work:dependencies-stress": {

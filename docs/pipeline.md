@@ -67,14 +67,12 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
   - `report_missing`: `investigate` needs only the report.
   - `outputs_undeclared`: the Card header is malformed. Restart the Workstream.
   - Arena Cards (competing Define or Design candidates) and Cards titled `[define]` without the skill are exempt.
-- **`role_drift` block:** a Define Card's tool calls except `kanban_block` are refused while its workspace, or a checkout within three levels of `<HERMES_HOME>/cache/scratch/<card id>`, has a modified or staged tracked file (`git status --porcelain --untracked-files=no`). Keep what you want on a Build branch, restore the listed checkout (`git restore --staged --worktree --recurse-submodules .`) and unblock. The [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/#the-role-drift-guard) explains the guard.
+- **`role_drift` block:** a Define Card's tool calls except `kanban_block` are refused while its own worktree has a modified or staged tracked file (`git status --porcelain --untracked-files=no`). They are also refused once its current run reaches 1,800 seconds with `spec.md` (`investigation.md` for `investigate`) missing or empty. Scratch and other checkouts never count. Keep what you want on a Build branch, restore the listed checkout (`git restore --staged --worktree --recurse-submodules .`) and unblock. The [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/#the-role-drift-guard) explains the guard.
   - The worker blocks the Card `needs_input`, reason `role_drift:` plus each checkout and file. The first hit writes one reserved `role_drift` Trail row.
   - The guard reverts nothing. The restore resets listed submodules too, and the next call re-checks.
   - Its Needs you card reads the report as is until you press `Check again` (see [intervention cards](#needs-you-intervention-cards)).
-  - A workspace with no `.git` entry is walked like scratch: each checkout within three levels counts.
-  - A copy also blocks: a directory in that walk with no `.git` entry that holds every root file of a registered Repository with four or more. Keep what you want from it, delete it or move it out, and unblock.
-  - A registered path that exists but is no git checkout fails closed for every Define Card. Repair it or run `hermes factonio remove <slug>`.
-  - Never delete the workspace (scratch checkouts are fine): a missing workspace or a failing `git status` fails closed.
+  - After a deadline stop, unblock the Card: the new run gets its own 1,800 seconds.
+  - Never delete the worktree of a running Card: a missing worktree or a failing `git status` fails closed.
   - Untracked files, new commits and a moved `HEAD` never count. `role_drift guard failed closed`: git or the Card read failed, fix it.
   - A worker ending its turn without `kanban_block` is respawned and refused. Three in a row park the Card `blocked` (sticky) with a `protocol_violation` error.
   - The `role_drift` row carries the worker's run id, so the block that follows is served as a guard `blocker`.
