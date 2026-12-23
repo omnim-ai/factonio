@@ -11,8 +11,8 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Owner-directed Builds** (`decision_effect`): in a Workstream whose resolved mode is ``quick`` (no amendable Define
   contract) ``different_approach`` / ``spec_conflict`` need no amendment: the owner's non-blank why directs each Build
   under the decision (`render_owner_direction`) within the same fresh budget, and each Build after the first needs a
-  new Verify rejection of the newest Build stamped with it (`newest_build_rejected`). Any other or
-  unknown mode keeps the amendment.
+  new Verify rejection of the newest Build stamped with it (`newest_build_rejected`). A spent budget is the limit
+  with or without that rejection. Any other or unknown mode keeps the amendment.
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
   (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
@@ -289,14 +289,11 @@ def newest_build_rejected(builds: Sequence[Mapping[str, Any]], verdicts: Sequenc
         and any(v in REJECT_VERDICTS for v in verdicts)
 
 
-def _directed_refusal(builds: Sequence[Mapping[str, Any]], decision: Mapping[str, Any],
-                      newest_rejected: bool) -> Optional[dict[str, Any]]:
-    """The refusal of a ``directed_build`` decision before its budget: no usable owner reason, or Builds already
-    stamped with it but the Unit's newest Build is not one of them with a new Verify rejection of its round."""
+def _unrejected_refusal(builds: Sequence[Mapping[str, Any]], decision: Mapping[str, Any],
+                        newest_rejected: bool) -> Optional[dict[str, Any]]:
+    """The refusal of a ``directed_build`` decision with fresh budget left: Builds already stamped with it but the
+    Unit's newest Build is not one of them with a new Verify rejection of its round."""
     choice, did = decision["choice"], decision["id"]
-    if _blank(decision.get("why")):
-        return _verdict(False, f"the owner's {choice} decision {did} records no reason to direct a Build",
-                        awaiting="none", decision=decision)
     if _stamped(builds, did) and not (newest_rejected and parse_retry_decision_stamp(builds[-1].get("body")) == did):
         return _verdict(False, f"the Build the owner's {choice} decision {did} directed has no new Verify rejection; "
                                "a further Build under it needs one", awaiting="verify", decision=decision)
@@ -310,11 +307,10 @@ def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, 
     if effect == "none":
         return _verdict(False, "the owner chose verification_problem: the fix is in verification, not a Build",
                         awaiting="none", decision=decision)
-    if effect == "directed_build":
-        refusal = _directed_refusal(builds, decision, newest_rejected)
-        if refusal is not None:
-            return refusal
-    elif effect == "amendment" and not amendment_done:
+    if effect == "directed_build" and _blank(decision.get("why")):
+        return _verdict(False, f"the owner's {choice} decision {decision['id']} records no reason to direct a Build",
+                        awaiting="none", decision=decision)
+    if effect == "amendment" and not amendment_done:
         return _verdict(False, f"the owner chose {choice}: a Build waits for the done amendment Card stamped with "
                                f"decision {decision['id']}", awaiting="amendment", decision=decision)
     if effect == "one_build":
@@ -322,10 +318,11 @@ def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, 
         allowed, why = stamped < 1, f"{stamped} of 1"
     else:
         allowed, why = _fresh_budget(builds, runs, max_retries, decision["id"])
-    if allowed:
-        return _verdict(True, "", decision=decision)
-    return _verdict(False, f"the Builds the owner's {choice} decision {decision['id']} allows are spent ({why})",
-                    limit=True, decision=decision)
+    if not allowed:  # before the rejection rule: a spent budget is assessed even when the last round rejected nothing
+        return _verdict(False, f"the Builds the owner's {choice} decision {decision['id']} allows are spent ({why})",
+                        limit=True, decision=decision)
+    refusal = _unrejected_refusal(builds, decision, newest_rejected) if effect == "directed_build" else None
+    return refusal or _verdict(True, "", decision=decision)
 
 
 def retry_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[int],
