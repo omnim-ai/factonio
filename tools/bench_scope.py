@@ -630,6 +630,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if None in (args.head, args.sizes, args.out):
         options.error(f"{args.command} requires --head, --sizes and --out")
+    if args.command == "writes" and min(args.sizes) < contention.MIN_SIZE:
+        options.error(f"writes requires --sizes of at least {contention.MIN_SIZE}")
     report: dict[str, Any] = {"schema_version": 1, "command": args.command}
     try:
         measure(args, report)

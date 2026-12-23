@@ -183,12 +183,12 @@ def captured_tokens(tries: Tries, paths: tuple[str, str]) -> tuple[str, str]:
 
 def unlent_trail_db(tconn: Optional[sqlite3.Connection], tries: Tries) -> Optional[Path]:
     """The ``trail_db`` of a read that captured no Trail (``None`` when ``tconn`` lends one), so no reader opens the live
-    store itself, waits for its lock again or reads what appears there meanwhile: a path that every Trail reader finds
-    missing when `trail.db` was, else one that each finds unreadable (`open_trail` ``unreadable_absent``)."""
+    store itself, waits for its lock again or reads what appears there meanwhile: a path below a file, which
+    nothing can create and every Trail reader finds missing, when `trail.db` was, else one that each finds unreadable (`open_trail` ``unreadable_absent``)."""
     if tconn is not None:
         return None
-    path = trail.trail_db_path()
-    return path.with_name(f"{path.name}.missing") if tries.captured[path.resolve()].missing else Path(os.devnull)
+    missing = tries.captured[trail.trail_db_path().resolve()].missing
+    return Path(os.devnull, "missing") if missing else Path(os.devnull)
 
 
 def host_roots(registry: Mapping[str, Any]) -> tuple[str, ...]:

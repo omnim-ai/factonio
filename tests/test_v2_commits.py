@@ -27,7 +27,7 @@ from factonio.foundation import store_snapshot
 from factonio.orchestrator import pause_owner
 from factonio.projections import memo
 from factonio.projections import specialists as sp
-from factonio.projections import status_shares
+from factonio.projections import status_shares, workstream_reads
 from factonio.projections import workstreams as ws
 
 ROUTES = ("/v2/inbox?scope=global&focus_session=sess_repro", "/v2/workstreams?scope=global&focus_session=sess_repro")
@@ -714,6 +714,70 @@ class TestLateReads(_Stores):
                         self.assertIsNotNone(status_shares.status_shares(ws.load_scope().mark))  # `GET /status` reuses them
 
 
+    def test_an_older_capture_that_a_later_begun_read_holds_displaces_nothing(self) -> None:
+        """This read begins first and copies its WAL last, so it holds the newer state; the other one finishes last."""
+        real, first = ws._project_batch, threading.get_ident()
+        captured, release = threading.Event(), threading.Event()
+
+        def read() -> Any:
+            return ws.load_scope(only=fx.WS)  # alone: reads share the Workstreams that no commit touched
+
+        def project(*args: Any) -> Any:
+            if threading.get_ident() != first:
+                captured.set()
+                self.assertTrue(release.wait(20))
+            return real(*args)
+
+        older = threading.Thread(target=read)
+
+        def overtaken() -> None:
+            self._change("append")
+            older.start()
+            self.assertTrue(captured.wait(20))
+            self._change("append")
+
+        with self._mode("active WAL"):
+            self._change("append")  # so the WAL holds frames, and is copied after the main file
+            self._cold()
+            with mock.patch.object(ws, "_project_batch", side_effect=project):
+                with self._paused_at(store_snapshot, "_back_up", overtaken):
+                    newer = read()
+                release.set()
+                older.join(20)
+            with self._projections() as batches:
+                self.assertEqual(read().views, newer.views)
+                self._forget()
+                self.assertEqual(read().views, newer.views)
+            self.assertEqual(batches, [])
+
+    def test_a_persisted_state_that_a_later_read_reused_stays_when_memory_has_dropped_it(self) -> None:
+        def title(value: str) -> None:
+            with contextlib.closing(sqlite3.connect(self.board, timeout=2)) as conn:
+                conn.execute("UPDATE tasks SET title = ? WHERE id = 't_b21'", (value,))
+                conn.execute("DELETE FROM task_events WHERE id = 900" if value == "[build] Kept" else
+                             "INSERT INTO task_events (id, task_id, kind, created_at) VALUES (900, 't_b21', 'edited', 9)")
+                conn.commit()
+
+        def later() -> None:
+            title("[build] Kept")
+            reader = threading.Thread(target=self._bodies)
+            reader.start()
+            reader.join(20)
+            for n in range(memo.MAX_ENTRIES):
+                memo.get_or_compute(("other", n), 0, lambda: None)
+
+        with self._mode("idle WAL"):
+            title("[build] Kept")
+            self._cold()
+            self._bodies()
+            title("[build] Between")
+            with self._projections(later):
+                self._get(ROUTES[1])
+            with mock.patch.object(ws, "persist"):
+                self._forget()
+                self.assertIsNotNone(status_shares.status_shares(ws.load_scope().mark))
+
+
 class TestDetailUnderCommits(_Stores):
     """The detail's one refresh of an idle store that moved, when writers also spoil that second capture."""
 
@@ -752,6 +816,29 @@ class TestDetailUnderCommits(_Stores):
                 self._cold()
                 self.assertEqual(after, self._get(route))
 
+    def test_a_board_held_exclusively_after_the_first_whole_read_does_not_discard_it(self) -> None:
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator.pause_owner import pending_decisions
+
+        route = f"/v2/workstreams/{fx.WS}"
+
+        def hold() -> None:
+            holder = held.enter_context(contextlib.closing(sqlite3.connect(self.board, timeout=2, check_same_thread=False)))
+            holder.execute("PRAGMA locking_mode = EXCLUSIVE")
+            holder.execute("UPDATE tasks SET title = title || '!' WHERE id = 't_b21'")
+            holder.commit()
+
+        with self._mode("idle WAL"), mock.patch.object(store_snapshot, "_HELD_S", 0.02), \
+                mock.patch("factonio.orchestrator.detail_pause_fields", return_value={}):  # a later read of its own
+            self._cold()
+            before = self._get(route)
+            self._cold()
+            with contextlib.ExitStack() as held, self._projections(hold):
+                self.assertEqual(self._get(route), before)
+            self._cold()
+            with contextlib.ExitStack() as held, self._projections(hold), self.assertRaises(StateUnknown):
+                pending_decisions(fx.WS, None)
+
     def test_a_fault_of_the_second_read_and_an_owner_actions_count_still_fail(self) -> None:
         from factonio.orchestrator.pause_owner import pending_decisions
         from factonio.foundation.vocabulary import StateUnknown
@@ -782,6 +869,14 @@ class TestDetailUnderCommits(_Stores):
 
 
 class TestMissingTrail(_Stores):
+    def test_a_missing_trail_is_missing_to_every_reader_whatever_lies_beside_it(self) -> None:
+        path, tries = trail.trail_db_path(), store_snapshot.Tries()
+        path.unlink()
+        path.with_name(f"{path.name}.missing").touch()
+        with ws.pinned_stores(False, tries) as (_, tconn):
+            stand_in = ws.unlent_trail_db(tconn, tries)
+        self.assertEqual(workstream_reads._retry_trail(None, [fx.WS], stand_in), {fx.WS: []})
+
     def test_a_trail_that_appears_during_a_read_that_captured_none_is_not_mixed_into_it(self) -> None:
         for decision, evidence in (("start_workstream", {"spec": "spec.md", "mode": "quick"}), ("close_workstream", {})):
             trail.log_decision(decision, workstream=fx.WS, why="w", evidence=evidence)

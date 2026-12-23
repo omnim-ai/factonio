@@ -278,6 +278,8 @@ class TestParent(unittest.TestCase):
             for bad in (["--sizes", "0", "--head", "HEAD"], ["--sizes", "4"]):
                 with self.assertRaises(SystemExit):
                     bench.main(["steady", *bad, "--out", str(out)])
+            with self.assertRaises(SystemExit):
+                bench.main(["writes", "--head", "HEAD", "--sizes", f"8,{contention.MIN_SIZE - 1}", "--out", str(out)])
 
     def test_a_full_disk_is_a_setup_error_that_keeps_the_attempts_already_made(self) -> None:
         made = [_attempt("head", -1, digest="a")]
@@ -407,6 +409,8 @@ class TestWrites(unittest.TestCase):
         self.assertEqual(judge(writes="repeated"), ("invalid_setup", [0], 2))
         self.assertEqual(judge("warm", writes="repeated", projections=()), ("ok", [0], 2))
         self.assertEqual(judge(outcome="error"), ("error", [], 2))
+        commits[0]["error"] = "OSError"  # from here on no prefix names what is committed
+        self.assertEqual(judge("cold_after", "z", 5.0), ("invalid_setup", [], 0))
         dead = {"request": "inbox", "state": "cold", "outcome": "timeout"}
         self.assertEqual(contention.judged(dead, commits, prefixes, "one"), dead)
 

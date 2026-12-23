@@ -19,6 +19,7 @@ import os
 import sqlite3
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, nullcontext, suppress
@@ -41,7 +42,7 @@ _LOCKS, _LISTINGS = Path("/proc/locks"), 3
 Opener = Callable[[Path, bool], Optional[sqlite3.Connection]]
 FileToken = Optional[tuple[int, int, int, int]]
 _T = TypeVar("_T")
-_TICKETS = itertools.count(1)
+_TICKETS, _SIZING = itertools.count(1), threading.Lock()
 
 
 def ticket() -> int:
@@ -51,7 +52,7 @@ def ticket() -> int:
 
 class Capture(NamedTuple):
     """Which state a snapshot holds: the `stat_token` naming exactly that state (``None``: not provable) and an instant
-    (`ticket`) at which it was, or was about to be, the store's newest. ``missing``: there was no such file."""
+    (`ticket`) at which it was the store's newest. ``missing``: there was no such file."""
 
     token: Optional[str]
     at: int
@@ -60,6 +61,11 @@ class Capture(NamedTuple):
 
 class StoreHeldError(sqlite3.OperationalError):
     """Another connection holds the store exclusively and did not let go."""
+
+
+def contended(exc: BaseException) -> bool:
+    """Whether a read failed only because others were using a store, not because of the store itself."""
+    return isinstance(exc, StoreChangedError) or isinstance(exc.__cause__, StoreHeldError)
 
 
 class Tries:
@@ -87,12 +93,13 @@ class Tries:
                     raise
 
     def instant(self, token: Callable[[Path], str]) -> tuple[int, bool]:
-        """``(the last `ticket` at which every captured state was its store's newest, True)`` or, when a commit already
-        followed one or that cannot be told, ``(one from before the first capture, False)``: the read's place among
-        others. ``token`` (`stat_token`) is asked after the ticket is drawn, so no later state can have an earlier one."""
+        """``(the read's place among others, whether every captured state is still its store's newest)``. The place is
+        the earliest over the stores of the last `ticket` at which each captured state was known to be the newest: now
+        while it still is, else its capture (also when that cannot be told). ``token`` (`stat_token`) is asked after the
+        ticket is drawn, so no later state can have an earlier one."""
         now = ticket()
-        current = all(c.token is not None and token(path) == c.token for path, c in self.captured.items())
-        return (now if current else min(c.at for c in self.captured.values())), current
+        current = [c.token is not None and token(path) == c.token for path, c in self.captured.items()]
+        return min(now if still else c.at for still, c in zip(current, self.captured.values(), strict=True)), all(current)
 
 
 def stat_token(path: Path) -> str:
@@ -216,33 +223,38 @@ def _capture(path: Path, opener: Opener, unreadable_absent: bool) -> Optional[tu
     settled = _settled(path)
     before, token, at = file_token(path), stat_token(real) if settled else None, ticket()
     try:
-        proven, conn = _copied(path, opener, before, settled)
+        held, conn = _copied(path, opener, before, settled)
     except (sqlite3.Error, PermissionError) as exc:
         if sqlite_problem(exc) == "corrupt" and file_token(path) != before:
             return None  # what failed was a file being rewritten, not a damaged store
         if unreadable_absent and not _readable(path):
             return None, Capture(None, at)
         raise
-    if proven:
-        return conn, Capture(token if stat_token(real) == token else None, at, before is None)
+    if held is not None:
+        return conn, Capture(token if stat_token(real) == token else None, held, before is None)
     if conn is not None:
         conn.close()
     return None
 
 
-def _copied(path: Path, opener: Opener, before: FileToken, settled: bool) -> tuple[bool, Optional[sqlite3.Connection]]:
-    """``(whether it is one committed state, the store)``; ``before``: the main file's token before anything was opened,
-    so a checkpoint since then has moved it."""
+def _copied(path: Path, opener: Opener, before: FileToken, settled: bool
+            ) -> tuple[Optional[int], Optional[sqlite3.Connection]]:
+    """``(the `ticket` at which what was copied was the store's newest state, the store)``, ``None`` for the first when
+    it is not one committed state; ``before``: the main file's token before anything was opened, so a checkpoint since
+    then has moved it."""
     with _open_wal(path) as wal:
         if wal is not None and len(header := wal.read(_WAL_HEADER)) == _WAL_HEADER:
             return _recovered(path, opener, wal, header, before)
         if _journaled(path):
-            return (False, None) if _wal_format(path) else (True, _live(opener(path, False)))  # never joins a WAL
+            if _wal_format(path):
+                return None, None  # its WAL is never joined
+            source = _live(opener(path, False))
+            return ticket(), _copy(source) if source is not None else None  # no commit until the copy ends
         if not settled:
-            return False, None
-        source = opener(path, before is not None)
+            return None, None
+        at, source = ticket(), opener(path, before is not None)
         found = _copy(source) if source is not None else None
-        return file_token(path) == before, found
+        return at if file_token(path) == before else None, found
 
 
 def _journaled(path: Path) -> bool:
@@ -280,20 +292,22 @@ def _readable(path: Path) -> bool:
 
 
 def _recovered(path: Path, opener: Opener, wal: BinaryIO, header: bytes, before: FileToken
-               ) -> tuple[bool, Optional[sqlite3.Connection]]:
+               ) -> tuple[Optional[int], Optional[sqlite3.Connection]]:
     """The last commit of a store whose WAL holds frames (`_copied`), from private copies of its two files; the module
     docstring says why the checks below suffice."""
     with tempfile.TemporaryDirectory(prefix="factonio-store-", ignore_cleanup_errors=True) as work:
         private = Path(work) / "store.db"
         source = open_kanban_ro(path, strict=True, immutable=True)
         if source is None:
-            return False, None
+            return None, None
         with closing(source), closing(sqlite3.connect(private)) as copy:
             copy.execute("PRAGMA synchronous = OFF")
             _back_up(source, copy)
-        now, held = file_token(Path(f"{path.resolve()}-wal")), os.fstat(wal.fileno())
+        with _SIZING:  # what is copied is the newest state right now: tickets follow the order of these sizes
+            at, held = ticket(), os.fstat(wal.fileno())
+        now = file_token(Path(f"{path.resolve()}-wal"))
         if now is None or now[:2] != (held.st_dev, held.st_ino) or (file_token(path) or ())[:2] != (before or ())[:2]:
-            return False, None
+            return None, None
         wal.seek(0)
         with open(f"{private}-wal", "wb") as out:
             left = held.st_size  # every frame a checkpoint wrote so far is before this; later ones are later commits
@@ -301,8 +315,8 @@ def _recovered(path: Path, opener: Opener, wal: BinaryIO, header: bytes, before:
                 left -= out.write(chunk)
         wal.seek(0)
         if wal.read(_WAL_HEADER) != header:
-            return False, None
-        return True, _live(opener(private, False))  # open files outlive the directory; SQLite's go with the connection
+            return None, None
+        return at, _live(opener(private, False))  # open files outlive the directory; SQLite's go with the connection
 
 
 def _settled(path: Path) -> bool:
@@ -324,19 +338,16 @@ def _settled(path: Path) -> bool:
 
 
 def _live(conn: Optional[sqlite3.Connection]) -> Optional[sqlite3.Connection]:
-    """``conn`` inside a started read transaction. Without a WAL that transaction blocks commits, so it only lasts for
-    the copy."""
+    """``conn`` inside a started read transaction (without a WAL it blocks commits: `_copy` at once)."""
     if conn is None:
         return None
     try:
         conn.execute("BEGIN")
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()  # a deferred transaction starts here
-        if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
-            return conn
     except BaseException:
         conn.close()
         raise
-    return _copy(conn)
+    return conn
 
 
 def _copy(conn: sqlite3.Connection) -> sqlite3.Connection:

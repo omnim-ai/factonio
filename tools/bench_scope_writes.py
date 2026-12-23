@@ -37,6 +37,7 @@ STATES = {"fresh": (("cold", True), ("cold_after", False), ("warm", True), ("war
 BURSTS = ("cold", "warm", "restart")
 STEPS = len(BURSTS) * COMMITS["repeated"]
 EXPENSIVE = ("cold", "restart")
+MIN_SIZE = 3  # fewer Workstreams run out of the done Cards that the board steps move
 WAIT_S = 600.0
 
 
@@ -224,8 +225,9 @@ def judged(attempt: dict[str, Any], commits: list[dict[str, Any]], prefixes: lis
     if attempt["outcome"] != "ok":
         return out
     out["prefixes"] = [n for n in range(low, high + 1) if prefixes[n][attempt["request"]] == attempt["digest"]]
-    if not out["prefixes"]:
-        return {**out, "outcome": "wrong"}
+    if not out["prefixes"]:  # after a failed commit no planned prefix is what the store holds
+        broken = any(c["error"] is not None for c in commits if c["step"] is not None)
+        return {**out, "outcome": "invalid_setup" if broken else "wrong"}
     needed = 0 if not contended else 3 if writes == "repeated" and attempt["state"] in EXPENSIVE else 1
     return {**out, "outcome": "ok" if hits >= needed else "invalid_setup"}
 

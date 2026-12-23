@@ -258,6 +258,33 @@ class TestSnapshot(unittest.TestCase):
             self.fail("served")  # never settled by joining its WAL
         self.assertEqual(sorted(os.listdir(self.dir)), ["store.db", "store.db-journal"])
 
+    def test_a_capture_is_placed_at_the_instant_whose_state_it_holds(self) -> None:
+        for mode, step in (("WAL", "_back_up"), ("DELETE", "_live")):
+            with self.subTest(mode=mode):
+                self.db.unlink(missing_ok=True)
+                self._create(mode)
+                earlier, real, tries = [0], getattr(ss, step), ss.Tries()
+
+                def later(*args: Any, real: Any = real, earlier: list[int] = earlier) -> Any:
+                    earlier[0] = ss.ticket()  # another read captures here, before this one holds anything
+                    return real(*args)
+
+                with contextlib.closing(sqlite3.connect(self.db)) as writer:
+                    writer.execute("INSERT INTO marks VALUES (1, '')")
+                    if mode == "WAL":
+                        writer.commit()
+                    with mock.patch.object(ss, step, side_effect=later), ss.snapshot_ro(self.db, _open, tries):
+                        self.assertGreater(tries.captured[self.db.resolve()].at, earlier[0])
+
+    def test_each_store_that_is_still_current_counts_as_captured_now(self) -> None:
+        board, trail, tries = Path("board"), Path("trail"), ss.Tries()
+        early, late = ss.ticket(), ss.ticket()
+        tries.captured = {board: ss.Capture("b", early), trail: ss.Capture("t", late)}
+        self.assertEqual(tries.instant({board: "b", trail: "moved"}.__getitem__), (late, False))
+        self.assertEqual(tries.instant({board: "moved", trail: "t"}.__getitem__), (early, False))
+        placed, current = tries.instant({board: "b", trail: "t"}.__getitem__)
+        self.assertTrue(current and placed > late)
+
     def test_a_failure_to_write_the_copy_is_neither_retried_nor_an_absent_store(self) -> None:
         self._create("WAL")
 

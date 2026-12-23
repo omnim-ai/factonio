@@ -16,7 +16,6 @@ import binascii
 import json
 import re
 import sqlite3
-from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -26,7 +25,7 @@ from typing import Any, Hashable, NamedTuple, Optional, Sequence
 from .. import metrics, summaries, trail as trail
 from ..config import config
 from ..foundation.store_kanban import resolve_kanban_db_path, sqlite_idle
-from ..foundation.store_snapshot import Tries
+from ..foundation.store_snapshot import Tries, contended
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
 from ..metrics.workstream_summary import (
@@ -824,11 +823,9 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
     writer or a stale snapshot, and the same read the projection uses), so a live run's start, update, clear or
     expiry re-keys it at once; never the global maxima, so an unrelated workstream's change keeps this one cached.
 
-    Both stores are pinned first (`watermark.open_kanban` ``pinned``), so no commit invalidates a projection; only
-    pinning is retried, over both stores within one budget of `READ_ATTEMPTS`. A detail read (``only``) is read again,
-    once, when an idle store moved meanwhile, so it serves that commit. If writers spoil that second pinning, the shown
-    detail (``unreadable_trail_absent``) is the first, complete one; an owner action's count (`needs_you_total`) fails.
-    A read that ends after a later one (`memo.Turn`) replaces nothing the later one kept.
+    Both stores are pinned first, so no commit invalidates a projection; only pinning is retried, over both within one
+    budget of `READ_ATTEMPTS`. A detail read (``only``) is read again, once, when an idle store moved meanwhile. If
+    others keep it from pinning, the shown detail (``unreadable_trail_absent``) is the first; `needs_you_total` fails.
 
     shortcut: arena manifests are not in the memo key, so they refresh with the workstream's next card / trail
     change; add them to the watermark if they must be live."""
@@ -842,8 +839,11 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
         read = pinned()
         if all(_stat_token(p) == token for p, token in idle.items()):
             return read
-        with suppress(StoreChangedError) if unreadable_trail_absent else nullcontext():
+        try:
             return pinned()
+        except (StoreChangedError, StoreUnavailableError) as exc:
+            if not (unreadable_trail_absent and contended(exc)):
+                raise
         return read
     except (StoreChangedError, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc

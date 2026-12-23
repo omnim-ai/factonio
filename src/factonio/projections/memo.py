@@ -35,6 +35,7 @@ def newest(turn: Optional[Turn], other: Optional[Turn]) -> Optional[Turn]:
 
 
 _ENTRIES: OrderedDict[Hashable, tuple[Hashable, Any, Optional[Turn]]] = OrderedDict()
+_DROPPED: list[Optional[Turn]] = [None]  # the latest turn of any entry that no longer fits
 
 
 class _Flight:
@@ -126,10 +127,11 @@ class Batch(Generic[_N]):
 
 
 def displaced(key: Hashable, version: Hashable, turn: Optional[Turn]) -> bool:
-    """Whether a later read than ``turn`` stored or used another version of ``key`` than ``version``."""
+    """Whether a later read than ``turn`` stored or used another version of ``key`` than ``version``, or may have: its
+    entry is gone and one of a later read was dropped."""
     with _LOCK:
         held = _ENTRIES.get(key)
-    return held is not None and held[0] != version and superseded(turn, held[2])
+        return superseded(turn, _DROPPED[0]) if held is None else held[0] != version and superseded(turn, held[2])
 
 
 def _store(key: Hashable, version: Hashable, value: Any, turn: Optional[Turn]) -> None:
@@ -143,7 +145,7 @@ def _store(key: Hashable, version: Hashable, value: Any, turn: Optional[Turn]) -
     _ENTRIES[key] = (version, value, turn)
     _ENTRIES.move_to_end(key)
     while len(_ENTRIES) > MAX_ENTRIES:
-        _ENTRIES.popitem(last=False)
+        _DROPPED[0] = newest(_DROPPED[0], _ENTRIES.popitem(last=False)[1][2])
 
 
 def get_or_compute(key: Hashable, version: Hashable, fn: Callable[[], _T], turn: Optional[Turn] = None) -> _T:
@@ -207,6 +209,7 @@ def seed(items: Iterable[tuple[Hashable, Hashable, Any]]) -> int:
 def clear() -> None:
     with _LOCK:
         _ENTRIES.clear()
+        _DROPPED[0] = None
 
 
 def size() -> int:
