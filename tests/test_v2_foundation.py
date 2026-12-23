@@ -1264,7 +1264,7 @@ class TestPublishAvailability(unittest.TestCase):
         before = _snapshot(self.home)
         with mock.patch("subprocess.run", side_effect=AssertionError("git")), \
                 mock.patch("subprocess.Popen", side_effect=AssertionError("git")), \
-                mock.patch.object(self.refresh, "check_base", side_effect=AssertionError("probe")):
+                mock.patch.object(self.refresh, "recheck_base", side_effect=AssertionError("probe")):
             self.assertEqual(self._served(), self.READY)
             with mock.patch.object(self.core, "VALID_FOR_MS", 0):
                 self.assertEqual(self._served(), self.CHECKING)
@@ -1276,9 +1276,10 @@ class TestPublishAvailability(unittest.TestCase):
 
     def test_a_restarted_process_never_restores_an_expired_ready_view(self):
         from factonio.config.config import get_repo
+        from factonio.repos.publish_remote import check_base
         from tests.test_projection_store import _restart
 
-        self.refresh.check_base(get_repo("acme/sample"), self.fx.local, "origin", "main")  # known before any read
+        check_base(get_repo("acme/sample"), self.fx.local, "origin", "main")  # known before any read
         self.assertEqual(self._served(), self.READY)
         _restart()
         with mock.patch.object(self.core, "VALID_FOR_MS", 0):
@@ -1307,11 +1308,11 @@ class TestPublishAvailability(unittest.TestCase):
             self._build(f"t-{i}", "acme/sample", self.fx.sha, f"feat/{i}", f"base-{i}")
         release, asked = threading.Event(), list[str]()
 
-        def stalled(_entry: Any, _cwd: Any, _remote: str, base: str) -> None:
-            asked.append(base)
+        def stalled(target: Any) -> None:
+            asked.append(target["base"])
             release.wait(20)
 
-        with mock.patch.object(self.refresh, "check_base", stalled):
+        with mock.patch.object(self.refresh, "recheck_base", stalled):
             started = time.monotonic()
             for body in ({}, {"workstream": "t-3"}, {}):
                 self.assertEqual(self.client.post(f"{API}/v2/refresh", json=body).status_code, 202)

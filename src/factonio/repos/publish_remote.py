@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..config.config import get_repo
 from ..foundation.validators import is_network_remote_url
 from ..trail import record_remote_base
 from . import publish_rules as core
-from .forge import repo_identity
+from .forge import entry_checkout, repo_identity
 from .repo_origin import remote_names_repo
 
 LOOKUP_TIMEOUT_S = 20
@@ -63,6 +64,19 @@ def check_base(entry: Mapping[str, Any], cwd: Path, remote: str, base: str) -> t
         pass
     record_remote_base(base_target(entry, remote, base), state, started_ms)
     return state, destination
+
+
+def recheck_base(target: Mapping[str, Any]) -> None:
+    """`check_base` of a `base_target` read earlier; nothing when the Repository is registered differently since (the
+    next read names its current target)."""
+    started_ms, entry = int(time.time() * 1000), get_repo(target["repo"])
+    if entry is None or base_target(entry, target["remote"], target["base"]) != dict(target):
+        return
+    cwd = entry_checkout(entry)
+    if cwd is None:
+        record_remote_base(target, core.UNKNOWN, started_ms)
+    else:
+        check_base(entry, cwd, target["remote"], target["base"])
 
 
 @dataclass(frozen=True)

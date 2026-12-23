@@ -12,11 +12,9 @@ import threading
 import time
 from typing import Any, Iterable, Mapping
 
-from ..config.config import get_repo
-from ..trail import base_key, read_remote_bases, record_remote_base
-from .publish_rules import UNKNOWN, is_due
-from .forge import entry_checkout
-from .publish_remote import base_target, check_base
+from ..trail import base_key, read_remote_bases
+from .publish_remote import recheck_base
+from .publish_rules import is_due
 
 logger = logging.getLogger(__name__)
 
@@ -29,18 +27,6 @@ _ACTIVE: set[str] = set()
 _WORKERS: list[threading.Thread] = []
 
 
-def _refresh(target: Mapping[str, Any]) -> None:
-    started_ms = int(time.time() * 1000)
-    entry = get_repo(target["repo"])
-    if entry is None or base_target(entry, target["remote"], target["base"]) != dict(target):
-        return  # registered differently since: the next read names the current target
-    cwd = entry_checkout(entry)
-    if cwd is None:
-        record_remote_base(target, UNKNOWN, started_ms)
-    else:
-        check_base(entry, cwd, target["remote"], target["base"])
-
-
 def _drain() -> None:
     while True:
         with _LOCK:
@@ -51,7 +37,7 @@ def _drain() -> None:
             target = _QUEUE.pop(key)
             _ACTIVE.add(key)
         try:
-            _refresh(target)
+            recheck_base(target)
         except Exception as exc:  # one target never stops the drain
             logger.debug("factonio base refresh failed: %s", exc)
         finally:
