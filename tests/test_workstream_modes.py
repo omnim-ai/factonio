@@ -361,6 +361,32 @@ class TestStartCli(unittest.TestCase):
 
         return run
 
+    def test_shared_edit_does_not_stop_define(self):
+        from unittest import mock
+
+        from factonio.entrypoints.agent_tools import make_pre_tool_call_hook
+        from hermes_cli import kanban_db as kb, kanban_db_workspace as kbw
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with isolated_hermes_home(stores=True) as home:
+            _register(home)
+            code, out, err = self._cli()("start", "acme/sample", "Diagnose", "--mode", "bug", "--json")
+            self.assertEqual(code, 0, err)
+            cid = json.loads(out)["task_id"]
+            with connect_closing() as conn:
+                task = kb.claim_task(conn, cid)
+                self.assertIsNotNone(task)
+                checkout = kbw.resolve_workspace(task)
+                kbw.set_workspace_path(conn, cid, checkout)
+            hook = make_pre_tool_call_hook(None)
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": cid, "HERMES_KANBAN_WORKSPACE": str(checkout)}):
+                self.assertIsNone(hook(tool_name="terminal", args={"command": "pwd"}))
+                (home / "dev/sample/README.md").write_text("another session\n")
+                refusal = hook(tool_name="terminal", args={"command": "pwd"})
+                self.assertEqual(refusal and refusal["action"], None, "shared edit stopped Define")
+                self.assertEqual(task.workspace_kind, "worktree")
+                self.assertEqual((checkout / "README.md").read_text(), "# sample\n")
+
     def test_start_json_for_every_mode(self):
         from factonio.orchestrator import WORKSTREAM_MODES
 
