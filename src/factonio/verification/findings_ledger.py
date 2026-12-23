@@ -47,10 +47,11 @@ from ..foundation.vocabulary import (
     WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE, barrier_text as _barrier,
     DEFERRED_CRITERIA_CONTRACT, VERIFY_HANDOFF_PREFIX as VERIFY_HANDOFF_PREFIX, hidden_names as hidden_names,
 )
+from .deferred_criteria import deferred_kinds
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
-    deferred_kinds, explicit_verify_verdict, local_target_from_body, newest_verdict_run as _verdict_run, parse_json_dict,
+    explicit_verify_verdict, local_target_from_body, newest_verdict_run as _verdict_run, parse_json_dict,
     parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp

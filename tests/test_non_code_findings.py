@@ -219,7 +219,8 @@ LOCAL_FIELDS: dict[str, tuple[Any, tuple[Any, ...], tuple[Any, ...]]] = {
     "branch": ("feat/x", ("feat/other",), _BAD_TEXT),
     "base_branch": ("main", ("release",), _BAD_TEXT),
 }
-PANEL = [{"provider": "anthropic", "model": "claude-opus-5-6"}, {"provider": "openai", "model": "gpt-5.5"}]
+PANEL = [{"provider": "anthropic", "model": "claude-opus-5-6"}, {"provider": "openai", "model": "gpt-5.5"},
+         {"provider": "google", "model": "gemini-3-pro"}]
 
 
 class FindingRetryCase(unittest.TestCase):
@@ -249,14 +250,15 @@ class FindingRetryCase(unittest.TestCase):
         return str(out["task_id"])
 
     def verify(self, build_id: Optional[str], *, unit: Optional[str] = "u1", **target: Any) -> dict[str, Any]:
-        """Spawn a round; ``{"code", "behavior", "code2", "behavior2", <reviewer id>: Card id}``."""
+        """Spawn a round; ``{"code", "code2", "code3", "behavior", <reviewer id>: Card id}`` (a Panel lane is one Card)."""
         out = _call_tool(self.tools, "factonio_spawn_verify", repo=REPO, workstream=WS,
                          **{**({"change_id": 7} if "branch" not in target else {}), "head_sha": HEAD, **target},
                          **({"unit": unit} if unit else {}), **({"impl_card_id": build_id} if build_id else {}))
         self.assertIs(out["ok"], True, out)
         lanes = (out.get("panel") or {}).get("lanes") or [out]
-        cards = {f"{lane}{n if n > 1 else ''}": pair[f"verify_{lane}_task_id"]
-                 for n, pair in enumerate(lanes, start=1) for lane in ("code", "behavior")}
+        ids = {lane: [row[f"verify_{lane}_task_id"] for row in lanes] for lane in ("code", "behavior")}
+        cards = {f"{lane}{n if n > 1 else ''}": card_id for lane, found in ids.items()
+                 for n, card_id in enumerate(filter(None, found), start=1)}
         return {**cards, **{r["id"]: r["card_id"] for r in (out.get("specialists") or {}).get("reviewers", [])}}
 
     def report(self, card_id: str, verdict: str = "pass", findings: Any = (), **meta: Any) -> None:

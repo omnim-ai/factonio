@@ -269,6 +269,22 @@ class TestFindingRetryCore(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "required review t_c2 is unfinished"):
             select(b, "t_c#1")
 
+    def test_a_panel_round_of_one_card_lanes_names_every_card(self):
+        b = board()
+        b["tasks"].append(card("t_c2", "code", 5))
+        b["runs"]["t_c2"] = [run("pass", [CODE], head_sha=SHA2)]
+        b["identities"]["t_c2"] = b["identities"]["t_c"]
+        ids = ["t_c", "t_c2", "t_h"]
+        evidence = b["rounds"][0]["evidence"]
+        evidence.update(rigor="high", panel_id="vp_a", expected_lane_ids=ids, panel_lanes=[
+            {"verify_code_task_id": c, "verify_behavior_task_id": h} for c, h in (("t_c", None), ("t_c2", None), (None, "t_h"))])
+        for cid in ids:
+            header(b, cid, PANEL.strip())
+        self.assertEqual([f["id"] for f in select(b, "t_c2#1", "t_c#1")[2]], ["t_c2#1", "t_c#1"])
+        evidence["expected_lane_ids"] = ids[:2]
+        with self.assertRaisesRegex(ValueError, "record is incomplete or malformed"):
+            select(b, "t_c#1")
+
     def test_only_open_code_findings_and_concrete_specialist_rejects_are_eligible(self):
         def found(cid: str, item: Any) -> Callable[[Board], Any]:
             return lambda b: b["runs"].update({cid: [run("pass" if cid == "t_c" else "inconclusive", [item], head_sha=SHA2)]})
