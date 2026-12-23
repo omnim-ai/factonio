@@ -64,14 +64,16 @@ export function StateGlyph({ state, label }: { state: StageState; label?: string
   </span>
 }
 
+/** A spine in words: "<label> <state>, …", oldest first. */
+export const spineName = (states: readonly StageState[], labels: readonly string[]): string =>
+  states.map((s, i) => `${labels[i] ?? `Stage ${i + 1}`} ${stageStateWord(s)}`).join(', ')
+
 /**
  * The micro-spine: one glyph per served stage state, oldest first. `labels` are the served stage labels
- * (taxonomy `stages`); the whole spine is one image named "<label> <state>, …".
+ * (taxonomy `stages`); the whole spine is one image named by `spineName`.
  */
 export function Spine({ states, labels }: { states: readonly StageState[]; labels: readonly string[] }) {
-  const views = states.map(s => STATE_VIEW[s] ?? STATE_VIEW.pending)
-  const name = views.map((v, i) => `${labels[i] ?? `Stage ${i + 1}`} ${v.word}`).join(', ')
-  return <span className="fc2-spine" role="img" aria-label={name}>
+  return <span className="fc2-spine" role="img" aria-label={spineName(states, labels)}>
     {states.map((s, i) => <StateGlyph key={String(i)} state={s} />)}
   </span>
 }

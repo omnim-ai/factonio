@@ -11,8 +11,8 @@ from functools import partial
 from typing import Any, Callable, Iterable, Mapping, Optional, Pattern
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
-from ..verification.panel import (card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode,
-                                  unit_slug_anywhere)
+from ..verification.panel import (card_targets, extract_pr_ref, local_target_from_metadata, parse_json_dict, parse_unit_slug,
+                                  parse_workstream_mode, unit_slug_anywhere)
 from ..verification.panel_parts.stamps import REPO_LINE_RE, UNIT_BARE_RE, UNIT_STAMP_RE, card_header_block, classify_phase, has_pr_metadata
 from .workstream_summary.core import barrier_str
 
@@ -83,6 +83,13 @@ def pr_runs(runs: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The metadata of each run that records a PR, oldest first (read-only): what tells a Card's recorded ``pr`` from
     one only its text names (`card_targets`)."""
     return [meta for run in runs if has_pr_metadata(meta := parse_json_dict(run.get("metadata")))]
+
+
+def target_run(runs: list[dict[str, Any]]) -> Optional[int]:
+    """The id of the newest run whose metadata alone names the target it worked on (a Change or a local branch), else
+    ``None``."""
+    return next((run["id"] for run in reversed(runs) if extract_pr_ref({}, [run]) is not None
+                 or local_target_from_metadata(parse_json_dict(run.get("metadata"))) is not None), None)
 
 
 def workstream_mode_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]
