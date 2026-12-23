@@ -1273,5 +1273,158 @@ class TestDefineDeadlineInbox(unittest.TestCase):
             self.assertNotIn("recheck_blocker", [action["kind"] for action in item["actions"]])
 
 
+def _tracked(path: Any, count: int = 1) -> dict[str, Any]:
+    return {"path": str(path), "files": ["AGENTS.md"], "count": count}
+
+
+_DEADLINE = {"primary_output": "investigation.md", "limit_seconds": 2700}  # not the guard's current 1800
+
+
+@unittest.skipUnless(_hermes_routes_available(), "needs the Hermes venv")
+class TestRoleDriftReports(unittest.TestCase):
+    """What the Inbox says of each `role_drift` report, over HTTP."""
+
+    @contextlib.contextmanager
+    def _store(self) -> Iterator[Any]:
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _home() as home, connect_closing(db_path=home / "kanban.db") as conn:
+            _register(home)
+            yield home, conn
+
+    def _stop(self, conn: Any, cid: str, **evidence: Any) -> str:
+        """Claim the ready card and block it on one guard report of that run; the Trail row's id."""
+        from factonio import trail
+        from hermes_cli import kanban_db
+
+        run_id = kanban_db.claim_task(conn, cid).current_run_id
+        row = trail.log_decision("role_drift", workstream="ws-rd", card_id=cid, phase="define", actor="worker",
+                                 why="stopped", result="blocked",
+                                 evidence={"run_id": run_id, "checkouts": [], "total": 0, **evidence})
+        self.assertTrue(kanban_db.block_task(conn, cid, reason="role_drift", kind="needs_input"))
+        return row["id"]
+
+    def _seed(self, home: Any, *cids: str) -> None:
+        _insert(home, "ws-rd", [{"id": cid, "title": "[define] Queue", "status": "ready", "skill": "factonio:define",
+                                 "offset": n} for n, cid in enumerate(cids)])
+
+    def _read(self) -> dict[str, dict[str, Any]]:
+        """Card id -> its item's detail; list and detail agree."""
+        _, client = fx._client()
+        res = client.get(f"{API}/v2/inbox")
+        self.assertEqual(res.status_code, 200, res.text)
+        out = {}
+        for item in res.json()["items"]:
+            detail = client.get(f"{API}/v2/inbox/{item['id']}")
+            self.assertEqual(detail.status_code, 200, detail.text)
+            self.assertEqual(detail.json()["item"], item)
+            out[item["card_id"]] = detail.json()
+        return out
+
+    def assert_no_checkout(self, item: dict[str, Any]) -> None:
+        brief = item["intervention"]
+        condition = {k: v for k, v in brief["condition"].items() if k != "reported_ms"}
+        self.assertEqual(condition, {"code": "role_drift", "check": "not_checked", "checked_ms": None, "repo": None,
+                                     "facts": [], "facts_withheld": 0})
+        self.assertEqual((brief["type"], brief["provenance"], brief["responses"], item["actions"]),
+                         ("blocker", "structured", [], []))
+        said = " ".join((brief["headline"], brief["why"], brief["who_can_act"])).lower()
+        for word in ("tracked", "checkout", "edit", "changed files", "re-check"):
+            self.assertNotIn(word, said)
+
+    def test_each_block_describes_its_own_report(self):
+        from hermes_cli import kanban_db
+
+        with self._store() as (home, conn):
+            self._seed(home, "t_h")
+            local = home / "dev" / "sample"
+            for evidence in (_DEADLINE, {"checkouts": [_tracked(local)], **_DEADLINE}, {"checkouts": [_tracked(local)]},
+                             {"copies": [{"path": str(local)}], **_DEADLINE}, {}):
+                self._stop(conn, "t_h", **evidence)
+                self.assertTrue(kanban_db.unblock_task(conn, "t_h"))
+                conn.execute("UPDATE tasks SET block_recurrences = 0 WHERE id = 't_h'")  # never parks in triage
+                conn.commit()
+            self._stop(conn, "t_h", primary_output="spec.md", limit_seconds=60)
+            body = self._read()["t_h"]
+        unknown, copy, tracked, both, deadline = [p["headline"] for p in body["prior"]]
+        self.assertEqual({p["type"] for p in body["prior"]}, {"blocker"})
+        self.assertEqual((tracked, copy), tuple(interventions.ROLE_DRIFT_TEXT[k][0] for k in (False, True)))
+        for headline in (deadline, both):
+            self.assertIn("investigation.md", headline)
+            self.assertIn("2700-second deadline", headline)
+        self.assertEqual(["modified tracked files" in h for h in (deadline, both, unknown)], [False, True, False])
+        self.assertNotIn("deadline", unknown)
+        self.assert_no_checkout(body["item"])
+        brief = body["item"]["intervention"]
+        self.assertIn("spec.md missed the 60-second deadline", brief["headline"])
+        self.assertIn("spec.md missing or empty", brief["why"])
+        self.assertIn("stalled Define run", brief["who_can_act"])
+
+    def test_a_deadline_beside_tracked_files_keeps_the_file_report_and_its_recheck(self):
+        from factonio import trail
+
+        with self._store() as (home, conn):
+            self._seed(home, "t_both", "t_files", "t_loose")
+            local = home / "dev" / "sample"
+            row = self._stop(conn, "t_both", checkouts=[_tracked(local, 3)], total=3, **_DEADLINE)
+            self._stop(conn, "t_files", checkouts=[_tracked(local, 3)], total=3)
+            self._stop(conn, "t_loose", checkouts=[_tracked(home / "elsewhere")], total=1, **_DEADLINE)
+            items = {cid: body["item"] for cid, body in self._read().items()}
+            trail.log_decision("blocker_recheck", workstream="ws-rd", card_id="t_both", actor="owner", why="checked",
+                               result="cleared", evidence=interventions.recheck_evidence(row, "cleared", []))
+            cleared = self._read()["t_both"]["item"]["intervention"]
+        both, files, loose = (items[c]["intervention"] for c in ("t_both", "t_files", "t_loose"))
+        for brief in (both, files):
+            self.assertEqual([brief["condition"][k] for k in ("repo", "check", "facts", "facts_withheld")],
+                             ["acme-sample", "not_checked", ["AGENTS.md"], 2])
+        self.assertEqual([[a["kind"] for a in items[c]["actions"]] for c in ("t_both", "t_files", "t_loose")],
+                         [["recheck_blocker"], ["recheck_blocker"], []])
+        for brief in (both, loose):
+            for text in (brief["headline"], brief["why"]):
+                for words in ("modified tracked files", "investigation.md", "2700-second"):
+                    self.assertIn(words, text)
+            self.assertIn("not the primary output", brief["why"])
+        self.assertEqual((files["headline"], files["why"], files["who_can_act"]),
+                         (interventions.ROLE_DRIFT_TEXT[False][0], interventions.ROLE_DRIFT_TEXT[False][1]
+                          + interventions.ROLE_DRIFT_CHECK_WHY["not_checked"], interventions.ROLE_DRIFT_WHO))
+        # A clean checkout says nothing of the output: neither the why nor the resume draft reads as all clear.
+        self.assertEqual(cleared["condition"]["check"], "cleared")
+        self.assertNotIn("out of date", cleared["why"])
+        self.assertIn("investigation.md was not checked", cleared["responses"][0]["draft"])
+
+    def test_an_invalid_deadline_pair_is_never_shown_and_keeps_the_file_report(self):
+        names = ["/srv/x/spec.md", "docs/spec.md", "docs\\spec.md", "C:spec.md", "..", ".", "", "  ", "a\nspec.md",
+                 "a\u202espec.md", "holdout-1.md", ".hermes", None, 7, ["spec.md"]]
+        limits = [True, "1800", 1800.0, 1.5, 0, -5, None]
+        pairs = [{"primary_output": n, "limit_seconds": 1800} for n in names]
+        pairs += [{"primary_output": "spec.md", "limit_seconds": n} for n in limits]
+        pairs += [{"primary_output": "spec.md"}, {"limit_seconds": 1800}]
+        with self._store() as (home, conn):
+            local = home / "dev" / "sample"
+            self._seed(home, *(f"t_{kind}{n}" for n in range(len(pairs)) for kind in "af"))
+            for n, pair in enumerate(pairs):
+                self._stop(conn, f"t_a{n}", **pair)
+                self._stop(conn, f"t_f{n}", checkouts=[_tracked(local)], total=1, **pair)
+            bodies = self._read()
+        for n, pair in enumerate(pairs):
+            with self.subTest(pair=pair):
+                alone, filed = bodies[f"t_a{n}"]["item"], bodies[f"t_f{n}"]["item"]
+                self.assert_no_checkout(alone)
+                brief = alone["intervention"]
+                self.assertEqual((brief["headline"], brief["why"]), interventions.UNKNOWN_DRIFT_TEXT)
+                brief = filed["intervention"]
+                self.assertEqual((brief["headline"], brief["condition"]["facts"], len(filed["actions"])),
+                                 (interventions.ROLE_DRIFT_TEXT[False][0], ["AGENTS.md"], 1))
+                self.assertNotIn("primary output", brief["why"])
+
+    def test_a_name_that_is_not_text_is_no_deadline(self):  # the Trail writer would replace the lone surrogate
+        self.assertIsNone(interventions.overdue_output({"primary_output": "\ud800spec.md", "limit_seconds": 1800}))
+
+    def test_an_undeclared_or_unusual_safe_output_name_is_served_whole(self):
+        for name in ("undeclared primary output", "relatório {limit}.md", ".notes"):
+            brief = interventions.drift_report({"primary_output": name, "limit_seconds": 1})
+            self.assertIn(f"{name} missed the 1-second deadline", brief.headline)
+
+
 if __name__ == "__main__":
     unittest.main()

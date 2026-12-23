@@ -16,7 +16,14 @@ from typing import Any, Optional
 from ..foundation.git_storage import symlink_free
 from ..foundation.store_kanban import chunked_in_query, read_snapshot, table_columns
 from ..trail.store import read_trail_snapshot
-from .interventions import BOUND_DECISIONS, COMMENT_MAX_BYTES, DETAIL_EVENT_KINDS, LOADED_DECISIONS, detail
+from .interventions import (
+    BOUND_DECISIONS,
+    COMMENT_MAX_BYTES,
+    DETAIL_EVENT_KINDS,
+    LOADED_DECISIONS,
+    detail,
+    overdue_output,
+)
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -122,12 +129,15 @@ def checkout_root(path: Any, slug: str, registry: Mapping[str, Any]) -> Optional
 
 def _evidence(decision: str, evidence: Any, registry: Mapping[str, Any]) -> Any:
     """Row evidence with every ``role_drift`` checkout ``path`` replaced by its registered ``repo`` (or ``None``), its
-    ``files`` and uncapped ``count`` kept as stored, and copy paths dropped: no host path reaches the pure core."""
+    ``files`` and uncapped ``count`` kept as stored, copy paths dropped and the missed deadline kept only as a
+    valid pair (`interventions.overdue_output`): no host path reaches the pure core."""
     if decision != "role_drift" or not isinstance(evidence, dict):
         return evidence
     checkouts = [{"repo": repo_of(c.get("path"), registry), "files": c.get("files"), "count": c.get("count")}
                  for c in evidence.get("checkouts") or () if isinstance(c, Mapping)]
-    return {"run_id": evidence.get("run_id"), "checkouts": checkouts, "copies": bool(evidence.get("copies"))}
+    overdue = overdue_output(evidence)
+    return {"run_id": evidence.get("run_id"), "checkouts": checkouts, "copies": bool(evidence.get("copies")),
+            **({"primary_output": overdue[0], "limit_seconds": overdue[1]} if overdue is not None else {})}
 
 
 def _trail_rows(conn: Optional[sqlite3.Connection], ids: list[str], registry: Mapping[str, Any]
