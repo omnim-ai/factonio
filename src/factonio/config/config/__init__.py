@@ -304,12 +304,11 @@ def kanban_spawn_lock(kanban_db: Path) -> Iterator[None]:
             os.close(fd)  # closing the only descriptor releases the flock
 
 
-def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+def write_repos_store(repos: Mapping[str, Any]) -> None:
     """Persist registered repositories to durable plugin-data/factonio/repos.json.
 
-    Writes go to a unique temporary file in the same directory (fsynced) which then
-    atomically replaces ``repos.json``; the whole write runs under ``repos_store_lock()``
-    (re-entrant, so callers already holding the lock for a read-modify-write are fine).
+    A unique fsynced temporary file in the same directory atomically replaces ``repos.json`` under the re-entrant
+    ``repos_store_lock()``. An error raised to a caller that already holds that lock means nothing changed.
     """
     import json
 
@@ -320,12 +319,7 @@ def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         tmp_path: Optional[str] = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=".repos.",
-                suffix=".tmp",
-                delete=False,
+                mode="w", encoding="utf-8", dir=path.parent, prefix=".repos.", suffix=".tmp", delete=False,
             ) as fh:
                 tmp_path = fh.name
                 fh.write(payload)
@@ -337,6 +331,12 @@ def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_path)
+
+
+def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """`write_repos_store`, then the stored registry as read back under the same lock."""
+    with repos_store_lock():
+        write_repos_store(repos)
         return _read_repos_store()
 
 

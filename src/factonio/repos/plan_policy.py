@@ -10,7 +10,7 @@ from typing import Any, Callable, Mapping
 
 from ..config.config import (
     PLAN_APPROVAL_INVALID, PlanApproval, get_repo, list_repos, plan_approval_lock, repos_store_lock,
-    resolve_design_provider, save_settings, stored_plan_approval, with_plan_approval,
+    resolve_design_provider, stored_plan_approval, with_plan_approval, write_repos_store,
 )
 from ..trail import record_transition
 from ..verification.decision_host import Caller, caller_verdict, intent_digest, intent_verdict, typed_prefix_verdict
@@ -53,11 +53,11 @@ def set_plan_policy(slug_or_full: str, new: str, *, shown: PlanApproval, typed: 
                     support: Mapping[str, Mapping[str, Any]]) -> None:
     """Store the owner's ``new`` setting after they typed the confirmation of the change from ``shown``. `PlanRefused`
     with nothing written for a caller who is not the owner, a confirmation of other terms, or a setting that changed
-    since it was shown."""
+    since it was shown. A written change is always recorded, also when a later failure refuses."""
     verdict = caller_verdict(caller, support)
     if not verdict.allowed:
         raise PlanRefused(f"{verdict.reason} Nothing was changed.")
-    saving = False
+    written = False
     try:
         with plan_approval_lock(exclusive=True), repos_store_lock():
             repo = registered_repository(slug_or_full, get_repo)
@@ -68,14 +68,18 @@ def set_plan_policy(slug_or_full: str, new: str, *, shown: PlanApproval, typed: 
             if not intent_verdict(intent_digest(terms), policy_terms(full_repo, live.policy, live.period, new)).allowed:
                 raise PlanRefused("The setting changed since it was shown; nothing was changed. Run the command again.")
             repos = list_repos()
-            saving = True
             try:
-                save_settings({"repos": {**repos, slug: with_plan_approval(repos[slug], new)}})
-            except OSError:  # raised only before the new registry replaces the old one
+                write_repos_store({**repos, slug: with_plan_approval(repos[slug], new)})
+            except OSError:
                 raise PlanRefused("The Repository registry could not be written; nothing was changed.") from None
+            written = True
+            list_repos()  # the change is confirmed only when the registry reads back
     except (OSError, ValueError):  # a lock, or a registry read before or after the write; the text can name host paths
         raise PlanRefused("The change could not be confirmed as stored. Check the setting with "
-                          f"`{policy_command(full_repo)}`." if saving else
+                          f"`{policy_command(full_repo)}`." if written else
                           "The Repository registry could not be locked or read; nothing was changed.") from None
-    record_transition("update_repo", repo_slug=slug, phase="gate", actor="cli", why=f"Owner turned plan approval to {new}",
-                      evidence={"updated_fields": ["plan_approval"], "repo": full_repo}, result="updated")
+    finally:
+        if written:
+            record_transition("update_repo", repo_slug=slug, phase="gate", actor="cli",
+                              why=f"Owner turned plan approval to {new}",
+                              evidence={"updated_fields": ["plan_approval"], "repo": full_repo}, result="updated")

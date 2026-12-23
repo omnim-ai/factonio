@@ -134,8 +134,9 @@ def _review(args: Any, as_json: bool, display: TextIO) -> None:
 
 def _policy(args: Any, as_json: bool, display: TextIO) -> None:
     from ..repos.plan_policy import plan_policy, read_plan_setting, set_plan_policy
-    from ..verification.plan_review import POLICY_EFFECTS, policy_terms
+    from ..verification.plan_review import POLICY_EFFECTS, PlanRefused, policy_terms
 
+    stored = ""
     if args.set_policy is not None:
         caller, support = _require_owner("Changing plan approval", display, as_json)
         name, shown = read_plan_setting(args.repo)
@@ -145,7 +146,11 @@ def _policy(args: Any, as_json: bool, display: TextIO) -> None:
                        lambda typed: set_plan_policy(args.repo, args.set_policy, shown=shown, typed=typed,
                                                      caller=caller, support=support),
                        f"hermes factonio plan policy {name}", display, as_json)
-    result = plan_policy(args.repo)
+            stored = f"Plan approval was set to {args.set_policy}. "
+    try:
+        result = plan_policy(args.repo)
+    except PlanRefused as exc:
+        raise PlanRefused(f"{stored}{exc}") from None
     _emit(dict(result), as_json,
           f"Plan approval: {result['plan_approval']}\nDesign approval: {result['design_approval']}")
 

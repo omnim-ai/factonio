@@ -117,18 +117,15 @@ def define_start_fields(repo: Mapping[str, Any], workstream: str, *, plan_follow
 
 def _open_plan_dir(run_dir: Path, version: str) -> int:
     """A descriptor of ``run_dir``'s ``plan/<version>`` directory, created when missing and never through a symlink."""
-    fd, _ = open_parent(run_dir.parent, f"{run_dir.name}/plan")
-    try:
-        for name in ("plan", version):
+    plan = f"{run_dir.name}/plan"
+    for rel in (plan, f"{plan}/{version}"):
+        parent, name = open_parent(run_dir.parent, rel)
+        try:
             with contextlib.suppress(FileExistsError):
-                os.mkdir(name, 0o700, dir_fd=fd)
-            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = child
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
+                os.mkdir(name, 0o700, dir_fd=parent)
+        finally:
+            os.close(parent)
+    return open_parent(run_dir.parent, f"{plan}/{version}/{SPEC_NAME}")[0]
 
 
 def approved_spec_path(workstream: str, approved: ApprovedPlan) -> Path:

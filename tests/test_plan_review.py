@@ -917,6 +917,9 @@ class TestCheckpoint(unittest.TestCase):
                 self.assertNotIn(leak, out + err)
                 return str(result["error"])
 
+            def recorded() -> list[str]:
+                return [r["why"] for r in _trail_rows("update_repo") if r["evidence"]["updated_fields"] == ["plan_approval"]]
+
             def unwritable() -> str:
                 mode = stat.S_IMODE(data.stat().st_mode)
                 data.chmod(0o500)
@@ -930,14 +933,16 @@ class TestCheckpoint(unittest.TestCase):
             for name in ("plan-approval.lock", "repos.json.lock"):  # the locks open, then the write itself fails
                 (data / name).touch()
             self.assertIn("could not be written; nothing was changed", unwritable())
-            self.assertEqual(_store(fx.home), before)
+            self.assertEqual((_store(fx.home), recorded()), (before, []))
             fx.policy("ask")
+            self.assertEqual(len(recorded()), 1)
 
             broken = ValueError(f"{leak}/repos.json is unreadable")
             with mock.patch.object(config, "_read_repos_store", side_effect=[*[_store(fx.home)] * 3, broken]):
                 self.assertIn("could not be confirmed as stored",
                               refused("policy", "acme/svc", "--set", "auto", "--json"))
             self.assertEqual(_store(fx.home)["acme-svc"]["plan_approval"], "auto", "the write landed before the failure")
+            self.assertEqual(sorted(recorded()), ["Owner turned plan approval to ask", "Owner turned plan approval to auto"])
             fx.policy("ask")
 
             choice = ("review", "acme/svc", WS, "--choice", "approve", "--json")
@@ -947,6 +952,17 @@ class TestCheckpoint(unittest.TestCase):
                     self.assertIn("could not be confirmed as recorded", refused(*choice))
             self.assertEqual(fx.decisions(), [])
             self.assertTrue(fx.choose("approve")["ok"])
+
+    def test_a_stored_setting_is_reported_when_the_design_settings_are_invalid(self) -> None:
+        with _owner() as fx:
+            _set_repo_field("acme-svc", design_provider="unsupported")
+            design = "The Repository's Design settings are invalid."
+            change = ("policy", "acme/svc", "--set", "ask", "--json")
+            for error in (f"Plan approval was set to ask. {design}", design):  # the second run finds it already set
+                code, out, err = fx.owner(*change)
+                self.assertEqual((code, json.loads(out)), (1, {"ok": False, "error": error}))
+                self.assertNotIn(str(fx.home), out + err)
+                self.assertEqual(_store(fx.home)["acme-svc"]["plan_approval"], "ask")
 
     def test_a_tampered_specification_copy_refuses_the_build(self) -> None:
         with _owner() as fx:
