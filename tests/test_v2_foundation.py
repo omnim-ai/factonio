@@ -1275,9 +1275,10 @@ class TestPublishAvailability(unittest.TestCase):
                           and not k.endswith(("-wal", "-shm"))}, set())
 
     def test_a_restarted_process_never_restores_an_expired_ready_view(self):
+        from factonio.config.config import get_repo
         from tests.test_projection_store import _restart
 
-        self._post({})
+        self.refresh.check_base(get_repo("acme/sample"), self.fx.local, "origin", "main")  # known before any read
         self.assertEqual(self._served(), self.READY)
         _restart()
         with mock.patch.object(self.core, "VALID_FOR_MS", 0):
