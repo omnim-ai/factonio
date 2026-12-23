@@ -147,6 +147,7 @@ def serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) ->
         "effective_gate_verify_on_ci": _safe_gate_verify_on_ci(info),
         "generated_rebuild_command": _safe_generated_rebuild_command(info),
         **_validators.effective_opt_ins(info),
+        **_repos.integration_view(info),
         "has_required_checks": bool(info.get("has_required_checks")),
         "models": _config.resolve_all_phase_models(repo_slug=slug),
         "harness": _harness.summarize_harness_readonly(info.get("path")),
@@ -212,6 +213,9 @@ def patch_repo(slug: str, payload: Any) -> Any:
             raise validation.forbidden(_repos.SPECIALIST_POLICY_OWNER_ONLY_ERROR)
         return _patch_specialist_policy(slug, payload)
     body = validation.require_json_object(payload)
+    fork = [k for k in _repos.INTEGRATION_FIELDS if k in body]
+    if fork and _config.in_worker_context():
+        raise validation.forbidden(_repos.owner_only_fields_error(fork))
     unknown = sorted(str(k) for k in body if k != "confirmed" and k not in _repos.EDITABLE_REPO_FIELDS)
     if unknown:
         raise validation.unprocessable(
@@ -223,8 +227,11 @@ def patch_repo(slug: str, payload: Any) -> Any:
     if not fields:
         raise validation.unprocessable(
             "At least one editable field must be provided: " + ", ".join(_repos.EDITABLE_REPO_FIELDS))
+    validation.registered_repo(slug)  # 503 when repos.json is corrupt
     try:
         res = _repos.update_repo(slug, actor="human", **fields)
+    except _repos.RegistryUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except _repos.RepoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

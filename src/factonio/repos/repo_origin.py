@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from ..foundation.git_cli import clean_git_env, run_git_ro
 from ..foundation.validators import (
     DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, parse_forge_repo_spec, is_network_remote_url, normalize_repo,
 )
@@ -77,6 +79,61 @@ def parse_github_origin(url: str, *, host: Optional[str] = None) -> Optional[str
         )[0]
     except ValueError:
         return None
+
+
+# The port a URL scheme implies, so an explicit default port still names the same forge host.
+_DEFAULT_PORTS: dict[str, str] = {"https": "443", "http": "80", "ssh": "22", "git": "9418"}
+
+
+def forge_remote_path(url: str, *, forge: str, host: Optional[str]) -> Optional[str]:
+    """The lowercased repository path of a network remote URL on exactly the registered forge host, else ``None``.
+
+    Stricter than `parse_github_origin`: the URL's port must be the registered one (or its scheme's default when none
+    is registered), because another port can be another forge. Userinfo is ignored and never returned.
+    """
+    split = _split_origin(url)
+    if split is None or not split[0].isascii() or not _userinfo_fits_scheme(url):
+        return None
+    expected = host or (DEFAULT_GITLAB_HOST if forge == "gitlab" else DEFAULT_GITHUB_HOST)
+    port = _DEFAULT_PORTS.get(url.partition("://")[0].lower(), "")
+    if split[0].lower() not in (expected, f"{expected}:{port}"):
+        return None
+    try:
+        path = parse_forge_repo_spec(f"https://{expected}/{split[1]}", default_host=expected,
+                                     max_segments=2 if forge == "github" else None)[0]
+    except ValueError:
+        return None
+    return path.lower()
+
+
+def _git_lines(checkout: Path, *args: str) -> Optional[list[str]]:
+    """The output lines of one read-only git query on exactly ``checkout`` (never an enclosing repository), or ``None``
+    when git fails."""
+    env = {**clean_git_env(), "GIT_CEILING_DIRECTORIES": str(checkout.parent)}
+    proc = run_git_ro(list(args), cwd=checkout, text=False, env=env, capture_errors=True)
+    if proc.returncode != 0:
+        return None
+    return os.fsdecode(proc.stdout).removesuffix("\n").split("\n")
+
+
+def remote_repo_path(checkout: Path, remote: str, *, forge: str, host: Optional[str]) -> Optional[str]:
+    """The one repository that every effective fetch and push URL of ``remote`` reaches on the registered host (after
+    ``insteadOf`` / ``pushInsteadOf``), lowercased; ``None`` when it is missing, ambiguous or elsewhere."""
+    if remote not in (_git_lines(checkout, "remote") or []):
+        return None
+    # A `vcs` remote goes through its own helper, whatever its URL says.
+    if _git_lines(checkout, "config", "--get-all", f"remote.{remote}.vcs") is not None:
+        return None
+    paths: set[Optional[str]] = set()
+    for direction in ([], ["--push"]):
+        urls = _git_lines(checkout, "remote", "get-url", *direction, "--all", remote)
+        paths.update([None] if urls is None else [forge_remote_path(url, forge=forge, host=host) for url in urls])
+    return paths.pop() if len(paths) == 1 else None
+
+
+def is_mirror_remote(checkout: Path, remote: str) -> bool:
+    values = _git_lines(checkout, "config", "--get-all", f"remote.{remote}.mirror")
+    return values is not None and values != ["false"]
 
 
 def git_origin_url(path: Path) -> Optional[str]:
