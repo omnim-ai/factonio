@@ -16,9 +16,9 @@ import { CapabilityGate } from '../../components/Capability'
 import { CiHerald, ciDerived, ciView, compactWord, useManualRefresh, useServedGates } from '../../components/CiEvidence'
 import type { CiView } from '../../components/CiEvidence'
 import { ScreenState } from '../../components/ScreenState'
-import { FramingGlyph, StateGlyph, UNCONFIRMED, framingStepView, hintOf, legacyFramingStatus } from '../../components/Spine'
+import { FramingGlyph, StateGlyph, UNCONFIRMED, framingStepView, gateWord, hintOf, legacyFramingStatus } from '../../components/Spine'
 import { shortSha } from '../../pure/formatters'
-import type { ActionV2, FramingStepV2, InboxItemV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
+import type { ActionV2, FramingStepV2, InboxItemV2, StageV2, TaxonomyResponse, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 import { LaneGlyph } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
@@ -36,7 +36,6 @@ import { RetryStepGlyph, RetryStepSub, retryHistory } from './RetryPanel'
 import { RoundsHistory } from './Rounds'
 import { SpecialistReviews } from './SpecialistReviews'
 import { Actions, STAGE_ACTION_KINDS, StagePanel, stageSub } from './StagePanels'
-import { unitStageLabels } from './UnitRow'
 import { ChangeLink, INVESTIGATE, UnitsSection } from './Units'
 
 interface Step { readonly stage: string; readonly label: string; readonly reached: boolean; readonly glyph: ReactNode; readonly sub: ReactNode }
@@ -70,7 +69,8 @@ function retryStep(unit: UnitDetailV2 | null): Step[] {
 
 /** Define, Design, then the unit's served `stage_flow` (oldest → newest), a served Retry assessment before the Merge
  * Gate. */
-function stepsOf(framing: readonly FramingStepV2[], unit: UnitDetailV2 | null, ci: CiView | null): Step[] {
+function stepsOf(framing: readonly FramingStepV2[], unit: UnitDetailV2 | null, ci: CiView | null, taxonomy: TaxonomyResponse | undefined): Step[] {
+  const gate = (s: StageV2) => (s.stage === 'merge_gate' && unit !== null ? gateWord(unit, s.status, taxonomy) : null)
   // Historical CI evidence: the Merge Gate step is a static ring, `Unconfirmed` (never running or a verdict).
   const old = (s: StageV2) => s.stage === 'merge_gate' && ci?.historical === true
   return [
@@ -78,7 +78,7 @@ function stepsOf(framing: readonly FramingStepV2[], unit: UnitDetailV2 | null, c
       glyph: <span className="fc2-spine"><FramingGlyph status={s.status} /></span> })),
     ...(unit?.stage_flow ?? []).flatMap(s => [
       ...(s.stage === 'merge_gate' ? retryStep(unit) : []),
-      { stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: old(s) ? 'Unconfirmed' : stageSub(s, hintOf(unit ?? {}, s.stage)),
+      { stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: old(s) ? 'Unconfirmed' : stageSub(s, hintOf(unit ?? {}, s.stage), gate(s)),
         glyph: <span className="fc2-spine"><StateGlyph state={old(s) ? 'pending' : s.status} hint={old(s) ? UNCONFIRMED : hintOf(unit ?? {}, s.stage)} /></span> },
     ]),
   ]
@@ -311,10 +311,11 @@ function PauseArea({ ctx, detail, unit, panel, go }: { ctx: PluginContext; detai
 interface ContentProps { ctx: PluginContext; detail: WorkstreamDetailResponse; route: WsRoute; go: Go }
 
 /** Workstream level: an investigation's report, then its units. */
-function WorkstreamSections({ ctx, detail, go, labels }: { ctx: PluginContext; detail: WorkstreamDetailResponse; go: Go; labels: readonly string[] }) {
+function WorkstreamSections({ ctx, detail, go }: Omit<ContentProps, 'route'>) {
+  const taxonomy = useTaxonomy(ctx)
   return <>
     {detail.mode === INVESTIGATE ? <Report key="report" ctx={ctx} ws={detail.workstream} /> : null}
-    <UnitsSection key="units" ctx={ctx} detail={detail} go={go} labels={labels} />
+    <UnitsSection key="units" ctx={ctx} detail={detail} go={go} taxonomy={taxonomy} />
   </>
 }
 
@@ -370,7 +371,7 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
     ?? items.find(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
   const retry = unit === null ? undefined : items.find(i => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
-  const steps = stepsOf(framing, unit, ci)
+  const steps = stepsOf(framing, unit, ci, taxonomy)
   const stage = selectedStage(steps, route.stage, featuredOf(unit))
   const onReviews = () => setJump(n => n + 1)
   return <>
@@ -380,7 +381,7 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
     {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} onReviews={onReviews} />}
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
-      ? <WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} labels={unitStageLabels(taxonomy)} />
+      ? <WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} />
       : <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} jump={jump} />}
   </>
 }

@@ -3,10 +3,10 @@
 // glyph and neutral word per cell, from served round indices, verdicts and receipts; an unavailable result is `—`.
 // A past round's own reruns stay in the Inspector.
 import type { ReactNode } from 'react'
-import { ToneGlyph } from '../../components/Cell'
-import { StateGlyph } from '../../components/Spine'
+import { StateMark, ToneGlyph } from '../../components/Cell'
+import { StateGlyph, capitalized, displayView } from '../../components/Spine'
 import { fmtDur, plural } from '../../pure/formatters'
-import type { CardV2, MechanicalRunV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
+import type { MechanicalRunV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
 import { EarlierGlyph, cardLane, isBuild, isVerify, laneView, phaseName, phaseOrder, verdictLabel, verdictTone } from './SpineLanes'
 import type { Tax } from './SpineLanes'
 import { harnessRunState, stateWord } from './StageRows'
@@ -70,20 +70,14 @@ export function MechHistory({ unit }: { unit: UnitDetailV2 }) {
   return <History cols={[{ label: 'Harness' }, formal ? { label: 'Formal' } : { label: 'Time', kind: 'time' }]} rows={rows} />
 }
 
-const STOPS = ['blocked', 'needs_input'] as const
-
-/** The Card a check's cell speaks for: unless its round rejected, a stopped one before the served verdict. */
-function cellCard(r: RoundV2, phase: string, rejected: boolean): CardV2 | undefined {
-  const cards = r.cards.filter(c => c.phase === phase && !c.superseded)
-  return rejected ? undefined : STOPS.map(s => cards.find(c => c.display_status === s)).find(c => c !== undefined)
-}
-
-/** One check's cell in a round: its stopped Card, its served verdict, else its newest Card's word; none ran: `—`. */
+/** One check's cell in a round, as the server decided it: the stop that governs it (`check_display`), else its verdict,
+ * else its newest Card's word; none ran: `—`. */
 function checkCell(r: RoundV2, phase: string, taxonomy: Tax): ReactNode {
+  const stopped = displayView(r.check_display?.[phase])
+  if (stopped !== null) return <Cell key={phase} glyph={<StateMark view={stopped} />} word={capitalized(stopped.word)} />
   const v = r.verdicts[phase]
-  const stopped = cellCard(r, phase, v !== undefined && verdictTone(taxonomy, v) === 'bad')
-  if (v !== undefined && stopped === undefined) return <Cell key={phase} glyph={<ToneGlyph tone={verdictTone(taxonomy, v)} />} word={verdictLabel(taxonomy, v)} />
-  const c = stopped ?? r.cards.filter(x => x.phase === phase).at(-1)
+  if (v !== undefined) return <Cell key={phase} glyph={<ToneGlyph tone={verdictTone(taxonomy, v)} />} word={verdictLabel(taxonomy, v)} />
+  const c = r.cards.filter(x => x.phase === phase).at(-1)
   if (c === undefined) return DASH
   const lane = cardLane(c)
   return <Cell key={phase} glyph={<EarlierGlyph lane={lane} taxonomy={taxonomy} check />} word={laneView(lane, taxonomy, true).word} />

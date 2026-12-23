@@ -26,12 +26,14 @@ export const isVerify = (c: CardV2) => c.phase !== null && c.phase !== 'build'
 /** The newest served round's cards. */
 export const newestCards = (u: UnitDetailV2): readonly CardV2[] => u.rounds.at(-1)?.cards ?? []
 
-export const verdictTone = (taxonomy: Tax, verdict: string): Tone => taxonomy?.results.find(r => r.code === verdict)?.tone ?? 'muted'
+/** The tones of the check verdicts until the taxonomy loads. */
+const VERDICT_TONE: ReadonlyMap<string, Tone> = new Map([['pass', 'ok'], ['reject', 'bad'], ['fail', 'bad'], ['inconclusive', 'warn']])
+export const verdictTone = (taxonomy: Tax, verdict: string): Tone => taxonomy?.results.find(r => r.code === verdict)?.tone ?? VERDICT_TONE.get(verdict) ?? 'muted'
 /** The rail's one word for a rejecting verdict (never `Reject` or `Fail`). */
 const REJECTED: ReadonlySet<string> = new Set(['reject', 'fail'])
 export const verdictLabel = (taxonomy: Tax, verdict: string) => (REJECTED.has(verdict) ? 'Rejected' : taxonomyLabel(taxonomy, 'results', verdict))
-/** The served card-phase label (the raw code until the taxonomy loads or for an unknown phase). */
-export const phaseName = (taxonomy: Tax, phase: string) => taxonomy?.card_phases?.find(p => p.code === phase)?.label ?? phase
+/** The served card-phase label (the raw code for an unknown phase). */
+export const phaseName = (taxonomy: Tax, phase: string) => taxonomyLabel(taxonomy, 'card_phases', phase)
 
 /** Raw statuses an older backend serves without a display status. */
 const RAW_DISPLAY: Readonly<Record<string, string>> = { ready: 'queued', todo: 'queued', blocked: 'blocked', triage: 'blocked' }

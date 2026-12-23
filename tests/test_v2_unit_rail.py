@@ -586,6 +586,9 @@ class TestHumanGateStatus(unittest.TestCase):
         self.assertEqual(self._step("design", [define, design]), (*waiting, "done"))
         self.assertEqual(self._step("design", [define, self._row("t_ds", "design", "review")]), (*waiting, "review"))
         self.assertEqual(self._step("design", [define, design], ("approve_design", "t_ds")), ("done", "pass", None, "done"))
+        newer = self._row("t_d2", "design", "ready")  # the step speaks for the Design awaiting approval, not the newer queue
+        self.assertEqual(self._step("design", [define, design, newer]), (*waiting, "done"))
+        self.assertEqual(self._step("design", [define, design, newer], ("approve_design", "t_ds")), ("queued", "pending", "queued", "ready"))
         asks = self._row("t_d2", "design", "blocked", "needs_input")
         self.assertEqual(self._step("design", [define, asks]), ("needs_input", "needs_input", "needs_input", "blocked"))
         self.assertEqual(self._step("design", [define, design, asks]), ("needs_input", "needs_input", "needs_input", "blocked"))
@@ -644,6 +647,31 @@ class TestHumanGateStatus(unittest.TestCase):
         self.assertEqual((unit["spine"], unit["stage_hints"]),
                          (["needs_input", "pending", "pending", "pending"], {"ai_verification": "waiting"}))
         self.assertEqual((unit["retry_summary"]["rounds"], unit["featured_stage"]), (["fail", "needs_input"], "build"))
+
+    def test_an_earlier_round_serves_the_outcome_of_its_governing_checks(self):
+        done, asks, hard = ("done", None), ("blocked", "needs_input"), ("blocked", "capability")
+        old, new = PANEL, PANEL[:-1] + ("0" if PANEL[-1] != "0" else "1")
+        cases = (([(old, *done, "reject"), (old, *asks, None)], "reject", None),
+                 ([(old, *done, "reject"), (old, *hard, None)], "reject", None),
+                 ([(old, *done, "pass"), (old, *asks, "reject")], "reject", None),
+                 ([(old, *done, "reject")], "reject", None),
+                 ([(old, *hard, None), (new, *done, "pass")], "pass", None),
+                 ([(old, *asks, None), (new, *done, "pass")], "pass", None),
+                 ([(old, *done, "reject"), (new, *asks, None)], None, "needs_input"),
+                 ([(old, *done, "pass"), (old, *asks, None)], "pass", "needs_input"),
+                 ([(old, *done, "inconclusive"), (old, *hard, None)], "inconclusive", "blocked"),
+                 ([(old, *asks, None), (old, *hard, None)], None, "blocked"),
+                 ([(None, *asks, None)], None, "needs_input"), ([(None, *hard, None)], None, "blocked"),
+                 ([(None, *hard, None), (None, *done, "pass")], "pass", None))
+        for lanes, verdict, display in cases:
+            with self.subTest(lanes=lanes):
+                rows = [self._row("t_b1", "build")]
+                for i, (panel, status, kind, said) in enumerate(lanes):
+                    body = f"- Verification panel: `{panel}` (rigor=`high`, vendor=`openai`, model=`gpt-6`)\n" if panel else ""
+                    rows.append(self._row(f"t_c{i}", "verify-code", status, kind, body=f"{body}https://github.com/acme/api/pull/1\n",
+                                          **({"verdict": said} if said else {})))
+                first = self._unit(*rows, self._row("t_b2", "build", "running"))["rounds"][0]
+                self.assertEqual((first["verdicts"].get("verify-code"), first["check_display"].get("verify-code")), (verdict, display))
 
     def test_hints_and_display_codes_are_a_closed_optional_vocabulary(self):
         unit = self._unit(self._row("t_b", "build", "ready"))

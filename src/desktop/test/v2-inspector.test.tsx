@@ -376,7 +376,7 @@ describe('Unit Inspector', () => {
     expect(runs(show('mechanical_verification'))).toEqual(['Harness 5/7 \u00b7 Formal passed 42s', 'Harness 7/7 \u00b7 Formal passed 52s'])
     for (const u of [unit, { ...unit, panel: null }]) {
       const ai = show('ai_verification', u)
-      expect([runs(ai), normText(get(ai, hasCls('fc2-note')))]).toEqual([['Crashed 9s'], expect.stringContaining('The worker crashed 3 times in a row without completing the verify-code.')])
+      expect([runs(ai), normText(get(ai, hasCls('fc2-note')))]).toEqual([['Crashed 9s'], expect.stringContaining('The worker crashed 3 times in a row without completing the Code Check.')])
     }
   })
 

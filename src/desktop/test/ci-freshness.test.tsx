@@ -38,7 +38,7 @@ describe('CI freshness', () => {
     v = inspector(await until(m, 60_000 + 2 * CI_RECHECK_MS + 1000))
     expect([v.badge, v.note, v.time, v.cells[0]]).toEqual(['CI unavailable', 'Could not read CI.', `Last checked ${utcStamp(T0, false)}`, 'CI'])
     v = inspector(await until(m, 160_000))
-    expect([scoped(s).length, v.badge, v.note, v.cells[0], v.step]).toEqual([3, 'Held', null, 'CI Passed', 'Merge Gate waiting'])
+    expect([scoped(s).length, v.badge, v.note, v.cells[0], v.step]).toEqual([3, 'Held', null, 'CI Passed', 'Merge Gate held'])
     expect(v.runningMarks).toBe(0)
     expect(v.time).toBe(`Last checked ${utcStamp(scoped(s)[2]?.at ?? 0, false)}`)
     // Passing CI is fresh for 180 s: no further request, bounded re-reads only while due.

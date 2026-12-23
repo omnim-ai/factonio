@@ -1,11 +1,15 @@
 // The one mapping from served states to shape, tone and word. A diamond is a human gate, a clock a passive wait, a ring
 // something not started (or a code this client does not know), a cross a failure.
 import { INSPECTOR_STAGES } from '../api/routes'
-import type { FramingStepV2, UnitDetailV2, UnitSummaryV2 } from '../types/api.generated'
+import { taxonomyLabel } from '../api/v2'
+import type { FramingStepV2, TaxonomyResponse, UnitDetailV2, UnitSummaryV2 } from '../types/api.generated'
 import { Glyph } from './Glyph'
 import type { GlyphKind } from './Glyph'
 
 type StageState = UnitSummaryV2['spine'][number]
+type Tax = TaxonomyResponse | null | undefined
+/** The Merge Gate's place in a unit's `spine`. */
+const GATE = 3
 export type StateView = Readonly<{ glyph: GlyphKind; tone: 'ok' | 'bad' | 'warn' | 'info' | 'muted'; word: string }>
 
 const RUNNING: StateView = { glyph: 'running', tone: 'info', word: 'running' }
@@ -62,14 +66,42 @@ export function hintOf(unit: Hinted, stage: string): StageHint {
 /** The hints of a unit's four stages, in served `spine` order. */
 export const stageHints = (unit: Hinted): StageHint[] => INSPECTOR_STAGES.slice(2).map(s => hintOf(unit, s))
 
+/** The Merge Gate's own word: the served `merge_state` label (`Held`, `Ready to merge`, …). Null when none is served, or
+ * when `not_started` would contradict a stage that already has a result. */
+export function gateWord(unit: { readonly merge_state?: unknown }, status: string | undefined, taxonomy: Tax): string | null {
+  const code = unit.merge_state
+  return typeof code !== 'string' || (code === 'not_started' && status !== 'pending') ? null : taxonomyLabel(taxonomy, 'merge_states', code)
+}
+
+const stageOf = (unit: UnitDetailV2, stage: string) => unit.stage_flow.find(s => s.stage === stage)
+
+/** What a stage that has not started waits for. */
+const IDLE = {
+  build: 'Not started. Build begins when the unit is planned.',
+  mechanical_verification: 'Not started. It runs the approved harness commands and the Formal Check when Build finishes.',
+  ai_verification: 'Not started. Code Check and Behavior Check run after Mechanical Verification.',
+} as const
+
+/** The line of a stage with nothing served to list: its `IDLE` line only while it has not started, else its own state. */
+export function stageIdle(unit: UnitDetailV2, stage: keyof typeof IDLE): string {
+  const s = stageOf(unit, stage)
+  const status = s?.status ?? 'pending'
+  const hint = hintOf(unit, stage)
+  if (status === 'pending' && unit.rounds.length > 1) return 'Not started in this round yet.'
+  if (status === 'pending' && hint !== 'waiting') return IDLE[stage]
+  return `${s?.label ?? taxonomyLabel(null, 'stages', stage)} ${stageStateWord(status, hint)}. No details are available.`
+}
+
 /** The copy of a unit served without a Merge Gate: `Not started…` only while its served `merge_gate` stage is
- *  pending (or absent); a merged unit (an older gateway) reads as settled, any other stage by its state word. */
+ *  pending (or absent) and no other `merge_state` is served; a merged unit (an older gateway) reads as settled. */
 export const GATE_SETTLED = 'Merged. The Merge Gate settled when this change landed.'
 
-export function gateIdle(unit: UnitDetailV2): string {
+export function gateIdle(unit: UnitDetailV2, taxonomy: Tax): string {
   if (unit.state === 'merged') return GATE_SETTLED
-  const status = unit.stage_flow.find(s => s.stage === 'merge_gate')?.status ?? 'pending'
-  return status === 'pending' ? 'Not started. CI, reviews and branch freshness are checked after AI Verification.' : `Merge Gate ${stageStateWord(status)}.`
+  const status = stageOf(unit, 'merge_gate')?.status ?? 'pending'
+  const word = unit.merge_state === 'not_started' ? null : gateWord(unit, status, taxonomy)
+  if (status === 'pending' && word === null) return 'Not started. CI, reviews and branch freshness are checked after AI Verification.'
+  return `Merge Gate ${word?.toLowerCase() ?? stageStateWord(status)}.`
 }
 
 const DISPLAY_VIEW: Readonly<Record<string, StateView>> = { needs_input: NEEDS_INPUT, awaiting: AWAITING, queued: QUEUED, waiting: WAITING, blocked: BLOCKED }
@@ -113,16 +145,22 @@ export function StateGlyph({ state, hint, label }: { state: StageState; hint?: S
   </span>
 }
 
-/** A spine in words: "<label> <state>, …", oldest first, each state refined by its `hints` entry. */
-export const spineName = (states: readonly StageState[], labels: readonly string[], hints: readonly StageHint[] = []): string =>
-  states.map((s, i) => `${labels[i] ?? `Stage ${i + 1}`} ${stageStateWord(s, hints[i])}`).join(', ')
+/** What names a spine: each stage's label and hint, and the Merge Gate's own word (last stage) over its state word. */
+export interface SpineView { readonly states: readonly StageState[]; readonly labels: readonly string[]; readonly hints?: readonly StageHint[]; readonly gate?: string | null }
 
-/**
- * The micro-spine: one glyph per served stage state, oldest first, each refined by its `hints` entry. `labels` are the
- * served stage labels (taxonomy `stages`); the whole spine is one image named by `spineName`.
- */
-export function Spine({ states, labels, hints = [] }: { states: readonly StageState[]; labels: readonly string[]; hints?: readonly StageHint[] }) {
-  return <span className="fc2-spine" role="img" aria-label={spineName(states, labels, hints)}>
-    {states.map((s, i) => <StateGlyph key={String(i)} state={s} hint={hints[i]} />)}
+/** A unit's four stages as its spine shows them, labelled from the taxonomy. */
+export const unitSpine = (unit: Hinted & Pick<UnitSummaryV2, 'spine'> & { readonly merge_state?: unknown }, taxonomy: Tax): SpineView => ({
+  states: unit.spine, hints: stageHints(unit), labels: INSPECTOR_STAGES.slice(2).map(code => taxonomyLabel(taxonomy, 'stages', code)),
+  gate: gateWord(unit, unit.spine[GATE], taxonomy),
+})
+
+/** A spine in words: "<label> <state>, …", oldest first. */
+export const spineName = ({ states, labels, hints = [], gate = null }: SpineView): string =>
+  states.map((s, i) => `${labels[i] ?? `Stage ${i + 1}`} ${i === GATE && gate !== null ? gate.toLowerCase() : stageStateWord(s, hints[i])}`).join(', ')
+
+/** The micro-spine: one glyph per served stage state, oldest first; the whole spine is one image named by `spineName`. */
+export function Spine(view: SpineView) {
+  return <span className="fc2-spine" role="img" aria-label={spineName(view)}>
+    {view.states.map((s, i) => <StateGlyph key={String(i)} state={s} hint={view.hints?.[i]} />)}
   </span>
 }

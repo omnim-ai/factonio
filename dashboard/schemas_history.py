@@ -88,6 +88,7 @@ class CardV2(_Wire):
 class RoundV2(_Wire):
     index: int; started_ms: Optional[int]; ended_ms: Optional[int]; duration_seconds: Optional[int]
     verdicts: dict[str, str]; cards: list[CardV2]; mechanical: Optional[MechanicalRoundV2] = None  # the round's governing receipt; absent from an older backend
+    check_display: dict[str, Literal["needs_input", "blocked"]] = Field(default_factory=dict)  # verify phases a stopped governing check decides (no rejection)
 
 
 RetryOutcomeV2 = Literal["complete_fix", "different_approach", "spec_conflict", "verification_problem"]

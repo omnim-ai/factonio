@@ -537,6 +537,22 @@ def round_verdicts(rnd: Sequence[Card], roots: Sequence[str] = ()) -> dict[str, 
     return {phase: verdict for phase, (_, verdict) in out.items()}
 
 
+def round_check_display(rnd: Sequence[Card]) -> dict[str, str]:
+    """Sparse ``{verify phase: display status}`` of one round: the phases that a stopped governing check decides, over
+    the same `evidence.active_checks` as `round_verdicts`. A rejection keeps its verdict; else ``blocked`` outranks
+    ``needs_input``, and either outranks any other verdict."""
+    shown: dict[str, set[Optional[str]]] = {}
+    for card in active_checks(rnd):
+        rejects = verdict_tone(card.get("verdict")) == "reject"
+        shown.setdefault(str(norm_phase(card)), set()).add("reject" if rejects else block_display(card))
+    out: dict[str, str] = {}
+    for phase, codes in shown.items():
+        code = next((c for c in ("reject", "blocked", "needs_input") if c in codes), None)
+        if code is not None and code != "reject":
+            out[phase] = code
+    return out
+
+
 def rounds_view(cards: Sequence[Card], attempts: Mapping[str, Attempt], roots: Sequence[str] = (),
                 rounds: Optional[Sequence[Sequence[Card]]] = None) -> list[dict[str, Any]]:
     """Every round oldest first with its cards, fail-closed verdict per verify phase and integer wall duration; each
@@ -548,7 +564,7 @@ def rounds_view(cards: Sequence[Card], attempts: Mapping[str, Attempt], roots: S
         ended = max(e for e in ends if e is not None) if ends and all(ends) else None
         out.append({"index": index, "started_ms": started, "ended_ms": ended,
                     "duration_seconds": (ended - started) // 1000 if started and ended and ended >= started else None,
-                    "verdicts": round_verdicts(rnd, roots),
+                    "verdicts": round_verdicts(rnd, roots), "check_display": round_check_display(rnd),
                     "cards": [card_view(c, attempts, roots) for c in rnd]})
     return out
 

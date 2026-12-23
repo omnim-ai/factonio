@@ -227,10 +227,14 @@ describe('taxonomy cache', () => {
     expect(fakeCtx().calls).toEqual([])
   })
 
-  test('labels come from the served taxonomy; an unknown code (or none loaded) renders the raw code', () => {
+  test('labels come from the served taxonomy; stage, check and Merge Gate codes keep a readable name without it; any other code renders raw', () => {
     const t = TAXONOMY as never
     expect([taxonomyLabel(t, 'results', 'pass'), taxonomyLabel(t, 'workstream_statuses', 'needs_you'), taxonomyLabel(t, 'phases', 'build')]).toEqual(['Passed', 'Needs you', 'Build'])
-    expect([taxonomyLabel(t, 'results', 'brand_new'), taxonomyLabel(null, 'phases', 'build'), taxonomyLabel(t, 'stages', 'build')]).toEqual(['brand_new', 'build', 'build'])
+    expect([taxonomyLabel(t, 'results', 'brand_new'), taxonomyLabel(null, 'phases', 'build'), taxonomyLabel(null, 'stages', 'constructor')]).toEqual(['brand_new', 'build', 'constructor'])
+    for (const none of [null, undefined, t]) {
+      expect(['build', 'mechanical_verification', 'ai_verification', 'merge_gate'].map(c => taxonomyLabel(none, 'stages', c))).toEqual(['Build', 'Mechanical Verification', 'AI Verification', 'Merge Gate'])
+      expect(['not_started', 'checking', 'held', 'ready', 'merged'].map(c => taxonomyLabel(none, 'merge_states', c))).toEqual(['Not started', 'Checking', 'Held', 'Ready to merge', 'Merged'])
+    }
   })
 })
 

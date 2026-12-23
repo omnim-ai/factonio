@@ -63,16 +63,18 @@ def framing_steps(framing: Mapping[str, Optional[str]], cards: Sequence[Card], a
                   awaiting: Container[int] = ()) -> list[dict[str, Any]]:
     """Exactly two steps, ``define`` then ``design``, from the served ``framing`` words, the workstream's Define /
     Design ``cards`` outside every unit, its served ``arenas`` (``target`` = phase) and the cards' current-attempt
-    ``timers``; a step is timed by its newest card's current attempt only; ``awaiting``: the ``id()`` of each
-    Design card the owner must decide on. ``need`` stays ``None`` here (`with_needs`)."""
+    ``timers``. ``awaiting``: the ``id()`` of each Design card the owner must decide on; an ``awaiting`` step's
+    ``latest`` is the newest of those, any other step's its newest card, whose current attempt alone times the step. ``need`` stays ``None`` here (`with_needs`)."""
     by_phase = {phase: _phase_cards(cards, phase) for phase, _ in FRAMING_PHASES}
     later = {"define": bool(by_phase["design"]) or has_units, "design": has_units}
     out = []
     for phase, label in FRAMING_PHASES:
         own = by_phase[phase]
-        latest = _latest(own[-1] if own else None, timers, roots, bool(own) and id(own[-1]) in awaiting)
+        waiting = [c for c in own if id(c) in awaiting] if framing.get(phase) == "awaiting" else []
+        shown = (waiting or own)[-1:]
+        latest = _latest(shown[0] if shown else None, timers, roots, bool(shown) and id(shown[0]) in awaiting)
         status = _status(framing.get(phase), latest, later[phase])
-        started, ended = attempts_span(own[-1:], timers, own[-1].get("status") == "running") if own else (None, None)
+        started, ended = attempts_span(shown, timers, shown[0].get("status") == "running") if shown else (None, None)
         out.append({"phase": phase, "label": label, "status": status, "card_count": len(own), "latest": latest,
                     "wall_seconds": (ended - started) // 1000 if started and ended and ended >= started else None,
                     "started_ms": started, "ended_ms": ended, "need": None,

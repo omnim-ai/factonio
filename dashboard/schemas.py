@@ -532,7 +532,7 @@ class FramingActiveV2(_Wire):
 
 
 class FramingLatestV2(_Wire):
-    """The newest card of a framing step; live seconds = ``active_seconds + (now - anchor) / 1000``."""
+    """The card a framing step speaks for (`FramingStepV2.latest`); live seconds = ``active_seconds + (now - anchor) / 1000``."""
 
     card_id: str
     title: str
@@ -544,9 +544,9 @@ class FramingLatestV2(_Wire):
 
 
 class FramingStepV2(_Wire):
-    """The Define or Design stage of a workstream: ``latest`` is its newest card (live seconds as `CardV2`) and
-    ``need`` its first needs-you inbox item; ``awaiting`` is a design waiting for the owner's approval,
-    ``needs_input`` a newest card blocked on a question to the owner."""
+    """The Define or Design stage of a workstream: ``latest`` is its newest card, or while it is
+    ``awaiting`` the newest card awaiting approval (live seconds as `CardV2`), and ``need`` its first needs-you inbox
+    item; ``needs_input`` is a newest card blocked on a question to the owner."""
 
     phase: Literal["define", "design"]
     label: str

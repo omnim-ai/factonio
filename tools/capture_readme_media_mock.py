@@ -653,6 +653,11 @@ export const RAIL_DETAILS = Object.fromEntries(RAIL_WORKSTREAMS.workstreams.map(
     rounds: [railRound(1, [railBuilt('t_e686e4e3', 'claude-sonnet-5-5', 2280),
       railCard('t_7ab97755', 'verify-code', 'done', 'gpt-6.1', { verdict: 'pass', active_seconds: 352 }),
       railCard('t_9eca521d', 'verify-behavior', 'running', 'gemini-4-pro', { active_seconds: 0, agoSecs: 252 })], [96, null])] } },
+  'pr:68': { served: { checks: RAIL_MECH_PASS,
+    rounds: [railRound(1, [railBuilt('t_6b1f0c55', 'claude-sonnet-5-5', 1860),
+      railCard('t_6b1f0c56', 'verify-code', 'done', 'gpt-6.1', { verdict: 'reject', active_seconds: 640 }),
+      railCard('t_6b1f0c57', 'verify-behavior', 'done', 'gemini-4-pro', { verdict: 'pass', active_seconds: 720 })], [140, 40])] } },
+  'branch:idem': { served: { rounds: [railRound(1, [railCard('t_5e0b7d21', 'build', 'blocked', 'claude-sonnet-5-5', { display_status: 'needs_input', active_seconds: 540 })], [60, null])] } },
 }, RAIL_FRAMING_DETAIL[w.workstream])]));
 // `GET /v2/trail?workstream=<UI-v2 W2>&preset=human&limit=5`: the workstream's `Decisions` disclosure.
 export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: { human: 3 }, by_repo: { [V2_REPO]: 3 }, by_result_tone: { ok: 2, info: 1 }, by_actor_kind: { human: 3 } },

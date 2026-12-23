@@ -331,6 +331,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-card-status { min-width: 56px; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-card-title { flex: 1 1 200px; min-width: 0; }
 .fc2-cards :is(.fc2-card-status, .fc2-card-title).fc2-tone { gap: 6px; }
+/* A card's or lane's stopped state: its words mixed to stay AA in light, its mark in the full state tone. */
+.fc2-cards .fc2-tone:is([data-tone="warn"], [data-tone="bad"]) { color: color-mix(in srgb, var(--fc2-ink) 53%, var(--fc2-fg-0)); }
+.fc2-cards .fc2-tone:is([data-tone="warn"], [data-tone="bad"]) > .fc2-g { color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); }
 .fc2-timer { font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; color: var(--fc2-fg-1); }
 .fc2-timer[data-live="true"] { color: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-recap { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 12px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }

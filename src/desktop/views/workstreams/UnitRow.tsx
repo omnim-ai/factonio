@@ -1,20 +1,14 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { QueueReasonV2, TaxonomyResponse, UnitSummaryV2 } from '../../types/api.generated'
-import { INSPECTOR_STAGES } from '../../api/routes'
-import { taxonomyLabel } from '../../api/v2'
 import { DoneSection, doneMix, splitDone } from '../../components/DoneSection'
 import { ReasonSentence, parentLink } from '../../components/QueueReason'
-import { Spine, spineName, stageHints } from '../../components/Spine'
-
-/** The served labels of the four unit stages (Build … Merge Gate), oldest first; raw codes until taxonomy loads. */
-export const unitStageLabels = (taxonomy: TaxonomyResponse | undefined): string[] =>
-  INSPECTOR_STAGES.slice(2).map(code => taxonomyLabel(taxonomy, 'stages', code))
+import { Spine, spineName, unitSpine } from '../../components/Spine'
 
 /** A served unit `state` code as words (`gate_wait` → `gate wait`). */
 export const stateWords = (state: string): string => state.replace(/_/g, ' ')
 
-/** A unit as its row reads it; `queue_reason` and `stage_hints` are absent from a backend that predates them. */
-export type RowUnit = Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine'> & { readonly queue_reason?: QueueReasonV2 | null; readonly stage_hints?: UnitSummaryV2['stage_hints'] }
+/** A unit as its row reads it; `queue_reason`, `stage_hints` and `merge_state` are absent from a backend that predates them. */
+export type RowUnit = Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine'> & { readonly queue_reason?: QueueReasonV2 | null; readonly stage_hints?: UnitSummaryV2['stage_hints']; readonly merge_state?: UnitSummaryV2['merge_state'] }
 /** The served units of one workstream by key: their titles name a reason's `on` keys. */
 export type Named = ReadonlyMap<string, Pick<UnitSummaryV2, 'title'>>
 
@@ -40,10 +34,10 @@ export function ReasonLine({ ctx, reason, units }: { ctx: PluginContext; reason:
 }
 
 /** The name of a row's button: the whole row as read, or just its title beside a link (undefined: its own text). */
-function rowName(unit: RowUnit, reason: QueueReasonV2 | null, labels: readonly string[], units: Named): string | undefined {
+function rowName(unit: RowUnit, reason: QueueReasonV2 | null, taxonomy: TaxonomyResponse | undefined, units: Named): string | undefined {
   if (reason !== null && parentLink(reason) !== null) return undefined
   const why = reason === null ? [] : [reason.sentence, reasonTitles(reason, units).join(' \u00b7 ')]
-  return [spineName(unit.spine, labels, stageHints(unit)), unit.title, ...why, stateWords(unit.state)].filter(Boolean).join(' ')
+  return [spineName(unitSpine(unit, taxonomy)), unit.title, ...why, stateWords(unit.state)].filter(Boolean).join(' ')
 }
 
 /**
@@ -51,15 +45,15 @@ function rowName(unit: RowUnit, reason: QueueReasonV2 | null, labels: readonly s
  * served queue reason is a second line under the title. The title is the row's button, stretched over the row under any
  * link in the reason. Every row has this one structure, so a refresh that changes its reason keeps the focused button.
  */
-export function UnitRow({ ctx, unit, labels, onOpen, current = false, units = NONE }: { ctx: PluginContext; unit: RowUnit; labels: readonly string[]; onOpen: () => void; current?: boolean; units?: Named }) {
+export function UnitRow({ ctx, unit, taxonomy, onOpen, current = false, units = NONE }: { ctx: PluginContext; unit: RowUnit; taxonomy: TaxonomyResponse | undefined; onOpen: () => void; current?: boolean; units?: Named }) {
   const reason = unit.queue_reason ?? null
   const linked = reason !== null && parentLink(reason) !== null
   const pressed = current ? 'true' : undefined
   return <li className="fc2-unit" data-unit={unit.key} data-state={unit.state}>
     <div className={linked ? 'fc2-unit-row fc2-unit-row--link' : 'fc2-unit-row'} data-current={pressed}>
-      <Spine key="s" states={unit.spine} hints={stageHints(unit)} labels={labels} />
+      <Spine key="s" {...unitSpine(unit, taxonomy)} />
       <span key="t" className="fc2-unit-text">
-        <button key="t" type="button" className="fc2-unit-title fc2-unit-open" data-action="open-unit" aria-label={rowName(unit, reason, labels, units)}
+        <button key="t" type="button" className="fc2-unit-title fc2-unit-open" data-action="open-unit" aria-label={rowName(unit, reason, taxonomy, units)}
           aria-current={pressed} onClick={onOpen}>{unit.title}</button>
         {reason === null ? null : <ReasonLine key="r" ctx={ctx} reason={reason} units={units} />}
       </span>
@@ -75,7 +69,7 @@ interface UnitListProps {
   units: readonly ListedUnit[]
   /** The same collection's one key index (`byUnitKey(units)`), naming the units in reasons. */
   byKey: Named
-  labels: readonly string[]
+  taxonomy: TaxonomyResponse | undefined
   /** The `Done · N` region's DOM id (unique per surface and workstream). */
   doneId: string
   current: (key: string) => boolean
@@ -88,11 +82,11 @@ interface UnitListProps {
  * `closed` ones (collapsed while mixed, expanded when all are done; none, no control). A new mix remounts it at its
  * default; a refresh keeps the choice.
  */
-export function UnitList({ ctx, units, byKey, labels, doneId, current, onOpen }: UnitListProps) {
+export function UnitList({ ctx, units, byKey, taxonomy, doneId, current, onOpen }: UnitListProps) {
   const { rest, done } = splitDone(units)
   const mix = doneMix(units)
   const rows = (list: readonly ListedUnit[], key: string) => <ul key={key} className="fc2-units">
-    {list.map(u => <UnitRow key={u.key} ctx={ctx} unit={u} labels={labels} units={byKey} current={current(u.key)} onOpen={() => onOpen(u.key)} />)}
+    {list.map(u => <UnitRow key={u.key} ctx={ctx} unit={u} taxonomy={taxonomy} units={byKey} current={current(u.key)} onOpen={() => onOpen(u.key)} />)}
   </ul>
   return <>
     {rest.length > 0 ? rows(rest, 'rest') : null}
