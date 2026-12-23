@@ -9,7 +9,7 @@ from typing import Any, Callable, Optional
 from ..config.config import (
     DESIGN_APPROVAL_POLICIES, DESIGN_PROVIDERS, MERGE_POLICIES, PUBLISH_POLICIES, RIGOR_LEVELS,
     resolve_default_max_retries, strict_gate_verify_on_ci, strict_generated_rebuild_command, strict_merge_method,
-    strict_overlap_rebase_policy,
+    strict_overlap_rebase_policy, strict_publish_policy,
 )
 from ..foundation.validators import (
     has_local_owner, validate_default_branch, validate_opt_in, validate_repo_path, validate_retry_limit,
@@ -211,10 +211,10 @@ def validate_integration_policy(field: str, value: Any) -> Optional[str]:
     """``ask`` / ``auto`` (trimmed, any case); only ``None`` clears the override back to ``ask``."""
     if value is None:
         return None
-    norm = value.strip().lower() if isinstance(value, str) else ""
-    if norm not in PUBLISH_POLICIES:
-        raise ValueError(f"{field} must be one of {', '.join(PUBLISH_POLICIES)}, or null to use ask")
-    return norm
+    try:
+        return strict_publish_policy(value, source=field)
+    except ValueError:  # its message echoes the value
+        raise ValueError(f"{field} must be one of {', '.join(PUBLISH_POLICIES)}, or null to use ask") from None
 
 
 def _clear_integration_pair(validated: dict[str, Any]) -> None:

@@ -136,6 +136,7 @@ hermes factonio update acme/app --clear-integration   # also --clear-integration
 - The two names are set and cleared together. An omitted field keeps its value, `null` for either name clears both, and `null` for a policy resets only that policy.
 - Every fetch and push URL of the remote, after Git URL rewrites, must reach that one fork on the registered forge host and port.
 - `origin` must still fetch from and push to only the upstream.
+- A Git remote group (`remotes.<name>`) named like the fork remote or `origin` is refused, because Git would use the group instead of the remote.
 - SSH host aliases are not resolved, so they are refused. The check is offline and does not ask the forge whether the fork exists.
 - `local` Repositories cannot have these settings.
 - A change is saved only with its `update_repo` row in `trail.db`: if that row cannot be written, the change is rolled back (CLI exit `1`, HTTP `503`).

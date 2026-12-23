@@ -45,12 +45,22 @@ def integration_view(entry: Mapping[str, Any]) -> dict[str, Optional[str]]:
     return view
 
 
-def _fork_names(entry: Mapping[str, Any]) -> tuple[str, str]:
+def _declared_fork(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+    """``(remote, repo, forge)`` when the entry's settings alone can name a fork, before any checkout is read."""
     remote = validate_integration_remote(entry.get("integration_remote"))
     repo = validate_integration_repo(entry.get("integration_repo"))
     if remote is None or repo is None:
         raise ValueError("integration_remote and integration_repo must be configured together")
-    return remote, repo
+    forge = resolve_repo_forge_id(entry)
+    if forge == "local":
+        raise ValueError("a local-only repository has no forge, so it cannot have an integration fork")
+    if repo.lower() == _upstream(entry):
+        raise ValueError("integration_repo must be a fork, not the registered upstream repository")
+    return remote, repo, forge
+
+
+def _upstream(entry: Mapping[str, Any]) -> str:
+    return str(entry.get("repo") or "").strip().lower()
 
 
 def _registered_checkout(entry: Mapping[str, Any]) -> Path:
@@ -69,15 +79,9 @@ def resolve_integration_fork(entry: Mapping[str, Any]) -> RepoIdentity:
     remote's fetch and push URLs all reach that one other repository on the same forge host. Messages never carry a
     remote URL. Offline: it does not ask the forge whether the fork exists or was renamed.
     """
-    remote, repo = _fork_names(entry)
-    forge = resolve_repo_forge_id(entry)
-    if forge == "local":
-        raise ValueError("a local-only repository has no forge, so it cannot have an integration fork")
-    upstream, host = str(entry.get("repo") or "").strip().lower(), stored_host(entry)
-    if repo.lower() == upstream:
-        raise ValueError("integration_repo must be a fork, not the registered upstream repository")
-    checkout = _registered_checkout(entry)
-    if remote_repo_path(checkout, "origin", forge=forge, host=host) != upstream:
+    remote, repo, forge = _declared_fork(entry)
+    host, checkout = stored_host(entry), _registered_checkout(entry)
+    if remote_repo_path(checkout, "origin", forge=forge, host=host) != _upstream(entry):
         raise ValueError("the checkout's origin remote must fetch from and push to only the registered upstream "
                          "repository before an integration fork can be used")
     if remote_repo_path(checkout, remote, forge=forge, host=host) != repo.lower() or is_mirror_remote(checkout, remote):
@@ -86,12 +90,19 @@ def resolve_integration_fork(entry: Mapping[str, Any]) -> RepoIdentity:
     return FORGE_REGISTRY.get(forge).parse_spec(repo, host=host)
 
 
-def check_integration_update(entry: Mapping[str, Any], updates: Mapping[str, Any]) -> None:
-    """Refuse fork ``updates`` that do not hold on ``entry``, the registry entry they were just applied to: any value on
-    a local-only repository, or a fork pair `resolve_integration_fork` cannot prove. Clearing always passes."""
+def check_integration_settings(entry: Mapping[str, Any], updates: Mapping[str, Any]) -> None:
+    """The part of `check_integration_update` that needs no checkout, so `add_repo` can refuse before it clones."""
     if all(updates.get(f) is None for f in INTEGRATION_FIELDS):
         return
     if resolve_repo_forge_id(entry) == "local":
         raise ValueError("a local-only repository has no forge, so it cannot have integration settings")
+    if any(updates.get(f) is not None for f in INTEGRATION_NAME_FIELDS):
+        _declared_fork(entry)
+
+
+def check_integration_update(entry: Mapping[str, Any], updates: Mapping[str, Any]) -> None:
+    """Refuse fork ``updates`` that do not hold on ``entry``, the registry entry they were just applied to: any value on
+    a local-only repository, or a fork pair `resolve_integration_fork` cannot prove. Clearing always passes."""
+    check_integration_settings(entry, updates)
     if any(updates.get(f) is not None for f in INTEGRATION_NAME_FIELDS):
         resolve_integration_fork(entry)

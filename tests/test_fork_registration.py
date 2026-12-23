@@ -182,6 +182,39 @@ class TestForkRegistrationFlow(unittest.TestCase):
             fx.update(**PAIR)
             self.assertEqual(fx.saved(), PAIR)
 
+    def test_an_accepted_remote_pushes_only_to_the_fork(self) -> None:
+        for name in ("fork", "my_fork", "my.fork"):
+            with self.subTest(name), _fork() as fx:
+                if name != "fork":
+                    fx.git("remote", "rename", "fork", name)
+                fx.git("config", "remotes.everything", "origin")  # a group with another name redirects neither remote
+                fx.update(**{**PAIR, "integration_remote": name})
+                self.assertEqual(fx.resolve().path, "me/app")
+                upstream, fork = fx.home / "upstream.git", fx.home / "fork.git"
+                for bare in (upstream, fork):
+                    _git(fx.home, "init", "-q", "--bare", str(bare))
+                fx.git("-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-q", "--allow-empty", "-m", "x")
+                fx.git("-c", f"url.{upstream}.insteadOf=https://github.com/acme/app.git",
+                       "-c", f"url.{fork}.insteadOf=git@github.com:me/app.git", "push", "-q", name, "HEAD:refs/heads/x")
+                self.assertFalse((upstream / "refs" / "heads" / "x").exists())
+                self.assertTrue((fork / "refs" / "heads" / "x").exists())
+
+    def test_a_new_repository_is_cloned_and_registered_with_its_fork(self) -> None:
+        from factonio.repos import add_repo
+
+        def clone(args: list[str], **_: Any) -> Any:
+            checkout = Path(args[-1])
+            checkout.mkdir()
+            _git(checkout, "init", "-q")
+            _git(checkout, "remote", "add", "origin", "https://github.com/acme/z.git")
+            _git(checkout, "remote", "add", "fork", "https://github.com/me/z.git")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with _fork() as fx, mock.patch("factonio.repos._run_gh", side_effect=clone) as gh:
+            entry = add_repo("acme/z", local_path=str(fx.home / "dev" / "z"), inspect_remote=False,
+                             **{**PAIR, "integration_repo": "me/z"})["repo"]
+            self.assertEqual((entry["integration_repo"], gh.call_count), ("me/z", 1))
+
 
 class TestForkRegistrationGuard(unittest.TestCase):
     def _unchanged(self, fx: _Fork, call: Any, *args: Any, **kwargs: Any) -> str:
@@ -242,6 +275,10 @@ class TestForkRegistrationGuard(unittest.TestCase):
             "push rewritten": (("config", "url.https://github.com/acme/.pushInsteadOf", "git@github.com:me/"),),
             "mirror": (("config", "remote.fork.mirror", "true"),),
             "remote helper": (("config", "remote.fork.vcs", "elsewhere"),),
+            "remote group to upstream": (("config", "remotes.fork", "origin"),),
+            "remote group with no value": (("config", "remotes.fork", ""),),
+            "origin group to fork": (("config", "remotes.origin", "fork"),),
+            "origin remote helper": (("config", "remote.origin.vcs", "elsewhere"),),
             "origin moved": (("remote", "set-url", "origin", "https://github.com/me/app"),),
             "origin pushes elsewhere": (("remote", "set-url", "--push", "origin", "https://github.com/me/app"),),
             "no origin": (("remote", "remove", "origin"),),
@@ -260,6 +297,40 @@ class TestForkRegistrationGuard(unittest.TestCase):
                 with mock.patch("factonio.repos.registry._ensure_hermes_project") as project:
                     self._unchanged(fx, fx.readd, **PAIR)
                 project.assert_not_called()
+
+    def test_dashboard_refuses_a_remote_group_named_like_either_remote(self) -> None:
+        for name, group in (("fork", "origin"), ("origin", "fork")):
+            with self.subTest(name), _fork() as fx:
+                client, auth = _client()
+                fx.git("config", f"remotes.{name}", group)
+                before = fx.store.read_bytes()
+                res = client.patch(URL, headers=auth, json={"confirmed": True, **PAIR})
+                self.assertEqual(res.status_code, 422, res.text)
+                self.assertEqual((fx.store.read_bytes(), fx.rows()), (before, []))
+
+    def test_an_unreadable_group_setting_is_not_taken_as_unset(self) -> None:
+        from factonio.repos import repo_origin
+
+        real = repo_origin.run_git_ro
+
+        def failing(args: list[str], **kwargs: Any) -> Any:
+            proc = real(args, **kwargs)
+            return subprocess.CompletedProcess(args, 128, b"", b"") if args[-1] == "remotes.fork" else proc
+
+        with _fork() as fx, mock.patch.object(repo_origin, "run_git_ro", side_effect=failing):
+            self._unchanged(fx, fx.update, **PAIR)
+
+    def test_an_invalid_pair_is_refused_before_the_repository_is_cloned(self) -> None:
+        from factonio.repos import add_repo
+
+        with _fork() as fx, mock.patch("factonio.repos._run_gh") as gh:
+            missing = fx.home / "dev" / "z"
+            for fields, message in (({"integration_remote": "fork"}, "together"), ({"integration_repo": "me/z"}, "together"),
+                                    ({**PAIR, "integration_repo": "ACME/Z"}, "upstream")):
+                with self.subTest(fields=fields):
+                    self.assertIn(message, self._unchanged(fx, add_repo, "acme/z", local_path=str(missing), **fields))
+            gh.assert_not_called()
+            self.assertFalse(missing.exists())
 
     def test_upstream_alias_is_refused_whatever_the_case(self) -> None:
         with _fork(fork="https://github.com/ACME/App") as fx:

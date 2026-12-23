@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -106,14 +107,25 @@ def forge_remote_path(url: str, *, forge: str, host: Optional[str]) -> Optional[
     return path.lower()
 
 
-def _git_lines(checkout: Path, *args: str) -> Optional[list[str]]:
-    """The output lines of one read-only git query on exactly ``checkout`` (never an enclosing repository), or ``None``
-    when git fails."""
+def _git_query(checkout: Path, *args: str) -> subprocess.CompletedProcess:
+    """One read-only git query on exactly ``checkout`` (never an enclosing repository)."""
     env = {**clean_git_env(), "GIT_CEILING_DIRECTORIES": str(checkout.parent)}
-    proc = run_git_ro(list(args), cwd=checkout, text=False, env=env, capture_errors=True)
+    return run_git_ro(list(args), cwd=checkout, text=False, env=env, capture_errors=True)
+
+
+def _git_lines(checkout: Path, *args: str) -> Optional[list[str]]:
+    """The output lines of one `_git_query`, or ``None`` when git fails."""
+    proc = _git_query(checkout, *args)
     if proc.returncode != 0:
         return None
     return os.fsdecode(proc.stdout).removesuffix("\n").split("\n")
+
+
+def _config_absent(checkout: Path, key: str) -> bool:
+    """Whether git positively reports ``key`` unset (exit 1, no output); a value, even an empty one, or any other git
+    failure is ``False``. A name git cannot store as a key also exits 1, so nothing can be configured under it."""
+    proc = _git_query(checkout, "config", "--get-all", key)
+    return proc.returncode == 1 and not proc.stdout
 
 
 def remote_repo_path(checkout: Path, remote: str, *, forge: str, host: Optional[str]) -> Optional[str]:
@@ -121,8 +133,9 @@ def remote_repo_path(checkout: Path, remote: str, *, forge: str, host: Optional[
     ``insteadOf`` / ``pushInsteadOf``), lowercased; ``None`` when it is missing, ambiguous or elsewhere."""
     if remote not in (_git_lines(checkout, "remote") or []):
         return None
-    # A `vcs` remote goes through its own helper, whatever its URL says.
-    if _git_lines(checkout, "config", "--get-all", f"remote.{remote}.vcs") is not None:
+    # Whatever the remote's URLs say, git fetches and pushes a name through its `remotes.<name>` group first, and a
+    # `vcs` remote through its own helper.
+    if not all(_config_absent(checkout, key) for key in (f"remotes.{remote}", f"remote.{remote}.vcs")):
         return None
     paths: set[Optional[str]] = set()
     for direction in ([], ["--push"]):

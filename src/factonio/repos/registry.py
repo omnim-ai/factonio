@@ -38,7 +38,7 @@ from ..foundation.validators import (
 )
 from ..foundation.vocabulary import FORGE_IDS
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo
-from .integration_fork import check_integration_update
+from .integration_fork import check_integration_settings, check_integration_update
 from .repo_origin import (
     forge_name as _forge_name, git_origin_url as _git_origin_url, parse_github_origin,
     refuse_malformed_network_origin as _refuse_malformed_network_origin, same_repo as _same_repo,
@@ -502,14 +502,15 @@ def add_repo(
         flag_audit=flag_audit,
     )))
     design_updates.update(fork)
+    preview = {**existing, **fork, "repo": full_repo}
+    _apply_forge_identity(preview, host=host, local_only=local_only, forge=forge)
+    check_integration_settings(preview, fork)
 
     checkout, cloned, remote_info = _prepare_checkout(
         full_repo, slug, local_path, settings, current_repos,
         host=host, local_only=local_only, clone=clone, inspect_remote=inspect_remote, forge=forge,
     )
-    preview = {**existing, **fork, "repo": full_repo, "path": str(checkout)}
-    _apply_forge_identity(preview, host=host, local_only=local_only, forge=forge)
-    check_integration_update(preview, fork)  # before the Hermes Project; the live entry is checked again below
+    check_integration_update({**preview, "path": str(checkout)}, fork)  # before the Hermes Project; the live entry is checked again below
     project_slug = _ensure_hermes_project(slug, full_repo, checkout) if checkout.exists() else None
 
     # Re-read the live store under the transaction lock so concurrent writers that
