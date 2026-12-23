@@ -229,7 +229,8 @@ class TestQuickDirectedCore(unittest.TestCase):
             cases = {  # no rejection of the newest Build in any of them
                 "one Retry left": ([build(), one], {}, "owner why", ("verify", False)),
                 "spent by a Retry": ([build(), one, two], {}, "owner why", (None, True)),
-                "spent by re-runs": ([build(), one], {"b1": [crashed] * 2}, "owner why", (None, True)),
+                # Re-runs of one Build Card never spend a Retry (Build Cards are counted, not runs).
+                "re-runs leave the Retry": ([build(), one], {"b1": [crashed] * 2}, "owner why", ("verify", False)),
                 "blank reason, one Retry left": ([build(), one], {}, " \n", ("none", False)),
                 "blank reason, spent": ([build(), one, two], {}, " \n", ("none", False)),
             }
