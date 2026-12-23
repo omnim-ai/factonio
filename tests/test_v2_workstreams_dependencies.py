@@ -629,10 +629,11 @@ class TestStackParent(unittest.TestCase):
         spec = target[0] if target is GITHUB else target[1].partition("/-/")[0]
         add_repo(spec, local_path=str(home / "dev" / "api"), clone=False, inspect_remote=False, forge=target[2])
 
-    def _observe(self, number: int, target: Any = GITHUB, at: Any = None, state: str = "OPEN", ok: bool = True) -> None:
+    def _observe(self, number: int, target: Any = GITHUB, at: Any = None, state: str = "OPEN", ok: bool = True,
+                 head: Optional[str] = HEAD) -> None:
         from factonio.trail.gate_snapshots import capture_gate_snapshot
 
-        gate = {"ok": ok, "repo": target[0], "state": state, "head_sha": HEAD, "head_rollup_state": "SUCCESS",
+        gate = {"ok": ok, "repo": target[0], "state": state, "head_sha": head, "head_rollup_state": "SUCCESS",
                 "error": None if ok else "HTTP 502",
                 "check_details": [{"name": "ci", "status": "pass", "optional": False, "duration_s": 1.0}] if ok else []}
         self.assertIsNotNone(capture_gate_snapshot(gate, repo_slug=target[0].replace("/", "-"), forge=target[2],
@@ -713,18 +714,23 @@ class TestStackParent(unittest.TestCase):
 
     def _parent(self, home: Path, target: Any = GITHUB, number: int = 568, runs: Any = (), **row: Any) -> None:
         """``t_par`` (a done Build in the header shape of Factonio's Cards: its own ``- Pull Request:`` line) whose
-        ``runs`` recorded these metadata, oldest first, and ``t_kid`` stacked on ``number``."""
-        import sqlite3
-
+        ``runs`` recorded these metadata (at `HEAD`, the observed head), oldest first, and ``t_kid`` stacked on ``number``."""
         self._register(home, target)
         par = _stacked("t_par", "par", None, 0, target[0])
         par["body"] = par["body"].replace("- Unit:", f"- Pull Request: `{target[0]}#{number}`\n- Unit:", 1)
         self._seed(home, [{**par, "meta": None, **row}, _stacked("t_kid", "kid", number, 1, target[0], pr_number=700)])
+        self._record(home, runs)
+        self._observe(number, target)
+
+    def _record(self, home: Path, runs: Any) -> None:
+        import sqlite3
+
         with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
             for meta in runs:
                 conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
-                             "VALUES ('t_par', 'factonio', 'completed', 1, 2, 'completed', ?)", (json.dumps(meta),))
-        self._observe(number, target)
+                             "VALUES ('t_par', 'factonio', 'completed', 1, 2, 'completed', ?)",
+                             (json.dumps({"head_sha": HEAD, **meta}),))
+            conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_par', 'completed', 2)")
 
     def _reads(self, client: Any) -> list[dict[str, Any]]:
         return [self._reason(client), self._reason(client)]  # cold, then warm; each a list and a detail read
@@ -790,6 +796,53 @@ class TestStackParent(unittest.TestCase):
                                       extra[0]: {**own, "slug": extra[0], "repo": extra[1]}})
                     self.assertEqual(len(list_repos()), 2)
                 self.assertEqual(self._reads(_client()[1]), [self._linked(568) if linked else self.ORDINARY] * 2)
+
+    def _everywhere(self, client: Any) -> list[dict[str, Any]]:
+        """``t_kid``'s reason in the global list, the detail, a filtered page and a Session page."""
+        out = [self._reason(client)]
+        for params in ({"scope": "global", "repo": "acme-api", "limit": 1}, {"scope": "session", "session_id": "sess_repro"}):
+            body = client.get(f"{API}/v2/workstreams", params=params).json()
+            out += [u["queue_reason"] for w in body["workstreams"] for u in w["units"] if u["title"] == "t_kid"]
+        self.assertEqual(len(out), 3)
+        return out
+
+    def test_only_an_observation_of_the_served_parent_head_links_it(self):
+        """Each mismatch is well inside the refresh deadline a snapshot of another head still has."""
+        record, other = {"repo": "acme/api", "pr_number": 568}, "d" * 40
+        for name, served, observed in (("the Build moved on", other, HEAD), ("another head was observed", HEAD, other),
+                                       ("no head was observed", HEAD, None), ("the same head", HEAD, HEAD)):
+            for warm in (False, True):
+                with self.subTest(name, warm=warm), _home() as home:
+                    self.now = self.after(1)
+                    self._parent(home, runs=[record])
+                    client = _client()[1]
+                    if warm:
+                        self.assertEqual(self._everywhere(client), [self._linked(568)] * 3)
+                    if served != HEAD:
+                        self._record(home, [{**record, "head_sha": served}])
+                    if observed != HEAD:
+                        self._observe(568, at=self.after(1), head=observed)
+                    expected = self._linked(568) if served == observed else self.ORDINARY
+                    self.assertEqual(self._everywhere(client) + self._everywhere(client), [expected] * 6)
+                    memo.clear()  # a restarted process restores the persisted view
+                    self.assertEqual(self._everywhere(client), [expected] * 3)
+                    self._observe(568, at=self.after(2), head=served)
+                    self.now = self.after(3)
+                    self.assertEqual(self._everywhere(client) + self._everywhere(client), [self._linked(568)] * 6)
+
+    def test_a_parent_without_a_recorded_head_is_never_linked(self):
+        for head in (HEAD, None):
+            with self.subTest(observed=head), _home() as home:
+                self._parent(home, runs=[{"repo": "acme/api", "pr_number": 568, "head_sha": None}])
+                self._observe(568, at=self.after(1), head=head)
+                self.assertEqual(self._everywhere(_client()[1]), [self.ORDINARY] * 3)
+
+    def test_a_retried_parent_is_linked_at_its_newest_builds_head(self):
+        with _home() as home:
+            self._pair(home)
+            self._seed(home, [_stacked("t_retry", "par", None, 5, pr_number=568, head_sha="d" * 40)], links=[("t_par", "t_retry")])
+            self._observe(568, head="d" * 40)
+            self.assertEqual(self._everywhere(_client()[1]), [self._linked(568)] * 3)
 
     def test_expiry_failure_and_replacement_show_on_the_next_warm_read(self):
         with _home() as home:

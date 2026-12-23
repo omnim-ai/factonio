@@ -3,8 +3,8 @@
 `evidence` folds one Workstream's stored facts (the Build's trusted ``- Stack parent Change:`` stamp, the registered
 Repository, the served Merge Gate target and its stored observation) into clock-free candidates by Build id, which
 `dependencies.stack_waits` matches to Units and the view memoizes. `at` decides each read which candidates still hold:
-the observation is current by the refresher's own deadline (`trail.gate_snapshots.is_gate_snapshot_due`) and no landing
-of that Change is recorded, in any Workstream. Anything unclear leaves the ordinary reason. Display only: never a gate
+the observation is of the very head the Workstream serves, current by the refresher's own deadline
+(`trail.gate_snapshots.is_gate_snapshot_due`), and no landing of that Change is recorded, in any Workstream. Anything unclear leaves the ordinary reason. Display only: never a gate
 verdict, a refresh target or a forge read.
 """
 
@@ -184,12 +184,19 @@ def _landed(parents: Mapping[tuple[str, int], str]) -> Optional[set[tuple[Option
     return None
 
 
+def _current(candidate: Candidate, now: datetime) -> bool:
+    """Whether the stored observation is of the served parent head and not yet due. The deadline alone only shortens for
+    another head (`gate_snapshot_ttl_s`), so it would accept one for a while."""
+    head, gate = candidate["head_sha"], candidate["gate"]
+    return head is not None and gate["head_sha"] == head and not is_gate_snapshot_due(gate, now, head_sha=head)
+
+
 def at(views: Iterable[Any], now_ms: int) -> Waits:
     """The waits that hold at ``now_ms`` (UTC epoch ms) in each memoized ``(detail, attention facts)`` view, landings
     read from the Decision Trail once for all of them (never, without a current candidate)."""
     now = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
     current = [(view[0]["workstream"], key, c) for view in views for key, c in (view[1].get("stack_waits") or {}).items()
-               if not is_gate_snapshot_due(c["gate"], now, head_sha=c["head_sha"])]
+               if _current(c, now)]
     landed = _landed({(c["repo"], c["number"]): c["slug"] for _, _, c in current}) if current else None
     out: Waits = {}
     for workstream, key, c in current if landed is not None else ():
