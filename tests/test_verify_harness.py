@@ -1814,7 +1814,8 @@ class TestBlackboxHarnessHookSanitization(unittest.TestCase):
     @staticmethod
     def _lanes(res: dict[str, Any]) -> list[tuple[str, str]]:
         lanes = (res.get("panel") or {}).get("lanes") or [res]
-        return [(lane["verify_code_task_id"], lane["verify_behavior_task_id"]) for lane in lanes]
+        return [(lane["verify_code_task_id"], res["verify_behavior_task_id"]) for lane in lanes
+                if lane["verify_code_task_id"]]
 
     def test_malformed_hooks_drop_and_valid_siblings_keep_exact_format_in_all_modes(self):
         from factonio.orchestrator import _format_harness_section

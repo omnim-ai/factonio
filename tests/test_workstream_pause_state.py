@@ -715,8 +715,7 @@ class TestResumeIncomplete(unittest.TestCase):
                     res = orchestrator.spawn_verification_pair(
                         ctx["entry"]["slug"], WS, branch="feat", head_sha=ctx["head"], base_branch="main",
                         rigor="high", panel_models=PANEL, impl_card_id=ctx["build"], resume_of=ctx["decision"])
-                return [lane[k] for lane in res["panel"]["lanes"] for k in ("verify_code_task_id",
-                                                                             "verify_behavior_task_id")]
+                return list(res["spawned_cards"])
 
             first = spawn()
             with _board() as conn:
@@ -726,7 +725,7 @@ class TestResumeIncomplete(unittest.TestCase):
             with _board() as conn:
                 keys = [r[0] for r in conn.execute("SELECT idempotency_key FROM tasks WHERE id IN (%s)" % ",".join(
                     "?" * len(first + second)), first + second)]
-            self.assertEqual((len(set(first + second)), len(set(keys))), (8, 8))
+            self.assertEqual((len(set(first + second)), len(set(keys))), (6, 6))
             self.assertTrue(all(k.startswith(f"factonio-resume:{ctx['decision']}:") for k in keys), keys)
             self.assertFalse(any(m.split("/")[-1] in k for k in keys for m in PANEL), keys)
             self.assertEqual({c["status"] for c in _verify_cards()}, {"todo"})
@@ -752,10 +751,11 @@ class TestResumeIncomplete(unittest.TestCase):
             with _board() as conn:
                 models = Counter(r[0] for r in conn.execute(
                     "SELECT model_override FROM tasks WHERE title LIKE '[verify:%' AND status != 'archived'"))
-            self.assertEqual((len(cards), sorted(models.values()), len(models)), (6, [2, 2, 2], 3), models)
+            # One Code Check per member and the round's one Behavior Check on the profile's own model.
+            self.assertEqual(models, {None: 1, **{m.split("/")[1]: 1 for m in panel}})
             self.assertEqual(sorted(c["card_id"] for c in res["started"]), sorted(c["id"] for c in cards))
             again = R.resume_workstream(WS)
-            self.assertEqual((again["already_resumed"], again["started"], len(_verify_cards())), (True, [], 6))
+            self.assertEqual((again["already_resumed"], again["started"], len(_verify_cards())), (True, [], 4))
         run = {"resume_of": "d_x", "resume_nonce": "n1", "unit": "u", "target_info": {"head_sha": "a" * 40}}
         self.assertEqual(V._resume_key(run, "panel:1:code"), V._resume_key(dict(run), "panel:1:code"))
         self.assertNotEqual(V._resume_key(run, "panel:0:code"), V._resume_key(run, "panel:1:code"))

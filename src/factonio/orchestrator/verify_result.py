@@ -50,9 +50,15 @@ def _panel_result(evidence: Mapping[str, Any], panel: Optional[Mapping[str, Any]
     """The result's ``panel`` (``None`` at standard Rigor); only ``advisories`` come from this call's ``panel``."""
     if panel is None:
         return None
-    lanes = [{"vendor": lane["vendor"], "provider": lane["code_model"]["provider"], "model": lane["code_model"]["model"],
-              "label": lane["label"], **{k: lane[k] for k in (*LANE_ID_KEYS, *LANE_MODEL_KEYS)},
-              "model_resolved": lane["code_model"]} for lane in evidence["panel_lanes"]]
+    lanes = []
+    for lane in evidence["panel_lanes"]:
+        resolved = lane["code_model"] if lane.get("code_model") is not None else lane["behavior_model"]
+        lanes.append({
+            "vendor": lane["vendor"], "provider": resolved.get("provider") or None,
+            "model": resolved.get("model") or None, "label": lane["label"],
+            **{k: lane[k] for k in (*LANE_ID_KEYS, *LANE_MODEL_KEYS)},
+            "model_resolved": resolved,
+        })
     return {"panel_id": evidence["panel_id"], "vendors": list(evidence["vendors"]), "source": evidence["panel_source"],
             "advisories": list(panel.get("advisories") or []), "lanes": lanes}
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
@@ -36,6 +37,7 @@ from .common import (
 )
 from .verify_cards import (
     PANEL_LANE_NOTE,
+    behavior_entry,
     blackbox_card_body,
     diff_card_body,
     diff_forge_kwargs,
@@ -65,7 +67,7 @@ from .verify_identity import (
     review_target,
 )
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
-from .verify_result import LANE_ID_KEYS, LANE_MODEL_KEYS, round_result
+from .verify_result import LANE_ID_KEYS, round_result
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan
 
 
@@ -95,7 +97,7 @@ def mechanical_only_receipt(
 
 def _resume_key(ctx: Mapping[str, Any], lane: str) -> Optional[str]:
     """For the owner's resume (``resume_of``), the Card's idempotency key: the pause, this run's nonce, the Unit, the
-    head and the ``lane`` (its check, and its panel member's index or its reviewer), never a title, model, provider
+    head and the ``lane`` (its check, and its Code Check's panel member index or its reviewer), never a title, model, provider
     or effort. The nonce makes it unique to the run, so Hermes never returns a Card created before it (it replays
     any unarchived Card for a known key)."""
     if ctx.get("resume_of") is None:
@@ -298,8 +300,8 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
         return round_result(ctx, conn, created, mode=mode, panel=None, reused=False)
 
 
-def panel_lane_model(panel: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
-    """A lane runs at its own member's effort only (``None`` = worker profile), never the ``verify`` Phase effort."""
+def panel_lane_model(panel: Mapping[str, Any], entry: Mapping[str, Any]) -> dict[str, Any]:
+    """A Code Check runs at its own member's effort only (``None`` = worker profile), never the ``verify`` Phase effort."""
     effort = entry.get("reasoning_effort")
     return {
         "model_override": entry["model"],
@@ -340,55 +342,77 @@ def behavior_lane_body(ctx: dict[str, Any], suffix: str, *, panel_line: str = ""
         panel_note + suffix)
 
 
-def panel_lane_bodies(ctx: dict[str, Any], panel_id: str, entry: dict[str, Any],
-                      suffixes: tuple[str, str]) -> tuple[str, str]:
-    panel_line = panel_card_line(panel_id, entry)
-    return (code_lane_body(ctx, suffixes[0], panel_line=panel_line, panel_note=PANEL_LANE_NOTE),
-            behavior_lane_body(ctx, suffixes[1], panel_line=panel_line, panel_note=PANEL_LANE_NOTE))
+@dataclass(frozen=True)
+class PanelLane:
+    """One planned built-in Card of a high-rigor round. ``key`` tells two members of one vendor apart."""
+
+    role: str  # "code" or "behavior"
+    key: str
+    entry: Mapping[str, Any]
+    model: dict[str, Any]
+    body: str
 
 
-def spawn_panel_lane(ctx: dict[str, Any], conn: Any, entry: dict[str, Any], member: int, model: dict[str, Any],
-                     bodies: tuple[str, str]) -> dict[str, Any]:
-    """The Code Check and Behavior Check of panel member ``member`` (its index: two members may share a vendor) as the
-    round's ``panel_lanes`` evidence."""
-    vendor = entry.get("vendor") or "unknown"
-    diff_body, bb_body = bodies
-    diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']} [panel:{vendor}]", body=diff_body,
-                                 skill="factonio:verify-code", model=model, lane=f"panel:{member}:code")
-    bb_id = create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']} [panel:{vendor}]", body=bb_body,
-                               skill="factonio:verify-behavior", model=model, lane=f"panel:{member}:behavior")
-    return {"vendor": entry.get("vendor"), "label": entry["label"], **verify_task_ids(diff_id, bb_id),
-            **verify_models(model["resolved"], model["resolved"])}
+def plan_panel_lanes(ctx: dict[str, Any], panel: dict[str, Any], panel_id: str, code_suffix: str, bb_suffix: str) -> list[PanelLane]:
+    """One Code Check per panel member in configuration order, then the round's one Behavior Check on the Repository's
+    Verify model (never a member's, nor a ``verify_behavior`` override)."""
+    def stamp(entry: Mapping[str, Any]) -> dict[str, str]:
+        return {"panel_line": panel_card_line(panel_id, entry), "panel_note": PANEL_LANE_NOTE}
+
+    lanes = [PanelLane("code", f"panel:{member}:code", entry, panel_lane_model(panel, entry),
+                       code_lane_body(ctx, code_suffix, **stamp(entry)))
+             for member, entry in enumerate(panel["entries"])]
+    model = phase_model_kwargs("verify", ctx["slug"])
+    entry = behavior_entry(model["resolved"])
+    return [*lanes, PanelLane("behavior", "panel:behavior", entry, model,
+                              behavior_lane_body(ctx, bb_suffix, **stamp(entry)))]
+
+
+def spawn_panel_lane(ctx: dict[str, Any], conn: Any, lane: PanelLane) -> dict[str, Any]:
+    """The Card of ``lane`` and its ``panel_lanes`` evidence row: both roles' id and model keys, the other role's ``None``."""
+    entry, resolved, code = lane.entry, lane.model["resolved"], lane.role == "code"
+    card_id = create_verify_card(
+        ctx, conn, title=f"[verify:{lane.role}] {ctx['pr_ref']} [panel:{entry['vendor'] or 'unknown'}]", body=lane.body,
+        skill="factonio:verify-code" if code else "factonio:verify-behavior", model=lane.model, lane=lane.key)
+    return {
+        "vendor": entry["vendor"],
+        "label": entry["label"],
+        **(verify_task_ids(card_id, None) if code else verify_task_ids(None, card_id)),
+        **(verify_models(resolved, None) if code else verify_models(None, resolved)),
+    }
 
 
 def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optional[dict[str, Any]],
                        specialists: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """One Code Check + Behavior Check pair per panel member under a shared ``panel_id`` (rigor=high)."""
+    """One Code Check per panel member and one Behavior Check under a shared ``panel_id`` (rigor=high)."""
     panel_id = f"vp_{uuid.uuid4().hex[:10]}"
     diff_suffix, bb_suffix = mode_sections(mode, zero=ctx["zero_scope"])
-    suffixes = (ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix)
-    bodies = [panel_lane_bodies(ctx, panel_id, entry, suffixes) for entry in panel["entries"]]
-    require_verify_unit_stamps(ctx, [body for pair in bodies for body in pair])
-    require_reasoning_effort_support([entry.get("reasoning_effort") for entry in panel["entries"]])
-    models = [panel_lane_model(panel, entry) for entry in panel["entries"]]
-    policy = review_policy(ctx, [verify_models(m["resolved"], m["resolved"]) for m in models], specialists)
+    plan = plan_panel_lanes(ctx, panel, panel_id, ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix)
+    require_verify_unit_stamps(ctx, [lane.body for lane in plan])
+    require_reasoning_effort_support([lane.model["reasoning_effort"] for lane in plan])
+    lane_models = [verify_models(lane.model["resolved"], None) if lane.role == "code"
+                   else verify_models(None, lane.model["resolved"]) for lane in plan]
+    policy = review_policy(ctx, lane_models, specialists)
     with open_board(ctx["board"]) as conn:
         active = active_round(ctx, conn, policy, specialists)
         if active is not None:
             return round_result(ctx, conn, active, mode=mode, panel=panel, reused=True)
         with staged_round(ctx, conn):
-            lanes = [spawn_panel_lane(ctx, conn, panel["entries"][member], member, models[member], pair)
-                     for member, pair in enumerate(bodies)]
-            first = lanes[0]
+            lanes = [spawn_panel_lane(ctx, conn, lane) for lane in plan]
+            lane_ids = [lane[k] for lane in lanes for k in LANE_ID_KEYS if lane[k]]
+            first, behavior = lanes[0], lanes[-1]
+            behavior_id = behavior["verify_behavior_task_id"]
             created = record_spawn_verify(ctx, why=ctx["target_why"] + f"; high-rigor panel {panel_id} "
                                           f"({', '.join(panel['vendors'])})", evidence={
-                **{k: first[k] for k in (*LANE_ID_KEYS, *LANE_MODEL_KEYS)},
-                **blackbox_fields(first["verify_behavior_task_id"], None),
+                **verify_task_ids(first["verify_code_task_id"], behavior_id),
+                **verify_models(first["code_model"], behavior["behavior_model"]),
+                **blackbox_fields(behavior_id, None),
                 "rigor": "high",
                 "panel_id": panel_id,
                 "vendors": list(panel["vendors"]),
                 "panel_source": panel["source"],
                 "panel_lanes": lanes,
+                "expected_lane_ids": lane_ids,
                 **review_key_evidence(ctx, policy),
                 **specialist_round(ctx, conn, specialists),
             })
@@ -430,8 +454,8 @@ def spawn_verification_pair(
     ``fast_path`` never overrides a real Mechanical Verification receipt (it applies only when the gate recorded none).
 
     ``rigor`` (default: the repo's / global ``default_rigor``) of ``"standard"`` spawns one pair.
-    ``"high"`` resolves a multi-vendor ``verify_panel`` and spawns one Diff + Black-Box pair per
-    panel member, tagged with a shared ``panel_id``; it raises ``ValueError`` (fail closed) when the
+    ``"high"`` resolves a multi-vendor ``verify_panel`` and spawns one Code Check per panel
+    member plus one full Behavior Check on the ``verify`` Phase model, tagged with a shared ``panel_id``; it raises ``ValueError`` (fail closed) when the
     panel has fewer than 2 members or fewer than 2 distinct known vendor families.
 
     The target is either a PR (``pr_number``) or, for ``publish_policy: ask``, an unpublished local
@@ -439,7 +463,7 @@ def spawn_verification_pair(
     branch). Passing both, neither, a local target without a full SHA, an invalid branch ref, or
     ``branch == base`` raises ``ValueError`` before any card is created. Local cards verify the exact
     local commit (Diff: ``git diff <base_sha>...<head_sha>``, `pin_review_base`; Black-Box: a ``--no-hardlinks`` clone
-    detached at ``head_sha``) with the same barriers and panel fan-out as PR cards.
+    detached at ``head_sha``) with the same barriers and panel shape as PR cards.
 
     The receipt-derived evidence (or, without a receipt, ``fast_path``) feeds
     `formal_verification.evaluate_verification_fast_path` (evaluated at the effective rigor): Diff cards get a `## Verification Mode` section, Black-Box cards a

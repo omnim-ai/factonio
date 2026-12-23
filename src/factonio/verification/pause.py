@@ -15,7 +15,9 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 from urllib.parse import urlencode
 
 from ..foundation.validators import is_full_sha
-from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
+from .panel_parts.stamps import (
+    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, panel_roster, parse_json_list, recorded_lane_ids,
+)
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     PAUSE_HOLD_KEY_PREFIX,
@@ -179,12 +181,10 @@ def _first_id(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
 
 def _lane_ids(evidence: Mapping[str, Any]) -> Optional[list[Any]]:
     """The built-in lane Card ids of a ``spawn_verify`` row (canonical or legacy keys), ``None`` when its roster is
-    malformed: a high-rigor round needs at least two Panel lanes, each a mapping."""
-    lanes = evidence.get("panel_lanes")
-    if lanes is not None or evidence.get("rigor") == "high":
-        if not isinstance(lanes, list) or len(lanes) < 2 or not all(isinstance(lane, Mapping) for lane in lanes):
-            return None
-        return [i for lane in lanes for i in (_first_id(lane, CODE_TASK_KEYS), _first_id(lane, BEHAVIOR_TASK_KEYS))]
+    not whole (`panel_roster`)."""
+    if evidence.get("panel_lanes") is not None or evidence.get("rigor") == "high":
+        roster = panel_roster(evidence)
+        return None if roster.problem is not None else list(roster.lane_ids)
     ids = [_first_id(evidence, CODE_TASK_KEYS)]
     if evidence.get("blackbox_mode") not in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY:
         ids.append(_first_id(evidence, BEHAVIOR_TASK_KEYS))
@@ -193,7 +193,7 @@ def _lane_ids(evidence: Mapping[str, Any]) -> Optional[list[Any]]:
 
 def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
     """Every Card a recorded Verification round (``spawn_verify`` evidence) requires: the Code Check, the Behavior
-    Check unless a Mechanical Checks receipt replaced it, both Cards of every Panel lane, and every required reviewer
+    Check unless a Mechanical Checks receipt replaced it, every Card of a Panel's roster, and every required reviewer
     on its specialist roster, read from the canonical or the legacy keys; ``None`` when one is missing, the roster is
     malformed or two lanes name the same Card (a partial round never counts as started)."""
     lanes = _lane_ids(evidence)
@@ -206,10 +206,8 @@ def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
 def round_lane_ids(evidence: Mapping[str, Any]) -> list[str]:
     """Every Card id a ``spawn_verify`` row names, whole or partial (lanes and reviewers): what a superseded round
     leaves on the board."""
-    lanes = evidence.get("panel_lanes")
-    found = [_first_id(lane, keys) for lane in lanes if isinstance(lane, Mapping)
-             for keys in (CODE_TASK_KEYS, BEHAVIOR_TASK_KEYS)] if isinstance(lanes, list) else []
-    found += [_first_id(evidence, CODE_TASK_KEYS), _first_id(evidence, BEHAVIOR_TASK_KEYS)]
+    found: list[Any] = [*recorded_lane_ids(evidence),
+                        _first_id(evidence, CODE_TASK_KEYS), _first_id(evidence, BEHAVIOR_TASK_KEYS)]
     roster = evidence.get("specialists")
     reviewers = roster.get("reviewers") if isinstance(roster, Mapping) else None
     found += [r.get("card_id") for r in reviewers if isinstance(r, Mapping)] if isinstance(reviewers, list) else []
@@ -494,7 +492,8 @@ def build_handoff(handoffs: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
 def round_ids_of(res: Mapping[str, Any]) -> Optional[list[str]]:
     """Every Card the round a successful `spawn_verification_pair` reports requires (`round_card_ids`)."""
     panel = res.get("panel")
-    lanes = {"panel_lanes": panel.get("lanes"), "rigor": "high"} if isinstance(panel, Mapping) else {}
+    lanes = {"panel_lanes": panel.get("lanes"), "expected_lane_ids": res.get("spawned_cards"), "rigor": "high"} \
+        if isinstance(panel, Mapping) else {}
     return round_card_ids({**res, **lanes})
 
 

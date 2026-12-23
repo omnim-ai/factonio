@@ -1052,7 +1052,10 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_guarded_resume.TestDecision"] if p.endswith("/guarded_resume.py") else
                           ["tests.test_retry_limit"] if p.endswith(("/retry_assessment.py", "/retry_wake_notice.py")) else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
-                             *(["tests.test_mutation_hardening", *(["tests.test_findings_ledger", "tests.test_round_charge"]
+                             *(["tests.test_mutation_hardening",
+                                *(["tests.test_mutation_hardening_panel"]
+                                  if p.endswith(("/panel.py", "/panel_parts/stamps.py", "/panel_parts/consensus.py")) else []),
+                                *(["tests.test_findings_ledger", "tests.test_round_charge"]
                                                                        if p.endswith("/panel.py") else [])]
                                if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]

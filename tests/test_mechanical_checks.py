@@ -822,7 +822,7 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             res = _spawn(home, fast_path=_eligible_fast_path(), rigor="high",
                          panel_models=["openai/gpt-5", "anthropic/claude-opus-4-6"])
-            self.assertEqual(_task_count(), 4)
+            self.assertEqual(_task_count(), 3)
             self.assertEqual(res["verification_mode"]["diff_mode"], "full")
             self.assertEqual((res["blackbox_mode"], res["blackbox_card_id"]),
                              ("full", res["verify_behavior_task_id"]))

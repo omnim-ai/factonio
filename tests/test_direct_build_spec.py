@@ -304,8 +304,8 @@ class TestZeroScopeBriefing(unittest.TestCase):
 
     def _bodies(self, res: dict[str, Any]) -> tuple[list[str], list[str]]:
         lanes = (res.get("panel") or {}).get("lanes") or [res]
-        return ([_get_task(lane["verify_code_task_id"]).body for lane in lanes],
-                [_get_task(lane["verify_behavior_task_id"]).body for lane in lanes])
+        return tuple([_get_task(lane[key]).body for lane in lanes if lane[key]]
+                     for key in ("verify_code_task_id", "verify_behavior_task_id"))
 
     def assert_zero(self, res: dict[str, Any]) -> None:
         codes, behaviors = self._bodies(res)
