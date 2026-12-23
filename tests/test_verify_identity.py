@@ -1,0 +1,228 @@
+"""The `review_key` a Verify round records: equal for equivalent requests, different for any other target or policy."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
+from tests._harness_fixtures import _commit_all, _git, _write
+from tests._mechanical_verify import _feature_repo, _register_repo, skipped_mechanical_verify
+from tests.test_verify_panel import SPECIALISTS, TWO_VENDORS, _cli, _complete, _register, _set_repo_field, _tools
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.foundation.ports import RepoIdentity
+from factonio.verification import rounds as r
+
+WS = "t-identity"
+HEAD = "a" * 40
+MODEL = r.ReviewModel("openai", "gpt-5", "high")
+LANE = r.ReviewLane(MODEL, MODEL)
+SPECIALIST = r.ReviewSpecialist("maint", "advisory", "1" * 64, MODEL)
+TARGET = r.ReviewTarget(repository=RepoIdentity("github", None, "acme/svc", "acme-svc"), workstream=WS, unit=None,
+                        parent=None, change=7, branch=None, base_branch="main", base_commit="b" * 40, head_sha=HEAD)
+POLICY = r.ReviewPolicy(rigor="standard", ci_policy="auto", has_ui=None, diff_mode="full", exploratory_checks=True,
+                        lanes=(LANE,), policy_revision=None, specialists=(SPECIALIST,))
+
+
+class TestReviewKeyCore(unittest.TestCase):
+    def test_verify_identity_target_every_field_changes_the_key(self):
+        changes: dict[str, Any] = {
+            "repository": dataclasses.replace(TARGET.repository, host="git.acme.dev"), "workstream": "t-other",
+            "unit": "u1", "parent": "t_build", "change": 8, "branch": "feat", "base_branch": "stack-base",
+            "base_commit": None, "head_sha": "c" * 40}
+        self.assertEqual(set(changes), {f.name for f in dataclasses.fields(r.ReviewTarget)})
+        keys = [r.review_key(dataclasses.replace(TARGET, **{k: v}), POLICY) for k, v in changes.items()]
+        self.assertEqual(len({*keys, r.review_key(TARGET, POLICY)}), len(changes) + 1)
+
+    def test_verify_identity_policy_every_field_changes_the_key(self):
+        other = dataclasses.replace(MODEL, reasoning_effort="low")
+        changes: list[dict[str, Any]] = [
+            {"rigor": "high"}, {"ci_policy": "never"}, {"has_ui": True}, {"has_ui": False}, {"diff_mode": "fast_path"},
+            {"exploratory_checks": False}, {"policy_revision": "2" * 64}, {"specialists": ()},
+            {"lanes": (r.ReviewLane(MODEL, None),)}, {"lanes": (r.ReviewLane(other, MODEL),)},
+            {"lanes": (r.ReviewLane(MODEL, other),)}, {"lanes": (LANE, LANE)},
+            {"lanes": (LANE, r.ReviewLane(other, other))}, {"lanes": (r.ReviewLane(other, other), LANE)},
+            *({"specialists": (dataclasses.replace(SPECIALIST, **change),)} for change in (
+                {"id": "sec"}, {"role": "required"}, {"brief_sha256": "3" * 64}, {"model": other}))]
+        self.assertEqual({k for c in changes for k in c}, {f.name for f in dataclasses.fields(r.ReviewPolicy)})
+        keys = [r.review_key(TARGET, dataclasses.replace(POLICY, **change)) for change in changes]
+        self.assertEqual(len({*keys, r.review_key(TARGET, POLICY)}), len(changes) + 1)
+
+    def test_verify_identity_target_is_normalized_opaque_and_absent_when_unpinned(self):
+        key = r.review_key(TARGET, POLICY)
+        self.assertRegex(str(key), r"\Ark1_[0-9a-f]{64}\Z")
+        self.assertEqual(r.review_key(dataclasses.replace(TARGET, head_sha=HEAD.upper()), POLICY), key)
+        # Recorded keys outlive a release: a change to what or how the key hashes must bump `REVIEW_KEY_VERSION`.
+        self.assertEqual(key, "rk1_43ca208f64d9a5537037fc873baf1ffbccfee590f193efd08387b033cb0f3b82")
+        for head in (None, "", HEAD[:12], "main"):
+            self.assertIsNone(r.review_key(dataclasses.replace(TARGET, head_sha=head), POLICY), head)
+
+    def test_verify_identity_target_and_policy_cannot_change_once_built(self):
+        for value in (TARGET, POLICY, LANE, MODEL, SPECIALIST):
+            with self.assertRaises(dataclasses.FrozenInstanceError):
+                setattr(value, dataclasses.fields(value)[0].name, "changed")
+
+    def test_verify_identity_policy_ignores_the_order_of_independent_specialists(self):
+        pair = (SPECIALIST, dataclasses.replace(SPECIALIST, id="sec"))
+        self.assertEqual(r.review_key(TARGET, dataclasses.replace(POLICY, specialists=pair)),
+                         r.review_key(TARGET, dataclasses.replace(POLICY, specialists=pair[::-1])))
+
+
+def _rows() -> list[dict[str, Any]]:
+    """This Workstream's `spawn_verify` rows, newest first, as `hermes factonio trail --json` prints them."""
+    code, out, err = _cli()("--json", "trail", "--workstream", WS)
+    assert code == 0, err
+    return [row for row in json.loads(out)["decisions"] if row["decision"] == "spawn_verify"]
+
+
+def _key() -> Optional[str]:
+    return _rows()[0]["evidence"].get("review_key")
+
+
+class TestVerifyIdentityTarget(unittest.TestCase):
+    """The recorded key through the real Mechanical Verification over a real checkout."""
+
+    def _spawn(self, pr: Optional[int] = None, *, base: str = "main", **kw: Any) -> Optional[str]:
+        from factonio.orchestrator import spawn_verification_pair
+
+        if pr is not None:
+            head = kw["head_sha"]
+            kw["pr_gate_fn"] = lambda *a, **k: {"ok": True, "head_sha": head, "base_branch": base}
+        res = spawn_verification_pair("acme/svc", WS, pr, gate_verify_on_ci="never", **kw)
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn("review_key", res)
+        return _key()
+
+    def test_verify_identity_target_cli_and_tool_defaults_match_and_base_movement_separates(self):
+        with isolated_hermes_home(stores=True) as home:
+            repo, base, head = _feature_repo(home, harness=False)
+            _register_repo(repo, specs=(WS,))
+            code, out, err = _cli()("--json", "verify", "acme/svc", "--workstream", WS, "--branch", "feat",
+                                    "--head-sha", head)
+            self.assertEqual(code, 0, out + err)
+            first = _key()
+            self.assertIsNotNone(first)
+            request = {"repo": "acme-svc", "workstream": WS, "branch": "feat", "base_branch": "main",
+                       "impl_card_id": "", "head_sha": head.upper(), "rigor": "standard", "run_hint": "make run"}
+            verify = _tools()["factonio_spawn_verify"]["handler"]
+            res = json.loads(verify(request, session_id="other"))
+            self.assertTrue(res["ok"], res)
+            rows = _rows()
+            self.assertEqual([row["evidence"]["review_key"] for row in rows], [first, first])
+            self.assertEqual(len({row["id"] for row in rows}), 2)
+            self.assertFalse(set(res["spawned_cards"]) & set(json.loads(out)["spawned_cards"]))
+            for private in (str(repo), "make run", head):
+                self.assertNotIn(private, str(first))
+            _write(repo, "base.txt", "moved\n")
+            self.assertNotEqual(_commit_all(repo, "move the base"), base)
+            self.assertTrue(json.loads(verify(request, session_id="other"))["ok"])
+            self.assertNotIn(_key(), (None, first))
+
+    def test_verify_identity_target_binds_change_base_unit_and_build(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, base, head = _feature_repo(home, harness=False)
+            _register_repo(repo, specs=(WS,))
+            _git(repo, "update-ref", "refs/remotes/origin/stack-base", base)
+            build = spawn_build_card("acme/svc", WS, "U", "body")["task_id"]
+            first = self._spawn(7, head_sha=head)
+            self.assertEqual(self._spawn(7, head_sha=head), first)
+            keys = [first, self._spawn(8, head_sha=head), self._spawn(branch="feat", head_sha=head),
+                    self._spawn(7, base="stack-base", head_sha=head), self._spawn(7, head_sha=head, unit="u1"),
+                    self._spawn(7, head_sha=head, unit="u2"), self._spawn(7, head_sha=head, impl_card_id=build)]
+            _git(repo, "update-ref", "refs/remotes/origin/main", head)  # the same base name at another commit
+            keys.append(self._spawn(7, head_sha=head))
+            self.assertNotIn(None, keys)
+            self.assertEqual(len(set(keys)), len(keys))
+            cards = [row["evidence"]["verify_code_task_id"] for row in _rows()]
+            self.assertEqual(len(set(cards)), len(cards))
+
+
+class TestVerifyIdentityPolicy(unittest.TestCase):
+    """The recorded key over resolved review policy, with Mechanical Verification stubbed."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _spawn(self, **kw: Any) -> dict[str, Any]:
+        from factonio.orchestrator import spawn_verification_pair
+
+        return spawn_verification_pair("acme/svc", WS, 7, **{"head_sha": HEAD, **kw})
+
+    def _key(self, **kw: Any) -> Optional[str]:
+        self._spawn(**kw)
+        return _key()
+
+    def _home(self, home: Path) -> None:
+        _register(home)
+        write_spec(WS)
+
+    def test_verify_identity_policy_tracks_models_and_reviewers(self):
+        with isolated_hermes_home(stores=True) as home:
+            self._home(home)
+            _set_repo_field("acme-svc", models={"verify": {"provider": "openai", "model": "gpt-5"}})
+            keys = [self._key()]
+            split = {"provider": "openai", "model": "gpt-5"}
+            _set_repo_field("acme-svc", models={"verify_code": split, "verify_behavior": split})
+            self.assertEqual(self._key(), keys[0], "where an equal model is configured does not matter")
+            _set_repo_field("acme-svc", specialist_reviewers=SPECIALISTS)
+            keys.append(self._key())
+            # The required reviewer inherits the Code Check model; the Behavior Check model stays.
+            _set_repo_field("acme-svc", models={"verify_code": {**split, "model": "gpt-6"}, "verify_behavior": split})
+            keys.append(self._key())
+            _set_repo_field("acme-svc", models={"verify_code": split,
+                                                "verify_behavior": {**split, "reasoning_effort": "low"}})
+            keys.append(self._key())
+            for i, brief in ((0, "ADVISORY-BRIEF changed"), (1, "REQUIRED-BRIEF changed")):
+                edited = [{**s, "brief": brief} if j == i else s for j, s in enumerate(SPECIALISTS)]
+                _set_repo_field("acme-svc", specialist_reviewers=edited)
+                keys.append(self._key())
+            keys.append(self._key(has_ui=True))
+            keys.append(self._key(gate_verify_on_ci="always"))
+            self.assertNotIn(None, keys)
+            self.assertEqual(len(set(keys)), len(keys))
+            text = json.dumps([row["evidence"] for row in _rows()])
+            self.assertNotIn("-BRIEF", text)
+
+    def test_verify_identity_policy_explicit_panel_matches_the_default_after_the_round_ended(self):
+        from factonio.config.config import save_settings
+
+        with isolated_hermes_home(stores=True) as home:
+            self._home(home)
+            save_settings({"verify_panel": TWO_VENDORS, "default_rigor": "high"})
+            first = self._spawn()
+            for card in first["spawned_cards"]:
+                _complete(card, "pass", head_sha=HEAD)
+            key = _key()
+            labelled = [{"provider": "anthropic", "model": "claude-opus-4-6", "label": "Opus"}, TWO_VENDORS[1]]
+            again = self._spawn(rigor="high", panel_models=labelled)
+            self.assertEqual((_key(), key is None), (key, False))
+            self.assertEqual(len({row["id"] for row in _rows()}), 2)
+            self.assertNotEqual(first["panel"]["panel_id"], again["panel"]["panel_id"])
+            self.assertFalse(set(first["spawned_cards"]) & set(again["spawned_cards"]))
+            others = [self._key(rigor="standard"), self._key(panel_models=TWO_VENDORS[::-1]),
+                      self._key(panel_models=[*TWO_VENDORS, TWO_VENDORS[1]])]
+            self.assertEqual(len({key, *others}), 4)
+
+    def test_verify_identity_target_unpinned_and_older_rounds_have_no_key_and_stay_readable(self):
+        with isolated_hermes_home(stores=True) as home:
+            self._home(home)
+            res = self._spawn(head_sha=None)
+            row = _rows()[0]
+            self.assertNotIn("review_key", row["evidence"])
+            self.assertEqual(row["evidence"]["verify_code_task_id"], res["verify_code_task_id"])
+
+
+if __name__ == "__main__":
+    unittest.main()
