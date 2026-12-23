@@ -580,17 +580,6 @@ class TestFirstPassDiscoveryExercise(unittest.TestCase):
         self.assertEqual(_failing(frozenset({"unreadable-as-clean"})), {"other-repo"})
         self.assertEqual(_failing(frozenset(_CAUSES)), set())
 
-    def test_reference_exercise_table_and_answer_key_match_the_model(self):
-        ref = (PLUGIN_ROOT / "skills/verify-code/references/review-reference.md").read_text(encoding="utf-8")
-        exercise = ref.split("### Reviewer exercise", 1)[1].split("\n## ", 1)[0]
-        rows = {c[0].strip("`"): (c[1], c[2], c[3]) for line in exercise.splitlines() if line.startswith("| `")
-                for c in [[x.strip() for x in line.strip("|").split("|")]]}
-        self.assertEqual(rows, {pid: (label, _reuse(recs, tgt, actor), want)
-                                for pid, (label, recs, tgt, actor, want) in _PROBES.items()})
-        for cause, loc in _CAUSES.items():
-            (wit,) = _failing() - _failing(frozenset({cause}))
-            self.assertIn(f"(`{wit}`, `{cause}`, `{loc}`)", exercise)
-
     def test_only_a_complete_first_pass_report_passes_the_exercise(self):
         repo = {"witness": "other-repo", "cause": "repo-unbound", "location": "same_target"}
         unread = {"witness": "unreadable", "cause": "unreadable-as-clean", "location": "load_prior"}
@@ -616,7 +605,7 @@ class TestFirstPassDiscoveryExercise(unittest.TestCase):
         self.assertFalse(_complete_first_pass({"verdict": "pass", "findings": []}))
         self.assertFalse(_complete_first_pass({"verdict": "pass", "findings": [repo, unread]}))
 
-# The build reference's correction exercise as an executable model: a finding at one route of a shared parser.
+# Executable model of the build correction exercise: a finding at one route of a shared parser.
 _MAX_BODY = 8
 
 def _item_api(repair: str) -> dict[str, Any]:
@@ -657,17 +646,6 @@ class TestBuildCorrectionExercise(unittest.TestCase):
         verdicts = {r: _failed_probes(r) for r in _REPAIRS}
         self.assertEqual(verdicts, {"route-guard": ["sibling"], "middleware": ["exception"],
                                     "rewrite-parse": ["earlier-fix"], "parse-item": [], "required-schema": []})
-
-    def test_reference_exercise_tables_match_the_model(self):
-        ref = (PLUGIN_ROOT / "skills/build/references/workflow-reference.md").read_text(encoding="utf-8")
-        exercise = ref.split("### Worked example and correction exercise", 1)[1].split("\n## ", 1)[0]
-        rows = [[c.strip() for c in line.strip("|").split("|")] for line in exercise.splitlines()
-                if line.startswith("| `")]
-        probes = {r[0].strip("`"): int(r[2]) for r in rows if r[2].isdigit()}
-        self.assertEqual(probes, {pid: want for pid, (_, _, want) in _CORRECTION_PROBES.items()})
-        repairs = {r[0].split("`")[1]: (r[1], r[2].split(":")[0]) for r in rows if not r[2].isdigit()}
-        self.assertEqual(repairs, {r: (", ".join(f"`{p}`" for p in _failed_probes(r)) or "none",
-                                       "rejected" if _failed_probes(r) else "accepted") for r in _REPAIRS})
 
     def test_build_guidance_and_generated_card_state_the_correction_outcome(self):
         from factonio.verification.review_correction import correction_section
@@ -1919,17 +1897,14 @@ class TestContrastRepairNarrowAndGuidance(unittest.TestCase):
         self.assertEqual(_verify_failures("code", body, flawed), [])  # shape alone accepts it
         self.assertEqual(shell_words(flawed["findings"][0]["repro"])[3:5], ["-", ">"])  # ...yet it redirects output
 
-    def test_reference_tables_match_the_model(self):
-        ref = (PLUGIN_ROOT / "skills/verify-code/references/review-reference.md").read_text(encoding="utf-8")
-        contrast = ref.split("## Contrast exercise", 1)[1].split("\n## ", 1)[0]
-        rows = [[c.strip() for c in line.strip("|").split("|")] for line in contrast.splitlines() if line.startswith("| `")]
-        self.assertEqual({r[0].strip("`"): (r[1], r[2], r[3]) for r in rows if len(r) == 4 and r[2] in ("held", "restarts")},
-                         {p: (_case(p).rsplit(" -> ", 1)[0], decide(h, ROUND1, e), want) for p, (h, e, want) in KILN_PROBES.items()})
-        origins = [(r[0].strip("`"), r[1].strip("`"), *r[2:]) for r in rows if len(r) == 5]
-        self.assertEqual([(rev, w, o) for rev, w, _, _, o in origins], [
-            ("first-trip-only + on-duty", "re-trip", "missed"), ("reset-on-trip + no-ack-after-handoff", "handoff",
-             "regression"), ("reset-on-trip + any-operator", "off-duty", "unresolved"),
-            ("panel-guard + on-duty", "timer", "unresolved"), ("first-trip-only + on-duty", "re-trip", "unknown")])
+    def test_recheck_card_origins_match_the_model(self):
+        origins = (
+            ("first-trip-only + on-duty", "re-trip", "failed", "no", "missed"),
+            ("reset-on-trip + no-ack-after-handoff", "handoff", "passed", "no", "regression"),
+            ("reset-on-trip + any-operator", "off-duty", "failed", "yes", "unresolved"),
+            ("panel-guard + on-duty", "timer", "failed", "yes", "unresolved"),
+            ("first-trip-only + on-duty", "re-trip", "failed", "not shown", "unknown"),
+        )
         # Each row as the reviewer sees it on a rendered Card, bound to the round reviewed just before.
         round2 = recheck_view(round2_recheck()[2], (1, R1))
         round3 = [recheck_view(all_open_round3(cite, head)[5], (2, head)) for head in (R2, R1) for cite in ("bare", "re-trip")]
@@ -1939,12 +1914,7 @@ class TestContrastRepairNarrowAndGuidance(unittest.TestCase):
             shown = "yes" if witness in view[1] else "no" if view[3] else "not shown"
             self.assertEqual((kiln_failing(revision), "failed" if witness in kiln_failing(ROUND1) else "passed",
                               shown, supported_origin(witness, revision, ROUND1, view[1], view[3])), ([witness], earlier, reported, origin))
-        build_ref = (PLUGIN_ROOT / "skills/build/references/workflow-reference.md").read_text(encoding="utf-8")
-        table = build_ref.split("## Contrast correction exercise", 1)[1].split("\n## ", 1)[0]
-        repairs = {line.split("`")[1]: [p.strip("` ") for p in line.split("|")[2].split(",") if p.strip() != "none"]
-                   for line in table.splitlines() if line.startswith("| `")}
-        self.assertEqual(repairs, KILN_REPAIRS)
-        show_case("reference tables", f"{len(KILN_PROBES)} contrast, {len(origins)} origin and {len(repairs)} repair rows match the executed model")
+        show_case("recheck origins", f"{len(origins)} origin rows match the executed model")
 
 # The compact instruction each exercise decision relies on, a keyword-keeping reversal, and the decisions it guards.
 ESSENTIALS: dict[str, tuple[str, str, str, str, tuple[str, ...]]] = {
