@@ -573,6 +573,36 @@ class TestRebaseOnlyVerify(_Case):
                 for extra in ({}, {"resolutions": [{"id": "a" * 64, "choice": "base"}]}):
                     self.assert_refused(fx, fx.call(**extra), "still owes repairs \\(t_code#1\\)")
 
+    def test_rebase_only_verify_failure_over_a_verified_head_claims_no_continuity(self):
+        from factonio.repos import rebase_only
+
+        real = rebase_only.verify_state_outcome
+        for name in ("trail", "moved"):
+            with self.subTest(name), fixture(tasks=round_cards(), runs=verified) as fx:
+                record_round(fx.head)
+                fx.move_base({"t.txt": "t\n"})
+
+                def moving(*args: Any, fx: Fixture = fx, **kw: Any) -> Any:
+                    fx.move_base({"u.txt": fx.ref("main")})
+                    return real(*args, **kw)
+                patch = mock.patch.object(rebase_only, "log_decision", side_effect=OSError("full")) if name == "trail" \
+                    else mock.patch.object(rebase_only, "verify_state_outcome", moving)
+                with patch:
+                    res = fx.call()
+                self.assertEqual((res["ok"], res["verdict_continuous"], res["reverify_required"]), (False, False, True), res)
+                self.assertEqual((res.get("unconfirmed"), res.get("refused")),
+                                 (True, None) if name == "trail" else (None, True))
+                if name == "moved":
+                    self.assertEqual((res["new_head_sha"], res["proof"], fx.ref(BRANCH)), (None, None, fx.head))
+
+    def test_rebase_only_verify_is_required_when_generated_files_overlap(self):
+        with fixture({"a.txt": edit(LINES, l18="c")}, tasks=round_cards(), runs=verified) as fx:
+            record_round(fx.head)
+            fx.move_base({".gitattributes": "a.txt linguist-generated=true\n", "a.txt": edit(LINES, l2="t")})
+            res = fx.call()
+            self.assertEqual((res["ok"], res["before_patch_id"] == res["after_patch_id"], res["reverify_required"]),
+                             (True, True, True), res)
+
     def test_rebase_only_verify_noop_and_repeat_push_nothing(self):
         with fixture(tasks=round_cards(), runs=verified) as fx:
             record_round(fx.head)
@@ -597,6 +627,11 @@ class TestRebaseOnlyVerify(_Case):
             trail.log_decision("publish_change", workstream=WS, repo_slug=REPO, phase="publish", result="published",
                                evidence={"repo": REPO, "change_id": PR, "branch": BRANCH, "head_sha": fx.head})
             fx.move_base({"t.txt": "t\n"})
+            [row] = _trail_rows("publish_change")
+            for key, value in (("repo", "acme/x"), ("branch", "x"), ("head_sha", "f" * 40), ("change_id", 8)):
+                forged = {**row, "evidence": {**row["evidence"], key: value}}
+                with mock.patch("factonio.repos.rebase_provenance.active_publications", return_value=[forged]):
+                    self.assert_refused(fx, fx.call(), "did not record")
             res = fx.call()
             self.assertTrue(res["ok"], res)
             [fact] = pause_resume._restacks(REPO)
@@ -644,6 +679,35 @@ class TestRebaseOnlyCore(unittest.TestCase):
                          ("c", ("c", "b", "a")))
         self.assertEqual(core.follow_updates("a", [up("a", "b", True), up("b", "c", False), up("a", "z", True)]), ("c", ("c",)))
         self.assertEqual(core.follow_updates("a", [up("a", None, True)]), ("a", ("a",)))
+
+    def test_rebase_only_refusal_of_each_unproven_target_fact(self):
+        good = {"ok": True, "state": "OPEN", "is_cross_repository": False, "head_repository": "Acme/Sample",
+                "base_branch": "main", "is_stacked": False, "head_branch": "f", "head_sha": "a" * 40}
+
+        def target(**gate: Any) -> str:
+            return core.require_target({**good, **gate}, full_repo=REPO, default_branch="main", expected_head="a" * 40,
+                                       recorded_branch=None)
+        self.assertEqual(target(), "f")
+        for key, value in (("ok", False), ("state", "MERGED"), ("state", None), ("is_cross_repository", None),
+                           ("head_repository", None), ("head_repository", "x/sample"), ("base_branch", "dev"),
+                           ("is_stacked", True), ("is_stacked", None), ("head_branch", None), ("head_branch", ""),
+                           ("head_branch", "main"), ("head_sha", None), ("head_sha", "b" * 40)):
+            with self.subTest(key=key, value=value), self.assertRaises(core.RebaseRefused):
+                target(**{key: value})
+
+    def test_rebase_only_refusal_of_an_archived_build_that_never_completed(self):
+        done = {"id": "b1", "status": "archived", "completed_at": 5}
+        dropped = {"id": "b2", "status": "archived", "completed_at": None}
+        self.assertIs(core.newest_completed_build([done, dropped], "b1"), done)
+        with self.assertRaises(core.RebaseRefused):
+            core.newest_completed_build([done, dropped], "b2")
+
+    def test_rebase_only_conflict_of_directories_is_only_a_removed_one(self):
+        one = (b"100644", b"1")
+        base, new = {b"d/k": one}, {b"d/k": one, b"d/new": one, b"fresh/x": one}
+        self.assertEqual(core.plan_step(base, {**base, b"o": one}, new).entries, {**new, b"o": one})
+        with self.assertRaisesRegex(core.RebaseRefused, "removed or renamed"):
+            core.plan_step(base, {b"o/k": one}, new)
 
     def test_rebase_only_conflict_id_binds_every_input(self):
         merge = core.ContentMerge(b"p", b"100644", b"1", b"2", b"3")
