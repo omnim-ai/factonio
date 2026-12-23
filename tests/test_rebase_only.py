@@ -621,7 +621,7 @@ class TestRebaseOnlyVerify(_Case):
 
     def test_rebase_only_verify_follows_a_branch_published_after_its_build(self):
         from factonio import trail
-        from factonio.orchestrator import pause_resume
+        from factonio.orchestrator.pause_owner import sent_restacks
 
         with fixture(runs=lambda h: {"t_b1": [run(repo=REPO, branch=BRANCH, head_sha=h, base_branch="main")]}) as fx:
             trail.log_decision("publish_change", workstream=WS, repo_slug=REPO, phase="publish", result="published",
@@ -634,7 +634,7 @@ class TestRebaseOnlyVerify(_Case):
                     self.assert_refused(fx, fx.call(), "did not record")
             res = fx.call()
             self.assertTrue(res["ok"], res)
-            [fact] = pause_resume._restacks(REPO)
+            [fact] = sent_restacks(REPO)
             build = {"card_id": "t_b1", "repo": REPO, "branch": BRANCH, "pr_number": None, "recorded_head": fx.head,
                      "completed_at": ""}
             moved = published_build(build, [fact])

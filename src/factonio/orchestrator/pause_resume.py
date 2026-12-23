@@ -35,7 +35,6 @@ from ..trail.pause import require_writable
 from ..trail.store import iso, store_errors
 from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug
 from ..verification.pause import (
-    FORGE_DECISIONS,
     HOLD_RELEASED_RESULT,
     NO_LONGER_DUE,
     RESUMING_RESULT,
@@ -73,7 +72,10 @@ from .pause import (
     work_cards,
     workstream_tasks,
 )
-from .pause_owner import archived_refusal, decision_why, pending_decisions, preflight, record_pause_once, refused, repo_slug, reported_pending, unknown_workstream
+from .pause_owner import (
+    archived_refusal, canonical_repo, decision_why, landed_changes, pending_decisions, preflight, record_pause_once, refused,
+    repo_slug, reported_pending, row_evidence, sent_restacks, unknown_workstream,
+)
 
 def _pending_decisions(workstream: str, board: Optional[str]) -> int:
     return pending_decisions(workstream, board)
@@ -88,18 +90,6 @@ def _epoch_iso(value: Any) -> Optional[str]:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         return None
     return iso(datetime.fromtimestamp(value, timezone.utc))
-
-
-def _evidence(row: Mapping[str, Any]) -> Mapping[str, Any]:
-    raw = row.get("evidence")
-    return raw if isinstance(raw, Mapping) else {}
-
-
-def _canonical_repo(value: Any, workstream_repo: str) -> Optional[str]:
-    """One spelling per registered Repository (its ``repo``), so a slug and an ``owner/name`` target compare equal."""
-    spec = str(value or workstream_repo or "")
-    entry = facade().get_repo(spec) if spec else None
-    return str(entry.get("repo") or entry.get("slug")) if entry is not None else (spec or None)
 
 
 def live_head(target: Mapping[str, Any], workstream_repo: str) -> Optional[str]:
@@ -125,7 +115,7 @@ def _build_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: str) 
     pr, local = card_targets(dict(task), runs)
     target = build_target(pr, local, build_handoff([parse_json_dict(r.get("metadata")) for r in runs]))
     return {"card_id": str(task["id"]), "branch": target["branch"], "pr_number": target["pr_number"],
-            "base_branch": target["base_branch"], "repo": _canonical_repo(target["repo"], repo),
+            "base_branch": target["base_branch"], "repo": canonical_repo(target["repo"], repo),
             "unit": parse_unit_slug(task.get("body")), "completed_at": _epoch_iso(task.get("completed_at")) or "",
             "recorded_head": target["head_sha"]}
 
@@ -137,8 +127,8 @@ def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[li
     done = {str(t["id"]) for t in tasks if t["status"] == "done"}
     completed, rounds = [], []
     for row in query_decisions_by_name("spawn_verify", workstream=workstream):
-        ev = _evidence(row)
-        fact = {"repo": _canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"),
+        ev = row_evidence(row)
+        fact = {"repo": canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"),
                 "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha")}
         ids = round_card_ids(ev)
         if ids is not None and all(i in done for i in ids):
@@ -147,35 +137,13 @@ def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[li
     return completed, rounds
 
 
-def _change_fact(row: Mapping[str, Any], repo: str, head: Any) -> dict[str, Any]:
-    """A ``land_change`` / ``restack_change`` row as a target fact: ``change_id`` is a branch or a Change number."""
-    change = _evidence(row).get("change_id")
-    target: dict[str, Any] = {"branch": change} if isinstance(change, str) else {"pr_number": change}
-    return {**target, "repo": _canonical_repo(_evidence(row).get("repo") or row.get("repo_slug"), repo),
-            "head_sha": head, "ts": row.get("ts")}
-
-
-def _landed(repo: str) -> list[dict[str, Any]]:
-    """Every ``land_change`` row with result ``merged``, of any Workstream (a landing may record none)."""
-    return [_change_fact(r, repo, None) for r in query_decisions_by_name("land_change") if r.get("result") == "merged"]
-
-
-def _restacks(repo: str) -> list[dict[str, Any]]:
-    """Every sent restack or base-only update of any Workstream (the owner CLI records them unscoped); a Build matches
-    its own by repository and target (`recorded_head`), or a base-only one by its Card (`published_build`)."""
-    rows = [r for name in ("restack_change", "rebase_change") for r in query_decisions_by_name(name)
-            if r.get("result") in FORGE_DECISIONS[name] and not _evidence(r).get("dry_run")]
-    return [{**_change_fact(r, repo, _evidence(r).get("new_head_sha")), "head_branch": _evidence(r).get("head_branch"),
-             "build_card_id": r.get("card_id") if r["decision"] == "rebase_change" else None} for r in rows]
-
-
 def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:
     """Every Mechanical Verification result of ``workstream`` in Decision Trail append order (oldest first), with the
     target, head and Unit it checked (`mv_failed_keys` keeps the newest per identity)."""
     rows = query_decisions_in_append_order((MECHANICAL_VERIFY_DECISION,), workstream=workstream)
-    return [{"repo": _canonical_repo(_evidence(r).get("repo") or r.get("repo_slug"), repo),
-             "branch": _evidence(r).get("branch"), "pr_number": _evidence(r).get("pr_number"),
-             "unit": _evidence(r).get("unit"), "head_sha": _evidence(r).get("head_sha"), "result": r.get("result")}
+    return [{"repo": canonical_repo(row_evidence(r).get("repo") or r.get("repo_slug"), repo),
+             "branch": row_evidence(r).get("branch"), "pr_number": row_evidence(r).get("pr_number"),
+             "unit": row_evidence(r).get("unit"), "head_sha": row_evidence(r).get("head_sha"), "result": r.get("result")}
             for r in rows]
 
 
@@ -186,8 +154,8 @@ def _builds(conn: sqlite3.Connection, tasks: list[dict[str, Any]], repo: str, fa
                             if card_phase(t) == "build"])
     with board_errors(str(facts["workstream"])):
         runs = load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}
-    out = [dict(published_build(_build_fact(b, list(runs.get(b["id"]) or []), repo), facts.get("restacks") or ()))
-           for b in builds]
+    recorded = (_build_fact(b, list(runs.get(b["id"]) or []), repo) for b in builds)
+    out = [dict(published_build(fact, facts["restacks"])) for fact in recorded]
     for fact in out:
         if needs_live_head(fact, facts):
             fact["live_head"] = live_head(fact, repo)
@@ -213,7 +181,7 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
     with store_errors(workstream):
         repo = repo_slug(workstream)
         facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
-        facts.update(landed=_landed(repo), restacks=_restacks(repo), mv_results=_mv_results(workstream, repo))
+        facts.update(landed=landed_changes(repo), restacks=sent_restacks(repo), mv_results=_mv_results(workstream, repo))
     facts["pending_decisions"] = _pending_decisions(workstream, board)
     facts["builds"] = _builds(conn, tasks, repo, facts)
     return facts
