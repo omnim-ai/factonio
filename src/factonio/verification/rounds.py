@@ -77,6 +77,16 @@ def unit_rounds(cards: Sequence[Card]) -> list[list[Card]]:
     return rounds
 
 
+def round_lanes(reports: Sequence[Mapping[str, Any]], round_no: Optional[int]
+                ) -> list[tuple[Mapping[str, Any], frozenset[str]]]:
+    """Each of ``round_no``'s completed Verdict ``reports`` (Card order) with the lanes it governs there: those whose
+    newest report is it or shares its panel. A panel spans lanes, so a report may govern another lane but no longer
+    its own."""
+    own = [(r, r["panel_id"] or r["card_id"]) for r in reports if r["round"] == round_no]
+    newest = {r["lane"]: panel for r, panel in own}
+    return [(r, frozenset(lane for lane, governing in newest.items() if governing == panel)) for r, panel in own]
+
+
 def _instant(value: Any) -> Any:
     """A board run id or timestamp (an int or finite float); anything else is unknown (``None``)."""
     return value if type(value) is int or (type(value) is float and math.isfinite(value)) else None

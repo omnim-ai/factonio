@@ -52,12 +52,12 @@ from .findings_ledger import (
     GROUP_OPEN_CODE, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, ledger_groups, repair_saw,
 )
 from .panel import (
-    card_targets, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug,
+    card_targets, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug,
     summarize_unit_retries,
 )
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .review_correction import build_corrections, correction_failures
-from .rounds import board_order
+from .rounds import board_order, round_lanes
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
@@ -425,19 +425,8 @@ def _change(cards: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], roots: 
     return found.pop() if len(found) == 1 else None
 
 
-def _governing_rejects(reports: Sequence[Mapping[str, Any]], cards: Mapping[str, Mapping[str, Any]], round_no: int
-                       ) -> dict[str, Mapping[str, Any]]:
-    """Card id -> report of each explicit reject among the Verdicts governing ``round_no``: each lane's newest report
-    there, with its panel."""
-    def panel(report: Mapping[str, Any]) -> Any:
-        return (parse_panel_tag(cards[report["card_id"]].get("body")) or {}).get("panel_id") or report["card_id"]
-    own = [r for r in reports if r["round"] == round_no]
-    newest = {r["lane"]: panel(r) for r in own}
-    return {r["card_id"]: r for r in own if panel(r) == newest[r["lane"]] and _rejects(r)}
-
-
 def _rejects(report: Optional[Mapping[str, Any]]) -> bool:
-    return report is not None and str(report["metadata"].get("verdict") or "").strip().lower() in REJECT_VERDICTS
+    return report is not None and report["verdict"] in REJECT_VERDICTS
 
 
 def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, Any]],
@@ -457,7 +446,8 @@ def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, 
         return []
     cards, by_card = {str(t["id"]): t for t in tasks}, {r["card_id"]: r for r in reports}
     repaired, roots = _repaired_ids(builds[-1], runs), _branch_roots(builds, runs)
-    rejects = {card_id for n in range(1, len(builds) + 1) for card_id in _governing_rejects(reports, cards, n)}
+    rejects = {r["card_id"] for n in range(1, len(builds) + 1) for r, lanes in round_lanes(reports, n)
+               if r["lane"] in lanes and _rejects(r)}
 
     def moved(first: Mapping[str, Any], last: Mapping[str, Any]) -> bool:
         change = _change([cards[first["card_id"]], builds[first["round"] - 1]], runs, roots, repo)

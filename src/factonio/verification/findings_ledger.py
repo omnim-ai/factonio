@@ -58,7 +58,8 @@ from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
 from .rounds import (
-    board_order, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds,
+    board_order, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, round_lanes, run_seen, stamped_run_seen,
+    unit_rounds,
 )
 
 LEDGER_HEADING = "## Findings Ledger"
@@ -532,10 +533,8 @@ def newest_round_verdicts(tasks: Any, runs_by_task: Any, *, unit: Optional[str])
     """The Verdicts governing the newest Build's round: each lane's newest completed one there, with its panel."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
     newest = max((rounds[str(c["id"])] for c in cards if c["phase"] == "build"), default=None)
-    done = [v for v in _verdicts(cards, runs, rounds) if v["completed"] and v["round"] == newest]
-    latest = {v["lane"]: v for v in done}.values()
-    return [v["verdict"] for v in done if any(v is g or (g["panel_id"] is not None and v["panel_id"] == g["panel_id"])
-                                              for g in latest)]
+    done = [v for v in _verdicts(cards, runs, rounds) if v["completed"]]
+    return [v["verdict"] for v, lanes in round_lanes(done, newest) if lanes]
 
 
 def newest_round_passed(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> bool:
@@ -682,10 +681,12 @@ def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str
 
 
 def review_reports(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[dict[str, Any]]:
-    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, round, head, recorded ``coverage``, whole
-    ``metadata`` (read only to find restricted names, never rendered) and the run facts `repair_saw` compares."""
+    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, panel, round, head, resolved ``verdict``,
+    recorded ``coverage``, whole ``metadata`` (read only to find restricted names, never rendered) and the run facts
+    `repair_saw` compares."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
-    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "round", "head_sha", "run", "other_runs", "target")},
+    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "panel_id", "round", "head_sha", "verdict", "run",
+                                  "other_runs", "target")},
              "coverage": v["meta"].get("coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
 
 
