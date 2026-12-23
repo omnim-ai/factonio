@@ -718,8 +718,8 @@ def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
     """Kick the summary drainer and the TTL-throttled Merge Gate refresher: with ``workstream``, for its open,
     unmerged remote Changes (v1 `GET /cards?workstream=` semantics); without, for the countersign Changes whose
     lifecycle is unknown or due (`inbox.countersign_refresh_targets`; skipped while a store is unreadable); the due
-    remote bases of the publishable Units in scope too. Never waits on the forge and never writes a store itself; ``404`` when the workstream has no live card, ``503`` when a store
-    is unreadable. ``202 {summaries_kicked, gate_refresh_kicked}``."""
+    remote bases of the publishable Units in scope too. Never waits on the forge and never writes a store itself;
+    ``404``: no live card, ``503``: unreadable store. ``202 {summaries_kicked, gate_refresh_kicked}``."""
     _v2_query(request, ())
     workstream = _v2_refresh_workstream(payload)
     if workstream is not None:

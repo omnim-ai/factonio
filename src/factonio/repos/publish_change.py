@@ -50,6 +50,7 @@ _facade = sys.modules[__package__]
 
 
 _PR_URL_RE = re.compile(r"https://\S+/pull/(\d+)\b")
+_WHY_MAX_CHARS = 2000  # a creation failure names long refs several times: keep its whole explanation
 _PUBLISH_EVIDENCE_KEYS = (
     "repo", "branch", "base_branch", "head_sha", "expected_head_sha", "change_id", "url", "draft", "worktree_cleanup",
 )
@@ -101,7 +102,7 @@ def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_s
         phase="publish",
         card_id=_trail_safe(card_id),
         actor=_trail_safe(actor).strip() or "orchestrator",
-        why=why[:500],
+        why=why[:_WHY_MAX_CHARS],
         evidence=evidence,
         result=outcome,
     )

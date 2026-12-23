@@ -100,12 +100,13 @@ _AMBIGUOUS_RE = re.compile(
 _REJECTED_RE = re.compile(
     r"(?:http |: )4\d\d\b|graphql:|already exists|no commits between|validation failed|unprocessable|forbidden|"
     r"unauthorized|permission|denied|not (?:found|accessible|allowed|authorized|logged)|must be|could not resolve to|"
-    r"auth login|authenticat|invalid|rejected|does not exist|unknown (?:flag|command)|required", re.IGNORECASE)
+    r"auth login|authenticat|invalid|rejected|does not exist|unknown (?:flag|command)|required|"
+    r"no such file or directory", re.IGNORECASE)
 
 
 def creation_refused(output: str) -> bool:
-    """Whether a failed create command's ``output`` shows the forge refused it, so no Change can exist: a recognized
-    refusal without any sign of a lost response or of an existing Change. Everything else stays uncertain."""
+    """Whether a failed create command's ``output`` shows the forge refused it (or that the command never ran), so no
+    Change can exist: a recognized refusal without any sign of a lost response or of an existing Change. Everything else stays uncertain."""
     return bool(_REJECTED_RE.search(output)) and not _AMBIGUOUS_RE.search(output) \
         and not _CHANGE_REFERENCE_RE.search(output)
 

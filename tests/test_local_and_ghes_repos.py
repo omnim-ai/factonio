@@ -961,6 +961,8 @@ class TestForgeRouting(unittest.TestCase):
             "another repository": (point_at("https://u:s3cret@gitlab.com/grp/other.git"), None, "base_check_failed",
                                    False, failed, False),
             "refused": (None, lambda *_a, **_k: refused, "create_failed", False, "was deleted", False),
+            "no glab": (None, lambda *_a, **_k: subprocess.CompletedProcess(
+                ["glab"], 128, "", "[Errno 2] No such file or directory: 'glab'"), "create_failed", False, "was deleted", False),
             "timed out": (None, slow, "create_failed", False, "a Change may exist", True),
         }
         for name, (prepare, glab, check, is_refusal, says, stays) in cases.items():
