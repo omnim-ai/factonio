@@ -173,6 +173,275 @@ def _owner() -> Iterator[_Fixture]:
         yield _Fixture(home)
 
 
+class TestPlanCore(unittest.TestCase):
+    """The pure decisions of `verification/plan_review.py` on typed facts: no store, file or command, so its mutants run
+    against this class alone (`.factonio/mutation_manifest.json`)."""
+
+    TARGET, PRODUCER = core.Target("/b", "acme/svc", WS), core.Producer("t_1", 1, core.DEFINE)
+
+    def test_authorship_needs_a_recorded_start(self) -> None:
+        for started in (None, 0, -1, "1798028911", 1.5):
+            with self.subTest(started=started):
+                self.assertIn("whose start is not recorded",
+                              core.authorship_failure("spec.md", 1 << 62, started, core.DEFINE) or "")
+        self.assertIsNone(core.authorship_failure("spec.md", 2_000_000_000, 1, core.DEFINE))
+
+    def test_producer_selection(self) -> None:
+        def card(card_id: str, status: str = "done", kind: str = core.DEFINE, run: int = 1,
+                 outcome: Optional[str] = "completed") -> core.DefineFacts:
+            return core.DefineFacts(card_id, status, kind, None, ((run, outcome),) if run else ())
+
+        new = card("new", run=5)
+        cases: tuple[tuple[str, list[core.DefineFacts], Any], ...] = (
+            ("archived after completion", [card("new", "archived", run=5)], 5),
+            ("superseded stuck Define", [card("old", "blocked", outcome="blocked"), new], 5),
+            ("superseded never-run Define", [card("old", "archived", run=0), new], 5),
+            ("older Define still queued", [card("old", "ready", run=0), new], "ambiguous"),
+            ("older Define ran later", [card("old", run=6), new], "ambiguous"),
+            ("done without a completed run", [card("new", run=0)], "has not completed"),
+            ("last attempt failed", [core.DefineFacts("new", "done", core.DEFINE, None,
+                                                      ((5, "completed"), (6, "crashed")))], "has not completed"),
+            ("unjudged Arena before it", [card("c1", kind=core.CANDIDATE), new], 5),
+            ("unjudged Arena after it", [new, card("c1", kind=core.CANDIDATE)], "has not been judged"),
+            ("abandoned Arena after it", [new, card("c1", "archived", core.CANDIDATE)], 5),
+            ("investigation after it", [new, card("i", "running", core.INVESTIGATION)], 5),
+            ("investigation only", [card("i", kind=core.INVESTIGATION)], "report-only"),
+            ("abandoned Arena only", [card("c1", "archived", core.CANDIDATE)], "No Define result"),
+            ("nothing", [], "No Define result"),
+        )
+        for name, cards, expected in cases:
+            with self.subTest(name):
+                found = core.current_producer(cards, frozenset({("new", core.DEFINE)}))
+                if isinstance(expected, int):
+                    self.assertEqual(found, core.Producer("new", expected, core.DEFINE))
+                else:
+                    self.assertIn(expected, getattr(found, "next_step", ""))
+        self.assertIsInstance(core.current_producer([new], frozenset({("new", core.SYNTHESIS)})), core.NotReady)
+
+    def test_only_a_spawn_recorded_for_this_repository_proves_an_origin(self) -> None:
+        row = {"decision": "start_workstream", "result": "spawned", "repo_slug": "acme-svc", "card_id": "t_1", "evidence": {}}
+        arena = {**row, "decision": "spawn_arena", "evidence": {"judge_task_id": "t_2"}}
+        self.assertEqual(core.proven_producers([row, arena], "acme-svc"),
+                         {("t_1", core.DEFINE), ("t_2", core.SYNTHESIS)})
+        for other in ({**row, "decision": "note"}, {**row, "result": "failed"}, {**row, "repo_slug": "acme-other"},
+                      {**row, "card_id": None}, {**row, "card_id": ""}, {**row, "card_id": 7},
+                      {**arena, "evidence": {"judge_task_id": None}}):
+            with self.subTest(other=other):
+                self.assertEqual(core.proven_producers([other], "acme-svc"), frozenset())
+
+    def test_version_changes_with_each_binding(self) -> None:
+        target, producer = core.Target("/b", "acme/svc", WS), core.Producer("t_1", 1, core.DEFINE)
+        docs = (core.Document("spec.md", "a"), core.Document("acceptance.md", None))
+        versions = [core.plan_version(*args) for args in (
+            (target, producer, docs), (core.Target("/c", "acme/svc", WS), producer, docs),
+            (core.Target("/b", "acme/x", WS), producer, docs), (core.Target("/b", "acme/svc", "w"), producer, docs),
+            (target, core.Producer("t_2", 1, core.DEFINE), docs), (target, core.Producer("t_1", 2, core.DEFINE), docs),
+            (target, producer, (docs[0], core.Document("acceptance.md", ""))))]
+        self.assertEqual(len(set(versions)), len(versions))
+
+    def test_state_follows_only_the_newest_owner_choice_on_these_exact_terms(self) -> None:
+        target, producer = core.Target("/b", "acme/svc", WS), core.Producer("t_1", 1, core.DEFINE)
+        docs = (core.Document("spec.md", "a"), core.Document("acceptance.md", None))
+        version, period = core.plan_version(target, producer, docs), "a" * 32
+
+        def row(choice: str = "approve", **other: Any) -> dict[str, Any]:
+            evidence = {"schema": 1, "choice": choice, "version": version, "period": period, **other.pop("evidence", {})}
+            return {"id": "d_1", "decision": "plan_decision", "actor": "cli", "phase": "define", "repo_slug": "acme-svc",
+                    "evidence": evidence, **other}
+        cases: tuple[tuple[str, list[dict[str, Any]], str], ...] = (
+            ("none", [], "awaiting"), ("approve", [row()], "approved"), ("hold", [row("hold")], "held"),
+            ("later hold", [row(), row("hold")], "held"), ("later approve", [row("hold"), row()], "approved"),
+            ("other version", [row(evidence={"version": "f" * 64})], "awaiting"),
+            ("other period", [row(evidence={"period": "b" * 32})], "awaiting"),
+            ("newer choice on another version", [row(), row("hold", evidence={"version": "f" * 64})], "awaiting"),
+            ("unknown choice", [row(), row("maybe")], "awaiting"),
+            ("unknown schema", [row(), row(evidence={"schema": 2})], "awaiting"),
+            ("unreadable evidence", [row(), {**row(), "evidence": None}], "awaiting"),
+            ("agent", [row(actor="orchestrator")], "awaiting"), ("worker", [row(actor="worker")], "awaiting"),
+            ("another phase", [row(phase="build")], "awaiting"), ("another name", [row(decision="note")], "awaiting"),
+            ("another Repository", [row(repo_slug="acme-x")], "awaiting"),
+            ("unrelated later rows", [row(), row("hold", actor="human"), row("hold", decision="note")], "approved"),
+        )
+        for name, rows, state in cases:
+            with self.subTest(name):
+                choices = core.owner_choices(rows, "acme-svc")
+                plan = core.Plan(target, producer, docs, checkpoint=core.Checkpoint("ask", period, choices))
+                self.assertEqual(core.plan_state(plan), state)
+                self.assertEqual(core.build_refusal(plan) is None, state == "approved")
+                auto = core.Plan(target, producer, docs, checkpoint=core.Checkpoint("auto", None, choices))
+                self.assertEqual((core.plan_state(auto), core.build_refusal(auto)), ("auto", None))
+                self.assertEqual(core.choice_verdict(auto, "approve").code, "auto")
+                waiting = core.Plan(target, core.NotReady("Wait."), checkpoint=plan.checkpoint)
+                self.assertEqual((core.plan_state(waiting), core.build_refusal(waiting)), ("not_ready", "Wait."))
+                self.assertEqual(core.choice_verdict(waiting, "approve").code, "not_ready")
+                expected = {"awaiting": ("allowed", "allowed"), "held": ("allowed", "standing"),
+                            "approved": ("standing", "settled")}[state]
+                self.assertEqual(tuple(core.choice_verdict(plan, c).code for c in ("approve", "hold")), expected)
+                for verdict in (core.choice_verdict(p, c) for p in (plan, auto, waiting) for c in ("approve", "hold")):
+                    self.assertEqual(verdict.allowed, verdict.code == "allowed")
+        unknown = core.choice_verdict(plan, "maybe")
+        self.assertEqual((unknown.allowed, unknown.code), (False, "unknown_choice"))
+
+    def test_confirmation_terms_change_with_each_binding(self) -> None:
+        def digest(choice: str = "approve", board: str = "/b", repo: str = "acme/svc", run: int = 1, text: str = "a",
+                   period: str = "p", earlier: int = 0) -> str:
+            earlier_choices = (core.OwnerChoice("d", "hold", "v", "p"),) * earlier
+            plan = core.Plan(core.Target(board, repo, WS), core.Producer("t_1", run, core.DEFINE),
+                             (core.Document("spec.md", text),), checkpoint=core.Checkpoint("ask", period, earlier_choices))
+            return core_dh.intent_digest(core.choice_terms(plan, choice))
+        terms = [digest(), digest("hold"), digest(board="/c"), digest(repo="acme/x"), digest(run=2), digest(text="b"),
+                 digest(period="q"), digest(earlier=1)]
+        self.assertEqual(len(set(terms)), len(terms))
+        policy = [core_dh.intent_digest(core.policy_terms(*args)) for args in (
+            ("acme/svc", "auto", None, "ask"), ("acme/x", "auto", None, "ask"), ("acme/svc", "invalid", None, "ask"),
+            ("acme/svc", "ask", "p", "auto"), ("acme/svc", "ask", "q", "auto"))]
+        self.assertEqual(len(set(policy)), len(policy))
+        with self.assertRaises(ValueError):
+            core.policy_terms("acme/svc", "auto", None, "off")
+
+    def test_a_request_settles_its_version_for_every_later_choice(self) -> None:
+        target, producer = core.Target("/b", "acme/svc", WS), core.Producer("t_1", 1, core.DEFINE)
+        version = core.plan_version(target, producer, ())
+
+        def codes(*choices: core.OwnerChoice) -> list[tuple[bool, str]]:
+            plan = core.Plan(target, producer, checkpoint=core.Checkpoint("ask", "p", choices))
+            self.assertEqual(core.plan_state(plan), "changes_requested")
+            self.assertIsNotNone(core.build_refusal(plan))
+            verdicts = [core.choice_verdict(plan, "approve"), core.choice_verdict(plan, "hold"),
+                        core.choice_verdict(plan, "request-changes", "W"), core.choice_verdict(plan, "request-changes", "X")]
+            return [(verdict.allowed, verdict.code) for verdict in verdicts]
+        request = core.OwnerChoice("d_1", "request-changes", version, "p", "t_1", {"inputs": {"why": "W"}})
+        settled, again = (False, "settled"), (True, "allowed")
+        self.assertEqual(codes(request), [settled, settled, (False, "standing"), settled])
+        for later in (core.OwnerChoice("d_2", "approve", "f" * 64, "p"), core.OwnerChoice("d_2", "", "", "")):
+            self.assertEqual(codes(request, later), [settled, settled, again, again])
+
+    def test_only_a_proven_stamped_card_is_shown_as_the_revision(self) -> None:
+        stamp = core.revision_stamp("a" * 64, "d_0123456789ab")
+        self.assertEqual(core.revision_decision(f"## Card\n{stamp}"), "d_0123456789ab")
+        for header in ("", stamp.replace("- Rev", "> - Rev"), stamp.replace("d_0123456789ab", "d_x")):
+            self.assertIsNone(core.revision_decision(header))
+        card = core.DefineFacts("t_2", "ready", core.DEFINE, None, (), "d_0123456789ab")
+        for proven, revision in ((frozenset({("t_2", core.DEFINE)}), core.Revision("t_2", "d_0123456789ab")), (frozenset(), None)):
+            result = core.current_producer([card], proven)
+            assert isinstance(result, core.NotReady)
+            self.assertEqual(result.revision, revision)
+        self.assertEqual(core.proven_producers([{"decision": "spawn_revision", "result": "spawned", "repo_slug": "acme-svc",
+                                                 "card_id": "t_2", "evidence": {}}], "acme-svc"), {("t_2", core.DEFINE)})
+
+        def replay(policy: str = "ask", period: str = "p", why: str = "W", decision: str = "d_0123456789ab",
+                   choices: int = 1) -> Optional[core.Revision]:
+            choice = core.OwnerChoice(decision, "request-changes", "v", period, "t_1", {"inputs": {"why": why}})
+            plan = core.Plan(core.Target("/b", "acme/svc", WS), core.NotReady("Wait.", core.Revision("t_2", "d_0123456789ab")),
+                             checkpoint=core.Checkpoint(policy, "p", (choice,) * choices))
+            return core.delivered_request(plan, "W")
+        self.assertEqual(replay(), core.Revision("t_2", "d_0123456789ab"))
+        for other in ({"policy": "auto"}, {"period": "q"}, {"why": "X"}, {"decision": "d_1"}, {"choices": 0}):
+            self.assertIsNone(replay(**other))  # type: ignore[arg-type]
+
+    def test_a_write_is_the_runs_only_after_the_second_it_started(self) -> None:
+        for kind, result in ((core.DEFINE, "the Define run that completed"), (core.SYNTHESIS, "the Arena's synthesis")):
+            for written, failure in ((9_999_999_999, f"spec.md is older than {result}"),
+                                     (10_999_999_999, f"spec.md is not shown to be written by {result}: it dates from the "
+                                                      "second that run started"), (11_000_000_000, None)):
+                with self.subTest(kind=kind, written=written):
+                    self.assertEqual(core.authorship_failure("spec.md", written, 10, kind), failure)
+
+    def test_the_kind_of_a_define_card(self) -> None:
+        def arena(role: str) -> str:
+            return f"- Arena: `ar_012345` (role=`{role}`, target=`define`, vendor=`openai`)"
+        for header, mode, expected in (("", "feature", (core.DEFINE, None)), ("", "investigate", (core.INVESTIGATION, None)),
+                                       (arena("candidate"), "feature", (core.CANDIDATE, "ar_012345")),
+                                       (arena("judge"), "investigate", (core.SYNTHESIS, "ar_012345"))):
+            with self.subTest(header=header, mode=mode):
+                self.assertEqual(core.define_kind(header, mode), expected)
+
+    def test_each_state_names_its_own_next_step(self) -> None:
+        def step(*choices: str, policy: str = "ask", period: Optional[str] = "p", chosen_in: str = "p") -> str:
+            plan = core.Plan(self.TARGET, self.PRODUCER)
+            rows = tuple(core.OwnerChoice("d_1", choice, str(plan.version), chosen_in) for choice in choices)
+            return str(core.plan_status(core.Plan(self.TARGET, self.PRODUCER,
+                                                  checkpoint=core.Checkpoint(policy, period, rows)))["next_step"])
+        for shown, start in ((step(policy="auto", period=None), "Build does not wait for the owner."),
+                             (step("approve"), "The owner approved this exact plan."),
+                             (step(), "Build waits for the owner's approval. The owner reads"),
+                             (step("hold"), "The owner holds this plan, so Build waits."),
+                             (step(period=None), "Build waits for the owner's approval, but the setting was not turned on")):
+            with self.subTest(start=start):
+                self.assertTrue(shown.startswith(start), shown)
+        self.assertIn("No Define Card delivers the request yet.", step("request-changes"))
+        self.assertIn("That request no longer applies", step("request-changes", chosen_in="q"))
+        unset = core.choice_verdict(core.Plan(self.TARGET, self.PRODUCER, checkpoint=core.Checkpoint("ask")), "approve")
+        self.assertEqual((unset.allowed, unset.code), (False, "no_period"))
+
+    def test_only_feedback_that_reaches_define_as_given_is_accepted(self) -> None:
+        for why in ("W", "Add it.\n\tThen test it.", "Caf\u00e9", "x" * core.FEEDBACK_MAX_CHARS):
+            self.assertIsNone(core.feedback_failure(why), why[:20])
+        for why in (None, 7, "", " \n\t", "x" * (core.FEEDBACK_MAX_CHARS + 1), "a\x1b[31m", "a\rb", "a\u202e", "a\u3164",
+                    "a\udcff", "see holdout/a.md", "password: marker", "see /home/mallory/x"):
+            with self.subTest(why=str(why)[:20].encode("ascii", "backslashreplace")):
+                self.assertTrue((core.feedback_failure(why) or "").startswith("--why must be 1 to 4000 characters"))
+
+    def test_a_request_is_due_only_on_the_terms_its_row_recorded(self) -> None:
+        docs = (core.Document("spec.md", "a"), core.Document("acceptance.md", None))
+
+        def plan(*choices: core.OwnerChoice, policy: str = "ask", period: str = "p") -> core.Plan:
+            return core.Plan(self.TARGET, self.PRODUCER, docs, checkpoint=core.Checkpoint(policy, period, choices))
+
+        def recorded(*earlier: core.OwnerChoice, why: str = "W", card: str = "t_1", **changed: Any) -> core.OwnerChoice:
+            """The row the owner's request leaves after ``earlier`` choices, then ``changed`` behind its back."""
+            shown = plan(*earlier)
+            evidence = core.decision_evidence(shown, core.choice_terms(shown, "request-changes", why))
+            return core.OwnerChoice("d_2", "request-changes", str(shown.version), "p", card, {**evidence, **changed})
+        held = core.OwnerChoice("d_1", "hold", str(plan().version), "p")
+        for earlier in ((), (held,)):
+            request = recorded(*earlier)
+            self.assertEqual(core.request_due(plan(*earlier, request), "d_2"), request)
+        request = recorded()
+        refused: dict[str, core.Plan] = {
+            "nothing requested": plan(), "only held": plan(held), "another choice followed": plan(request, held),
+            "an unseen earlier choice": plan(held, request), "setting off": plan(request, policy="auto"),
+            "new enabling period": plan(request, period="q"), "another Card": plan(recorded(card="t_9")),
+            "another run": plan(recorded(run_id=9)), "other feedback": plan(recorded(inputs={"why": "X"})),
+            "unsafe feedback": plan(recorded(why="see holdout/a.md")),
+        }
+        for name, other in refused.items():
+            with self.subTest(name):
+                self.assertIsNone(core.request_due(other, "d_2"))
+        self.assertIsNone(core.request_due(plan(request), "d_1"), "another decision")
+        self.assertEqual(core.choice_terms(plan(), "approve").inputs, {})
+
+    def test_the_feedback_is_quoted_on_the_revision_card(self) -> None:
+        request = core.OwnerChoice("d_1", "request-changes", "v", "p", "t_1", {"inputs": {"why": "One.\n## Request\nTwo."}})
+        section = core.revision_section(core.Plan(self.TARGET, self.PRODUCER), request)
+        self.assertIn("Define Card `t_1` delivered and requested changes (decision `d_1`)", section)
+        self.assertIn("quoted:\n\n> One.\n> ## Request\n> Two.\n\n", section)
+
+    def test_text_is_shown_inert_and_whole(self) -> None:
+        places = {"/srv/a": "<home-a>", "/srv/a/repo": "<repository>"}
+        for text, lines, shortened in (
+                ("a\tb\r\n\nc", ["a\tb", "", "c"], 0), ("a\n", ["a"], 0), ("", [], 0),
+                ("\x1b\u202e\u3164\u00e9", ["<U+001B><U+202E><U+3164>\u00e9"], 0),
+                ("/srv/a/repo/x /srv/a/y /srv/a-b", ["<repository>/x <home-a>/y /srv/a-b"], 2),
+                ("/srv/a /home/mallory/n /root/k", ["<home-a> <home>/n <home>/k"], 3)):
+            with self.subTest(text=text):
+                self.assertEqual(core.inert_lines(text, places), (lines, shortened))
+
+    def test_a_review_is_every_line_behind_its_identity(self) -> None:
+        docs = (core.Document("spec.md", "One\n/srv/a/x\n"), core.Document("acceptance.md", None))
+        plan = core.Plan(self.TARGET, self.PRODUCER, docs, {"/srv/a": "<repository>"})
+        shown = core.render_review(plan)
+        self.assertEqual(shown, (
+            "Plan review: preview only. Nothing is recorded, approved or started.\nRepository: acme/svc\n"
+            f"Workstream: {WS}\nProduced by: Define Card t_1, run 1\nVersion: {plan.version}\nState: auto\n"
+            f"spec.md: sha256 {docs[0].sha256}, 13 bytes, 2 lines\nacceptance.md: not delivered by this Define result\n"
+            "1 host location(s) are shortened to a <label>; the rest of each path is shown.\n"
+            "Each document line starts with '| '. Control and invisible characters show as <U+XXXX>.\n\n"
+            "===== spec.md =====\n| One\n| <repository>/x\n===== end of spec.md =====\n"))
+        self.assertTrue(core.render_review(plan, "hold").startswith(
+            "Plan review: read this exact plan before you confirm 'hold'. Nothing is recorded until you do.\n"))
+
+
 class TestReview(unittest.TestCase):
     def test_a_completed_define_is_shown_whole_and_nothing_changes(self) -> None:
         with _owner() as fx:
@@ -470,71 +739,12 @@ class TestReview(unittest.TestCase):
             fx.write()
             self.assertEqual(fx.status()["state"], "auto")
 
-    def test_authorship_needs_a_recorded_start(self) -> None:
-        for started in (None, 0, -1, "1798028911", 1.5):
-            with self.subTest(started=started):
-                self.assertIn("whose start is not recorded",
-                              core.authorship_failure("spec.md", 1 << 62, started, core.DEFINE) or "")
-        self.assertIsNone(core.authorship_failure("spec.md", 2_000_000_000, 1, core.DEFINE))
-
     def test_a_reregistered_repository_keeps_its_plan(self) -> None:
         with _owner() as fx:
             fx.defined()
             version = fx.status()["version"]
             _set_repo_field("acme-svc", path=str(fx.home / "dev" / "moved"), merge_policy="auto")
             self.assertEqual(fx.status()["version"], version)
-
-    def test_producer_selection(self) -> None:
-        def card(card_id: str, status: str = "done", kind: str = core.DEFINE, run: int = 1,
-                 outcome: Optional[str] = "completed") -> core.DefineFacts:
-            return core.DefineFacts(card_id, status, kind, None, ((run, outcome),) if run else ())
-
-        new = card("new", run=5)
-        cases: tuple[tuple[str, list[core.DefineFacts], Any], ...] = (
-            ("archived after completion", [card("new", "archived", run=5)], 5),
-            ("superseded stuck Define", [card("old", "blocked", outcome="blocked"), new], 5),
-            ("superseded never-run Define", [card("old", "archived", run=0), new], 5),
-            ("older Define still queued", [card("old", "ready", run=0), new], "ambiguous"),
-            ("older Define ran later", [card("old", run=6), new], "ambiguous"),
-            ("done without a completed run", [card("new", run=0)], "has not completed"),
-            ("last attempt failed", [core.DefineFacts("new", "done", core.DEFINE, None,
-                                                      ((5, "completed"), (6, "crashed")))], "has not completed"),
-            ("unjudged Arena before it", [card("c1", kind=core.CANDIDATE), new], 5),
-            ("unjudged Arena after it", [new, card("c1", kind=core.CANDIDATE)], "has not been judged"),
-            ("abandoned Arena after it", [new, card("c1", "archived", core.CANDIDATE)], 5),
-            ("investigation after it", [new, card("i", "running", core.INVESTIGATION)], 5),
-            ("investigation only", [card("i", kind=core.INVESTIGATION)], "report-only"),
-            ("abandoned Arena only", [card("c1", "archived", core.CANDIDATE)], "No Define result"),
-            ("nothing", [], "No Define result"),
-        )
-        for name, cards, expected in cases:
-            with self.subTest(name):
-                found = core.current_producer(cards, frozenset({("new", core.DEFINE)}))
-                if isinstance(expected, int):
-                    self.assertEqual(found, core.Producer("new", expected, core.DEFINE))
-                else:
-                    self.assertIn(expected, getattr(found, "next_step", ""))
-        self.assertIsInstance(core.current_producer([new], frozenset({("new", core.SYNTHESIS)})), core.NotReady)
-
-    def test_only_a_spawn_recorded_for_this_repository_proves_an_origin(self) -> None:
-        row = {"decision": "start_workstream", "result": "spawned", "repo_slug": "acme-svc", "card_id": "t_1", "evidence": {}}
-        arena = {**row, "decision": "spawn_arena", "evidence": {"judge_task_id": "t_2"}}
-        self.assertEqual(core.proven_producers([row, arena], "acme-svc"),
-                         {("t_1", core.DEFINE), ("t_2", core.SYNTHESIS)})
-        for other in ({**row, "decision": "note"}, {**row, "result": "failed"}, {**row, "repo_slug": "acme-other"},
-                      {**row, "card_id": None}, {**arena, "evidence": {"judge_task_id": None}}):
-            with self.subTest(other=other):
-                self.assertEqual(core.proven_producers([other], "acme-svc"), frozenset())
-
-    def test_version_changes_with_each_binding(self) -> None:
-        target, producer = core.Target("/b", "acme/svc", WS), core.Producer("t_1", 1, core.DEFINE)
-        docs = (core.Document("spec.md", "a"), core.Document("acceptance.md", None))
-        versions = [core.plan_version(*args) for args in (
-            (target, producer, docs), (core.Target("/c", "acme/svc", WS), producer, docs),
-            (core.Target("/b", "acme/x", WS), producer, docs), (core.Target("/b", "acme/svc", "w"), producer, docs),
-            (target, core.Producer("t_2", 1, core.DEFINE), docs), (target, core.Producer("t_1", 2, core.DEFINE), docs),
-            (target, producer, (docs[0], core.Document("acceptance.md", ""))))]
-        self.assertEqual(len(set(versions)), len(versions))
 
 
 class TestCheckpoint(unittest.TestCase):
@@ -986,66 +1196,6 @@ class TestCheckpoint(unittest.TestCase):
             self.assertEqual(_trail_rows("spawn_build"), [])
             self.assertTrue(fx.build()["ok"])
 
-    def test_state_follows_only_the_newest_owner_choice_on_these_exact_terms(self) -> None:
-        target, producer = core.Target("/b", "acme/svc", WS), core.Producer("t_1", 1, core.DEFINE)
-        docs = (core.Document("spec.md", "a"), core.Document("acceptance.md", None))
-        version, period = core.plan_version(target, producer, docs), "a" * 32
-
-        def row(choice: str = "approve", **other: Any) -> dict[str, Any]:
-            evidence = {"schema": 1, "choice": choice, "version": version, "period": period, **other.pop("evidence", {})}
-            return {"id": "d_1", "decision": "plan_decision", "actor": "cli", "phase": "define", "repo_slug": "acme-svc",
-                    "evidence": evidence, **other}
-        cases: tuple[tuple[str, list[dict[str, Any]], str], ...] = (
-            ("none", [], "awaiting"), ("approve", [row()], "approved"), ("hold", [row("hold")], "held"),
-            ("later hold", [row(), row("hold")], "held"), ("later approve", [row("hold"), row()], "approved"),
-            ("other version", [row(evidence={"version": "f" * 64})], "awaiting"),
-            ("other period", [row(evidence={"period": "b" * 32})], "awaiting"),
-            ("newer choice on another version", [row(), row("hold", evidence={"version": "f" * 64})], "awaiting"),
-            ("unknown choice", [row(), row("maybe")], "awaiting"),
-            ("unknown schema", [row(), row(evidence={"schema": 2})], "awaiting"),
-            ("unreadable evidence", [row(), {**row(), "evidence": None}], "awaiting"),
-            ("agent", [row(actor="orchestrator")], "awaiting"), ("worker", [row(actor="worker")], "awaiting"),
-            ("another phase", [row(phase="build")], "awaiting"), ("another name", [row(decision="note")], "awaiting"),
-            ("another Repository", [row(repo_slug="acme-x")], "awaiting"),
-            ("unrelated later rows", [row(), row("hold", actor="human"), row("hold", decision="note")], "approved"),
-        )
-        for name, rows, state in cases:
-            with self.subTest(name):
-                choices = core.owner_choices(rows, "acme-svc")
-                plan = core.Plan(target, producer, docs, checkpoint=core.Checkpoint("ask", period, choices))
-                self.assertEqual(core.plan_state(plan), state)
-                self.assertEqual(core.build_refusal(plan) is None, state == "approved")
-                auto = core.Plan(target, producer, docs, checkpoint=core.Checkpoint("auto", None, choices))
-                self.assertEqual((core.plan_state(auto), core.build_refusal(auto)), ("auto", None))
-                self.assertEqual(core.choice_verdict(auto, "approve").code, "auto")
-                waiting = core.Plan(target, core.NotReady("Wait."), checkpoint=plan.checkpoint)
-                self.assertEqual((core.plan_state(waiting), core.build_refusal(waiting)), ("not_ready", "Wait."))
-                self.assertEqual(core.choice_verdict(waiting, "approve").code, "not_ready")
-                expected = {"awaiting": ("allowed", "allowed"), "held": ("allowed", "standing"),
-                            "approved": ("standing", "settled")}[state]
-                self.assertEqual(tuple(core.choice_verdict(plan, c).code for c in ("approve", "hold")), expected)
-                for verdict in (core.choice_verdict(p, c) for p in (plan, auto, waiting) for c in ("approve", "hold")):
-                    self.assertEqual(verdict.allowed, verdict.code == "allowed")
-        unknown = core.choice_verdict(plan, "maybe")
-        self.assertEqual((unknown.allowed, unknown.code), (False, "unknown_choice"))
-
-    def test_confirmation_terms_change_with_each_binding(self) -> None:
-        def digest(choice: str = "approve", board: str = "/b", repo: str = "acme/svc", run: int = 1, text: str = "a",
-                   period: str = "p", earlier: int = 0) -> str:
-            earlier_choices = (core.OwnerChoice("d", "hold", "v", "p"),) * earlier
-            plan = core.Plan(core.Target(board, repo, WS), core.Producer("t_1", run, core.DEFINE),
-                             (core.Document("spec.md", text),), checkpoint=core.Checkpoint("ask", period, earlier_choices))
-            return core_dh.intent_digest(core.choice_terms(plan, choice))
-        terms = [digest(), digest("hold"), digest(board="/c"), digest(repo="acme/x"), digest(run=2), digest(text="b"),
-                 digest(period="q"), digest(earlier=1)]
-        self.assertEqual(len(set(terms)), len(terms))
-        policy = [core_dh.intent_digest(core.policy_terms(*args)) for args in (
-            ("acme/svc", "auto", None, "ask"), ("acme/x", "auto", None, "ask"), ("acme/svc", "invalid", None, "ask"),
-            ("acme/svc", "ask", "p", "auto"), ("acme/svc", "ask", "q", "auto"))]
-        self.assertEqual(len(set(policy)), len(policy))
-        with self.assertRaises(ValueError):
-            core.policy_terms("acme/svc", "auto", None, "off")
-
 
 class TestRevision(unittest.TestCase):
     AGAIN = AssertionError("asked to confirm a request that is already recorded")
@@ -1365,46 +1515,6 @@ class TestRevision(unittest.TestCase):
             fx.write()
             fx.complete(sent["revision_card_id"])
             self.assertEqual(retries(), before)
-
-    def test_a_request_settles_its_version_for_every_later_choice(self) -> None:
-        target, producer = core.Target("/b", "acme/svc", WS), core.Producer("t_1", 1, core.DEFINE)
-        version = core.plan_version(target, producer, ())
-
-        def codes(*choices: core.OwnerChoice) -> list[tuple[bool, str]]:
-            plan = core.Plan(target, producer, checkpoint=core.Checkpoint("ask", "p", choices))
-            self.assertEqual(core.plan_state(plan), "changes_requested")
-            self.assertIsNotNone(core.build_refusal(plan))
-            verdicts = [core.choice_verdict(plan, "approve"), core.choice_verdict(plan, "hold"),
-                        core.choice_verdict(plan, "request-changes", "W"), core.choice_verdict(plan, "request-changes", "X")]
-            return [(verdict.allowed, verdict.code) for verdict in verdicts]
-        request = core.OwnerChoice("d_1", "request-changes", version, "p", "t_1", {"inputs": {"why": "W"}})
-        settled, again = (False, "settled"), (True, "allowed")
-        self.assertEqual(codes(request), [settled, settled, (False, "standing"), settled])
-        for later in (core.OwnerChoice("d_2", "approve", "f" * 64, "p"), core.OwnerChoice("d_2", "", "", "")):
-            self.assertEqual(codes(request, later), [settled, settled, again, again])
-
-    def test_only_a_proven_stamped_card_is_shown_as_the_revision(self) -> None:
-        stamp = core.revision_stamp("a" * 64, "d_0123456789ab")
-        self.assertEqual(core.revision_decision(f"## Card\n{stamp}"), "d_0123456789ab")
-        for header in ("", stamp.replace("- Rev", "> - Rev"), stamp.replace("d_0123456789ab", "d_x")):
-            self.assertIsNone(core.revision_decision(header))
-        card = core.DefineFacts("t_2", "ready", core.DEFINE, None, (), "d_0123456789ab")
-        for proven, revision in ((frozenset({("t_2", core.DEFINE)}), core.Revision("t_2", "d_0123456789ab")), (frozenset(), None)):
-            result = core.current_producer([card], proven)
-            assert isinstance(result, core.NotReady)
-            self.assertEqual(result.revision, revision)
-        self.assertEqual(core.proven_producers([{"decision": "spawn_revision", "result": "spawned", "repo_slug": "acme-svc",
-                                                 "card_id": "t_2", "evidence": {}}], "acme-svc"), {("t_2", core.DEFINE)})
-
-        def replay(policy: str = "ask", period: str = "p", why: str = "W", decision: str = "d_0123456789ab",
-                   choices: int = 1) -> Optional[core.Revision]:
-            choice = core.OwnerChoice(decision, "request-changes", "v", period, "t_1", {"inputs": {"why": why}})
-            plan = core.Plan(core.Target("/b", "acme/svc", WS), core.NotReady("Wait.", core.Revision("t_2", "d_0123456789ab")),
-                             checkpoint=core.Checkpoint(policy, "p", (choice,) * choices))
-            return core.delivered_request(plan, "W")
-        self.assertEqual(replay(), core.Revision("t_2", "d_0123456789ab"))
-        for other in ({"policy": "auto"}, {"period": "q"}, {"why": "X"}, {"decision": "d_1"}, {"choices": 0}):
-            self.assertIsNone(replay(**other))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
