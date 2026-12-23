@@ -250,7 +250,8 @@ class TestImportGraph(unittest.TestCase):
             "foundation.kanban_subscribe": set(),
             "foundation.store_kanban": {"foundation.kanban_subscribe", "foundation.vocabulary"},
             "foundation.journey_contract": set(),
-            "foundation.ports": {"foundation.journey_contract"},
+            "foundation.change_identity": set(),
+            "foundation.ports": {"foundation.change_identity", "foundation.journey_contract"},
             "foundation.registries": {"foundation.journey_contract", "foundation.ports", "foundation.validators",
                                       "foundation.vocabulary"},
         }

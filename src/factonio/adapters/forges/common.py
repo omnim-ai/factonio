@@ -8,7 +8,18 @@ import shlex
 import subprocess
 from typing import Any, Mapping, Optional
 
-from ...foundation.ports import ChangeId, CloseChangeReq, CloseChangeResult, ForgeError, LandReq, LandResult
+from ...foundation.ports import (
+    ChangeId,
+    ChangeSummary,
+    CloseChangeReq,
+    CloseChangeResult,
+    CreateChangeReq,
+    ForgeAdapter,
+    ForgeError,
+    LandReq,
+    LandResult,
+    RepoIdentity,
+)
 from ...foundation.validators import require_clean_str, validate_change_id, validate_full_sha
 from ...foundation.vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS
 
@@ -69,6 +80,41 @@ def forge_sha(value: Any, what: str) -> str:
         return validate_full_sha(value, what)
     except ValueError as exc:
         raise ForgeError(str(exc)) from None
+
+
+def same_repo_path(left: Optional[str], right: Optional[str]) -> bool:
+    """Whether two repository paths on one host name the same repository (forges compare paths case-insensitively);
+    an unknown path never matches."""
+    return bool(left) and bool(right) and str(left).lower() == str(right).lower()
+
+
+def cross_source(adapter: ForgeAdapter, req: CreateChangeReq) -> Optional[RepoIdentity]:
+    """The repository holding the head branch when it is not the destination, else ``None``. A malformed source, or one
+    on another forge or host, raises ``ValueError``: one forge call cannot address both."""
+    if req.source_repo is None:
+        return None
+    source = adapter.parse_spec(req.source_repo.path, host=req.source_repo.host)
+    target = adapter.parse_spec(req.repo.path, host=req.repo.host)
+    if req.source_repo.forge != req.repo.forge or source.host != target.host:
+        raise ValueError(f"source repository {source.path!r} is not on the forge and host of {target.path!r}")
+    return None if same_repo_path(source.path, target.path) else source
+
+
+def creation_mismatch(req: CreateChangeReq, source: Optional[RepoIdentity], found: ChangeSummary) -> Optional[str]:
+    """How the live ``found`` differs from the Change ``req`` asked for (``source``: `cross_source`), or ``None`` when
+    it is exactly that one. An identity the forge left unknown is a difference."""
+    want_source = (source or req.repo).path
+    problems = [f"{what} {actual!r}, expected {expected!r}" for what, actual, expected in (
+        ("head", found.head_sha, req.head_sha.lower()), ("head branch", found.head_branch, req.head_branch),
+        ("base branch", found.base_branch, req.base_branch), ("state", found.state, "open")) if actual != expected]
+    problems += [f"{what} repository {actual!r}, expected {expected!r}" for what, actual, expected in (
+        ("source", found.source_repo, want_source), ("target", found.target_repo, req.repo.path))
+        if not same_repo_path(actual, expected)]
+    if found.is_cross_repository is (source is None):
+        problems.append(f"is_cross_repository {found.is_cross_repository}")
+    if req.draft and not found.draft:
+        problems.append("not a draft")
+    return "; ".join(problems) or None
 
 
 def validated_land(req: LandReq, forge: str, *, methods: tuple[str, ...] = MERGE_METHODS) -> tuple[ChangeId, str]:
