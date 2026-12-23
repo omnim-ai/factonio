@@ -497,6 +497,17 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         self.assertEqual(rc.lane_cards({"panel_lanes": [pair, {"verify_code_task_id": "t_c2"}]}),
                          {"t_c": "code", "t_h": "behavior", "t_c2": "code"})
 
+    def test_review_correction_delivery_a_round_reviewed_exactly_the_newest_delivery(self):
+        facts = self.facts({"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD})
+        build = self.card()
+        row = {"card_id": "t_1", "repo_slug": "Acme-Svc", "evidence": {"head_sha": self.HEAD, "pr_number": 7}}
+        for builds, change, ok in (([build], {}, True), ([build], {"card_id": None}, True), ([build, build], {}, True),
+                                   ([build, build], {"card_id": ""}, False), ([build], {"card_id": "t_0"}, False),
+                                   ([build], {"repo_slug": "acme-other"}, False), ([build], {"repo_slug": None}, False),
+                                   ([build], {"evidence": {"head_sha": self.HEAD, "pr_number": 8}}, False)):
+            with self.subTest(builds=len(builds), change=change):
+                self.assertIs(rc.round_reviewed(facts, {**row, **change}, builds, self.CHANGE), ok)
+
     def test_review_correction_delivery_the_route_keeps_the_reviewed_target_and_refuses_a_contradicting_request(self):
         change, local = rc.ReviewTarget(7, None, None, self.HEAD), rc.ReviewTarget(None, "feat/x", "dev", self.HEAD)
         stacked = "## Card\n- Target base branch: `feat/p`\n- Stack parent Change: `acme/svc#5`\n"
