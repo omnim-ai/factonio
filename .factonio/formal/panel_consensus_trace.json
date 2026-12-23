@@ -15,16 +15,21 @@
     "pending_count",
     "known_vendors",
     "distinct_vendor_count",
+    "code_count",
+    "behavior_count",
+    "code_vendors",
     "consensus",
     "merge_allowed",
     "has_disagreement"
   ],
   "set_vars": [
-    "known_vendors"
+    "known_vendors",
+    "code_vendors"
   ],
   "event_actions": {
     "init": [],
     "add_lane": [
+      "role",
       "vendor",
       "status",
       "bucket"

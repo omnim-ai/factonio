@@ -34,12 +34,14 @@ from ..trail.countersign import (
 from ..foundation.validators import is_full_sha
 from .absorption import exact_verified_head
 from ..verification.panel import (
-    expected_panel_lane_ids,
     explicit_verify_verdict,
     load_panel_lanes,
     local_branch_verification_status,
     parse_json_dict,
+    panel_roster,
     parse_panel_tag,
+    recorded_lane_ids,
+    recorded_panel_roster,
     summarize_panel,
     valid_mechanical_checks_receipt,
     verdict_bucket,
@@ -148,29 +150,20 @@ def _card_verdict_refusal(task: Mapping[str, Any], runs: list[dict[str, Any]]) -
     return f"Verify card {task.get('id')} is {task.get('status') or 'unknown'} with verdict {verdict or 'none'}"
 
 
-def _roster_lane_ids(evidence: Mapping[str, Any]) -> list[str]:
-    """Non-empty string Code / Behavior Check task ids recorded in the active row's ``panel_lanes`` (deduplicated)."""
-    lanes = evidence.get("panel_lanes")
-    ids = [lane[key].strip() for lane in (lanes if isinstance(lanes, list) else []) if isinstance(lane, dict)
-           for key in (*_LANE_KEYS["code"], *_LANE_KEYS["behavior"])
-           if isinstance(lane.get(key), str) and lane[key].strip()]
-    return list(dict.fromkeys(ids))
-
-
 def _panel_outcome(panel_id: str, evidence: Mapping[str, Any]) -> VerifyOutcome:
     """Fail-closed consensus over the roster of the active ``spawn_verify`` row itself (never re-queried); only a
-    complete roster whose every lane is done can be a countersignable ``reject`` / ``inconclusive``."""
+    whole roster (`panel_roster`) whose every lane is done can be a countersignable ``reject`` / ``inconclusive``."""
     lanes = load_panel_lanes(resolve_kanban_db_path(), panel_ids=[panel_id]).get(panel_id, [])
-    expected = _roster_lane_ids(evidence)
-    if not expected:
+    roster = panel_roster(evidence)
+    if not roster.lane_ids:
         return VerifyOutcome(f"Verification panel {panel_id} has no recorded lane roster; consensus cannot be proven",
                              panel_round="none")
-    summary = summarize_panel(panel_id, lanes, expected_lane_ids=expected)
+    summary = summarize_panel(panel_id, lanes, roster=roster)
     consensus = summary.get("consensus")
     if consensus == "pass" and summary.get("merge_allowed") is True:
         return VerifyOutcome(None, panel_round="pass")
     refusal = f"Verification panel {panel_id} consensus is {consensus}: {summary.get('reason')}"
-    if consensus not in COUNTERSIGN_VERDICTS or summary.get("missing_lane_ids") \
+    if consensus not in COUNTERSIGN_VERDICTS or roster.problem is not None or summary.get("missing_lane_ids") \
             or summary.get("completed_count") != summary.get("lane_count"):
         return VerifyOutcome(refusal, panel_round=str(consensus))
     workstreams = sorted({str(lane["workstream"]) for lane in lanes if lane.get("workstream")})
@@ -440,7 +433,7 @@ _RECEIPT_REF_KEYS = ("mechanical_verify_decision_id", "phase_3a_decision_id", "m
 def _round_card_ids(evidence: Mapping[str, Any]) -> set[str]:
     """Every Code / Behavior Check card id a round's evidence names (standard lanes and panel roster)."""
     keys = (*_LANE_KEYS["code"], *_LANE_KEYS["behavior"])
-    return {str(evidence[k]) for k in keys if evidence.get(k) is not None} | set(_roster_lane_ids(evidence))
+    return {str(evidence[k]) for k in keys if evidence.get(k) is not None} | set(recorded_lane_ids(evidence))
 
 
 def _receipt_refs(evidence: Mapping[str, Any], card_runs: Sequence[list[dict[str, Any]]]) -> list[str]:
@@ -647,9 +640,9 @@ def _local_panel_outcome(refusal: str, status: Mapping[str, Any], lanes: list[Ma
     panel_id = str(status.get("panel_id") or "")
     members = [str(lane["task_id"]) for lane in lanes if panel_id and lane.get("panel_id") == panel_id]
     workstreams = _card_workstreams(by_id, members)
-    roster = expected_panel_lane_ids(panel_id, [{"workstream": ws} for ws in workstreams]) if members else None
-    if roster is None or not set(roster) <= set(members):
-        return VerifyOutcome(refusal)  # an unknown roster or a missing lane never proves the consensus
+    roster = recorded_panel_roster(panel_id, [{"workstream": ws} for ws in workstreams]) if members else None
+    if roster is None or roster.problem is not None or not set(roster.lane_ids) <= set(members):
+        return VerifyOutcome(refusal)  # an unknown or broken roster or a missing lane never proves the consensus
     return VerifyOutcome(refusal, panel_id=panel_id, panel_consensus=str(status["consensus"]), workstreams=workstreams,
                          panel_round=str(status["consensus"]))
 

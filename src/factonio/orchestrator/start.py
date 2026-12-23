@@ -136,6 +136,18 @@ def build_investigate_card(ctx: dict[str, Any], *, mode: str, report_path: Optio
     return f"{ctx['escape_prefix']}[define] [investigate] {ctx['short_title']}", body
 
 
+_REQUEST_START = "\n## Request\n"
+_REQUEST_END = "\n\n## Instructions\nFollow the preloaded `factonio:define` skill."
+
+
+def define_request(body: Any) -> Optional[str]:
+    """The request of a `build_define_card` ``body``, ``None`` when it does not hold one. The first start and last end
+    marker bound it, so a request that quotes either is still returned whole."""
+    _, start, rest = str(body or "").partition(_REQUEST_START)
+    request, end, _ = rest.rpartition(_REQUEST_END)
+    return request.strip() or None if start and end else None
+
+
 DEFINE_MODE_LABELS = {
     "bug": "bug diagnosis",
     "refactor": "behavior-preserving refactor",
@@ -179,10 +191,8 @@ def build_define_card(
         f"- Acceptance Contract output path: `{acceptance_path}`\n"
         f"- Hidden Holdout directory: `{holdout_dir}`\n"
         + (f"- Regression test artifact directory: `{repro_dir}`\n" if repro_dir is not None else "")
-        + f"{ctx['issue_line']}{ctx['escape_line']}\n"
-        f"## Request\n{ctx['request'].strip()}\n\n"
-        f"## Instructions\n"
-        f"Follow the preloaded `factonio:define` skill. From this Card's own worktree, never the registered checkout, "
+        + f"{ctx['issue_line']}{ctx['escape_line']}"
+        f"{_REQUEST_START}{ctx['request'].strip()}{_REQUEST_END} From this Card's own worktree, never the registered checkout, "
         f"write `{spec_path}` (goals and acceptance criteria, non-goals, technical approach, verification commands, "
         f"and a task DAG whose unit count matches the reported `planned_units`), "
         f"and write hidden black-box verification scenarios under `{holdout_dir}` (never referenced inside `spec.md`).\n"
@@ -219,9 +229,10 @@ def enqueue_start_summaries(ctx: Mapping[str, Any], task_id: str, card_title: st
 
 def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, canon_mode: str, *, short_title: str,
                     go_direct: bool, read_only: bool, escaped_from: Optional[str], issue_number: Optional[int],
-                    unit: Optional[str], publish_policy: str) -> dict[str, Any]:
+                    unit: Optional[str], publish_policy: str, revision: tuple[str, str] = ("", "")) -> dict[str, Any]:
     """The first Card of a start (title, body, skill, completion contract) and its run paths. It creates the
-    Workstream's run directories, so start calls it only once the state check passed."""
+    Workstream's run directories, so start calls it only once the state check passed. ``revision`` is the
+    ``(header stamp, section)`` of a Define Card that returns the plan for changes (`plan_revision`)."""
     slug, full_repo, repo_path = str(repo["slug"]), str(repo["repo"]), str(repo["path"])
     spec_path = spec_file_path(workstream)
     holdout_dir = holdout_dir_path(workstream)
@@ -242,7 +253,8 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
         "mode_section": mode_section,
         "escape_prefix": "[escape] " if escaped_from else "",
         "escape_line": f"\nEscaped from: {escaped_from}\n" if escaped_from else "",
-        "issue_line": f"- GitHub Issue: {full_repo}#{int(issue_number)}\n" if issue_number is not None else "",
+        "issue_line": revision[0] + (
+            f"- GitHub Issue: {full_repo}#{int(issue_number)}\n" if issue_number is not None else ""),
         "escaped_from": escaped_from,
         "unit": unit,
     }
@@ -256,6 +268,8 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
             ctx, mode=canon_mode, spec_path=spec_path, holdout_dir=holdout_dir,
             report_path=report_path, acceptance_path=acceptance_path, repro_dir=repro_dir,
         )
+        if revision[1]:
+            card_body += "\n" + revision[1]
         journey_section = format_journey_section(repo_path)
         if journey_section:
             card_body += "\n" + journey_section

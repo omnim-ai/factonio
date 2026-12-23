@@ -29,7 +29,7 @@ from ..foundation.vocabulary import StateUnknown
 from ..trail import scrub_public
 from ..verification.panel import parse_unit_slug
 from ..verification.panel_parts.stamps import parse_specialist_stamp, specialist_stamp_line
-from .common import facade, phase_model_kwargs, require_unit_stamp, shell_block
+from .common import phase_model_kwargs, require_unit_stamp, shell_block
 from .verify_cards import local_diff_against, local_target_lines, local_verify_commands
 
 SPECIALIST_SKILL = "factonio:verify-specialist"
@@ -145,21 +145,12 @@ def _create(ctx: Mapping[str, Any], conn: Any, entry: Mapping[str, Any], create_
                        lane=f"specialist:{entry['reviewer']['id']}")
 
 
-def _subscribe(ctx: Mapping[str, Any], conn: Any, card_id: str) -> bool:
-    """Completion-wake subscription for an existing Card; any failure is ``False``, never a lost Card id."""
-    try:
-        return bool(facade().auto_subscribe_task(conn, card_id, session_id=ctx["session_id"]))
-    except Exception:  # advisory notification only: the Card exists and stays pending
-        return False
-
-
 def spawn_specialist_cards(ctx: Mapping[str, Any], conn: Any, plan: Mapping[str, Any],
                            create_card: CreateCard) -> dict[str, Any]:
-    """Create one Card per planned reviewer on the round's board ``conn``, in plan order, and return ``{"roster",
-    "specialists", "specialist_cards"}`` (`subscribe_specialists` adds ``subscribed`` once the round committed). A
-    reviewer whose creation fails for its own reason is recorded with ``card_id: None`` and a scrubbed
-    ``start_error`` (status ``not_started``); the creation gate's refusal or a store failure stops the whole round
-    instead (a ``state_unknown`` naming the reviewer), so no round is recorded without its reviewers."""
+    """Create one Card per planned reviewer on the round's board ``conn``, in plan order, and return the ``spawn_verify``
+    ``specialists`` roster (`verify_result.roster_result` renders it). A reviewer whose creation fails for its own
+    reason is recorded with ``card_id: None`` and a scrubbed ``start_error``; the creation gate's refusal or a store failure stops the
+    whole round instead (a ``state_unknown`` naming the reviewer), so no round is recorded without its reviewers."""
     outcomes: dict[int, tuple[Optional[str], Optional[str]]] = {}
     for i, entry in enumerate(plan["entries"]):
         try:
@@ -179,17 +170,5 @@ def spawn_specialist_cards(ctx: Mapping[str, Any], conn: Any, plan: Mapping[str,
                      "brief_sha256": brief_sha256(reviewer["brief"]),
                      "model_selection": model_selection(reviewer)["selection"],
                      "model": dict(entry["model"]["resolved"]), "card_id": card_id, "start_error": error})
-    roster = {"schema_version": ROSTER_SCHEMA_VERSION, "policy_revision": plan["policy_revision"],
-              "base_branch": plan["base_branch"], "reviewers": rows}
-    public = {"policy_revision": plan["policy_revision"], "reviewers": [
-        {"id": r["id"], "role": r["role"], "card_id": r["card_id"],
-         "status": "pending" if r["card_id"] else "not_started", "model": r["model"],
-         **({"start_error": r["start_error"]} if r["start_error"] else {})} for r in rows]}
-    return {"roster": roster, "specialists": public,
-            "specialist_cards": [r["card_id"] for r in rows if r["card_id"]]}
-
-
-def subscribe_specialists(ctx: Mapping[str, Any], conn: Any, out: Mapping[str, Any]) -> bool:
-    """Subscribe every created specialist Card (after its round committed): ``False`` when any subscription failed
-    (the Card stays ``pending``)."""
-    return all([_subscribe(ctx, conn, card) for card in out["specialist_cards"]])
+    return {"schema_version": ROSTER_SCHEMA_VERSION, "policy_revision": plan["policy_revision"],
+            "base_branch": plan["base_branch"], "reviewers": rows}

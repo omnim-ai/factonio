@@ -39,7 +39,7 @@ from tests._mechanical_verify import (
     _store, start_change_base_stub,
 )
 from tests._repo_fixtures import SHA as PR_SHA
-from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
+from tests._repo_fixtures import TWO_VENDORS, _cli, _complete, _get_task, _task_count, _tools, _trail_rows
 
 setUpModule = approval_stubbed(start_change_base_stub)
 
@@ -1626,10 +1626,9 @@ class TestSpawnGate(unittest.TestCase):
             ok = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
                                          pr_gate_fn=_GateStub(_green(head)))
             self.assertTrue(ok["ok"], ok)
-            self.assertEqual(len(ok["spawned_cards"]), 4)
-            for lane in ok["panel"]["lanes"]:
-                for key in ("verify_code_task_id", "verify_behavior_task_id"):
-                    self.assertIn("## Mechanical Verification Receipt", _get_task(lane[key]).body)
+            self.assertEqual(len(ok["spawned_cards"]), 3)
+            for card_id in ok["spawned_cards"]:
+                self.assertIn("## Mechanical Verification Receipt", _get_task(card_id).body)
 
     def test_mechanical_checks_failure_blocks_with_actionable_public_errors(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -2132,10 +2131,10 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
                                           pr_gate_fn=_GateStub(_green(head)), unit="web")
             self.assertTrue(res["ok"], res)
-            self.assertEqual((res["unit"], res["mechanical_verify"]["unit"], len(res["spawned_cards"])), ("web", "web", 4))
-            for lane in res["panel"]["lanes"]:
-                bb = _get_task(lane["verify_behavior_task_id"]).body
-                self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{holdout_dir_path(WORKSTREAM) / 'web'}`")
+            self.assertEqual((res["unit"], res["mechanical_verify"]["unit"], len(res["spawned_cards"])), ("web", "web", 3))
+            bb = _get_task(res["verify_behavior_task_id"]).body
+            self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{holdout_dir_path(WORKSTREAM) / 'web'}`")
+            for lane in res["panel"]["lanes"][:-1]:
                 diff = _get_task(lane["verify_code_task_id"]).body
                 self.assertNotIn("Hidden Holdout directory", diff)
                 self.assertNotIn(str(holdout_dir_path(WORKSTREAM)), diff)
@@ -2296,8 +2295,8 @@ class TestSurfaces(unittest.TestCase):
                     self.assertEqual((full["verification_mode"]["diff_mode"], full["blackbox_mode"]),
                                      ("full", "full"))
                     self.assertEqual((len(full["spawned_cards"]), _task_count() - before), (2, 2))
-            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--head-sha", head,
-                               "--no-ui")
+            _complete(fast["verify_code_task_id"], "pass", head_sha=head)  # newer rounds replaced this one while it ran
+            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target[:-1], "--no-ui")
             self.assertEqual(code, 0, out)
             self.assertIn("Verification: diff_mode=fast_path blackbox_mode=mechanical_only", out)
             code, _, err = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target, "--no-ui", "--has-ui")

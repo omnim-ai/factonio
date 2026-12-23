@@ -56,29 +56,30 @@ _INVALID_TRACE = "invalid trace: "  # the formal backends' invalid-trace error p
 _CHECK_STEPS = (("run", "tlc"), ("test", "replay"))
 
 # (trace_id, steps): `add_lane` appends a lane; `resolve_pending_lane` completes the first pending lane.
+# Together they cover a passing new (2 + 1) and historical (2 + 2) panel, Code-only prefixes, a Behavior Check whose
+# vendor cannot rescue one Code family, unknown vendors, dissent and a pending lane that resolves.
+def _add(role: str, vendor: str, bucket: str) -> tuple[str, dict[str, str]]:
+    status = "running" if bucket == "pending" else "done"
+    return "add_lane", {"role": f"verify-{role}", "vendor": vendor, "status": status, "bucket": bucket}
+
+
 PANEL_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, str]], ...]], ...] = (
     ("two_vendor_pass", (
-        ("add_lane", {"vendor": "openai", "status": "done", "bucket": "pass"}),
-        ("add_lane", {"vendor": "anthropic", "status": "done", "bucket": "pass"}),
+        _add("code", "openai", "pass"), _add("code", "anthropic", "pass"), _add("behavior", "openai", "pass"),
+        _add("behavior", "anthropic", "pass"),
     )),
     ("single_vendor_degenerate", (
-        ("add_lane", {"vendor": "openai", "status": "done", "bucket": "pass"}),
-        ("add_lane", {"vendor": "openai", "status": "done", "bucket": "pass"}),
-        ("add_lane", {"vendor": "unknown", "status": "done", "bucket": "pass"}),
+        _add("code", "openai", "pass"), _add("code", "openai", "pass"), _add("code", "unknown", "pass"),
+        _add("behavior", "anthropic", "pass"),
     )),
     ("reject_dominates_disagreement", (
-        ("add_lane", {"vendor": "openai", "status": "done", "bucket": "pass"}),
-        ("add_lane", {"vendor": "anthropic", "status": "done", "bucket": "reject"}),
-        ("add_lane", {"vendor": "google", "status": "done", "bucket": "inconclusive"}),
+        _add("code", "openai", "pass"), _add("behavior", "anthropic", "reject"), _add("code", "google", "inconclusive"),
     )),
     ("inconclusive_blocks_merge", (
-        ("add_lane", {"vendor": "openai", "status": "done", "bucket": "pass"}),
-        ("add_lane", {"vendor": "anthropic", "status": "done", "bucket": "inconclusive"}),
-        ("add_lane", {"vendor": "google", "status": "done", "bucket": "pass"}),
+        _add("code", "openai", "pass"), _add("code", "anthropic", "pass"), _add("behavior", "google", "inconclusive"),
     )),
     ("incomplete_pass_stays_pending", (
-        ("add_lane", {"vendor": "openai", "status": "running", "bucket": "pending"}),
-        ("add_lane", {"vendor": "anthropic", "status": "done", "bucket": "pass"}),
+        _add("code", "openai", "pass"), _add("code", "anthropic", "pass"), _add("behavior", "unknown", "pending"),
         ("resolve_pending_lane", {"bucket": "pass"}),
     )),
 )
@@ -249,6 +250,7 @@ def _load(name: str) -> types.ModuleType:
 
 def _panel_state(result: dict[str, Any]) -> dict[str, Any]:
     verdicts = result["verdicts"]
+    code = [lane for lane in result["lanes"] if lane.get("phase") == "verify-code"]
     return {
         "lane_count": result["lane_count"],
         "completed_count": result["completed_count"],
@@ -258,6 +260,9 @@ def _panel_state(result: dict[str, Any]) -> dict[str, Any]:
         "pending_count": len(verdicts["pending"]),
         "known_vendors": list(result["vendors"]),
         "distinct_vendor_count": result["distinct_vendor_count"],
+        "code_count": len(code),
+        "behavior_count": sum(lane.get("phase") == "verify-behavior" for lane in result["lanes"]),
+        "code_vendors": sorted({lane["vendor"] for lane in code} & set(result["vendors"])),
         "consensus": result["consensus"],
         "merge_allowed": result["merge_allowed"],
         "has_disagreement": result["has_disagreement"],
@@ -267,7 +272,7 @@ def _panel_state(result: dict[str, Any]) -> dict[str, Any]:
 def _apply_panel_step(lanes: list[dict[str, Any]], event: str, args: dict[str, str]) -> None:
     if event == "add_lane":
         done = args["status"] == "done"
-        lanes.append({"phase": "verify-code", "task_id": f"t_lane{len(lanes) + 1}", "vendor": args["vendor"],
+        lanes.append({"phase": args["role"], "task_id": f"t_lane{len(lanes) + 1}", "vendor": args["vendor"],
                       "status": args["status"], "verdict": args["bucket"] if done else None})
         return
     pending = next(lane for lane in lanes if lane["status"] != "done")
