@@ -7,6 +7,7 @@ result is normalized into `ports` shapes; policy, trail rows and the Information
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from dataclasses import replace
@@ -51,6 +52,8 @@ from ...foundation.vocabulary import duration_or_none
 from .common import (
     close_outcome,
     command_error,
+    creation_mismatch,
+    cross_source,
     dict_field,
     forge_sha,
     json_list,
@@ -58,6 +61,7 @@ from .common import (
     list_field,
     land_refusal,
     require_ok,
+    same_repo_path,
     shell_command,
     text_field,
     validated_close,
@@ -78,6 +82,8 @@ _GREEN_PIPELINE_STATUSES = ("success", "skipped")
 # "semi-linear", still adds a merge commit, so it cannot honour a `rebase` landing).
 _LINEAR_MERGE_METHODS = ("ff",)
 _MR_URL_RE = re.compile(r"https?://\S+/-/merge_requests/\d+")
+_MR_WEB_URL_RE = re.compile(r"https?://[^/\s]+/(\S+)/-/merge_requests/([1-9][0-9]*)")
+_DRAFT_TITLE_RE = re.compile(r"\s*(\[draft\]|\(draft\)|draft:)", re.IGNORECASE)
 
 
 def _is_head(value: Any, head_sha: str) -> bool:
@@ -146,12 +152,31 @@ def threads_from_discussion(discussion: Mapping[str, Any]) -> list[ReviewThread]
     return []
 
 
+def _project_id(value: Any) -> Optional[int]:
+    """A GitLab project id (a positive integer, never coerced), else ``None``."""
+    return value if type(value) is int and value > 0 else None
+
+
+def _mr_target_path(mr: Mapping[str, Any]) -> Optional[str]:
+    """The target project path GitLab attests for this MR: ``references.full`` (``group/project!iid``), else its
+    ``web_url``; ``None`` when neither names this MR's ``iid``."""
+    path, bang, iid = text_field(dict_field(mr, "references"), "full").rpartition("!")
+    if not bang:
+        found = _MR_WEB_URL_RE.fullmatch(text_field(mr, "web_url"))
+        path, iid = found.groups() if found else ("", "")
+    return path if path and iid == str(mr.get("iid")) else None
+
+
 def _mr_summary(mr: Mapping[str, Any]) -> ChangeSummary:
+    """An MR names its source project only by id, so a cross-project ``source_repo`` stays unknown here."""
+    target = _mr_target_path(mr)
     return ChangeSummary(
         change_id=validate_change_id(mr.get("iid"), forge="gitlab"), head_branch=text_field(mr, "source_branch"),
         base_branch=text_field(mr, "target_branch"), head_sha=text_field(mr, "sha").lower(),
         title=text_field(mr, "title"), draft=mr.get("draft") is True or mr.get("work_in_progress") is True,
-        url=text_field(mr, "web_url") or None,
+        url=text_field(mr, "web_url") or None, source_repo=None if _mr_cross_project(mr) else target, target_repo=target,
+        source_project_id=_project_id(mr.get("source_project_id")),
+        target_project_id=_project_id(mr.get("target_project_id")),
     )
 
 
@@ -192,8 +217,8 @@ def _attested_commit(mr: Mapping[str, Any]) -> Optional[str]:
 
 def _mr_cross_project(mr: Mapping[str, Any]) -> bool:
     """Fail closed: cross-project (a fork) unless source and target project ids are the same positive integer."""
-    ids = [mr.get(key) for key in ("source_project_id", "target_project_id")]
-    return not (all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids) and ids[0] == ids[1])
+    source = _project_id(mr.get("source_project_id"))
+    return source is None or source != _project_id(mr.get("target_project_id"))
 
 
 def _source_branch_path(mr: Mapping[str, Any], iid: int) -> str:
@@ -306,7 +331,29 @@ class GitLabForgeAdapter:
             url=summary.url or self.change_url(repo, iid),
             had_previous_passing_ci=self._had_previous_passing_ci(repo, iid, head_sha),
             is_cross_repository=_mr_cross_project(mr),
+            source_repo=summary.source_repo or self._project_path(repo, summary.source_project_id),
+            target_repo=summary.target_repo, source_project_id=summary.source_project_id,
+            target_project_id=summary.target_project_id,
         )
+
+    def _project_path(self, repo: RepoIdentity, project_id: Optional[int]) -> Optional[str]:
+        """The path of project ``project_id`` on ``repo``'s host; ``None`` when it cannot be read (a private or deleted
+        fork), which leaves the source unknown instead of hiding the rest of the Change."""
+        if project_id is None:
+            return None
+        try:
+            data = json_object(self._api(repo, "", project=f"projects/{project_id}"), "glab api projects")
+        except ForgeError:
+            return None
+        return (text_field(data, "path_with_namespace") or None) if data.get("id") == project_id else None
+
+    def _resolve_project(self, repo: RepoIdentity) -> int:
+        """The numeric id of exactly ``repo``; a path that redirects to another project is refused."""
+        data = json_object(self._api(repo, ""), "glab api projects")
+        project_id, path = _project_id(data.get("id")), text_field(data, "path_with_namespace")
+        if project_id is None or not same_repo_path(path, repo.path):
+            raise ForgeError(f"glab api projects did not resolve {repo.path!r} (id {data.get('id')!r}, path {path!r})")
+        return project_id
 
     def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
         iid = self._iid(change_id)
@@ -365,28 +412,71 @@ class GitLabForgeAdapter:
     def create_change(self, req: CreateChangeReq) -> ChangeSummary:
         head = validate_branch_field(req.head_branch, "head_branch")
         base = validate_branch_field(req.base_branch, "base_branch")
-        sha = validate_full_sha(req.head_sha, "head_sha")
+        validate_full_sha(req.head_sha, "head_sha")
         require_clean_str(req.title, "title", non_empty=True)
         require_clean_str(req.body, "body")
-        args = ["mr", "create", "--repo", req.repo.path, "--source-branch", head, "--target-branch", base,
+        source = cross_source(self, req)
+        if source is not None:
+            return self._create_cross_project(req, source)
+        args = ["mr", "create", "--repo", str(self.repo_url(req.repo)), "--source-branch", head, "--target-branch", base,
                 "--title", req.title, "--description-file", "-", "--yes", *(["--draft"] if req.draft else [])]
         # The body travels on stdin, never in argv (readable by every local process).
         out = require_ok(self._glab(req.repo, args, timeout=60, input_text=req.body), "glab mr create")
         try:
-            return self._created_mr(req.repo, head, base, sha)
+            return self._created_mr(req)
         except (ForgeError, ValueError) as exc:
             url = _MR_URL_RE.search(out)
             raise ChangeCreatedError(f"glab mr create succeeded, but {exc}",
                                      url=url.group(0) if url else None) from exc
 
-    def _created_mr(self, repo: RepoIdentity, head: str, base: str, sha: str) -> ChangeSummary:
-        rows = self._paged(repo, "/merge_requests", {"state": "opened", "source_branch": head, "target_branch": base})
+    def _created_mr(self, req: CreateChangeReq) -> ChangeSummary:
+        rows = self._paged(req.repo, "/merge_requests", {"state": "opened", "source_branch": req.head_branch,
+                                                         "target_branch": req.base_branch})
         if len(rows) != 1:
-            raise ForgeError(f"glab mr create readback found {len(rows)} open merge requests for {head!r} -> {base!r}")
-        summary = _mr_summary(rows[0])
-        if summary.head_sha != sha:
-            raise ForgeError(f"glab mr create readback mismatch: head {summary.head_sha}, expected {sha}")
+            raise ForgeError(f"glab mr create readback found {len(rows)} open merge requests for "
+                             f"{req.head_branch!r} -> {req.base_branch!r}")
+        summary = _listed_mr(rows[0])
+        problem = creation_mismatch(req, None, summary)
+        if problem:
+            raise ForgeError(f"glab mr create readback mismatch: {problem}")
         return summary
+
+    def _create_cross_project(self, req: CreateChangeReq, source: RepoIdentity) -> ChangeSummary:
+        """Open the MR from ``source``: GitLab takes a cross-project MR on the source project, naming the target by its
+        numeric id, and numbers it on the target."""
+        ids = self._resolve_project(source), self._resolve_project(req.repo)
+        if ids[0] == ids[1]:
+            raise ForgeError(f"{source.path!r} and {req.repo.path!r} are the same GitLab project {ids[0]}")
+        title = f"Draft: {req.title}" if req.draft and not _DRAFT_TITLE_RE.match(req.title) else req.title
+        payload = {"source_branch": req.head_branch, "target_project_id": ids[1], "target_branch": req.base_branch,
+                   "title": title, "description": req.body}
+        # Like `glab mr create`, the body travels on stdin, never in argv.
+        proc = self._glab(req.repo, ["api", "--method", "POST", f"projects/{ids[0]}/merge_requests", "--header",
+                                     "Content-Type: application/json", "--input", "-"],
+                          timeout=60, input_text=json.dumps(payload))
+        require_ok(proc, "glab api merge_requests")
+        url: Optional[str] = None
+        iid: Optional[int] = None
+        try:
+            created = json_object(proc, "glab api merge_requests")
+            url = text_field(created, "web_url") or None
+            iid = int(validate_change_id(created.get("iid"), forge=self.id))
+            return self._created_cross_mr(req, source, ids, iid)
+        except (ForgeError, ValueError) as exc:
+            raise ChangeCreatedError(f"glab api created the merge request, but {exc}", url=url, change_id=iid) from exc
+
+    def _created_cross_mr(self, req: CreateChangeReq, source: RepoIdentity, ids: tuple[int, int],
+                          iid: int) -> ChangeSummary:
+        found = _listed_mr(self._mr(req.repo, iid))
+        if (found.change_id, found.source_project_id, found.target_project_id) != (iid, *ids):
+            raise ForgeError(f"readback mismatch: !{found.change_id} from project {found.source_project_id} into "
+                             f"{found.target_project_id}, expected !{iid} from {ids[0]} into {ids[1]}")
+        # The source id is the one `_resolve_project` read for this path.
+        found = replace(found, source_repo=source.path)
+        problem = creation_mismatch(req, source, found)
+        if problem:
+            raise ForgeError(f"readback mismatch: {problem}")
+        return found
 
     def land_change(self, req: LandReq) -> LandResult:
         try:
