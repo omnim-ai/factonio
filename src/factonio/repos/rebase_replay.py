@@ -78,10 +78,11 @@ class Replayer:
             out[path] = (mode, oid)
         return out
 
-    def _require_text_rule(self, commit: str, merges: Sequence[ContentMerge]) -> None:
-        """Refuse a path whose Git attributes ask for anything but the built-in text merge."""
+    def _require_text_rule(self, onto: str, commit: str, merges: Sequence[ContentMerge]) -> None:
+        """Refuse a path whose Git attributes ask for anything but the built-in text merge, also where only the replayed
+        commit ``onto`` combines them."""
         stdin = b"".join(m.path + b"\0" for m in merges)
-        for source in (self.target_sha, commit) if merges else ():
+        for source in dict.fromkeys((self.target_sha, onto, commit)) if merges else ():
             fields = self.git("check-attr", f"--source={source}", "--stdin", "-z", "merge", stdin=stdin).split(b"\0")
             custom = [p for p, v in zip(fields[:-1:3], fields[2::3], strict=True) if v not in (b"unspecified", b"set", b"text")]
             if custom:
@@ -122,16 +123,16 @@ class Replayer:
                                 f"{COUNTED_PATH}")
 
     def _merged_entries(self, commit: str, merges: Sequence[ContentMerge], replay: Replay, *, parent: str,
-                        change: tuple[str, str]) -> dict[bytes, Entry]:
-        """The merged files of ``commit`` (whose parent is ``parent``) in the Change ``change`` (its base and head)."""
-        self._require_text_rule(commit, merges)
+                        change: Sequence[str]) -> dict[bytes, Entry]:
+        """The merged files of ``commit`` (whose parent is ``parent``) in the Change ``change`` (its base, then its commits)."""
+        self._require_text_rule(replay.new_head_sha, commit, merges)
         merged = {m.path: self._merge_file(m) for m in merges}
         conflicts = {m.path: conflict_of(self.scope, commit, m) for m in merges if merged[m.path][1]}
-        self._require_authored(conflicts, (self.target_sha, change[1], commit))
+        self._require_authored(conflicts, (self.target_sha, *change[1:], *(s["replayed_sha"] for s in replay.steps)))
         self._require_git_agrees(parent, replay.new_head_sha, commit, conflicts.keys())
         if not replay.steps:
             # The whole Change at once shows a rename split over several commits. Its text conflicts are each step's to judge.
-            self._require_git_agrees(change[0], self.target_sha, change[1], None)
+            self._require_git_agrees(change[0], self.target_sha, change[-1], None)
         require_choices(list(conflicts.values()), self.choices, [r["id"] for r in replay.resolved])
         entries: dict[bytes, Entry] = {}
         for m in merges:
@@ -155,7 +156,7 @@ class Replayer:
         """Replay ``commits`` (oldest first, the first on ``base``) onto the target; every step's tree is read back
         and must be exactly the planned one, and a step that changes nothing refuses."""
         out, before, ours = Replay(self.target_sha), self.tree(base), self.tree(self.target_sha)
-        parent, change = base, (base, commits[-1][0])
+        parent, change = base, (base, *(sha for sha, _ in commits))
         for sha, raw in commits:
             after = self.tree(sha)
             plan = plan_step(before, ours, after)
@@ -169,7 +170,8 @@ class Replayer:
             commit = replayed_commit(raw, tree, out.new_head_sha)
             out.new_head_sha = self.git("hash-object", "-w", "-t", "commit", "--stdin", stdin=commit).decode("ascii").strip()
             out.steps.append({"commit_sha": sha, "replayed_sha": out.new_head_sha, "tree_sha": tree})
+            # Both sides' attributes together can mark a file that neither marks alone, and a later commit can unmark it.
+            self._require_authored(out.chosen_paths, (out.new_head_sha,))
             parent, before, ours = sha, after, entries
         require_all_used(self.choices, [r["id"] for r in out.resolved])
-        self._require_authored(out.chosen_paths, (out.new_head_sha,))  # both sides' attributes together
         return out

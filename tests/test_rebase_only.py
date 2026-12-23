@@ -63,12 +63,12 @@ class Forge:
 class Fixture:
     """Bare origin, an upstream ``seed`` clone and the registered clone; Build ``t_b1`` of Unit ``u1`` recorded #7."""
 
-    def __init__(self, home: Path, change: list[dict[str, Optional[str]]]) -> None:
+    def __init__(self, home: Path, change: list[dict[str, Optional[str]]], root: dict[str, str]) -> None:
         self.home, self.origin, self.seed, self.local = home, home / "o.git", home / "seed", home / "dev" / "sample"
         _git(home, "init", "-q", "--bare", "-b", "main", str(self.origin))
         _git(home, "clone", "-q", str(self.origin), str(self.seed))
         _git(self.seed, "symbolic-ref", "HEAD", "refs/heads/main")
-        self.root = _commit(self.seed, {"a.txt": LINES, "dir/k.txt": "k\n"}, "init")
+        self.root = _commit(self.seed, {"a.txt": LINES, "dir/k.txt": "k\n", **root}, "init")
         _git(self.seed, "push", "-q", "origin", "main")
         _git(self.seed, "checkout", "-q", "-b", BRANCH)
         self.commits = [commit(self.seed, files, f"change {n}") for n, files in enumerate(change, 1)]
@@ -116,12 +116,12 @@ def handoff(head: str, **extra: Any) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def fixture(*change: dict[str, Optional[str]], tasks: Optional[list[dict[str, Any]]] = None,
-            runs: Optional[Any] = None, **repo: Any) -> Iterator[Fixture]:
+            runs: Optional[Any] = None, root: Optional[dict[str, str]] = None, **repo: Any) -> Iterator[Fixture]:
     from factonio import trail
     from factonio.repos import add_repo
 
     with isolated_hermes_home(stores=True) as home, _git_env():
-        fx = Fixture(home, list(change) or [{"b.txt": "b\n"}])
+        fx = Fixture(home, list(change) or [{"b.txt": "b\n"}], root or {})
         add_repo(REPO, local_path=str(fx.local), clone=False, inspect_remote=False, publish_policy="auto", **repo)
         trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, phase="define", result="spawned")
         write_spec(WS)
@@ -358,13 +358,69 @@ class TestRebaseOnlyConflict(_Case):
                     res = fx.call()
                 self.assert_refused(fx, res, "generated file")
                 self.assertEqual((res["conflict"], res["conflicts"]), (False, []))
+
+    def test_rebase_only_conflict_in_a_file_only_a_replayed_commit_marks_generated_is_refused(self):
         # Neither side alone marks the file: the base defines the macro and the Change applies it.
-        with fixture({"dir/k.txt": "change\n", "dir/.gitattributes": "k.txt built\n"}) as fx:
-            fx.move_base({"dir/k.txt": "trunk\n", ".gitattributes": "[attr]built linguist-generated=true\n"})
+        edit_k, apply = {"dir/k.txt": "change\n"}, {"dir/.gitattributes": "k.txt built\n"}
+        remove: dict[str, Optional[str]] = {"dir/.gitattributes": None, "z.txt": "z\n"}
+        cases: dict[str, tuple[list[dict[str, Optional[str]]], bool]] = {
+            "at the head": ([{**edit_k, **apply}], True),
+            "until a later commit": ([{**edit_k, **apply}, remove], True),
+            "after the conflict, until a later commit": ([{**edit_k}, {**apply}, remove], True),
+            "before the conflict": ([{**apply}, {**remove, **edit_k}], False),
+        }
+        for name, (change, offered) in cases.items():
+            with self.subTest(name), fixture(*change) as fx:
+                fx.move_base({"dir/k.txt": "trunk\n", ".gitattributes": "[attr]built linguist-generated=true\n"})
+                with self.unpublished(fx):
+                    res = fx.call()
+                    self.assertEqual([c["path"] for c in res["conflicts"]], ["dir/k.txt"] if offered else [], res)
+                    if offered:
+                        res = fx.call(resolutions=[{"id": res["conflicts"][0]["id"], "choice": "both"}])
+                self.assert_refused(fx, res, "generated file")
+
+    def test_rebase_only_conflict_in_a_file_only_a_middle_commit_marks_generated_is_refused(self):
+        mark, unmark = {".gitattributes": "a.txt linguist-generated=true\n"}, {".gitattributes": "# none\n"}
+        with fixture({"a.txt": edit(LINES, l10="change 10")}, mark, unmark) as fx:
+            fx.move_base({"a.txt": edit(LINES, l10="trunk 10")})
             with self.unpublished(fx):
-                [conflict] = fx.call()["conflicts"]
-                res = fx.call(resolutions=[{"id": conflict["id"], "choice": "both"}])
+                res = fx.call()
             self.assert_refused(fx, res, "generated file")
+            self.assertEqual(res["conflicts"], [])
+
+    def test_rebase_only_conflict_with_a_merge_rule_only_a_replayed_commit_has_is_refused(self):
+        # Git itself stops here: the base defines the macro, the first commit applies it and the second edits the file.
+        for rule, ok in (("-merge", False), ("merge", True)):
+            with self.subTest(rule), fixture({"dir/.gitattributes": "n.txt own\n"}, {"dir/n.txt": edit(LINES, l18="c")},
+                                             root={"dir/n.txt": LINES}) as fx:
+                fx.move_base({"dir/n.txt": edit(LINES, l2="t"), ".gitattributes": f"[attr]own {rule}\n"})
+                if ok:
+                    self.assertTrue(fx.call()["ok"])
+                    self.assertEqual(fx.file(BRANCH, "dir/n.txt"), edit(LINES, l2="t", l18="c"))
+                    continue
+                with self.unpublished(fx):
+                    res = fx.call()
+                self.assert_refused(fx, res, "own merge rule")
+
+    def test_rebase_only_conflict_choice_is_refused_when_a_replayed_commit_cannot_be_classified(self):
+        from factonio.repos import rebase_replay
+
+        real = rebase_replay.classify_generated_in_any
+        with fixture({"a.txt": edit(LINES, l10="change 10")}, {"b.txt": "b\n"}) as fx:
+            target = fx.move_base({"a.txt": edit(LINES, l10="trunk 10")})
+
+            def unreadable(cwd: Path, sources: Any, paths: Any) -> tuple[set[bytes], bool]:
+                """Only the first of the two replayed commits, the one on the new base, cannot be read."""
+                found = list(sources)
+                first = any(_git(fx.local, "rev-parse", f"{source}^") == target for source in found)
+                return (set(), False) if first else real(cwd, found, paths)
+
+            [conflict] = fx.call()["conflicts"]
+            pick = [{"id": conflict["id"], "choice": "both"}]
+            with self.unpublished(fx), mock.patch.object(rebase_replay, "classify_generated_in_any", unreadable):
+                res = fx.call(resolutions=pick)
+            self.assert_refused(fx, res, "could not be classified")
+            self.assertTrue(fx.call(resolutions=pick)["ok"])
 
     def test_rebase_only_conflict_ignores_ambient_merge_configuration(self):
         with fixture({"a.txt": edit(LINES, l10="change 10")}) as fx:
