@@ -19,14 +19,14 @@ import { CiNote, LastChecked, STALE_GATE, ciDerived, gateHead, lastOf, useCiView
 import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { Cell, RunningGlyph, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
-import { Glyph } from '../../components/Glyph'
-import { GATE_SETTLED, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
+import { GATE_SETTLED, StateGlyph, UNCONFIRMED, capitalized, gateIdle, hintOf, stageStateWord, stageView } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
+import type { StageHint } from '../../components/Spine'
 import type { ActionV2, CheckV2, InboxItemV2, MergeGateV2, RetryLimitDetailV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
 import { DashLink, NavLink } from './NavLink'
 import { RETRY_NAME, RetryDetail, RetryLive, RetryMark, retryView, servedRetryDetail } from './RetryStage'
 import { SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, hasNonGreen, specialistView } from './Specialists'
-import { LaneRow, aiLanes, cardLane, isBuild, isVerify, newestCards } from './SpineLanes'
+import { LaneRow, aiLanes, cardLane, isBuild, newestCards } from './SpineLanes'
 import type { Tax } from './SpineLanes'
 import { AiHistory, BuildHistory, MechHistory } from './StageHistory'
 import { BuildRows, CheckRows, MechRows, Panel, WaitingLine, hasPanel, stateWord, undecided, waitingPhases } from './StageRows'
@@ -34,7 +34,7 @@ import { BuildRows, CheckRows, MechRows, Panel, WaitingLine, hasPanel, stateWord
 export type StageCode = StageV2['stage']
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
-const LIVE: ReadonlySet<string> = new Set(['running', 'fail', 'warn'])
+const LIVE: ReadonlySet<string> = new Set(['running', 'fail', 'needs_input', 'warn'])
 /** A live strip lists at most this many checks that are not green. */
 const LIVE_MAX = 3
 
@@ -59,7 +59,7 @@ function CheckList({ ctx, checks, last = null }: { ctx: PluginContext; checks: r
   const old = last?.historical === true
   return <ul className="fc2-ck-list">
     {checks.map(c => <li key={`${c.group}/${c.name}`} className="fc2-ck" data-state={old ? 'pending' : c.state} data-name={c.name}>
-      <StateGlyph key="g" state={old ? 'pending' : c.state} label={`${c.name} ${old ? lastOf(last, stateWord(c.state)) : stageStateWord(c.state)}`} />
+      <StateGlyph key="g" state={old ? 'pending' : c.state} hint={old ? UNCONFIRMED : 'waiting'} label={`${c.name} ${old ? lastOf(last, stateWord(c.state)) : stageStateWord(c.state, 'waiting')}`} />
       <code key="n" className="fc2-mono">{c.name}</code>
       <span key="x" className="fc2-ck-x">
         {c.duration_seconds == null ? null : <span key="d">{fmtDur(c.duration_seconds)}</span>}
@@ -95,18 +95,11 @@ function chips(unit: UnitDetailV2, stage: StageV2): string[] {
   return unit.merge_gate?.stale === true ? ['Stale'] : []
 }
 
-/** Served evidence for a stage, in this round or an earlier one (newest Build card; a receipt or harness / formal
- * rows; check cards or a panel; a Merge Gate snapshot): a pending stage with any reads `Waiting`, else `Not started`. */
-function hasEvidence(unit: UnitDetailV2, code: StageCode): boolean {
-  if (code === 'build') return newestCards(unit).some(isBuild)
-  if (code === 'mechanical_verification') return mechChecks(unit).length > 0 || unit.rounds.some(r => r.mechanical != null)
-  if (code === 'ai_verification') return unit.panel !== null || unit.rounds.some(r => r.cards.some(isVerify))
-  return unit.merge_gate !== null
+/** A stage's served hint; an older backend's Build the dispatcher stopped after crashes is `blocked` too. */
+function stageHint(unit: UnitDetailV2, s: StageV2): StageHint {
+  const hint = hintOf(unit, s.stage)
+  return hint === undefined && s.stage === 'build' && newestCards(unit).some(c => isBuild(c) && c.crash_stop != null) ? 'blocked' : hint
 }
-
-/** A stage's status word; a Build the dispatcher stopped after crashes is `Blocked` (nothing rejected it). */
-const stageWord = (unit: UnitDetailV2, s: StageV2) =>
-  (s.stage === 'build' && s.status === 'fail' && newestCards(unit).some(c => isBuild(c) && c.crash_stop != null) ? 'Blocked' : stateWord(s.status))
 
 interface StateView { glyph: ReactNode; word: string; tone: string | undefined }
 
@@ -117,23 +110,23 @@ function gateWord(unit: UnitDetailV2, s: StageV2, taxonomy: Tax, fallback: strin
   return s.status === 'pass' ? '' : fallback
 }
 
-/** The stage's glyph and visible word from its served status (and, for `pending`, whether anything is served); the
- * Merge Gate's word is its served `merge_state` label. */
+/** A row's text tone: a pending stage holds while it waits and is idle before it starts. */
+const rowTone = (status: string, hint: StageHint) =>
+  (status === 'pending' ? hint === 'waiting' ? 'hold' : 'idle' : status === 'needs_input' ? 'warn' : status)
+
+/** The stage's glyph and visible word from its served status and hint; the Merge Gate's word is its served
+ * `merge_state` label. */
 function stateView(unit: UnitDetailV2, s: StageV2, taxonomy: Tax, ci: CiView | null): StateView {
   const name = (word: string) => [s.label, word.toLowerCase()].filter(Boolean).join(' ')
   const say = (fallback: string) => (s.stage === 'merge_gate' ? gateWord(unit, s, taxonomy, fallback) : fallback)
   if (s.stage === 'merge_gate' && ci?.historical === true) {
     // Historical CI: a static ring, never a running or verdict glyph; CI-derived status reads the CI word.
     const word = ci.word !== null && ciDerived(unit) ? ci.word : say(stateWord(s.status))
-    return { glyph: <span className="fc2-spine-step" data-tone="muted" data-state="pending"><Glyph kind="ring" label={name(word)} /></span>, word, tone: 'hold' }
+    return { glyph: <StateGlyph state="pending" hint={UNCONFIRMED} label={name(word)} />, word, tone: 'hold' }
   }
-  if (s.status === 'pending') {
-    const waiting = hasEvidence(unit, s.stage)
-    const word = say(waiting ? 'Waiting' : 'Not started')
-    return { glyph: <span className="fc2-spine-step" data-tone="muted" data-state="pending"><Glyph kind={waiting ? 'half' : 'ring'} label={name(word)} /></span>, word, tone: waiting ? 'hold' : 'idle' }
-  }
-  const word = say(stageWord(unit, s))
-  return { glyph: <StateGlyph state={s.status} label={name(word)} />, word, tone: s.status }
+  const hint = stageHint(unit, s)
+  const word = say(capitalized(stageView(s.status, hint).word))
+  return { glyph: <StateGlyph state={s.status} hint={hint} label={name(word)} />, word, tone: rowTone(s.status, hint) }
 }
 
 /** CI, Reviews, Branch: an `info` cell gets the running mark. Historical evidence: `Last: <word>`, no glyph. */

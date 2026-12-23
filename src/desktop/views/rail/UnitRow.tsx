@@ -5,7 +5,7 @@ import { openExternalUrl, useFocusWhen, useRevealWhen } from '../../api/host'
 import type { Disclosure } from '../../api/host'
 import { PAGE_TABS, inspectorHref, resolveTab, useRoute } from '../../api/routes'
 import { useState } from '../../api/runtime'
-import { CiHerald, ciDerived, compactWord, spineOf, useCiView } from '../../components/CiEvidence'
+import { CiHerald, ciDerived, compactWord, spineHints, spineOf, useCiView } from '../../components/CiEvidence'
 import type { CiView } from '../../components/CiEvidence'
 import { Glyph } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
@@ -94,7 +94,7 @@ function Line2({ ctx, unit, taxonomy, href, current, why, ci }: Line2Props) {
   const badge = served === '' ? '' : compactWord(unit, ci, served)
   return <div className="fc2-urow-sub">
     <span key="m" className="fc2-urow-meta">
-      <Spine key="s" states={spineOf(unit.spine, ci)} labels={stageLabels(taxonomy)} />
+      <Spine key="s" states={spineOf(unit.spine, ci)} hints={spineHints(unit, ci)} labels={stageLabels(taxonomy)} />
       {badge === '' ? null : <Badge key="b" badge={badge} tone={ci?.word != null && ciDerived(unit) ? 'warn' : unit.tone ?? undefined} line={text(unit.status_line)} why={why} />}
       {unit.change ? <ChangeRef key="c" ctx={ctx} change={unit.change} title={unit.title} /> : null}
       <MergedOn key="d" ms={unit.change?.merged_ms} />

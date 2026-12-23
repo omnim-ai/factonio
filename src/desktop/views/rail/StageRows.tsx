@@ -5,7 +5,7 @@
 import type { ReactNode } from 'react'
 import { ToneGlyph } from '../../components/Cell'
 import { RunCountsLine } from '../../components/RunHistory'
-import { StateGlyph, stageStateWord } from '../../components/Spine'
+import { StateGlyph, capitalized, stageStateWord } from '../../components/Spine'
 import { fmtDur, plural } from '../../pure/formatters'
 import type { CardV2, CheckV2, MechanicalRunV2, PanelV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
 import { LaneRow, aiLanes, cardLane, isBuild, isVerify, newestCards, phaseName, phaseOrder, verdictLabel, verdictTone } from './SpineLanes'
@@ -13,9 +13,8 @@ import type { LaneView, Tax } from './SpineLanes'
 
 type State = CheckV2['state']
 
-/** A stage's served state as its rail word (a rejecting state reads `Rejected`, never `Failed`). */
-const STATE_WORDS: Readonly<Record<State, string>> = { pending: 'Waiting', running: 'Running', pass: 'Passed', fail: 'Rejected', warn: 'Needs attention', skipped: 'Skipped' }
-export const stateWord = (s: State): string => STATE_WORDS[s] ?? 'Waiting'
+/** A check's served state as its rail word (a rejecting state reads `Rejected`, never `Failed`; a pending one waits). */
+export const stateWord = (s: State): string => capitalized(stageStateWord(s, 'waiting'))
 
 const time = (secs: number | null | undefined) => (typeof secs === 'number' && Number.isFinite(secs) ? fmtDur(secs) : null)
 
@@ -40,7 +39,7 @@ export function BuildRows({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Ta
 function PlainRow({ state, name, word, secs, sub = null, span = false }: { state: State; name: string; word: string; secs?: number | null; sub?: ReactNode; span?: boolean }) {
   const t = time(secs)
   return <li className="fc2-ln" data-name={name} data-state={state}>
-    <StateGlyph key="g" state={state} label={span ? undefined : `${name} ${stageStateWord(state)}`} />
+    <StateGlyph key="g" state={state} hint="waiting" label={span ? undefined : `${name} ${stageStateWord(state, 'waiting')}`} />
     <span key="n" className="fc2-ln-name">{name}</span>
     <span key="w" className="fc2-ln-word" data-tone={state === 'pass' && span ? 'ok' : state === 'fail' ? 'bad' : undefined} data-span={span ? 'end' : undefined}>{word}</span>
     {span ? null : t === null ? <span key="t" className="fc2-timer" data-live="false" aria-label="Duration unavailable">{'\u2014'}</span> : <span key="t" className="fc2-timer" data-live="false">{t}</span>}
@@ -122,8 +121,10 @@ export function PanelRows({ shown, all, taxonomy }: { shown: readonly LaneView[]
   </div>
 }
 
-/** Undecided lanes (no verdict yet): what a waiting or running panel still holds. */
-export const undecided = (lanes: readonly LaneView[]) => lanes.filter(l => l.verdict === null)
+const STOPPED: ReadonlySet<unknown> = new Set(['needs_input', 'blocked'])
+
+/** Undecided lanes (no verdict yet, or stopped whatever verdict they carry): what a waiting or running panel still holds. */
+export const undecided = (lanes: readonly LaneView[]) => lanes.filter(l => l.verdict === null || STOPPED.has(l.display))
 
 /** A Panel's served consensus (in its served tone once decided; a pending one is neutral), `<decided> of <expected>
  * lanes decided`, the served shortfall and, when a lane disagrees, the fixed `A lane disagrees.` (vendor and model

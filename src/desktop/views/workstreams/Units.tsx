@@ -4,7 +4,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { openExternalUrl, useFocusWhen } from '../../api/host'
 import { useState } from '../../api/runtime'
-import { Spine } from '../../components/Spine'
+import { Spine, stageHints } from '../../components/Spine'
 import type { DependencyNodeV2, DependencyPlanV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { domId } from '../rail/UnitSpine'
 import { noUnitsCopy } from '../rail/WorkstreamMenu'
@@ -53,7 +53,7 @@ function PlanRow({ ctx, ws, node, unit, units, labels, go, focus, onFocus }: Row
   return <tr ref={ref} id={`fc2-dep-${ws}-${String(node.number)}`} className="fc2-dep-row" tabIndex={-1} data-dep={node.number}
     data-unit={unit?.key} data-planned={unit === undefined ? 'true' : undefined}>
     <td key="n" className="fc2-dep-num">
-      <span className="fc2-dep-lead">{String(node.number)}{unit === undefined ? null : <Spine key="s" states={unit.spine} labels={labels} />}</span>
+      <span className="fc2-dep-lead">{String(node.number)}{unit === undefined ? null : <Spine key="s" states={unit.spine} hints={stageHints(unit)} labels={labels} />}</span>
     </td>
     <td key="t" className="fc2-dep-title">
       {unit === undefined ? <span className="fc2-dep-plain">{node.title}</span> : <UnitTitle ctx={ctx} node={node} unit={unit} units={units} go={go} />}

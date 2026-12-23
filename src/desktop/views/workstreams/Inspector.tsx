@@ -13,10 +13,10 @@ import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from
 import type { ReportResponse } from '../../api/v2'
 import { Badge, pausedGlyph } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
-import { CiHerald, ciDerived, ciView, compactWord, spineOf, useManualRefresh, useServedGates } from '../../components/CiEvidence'
+import { CiHerald, ciDerived, ciView, compactWord, useManualRefresh, useServedGates } from '../../components/CiEvidence'
 import type { CiView } from '../../components/CiEvidence'
 import { ScreenState } from '../../components/ScreenState'
-import { FramingGlyph, Spine, framingStepView, legacyFramingStatus } from '../../components/Spine'
+import { FramingGlyph, StateGlyph, UNCONFIRMED, framingStepView, hintOf, legacyFramingStatus } from '../../components/Spine'
 import { shortSha } from '../../pure/formatters'
 import type { ActionV2, FramingStepV2, InboxItemV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
@@ -75,11 +75,11 @@ function stepsOf(framing: readonly FramingStepV2[], unit: UnitDetailV2 | null, c
   const old = (s: StageV2) => s.stage === 'merge_gate' && ci?.historical === true
   return [
     ...framing.map(s => ({ stage: s.phase, label: s.label, reached: !QUIET.has(s.status), sub: <FramingSub step={s} />,
-      glyph: <span className="fc2-spine"><FramingGlyph status={s.status} label={s.label} /></span> })),
+      glyph: <span className="fc2-spine"><FramingGlyph status={s.status} /></span> })),
     ...(unit?.stage_flow ?? []).flatMap(s => [
       ...(s.stage === 'merge_gate' ? retryStep(unit) : []),
-      { stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: old(s) ? 'Unconfirmed' : stageSub(s),
-        glyph: <Spine states={old(s) ? spineOf([s.status], ci) : [s.status]} labels={[s.label]} /> },
+      { stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: old(s) ? 'Unconfirmed' : stageSub(s, hintOf(unit ?? {}, s.stage)),
+        glyph: <span className="fc2-spine"><StateGlyph state={old(s) ? 'pending' : s.status} hint={old(s) ? UNCONFIRMED : hintOf(unit ?? {}, s.stage)} /></span> },
     ]),
   ]
 }

@@ -476,7 +476,7 @@ InsightsContributorResponse = _insights.InsightsContributorResponse
 WorkstreamStatusV2 = Literal["needs_you", "attention", "in_progress", "waiting", "done"]
 UnitStateV2 = Literal["queued", "running", "gate_wait", "attention", "needs_input", "human", "done", "countersigned",
                       "merged"]
-StageStatusV2 = Literal["pending", "running", "pass", "fail", "warn", "skipped"]
+StageStatusV2 = Literal["pending", "running", "pass", "fail", "warn", "skipped", "needs_input"]
 ToneV2 = Literal["ok", "bad", "warn", "info", "muted"]
 UnitStageV2 = Literal["build", "mechanical_verification", "ai_verification", "merge_gate"]
 MergeStateV2 = Literal["not_started", "checking", "held", "ready", "merged"]
@@ -487,7 +487,7 @@ _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_ga
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 if TYPE_CHECKING:
-    from dashboard.schemas_history import (CardV2, CrashStopV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2,
+    from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2,
                                            RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
@@ -540,16 +540,17 @@ class FramingLatestV2(_Wire):
     vendor: Optional[str]
     model_short: Optional[str]
     active_seconds: Optional[int] = Field(ge=0)  # null: no recorded current attempt (no clock, never a zero)
-    anchor_epoch_ms: Optional[int]
+    anchor_epoch_ms: Optional[int]; display_status: Optional[DisplayStatusV2] = None
 
 
 class FramingStepV2(_Wire):
     """The Define or Design stage of a workstream: ``latest`` is its newest card (live seconds as `CardV2`) and
-    ``need`` its first needs-you inbox item; ``awaiting`` is a design waiting for the owner's approval."""
+    ``need`` its first needs-you inbox item; ``awaiting`` is a design waiting for the owner's approval,
+    ``needs_input`` a newest card blocked on a question to the owner."""
 
     phase: Literal["define", "design"]
     label: str
-    status: Literal["pending", "running", "pass", "warn", "fail", "skipped", "awaiting"]
+    status: Literal["pending", "running", "pass", "warn", "fail", "skipped", "awaiting", "needs_input"]
     card_count: int = Field(ge=0)
     latest: Optional[FramingLatestV2]
     wall_seconds: Optional[int] = Field(ge=0)
@@ -597,10 +598,12 @@ class _UnitFieldsV2(_Wire):
     merge_state: MergeStateV2
     activity: UnitActivityV2; retry_summary: Optional[RetrySummaryV2] = None  # summary and detail alike; absent from an older backend
     queue_reason: Optional[QueueReasonV2] = None  # a Queued Unit's served reason; absent from an older backend
+    stage_hints: Optional[dict[str, StageHintV2]] = None  # by stage code, sparse; absent from an older backend
     ci_freshness: Optional[CiFreshnessV2] = None  # null: no automatic refresh target; absent from an older backend
 
     @model_validator(mode="after")
     def _merge_truth(self) -> "_UnitFieldsV2":
+        _check_stage_hints(self.stage_hints, self.spine)
         merged = self.change is not None and self.change.state == "merged"
         truths = {self.merge_state == "merged", self.spine[-1] == "pass", self.badge == "Merged", self.tone == "ok",
                   self.activity == "merged"}
@@ -754,7 +757,7 @@ class MergeGateV2(_Wire):
     observed_head_sha: Optional[str] = None  # an open snapshot's own HEAD (vs the Unit's head_sha); absent: older backend
 
 
-class PanelLaneV2(_Wire): card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]; model_short: Optional[str]
+class PanelLaneV2(_Wire): card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]; model_short: Optional[str]; display_status: Optional[DisplayStatusV2] = None
 
 
 class PanelV2(_Wire):

@@ -213,7 +213,7 @@ describe('session watch rail', () => {
     const alpha = section(tree, 'alpha')
     const row = (key: string) => get(alpha, n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === key)
     const line2 = (scope: unknown, key: string) => get(get(scope, n => n.type === 'li' && n.props['data-unit'] === key), hasCls('fc2-urow-sub'))
-    expect(get(line2(alpha, 'pr:1'), byAttr('role', 'img')).props['aria-label']).toBe('Build passed, Mechanical Verification passed, AI Verification waiting, Merge Gate waiting')
+    expect(get(line2(alpha, 'pr:1'), byAttr('role', 'img')).props['aria-label']).toBe('Build passed, Mechanical Verification passed, AI Verification pending, Merge Gate pending')
     // A served need: the `Needs you` cue in the slot; line 2 (outside the toggle) is the served badge word, then #N.
     expect([normText(row('pr:1')), row('pr:1').props['aria-expanded'], find(row('pr:1'), hasCls('fc2-chev')) !== null, find(row('pr:1'), hasCls('fc2-spine'))]).toEqual(['Land me Needs you', 'false', true, null])
     // The cue is a flat diamond and word (the amber head is the chip), never the bordered badge.

@@ -785,6 +785,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-card { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 28px; padding: 2px 8px; border-left: 2px solid var(--fc2-line); }
 .fc2-card-status { min-width: 56px; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-card-title { flex: 1 1 200px; min-width: 0; }
+.fc2-cards :is(.fc2-card-status, .fc2-card-title).fc2-tone { gap: 6px; }
 .fc2-timer { font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; color: var(--fc2-fg-1); }
 .fc2-timer[data-live="true"] { color: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-recap { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 12px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
@@ -1533,6 +1534,9 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp--framing .fc2-sp-row > .fc2-chev { margin-top: 3px; }
 .fc2-sp--framing .fc2-sp-name { flex-wrap: wrap; gap: 0 6px; }
 .fc2-sp-word { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 400; white-space: nowrap; }
+.fc2-sp-word:is([data-tone="warn"], [data-tone="bad"]) { color: color-mix(in srgb, var(--fc2-tone) 53%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-sp-word[data-tone="warn"] { --fc2-tone: var(--fc2-warn); }
+.fc2-sp-word[data-tone="bad"] { --fc2-tone: var(--fc2-bad); }
 /* Settled Define and Design: one line of two controls (label, then its glyph; a skipped step says so), the opened
    step's detail under the whole line. */
 .fc2-sp--pair { display: flex; flex-wrap: wrap; gap: 0 12px; padding: 0 0 2px 3px; }
@@ -1623,6 +1627,7 @@ ${IDLE}::after {
   .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-state { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }
 .fc2-sp-stage[data-stage="retry_limit"][data-tone="warn"] .fc2-sp-state, .fc2-rl[data-tone="warn"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-warn) 45%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-rl[data-tone="fail"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-bad) 53%, var(--fc2-fg-0)); font-weight: 500; }
 .fc2-rl-say, .fc2-rl-more { margin: 0; color: var(--fc2-fg-1); line-height: 16px; text-wrap: pretty; }
 .fc2-rl { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 5px; align-items: start; min-height: 18px; margin: 0; padding: 0 6px 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
 .fc2-rl > .fc2-spine-step { justify-self: center; height: 16px; }
@@ -2106,14 +2111,21 @@ var SHAPES = {
   dia: /* @__PURE__ */ jsx("path", {
     d: "M5.5.6 10.4 5.5 5.5 10.4.6 5.5Z"
   }),
-  half: [/* @__PURE__ */ jsx("circle", {
-    className: "fc2-g-s",
-    cx: 5.5,
-    cy: 5.5,
-    r: 3.6
-  }, "c"), /* @__PURE__ */ jsx("path", {
-    d: "M5.5 1.9a3.6 3.6 0 0 1 0 7.2Z"
-  }, "p")],
+  clock: [
+    /* @__PURE__ */ jsx("circle", {
+      className: "fc2-g-s",
+      cx: 5.5,
+      cy: 5.5,
+      r: 4.1,
+      style: { strokeWidth: 1.45 }
+    }, "c"),
+    /* @__PURE__ */ jsx("path", {
+      className: "fc2-g-s",
+      strokeLinejoin: "round",
+      d: "M5.5 3.1V5.65L7.4 6.75",
+      style: { strokeWidth: 1.35 }
+    }, "p")
+  ],
   dash: /* @__PURE__ */ jsx("path", {
     className: "fc2-g-s",
     d: "M2.5 5.5h6"
@@ -2354,15 +2366,42 @@ function marked(text, lines = false) {
 
 // src/desktop/components/Spine.tsx
 import { jsx as jsx5 } from "react/jsx-runtime";
-var STATE_VIEW = {
-  pending: { glyph: "ring", tone: "muted", word: "waiting" },
-  running: { glyph: "running", tone: "info", word: "running" },
+var RUNNING = { glyph: "running", tone: "info", word: "running" };
+var SKIPPED = { glyph: "dash", tone: "muted", word: "skipped" };
+var ATTENTION = { glyph: "dia", tone: "warn", word: "needs attention" };
+var NEEDS_INPUT = { glyph: "dia", tone: "warn", word: "needs input" };
+var AWAITING = { glyph: "dia", tone: "warn", word: "awaiting approval" };
+var QUEUED = { glyph: "clock", tone: "muted", word: "queued" };
+var WAITING = { glyph: "clock", tone: "muted", word: "waiting" };
+var BLOCKED = { glyph: "x", tone: "bad", word: "blocked" };
+var UNKNOWN = { glyph: "ring", tone: "muted", word: "unknown" };
+var viewIn = (views, code) => typeof code === "string" && Object.hasOwn(views, code) ? views[code] : undefined;
+var capitalized = (word) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`;
+var STAGE_VIEW = {
+  pending: { glyph: "ring", tone: "muted", word: "pending" },
+  running: RUNNING,
   pass: { glyph: "check", tone: "ok", word: "passed" },
   fail: { glyph: "x", tone: "bad", word: "rejected" },
-  warn: { glyph: "dia", tone: "warn", word: "needs attention" },
-  skipped: { glyph: "dash", tone: "muted", word: "skipped" }
+  warn: ATTENTION,
+  skipped: SKIPPED,
+  needs_input: NEEDS_INPUT
 };
-var stageStateWord = (state) => (STATE_VIEW[state] ?? STATE_VIEW.pending).word;
+var UNCONFIRMED = "unconfirmed";
+var PENDING_VIEW = { waiting: WAITING, [UNCONFIRMED]: { glyph: "ring", tone: "muted", word: "unconfirmed" } };
+var NOT_STARTED = { glyph: "ring", tone: "muted", word: "not started" };
+function stageView(state, hint) {
+  if (state === "pending" && hint !== undefined)
+    return viewIn(PENDING_VIEW, hint) ?? NOT_STARTED;
+  if (state === "fail" && hint === "blocked")
+    return BLOCKED;
+  return viewIn(STAGE_VIEW, state) ?? UNKNOWN;
+}
+var stageStateWord = (state, hint) => stageView(state, hint).word;
+function hintOf(unit, stage) {
+  const hints = unit.stage_hints;
+  return typeof hints === "object" && hints !== null ? viewIn(hints, stage) ?? null : undefined;
+}
+var stageHints = (unit) => INSPECTOR_STAGES.slice(2).map((s) => hintOf(unit, s));
 var GATE_SETTLED = "Merged. The Merge Gate settled when this change landed.";
 function gateIdle(unit) {
   if (unit.state === "merged")
@@ -2370,19 +2409,22 @@ function gateIdle(unit) {
   const status = unit.stage_flow.find((s) => s.stage === "merge_gate")?.status ?? "pending";
   return status === "pending" ? "Not started. CI, reviews and branch freshness are checked after AI Verification." : `Merge Gate ${stageStateWord(status)}.`;
 }
+var DISPLAY_VIEW = { needs_input: NEEDS_INPUT, awaiting: AWAITING, queued: QUEUED, waiting: WAITING, blocked: BLOCKED };
+var displayView = (code) => viewIn(DISPLAY_VIEW, code) ?? null;
 var FRAMING_VIEW = {
-  pending: { glyph: "ring", tone: "muted", word: "queued" },
-  running: { glyph: "running", tone: "info", word: "running" },
+  pending: QUEUED,
+  running: RUNNING,
   pass: { glyph: "check", tone: "ok", word: "done" },
-  awaiting: { glyph: "half", tone: "warn", word: "awaiting your approval" },
-  warn: { glyph: "dia", tone: "warn", word: "needs attention" },
-  fail: { glyph: "x", tone: "bad", word: "blocked" },
-  skipped: { glyph: "dash", tone: "muted", word: "skipped" }
+  awaiting: AWAITING,
+  warn: ATTENTION,
+  fail: BLOCKED,
+  skipped: SKIPPED,
+  needs_input: NEEDS_INPUT
 };
-var framingStepView = (status) => Object.hasOwn(FRAMING_VIEW, status) ? FRAMING_VIEW[status] : FRAMING_VIEW.pending;
+var framingStepView = (status) => viewIn(FRAMING_VIEW, status) ?? UNKNOWN;
 var LEGACY_FRAMING = { done: "pass", queued: "pending", attention: "warn" };
-var legacyFramingStatus = (code) => code === null ? "pending" : Object.hasOwn(LEGACY_FRAMING, code) ? LEGACY_FRAMING[code] ?? code : code;
-function FramingGlyph({ status, label }) {
+var legacyFramingStatus = (code) => code === null ? "pending" : viewIn(LEGACY_FRAMING, code) ?? code;
+function FramingGlyph({ status }) {
   const v = framingStepView(status);
   return /* @__PURE__ */ jsx5("span", {
     className: "fc2-spine-step",
@@ -2390,12 +2432,12 @@ function FramingGlyph({ status, label }) {
     "data-state": status,
     children: /* @__PURE__ */ jsx5(Glyph, {
       kind: v.glyph,
-      label: `${label} ${v.word}`
+      label: null
     })
   });
 }
-function StateGlyph({ state, label }) {
-  const v = STATE_VIEW[state] ?? STATE_VIEW.pending;
+function StateGlyph({ state, hint, label }) {
+  const v = stageView(state, hint);
   return /* @__PURE__ */ jsx5("span", {
     className: "fc2-spine-step",
     "data-tone": v.tone,
@@ -2406,14 +2448,15 @@ function StateGlyph({ state, label }) {
     })
   });
 }
-var spineName = (states, labels) => states.map((s, i) => `${labels[i] ?? `Stage ${i + 1}`} ${stageStateWord(s)}`).join(", ");
-function Spine({ states, labels }) {
+var spineName = (states, labels, hints = []) => states.map((s, i) => `${labels[i] ?? `Stage ${i + 1}`} ${stageStateWord(s, hints[i])}`).join(", ");
+function Spine({ states, labels, hints = [] }) {
   return /* @__PURE__ */ jsx5("span", {
     className: "fc2-spine",
     role: "img",
-    "aria-label": spineName(states, labels),
+    "aria-label": spineName(states, labels, hints),
     children: states.map((s, i) => /* @__PURE__ */ jsx5(StateGlyph, {
-      state: s
+      state: s,
+      hint: hints[i]
     }, String(i)))
   });
 }
@@ -4447,7 +4490,7 @@ function rowName(unit, reason, labels, units) {
   if (reason !== null && parentLink(reason) !== null)
     return;
   const why = reason === null ? [] : [reason.sentence, reasonTitles(reason, units).join(" · ")];
-  return [spineName(unit.spine, labels), unit.title, ...why, stateWords(unit.state)].filter(Boolean).join(" ");
+  return [spineName(unit.spine, labels, stageHints(unit)), unit.title, ...why, stateWords(unit.state)].filter(Boolean).join(" ");
 }
 function UnitRow({ ctx, unit, labels, onOpen, current = false, units = NONE }) {
   const reason = unit.queue_reason ?? null;
@@ -4463,6 +4506,7 @@ function UnitRow({ ctx, unit, labels, onOpen, current = false, units = NONE }) {
       children: [
         /* @__PURE__ */ jsx15(Spine, {
           states: unit.spine,
+          hints: stageHints(unit),
           labels
         }, "s"),
         /* @__PURE__ */ jsxs9("span", {
@@ -4522,7 +4566,7 @@ function UnitList({ ctx, units, byKey, labels, doneId, current, onOpen }) {
 // src/desktop/views/rail/railData.ts
 var ACTIVE_STATUSES = new Set(["needs_you", "attention", "in_progress", "waiting"]);
 var OPEN_ACTIVITIES = new Set(["needs_you", "attention", "running"]);
-var OPEN_STAGE_STATUSES = new Set(["fail", "warn"]);
+var OPEN_STAGE_STATUSES = new Set(["fail", "needs_input", "warn"]);
 var DISCLOSURE_KEY = "rail.disclosure";
 var DISCLOSURE_MAX = 500;
 var servedCode = (v) => typeof v === "string" ? v : "";
@@ -4710,6 +4754,7 @@ function Running({ ctx, taxonomy, total, onNavigate }) {
               children: [
                 /* @__PURE__ */ jsx16(Spine, {
                   states: u.spine,
+                  hints: stageHints(u),
                   labels: stageLabels(taxonomy)
                 }, "s"),
                 /* @__PURE__ */ jsxs10("span", {
@@ -12783,6 +12828,7 @@ function useCiView(ctx, workstream, unit, demand) {
   const manual = useManualRefresh(ctx, workstream, unit);
   return { view: ciView(unit, clock, manual), nowMs: clock.nowMs };
 }
+var spineHints = (unit, view) => stageHints(unit).map((h, i, all) => view?.historical === true && i === all.length - 1 ? UNCONFIRMED : h);
 var spineOf = (states, view) => view?.historical === true ? states.map((s, i) => i === states.length - 1 ? "pending" : s) : states;
 
 // src/desktop/views/rail/Decisions.tsx
@@ -12960,6 +13006,14 @@ function ToneGlyph({ tone, label }) {
     })
   });
 }
+var StateMark = ({ view }) => /* @__PURE__ */ jsx47("span", {
+  className: "fc2-tone",
+  "data-tone": view.tone,
+  children: /* @__PURE__ */ jsx47(Glyph, {
+    kind: view.glyph,
+    label: null
+  })
+});
 var RunningGlyph = () => /* @__PURE__ */ jsx47("span", {
   className: "fc2-tone",
   "data-tone": "info",
@@ -13056,6 +13110,14 @@ function PastRun({ glyph, children, secs }) {
     ]
   });
 }
+var RunGlyph = ({ run }) => {
+  const view = displayView(run.display_status);
+  return view === null ? /* @__PURE__ */ jsx48(ToneGlyph, {
+    tone: run.tone
+  }) : /* @__PURE__ */ jsx48(StateMark, {
+    view
+  });
+};
 function EarlierRuns({ card }) {
   const runs = Array.isArray(card?.earlier_runs) ? card.earlier_runs : [];
   if (card === undefined || runs.length === 0)
@@ -13064,8 +13126,8 @@ function EarlierRuns({ card }) {
     className: "fc2-pasts",
     "aria-label": `Earlier runs of ${card.title}, oldest first`,
     children: runs.map((r, i) => /* @__PURE__ */ jsx48(PastRun, {
-      glyph: /* @__PURE__ */ jsx48(ToneGlyph, {
-        tone: r.tone
+      glyph: /* @__PURE__ */ jsx48(RunGlyph, {
+        run: r
       }),
       secs: r.active_seconds,
       children: r.label
@@ -13103,6 +13165,25 @@ function VendorChip({ vendor, model }) {
     }, "v"), model] : text
   });
 }
+function ServedState({ code, fallback, className }) {
+  const view = displayView(code);
+  if (view === null)
+    return /* @__PURE__ */ jsx49("span", {
+      className,
+      children: fallback
+    });
+  return /* @__PURE__ */ jsxs41("span", {
+    className: `${className} fc2-tone`,
+    "data-tone": view.tone,
+    children: [
+      /* @__PURE__ */ jsx49(Glyph, {
+        kind: view.glyph,
+        label: null
+      }, "g"),
+      capitalized(view.word)
+    ]
+  });
+}
 function CardRow({ card }) {
   return /* @__PURE__ */ jsxs41("li", {
     className: "fc2-card",
@@ -13110,9 +13191,10 @@ function CardRow({ card }) {
     "data-status": card.status,
     "data-phase": card.phase ?? undefined,
     children: [
-      /* @__PURE__ */ jsx49("span", {
+      /* @__PURE__ */ jsx49(ServedState, {
         className: "fc2-card-status",
-        children: card.status
+        code: card.display_status,
+        fallback: card.status
       }, "s"),
       /* @__PURE__ */ jsx49("span", {
         className: "fc2-card-title",
@@ -13227,19 +13309,28 @@ var verdictTone = (taxonomy, verdict) => taxonomy?.results.find((r) => r.code ==
 var REJECTED = new Set(["reject", "fail"]);
 var verdictLabel = (taxonomy, verdict) => REJECTED.has(verdict) ? "Rejected" : taxonomyLabel(taxonomy, "results", verdict);
 var phaseName = (taxonomy, phase) => taxonomy?.card_phases?.find((p) => p.code === phase)?.label ?? phase;
-var STATUS_WORD = { running: "Running", ready: "Queued", todo: "Queued", blocked: "Blocked", triage: "Blocked" };
-function laneWord(l, taxonomy, check) {
-  if (l.verdict)
-    return verdictLabel(taxonomy, l.verdict);
+var RAW_DISPLAY = { ready: "queued", todo: "queued", blocked: "blocked", triage: "blocked" };
+function laneView(l, taxonomy, check) {
+  const shown = displayView(l.display);
+  if (shown !== null)
+    return { ...shown, word: capitalized(shown.word) };
+  if (l.verdict) {
+    const tone = verdictTone(taxonomy, l.verdict);
+    return { glyph: TONE_GLYPH[tone] ?? "ring", tone, word: verdictLabel(taxonomy, l.verdict) };
+  }
+  if (l.status === "running")
+    return { glyph: "running", tone: "info", word: "Running" };
   if (l.status === "done")
-    return check ? "No verdict" : "Done";
-  return STATUS_WORD[l.status] ?? l.status;
+    return check ? { glyph: "ring", tone: "muted", word: "No verdict" } : { glyph: "check", tone: "ok", word: "Done" };
+  const raw = displayView(RAW_DISPLAY[l.status]);
+  return raw === null ? { glyph: "ring", tone: "muted", word: l.status } : { ...raw, word: capitalized(raw.word) };
 }
 var cardLane = (c) => ({
   id: c.id,
   phase: c.phase,
   status: c.status,
   verdict: c.verdict,
+  display: c.display_status,
   model: c.model_short ?? c.vendor ?? c.title,
   active: c.active_seconds,
   anchor: c.anchor_epoch_ms,
@@ -13252,7 +13343,7 @@ function aiLanes(unit) {
   const cards = new Map(unit.rounds.flatMap((r) => r.cards).map((c) => [c.id, c]));
   return unit.panel.lanes.map((l) => {
     const c = cards.get(l.card_id);
-    return { id: l.card_id, phase: l.phase, status: l.status, verdict: l.verdict, model: l.model_short ?? l.vendor ?? l.card_id, active: c?.active_seconds ?? null, anchor: c?.anchor_epoch_ms ?? null, counts: c?.run_counts, stop: c?.crash_stop };
+    return { id: l.card_id, phase: l.phase, status: l.status, verdict: l.verdict, display: l.display_status, model: l.model_short ?? l.vendor ?? l.card_id, active: c?.active_seconds ?? null, anchor: c?.anchor_epoch_ms ?? null, counts: c?.run_counts, stop: c?.crash_stop };
   });
 }
 var CHECKS2 = ["verify-code", "verify-behavior"];
@@ -13260,17 +13351,6 @@ var phaseOrder = (phases) => {
   const seen = [...new Set(phases)];
   return [...CHECKS2.filter((p) => seen.includes(p)), ...seen.filter((p) => !CHECKS2.includes(p))];
 };
-function LaneGlyph2({ lane, taxonomy, check }) {
-  if (lane.status === "running")
-    return /* @__PURE__ */ jsx50(RunningGlyph, {});
-  if (lane.verdict)
-    return /* @__PURE__ */ jsx50(ToneGlyph, {
-      tone: verdictTone(taxonomy, lane.verdict)
-    });
-  return /* @__PURE__ */ jsx50(ToneGlyph, {
-    tone: !check && lane.status === "done" ? "ok" : "muted"
-  });
-}
 function LaneTime({ lane }) {
   const running = lane.status === "running";
   if (lane.active === null && liveAnchor(running, lane.anchor) === null)
@@ -13286,20 +13366,21 @@ function LaneTime({ lane }) {
     running
   });
 }
-var EarlierGlyph = ({ lane, taxonomy }) => /* @__PURE__ */ jsx50(ToneGlyph, {
-  tone: lane.verdict ? verdictTone(taxonomy, lane.verdict) : "muted"
-});
+function EarlierGlyph({ lane, taxonomy, check }) {
+  const view = laneView(lane, taxonomy, check);
+  return /* @__PURE__ */ jsx50(StateMark, {
+    view: view.glyph === "running" ? { ...view, glyph: "ring", tone: "muted" } : view
+  });
+}
 function LaneRow({ lane, taxonomy, check, model = false, name }) {
-  const tone = lane.verdict ? verdictTone(taxonomy, lane.verdict) : lane.status === "running" ? "info" : undefined;
+  const view = laneView(lane, taxonomy, check);
   return /* @__PURE__ */ jsxs42("li", {
     className: "fc2-ln",
     "data-id": lane.id,
     "data-status": lane.status,
     children: [
-      /* @__PURE__ */ jsx50(LaneGlyph2, {
-        lane,
-        taxonomy,
-        check
+      lane.status === "running" ? /* @__PURE__ */ jsx50(RunningGlyph, {}, "g") : /* @__PURE__ */ jsx50(StateMark, {
+        view
       }, "g"),
       model ? /* @__PURE__ */ jsx50("code", {
         className: "fc2-mono fc2-ln-model",
@@ -13310,8 +13391,8 @@ function LaneRow({ lane, taxonomy, check, model = false, name }) {
       }, "m"),
       /* @__PURE__ */ jsx50("span", {
         className: "fc2-ln-word",
-        "data-tone": tone,
-        children: laneWord(lane, taxonomy, check)
+        "data-tone": lane.verdict || view.tone !== "ok" ? view.tone : undefined,
+        children: view.word
       }, "w"),
       /* @__PURE__ */ jsx50(LaneTime, {
         lane
@@ -13330,8 +13411,7 @@ function LaneRow({ lane, taxonomy, check, model = false, name }) {
 
 // src/desktop/views/rail/StageRows.tsx
 import { jsx as jsx51, jsxs as jsxs43, Fragment as Fragment10 } from "react/jsx-runtime";
-var STATE_WORDS = { pending: "Waiting", running: "Running", pass: "Passed", fail: "Rejected", warn: "Needs attention", skipped: "Skipped" };
-var stateWord = (s) => STATE_WORDS[s] ?? "Waiting";
+var stateWord = (s) => capitalized(stageStateWord(s, "waiting"));
 var time = (secs) => typeof secs === "number" && Number.isFinite(secs) ? fmtDur(secs) : null;
 var Was = ({ glyph, word, secs }) => {
   const t = time(secs);
@@ -13374,7 +13454,8 @@ function PlainRow({ state, name, word, secs, sub = null, span = false }) {
     children: [
       /* @__PURE__ */ jsx51(StateGlyph, {
         state,
-        label: span ? undefined : `${name} ${stageStateWord(state)}`
+        hint: "waiting",
+        label: span ? undefined : `${name} ${stageStateWord(state, "waiting")}`
       }, "g"),
       /* @__PURE__ */ jsx51("span", {
         className: "fc2-ln-name",
@@ -13512,7 +13593,8 @@ function PanelRows({ shown, all, taxonomy }) {
     }, `l/${phase}`))
   });
 }
-var undecided = (lanes) => lanes.filter((l) => l.verdict === null);
+var STOPPED = new Set(["needs_input", "blocked"]);
+var undecided = (lanes) => lanes.filter((l) => l.verdict === null || STOPPED.has(l.display));
 function PanelLine({ panel, taxonomy }) {
   const counted = typeof panel.expected_lanes === "number" && typeof panel.decided_lanes === "number";
   const missing = counted ? (panel.expected_lanes ?? 0) - panel.lanes.length : 0;
@@ -13608,22 +13690,23 @@ function servedRetryDetail(unit) {
   return { ...base, assessment: assessmentOf(r["assessment"]), decision, amendment };
 }
 var QUIET = { glyph: "ring", glyphTone: "muted", tone: "idle" };
+var ASKS = { glyph: "dia", glyphTone: "warn", tone: "warn" };
+var STOPPED2 = { glyph: "x", glyphTone: "bad", tone: "fail" };
 var BY_STATE = {
   verify: QUIET,
   not_started: QUIET,
-  owner_decision: { glyph: "dia", glyphTone: "warn", tone: "warn" },
+  owner_decision: ASKS,
   build_allowed: { glyph: "check", glyphTone: "ok", tone: "said" },
-  amendment: { glyph: "half", glyphTone: "muted", tone: "said" },
   stopped: { glyph: "dash", glyphTone: "muted", tone: "said" }
 };
-var ASSESSMENT = {
-  running: { glyph: "running", glyphTone: "info", tone: "live" },
-  warn: { glyph: "dia", glyphTone: "warn", tone: "warn" }
+var BY_CARD = {
+  assessment: { pending: { glyph: "clock", glyphTone: "muted", tone: "idle" }, running: { glyph: "running", glyphTone: "info", tone: "live" }, needs_input: ASKS, warn: ASKS, fail: STOPPED2 },
+  amendment: { pending: { glyph: "clock", glyphTone: "muted", tone: "said" }, needs_input: ASKS, fail: STOPPED2 }
 };
 function retryView(r) {
-  if (r.state === "assessment")
-    return ASSESSMENT[r.status] ?? QUIET;
-  return Object.hasOwn(BY_STATE, r.state) ? BY_STATE[r.state] ?? QUIET : QUIET;
+  const views = Object.hasOwn(BY_CARD, r.state) ? BY_CARD[r.state] : undefined;
+  const [from, code] = views === undefined ? [BY_STATE, r.state] : [views, r.status];
+  return Object.hasOwn(from, code) ? from[code] ?? QUIET : QUIET;
 }
 function RetryMark({ r, label }) {
   const v = retryView(r);
@@ -13682,9 +13765,10 @@ var Sentence = ({ r }) => /* @__PURE__ */ jsx52("p", {
   "data-part": "retry-sentence",
   children: r.sentence
 });
+var SHOWN = new Set(["needs_input", "blocked"]);
 function RetryLive({ retry, taxonomy }) {
   const a = retry.amendment;
-  return [a !== null && a.status === "running" ? /* @__PURE__ */ jsx52(Amendment, {
+  return [a !== null && (a.status === "running" || SHOWN.has(a.display_status)) ? /* @__PURE__ */ jsx52(Amendment, {
     card: a,
     taxonomy
   }, "a") : null, /* @__PURE__ */ jsx52(Sentence, {
@@ -13916,12 +14000,14 @@ function BuildHistory({ unit, taxonomy }) {
     const c = r.cards.filter(isBuild).at(-1);
     if (c === undefined)
       return [];
-    const done = /* @__PURE__ */ jsx53(ToneGlyph, {
-      tone: c.status === "done" ? "ok" : "muted"
-    });
+    const lane = cardLane(c);
     return [rowOf(r, [/* @__PURE__ */ jsx53(Cell2, {
-      glyph: done,
-      word: laneWord(cardLane(c), taxonomy, false)
+      glyph: /* @__PURE__ */ jsx53(EarlierGlyph, {
+        lane,
+        taxonomy,
+        check: false
+      }),
+      word: laneView(lane, taxonomy, false).word
     }, "b"), secs(c.active_seconds)])];
   });
   return /* @__PURE__ */ jsx53(History, {
@@ -13953,25 +14039,32 @@ function MechHistory({ unit }) {
     rows
   });
 }
+var STOPS = ["blocked", "needs_input"];
+function cellCard(r, phase, rejected) {
+  const cards = r.cards.filter((c) => c.phase === phase && !c.superseded);
+  return rejected ? undefined : STOPS.map((s) => cards.find((c) => c.display_status === s)).find((c) => c !== undefined);
+}
 function checkCell(r, phase, taxonomy) {
   const v = r.verdicts[phase];
-  if (v !== undefined)
+  const stopped = cellCard(r, phase, v !== undefined && verdictTone(taxonomy, v) === "bad");
+  if (v !== undefined && stopped === undefined)
     return /* @__PURE__ */ jsx53(Cell2, {
       glyph: /* @__PURE__ */ jsx53(ToneGlyph, {
         tone: verdictTone(taxonomy, v)
       }),
       word: verdictLabel(taxonomy, v)
     }, phase);
-  const c = r.cards.filter((x) => x.phase === phase).at(-1);
+  const c = stopped ?? r.cards.filter((x) => x.phase === phase).at(-1);
   if (c === undefined)
     return DASH;
   const lane = cardLane(c);
   return /* @__PURE__ */ jsx53(Cell2, {
     glyph: /* @__PURE__ */ jsx53(EarlierGlyph, {
       lane,
-      taxonomy
+      taxonomy,
+      check: true
     }),
-    word: laneWord(lane, taxonomy, true)
+    word: laneView(lane, taxonomy, true).word
   }, phase);
 }
 var CHECK_COLS = ["verify-code", "verify-behavior"];
@@ -14122,7 +14215,7 @@ var CHEVRON2 = /* @__PURE__ */ jsx55("svg", {
     d: "m6 3.5 4.5 4.5L6 12.5"
   })
 });
-var LIVE2 = new Set(["running", "fail", "warn"]);
+var LIVE2 = new Set(["running", "fail", "needs_input", "warn"]);
 var LIVE_MAX = 3;
 var isPass = (c) => c.state === "pass";
 var checksOf2 = (u, group) => u.checks.filter((c) => c.group === group);
@@ -14150,7 +14243,8 @@ function CheckList({ ctx, checks, last = null }) {
       children: [
         /* @__PURE__ */ jsx55(StateGlyph, {
           state: old ? "pending" : c.state,
-          label: `${c.name} ${old ? lastOf(last, stateWord(c.state)) : stageStateWord(c.state)}`
+          hint: old ? UNCONFIRMED : "waiting",
+          label: `${c.name} ${old ? lastOf(last, stateWord(c.state)) : stageStateWord(c.state, "waiting")}`
         }, "g"),
         /* @__PURE__ */ jsx55("code", {
           className: "fc2-mono",
@@ -14208,54 +14302,34 @@ function chips(unit, stage) {
     return aiChips(unit);
   return unit.merge_gate?.stale === true ? ["Stale"] : [];
 }
-function hasEvidence(unit, code) {
-  if (code === "build")
-    return newestCards(unit).some(isBuild);
-  if (code === "mechanical_verification")
-    return mechChecks(unit).length > 0 || unit.rounds.some((r) => r.mechanical != null);
-  if (code === "ai_verification")
-    return unit.panel !== null || unit.rounds.some((r) => r.cards.some(isVerify));
-  return unit.merge_gate !== null;
+function stageHint(unit, s) {
+  const hint = hintOf(unit, s.stage);
+  return hint === undefined && s.stage === "build" && newestCards(unit).some((c) => isBuild(c) && c.crash_stop != null) ? "blocked" : hint;
 }
-var stageWord = (unit, s) => s.stage === "build" && s.status === "fail" && newestCards(unit).some((c) => isBuild(c) && c.crash_stop != null) ? "Blocked" : stateWord(s.status);
 function gateWord(unit, s, taxonomy, fallback) {
   if (typeof unit.merge_state === "string")
     return taxonomyLabel(taxonomy, "merge_states", unit.merge_state);
   return s.status === "pass" ? "" : fallback;
 }
+var rowTone = (status, hint) => status === "pending" ? hint === "waiting" ? "hold" : "idle" : status === "needs_input" ? "warn" : status;
 function stateView(unit, s, taxonomy, ci) {
   const name = (word) => [s.label, word.toLowerCase()].filter(Boolean).join(" ");
   const say = (fallback) => s.stage === "merge_gate" ? gateWord(unit, s, taxonomy, fallback) : fallback;
   if (s.stage === "merge_gate" && ci?.historical === true) {
     const word = ci.word !== null && ciDerived(unit) ? ci.word : say(stateWord(s.status));
-    return { glyph: /* @__PURE__ */ jsx55("span", {
-      className: "fc2-spine-step",
-      "data-tone": "muted",
-      "data-state": "pending",
-      children: /* @__PURE__ */ jsx55(Glyph, {
-        kind: "ring",
-        label: name(word)
-      })
+    return { glyph: /* @__PURE__ */ jsx55(StateGlyph, {
+      state: "pending",
+      hint: UNCONFIRMED,
+      label: name(word)
     }), word, tone: "hold" };
   }
-  if (s.status === "pending") {
-    const waiting = hasEvidence(unit, s.stage);
-    const word = say(waiting ? "Waiting" : "Not started");
-    return { glyph: /* @__PURE__ */ jsx55("span", {
-      className: "fc2-spine-step",
-      "data-tone": "muted",
-      "data-state": "pending",
-      children: /* @__PURE__ */ jsx55(Glyph, {
-        kind: waiting ? "half" : "ring",
-        label: name(word)
-      })
-    }), word, tone: waiting ? "hold" : "idle" };
-  }
-  const word = say(stageWord(unit, s));
+  const hint = stageHint(unit, s);
+  const word = say(capitalized(stageView(s.status, hint).word));
   return { glyph: /* @__PURE__ */ jsx55(StateGlyph, {
     state: s.status,
+    hint,
     label: name(word)
-  }), word, tone: s.status };
+  }), word, tone: rowTone(s.status, hint) };
 }
 function GateCells({ unit, ci }) {
   if (ci?.historical === true)
@@ -14796,10 +14870,7 @@ var IDLE2 = {
   "design:skipped": "Skipped: this workstream changes no user interface."
 };
 var framingIdle = (step) => IDLE2[`${step.phase}:${step.status === "pending" ? "queued" : step.status}`] ?? null;
-var stepWord = (status) => {
-  const word = framingStepView(status).word;
-  return word.charAt(0).toUpperCase() + word.slice(1);
-};
+var stepWord = (status) => capitalized(framingStepView(status).word);
 var framingSettled = (steps) => steps.length === 2 && steps.every((s) => s.status === "pass" || s.status === "skipped");
 function StepTime({ step }) {
   const latest = step.latest;
@@ -14829,7 +14900,8 @@ var latestCard = (step) => step.latest === null ? [] : [{
   superseded: false,
   earlier_runs: [],
   run_counts: null,
-  crash_stop: null
+  crash_stop: null,
+  display_status: step.latest.display_status ?? null
 }];
 function PeekBody({ ws, step, detail, taxonomy }) {
   const cards = detail === undefined ? latestCard(step) : (detail.framing_cards ?? []).filter((c) => c.phase === step.phase);
@@ -14917,8 +14989,7 @@ function StepRow({ open, id, onToggle, ...p }) {
         onKeyDown: open ? onKeyDown : undefined,
         children: [
           /* @__PURE__ */ jsx56(FramingGlyph, {
-            status: s.status,
-            label: s.label
+            status: s.status
           }, "g"),
           /* @__PURE__ */ jsxs48("span", {
             className: "fc2-sp-name",
@@ -14928,6 +14999,7 @@ function StepRow({ open, id, onToggle, ...p }) {
               }, "l"),
               /* @__PURE__ */ jsx56("span", {
                 className: "fc2-sp-word",
+                "data-tone": framingStepView(s.status).tone,
                 children: stepWord(s.status)
               }, "w")
             ]
@@ -14970,14 +15042,14 @@ function SettledPair({ ws, steps, detail, taxonomy, open, onOpen }) {
             className: "fc2-sp-row",
             "data-action": "framing-step",
             "data-stage": s.phase,
+            "aria-label": `${s.label} ${framingStepView(s.status).word}`,
             "aria-expanded": open === s.phase ? "true" : "false",
             "aria-controls": open === s.phase ? domId2("fs", ws, s.phase) : undefined,
             onClick: toggle(s.phase),
             onKeyDown: open === s.phase ? onKeyDown : undefined,
             children: [
               /* @__PURE__ */ jsx56(FramingGlyph, {
-                status: s.status,
-                label: s.label
+                status: s.status
               }, "g"),
               /* @__PURE__ */ jsx56("span", {
                 className: "fc2-sp-name",
@@ -15569,16 +15641,18 @@ function PausedNote({ onOpen }) {
 
 // src/desktop/views/workstreams/RetryPanel.tsx
 import { jsx as jsx58, jsxs as jsxs50, Fragment as Fragment12 } from "react/jsx-runtime";
-var KNOWN = new Set(["verify", "not_started", "assessment", "owner_decision", "build_allowed", "amendment", "stopped"]);
 function runningCard(r) {
   const a = r.assessment?.card ?? null;
   if (a !== null && a.status === "running")
     return a;
   return r.amendment !== null && r.amendment.status === "running" ? r.amendment : null;
 }
-var RetryStepGlyph = ({ r }) => /* @__PURE__ */ jsx58(Spine, {
-  states: [KNOWN.has(r.state) ? r.status : "pending"],
-  labels: [RETRY_NAME]
+var RetryStepGlyph = ({ r }) => /* @__PURE__ */ jsx58("span", {
+  className: "fc2-spine",
+  children: /* @__PURE__ */ jsx58(RetryMark, {
+    r,
+    label: null
+  })
 });
 function RetryStepSub({ r }) {
   const card = runningCard(r);
@@ -15847,8 +15921,8 @@ var NotStarted = ({ children }) => /* @__PURE__ */ jsx59("p", {
   children
 });
 var msAgo2 = (ms) => ms === null ? "—" : fmtAgo(new Date(ms).toISOString());
-function stageSub(stage) {
-  const word = stageStateWord(stage.status);
+function stageSub(stage, hint) {
+  const word = stageStateWord(stage.status, hint);
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word;
 }
 var designActs = (actions, item) => actions.length > 0 ? actions : item?.actions ?? [];
@@ -15938,20 +16012,23 @@ function FramingPanel({ ctx, detail, step, item }) {
   });
 }
 function Stops({ unit, keep, work }) {
-  return (unit.rounds.at(-1)?.cards ?? []).filter((c) => keep(c) && c.crash_stop != null && !c.superseded).map((c) => /* @__PURE__ */ jsxs51("p", {
-    className: "fc2-note",
-    "data-tone": "bad",
-    children: [
-      /* @__PURE__ */ jsx59("b", {
-        children: "Blocked"
-      }, "b"),
-      " ",
-      /* @__PURE__ */ jsx59(CrashStop, {
-        stop: c.crash_stop,
-        work: work(c)
-      }, "s")
-    ]
-  }, `stop/${c.id}`));
+  return (unit.rounds.at(-1)?.cards ?? []).filter((c) => keep(c) && c.crash_stop != null && !c.superseded).map((c) => {
+    const view = displayView(c.display_status ?? "blocked");
+    return /* @__PURE__ */ jsxs51("p", {
+      className: "fc2-note",
+      "data-tone": view?.tone ?? "bad",
+      children: [
+        /* @__PURE__ */ jsx59("b", {
+          children: capitalized(view?.word ?? "blocked")
+        }, "b"),
+        " ",
+        /* @__PURE__ */ jsx59(CrashStop, {
+          stop: c.crash_stop,
+          work: work(c)
+        }, "s")
+      ]
+    }, `stop/${c.id}`);
+  });
 }
 function BuildPanel({ unit }) {
   const isBuild = (c) => c.phase === "build";
@@ -15976,6 +16053,7 @@ function CheckRow({ ctx, check, last }) {
     children: [
       /* @__PURE__ */ jsx59(Spine, {
         states: [old ? "pending" : check.state],
+        hints: [old ? UNCONFIRMED : "waiting"],
         labels: [check.name]
       }, "g"),
       /* @__PURE__ */ jsxs51("span", {
@@ -15991,7 +16069,7 @@ function CheckRow({ ctx, check, last }) {
           }, "c"),
           old ? /* @__PURE__ */ jsx59("span", {
             className: "fc2-ci-last",
-            children: lastOf(last, capitalized(stageStateWord(check.state)))
+            children: lastOf(last, capitalized(stageStateWord(check.state, "waiting")))
           }, "l") : null
         ]
       }, "n"),
@@ -16010,7 +16088,6 @@ function CheckRow({ ctx, check, last }) {
     ]
   });
 }
-var capitalized = (word) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`;
 var receiptWords = (m) => [`Harness ${m.harness_passed}/${m.harness_total}`, ...m.formal === null ? [] : [`Formal ${stageStateWord(m.formal)}`]].join(" · ");
 function Receipts({ unit }) {
   const rounds = unit.rounds.flatMap((r) => r.mechanical != null && r.mechanical.earlier_runs.length > 0 ? [{ index: r.index, all: [...r.mechanical.earlier_runs, r.mechanical] }] : []);
@@ -16083,9 +16160,10 @@ function PanelLanes({ panel, cards }) {
               vendor: l.vendor,
               model: l.model_short
             }, "v"),
-            /* @__PURE__ */ jsx59("span", {
+            /* @__PURE__ */ jsx59(ServedState, {
               className: "fc2-card-title",
-              children: l.verdict ?? l.status
+              code: l.display_status,
+              fallback: l.verdict ?? l.status
             }, "vd")
           ]
         }, l.card_id)])
@@ -16129,7 +16207,7 @@ function AiPanel({ ctx, unit }) {
 }
 function GateFacts2({ gate, ci }) {
   const old = ci?.historical === true;
-  const rows = [["State", old ? "Unconfirmed" : stageStateWord(gate.state)], ["Method", gate.method ?? "—"]];
+  const rows = [["State", old ? "Unconfirmed" : stageStateWord(gate.state, "waiting")], ["Method", gate.method ?? "—"]];
   const head = gateHead(gate, ci);
   rows.push([old ? "Observed head" : "Head", head ? /* @__PURE__ */ jsx59("code", {
     className: "fc2-mono",
@@ -16247,14 +16325,14 @@ import { jsx as jsx60, jsxs as jsxs52 } from "react/jsx-runtime";
 var DECISION_KIND = "record_retry_decision";
 var LOCK = "retry-decision";
 var RECORDED = "retry-decision-recorded";
-var UNKNOWN = "retry-decision-unknown";
+var UNKNOWN2 = "retry-decision-unknown";
 var CLOSED = "retry-decision-closed";
 var RESULT2 = "retry-decision-result";
 var TRAIL_NOTICE = "Your decision is recorded once on the Decision Trail and cannot be changed.";
 var RECOMMENDED = "Recommended by the Retry assessment.";
 var OTHER_ASSESSMENT = "The Unit and the inbox name different Retry assessments. No choice is offered until both reads agree.";
 var DISAGREE = "The Unit and the inbox disagree on which choices are available. No choice is offered until both reads agree.";
-var AWAITING = "Your decision is recorded. The Unit refreshes in a moment.";
+var AWAITING2 = "Your decision is recorded. The Unit refreshes in a moment.";
 var CHECKING = "Checking whether your decision was recorded. No choice is offered until that read answers.";
 var UNCHECKED = "Couldn’t check state: Refresh before choosing again.";
 var CLOSED_NOTE = "This Retry assessment no longer takes a choice. The Unit refreshes in a moment.";
@@ -16454,7 +16532,7 @@ function useSubmit(ctx, snap) {
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, LOCK);
   const recorded = usePendingLocks(ctx, RECORDED);
-  const unknown = usePendingLocks(ctx, UNKNOWN);
+  const unknown = usePendingLocks(ctx, UNKNOWN2);
   const closed = usePendingLocks(ctx, CLOSED);
   const refusals = useRefusals(ctx, LOCK);
   const results = useRefusals(ctx, RESULT2);
@@ -16518,7 +16596,7 @@ function useSubmit(ctx, snap) {
 var awaitingRefresh = (snap, recorded) => recorded && (snap.held !== null || snap.choices.some((a) => a.enabled));
 function noteOf(s, awaiting, held) {
   if (awaiting)
-    return s.result ?? AWAITING;
+    return s.result ?? AWAITING2;
   if (s.unknown)
     return s.unchecked ? null : CHECKING;
   if (s.closed)
@@ -16987,6 +17065,7 @@ function PlanRow({ ctx, ws, node, unit, units, labels, go, focus, onFocus }) {
             String(node.number),
             unit === undefined ? null : /* @__PURE__ */ jsx62(Spine, {
               states: unit.spine,
+              hints: stageHints(unit),
               labels
             }, "s")
           ]
@@ -17172,8 +17251,7 @@ function stepsOf(framing, unit, ci) {
       glyph: /* @__PURE__ */ jsx63("span", {
         className: "fc2-spine",
         children: /* @__PURE__ */ jsx63(FramingGlyph, {
-          status: s.status,
-          label: s.label
+          status: s.status
         })
       })
     })),
@@ -17183,10 +17261,13 @@ function stepsOf(framing, unit, ci) {
         stage: s.stage,
         label: s.label,
         reached: !QUIET2.has(s.status),
-        sub: old(s) ? "Unconfirmed" : stageSub(s),
-        glyph: /* @__PURE__ */ jsx63(Spine, {
-          states: old(s) ? spineOf([s.status], ci) : [s.status],
-          labels: [s.label]
+        sub: old(s) ? "Unconfirmed" : stageSub(s, hintOf(unit ?? {}, s.stage)),
+        glyph: /* @__PURE__ */ jsx63("span", {
+          className: "fc2-spine",
+          children: /* @__PURE__ */ jsx63(StateGlyph, {
+            state: old(s) ? "pending" : s.status,
+            hint: old(s) ? UNCONFIRMED : hintOf(unit ?? {}, s.stage)
+          })
         })
       }
     ])
@@ -18707,14 +18788,16 @@ function servedSummary(unit) {
   return ok ? s : undefined;
 }
 function Marks2({ rounds }) {
-  const said = `Rounds, oldest to newest: ${rounds.map((r, i) => `${i + 1} ${stageStateWord(r)}`).join(", ")}`;
+  const hint = (i) => i === rounds.length - 1 ? "waiting" : undefined;
+  const said = `Rounds, oldest to newest: ${rounds.map((r, i) => `${i + 1} ${stageStateWord(r, hint(i))}`).join(", ")}`;
   return /* @__PURE__ */ jsx70("span", {
     className: "fc2-rt-marks",
     role: "img",
     "aria-label": said,
     title: said,
     children: rounds.map((r, i) => /* @__PURE__ */ jsx70(StateGlyph, {
-      state: r
+      state: r,
+      hint: hint(i)
     }, String(i)))
   });
 }
@@ -18899,6 +18982,7 @@ function Line2({ ctx, unit, taxonomy, href, current, why, ci }) {
         children: [
           /* @__PURE__ */ jsx71(Spine, {
             states: spineOf(unit.spine, ci),
+            hints: spineHints(unit, ci),
             labels: stageLabels(taxonomy)
           }, "s"),
           badge === "" ? null : /* @__PURE__ */ jsx71(Badge2, {

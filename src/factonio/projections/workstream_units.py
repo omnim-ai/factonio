@@ -13,6 +13,7 @@ from typing import Any, Optional, Sequence
 from ..foundation.validators import FULL_SHA_RE, is_full_sha
 from ..foundation.vocabulary import HOLDOUT_REDACTED, canonical_or_legacy, duration_or_none
 from ..metrics.workstream_summary import (
+    block_display,
     PANEL_SEVERITY,
     LandingIndex,
     change_lifecycle,
@@ -25,7 +26,7 @@ from ..metrics.workstream_summary import (
     unit_rounds,
     verdict_tone,
 )
-from ..metrics.workstream_summary.core import low_text
+from ..metrics.workstream_summary.core import UNIT_PHASES, low_text
 from ..metrics.workstream_summary.evidence import (
     EMPTY_EVIDENCE, RoundPlan, UnitEvidence, active_checks, receipt_index, round_plan,
 )
@@ -47,12 +48,32 @@ _CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 # Fail-closed verdict fold of one phase in one round: reject > inconclusive > any other non-pass verdict > pass.
 _VERDICT_SEVERITY: dict[Optional[str], int] = {"reject": 3, "warn": 2, None: 1, "pass": 0}
-CARD_STAGE = {"running": "running", "done": "pass", "blocked": "fail", "triage": "fail"}
+CARD_STAGE = {"running": "running", "done": "pass"}
+_BLOCK_STAGE = {"needs_input": "needs_input", "blocked": "fail"}  # `block_display` -> stage status
 CHECK_STAGE = {"pass": "pass", "fail": "fail", "pending": "pending", "skipped": "skipped", "running": "running",
                 "queued": "running"}
 
 
 # --- pure helpers ---------------------------------------------------------------------------------------------
+
+
+def card_stage(card: Card) -> str:
+    """The stage status of one Card: its current block (`block_display`), else its lifecycle status."""
+    block = block_display(card)
+    return _BLOCK_STAGE[block] if block else CARD_STAGE.get(str(card.get("status")), "pending")
+
+
+def display_status(card: Card, awaiting: bool = False) -> Optional[str]:
+    """The served `DisplayStatusV2` of one Card, ``None`` when its raw status or verdict already says it. A check's
+    rejection outranks its block, a block any other verdict; ``awaiting``: a Design the owner must decide on."""
+    verdict = verdict_tone(card.get("verdict"))
+    if verdict == "reject" and norm_phase(card) in UNIT_PHASES and norm_phase(card) != "build":
+        return None
+    if block := block_display(card):
+        return block
+    if awaiting:
+        return "awaiting"
+    return "queued" if card.get("status") in ("ready", "todo") and not card.get("verdict") else None
 
 
 def epoch_ms(seconds: Any) -> Optional[int]:
@@ -236,18 +257,21 @@ def _build_stage(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tupl
     builds = [c for c in cards if norm_phase(c) == "build"]
     if not builds:
         return "pending", None, None
-    status = CARD_STAGE.get(str(builds[-1].get("status")), "pending")
+    status = card_stage(builds[-1])
     return (status, *attempts_span(builds[-1:], attempts, status == "running"))
 
 
 def fold_verify(verify: Sequence[Card], tones: AbstractSet[Optional[str]], hold: Any = None) -> str:
     """The fail-closed AI Verification fold of check Cards and their governing verdict ``tones`` (``hold``: a Panel
-    hold): ``running`` while any runs, then ``fail`` > ``warn``; ``pass`` once every Card is done and nothing holds,
-    else ``pending``."""
-    if any(c.get("status") == "running" for c in verify):
+    hold): ``running`` while any runs, then ``fail`` (a rejection or a hard block) > ``needs_input`` > ``warn``;
+    ``pass`` once every Card is done and nothing holds, else ``pending``."""
+    stages = {card_stage(c) for c in verify}
+    if "running" in stages:
         return "running"
-    if hold == "reject" or "reject" in tones or any(CARD_STAGE.get(str(c.get("status"))) == "fail" for c in verify):
+    if hold == "reject" or "reject" in tones or "fail" in stages:
         return "fail"
+    if "needs_input" in stages:
+        return "needs_input"
     if hold == "inconclusive" or "warn" in tones:
         return "warn"
     return "pass" if all(c.get("status") == "done" for c in verify) and not hold else "pending"
@@ -360,9 +384,9 @@ def stage_flow(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]],
 
 
 def featured_stage(flow: Sequence[Mapping[str, Any]]) -> str:
-    """The stage a unit is shown at: the first ``running`` stage, else the first ``fail``, else the first ``warn``,
-    else the furthest stage that is neither ``pending`` nor ``skipped``, else ``build``."""
-    for status in ("running", "fail", "warn"):
+    """The stage a unit is shown at: the first ``running`` stage, else the first ``fail``, else the first
+    ``needs_input``, else the first ``warn``, else the furthest stage that is neither ``pending`` nor ``skipped``, else ``build``."""
+    for status in ("running", "fail", "needs_input", "warn"):
         hit = next((s["stage"] for s in flow if s["status"] == status), None)
         if hit is not None:
             return str(hit)
@@ -454,7 +478,35 @@ def checks_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]] = Non
     return rows
 
 
-def card_view(card: Card, attempts: Mapping[str, Attempt], roots: Sequence[str] = ()) -> dict[str, Any]:
+def with_stage_hints(detail: Mapping[str, Any], unit: Mapping[str, Any]) -> dict[str, Any]:
+    """The Unit ``detail`` with its sparse ``stage_hints``: ``waiting`` on a pending stage with served evidence (the
+    newest round's Build Card; a receipt or its rows; any check Card or a Panel; a Merge Gate snapshot), ``blocked`` on
+    a stage that fails because a Card is hard-blocked and nothing rejected it."""
+    rounds = detail["rounds"]
+    phases = [{c["phase"] for c in r["cards"]} for r in rounds]
+    build, mechanical, ai, gate = (code for code, _ in UNIT_STAGES)
+    evidence = {
+        build: bool(phases) and "build" in phases[-1],
+        mechanical: any(c["group"] != "ci" for c in detail["checks"]) or any(r["mechanical"] is not None for r in rounds),
+        ai: detail["panel"] is not None or any(p - {"build", None} for p in phases),
+        gate: detail["merge_gate"] is not None,
+    }
+    plan = unit_plan(unit)
+    rejected = unit["panel_hold"] == "reject" or any(
+        verdict_tone(c.get("verdict")) == "reject" for c in (plan[-1].active if plan else ()))
+    hard = {build} if rejected else {build, ai}
+    hints = {}
+    for stage in detail["stage_flow"]:
+        code, status = stage["stage"], stage["status"]
+        if status == "pending" and evidence[code]:
+            hints[code] = "waiting"
+        elif status == "fail" and code in hard:
+            hints[code] = "blocked"
+    return {**detail, "stage_hints": hints}
+
+
+def card_view(card: Card, attempts: Mapping[str, Attempt], roots: Sequence[str] = (), awaiting: bool = False
+              ) -> dict[str, Any]:
     """One `CardV2`; its timer is its current attempt only (`attempt_timer`)."""
     cid = safe_card_id(card.get("id")) or "unknown"
     active, anchor = attempt_timer(attempts.get(cid, (None, None)))
@@ -464,6 +516,7 @@ def card_view(card: Card, attempts: Mapping[str, Attempt], roots: Sequence[str] 
         "status": served_text(card.get("status"), 40, roots) or "unknown",
         "verdict": served_text(card.get("verdict"), 40, roots), **vendor_of(card, roots), "active_seconds": active,
         "anchor_epoch_ms": anchor, "panel_id": safe_card_id(card.get("panel_id")),
+        "display_status": display_status(card, awaiting),
     }
 
 
@@ -525,7 +578,8 @@ def panel_view(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]],
             "decided_lanes": min(int(panel.get("decided_lanes", 0)), expected),
             "lanes": [{"card_id": safe_card_id(c.get("id")) or "unknown", "phase": served_text(norm_phase(c), 40, roots),
                        "status": served_text(c.get("status"), 40, roots) or "unknown",
-                       "verdict": served_text(c.get("verdict"), 40, roots), **vendor_of(c, roots)} for c in lanes]}
+                       "verdict": served_text(c.get("verdict"), 40, roots), **vendor_of(c, roots),
+                       "display_status": display_status(c)} for c in lanes]}
 
 
 def merged_ms(unit: Mapping[str, Any], landings: LandingIndex, current: Optional[Card] = None) -> Optional[int]:

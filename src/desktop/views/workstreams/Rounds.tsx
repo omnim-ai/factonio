@@ -3,7 +3,9 @@
 import type { ReactNode } from 'react'
 import { useCardClock } from '../../api/clock'
 import { Badge } from '../../components/Badge'
+import { Glyph } from '../../components/Glyph'
 import { EarlierRuns } from '../../components/RunHistory'
+import { capitalized, displayView } from '../../components/Spine'
 import { fmtDur, plural } from '../../pure/formatters'
 import type { CardV2, RoundV2 } from '../../types/api.generated'
 
@@ -31,10 +33,17 @@ export function VendorChip({ vendor, model }: { vendor: string | null; model: st
   </span>
 }
 
+/** What a card or lane shows as its state: its served display status with its mark, else `fallback` as served. */
+export function ServedState({ code, fallback, className }: { code: unknown; fallback: string; className: string }) {
+  const view = displayView(code)
+  if (view === null) return <span className={className}>{fallback}</span>
+  return <span className={`${className} fc2-tone`} data-tone={view.tone}><Glyph key="g" kind={view.glyph} label={null} />{capitalized(view.word)}</span>
+}
+
 /** One card: served status, title, vendor chip, verdict and its timer. */
 export function CardRow({ card }: { card: CardV2 }) {
   return <li className="fc2-card" data-id={card.id} data-status={card.status} data-phase={card.phase ?? undefined}>
-    <span key="s" className="fc2-card-status">{card.status}</span>
+    <ServedState key="s" className="fc2-card-status" code={card.display_status} fallback={card.status} />
     <span key="t" className="fc2-card-title">{card.title}</span>
     <VendorChip key="v" vendor={card.vendor} model={card.model_short} />
     {card.verdict ? <span key="vd" className="fc2-chip" data-chip="verdict">{card.verdict}</span> : null}

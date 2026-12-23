@@ -24,11 +24,13 @@ export const passing = (at: number): Phase => ({ freshness: { state: 'fresh', la
 export const rejected = (at: number): Phase => ({ freshness: { state: 'fresh', last_ok_ms: at, refresh_at_ms: at + 180_000 }, ci: 'fail', cell: ['bad', 'Failed'], merge: 'held', gate: 'fail', line: 'CI rejected · CI 0/1' })
 
 export const stage = (code: string, label: string, status: string) => ({ stage: code, label, status, started_ms: null, ended_ms: null })
+/** A pending Merge Gate with its snapshot waits. */
+const gateHint = (p: Phase): Rec => (p.gate === 'pending' ? { merge_gate: 'waiting' } : {})
 export function unitOf(p: Phase, legacy = false, head = HEAD, key = 'pr:7'): Rec {
   const u: Rec = {
     key, title: 'Cache build dependencies', state: 'gate_wait', spine: ['pass', 'pass', 'pass', p.gate], badge: p.merge === 'held' ? 'Held' : 'Checking', tone: 'info',
     change: { forge: 'github', change_id: 7, url: 'https://github.com/acme/runner/pull/7', head_sha: head, state: 'open', merged_ms: null },
-    featured_stage: 'merge_gate', merge_state: p.merge, activity: 'running', retry_summary: null, queue_reason: null, ci_freshness: p.freshness,
+    featured_stage: 'merge_gate', merge_state: p.merge, activity: 'running', retry_summary: null, queue_reason: null, ci_freshness: p.freshness, stage_hints: gateHint(p),
     status_line: p.line ?? 'Waiting on CI · CI 0/1', active_seconds: 0, live_anchors_ms: [], need: null, fast_path: false, retry: null,
     stage_flow: [stage('build', 'Build', 'pass'), stage('mechanical_verification', 'Mechanical Verification', 'pass'), stage('ai_verification', 'AI Verification', 'pass'), stage('merge_gate', 'Merge Gate', p.gate)],
     checks: p.ci === 'none' ? [] : [{ group: 'ci', name: 'shard 5', state: p.ci, url: null, repro_command: null, duration_seconds: null }],
@@ -36,7 +38,8 @@ export function unitOf(p: Phase, legacy = false, head = HEAD, key = 'pr:7'): Rec
       { key: 'ci', label: 'CI', state: p.cell[0], value: p.cell[1] || null }, { key: 'reviews', label: 'Reviews', state: 'warn', value: 'Pending' }, { key: 'branch', label: 'Branch', state: 'ok', value: 'Up to date' }] },
     rounds: [], panel: null, countersign: null, actions: [], wall_seconds: 10, anchor_epoch_ms: null, specialist_review: null,
   }
-  if (legacy) {  // an older backend: neither freshness nor the observed head
+  if (legacy) {  // an older backend: no freshness, stage hints or observed head
+    Reflect.deleteProperty(u, 'stage_hints')
     Reflect.deleteProperty(u, 'ci_freshness')
     Reflect.deleteProperty(u['merge_gate'] as Rec, 'observed_head_sha')
   }

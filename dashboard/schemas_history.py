@@ -11,13 +11,26 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 from pydantic import Field, field_validator, model_validator
 
 if TYPE_CHECKING:
-    from dashboard.schemas import _FINITE_WIRE, StageStatusV2, ToneV2, _non_blank_text, _Wire
+    from dashboard.schemas import _FINITE_WIRE, _UNIT_STAGES, StageStatusV2, ToneV2, _non_blank_text, _Wire
 
 
 def _ensure(model: Any, ok: bool, message: str) -> Any:  # `model_validator` tail: ``model``, else ValueError
     if not ok:
         raise ValueError(message)
     return model
+
+
+# What a Card waits on or is stopped by, where its raw ``status`` / ``verdict`` does not say it (null: they do). Absent
+# from an older backend. ``needs_input``: a question to the owner; ``awaiting``: a Design to approve.
+DisplayStatusV2 = Literal["needs_input", "awaiting", "queued", "blocked"]
+StageHintV2 = Literal["waiting", "blocked"]  # a pending stage with evidence; a failing stage nothing rejected
+_HINTED = {"waiting": "pending", "blocked": "fail"}
+
+
+def _check_stage_hints(hints: Optional[dict[str, StageHintV2]], spine: list[StageStatusV2]) -> None:
+    statuses = dict(zip(_UNIT_STAGES, spine, strict=True))
+    if any(statuses.get(stage) != _HINTED[hint] for stage, hint in (hints or {}).items()):
+        raise ValueError("stage_hints: waiting only on a pending stage, blocked only on a failing one")
 
 
 class RetrySummaryV2(_Wire):  # Build retries ``used`` of the effective ``limit`` (null: unknown, never max rounds), one mark per round, same-round ``reruns``
@@ -30,6 +43,7 @@ class RetrySummaryV2(_Wire):  # Build retries ``used`` of the effective ``limit`
 
 class EarlierRunV2(_Wire):  # one earlier execution of a Card, oldest first: a short outcome word (never an error), its span
     label: str = Field(max_length=40); tone: ToneV2; active_seconds: Optional[int] = Field(ge=0)
+    display_status: Optional[Literal["needs_input", "waiting"]] = None  # it asked the owner; it waited on a dependency
     _text = field_validator("label")(staticmethod(_non_blank_text))
 
 
@@ -68,6 +82,7 @@ class CardV2(_Wire):
     model_short: Optional[str]; active_seconds: Optional[int]; anchor_epoch_ms: Optional[int]; panel_id: Optional[str]
     superseded: bool = False; earlier_runs: list[EarlierRunV2] = Field(default_factory=list)  # replaced by a later non-Panel Card of the same built-in check in its round; oldest first, absent from an older backend
     run_counts: Optional[RunCountsV2] = None; crash_stop: Optional[CrashStopV2] = None  # counts: null on a superseded Card
+    display_status: Optional[DisplayStatusV2] = None
 
 
 class RoundV2(_Wire):

@@ -9,6 +9,8 @@ import type { CiClock } from '../api/ciRefresh'
 import { useStatusQuery } from '../api/live'
 import { useEffect, useState } from '../api/runtime'
 import type { ActionV2, CiFreshnessV2, ChangeV2, MergeGateV2, UnitDetailV2, UnitSummaryV2 } from '../types/api.generated'
+import { UNCONFIRMED, stageHints } from './Spine'
+import type { StageHint } from './Spine'
 
 export type CiShown = CiFreshnessV2['state'] | 'failed' | 'unconfirmed'
 
@@ -228,6 +230,10 @@ export function useCiView(ctx: PluginContext, workstream: string, unit: FreshUni
   return { view: ciView(unit, clock, manual), nowMs: clock.nowMs }
 }
 
-/** The micro-spine's states with a historical Merge Gate as a static waiting ring (never running or a verdict). */
+/** The micro-spine's stage hints; a historical Merge Gate is `unconfirmed`. */
+export const spineHints = (unit: Parameters<typeof stageHints>[0], view: CiView | null): StageHint[] =>
+  stageHints(unit).map((h, i, all) => (view?.historical === true && i === all.length - 1 ? UNCONFIRMED : h))
+
+/** The micro-spine's states with a historical Merge Gate as a static ring (never running or a verdict). */
 export const spineOf = <S extends string>(states: readonly S[], view: CiView | null): readonly (S | 'pending')[] =>
   (view?.historical === true ? states.map((s, i) => (i === states.length - 1 ? 'pending' : s)) : states)

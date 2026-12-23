@@ -545,10 +545,20 @@ describe('design-system primitives', () => {
     ])
   })
 
+  test('Spine hints: waiting clocks, untouched rings, a hard block and an unconfirmed gate each read as themselves', () => {
+    const drawn = (states: string[], hints?: (string | null | undefined)[]) => {
+      const spine = get(renderOnce(() => h(Spine, { states, hints, labels: ['Build', 'Checks', 'AI', 'Gate'] })), byAttr('role', 'img'))
+      return [spine.props['aria-label'], findAll(spine, n => n.type === 'svg').map(x => [x.node.props['data-glyph'], x.node.props['aria-hidden']].join(' '))]
+    }
+    expect(drawn(['needs_input', 'pending', 'pending', 'pending'], [null, 'waiting', null, 'unconfirmed']))
+      .toEqual(['Build needs input, Checks waiting, AI not started, Gate unconfirmed', ['dia true', 'clock true', 'ring true', 'ring true']])
+    expect(drawn(['fail', 'fail', 'mystery'], ['blocked', null, 'waiting'])).toEqual(['Build blocked, Checks rejected, AI unknown', ['x true', 'x true', 'ring true']])
+  })
+
   test('Spine: one shape glyph per served stage state, named as one image', () => {
     const tree = renderOnce(() => h(Spine, { states: ['pass', 'running', 'pending', 'fail'], labels: ['Build', 'Mechanical Verification', 'AI Verification', 'Merge Gate'] }))
     const spine = get(tree, byAttr('role', 'img'))
-    expect(spine.props['aria-label']).toBe('Build passed, Mechanical Verification running, AI Verification waiting, Merge Gate rejected')
+    expect(spine.props['aria-label']).toBe('Build passed, Mechanical Verification running, AI Verification pending, Merge Gate rejected')
     expect(findAll(spine, n => n.type === 'svg').map(x => x.node.props['data-glyph'])).toEqual(['check', 'running', 'ring', 'x'])
     const passed = get(spine, byAttr('data-glyph', 'check'))
     expect(passed.props['aria-hidden']).toBe('true')

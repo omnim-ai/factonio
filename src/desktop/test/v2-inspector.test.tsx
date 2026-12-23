@@ -283,7 +283,7 @@ describe('Unit Inspector', () => {
     expect(normText(get(tree, byAttr('aria-label', 'Breadcrumb')))).toBe(`Work / Title of ${WS} / Retry budget`)
     expect(normText(get(tree, hasCls('fc2-insp-head')))).toBe('Retry budget Ready to land #42 acme/api')
     expect(steps(tree)).toEqual([
-      ['define', 'Define done', 'false'], ['design', 'Design awaiting your approval', 'false'], ['build', 'Build passed · 30m 0s', 'false'],
+      ['define', 'Define done', 'false'], ['design', 'Design awaiting approval', 'false'], ['build', 'Build passed · 30m 0s', 'false'],
       ['mechanical_verification', 'Mechanical Verification passed', 'false'], ['ai_verification', 'AI Verification passed', 'false'],
       ['merge_gate', 'Merge Gate running', 'true'],
     ])
@@ -538,7 +538,7 @@ describe('Unit Inspector', () => {
     expect([st.length, st.slice(0, 2).map(x => x[0]), st[1]?.[1]]).toEqual([6, ['define', 'design'], 'Design queued'])
     expect(st[0]?.[1]).toBe('Define running · 1m 15s')
     const defineTab = get(tree, n => n.props['role'] === 'tab' && n.props['data-stage'] === 'define')
-    expect([get(defineTab, byAttr('data-glyph', 'running')).props['aria-label'], get(defineTab, hasCls('fc2-timer')).props['data-live']]).toEqual(['Define running', 'true'])
+    expect([get(defineTab, byAttr('data-glyph', 'running')).props['aria-hidden'], get(defineTab, hasCls('fc2-timer')).props['data-live']]).toEqual(['true', 'true'])
     const def = stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=define`))
     expect([normText(get(def, hasCls('fc2-facts'))), findAll(def, hasCls('fc2-stage-sub')).map(h => normText(h.node))]).toEqual(['Mode: feature', ['Cards', 'Arenas']])
     expect(findAll(get(def, hasCls('fc2-stage-group')), hasCls('fc2-card')).map(h => h.node.props['data-id'])).toEqual(['t_def0', 't_def1'])

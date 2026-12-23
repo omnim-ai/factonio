@@ -4,7 +4,7 @@ import { INSPECTOR_STAGES } from '../../api/routes'
 import { taxonomyLabel } from '../../api/v2'
 import { DoneSection, doneMix, splitDone } from '../../components/DoneSection'
 import { ReasonSentence, parentLink } from '../../components/QueueReason'
-import { Spine, spineName } from '../../components/Spine'
+import { Spine, spineName, stageHints } from '../../components/Spine'
 
 /** The served labels of the four unit stages (Build … Merge Gate), oldest first; raw codes until taxonomy loads. */
 export const unitStageLabels = (taxonomy: TaxonomyResponse | undefined): string[] =>
@@ -13,8 +13,8 @@ export const unitStageLabels = (taxonomy: TaxonomyResponse | undefined): string[
 /** A served unit `state` code as words (`gate_wait` → `gate wait`). */
 export const stateWords = (state: string): string => state.replace(/_/g, ' ')
 
-/** A unit as its row reads it; `queue_reason` is absent from a backend that predates it. */
-export type RowUnit = Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine'> & { readonly queue_reason?: QueueReasonV2 | null }
+/** A unit as its row reads it; `queue_reason` and `stage_hints` are absent from a backend that predates them. */
+export type RowUnit = Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine'> & { readonly queue_reason?: QueueReasonV2 | null; readonly stage_hints?: UnitSummaryV2['stage_hints'] }
 /** The served units of one workstream by key: their titles name a reason's `on` keys. */
 export type Named = ReadonlyMap<string, Pick<UnitSummaryV2, 'title'>>
 
@@ -43,7 +43,7 @@ export function ReasonLine({ ctx, reason, units }: { ctx: PluginContext; reason:
 function rowName(unit: RowUnit, reason: QueueReasonV2 | null, labels: readonly string[], units: Named): string | undefined {
   if (reason !== null && parentLink(reason) !== null) return undefined
   const why = reason === null ? [] : [reason.sentence, reasonTitles(reason, units).join(' \u00b7 ')]
-  return [spineName(unit.spine, labels), unit.title, ...why, stateWords(unit.state)].filter(Boolean).join(' ')
+  return [spineName(unit.spine, labels, stageHints(unit)), unit.title, ...why, stateWords(unit.state)].filter(Boolean).join(' ')
 }
 
 /**
@@ -57,7 +57,7 @@ export function UnitRow({ ctx, unit, labels, onOpen, current = false, units = NO
   const pressed = current ? 'true' : undefined
   return <li className="fc2-unit" data-unit={unit.key} data-state={unit.state}>
     <div className={linked ? 'fc2-unit-row fc2-unit-row--link' : 'fc2-unit-row'} data-current={pressed}>
-      <Spine key="s" states={unit.spine} labels={labels} />
+      <Spine key="s" states={unit.spine} hints={stageHints(unit)} labels={labels} />
       <span key="t" className="fc2-unit-text">
         <button key="t" type="button" className="fc2-unit-title fc2-unit-open" data-action="open-unit" aria-label={rowName(unit, reason, labels, units)}
           aria-current={pressed} onClick={onOpen}>{unit.title}</button>

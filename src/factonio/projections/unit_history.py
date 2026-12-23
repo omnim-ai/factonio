@@ -29,7 +29,7 @@ from ..metrics.workstream_summary.units import (
 from ..repos.specialist_gate import SIGNED_ROUNDS, UNSHOWN_HISTORY
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.panel import summarize_unit_retries
-from .workstream_units import CARD_STAGE, CHECK_STAGE, QUEUED, WorkstreamFacts, ai_status, run_seconds, unit_plan
+from .workstream_units import CHECK_STAGE, QUEUED, WorkstreamFacts, ai_status, card_stage, run_seconds, unit_plan
 
 Run = Mapping[str, Any]  # one kanban run of a Card: ``started_at``, ``ended_at``, ``outcome`` (+ budget evidence)
 
@@ -41,6 +41,7 @@ RUN_WORDS: dict[str, tuple[str, str]] = {
     "review_requested": ("Review", "info"), "changes_requested": ("Changes requested", "warn"),
     "dependency_wait": ("Waiting", "muted"),
 }
+RUN_ASKED: tuple[str, str] = ("Needs input", "warn")  # a run whose own block asked the owner
 RUN_ENDED: tuple[str, str] = ("Ended", "muted")  # an unknown or unrecorded outcome
 CRASHED = frozenset({"crashed", "timed_out"})  # run outcomes (and breaker triggers) of a worker that died
 WAIT_KINDS = frozenset({"needs_input", "capability"})  # block kinds that wait for the owner
@@ -61,8 +62,11 @@ def earlier_runs(runs: Sequence[Run], status: Any) -> list[dict[str, Any]]:
     """`prior_runs` as served `EarlierRunV2` rows."""
     out = []
     for run in prior_runs(runs, status):
-        label, tone = RUN_WORDS.get(str(run.get("outcome")), RUN_ENDED)
-        out.append({"label": label, "tone": tone, "active_seconds": run_seconds(run)})
+        outcome = str(run.get("outcome"))
+        asked = outcome == "blocked" and run.get("block_kind") == "needs_input"
+        label, tone = RUN_ASKED if asked else RUN_WORDS.get(outcome, RUN_ENDED)
+        hint = "needs_input" if asked else "waiting" if outcome == "dependency_wait" else None
+        out.append({"label": label, "tone": tone, "active_seconds": run_seconds(run), "display_status": hint})
     return out
 
 
@@ -124,11 +128,11 @@ def round_mechanical(found: RoundReceipts) -> Optional[dict[str, Any]]:
 
 
 def fold_marks(states: Sequence[Optional[str]]) -> str:
-    """One governing mark of a round's stage states: ``running`` while any runs, then ``fail`` > ``warn``; ``pass``
-    only when every present state passed or was skipped and one passed; otherwise ``pending`` (missing evidence
+    """One governing mark of a round's stage states: ``running`` while any runs, then ``fail`` > ``needs_input`` >
+    ``warn``; ``pass`` only when every present state passed or was skipped and one passed; otherwise ``pending`` (missing evidence
     never reads as success)."""
     present = [s for s in states if s is not None]
-    for state in ("running", "fail", "warn"):
+    for state in ("running", "fail", "needs_input", "warn"):
         if state in present:
             return state
     return "pass" if "pass" in present and set(present) <= {"pass", "skipped"} else "pending"
@@ -333,7 +337,7 @@ def _round_marks(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
         current = i == len(plan) - 1
         hold = unit["panel_hold"] if current else verify_panel_hold(rnd.active, panels)
         ai = verify_state(rnd, hold, unit["countersigned"] if current else i in signed_ai)
-        build = CARD_STAGE.get(str(rnd.build.get("status")), "pending") if rnd.build is not None else "pending"
+        build = card_stage(rnd.build) if rnd.build is not None else "pending"
         marks.append(fold_marks([build, str(mech["state"]) if mech else "pending", ai, spec]))
     return marks
 

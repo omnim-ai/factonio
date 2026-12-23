@@ -17,7 +17,7 @@ export const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['needs_you', 'atten
 /** Units open by default: served `activity` that needs you or is moving (a backend without it: closed). */
 export const OPEN_ACTIVITIES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'running'])
 /** Stage details open by default inside an open unit: served stage `status` in trouble. */
-export const OPEN_STAGE_STATUSES: ReadonlySet<string> = new Set(['fail', 'warn'])
+export const OPEN_STAGE_STATUSES: ReadonlySet<string> = new Set(['fail', 'needs_input', 'warn'])
 /** Manual open/closed overrides of workstreams, units and stages (`useDisclosure`). */
 export const DISCLOSURE_KEY = 'rail.disclosure'
 export const DISCLOSURE_MAX = 500

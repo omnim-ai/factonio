@@ -51,6 +51,7 @@ from .holds import (
 )
 from .units import (
     Scope as Scope,
+    block_display as block_display,
     build_unit,
     card_needs_attention,
     countersign_target as countersign_target,

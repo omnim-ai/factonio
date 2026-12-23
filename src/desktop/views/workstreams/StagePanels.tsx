@@ -13,7 +13,8 @@ import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { CopyCommand } from '../../components/CopyCommand'
 import { KeyValue } from '../../components/KeyValue'
 import { CrashStop, PastRun } from '../../components/RunHistory'
-import { GATE_SETTLED, Spine, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
+import { GATE_SETTLED, Spine, StateGlyph, UNCONFIRMED, capitalized, displayView, gateIdle, stageStateWord } from '../../components/Spine'
+import type { StageHint } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CardV2, CheckV2, FramingStepV2, InboxItemV2, MechanicalRunV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { framingIdle } from '../rail/FramingRows'
@@ -21,7 +22,7 @@ import { harnessRunState } from '../rail/StageRows'
 import { phaseName } from '../rail/SpineLanes'
 import { useTaxonomy } from './data'
 import { Group, RetryPanel } from './RetryPanel'
-import { CardRow, PastRow, RoundList, VendorChip } from './Rounds'
+import { CardRow, PastRow, RoundList, ServedState, VendorChip } from './Rounds'
 
 /** Served actions; `emphasis`: the first is the one filled button (the selected needs-you item's). */
 export const Actions = ({ ctx, actions, emphasis = false }: { ctx: PluginContext; actions: readonly ActionV2[]; emphasis?: boolean }) =>
@@ -42,8 +43,8 @@ const NotStarted = ({ children }: { children: string }) => <p className="fc2-hel
 const msAgo = (ms: number | null): string => (ms === null ? '—' : fmtAgo(new Date(ms).toISOString()))
 
 /** `<status> · <duration>` of one served stage. */
-export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_ms'>): string {
-  const word = stageStateWord(stage.status)
+export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_ms'>, hint: StageHint): string {
+  const word = stageStateWord(stage.status, hint)
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word
 }
 
@@ -88,10 +89,13 @@ function FramingPanel({ ctx, detail, step, item }: FramingPanelProps) {
   </>
 }
 
-/** The newest round's current Cards the dispatcher stopped after crashes: blocked, and why. */
+/** The newest round's current Cards the dispatcher stopped after crashes: what they wait on, and why. */
 function Stops({ unit, keep, work }: { unit: UnitDetailV2; keep: (c: CardV2) => boolean; work: (c: CardV2) => string }) {
   return (unit.rounds.at(-1)?.cards ?? []).filter(c => keep(c) && c.crash_stop != null && !c.superseded)
-    .map(c => <p key={`stop/${c.id}`} className="fc2-note" data-tone="bad"><b key="b">{'Blocked'}</b>{' '}<CrashStop key="s" stop={c.crash_stop} work={work(c)} /></p>)
+    .map(c => {
+      const view = displayView(c.display_status ?? 'blocked')
+      return <p key={`stop/${c.id}`} className="fc2-note" data-tone={view?.tone ?? 'bad'}><b key="b">{capitalized(view?.word ?? 'blocked')}</b>{' '}<CrashStop key="s" stop={c.crash_stop} work={work(c)} /></p>
+    })
 }
 
 function BuildPanel({ unit }: { unit: UnitDetailV2 }) {
@@ -104,18 +108,16 @@ function BuildPanel({ unit }: { unit: UnitDetailV2 }) {
 function CheckRow({ ctx, check, last }: { ctx: PluginContext; check: CheckV2; last: CiView | null }) {
   const old = check.group === 'ci' && last?.historical === true
   return <li className="fc2-check" data-state={old ? 'pending' : check.state} data-name={check.name}>
-    <Spine key="g" states={[old ? 'pending' : check.state]} labels={[check.name]} />
+    <Spine key="g" states={[old ? 'pending' : check.state]} hints={[old ? UNCONFIRMED : 'waiting']} labels={[check.name]} />
     <span key="n" className="fc2-check-name">
       <span key="g" className="fc2-help">{check.group}</span>
       <code key="c" className="fc2-mono">{check.name}</code>
-      {old ? <span key="l" className="fc2-ci-last">{lastOf(last, capitalized(stageStateWord(check.state)))}</span> : null}
+      {old ? <span key="l" className="fc2-ci-last">{lastOf(last, capitalized(stageStateWord(check.state, 'waiting')))}</span> : null}
     </span>
     {check.url ? <button key="u" type="button" className="fc2-link" data-action="open-run" onClick={() => openExternalUrl(ctx, check.url ?? '')}>{'Open the run'}</button> : null}
     {check.repro_command ? <CopyCommand key="r" ctx={ctx} command={check.repro_command} what="repro command" /> : null}
   </li>
 }
-
-const capitalized = (word: string) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`
 
 const receiptWords = (m: MechanicalRunV2) => [`Harness ${m.harness_passed}/${m.harness_total}`, ...(m.formal === null ? [] : [`Formal ${stageStateWord(m.formal)}`])].join(' \u00b7 ')
 
@@ -144,7 +146,7 @@ function PanelLanes({ panel, cards }: { panel: PanelV2; cards: readonly CardV2[]
       {panel.lanes.map(l => [<PastRow key={`${l.card_id}/past`} card={cards.find(c => c.id === l.card_id)} />, <li key={l.card_id} className="fc2-card" data-id={l.card_id} data-status={l.status}>
         <span key="p" className="fc2-card-status">{l.phase ?? l.status}</span>
         <VendorChip key="v" vendor={l.vendor} model={l.model_short} />
-        <span key="vd" className="fc2-card-title">{l.verdict ?? l.status}</span>
+        <ServedState key="vd" className="fc2-card-title" code={l.display_status} fallback={l.verdict ?? l.status} />
       </li>])}
     </ul>
   </>
@@ -171,7 +173,7 @@ function AiPanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
  * served freshness (else `Last checked` above). */
 function GateFacts({ gate, ci }: { gate: MergeGateV2; ci: CiView | null }) {
   const old = ci?.historical === true
-  const rows: [string, ReactNode][] = [['State', old ? 'Unconfirmed' : stageStateWord(gate.state)], ['Method', gate.method ?? '—']]
+  const rows: [string, ReactNode][] = [['State', old ? 'Unconfirmed' : stageStateWord(gate.state, 'waiting')], ['Method', gate.method ?? '—']]
   const head = gateHead(gate, ci)
   rows.push([old ? 'Observed head' : 'Head', head ? <code key="sha" className="fc2-mono">{shortSha(head)}</code> : '—'])
   if (ci === null) rows.push(['Checked', msAgo(gate.snapshot_ms)])
