@@ -135,12 +135,44 @@ class TestDecision(unittest.TestCase):
 
     def test_identity_only_plain_evidence_may_follow_the_block(self):
         link = {"parent": "t_p", "child": "t_a"}
-        for kind, payload in (("commented", None), ("attached", {}), ("terminal_worker_reaped", {}), ("linked", link)):
-            events = [*self.board["events"], _event(30, kind, None, payload)]
+        for kind, run, payload in (("commented", None, None), ("attached", None, {}), ("terminal_worker_reaped", 7, {}),
+                                   ("linked", None, link)):
+            events = [*self.board["events"], _event(30, kind, run, payload)]
             self.assertIsNone(core.board_refusal(self.wait, {**self.board, "events": events}), kind)
+        for run in (None, 5, 8):
+            self._refused("wait_changed", events=[*self.board["events"], _event(30, "terminal_worker_reaped", run, {})])
         for kind, payload in (("unblocked", None), ("scheduled", {}), ("assigned", {}), ("brand_new_kind", {}),
                               ("linked", None), ("linked", {**link, "child": "t_b"}), ("linked", {**link, "gated": True})):
             self._refused("wait_changed", events=[*self.board["events"], _event(30, kind, None, payload)])
+
+    def test_identity_only_the_asking_workers_own_result_may_follow_the_block(self):
+        old, claim, block, comment = self.board["events"]
+        claim = {**claim, "payload": {"run_id": 7, "lock": "h:1"}}
+        own = {"pid": 42, "claim_lock": "h:1"}
+        stale, bound = _event(11, "worker_bound", 7, {**own, "pid": 41}), _event(12, "worker_bound", 7, own)
+        result = _event(30, "worker_result", 7, {**own, "exit_code": 0, "last_output": "asked"})
+        asked = [old, claim, stale, bound, block, comment]
+        for events in ([*asked, result], [*asked, result, _event(31, "commented")],
+                       [old, claim, bound, {**result, "id": 13}, block, comment, result]):
+            self.assertIsNone(core.board_refusal(self.wait, {**self.board, "events": events}))
+        payloads = [None, "unreadable", {}, {**own, "pid": 41}, {**own, "claim_lock": "h:2"},
+                    {"pid": 42}, {"claim_lock": "h:1"}]
+        results = [*({**result, "payload": p} for p in payloads), *({**result, "run_id": r} for r in (None, 5, 8))]
+        variants = [[*asked, r] for r in results]
+        variants += [[*asked, result, {**result, "id": 31}], [*asked, result, _event(31, "brand_new_kind", 7, own)],
+                     [*asked, result, _event(31, "unblocked")], [old, claim, block, comment, result],
+                     [old, claim, {**bound, "run_id": 5}, block, result], [old, claim, {**bound, "payload": None}, block, result],
+                     [old, claim, bound, stale, block, result],
+                     [old, {**claim, "payload": {"run_id": 7, "lock": "h:2"}}, bound, block, result],
+                     [old, {**claim, "payload": {"run_id": 7}}, bound, block, result]]
+        for pid, lock in ((True, "h:1"), (0, "h:1"), ("42", "h:1"), (42, None), (42, 7)):  # equal on every side, never valid
+            same = {"pid": pid, "claim_lock": lock}
+            variants.append([old, {**claim, "payload": {"run_id": 7, "lock": lock}}, {**bound, "payload": same}, block,
+                             {**result, "payload": same}])
+        for events in variants:
+            self._refused("wait_changed", events=events)
+        released = [*asked, result, _event(40, "unblocked")]
+        self.assertTrue(core.released_event(self.wait, {**self.board, "events": released}, core.Grant("ready", 40)))
 
     def test_identity_answer_comment(self):
         for comment in (None, {"id": 5, "task_id": "t_a"}, {"id": 4, "task_id": "t_b"}):
@@ -289,6 +321,32 @@ class TestGuardedResume(unittest.TestCase):
         comment = self._kb("add_comment", card, "owner", "Use both.")
         return self._saved(card, run, comment)
 
+    def _managed_wait(self) -> tuple[core.SavedWait, Callable[..., None]]:
+        """`_wait` asked by a worker Hermes bound to its run. Returns it and ``end``, after which Hermes has recorded the
+        ``worker_result`` of that worker. It is recorded through the host's failed-worker entry: the normal one shares
+        its writer, but importing it may relaunch this process to repair the Hermes install."""
+        from gateway import session_kanban
+
+        card = self._card()
+        claimed = self._kb("claim_task", card)
+        run = int(claimed.current_run_id)
+        context = {"board": "default", "db": str(self.board), "task_id": card, "run_id": run, "claim_lock": claimed.claim_lock,
+                   "workspace": str(self.home), "workspaces_root": str(self.home), "profile": "factonio", "branch": None,
+                   "tenant": None, "goal_mode": False, "max_runtime_seconds": None}
+        frame = {"policy": {"source": "kanban", "kanban_json": json.dumps(context)}}
+        with contextlib.chdir(self.home), mock.patch.dict(os.environ):  # binding points the process at the run
+            session_kanban.bind_worker_context(frame)
+        ended: list[Any] = []
+
+        def end(*_: Any) -> None:
+            if not ended:
+                ended.append(session_kanban.record_start_failure(frame, RuntimeError("ended")))
+
+        self.addCleanup(end)  # also stops the host's watch thread of a worker that never ended
+        self.assertTrue(self._ask(card, run)["ok"])
+        self.assertTrue(self._kb("block_task", card, reason="Which cases?", kind="needs_input", expected_run_id=run))
+        return self._saved(card, run, self._kb("add_comment", card, "owner", "Use both.")), end
+
     def _saved(self, card: str, run: int, comment: int) -> core.SavedWait:
         """The snapshot the answer owner saves with an answer."""
         from factonio.foundation.store_kanban import board_generation
@@ -381,6 +439,7 @@ class TestGuardedResume(unittest.TestCase):
 
     def _releases(self, wait: core.SavedWait, landing: str = "ready") -> None:
         outcome = shell.resume_saved_wait(wait)
+        self.assertEqual((outcome.state, outcome.reason), ("released", "released"))
         last = [e["id"] for e in self._read("task_events", wait.card_id) if e["kind"] == "unblocked"][-1]
         self.assertEqual(outcome, core.ResumeOutcome("released", "released", landing, last))
 
@@ -423,6 +482,23 @@ class TestGuardedResume(unittest.TestCase):
         with self._delta("repeated attempt", wait.card_id, status="ready", events=[]), self._host() as calls:
             self._refuses(wait, "not_waiting")
         self.assertEqual(calls, [])
+
+    def test_control_a_worker_that_ended_its_turn_after_asking_is_released_once(self):
+        for ends in (False, True):
+            with self.subTest(ends=ends):
+                wait, end = self._managed_wait()
+                if ends:
+                    end()
+                last = self._read("task_events", wait.card_id)[-1]
+                self.assertEqual((last["kind"], last["run_id"]) == ("worker_result", wait.run_id), ends)
+                with self._delta(f"worker ended={ends}", wait.card_id, status="ready", events=["unblocked"]):
+                    self._releases(wait)
+                with self._delta(f"worker ended={ends}, repeated", wait.card_id, status="ready", events=[]):
+                    self._refuses(wait, "not_waiting")
+                second = self._ask_after_release(wait.card_id)
+                with self._delta(f"worker ended={ends}, stale", wait.card_id, status="blocked", events=[]):
+                    self._refuses(wait, "run_mismatch")
+                self._releases(second)
 
     # -- identity -----------------------------------------------------------------------------------------------------
 
@@ -513,6 +589,33 @@ class TestGuardedResume(unittest.TestCase):
             outcomes = list(pool.map(shell.resume_saved_wait, [wait] * 4))
         self.assertEqual(sorted(o.state for o in outcomes), ["refused"] * 3 + ["released"])
         self.assertEqual(len(calls), 4)  # every attempt passed validation before any of them released
+
+    def test_race_a_worker_ending_its_turn_during_the_attempt_does_not_change_the_outcome(self):
+        wait, end = self._managed_wait()
+        with self._host(before=end), \
+                self._delta("worker ends before the update", wait.card_id, status="ready", events=["worker_result", "unblocked"]):
+            self._releases(wait)
+        wait, end = self._managed_wait()
+        with self._host(closed=end), \
+                self._delta("worker ends before settlement", wait.card_id, status="ready", events=["unblocked", "worker_result"]):
+            self._releases(wait)
+        wait, end = self._managed_wait()
+        settle = shell._settle
+        with mock.patch.object(shell, "_settle", lambda *args: (end(), settle(*args))[1]), \
+                self._host(before=self._deny(sqlite3.SQLITE_INSERT, "task_events")), \
+                self._delta("worker ends after a rollback", wait.card_id, status="blocked", events=["worker_result"]):
+            self._refuses(wait, "rolled_back")
+        with self._delta("attempt after that rollback", wait.card_id, status="ready", events=["unblocked"]):
+            self._releases(wait)
+
+    def test_race_a_change_after_the_worker_ended_its_turn_still_refuses(self):
+        for name, change, status in (("replacement", self._replace, "blocked"), ("schedule", self._schedule, "scheduled")):
+            with self.subTest(name):
+                wait, end = self._managed_wait()
+                end()
+                change(wait.card_id)
+                with self._delta(f"stale attempt after the worker ended, {name}", wait.card_id, status=status, events=[]):
+                    self._refuses(wait, "not_waiting")
 
     # -- corrections --------------------------------------------------------------------------------------------------
 

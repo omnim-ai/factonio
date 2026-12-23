@@ -20,7 +20,7 @@ from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKER_PROFILE
 from . import interventions as iv
 
 # Events that may follow the block without touching the wait. Every other kind, known or not, refuses.
-_EVIDENCE_KINDS = frozenset({"commented", "attached", "terminal_worker_reaped"})
+_EVIDENCE_KINDS = frozenset({"commented", "attached"})
 _BLOCK_PAYLOAD = frozenset({"reason", "kind", "recurrences", "source_status"})
 _IDLE_COLUMNS = ("scheduled_until", "claim_lock", "claim_expires", "worker_pid", "current_run_id")
 
@@ -121,7 +121,33 @@ def _block(wait: SavedWait, events: Sequence[Row]) -> Optional[Row]:
     return payload if exact else None
 
 
-def _moves_wait(wait: SavedWait, event: Row) -> bool:
+def _holder(event: Row) -> Optional[tuple[int, str]]:
+    """The interpreter and claim a worker event names."""
+    payload = event["payload"]
+    if not isinstance(payload, Mapping) or not _positive(payload.get("pid")) or type(payload.get("claim_lock")) is not str:
+        return None
+    return payload["pid"], payload["claim_lock"]
+
+
+def _ended_turn(wait: SavedWait, events: Sequence[Row]) -> Optional[Row]:
+    """The one ``worker_result`` Hermes appends when the worker that asked ends its turn: after the block, from the
+    interpreter last bound to the wait's run under that run's claim. Hermes changes no Card or run with it."""
+    claim = _one(events, "claimed", wait.run_id)
+    bound = [e for e in events if (e["kind"], e["run_id"]) == ("worker_bound", wait.run_id)]
+    ended = [e for e in events if (e["kind"], e["run_id"]) == ("worker_result", wait.run_id)
+             and e["id"] > wait.block_event_id]
+    if claim is None or not bound or len(ended) != 1:
+        return None
+    holder = _holder(ended[0])
+    own = holder is not None and holder == _holder(bound[-1]) and holder[1] == claim["payload"].get("lock")
+    return ended[0] if own else None
+
+
+def _moves_wait(wait: SavedWait, event: Row, ended: Optional[Row]) -> bool:
+    if event["kind"] == "worker_result":
+        return event is not ended
+    if event["kind"] == "terminal_worker_reaped":
+        return bool(event["run_id"] != wait.run_id)
     if event["kind"] != "linked":
         return event["kind"] not in _EVIDENCE_KINDS
     payload = event["payload"]
@@ -131,7 +157,8 @@ def _moves_wait(wait: SavedWait, event: Row) -> bool:
 
 def _moves(wait: SavedWait, events: Sequence[Row]) -> list[Row]:
     """Every event after the block that is not plain evidence, in durable event order."""
-    return [e for e in events if e["id"] > wait.block_event_id and _moves_wait(wait, e)]
+    ended = _ended_turn(wait, events)
+    return [e for e in events if e["id"] > wait.block_event_id and _moves_wait(wait, e, ended)]
 
 
 def board_refusal(wait: SavedWait, board: Row) -> Optional[str]:
