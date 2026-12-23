@@ -23,7 +23,10 @@ from typing import Any, Optional
 from ..config.config import get_root_hermes_home_path
 from ..foundation.store_kanban import chunked_in_query
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_host_paths, scrub_public
+from ..foundation.vocabulary import (
+    HOLDOUT_REDACTED, MECHANICAL_VERIFY_DECISIONS, contains_holdout_reference, scrub_host_paths, scrub_public,
+)
+from ..harness.public_evidence import public_receipt
 from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
 from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
 from .. import trail
@@ -240,6 +243,7 @@ def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], register
     code, actor = str(row.get("decision") or ""), str(row.get("actor") or "")
     raw_evidence = row.get("evidence")
     evidence: dict[str, Any] = dict(raw_evidence) if isinstance(raw_evidence, Mapping) else {}
+    evidence = public_receipt(evidence) if code in MECHANICAL_VERIFY_DECISIONS else evidence
     kind, cls = classify_row(code, actor, evidence)
     result = _opt(row.get("result"))
     result_label, result_tone = taxonomy.classify_result(result)

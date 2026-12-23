@@ -7,22 +7,25 @@ import math
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.ports import EnvSession
+from ..foundation.vocabulary import redact_holdout_text
 from .approval import resolve_approval_key
-from .check import check_harness
+from .check import check_harness, formal_in_sync
 from .failure_log import collect_hook_runs, failed_hook_runs, with_full_streams
 from .journey_acceptance import ACCEPTED_KEY, valid_acceptance
 from .public_evidence import (
-    public_check_errors, public_error, required_inventory, shown_name, withheld_names, withhold_names,
+    declared_names, public_check_errors, public_error, required_inventory, shown_name, withheld_names,
 )
 from .runtime_parts.fs_primitives import facade, make_tree_writable
 from .runtime_parts.git_repo import resolve_repo
 from .schema import (
     BAD_SCENARIO_ENTRIES_ERROR,
     DEFAULT_HOOK_TIMEOUT,
+    PUBLIC_EXCERPT_CHARS,
     is_ignored_scenario_dir,
     optional_unit_slug,
     resolve_unit_scenario_scope,
@@ -185,14 +188,12 @@ def remove_temp_dir(tmp_dir: Path) -> bool:
 
 def harness_flags(chk: dict[str, Any]) -> dict[str, bool]:
     formal = chk.get("formal_invariants") or {}
-    in_sync = not chk.get("manifest_errors") and not any(
-        formal.get(key) for key in ("stale_formal_specs", "dead_cover_globs", "unresolved_sync_commits", "errors"))
     return {
         "harness_valid": bool(chk.get("valid")),
         "doctor_ok": bool((chk.get("doctor") or {}).get("ok")),
         "hooks_ok": bool((chk.get("hook_results") or {}).get("ok")),
         "read_only_probes_ok": bool((chk.get("read_only_probes_results") or {}).get("ok")),
-        "formal_specs_in_sync": bool(in_sync),
+        "formal_specs_in_sync": formal_in_sync(chk.get("manifest_errors"), formal),
     }
 
 
@@ -203,7 +204,7 @@ def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths:
     A failing result also carries its barrier-safe `failing_hook_diagnostics` (sanitized with ``worktree_paths`` and
     ``hidden``), plus with ``timings`` its path-free ``host`` facts (`host_hook_lock`); a passing one is unchanged."""
     required = required_inventory(chk.get("hooks"))
-    names = withheld_names(chk.get("hooks"))
+    names = withheld_names(declared_names(chk.get("hooks")))
     results = [{"name": r["name"], "ok": bool(r.get("ok")), **(_hook_timing(r) if timings else {}),
                 **({} if r.get("ok") else {**failing_hook_diagnostics(r, worktree_paths, hidden, names),
                                             **({"host": dict(r["host"])} if timings and isinstance(r.get("host"), dict)
@@ -259,7 +260,8 @@ def failing_hook_diagnostics(result: Mapping[str, Any], worktree_paths: Sequence
     ``report``, its ``report_error_code`` and first `MAX_REPORT_VIOLATIONS` ``report_violations`` (each sanitized).
     ``names``: the `withheld_names` never shown in them."""
     def clean(text: Any) -> str:
-        return sanitize_public_excerpt(withhold_names(str(text), names), worktree_paths=worktree_paths, hidden=hidden)
+        whole = sanitize_public_excerpt(str(text), worktree_paths=worktree_paths, hidden=hidden, limit=sys.maxsize)
+        return redact_holdout_text(public_error(whole, (), names)[:PUBLIC_EXCERPT_CHARS])
 
     code = result.get("exit_code")
     out: dict[str, Any] = {"exit_code": code if type(code) is int else None, "timed_out": result.get("timed_out") is True,

@@ -33,7 +33,7 @@ from .mechanical_checks import (
     supported_kwargs,
 )
 from .public_evidence import (
-    formal_evidence, public_check_errors, public_error, withheld_names, withhold_names,
+    declared_names, formal_evidence, public_check_errors, public_error, withheld_names,
 )
 from .loosening import accepted_head, baseline_gates, committed_text, existed_at
 from .runtime import (
@@ -972,10 +972,10 @@ def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: 
     """No temp clone path or hidden scenario reference in ``public_errors``, ``gate_loosening.findings`` /
     ``loosened_journeys``, ``formal_spec.errors`` or the ``git_advisories`` path lists and hints,
     and no path-like name of a hook declared here or at the base (`withheld_names`) in any but the latter."""
-    names = withheld_names(result.pop("_declared_hooks", None))
+    names = withheld_names(declared_names(result.pop("_declared_hooks", None)))
 
     def clean(text: Any) -> str:
-        return public_error(withhold_names(scrub_worktree_paths(str(text), paths), names), hidden)
+        return public_error(scrub_worktree_paths(str(text), paths), hidden, names)
 
     for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"), (result["formal_spec"], "errors")):
         holder[key] = [clean(text) for text in holder.get(key) or []]

@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from .vocabulary import HOLDOUT_REDACTED, HOOK_KINDS, contains_holdout_reference, is_public_hook_name
+from .vocabulary import HOLDOUT_REDACTED, HOOK_KINDS, contains_holdout_reference, fold_text, is_public_hook_name
 
 FORMAL_KIND = "formal_spec"
 Slot = tuple[Optional[str], bool]  # (kind, optional) of one declared hook
@@ -22,8 +22,8 @@ Outcome = tuple[Optional[str], bool]  # (kind, passed) of one recorded result
 
 def hook_label(name: Any) -> Optional[str]:
     """The public label of a hook ``name``: itself, `HOLDOUT_REDACTED` for a restricted one, ``None`` for a path-like
-    or unprintable one (its row is withheld, its contribution still counts)."""
-    if not is_public_hook_name(name):
+    or unprintable one, also once folded as public text is (its row is withheld, its contribution still counts)."""
+    if not (is_public_hook_name(name) and is_public_hook_name(fold_text(name).strip())):
         return None
     return HOLDOUT_REDACTED if contains_holdout_reference(name) else str(name)
 
@@ -71,7 +71,7 @@ def _entries(raw: Any) -> list[Mapping[str, Any]]:
 
 def _name(entry: Mapping[str, Any]) -> Optional[str]:
     name = entry.get("name")
-    return name if isinstance(name, str) else None
+    return name.strip() if isinstance(name, str) else None
 
 
 def _certain(target: int, others: int, hits: int, misses: int) -> int:
@@ -101,19 +101,20 @@ class _Group:
     """The declared hooks and the results sharing one label: typed results settle their kind first, the rest are
     credited against the slots still open."""
 
-    def __init__(self, declared: Counter[Slot], outcomes: Sequence[Outcome], omitted: Counter[Slot]) -> None:
+    def __init__(self, declared: Counter[Slot], outcomes: Sequence[Outcome], distinct: bool) -> None:
+        """``distinct``: every result is another hook, so those beyond ``declared`` were omitted (`_omitted`)."""
         self.declared = sum(declared.values())
-        self.slots = slots = declared + omitted
+        self.omitted: Counter[Slot] = _omitted(declared, outcomes) if distinct else Counter()
+        self.slots = slots = declared + self.omitted
         self.required = sum(n for (_, optional), n in slots.items() if not optional)
         self.formal = slots[(FORMAL_KIND, False)]
         self.open = Counter(slots)
-        self.passed = self.harness = self.formal_failed = self.formal_possible = 0
+        self.passed = self.harness = self.formal_failed = self.formal_possible = self.untyped = 0
         kinds = {kind for kind, _ in slots}
         for kind in sorted({k for k, _ in outcomes if k is not None and k in kinds}):
             self._settle(kind, [ok for k, ok in outcomes if k == kind])
         loose = [ok for kind, ok in outcomes if kind is None or (kind not in kinds and None in kinds)]
         self._credit_loose(loose)
-        self.loose = len(loose)
 
     def _settle(self, kind: str, oks: Sequence[bool]) -> None:
         required, optional = self.slots[(kind, False)], self.slots[(kind, True)]
@@ -136,16 +137,10 @@ class _Group:
         formal = self.open[(FORMAL_KIND, False)]
         harness = required - formal
         self.passed += _certain(required, slots - required, passes, fails)
-        self.harness += _certain(harness, slots - harness, passes, fails)
+        self.untyped = _certain(harness, slots - harness, passes, fails)
+        self.harness += self.untyped
         self.formal_failed += _certain(formal, slots - formal, fails, passes)
         self.formal_possible += min(formal, passes)
-
-    def unmet(self) -> Counter[Slot]:
-        """The required slots no result of this label fills, of an unknown kind when an untyped one filled any."""
-        slots: Counter[Slot] = Counter({slot: n for slot, n in self.open.items() if not slot[1]})
-        if self.loose:
-            slots = Counter({(None, False): sum(self.open.values()) - self.loose})
-        return +slots
 
     def row(self, kind: Optional[str], position: int) -> ResultRow:
         open_kinds = {k for (k, _), n in self.open.items() if n > 0}
@@ -156,12 +151,31 @@ class _Group:
                          position >= max(1, self.declared))
 
 
+def _overlap(nameless: Counter[Slot], omitted: Counter[Slot]) -> tuple[int, int, int]:
+    """How many ``nameless`` requirements the ``omitted`` hooks already count, how many of those as Formal both times,
+    and how many of the rest may be Formal (their result can only be an untyped one). A typed hook meets a requirement
+    of its own kind or of an unknown one, an untyped hook any."""
+    left = Counter(nameless)
+    formal = 0
+    for (kind, _), count in omitted.items():
+        if kind is not None:
+            same = min(count, left[(kind, False)])
+            left[(kind, False)] -= same
+            left[(None, False)] -= min(count - same, left[(None, False)])
+            formal += same if kind == FORMAL_KIND else 0
+    unmet = sum(left.values())
+    return (sum(nameless.values()) - unmet + min(omitted[(None, False)], unmet), formal,
+            left[(FORMAL_KIND, False)] + left[(None, False)])
+
+
 def tally_hooks(required_hooks: Any, hook_results: Any) -> HookTally:
-    """The `HookTally` of recorded ``hook_results`` (required hooks only) against the ``required_hooks`` inventory.
-    Totals are the inventory's, so unstarted and withheld hooks count, plus the hooks it omits (`_omitted`): a public
-    name is one hook however often it is repeated, a withheld label one per result. Without an inventory (older
-    evidence) each result is its own requirement. A result that contradicts its declared kind, or that another reading
-    would give to another hook, is never credited."""
+    """The `HookTally` of recorded ``hook_results`` (required hooks only) against the ``required_hooks`` inventory,
+    matched by unpadded name (the oldest writers kept the padding in the inventory only). Totals are the inventory's, so
+    unstarted and withheld hooks count, plus the hooks it omits (`_omitted`): a public name is one hook however often it
+    is repeated, a withheld label one per result. Later writers withheld a padded name, so an omitted hook may be a
+    withheld requirement: it keeps its outcome and that requirement is counted once (`_overlap`). Without an inventory
+    (older evidence) each result is its own requirement. A result that contradicts its declared kind is never credited,
+    and an untyped one that may be Formal never earns Harness credit."""
     results = _entries(hook_results)
     inventory = _entries(required_hooks) or results
     slots: dict[Optional[str], Counter[Slot]] = {}
@@ -174,25 +188,23 @@ def tally_hooks(required_hooks: Any, hook_results: Any) -> HookTally:
         places.append(len(found))
         found.append((hook_kind(result), result.get("ok") is True))
     none: Counter[Slot] = Counter()
-    withheld = _Group(slots.get(None, none), outcomes.get(None, ()),
-                      _omitted(slots.get(None, none), outcomes.get(None, ())))
-    # Older writers also withheld a padded name in the inventory only: its result may be under any other label.
-    unmet = withheld.unmet()
-    groups: dict[Optional[str], _Group] = {None: withheld}
-    for name in {**slots, **outcomes}.keys() - {None}:
-        declared, recorded = slots.get(name, none), outcomes.get(name, ())
-        groups[name] = _Group(declared, recorded,
-                              _omitted(declared + unmet, recorded) if name == HOLDOUT_REDACTED else none)
-    unlisted = [_one_hook(found) for name, found in outcomes.items()
-                if name not in slots and name not in (None, HOLDOUT_REDACTED)]
-    rivals = Counter({(kind, True): n for (kind, _), n in unmet.items()})  # counted already: never in this total
-    counted = [*groups.values(), _Group(rivals, unlisted, _omitted(rivals, unlisted))]
-    total, formal = sum(g.required for g in counted), sum(g.formal for g in counted)
+    # A nameless requirement is no evidence of which result is its own, so none is matched to it here.
+    groups = {name: _Group(slots.get(name, none), outcomes.get(name, ()) if name is not None else (),
+                           name == HOLDOUT_REDACTED) for name in {HOLDOUT_REDACTED: None, **slots, **outcomes}}
+    unlisted = _Group(none, [*outcomes.get(None, ()), *(
+        _one_hook(found) for name, found in outcomes.items()
+        if name not in slots and name not in (None, HOLDOUT_REDACTED))], True)
+    counted = [*groups.values(), unlisted]
+    nameless = Counter({slot: n for slot, n in slots.get(None, none).items() if not slot[1]})
+    twice, formal_twice, maybe_formal = _overlap(nameless, groups[HOLDOUT_REDACTED].omitted + unlisted.omitted)
+    doubtful = min(maybe_formal, groups[HOLDOUT_REDACTED].untyped + unlisted.untyped)
+    total = sum(g.required for g in counted) - twice
+    formal = sum(g.formal for g in counted) - formal_twice
     return HookTally(
         passed=sum(g.passed for g in counted), total=total,
-        harness_passed=sum(g.harness for g in counted), harness_total=total - formal,
+        harness_passed=sum(g.harness for g in counted) - doubtful, harness_total=total - formal,
         formal_failed=any(g.formal_failed for g in counted),
-        formal_unproven=sum(g.formal_possible for g in counted) < formal,
+        formal_unproven=sum(g.formal_possible for g in counted) + doubtful < formal,
         rows=tuple(groups[_name(r)].row(hook_kind(r), at) for r, at in zip(results, places, strict=True)))
 
 

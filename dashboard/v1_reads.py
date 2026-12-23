@@ -15,6 +15,8 @@ _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.forge")
 _summaries = importlib.import_module(f"{bootstrap.PKG_NAME}.summaries")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
+_receipts = importlib.import_module(f"{bootstrap.PKG_NAME}.harness.public_evidence")
+_RECEIPT_DECISIONS = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.vocabulary").MECHANICAL_VERIFY_DECISIONS
 _REQUIRED_HARNESS_KEY = importlib.import_module(f"{bootstrap.PKG_NAME}.trail.live_progress").REQUIRED_HARNESS_KEY
 
 
@@ -134,6 +136,13 @@ def _workstream_names() -> dict[str, str]:
             if isinstance(k, str) and isinstance(v, str) and validation.barrier_clean({k: v})}
 
 
+def _public_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A trail row without host paths or, on a Mechanical Verification receipt, path-like hook names."""
+    if row.get("decision") in _RECEIPT_DECISIONS and isinstance(row.get("evidence"), dict):
+        row = {**row, "evidence": _receipts.public_receipt(row["evidence"])}
+    return validation.scrub_host_paths(row)
+
+
 def trail(workstream: Optional[str], repo: Optional[str], phase: Optional[str], card_id: Optional[str], limit: int,
           actor: Optional[str], q: Optional[str], signal: Optional[str], include_superseded: Optional[bool],
           tenant: Optional[str]) -> Any:
@@ -149,7 +158,7 @@ def trail(workstream: Optional[str], repo: Optional[str], phase: Optional[str], 
     except (sqlite3.Error, OSError) as exc:
         raise HTTPException(status_code=503, detail="trail.db unreadable") from exc
     kick_summary_drainer()
-    decisions = [validation.scrub_host_paths(d) for d in payload.get("decisions") or []]
+    decisions = [_public_row(d) for d in payload.get("decisions") or []]
     return validation.scrub_public({**payload, "decisions": decisions, "workstream_names": names})
 
 
@@ -169,4 +178,4 @@ def trail_decision(decision_id: str) -> Any:
         raise HTTPException(status_code=503, detail="trail.db unreadable") from exc
     if row is None:
         raise HTTPException(status_code=404, detail=validation.scrub_public(f"Decision {decision_id!r} not found."))
-    return {"decision": validation.scrub_public(validation.scrub_host_paths(row))}
+    return {"decision": validation.scrub_public(_public_row(row))}

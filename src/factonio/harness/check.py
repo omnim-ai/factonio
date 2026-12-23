@@ -278,6 +278,21 @@ def _finished_hooks(exc: Optional[BaseException]) -> Optional[dict[str, Any]]:
     return exc.report if exc is not None else None
 
 
+def formal_in_sync(manifest_errors: Any, formal: Mapping[str, Any]) -> bool:
+    """Whether every `formal_spec` is proven in sync: no manifest error and nothing stale, dead or unresolved in the
+    `check_formal_invariants` result ``formal``."""
+    return not manifest_errors and not any(
+        formal.get(key) for key in ("stale_formal_specs", "dead_cover_globs", "unresolved_sync_commits", "errors"))
+
+
+def _with_formal_sync(progress_cb: Optional[ProgressCallback], in_sync: bool) -> Optional[ProgressCallback]:
+    """``progress_cb`` whose ``hooks_planned`` event also carries ``formal_in_sync``: a passing model alone does not
+    prove a Formal pass."""
+    if progress_cb is None:
+        return None
+    return lambda event: progress_cb({**event, "formal_in_sync": in_sync} if event["event"] == "hooks_planned" else event)
+
+
 def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optional[str]:
     """Why no repository command may run (checked before owner approval), or None: a malformed or corrupt
     harness.json, or a gate loosened vs the base (a loosened gate executes zero commands)."""
@@ -341,7 +356,8 @@ def check_harness(
     pre_sha, pre_frozen = pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
     ran = check_execute(root, info, (run_doctor, run_hooks, run_read_only_probes), steps,
                         {"approval": approval, "md_hook_errors": md_hook_errors, "base_ref": base_ref,
-                         "progress_cb": progress_cb, "parallel_hooks": parallel_hooks, "cache_root": cache_root},
+                         "progress_cb": _with_formal_sync(progress_cb, formal_in_sync(manifest_errors, formal)),
+                         "parallel_hooks": parallel_hooks, "cache_root": cache_root},
                         errors, warnings, runner_session)
     if executes:
         formal = recheck_formal_invariants(root, info, harness_base, formal, errors, warnings)

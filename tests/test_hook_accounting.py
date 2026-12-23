@@ -17,7 +17,9 @@ from tests.test_mechanical_verify_live_progress import NOW, _iso, _planned, _sna
 
 from factonio.foundation import hook_accounting as ha
 from factonio.foundation.ports import EnvRunnerError
+from factonio.harness import mechanical_checks as mc
 from factonio.harness import mechanical_verify as mv
+from factonio.harness import public_evidence as pe
 from factonio.harness import runtime as hr
 
 R = "[redacted]"
@@ -96,8 +98,18 @@ class TestTally(unittest.TestCase):
             ([_need(CUSTOM)], [_done(True, CUSTOM), _done(False, CUSTOM)], (1, 2, 1, 2)),
             ([model], [_done(True, FORMAL), _done(False, CUSTOM)], (1, 2, 0, 1)),
             ([model], [_done(True), _done(False)], (1, 2, 0, 1)),
-            # A withheld requirement without a result may be the unlisted one: neither counted twice nor credited.
-            ([lint, hidden], [listed, ok], (1, 2, 1, 2)), ([lint, hidden], [listed, bad], (1, 2, 1, 2)),
+            # A withheld requirement without a result may be the unlisted one: counted once, its outcome kept.
+            ([lint, hidden], [listed, ok], (2, 2, 2, 2)), ([lint, hidden], [listed, bad], (1, 2, 1, 2)),
+            ([hidden], [listed, _done(True, CUSTOM)], (2, 2, 2, 2)),
+            ([hidden, _need(FORMAL, None)], [listed, _done(True, FORMAL, "m")], (2, 2, 1, 1)),
+            ([hidden, _need(FORMAL, None)], [_done(True, CUSTOM), _done(True, FORMAL)], (2, 2, 1, 1)),
+            ([_need(FORMAL, None)], [_done(True, None, "m")], (1, 1, 0, 0)),
+            ([_need(FORMAL, " m ")], [_done(True, None, "m")], (1, 1, 0, 0)),
+            ([lint, _need(FORMAL, " m ")], [_done(False, None, "lint"), _done(True, None, "m")], (1, 2, 0, 1)),
+            ([lint, _need(FORMAL, None)], [_done(False, None, "lint"), _done(True, None, "m")], (1, 2, 0, 1)),
+            ([lint, _need(FORMAL, None)], [_done(True, None, "lint"), _done(False, None, "m")], (1, 2, 1, 1)),
+            ([_need(FORMAL, None)], [_done(True, None, "a"), _done(False)], (1, 2, 0, 1)),
+            ([_need(FORMAL, None)], [_done(True, None, "a"), _done(True)], (2, 2, 1, 1)),
             ([lint, hidden], [listed, _done(True, CUSTOM, None), bad], (2, 3, 2, 3)),
             ([lint, _need(FORMAL, None)], [listed, bad], (1, 3, 1, 2)),
         ):
@@ -105,38 +117,43 @@ class TestTally(unittest.TestCase):
                 with self.subTest(hooks=hooks, results=order):
                     self.assertEqual(ha.tally_hooks(hooks, list(order))[:4], counts)
 
+    def _check_older_run(self, hooks: tuple[Any, ...], oks: tuple[Any, ...], with_kind: bool) -> None:
+        names = [f"h{i}" if label == "" else label for i, (label, *_) in enumerate(hooks)]
+        inventory = [_need(kind, None if padded else name)
+                     for name, (_, kind, typed, padded) in zip(names, hooks, strict=True) if typed]
+        ran = [(name, kind, ok) for name, (_, kind, *_), ok in zip(names, hooks, oks, strict=True) if ok is not None]
+        known = len(inventory) + sum(ok is not None and not hook[2] for ok, hook in zip(oks, hooks, strict=True))
+        passed = sum(ok for _, kind, ok in ran if kind != FORMAL)
+        tally = ha.tally_hooks(inventory, [_done(ok, kind if with_kind else None, name) for name, kind, ok in ran])
+        self.assertEqual(tally.passed, oks.count(True))
+        self.assertLessEqual(tally.total, known)
+        self.assertLessEqual(tally.harness_passed, min(passed, tally.harness_total))
+        if False in oks:
+            self.assertLess(tally.passed, tally.total)
+        if with_kind:
+            self.assertEqual(tally.harness_passed, passed)
+            self.assertIs(tally.formal_failed, any(kind == FORMAL and not ok for _, kind, ok in ran))
+        if None not in oks:
+            self.assertEqual((tally.total, tally.harness_total), (known, sum(kind != FORMAL for _, kind, *_ in hooks)))
+        if all(oks):
+            self.assertEqual(ha.recorded_formal("pass", tally), "pass")
+        # Exact unless the receipt cannot tell which hook of a withheld label never ran.
+        if not any(padded for *_, padded in hooks) and not {R, None} & {*names}:
+            self.assertEqual(tally.total, known)
+
     def test_every_older_run_keeps_its_proven_results_and_never_completes_over_a_failure(self) -> None:
         """Older receipts of every small manifest: a kindless hook missing from the inventory, a padded name withheld
         there only, untyped results and an early stop."""
         shapes = [(label, kind, typed, padded) for label in (R, None, "")
                   for kind, typed in ((CUSTOM, True), (CUSTOM, False), (FORMAL, True))
                   for padded in ((False,) if label is None else (False, True))]
-        for size in (2, 3):
+        for size in (1, 2, 3):
             for hooks in itertools.combinations_with_replacement(shapes, size):
-                names = [f"h{i}" if label == "" else label for i, (label, *_) in enumerate(hooks)]
-                inventory = [_need(kind, None if padded else name)
-                             for name, (_, kind, typed, padded) in zip(names, hooks, strict=True) if typed]
-                if not inventory:
+                if not any(typed for _, _, typed, _ in hooks):
                     continue
-                for oks in itertools.product((True, False, None), repeat=size):
-                    ran = [(name, kind, ok) for name, (_, kind, *_), ok in zip(names, hooks, oks, strict=True)
-                           if ok is not None]
-                    known = len(inventory) + sum(ok is not None and not hook[2] for ok, hook in zip(oks, hooks, strict=True))
-                    for with_kind in (True, False):
-                        tally = ha.tally_hooks(
-                            inventory, [_done(ok, kind if with_kind else None, name) for name, kind, ok in ran])
-                        with self.subTest(hooks=hooks, oks=oks, with_kind=with_kind):
-                            self.assertLessEqual(tally.passed, oks.count(True))
-                            self.assertLessEqual(tally.total, known)
-                            if with_kind:
-                                self.assertLessEqual(tally.harness_passed, sum(ok for _, kind, ok in ran if kind != FORMAL))
-                            if any(not ok for _, _, ok in ran):
-                                self.assertLess(tally.passed, tally.total)
-                            if with_kind and any(kind != FORMAL and not ok for _, kind, ok in ran):
-                                self.assertLess(tally.harness_passed, tally.harness_total)
-                            # Exact unless the receipt cannot tell which hook of a shared label never ran.
-                            if not any(padded for *_, padded in hooks) and (None not in oks or not {R, None} & {*names}):
-                                self.assertEqual((tally.passed, tally.total), (oks.count(True), known))
+                for oks, with_kind in itertools.product(itertools.product((True, False, None), repeat=size), (True, False)):
+                    with self.subTest(hooks=hooks, oks=oks, with_kind=with_kind):
+                        self._check_older_run(hooks, oks, with_kind)
 
     def test_older_evidence_without_an_inventory_or_kinds_stays_countable(self) -> None:
         for missing in (None, [], "x"):
@@ -236,6 +253,76 @@ class TestLiveSnapshot(unittest.TestCase):
             self.assertEqual(snap["check_groups"]["formal"]["state"], state)
 
 
+class TestLiveClaims(unittest.TestCase):
+    def _live(self, plan: dict[str, Any], *finished: tuple[str, bool]) -> dict[str, Any]:
+        from factonio.trail.live_progress import (
+            apply_progress_event, live_gate_entry, normalize_live_snapshot, planned_names,
+        )
+
+        snap, names = apply_progress_event(_snap(), plan, _iso(NOW)), planned_names(plan) or []
+        for name, ok in finished:
+            snap = apply_progress_event(snap, {"event": "hook_finished", "name": name, "ok": ok}, _iso(NOW), names)
+        clean = normalize_live_snapshot(json.loads(json.dumps(snap)))
+        assert clean is not None
+        return live_gate_entry(clean)
+
+    def test_a_passing_model_is_a_live_formal_pass_only_while_in_sync(self) -> None:
+        plan = _planned(("model", FORMAL, False, 60), ("wait", CUSTOM, False, 60))
+        for in_sync, shown in ((True, ("pass", True)), (False, ("fail", False)), (None, ("pass", False))):
+            with self.subTest(in_sync=in_sync):
+                entry = self._live({**plan, "formal_in_sync": in_sync}, ("model", True))
+                self.assertEqual((entry["formal_spec"], entry["formal_in_sync"]), shown)
+                self.assertIsNone(entry["check_group_durations"]["formal"])  # none was reported
+
+    def test_the_harness_reports_whether_the_model_is_in_sync_before_it_runs(self) -> None:
+        for stale in (False, True):
+            with self.subTest(stale=stale), _batched() as repo:
+                model, seen = _model(repo), list[dict[str, Any]]()
+                if stale:
+                    (repo.root / "svc" / "cli.py").write_text("print(321)\n", encoding="utf-8")
+                repo.plan([model])
+                head = _commit_all(repo.root, "plan")
+                res = mv.run_mechanical_verify_local(str(repo.root), head_sha=head, base_ref=head, progress_cb=seen.append)
+                self.assertIs(seen[0]["formal_in_sync"], not stale)
+                self.assertEqual((res["formal_spec"]["status"], res["formal_spec"]["in_sync"]),
+                                 ("fail", False) if stale else ("pass", True))
+                self.assertEqual(self._live(seen[0], ("model", True))["formal_spec"], res["formal_spec"]["status"])
+
+    def test_a_failed_model_fails_the_live_group_before_the_others_end(self) -> None:
+        plan = _planned(("first", FORMAL, False, 60), ("last", FORMAL, False, 60))
+        self.assertEqual(self._live(plan, ("first", False))["formal_spec"], "fail")
+        self.assertEqual(self._live(plan, ("first", True))["formal_spec"], "running")
+
+    def test_a_long_plan_never_hides_unfinished_required_work(self) -> None:
+        from factonio.projections.unit_history import mechanical_run
+        from factonio.trail.live_progress import MAX_LIVE_HOOKS
+
+        def counts(entry: dict[str, Any]) -> tuple[int, ...]:
+            run = mechanical_run(entry)
+            return (entry["counts"]["harness_passed"], entry["counts"]["harness_total"], run["harness_passed"],
+                    run["harness_total"])
+
+        extra = [(f"extra{i}", CUSTOM, True, 60) for i in range(MAX_LIVE_HOOKS - 1)]
+        entry = self._live(_planned(("lint", CUSTOM, False, 60), *extra, ("wait", CUSTOM, False, 60)), ("lint", True))
+        self.assertEqual((counts(entry), len(entry["hooks"])), ((1, 2, 1, 2), MAX_LIVE_HOOKS))
+        self.assertEqual([entry["hooks"][i]["name"] for i in (0, 1, -1)], ["lint", "extra0", "wait"])
+        many = [(f"h{i}", CUSTOM, False, 60) for i in range(MAX_LIVE_HOOKS)]
+        entry = self._live(_planned(*many, ("late", CUSTOM, False, 60), ("model", FORMAL, False, 60)),
+                           *((name, True) for name, *_ in many), ("late", True), ("model", True))
+        self.assertEqual(counts(entry), (MAX_LIVE_HOOKS, MAX_LIVE_HOOKS + 2, MAX_LIVE_HOOKS, MAX_LIVE_HOOKS + 1))
+        self.assertNotIn(entry["formal_spec"], ("pass", "skipped"))
+
+    def test_malformed_live_facts_fail_closed(self) -> None:
+        from factonio.trail.live_progress import normalize_live_snapshot
+
+        good = _snap()
+        older = {k: v for k, v in good.items() if k not in ("formal_in_sync", "unlisted_required")}
+        self.assertEqual(normalize_live_snapshot(older), good)
+        for bad in ({"formal_in_sync": 1}, {"unlisted_required": None}, {"unlisted_required": {"harness": 1}},
+                    {"unlisted_required": {"harness": -1, "formal": 0}}, {"unlisted_required": {"harness": True, "formal": 0}}):
+            self.assertIsNone(normalize_live_snapshot({**good, **bad}), bad)
+
+
 def _run(repo: _Batched, hooks: list[dict[str, Any]], batches: Any = None, **fields: Any) -> dict[str, Any]:
     repo.plan(hooks, batches, **fields)
     head = _commit_all(repo.root, "plan")
@@ -312,7 +399,70 @@ class TestReceiptEvidence(unittest.TestCase):
             self.assertEqual((res["formal_spec"]["status"], res["mechanical_checks"]["status"]), ("skipped", "pass"))
 
 
+class TestEligibility(unittest.TestCase):
+    def test_a_padded_declaration_stays_rejected_and_an_untyped_one_decides_nothing(self) -> None:
+        """The gate judges a manifest exactly as before required hooks were reported in full."""
+        from factonio.verification.formal import (
+            build_mechanical_verify_evidence, derive_fast_path_from_receipt, evaluate_ci_pre_gate,
+            validate_mechanical_verify_receipt,
+        )
+
+        sha = "a" * 40
+        target = {"target_mode": "local", "branch": "feat", "base_branch": "main", "head_sha": sha}
+        ci = evaluate_ci_pre_gate(policy="never", rigor="standard", target_mode="local")
+        flags = dict.fromkeys(("harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync",
+                               "ran", "ok"), True)
+
+        def judged(required: list[dict[str, Any]], results: list[dict[str, Any]]) -> tuple[bool, str]:
+            ok = all(r["ok"] for r in results)
+            receipt = build_mechanical_verify_evidence(
+                **target, repo="acme/svc", ci_gate=ci, harness_present=True,
+                mechanical_checks={**flags, "hooks_ok": ok, "ok": ok},
+                formal_spec={"status": "pass", "in_sync": True, "checked": True}, has_ui=False, scenarios=[],
+                gate_loosening={"checked": True, "loosened": False, "findings": []}, required_hooks=required,
+                hook_results=results, changed_files=["core.py"], pure_core_globs=["core.py"])
+            fast = derive_fast_path_from_receipt(receipt, rigor="standard")
+            return validate_mechanical_verify_receipt(receipt, **target)[0], fast["diff_mode"]
+
+        seen = set()
+        for names in itertools.product(("arch", " arch "), ("model", " model "), ("extra", " extra ", "a/b")):
+            for untyped, oks in itertools.product((True, False), itertools.product((True, False), repeat=3)):
+                hooks = [{"name": name, **({} if kind == CUSTOM and untyped else {"kind": kind})}
+                         for name, kind in zip(names, ("architecture", FORMAL, CUSTOM), strict=True)]
+                ran = [{"name": h["name"].strip(), "kind": h.get("kind", CUSTOM), "ok": ok} for h, ok in zip(hooks, oks, strict=True)]
+                required, results = mc.hook_evidence({"hooks": hooks, "hook_results": {"results": ran}}, timings=True)
+                before = [{"name": h["name"], "kind": h["kind"], "optional": False} for h in hooks if h.get("kind")]
+                with self.subTest(hooks=hooks, oks=oks):
+                    self.assertEqual(judged(required, results), judged(before, results))
+                    seen.add((" arch " in names, judged(required, results)))
+        self.assertEqual(seen, {(False, (True, "fast_path")), (False, (False, "full")), (True, (False, "full"))})
+
+
 class TestPublicErrors(unittest.TestCase):
+    def test_diagnostics_withhold_a_name_only_after_the_barrier_judged_the_whole_line(self) -> None:
+        def shown(line: str, *names: str) -> str:
+            result = {"ok": False, "exit_code": 4, "stdout": line, "stderr": ""}
+            return str(mc.failing_hook_diagnostics(result, names=pe.withheld_names(names))["output_excerpt"])
+
+        self.assertEqual(shown("error: threshold-output/e2e/example-detail", "threshold-output/e2e"), R)
+        self.assertEqual(shown("error: browser/\x1b[31me2e\x1b[0m failed", "browser/e2e"), f"error: {R} failed")
+        self.assertEqual(shown("error: lint failed", "lint", "li\u200bnt"), "error: lint failed")
+        self.assertEqual(shown("error: browser/e2e failed", "browser\uff0fe2e"), f"error: {R} failed")
+        self.assertEqual(shown("error: src/app.ts broke", "browser/e2e"), "error: src/app.ts broke")
+        self.assertEqual(pe.shown_name("browser\uff0fe2e"), R)
+
+    def test_journey_evidence_names_no_path_like_hook(self) -> None:
+        from factonio.harness.journey_receipt import with_journey_fields
+
+        result = {"id": "open", "verdict": "met", "statistic": "p95", "value_ms": 1.0, "target_ms": 2.0,
+                  "target_met": True, "ceiling_ms": None, "review_by": None, "successes": 1, "failures": 0}
+        for hook, label, status in (("browser/e2e", R, "pass"), ("perf", "perf", "pass"), ("", "", "fail"), (None, None, "fail")):
+            with self.subTest(hook=hook):
+                receipt = with_journey_fields({"public_errors": [], "status": "pass", "ok": True}, {
+                    "journey_results": [{**result, "hook": hook}], "target_misses": [], "journey_as_of": "2026-12-01",
+                    "journey_base_sha": "b" * 40})
+                self.assertEqual((receipt["journey_results"][0]["hook"], receipt["status"]), (label, status))
+
     def test_error_lines_withhold_private_names_and_keep_the_rest(self) -> None:
         with _batched() as repo:
             bad = repo.hook("browser/e2e", 3)
@@ -366,6 +516,80 @@ class TestRecordedReads(unittest.TestCase):
                     self.assertEqual((run["harness_passed"], run["harness_total"]), (1 + ok, 2))
         gate = self._gate(required_hooks=[_need(CUSTOM)], hook_results=[_done(True, CUSTOM), _done(False, CUSTOM)])
         self.assertEqual([h["status"] for h in gate["hooks"]], ["pass", "fail"])
+
+    def test_a_requirement_whose_padded_name_was_withheld_keeps_its_outcome_on_both_reads(self) -> None:
+        from factonio.projections.unit_history import mechanical_run
+
+        lint, synced = _need(CUSTOM, "lint"), {"status": "pass", "in_sync": True, "checked": True, "hook_count": 1}
+        linted = _done(True, CUSTOM, "lint")
+        for required, results, cards, harness, formal in (
+            ([lint, _need(FORMAL, None)], [linted, _done(True, FORMAL, "model")], (2, 2), (1, 1), "pass"),
+            ([lint, _need(FORMAL, None)], [linted, _done(False, FORMAL, "model")], (1, 2), (1, 1), "fail"),
+            ([_need(CUSTOM, None), _need(FORMAL, None)], [linted, _done(True, FORMAL, "model")], (2, 2), (1, 1), "pass"),
+            ([_need(CUSTOM, None), _need(FORMAL, None)], [_done(True, CUSTOM), _done(True, FORMAL)], (2, 2), (1, 1), "pass"),
+            ([_need(CUSTOM, None)], [linted, _done(True, CUSTOM)], (2, 2), (2, 2), "pass"),
+            ([lint, _need(CUSTOM, None)], [linted, _done(True, CUSTOM, "model")], (2, 2), (2, 2), "pass"),
+            ([_need(FORMAL, " model ")], [_done(True, None, "model")], (1, 1), (0, 0), "pass"),
+            ([lint, _need(FORMAL, " proof ")], [_done(False, None, "lint"), _done(True, None, "proof")], (1, 2), (0, 1), "pass"),
+            ([lint, _need(FORMAL, None)], [_done(False, None, "lint"), _done(True, None, "proof")], (1, 2), (0, 1), "pass"),
+        ):
+            for hooks, found in itertools.product(itertools.permutations(required), itertools.permutations(results)):
+                with self.subTest(required=hooks, results=found):
+                    gate = self._gate(required_hooks=list(hooks), hook_results=list(found), formal_spec=synced)
+                    run = mechanical_run(gate)
+                    self.assertEqual((gate["counts"]["harness_passed"], gate["counts"]["harness_total"]), cards)
+                    self.assertEqual((run["harness_passed"], run["harness_total"]), harness)
+                    self.assertEqual((gate["formal_spec"], run["formal"]), (formal, formal))
+
+    def test_v2_checks_keep_each_redacted_hook_with_its_outcome_and_timing(self) -> None:
+        from factonio.projections.workstream_units import checks_view
+
+        gate = self._gate(required_hooks=[_need(CUSTOM)] * 2, hook_results=[
+            {**_done(True, CUSTOM), "duration_s": 1.5}, {**_done(False, CUSTOM), "duration_s": 2.5}],
+            optional_hook_results=[_done(True, CUSTOM)])
+        with mock.patch("factonio.projections.workstream_units.mv_receipt", return_value=gate):
+            rows = [c for c in checks_view({}) if c["group"] == "harness"]
+        self.assertEqual([(c["name"], c["state"], c["duration_seconds"]) for c in rows],
+                         [(R, "pass", 1.5), (R, "fail", 2.5), (R, "pass", None)])
+        gate["hooks"] = [{"name": f"x {R}", "status": "pass"}, {"name": "/home/me/x", "status": "pass"}]
+        with mock.patch("factonio.projections.workstream_units.mv_receipt", return_value=gate):
+            self.assertEqual([c for c in checks_view({}) if c["group"] == "harness"], [])
+
+    def test_trail_reads_withhold_the_path_like_names_an_older_receipt_recorded(self) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dashboard import plugin_api
+        from factonio import trail
+        from tests._env import isolated_hermes_home
+
+        app = FastAPI()
+        app.include_router(plugin_api.router)
+        client = TestClient(app)
+        errors = ["Required hook 'lint' exited 3: error: src/app.ts broke before browser/e2e",
+                  "Hook(s) not run after the failed batch: 'model', 'browser/e2e', \"it's/x\""]
+        evidence = {**_receipt(), "public_errors": errors, "changed_files": ["browser/e2e/open.ts"],
+                    "required_hooks": [_need(CUSTOM, "lint"), _need(CUSTOM, "old/raw")],
+                    "hook_results": [{**_done(False, CUSTOM, "lint"), "output_excerpt": "see old/raw"}],
+                    "journey_results": [{"id": "open", "hook": "perf/open"}]}
+        with isolated_hermes_home(stores=True):
+            row = trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify", why="x",
+                                     evidence=evidence, result="fail")
+            stored = trail.get_decision(row["id"])
+            for path in ("/trail?workstream=t1", f"/trail/{row['id']}", "/v2/trail?workstream=t1"):
+                with self.subTest(path=path):
+                    res = client.get(path)
+                    self.assertEqual(res.status_code, 200)
+                    body = res.json()
+                    shown = (body.get("decision") or (body.get("decisions") or body.get("items"))[0])["evidence"]
+                    self.assertEqual(shown["public_errors"], [
+                        f"Required hook 'lint' exited 3: error: src/app.ts broke before {R}",
+                        f"Hook(s) not run after the failed batch: 'model', '{R}', \"{R}\""])
+                    self.assertEqual([h["name"] for h in shown["required_hooks"]], ["lint", None])
+                    self.assertEqual((shown["hook_results"][0]["output_excerpt"], shown["journey_results"][0]["hook"]),
+                                     (f"see {R}", R))
+                    self.assertEqual(shown["changed_files"], ["browser/e2e/open.ts"])
+            self.assertEqual(trail.get_decision(row["id"]), stored)
 
     def test_withheld_results_count_without_a_row_and_an_optional_one_never_replaces_them(self) -> None:
         gate = self._gate(
