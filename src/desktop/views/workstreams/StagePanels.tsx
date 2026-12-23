@@ -13,7 +13,8 @@ import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { CopyCommand } from '../../components/CopyCommand'
 import { KeyValue } from '../../components/KeyValue'
 import { CrashStop, PastRun } from '../../components/RunHistory'
-import { GATE_SETTLED, Spine, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
+import { GATE_SETTLED, Spine, StateGlyph, UNCONFIRMED, capitalized, displayView, gateIdle, stageIdle, stageStateWord } from '../../components/Spine'
+import type { StageHint } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CardV2, CheckV2, FramingStepV2, InboxItemV2, MechanicalRunV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { framingIdle } from '../rail/FramingRows'
@@ -21,7 +22,7 @@ import { harnessRunState } from '../rail/StageRows'
 import { phaseName } from '../rail/SpineLanes'
 import { useTaxonomy } from './data'
 import { Group, RetryPanel } from './RetryPanel'
-import { CardRow, PastRow, RoundList, VendorChip } from './Rounds'
+import { CardRow, PastRow, RoundList, ServedState, VendorChip } from './Rounds'
 
 /** Served actions; `emphasis`: the first is the one filled button (the selected needs-you item's). */
 export const Actions = ({ ctx, actions, emphasis = false }: { ctx: PluginContext; actions: readonly ActionV2[]; emphasis?: boolean }) =>
@@ -41,9 +42,9 @@ const NotStarted = ({ children }: { children: string }) => <p className="fc2-hel
 
 const msAgo = (ms: number | null): string => (ms === null ? '—' : fmtAgo(new Date(ms).toISOString()))
 
-/** `<status> · <duration>` of one served stage. */
-export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_ms'>): string {
-  const word = stageStateWord(stage.status)
+/** `<status> · <duration>` of one served stage; `own`: the Merge Gate's own word for its status. */
+export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_ms'>, hint: StageHint, own: string | null = null): string {
+  const word = own?.toLowerCase() ?? stageStateWord(stage.status, hint)
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word
 }
 
@@ -88,34 +89,35 @@ function FramingPanel({ ctx, detail, step, item }: FramingPanelProps) {
   </>
 }
 
-/** The newest round's current Cards the dispatcher stopped after crashes: blocked, and why. */
+/** The newest round's current Cards the dispatcher stopped after crashes: what they wait on, and why. */
 function Stops({ unit, keep, work }: { unit: UnitDetailV2; keep: (c: CardV2) => boolean; work: (c: CardV2) => string }) {
   return (unit.rounds.at(-1)?.cards ?? []).filter(c => keep(c) && c.crash_stop != null && !c.superseded)
-    .map(c => <p key={`stop/${c.id}`} className="fc2-note" data-tone="bad"><b key="b">{'Blocked'}</b>{' '}<CrashStop key="s" stop={c.crash_stop} work={work(c)} /></p>)
+    .map(c => {
+      const view = displayView(c.display_status ?? 'blocked')
+      return <p key={`stop/${c.id}`} className="fc2-note" data-tone={view?.tone ?? 'bad'}><b key="b">{capitalized(view?.word ?? 'blocked')}</b>{' '}<CrashStop key="s" stop={c.crash_stop} work={work(c)} /></p>
+    })
 }
 
 function BuildPanel({ unit }: { unit: UnitDetailV2 }) {
   const isBuild = (c: CardV2) => c.phase === 'build'
   const rounds = unit.rounds.filter(r => r.cards.some(isBuild))
-  return rounds.length > 0 ? [<Stops key="s" unit={unit} keep={isBuild} work={() => 'Build'} />, <RoundList key="r" rounds={rounds} keep={isBuild} />] : <NotStarted>{'Not started. Build begins when the unit is planned.'}</NotStarted>
+  return rounds.length > 0 ? [<Stops key="s" unit={unit} keep={isBuild} work={() => 'Build'} />, <RoundList key="r" rounds={rounds} keep={isBuild} />] : <NotStarted>{stageIdle(unit, 'build')}</NotStarted>
 }
 
 /** One check row; a CI row of historical evidence (`last`) keeps its word as `Last: …` beside a static ring. */
 function CheckRow({ ctx, check, last }: { ctx: PluginContext; check: CheckV2; last: CiView | null }) {
   const old = check.group === 'ci' && last?.historical === true
   return <li className="fc2-check" data-state={old ? 'pending' : check.state} data-name={check.name}>
-    <Spine key="g" states={[old ? 'pending' : check.state]} labels={[check.name]} />
+    <Spine key="g" states={[old ? 'pending' : check.state]} hints={[old ? UNCONFIRMED : 'waiting']} labels={[check.name]} />
     <span key="n" className="fc2-check-name">
       <span key="g" className="fc2-help">{check.group}</span>
       <code key="c" className="fc2-mono">{check.name}</code>
-      {old ? <span key="l" className="fc2-ci-last">{lastOf(last, capitalized(stageStateWord(check.state)))}</span> : null}
+      {old ? <span key="l" className="fc2-ci-last">{lastOf(last, capitalized(stageStateWord(check.state, 'waiting')))}</span> : null}
     </span>
     {check.url ? <button key="u" type="button" className="fc2-link" data-action="open-run" onClick={() => openExternalUrl(ctx, check.url ?? '')}>{'Open the run'}</button> : null}
     {check.repro_command ? <CopyCommand key="r" ctx={ctx} command={check.repro_command} what="repro command" /> : null}
   </li>
 }
-
-const capitalized = (word: string) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`
 
 const receiptWords = (m: MechanicalRunV2) => [`Harness ${m.harness_passed}/${m.harness_total}`, ...(m.formal === null ? [] : [`Formal ${stageStateWord(m.formal)}`])].join(' \u00b7 ')
 
@@ -131,7 +133,7 @@ function Receipts({ unit }: { unit: UnitDetailV2 }) {
 
 function MechanicalPanel({ ctx, unit, ci }: { ctx: PluginContext; unit: UnitDetailV2; ci: CiShownAt }) {
   const past = <Receipts key="p" unit={unit} />
-  if (unit.checks.length === 0) return <>{past}<NotStarted key="n">{'Not started. It runs the approved harness commands and the Formal Check when Build finishes.'}</NotStarted></>
+  if (unit.checks.length === 0) return <>{past}<NotStarted key="n">{stageIdle(unit, 'mechanical_verification')}</NotStarted></>
   return <>{past}<ul key="c" className="fc2-checks">{unit.checks.map(c => <CheckRow key={`${c.group}/${c.name}`} ctx={ctx} check={c} last={ci.view} />)}</ul></>
 }
 
@@ -144,7 +146,7 @@ function PanelLanes({ panel, cards }: { panel: PanelV2; cards: readonly CardV2[]
       {panel.lanes.map(l => [<PastRow key={`${l.card_id}/past`} card={cards.find(c => c.id === l.card_id)} />, <li key={l.card_id} className="fc2-card" data-id={l.card_id} data-status={l.status}>
         <span key="p" className="fc2-card-status">{l.phase ?? l.status}</span>
         <VendorChip key="v" vendor={l.vendor} model={l.model_short} />
-        <span key="vd" className="fc2-card-title">{l.verdict ?? l.status}</span>
+        <ServedState key="vd" className="fc2-card-title" code={l.display_status} fallback={l.verdict ?? l.status} />
       </li>])}
     </ul>
   </>
@@ -156,7 +158,7 @@ function AiPanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   const rounds = unit.rounds.filter(r => r.cards.some(isVerify))
   const body = unit.panel !== null
     ? <PanelLanes key="p" panel={unit.panel} cards={unit.rounds.flatMap(r => r.cards)} />
-    : rounds.length > 0 ? <RoundList key="r" rounds={rounds} keep={isVerify} /> : <NotStarted key="n">{'Not started. Code Check and Behavior Check run after Mechanical Verification.'}</NotStarted>
+    : rounds.length > 0 ? <RoundList key="r" rounds={rounds} keep={isVerify} /> : <NotStarted key="n">{stageIdle(unit, 'ai_verification')}</NotStarted>
   return <>
     <Stops key="st" unit={unit} keep={isVerify} work={c => phaseName(taxonomy, c.phase ?? '')} />
     {body}
@@ -171,7 +173,7 @@ function AiPanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
  * served freshness (else `Last checked` above). */
 function GateFacts({ gate, ci }: { gate: MergeGateV2; ci: CiView | null }) {
   const old = ci?.historical === true
-  const rows: [string, ReactNode][] = [['State', old ? 'Unconfirmed' : stageStateWord(gate.state)], ['Method', gate.method ?? '—']]
+  const rows: [string, ReactNode][] = [['State', old ? 'Unconfirmed' : stageStateWord(gate.state, 'waiting')], ['Method', gate.method ?? '—']]
   const head = gateHead(gate, ci)
   rows.push([old ? 'Observed head' : 'Head', head ? <code key="sha" className="fc2-mono">{shortSha(head)}</code> : '—'])
   if (ci === null) rows.push(['Checked', msAgo(gate.snapshot_ms)])
@@ -179,11 +181,12 @@ function GateFacts({ gate, ci }: { gate: MergeGateV2; ci: CiView | null }) {
 }
 
 function GatePanel({ ctx, unit, ci }: { ctx: PluginContext; unit: UnitDetailV2; ci: CiShownAt }) {
+  const taxonomy = useTaxonomy(ctx)
   const gate = unit.merge_gate
   const v = ci.view
   const acts = <StageActions key="acts" ctx={ctx} unit={unit} stage="merge_gate" />
   const lead = [<CiNote key="ci" view={v} />, <LastChecked key="t" view={v} nowMs={ci.nowMs} />]
-  if (gate === null) return <>{acts}{lead}<NotStarted key="n">{gateIdle(unit)}</NotStarted></>
+  if (gate === null) return <>{acts}{lead}<NotStarted key="n">{gateIdle(unit, taxonomy)}</NotStarted></>
   return <>
     {acts}
     {v === null && gate.stale ? <p key="stale" className="fc2-note" data-tone="warn" role="status">{STALE_GATE}</p> : null}

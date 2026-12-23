@@ -227,10 +227,14 @@ describe('taxonomy cache', () => {
     expect(fakeCtx().calls).toEqual([])
   })
 
-  test('labels come from the served taxonomy; an unknown code (or none loaded) renders the raw code', () => {
+  test('labels come from the served taxonomy; stage, check and Merge Gate codes keep a readable name without it; any other code renders raw', () => {
     const t = TAXONOMY as never
     expect([taxonomyLabel(t, 'results', 'pass'), taxonomyLabel(t, 'workstream_statuses', 'needs_you'), taxonomyLabel(t, 'phases', 'build')]).toEqual(['Passed', 'Needs you', 'Build'])
-    expect([taxonomyLabel(t, 'results', 'brand_new'), taxonomyLabel(null, 'phases', 'build'), taxonomyLabel(t, 'stages', 'build')]).toEqual(['brand_new', 'build', 'build'])
+    expect([taxonomyLabel(t, 'results', 'brand_new'), taxonomyLabel(null, 'phases', 'build'), taxonomyLabel(null, 'stages', 'constructor')]).toEqual(['brand_new', 'build', 'constructor'])
+    for (const none of [null, undefined, t]) {
+      expect(['build', 'mechanical_verification', 'ai_verification', 'merge_gate'].map(c => taxonomyLabel(none, 'stages', c))).toEqual(['Build', 'Mechanical Verification', 'AI Verification', 'Merge Gate'])
+      expect(['not_started', 'checking', 'held', 'ready', 'merged'].map(c => taxonomyLabel(none, 'merge_states', c))).toEqual(['Not started', 'Checking', 'Held', 'Ready to merge', 'Merged'])
+    }
   })
 })
 
@@ -545,10 +549,20 @@ describe('design-system primitives', () => {
     ])
   })
 
+  test('Spine hints: waiting clocks, untouched rings, a hard block and an unconfirmed gate each read as themselves', () => {
+    const drawn = (states: string[], hints?: (string | null | undefined)[]) => {
+      const spine = get(renderOnce(() => h(Spine, { states, hints, labels: ['Build', 'Checks', 'AI', 'Gate'] })), byAttr('role', 'img'))
+      return [spine.props['aria-label'], findAll(spine, n => n.type === 'svg').map(x => [x.node.props['data-glyph'], x.node.props['aria-hidden']].join(' '))]
+    }
+    expect(drawn(['needs_input', 'pending', 'pending', 'pending'], [null, 'waiting', null, 'unconfirmed']))
+      .toEqual(['Build needs input, Checks waiting, AI not started, Gate unconfirmed', ['dia true', 'clock true', 'ring true', 'ring true']])
+    expect(drawn(['fail', 'fail', 'mystery'], ['blocked', null, 'waiting'])).toEqual(['Build blocked, Checks rejected, AI unknown', ['x true', 'x true', 'ring true']])
+  })
+
   test('Spine: one shape glyph per served stage state, named as one image', () => {
     const tree = renderOnce(() => h(Spine, { states: ['pass', 'running', 'pending', 'fail'], labels: ['Build', 'Mechanical Verification', 'AI Verification', 'Merge Gate'] }))
     const spine = get(tree, byAttr('role', 'img'))
-    expect(spine.props['aria-label']).toBe('Build passed, Mechanical Verification running, AI Verification waiting, Merge Gate rejected')
+    expect(spine.props['aria-label']).toBe('Build passed, Mechanical Verification running, AI Verification pending, Merge Gate rejected')
     expect(findAll(spine, n => n.type === 'svg').map(x => x.node.props['data-glyph'])).toEqual(['check', 'running', 'ring', 'x'])
     const passed = get(spine, byAttr('data-glyph', 'check'))
     expect(passed.props['aria-hidden']).toBe('true')

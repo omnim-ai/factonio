@@ -51,7 +51,7 @@ const detailUnit = (o: Rec = {}) => ({
   key: 'pr:41', title: 'Restore the search filter', state: 'gate_wait', spine: ['pass', 'pass', 'pending', 'pass'], badge: 'Pending', tone: 'muted',
   change: { forge: 'github', change_id: 41, url: null, head_sha: HEAD }, featured_stage: 'merge_gate', status_line: 'AI Verification · 2 of 4 lanes decided', active_seconds: 581,
   live_anchors_ms: [], need: null, fast_path: false, retry: null, checks: CHECKS, merge_gate: GATE, countersign: null, actions: [RECHECK], wall_seconds: 9000, anchor_epoch_ms: null,
-  rounds: [...EARLIER, round(5, [build('b5'), ...QUEUED], null)], panel: panelOf(QUEUED, 'pending'), stage_flow: flow('pending', 'pass'), ...o,
+  rounds: [...EARLIER, round(5, [build('b5'), ...QUEUED], null)], panel: panelOf(QUEUED, 'pending'), stage_flow: flow('pending', 'pass'), stage_hints: { ai_verification: 'waiting' }, ...o,
 })
 const ws = (units: Rec[]) => ({ workstream: 'ws', title: 'Search filters', repo: 'acme', mode: 'feature', status: 'in_progress', status_label: 'In progress', tone: 'info',
   framing: { define: 'done', design: 'done' }, planned_units: 1, done_units: 0, running_count: 0, needs_you_count: 0, latest_activity_ms: 1, created_ms: 1, version: 'v', units })
@@ -178,7 +178,41 @@ describe('rail verification clarity', () => {
     expect([cells(running), rows(running)]).toEqual([[['CI Running', 'running'], ['Reviews Approved', 'check'], ['Branch Up to date', 'check']],
       [['Code Check Pass 2m 14s', 'check'], ['Behavior Check Running 37s', 'running']]])
     const queued = open(unit(card('db', 'verify-behavior', 'ready', null, 'grok', null), { key: 'ci', label: 'CI', state: 'bad', value: 'Rejected' }), 320)
-    expect([cells(queued)[0], rows(queued)]).toEqual([['CI Rejected', 'x'], [['Code Check Pass 2m 14s', 'check'], ['Behavior Check Queued \u2014', 'ring']]])
+    expect([cells(queued)[0], rows(queued)]).toEqual([['CI Rejected', 'x'], [['Code Check Pass 2m 14s', 'check'], ['Behavior Check Queued \u2014', 'clock']]])
+  })
+
+  test('a question, a hard block, a queue and a rejection stay four marks and words, on the stage and on each lane; live without a click', () => {
+    const lane = (id: string, phase: string, status: string, verdict: string | null, display: string | null) => ({ ...card(id, phase, status, verdict, 'gpt', 30), panel_id: null, display_status: display })
+    const marks = (m: Mounted) => { openStage(m, 'ai_verification'); return findAll(get(stageLi(m, 'ai_verification'), hasCls('fc2-sp-peek')), hasCls('fc2-ln')).map(h => [normText(get(h.node, hasCls('fc2-ln-word'))), get(h.node, n => n.props['data-glyph'] !== undefined).props['data-glyph'], get(h.node, hasCls('fc2-tone')).props['data-tone']]) }
+    const stageOf = (m: Mounted, code: string) => { const g = get(stageBtn(m, code), n => n.props['data-glyph'] !== undefined).props; return [stageBtn(m, code).props['aria-label'], g['data-glyph'], g['aria-label'], stageLi(m, code).props['data-tone']] }
+    const asks = lane('db', 'verify-behavior', 'blocked', null, 'needs_input')
+    const unit = (ai: string, hints: Rec, first: Rec, second: Rec = asks) => detailUnit({ panel: null, actions: [], merge_gate: null, stage_flow: flow(ai, 'pending'), stage_hints: hints, rounds: [round(1, [build('b1'), first, second], null)] })
+    const passed = lane('ca', 'verify-code', 'done', 'pass', null)
+    const question = open(unit('needs_input', {}, passed), 320)
+    expect(stageOf(question, 'ai_verification')).toEqual(['AI Verification Needs input', 'dia', 'AI Verification needs input', 'warn'])
+    expect(marks(question)).toEqual([['Pass', 'check', 'ok'], ['Needs input', 'dia', 'warn']])
+    // A rejection in the other lane governs the stage; the question keeps its own row.
+    const rejected = open(unit('fail', {}, lane('ca', 'verify-code', 'done', 'reject', null)), 320)
+    expect([stageOf(rejected, 'ai_verification').slice(0, 2), marks(rejected)]).toEqual([['AI Verification Rejected', 'x'], [['Rejected', 'x', 'bad'], ['Needs input', 'dia', 'warn']]])
+    const hard = open(unit('fail', { ai_verification: 'blocked' }, passed, lane('db', 'verify-behavior', 'blocked', null, 'blocked')), 320)
+    expect([stageOf(hard, 'ai_verification').slice(0, 2), marks(hard)[1]]).toEqual([['AI Verification Blocked', 'x'], ['Blocked', 'x', 'bad']])
+    const queued = open(unit('pending', { ai_verification: 'waiting' }, passed, lane('db', 'verify-behavior', 'ready', null, 'queued')), 320)
+    expect([stageOf(queued, 'ai_verification'), stageOf(queued, 'merge_gate').slice(0, 3), marks(queued)[1]])
+      .toEqual([['AI Verification Waiting', 'clock', 'AI Verification waiting', 'hold'], ['Merge Gate Not started', 'ring', 'Merge Gate not started'], ['Queued', 'clock', 'muted']])
+  })
+
+  test('an older backend (no hints or display statuses) and unknown codes: known statuses keep their words, nothing claims a gate, a wait or an untouched stage', () => {
+    const older = detailUnit({ stage_hints: undefined, merge_gate: null })
+    const m = open(older, 320)
+    expect([stageBtn(m, 'ai_verification').props['aria-label'], get(stageBtn(m, 'ai_verification'), n => n.props['data-glyph'] !== undefined).props['data-glyph']]).toEqual(['AI Verification Pending', 'ring'])
+    expect(findAll(body(m), byAttr('data-glyph', 'dia'))).toEqual([])
+    const odd = [round(1, [build('b1'), { ...card('ca', 'verify-code', 'paused_by_x', null, 'gpt', 3), panel_id: null, display_status: 'escalated' }], null)]
+    const n = open(detailUnit({ panel: null, stage_flow: flow('escalated', 'pending'), rounds: odd }), 320)
+    const g = get(stageBtn(n, 'ai_verification'), x => x.props['data-glyph'] !== undefined).props
+    openStage(n, 'ai_verification')
+    const row = get(get(stageLi(n, 'ai_verification'), hasCls('fc2-sp-peek')), hasCls('fc2-ln'))
+    expect([stageBtn(n, 'ai_verification').props['aria-label'], g['data-glyph'], normText(get(row, hasCls('fc2-ln-word'))), get(row, x => x.props['data-glyph'] !== undefined).props['data-glyph']])
+      .toEqual(['AI Verification Unknown', 'ring', 'paused_by_x', 'ring'])
   })
 
   test('only a running lane ticks: queued lanes with stale served anchors keep their recorded time (genuine 0 included) or —, folded and open', () => {
@@ -209,12 +243,12 @@ describe('rail verification clarity', () => {
   })
 
   test('Merge Gate: its word is the served merge_state label (green evidence while AI Verification is pending reads Held), never Passed', () => {
-    const held = detailUnit({ merge_state: 'held', merge_gate: { ...GATE, state: 'pending' }, stage_flow: flow('pending', 'pending') })
+    const held = detailUnit({ merge_state: 'held', merge_gate: { ...GATE, state: 'pending' }, stage_flow: flow('pending', 'pending'), stage_hints: { ai_verification: 'waiting', merge_gate: 'waiting' } })
     const ready = detailUnit({ state: 'done', merge_state: 'ready', merge_gate: { ...GATE, state: 'pending', ready_to_land: true }, panel: panelOf(QUEUED, 'pass'), stage_flow: flow('pass', 'pending') })
     const merged = detailUnit({ state: 'merged', merge_state: 'merged', panel: panelOf(QUEUED, 'pass'), stage_flow: flow('pass', 'pass') })
     for (const width of WIDTHS) {
       const row = stageBtn(open(held, width), 'merge_gate')
-      expect([width, row.props['aria-label'], normText(get(row, hasCls('fc2-sp-name'))), normText(get(row, hasCls('fc2-sp-cells'))), get(row, byAttr('data-glyph', 'half')).props['aria-label']])
+      expect([width, row.props['aria-label'], normText(get(row, hasCls('fc2-sp-name'))), normText(get(row, hasCls('fc2-sp-cells'))), get(row, byAttr('data-glyph', 'clock')).props['aria-label']])
         .toEqual([width, 'Merge Gate Held', 'Merge Gate Held', 'CI Passed Reviews Approved Branch Up to date', 'Merge Gate held'])
       expect([stageBtn(open(ready, width), 'merge_gate').props['aria-label'], stageBtn(open(merged, width), 'merge_gate').props['aria-label']]).toEqual(['Merge Gate Ready to merge', 'Merge Gate Merged'])
       // The client never derives a landing word from served readiness (`Not ready to land` is gone).

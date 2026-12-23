@@ -25,9 +25,10 @@ from .watermark import enrich, has_table, trail_db_exists
 
 _RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha", "block_kind", "id",
                "unreadable")
-# What `unit_history.crash_stop` reads: crashes, the breaker's give-up, and whatever replaces or clears it.
+# What `unit_history` reads to tell what blocks a card now: crashes, the breaker's give-up, whatever replaces or clears
+# it, and each new run (`claimed`: a card can leave ``blocked`` without an ``unblocked`` event).
 STOP_EVENTS = ("crashed", "timed_out", "protocol_violation", "gave_up", "blocked", "block_loop_detected", "unblocked",
-               "completed")
+               "completed", "claimed")
 
 
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:

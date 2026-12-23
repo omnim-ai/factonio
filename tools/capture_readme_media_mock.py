@@ -432,9 +432,9 @@ const RAIL_LABEL = { needs_you: 'Needs you', attention: 'Attention', in_progress
 const RAIL_TONE = { needs_you: 'warn', attention: 'bad', in_progress: 'info', waiting: 'muted', done: 'ok' };
 const RAIL_STAGES = [['build', 'Build'], ['mechanical_verification', 'Mechanical Verification'], ['ai_verification', 'AI Verification'], ['merge_gate', 'Merge Gate']];
 export const RAIL_TAXONOMY = V2_TAXONOMY;
-/** The served `featured_stage` rule, for fixtures only: first running, else fail, else warn, else furthest reached. */
+/** The served `featured_stage` rule, for fixtures only: first running, else fail, needs_input, warn, else furthest reached. */
 const railFeatured = (spine) => {
-  for (const want of ['running', 'fail', 'warn']) { const at = spine.indexOf(want); if (at >= 0) return RAIL_STAGES[at][0]; }
+  for (const want of ['running', 'fail', 'needs_input', 'warn']) { const at = spine.indexOf(want); if (at >= 0) return RAIL_STAGES[at][0]; }
   const reached = spine.map((s, i) => [s, i]).filter(([s]) => s !== 'pending' && s !== 'skipped');
   return reached.length ? RAIL_STAGES[reached[reached.length - 1][1]][0] : 'build';
 };
@@ -591,7 +591,7 @@ export const RAIL_WORKSTREAMS = railList('session', [
   railWs(RW_CHK, 'Idempotent checkout retries', 'attention', [
     railUnit('pr:68', 'Retry declined card captures', 'attention', [P, P, 'fail', 'pending'], { badge: 'Retry 2 of 4', tone: 'bad',
       status_line: RAIL_RETRY_LINE, change: { forge: 'github', change_id: 68, url: null, head_sha: V2_HEAD, state: 'open' } }),
-    railUnit('branch:idem', 'Idempotency keys for capture retries', 'needs_input', ['warn', 'pending', 'pending', 'pending'], {
+    railUnit('branch:idem', 'Idempotency keys for capture retries', 'needs_input', ['needs_input', 'pending', 'pending', 'pending'], {
       status_line: 'Blocked card', need: { item_id: RAIL_REPLY_ID, kind: 'reply_blocked' } }),
   ], { needs_you_count: 1, needs: [{ item_id: RAIL_REPLY_ID, kind: 'reply_blocked', title: 'Choose where idempotency keys are stored',
     unit_key: 'branch:idem' }] }),
@@ -653,6 +653,11 @@ export const RAIL_DETAILS = Object.fromEntries(RAIL_WORKSTREAMS.workstreams.map(
     rounds: [railRound(1, [railBuilt('t_e686e4e3', 'claude-sonnet-5-5', 2280),
       railCard('t_7ab97755', 'verify-code', 'done', 'gpt-6.1', { verdict: 'pass', active_seconds: 352 }),
       railCard('t_9eca521d', 'verify-behavior', 'running', 'gemini-4-pro', { active_seconds: 0, agoSecs: 252 })], [96, null])] } },
+  'pr:68': { served: { checks: RAIL_MECH_PASS,
+    rounds: [railRound(1, [railBuilt('t_6b1f0c55', 'claude-sonnet-5-5', 1860),
+      railCard('t_6b1f0c56', 'verify-code', 'done', 'gpt-6.1', { verdict: 'reject', active_seconds: 640 }),
+      railCard('t_6b1f0c57', 'verify-behavior', 'done', 'gemini-4-pro', { verdict: 'pass', active_seconds: 720 })], [140, 40])] } },
+  'branch:idem': { served: { rounds: [railRound(1, [railCard('t_5e0b7d21', 'build', 'blocked', 'claude-sonnet-5-5', { display_status: 'needs_input', active_seconds: 540 })], [60, null])] } },
 }, RAIL_FRAMING_DETAIL[w.workstream])]));
 // `GET /v2/trail?workstream=<UI-v2 W2>&preset=human&limit=5`: the workstream's `Decisions` disclosure.
 export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: { human: 3 }, by_repo: { [V2_REPO]: 3 }, by_result_tone: { ok: 2, info: 1 }, by_actor_kind: { human: 3 } },
@@ -809,7 +814,22 @@ const fixtureMergeState = (u, merged, change) => merged ? 'merged' : !change ? '
  * capture (a day), else none (local, merged or closed work has no automatic target). */
 const fixtureFreshness = (u) => (u.change && ['github', 'gitlab'].includes(u.change.forge) && typeof u.change.change_id === 'number'
   && u.change.state === 'open' && u.state !== 'merged' ? { state: 'fresh', last_ok_ms: u.merge_gate?.snapshot_ms ?? V2_NOW, refresh_at_ms: V2_NOW + 86400000 } : null);
-const servedUnit = (fixture) => {
+/** A fixture unit's served `stage_hints`: `waiting` on a pending stage its summary shows evidence for (an earlier round;
+ * the stage before it passed; a later stage already ran), `blocked` on the Build or AI Verification of a `Blocked` unit. */
+const fixtureHints = ({ spine, badge, retry_summary: retry }) => Object.fromEntries(RAIL_STAGES.flatMap(([stage], i) => {
+  const waits = i === 0 ? false : (i < 3 && ((retry?.rounds.length ?? 0) > 1 || spine.slice(i + 1).some(s => s !== 'pending'))) || (i > 1 && spine[i - 1] === 'pass');
+  return spine[i] === 'pending' && waits ? [[stage, 'waiting']] : spine[i] === 'fail' && badge === 'Blocked' && i % 2 === 0 ? [[stage, 'blocked']] : [];
+}));
+const DISPLAY = { ready: 'queued', todo: 'queued', blocked: 'blocked', triage: 'blocked' };
+/** A served Card, latest Card or Panel lane with its `display_status`. */
+const displayed = (c) => (c && !('display_status' in c) ? { ...c, display_status: DISPLAY[c.status] ?? null } : c);
+const displayedStep = (s) => ({ ...s, latest: s.latest && s.status === 'awaiting' ? { ...s.latest, display_status: 'awaiting' } : displayed(s.latest) });
+/** A unit with its served hints and display statuses. */
+const hinted = (u) => ({ ...u, stage_hints: u.stage_hints ?? fixtureHints(u),
+  ...(u.rounds ? { rounds: u.rounds.map(r => ({ ...r, cards: r.cards.map(displayed) })) } : {}),
+  ...(u.panel ? { panel: { ...u.panel, lanes: u.panel.lanes.map(displayed) } } : {}) });
+const servedUnit = (fixture) => (fixture.older_backend ? servedTruth(fixture) : hinted(servedTruth(fixture)));
+const servedTruth = (fixture) => {
   if ('merge_state' in fixture) return 'ci_freshness' in fixture || fixture.older_backend ? fixture : { ...fixture, ci_freshness: fixtureFreshness(fixture) };
   const { landable: _landable, older_backend: older, ...u } = fixture;
   if (older) return u;
@@ -833,7 +853,8 @@ const servedItem = (i) => ('reason' in i ? i : { ...i, reason: i.needs_you ? KIN
 export const servedPayload = (p) => {
   if (!p || typeof p !== 'object' || typeof p.then === 'function') return p;
   if (Array.isArray(p.workstreams)) return { ...p, workstreams: p.workstreams.map(servedPayload) };
-  if (Array.isArray(p.units)) return { ...p, units: p.units.map(servedUnit) };
+  if (Array.isArray(p.units)) return { ...p, units: p.units.map(servedUnit), ...(p.framing_steps ? { framing_steps: p.framing_steps.map(displayedStep) } : {}),
+    ...(p.framing_cards ? { framing_cards: p.framing_cards.map(c => (p.framing_steps?.some(s => s.status === 'awaiting' && s.latest?.card_id === c.id) ? { ...c, display_status: 'awaiting' } : displayed(c))) } : {}) };
   if (Array.isArray(p.items) && p.summary) return { ...p, items: p.items.map(servedItem) };
   return p;
 };

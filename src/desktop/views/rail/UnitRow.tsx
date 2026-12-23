@@ -5,7 +5,7 @@ import { openExternalUrl, useFocusWhen, useRevealWhen } from '../../api/host'
 import type { Disclosure } from '../../api/host'
 import { PAGE_TABS, inspectorHref, resolveTab, useRoute } from '../../api/routes'
 import { useState } from '../../api/runtime'
-import { CiHerald, ciDerived, compactWord, spineOf, useCiView } from '../../components/CiEvidence'
+import { CiHerald, ciDerived, ciSpine, compactWord, useCiView } from '../../components/CiEvidence'
 import type { CiView } from '../../components/CiEvidence'
 import { Glyph } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
@@ -14,7 +14,7 @@ import { Spine, StateGlyph } from '../../components/Spine'
 import { fmtDur } from '../../pure/formatters'
 import type { ChangeV2, InboxItemV2, TaxonomyResponse, UnitDetailV2, UnitSummaryV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { DashLink } from './NavLink'
-import { liveSeconds, stageId, stageLabels, stageOpenRule } from './railData'
+import { liveSeconds, stageId, stageOpenRule } from './railData'
 import { RetryLine } from './RetryLine'
 import { RetryHeadLine } from './RetryStage'
 import { domId, UnitSpine } from './UnitSpine'
@@ -94,7 +94,7 @@ function Line2({ ctx, unit, taxonomy, href, current, why, ci }: Line2Props) {
   const badge = served === '' ? '' : compactWord(unit, ci, served)
   return <div className="fc2-urow-sub">
     <span key="m" className="fc2-urow-meta">
-      <Spine key="s" states={spineOf(unit.spine, ci)} labels={stageLabels(taxonomy)} />
+      <Spine key="s" {...ciSpine(unit, ci, taxonomy)} />
       {badge === '' ? null : <Badge key="b" badge={badge} tone={ci?.word != null && ciDerived(unit) ? 'warn' : unit.tone ?? undefined} line={text(unit.status_line)} why={why} />}
       {unit.change ? <ChangeRef key="c" ctx={ctx} change={unit.change} title={unit.title} /> : null}
       <MergedOn key="d" ms={unit.change?.merged_ms} />

@@ -205,7 +205,7 @@ function ArchiveLink({ ctx, ws }: ArchiveProps) {
   return <button type="button" className="fc2-link" data-action="ws-archive" disabled={archive.busy} onClick={() => { archive.reset(); setConfirming(true) }}>{'Archive workstream…'}</button>
 }
 
-/** "Define · done → Design · awaiting your approval → 3 units": an older gateway's served framing codes, oldest first. */
+/** "Define · done → Design · awaiting approval → 3 units": an older gateway's served framing codes, oldest first. */
 export function FramingLine({ ws }: { ws: WorkstreamSummaryV2 }) {
   const steps: string[] = []
   const word = (code: string) => framingStepView(legacyFramingStatus(code)).word

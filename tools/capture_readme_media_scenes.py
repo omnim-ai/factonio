@@ -576,7 +576,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       {{ badge: 'STEP 6 / 8', caption: 'Bounded Retry 2 of 6 fixes the atomic token debit on PR #42 and pushes a new HEAD', chat: bot(`
             <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_build · Retry 2 of 6 · PR #42</div>
             <div>Worker is patching token consumption with an atomic lock + regression test for concurrent burst requests and clamping <code>Retry-After &gt;= 1</code>.</div>`),
-        status: 'in_progress', open: true, served: SERVED.retry, units: [railUnit('pr:42', UNIT, 'running', [R, W, W, W], {{ badge: 'Retry 2 of 6', live: 145, active_seconds: 2367,
+        status: 'in_progress', open: true, served: SERVED.retry, units: [railUnit('pr:42', UNIT, 'running', [R, W, W, W], {{ badge: 'Retry 2 of 6', live: 145, active_seconds: 2367, stage_hints: {{ ai_verification: 'waiting' }},
           status_line: 'Build · claude-sonnet-5-5', change: CHANGE }})] }},
       {{ badge: 'STEP 7 / 8', caption: 'Re-Verify: Code Check and Behavior Check PASS on the exact HEAD → CI green → press and hold Land #42 in the sidebar', chat: bot(`
             <div class="hd-tool-chip"><span class="dot"></span>verify-code PASS + verify-behavior PASS (round 2 · head f8b30d9)</div>

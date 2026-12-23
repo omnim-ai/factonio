@@ -9,12 +9,12 @@ import { CapabilityGate } from '../../components/Capability'
 import { Glyph } from '../../components/Glyph'
 import { marked } from '../../components/Marked'
 import { ScreenState } from '../../components/ScreenState'
-import { Spine } from '../../components/Spine'
+import { Spine, unitSpine } from '../../components/Spine'
 import { plural } from '../../pure/formatters'
 import type { InboxItemV2, InboxResponse, TaxonomyResponse, WorkstreamListResponse } from '../../types/api.generated'
 import { typeLabel } from '../inbox/InterventionCard'
 import { NavLink } from '../rail/NavLink'
-import { kindLabel, stageLabels, useTaxonomy } from '../rail/railData'
+import { kindLabel, useTaxonomy } from '../rail/railData'
 
 /** At most this many running unit rows; the rest are counted. */
 export const RUNNING_MAX = 8
@@ -87,7 +87,7 @@ function Running({ ctx, taxonomy, total, onNavigate }: { ctx: PluginContext; tax
         <ul key="l" className="fc2-pop-list">
           {shown.map(({ ws, u }) => <li key={`${ws.workstream}/${u.key}`}>
             <NavLink className="fc2-nav-row fc2-pop-row" href={inspectorHref(ws.workstream, u.key)} onNavigate={onNavigate}>
-              <Spine key="s" states={u.spine} labels={stageLabels(taxonomy)} />
+              <Spine key="s" {...unitSpine(u, taxonomy)} />
               <span key="t" className="fc2-pop-text">
                 <span key="t" className="fc2-nav-title">{u.title}</span>
                 <span key="w" className="fc2-pop-sub">{ws.title}</span>

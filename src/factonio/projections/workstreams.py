@@ -91,7 +91,6 @@ from .workstream_units import (
     WorkstreamFacts,
     card_attempts,
     current_iteration,
-    card_view,
     change_view,
     checks_view,
     current_attempt as current_attempt,
@@ -115,6 +114,7 @@ from .workstream_units import (
     unit_activity,
     unit_word,
     vendor_of as vendor_of,
+    with_stage_hints,
     workstream_title,
 )
 from .workstream_actions import (
@@ -139,7 +139,7 @@ STATUSES: tuple[str, ...] = tuple(code for code, _ in taxonomy.WORKSTREAM_STATUS
 STATUS_LABELS: dict[str, str] = dict(taxonomy.WORKSTREAM_STATUSES)
 STATUS_TONES: dict[str, str] = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted",
                                 "done": "ok"}
-STAGE_STATES: tuple[str, ...] = ("pending", "running", "pass", "fail", "warn", "skipped")
+STAGE_STATES: tuple[str, ...] = ("pending", "running", "pass", "fail", "warn", "skipped", "needs_input")
 SCOPES: tuple[str, ...] = ("global", "session")
 LIST_PARAMS: tuple[str, ...] = ("scope", "session_id", "limit", "before", "status", "repo", "focus_session")
 LIMIT_DEFAULT, LIMIT_MAX = 50, 200
@@ -363,7 +363,7 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         "actions": unit["actions"], **unit_timers(unit["cards"], facts.attempts), "need": None,
         "specialist_review": unit["specialist_review"], "retry_summary": history.retry_summary,
     }
-    detail = retry_limit.apply(detail, retry, facts.attempts, facts.cards)
+    detail = retry_limit.apply(with_stage_hints(detail, unit), retry, facts.attempts, facts.cards)
     return {**detail, "activity": unit_activity(detail), "status_line": status_line(detail)}
 
 
@@ -460,7 +460,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "repo": served_text(summary["repo"], roots=facts.host_roots),
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
-        "tone": STATUS_TONES[status], "framing": summary["framing"],
+        "tone": STATUS_TONES[status],
         "units": [_unit_detail(lifecycle_unit(u, facts), facts, panels, r, countersigns=countersigns, retry=v)
                   for u, r, v in zip(unit_rows, rounds, retry, strict=True)],
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
@@ -471,10 +471,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "latest_activity_ms": epoch_ms(summary["latest_activity_at"]), "created_ms": epoch_ms(summary["created_at"]),
         "version": facts.version, "paused": None, "pause": None,  # served per request (`workstream_pause.with_pause`)
         "arenas": detail_arenas,
-        "framing_cards": [card_view(c, facts.attempts, facts.host_roots) for c in framing_raw],
         "actions": design_actions(facts, rows), "human_decision_count": facts.human_decisions,
-        "framing_steps": framing.framing_steps(summary["framing"], framing_raw, detail_arenas, facts.attempts,
-                                               has_units=bool(units), roots=facts.host_roots),
+        **framing.served(summary["framing"], framing_raw, detail_arenas, facts, bool(units)),
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
@@ -504,7 +502,7 @@ SUMMARY_KEYS: tuple[str, ...] = (
 
 UNIT_SUMMARY_KEYS: tuple[str, ...] = ("key", "title", "state", "spine", "badge", "tone", "change", "featured_stage",
                                       "merge_state", "activity", "status_line", "active_seconds", "live_anchors_ms",
-                                      "need", "retry_summary", "queue_reason")
+                                      "need", "retry_summary", "queue_reason", "stage_hints")
 
 
 def summary_of(detail: Mapping[str, Any], needs: Sequence[Mapping[str, Any]],

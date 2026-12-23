@@ -3,9 +3,9 @@
 // in the Inspector). Renders served fields only: the server decides which Cards were replaced (`superseded`), what the
 // counts are and which receipt governs a round (`rounds[].mechanical`).
 import type { ReactNode } from 'react'
-import { ToneGlyph } from '../../components/Cell'
+import { StateMark, ToneGlyph } from '../../components/Cell'
 import { RunCountsLine } from '../../components/RunHistory'
-import { StateGlyph, stageStateWord } from '../../components/Spine'
+import { StateGlyph, capitalized, displayView, stageStateWord } from '../../components/Spine'
 import { fmtDur, plural } from '../../pure/formatters'
 import type { CardV2, CheckV2, MechanicalRunV2, PanelV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
 import { LaneRow, aiLanes, cardLane, isBuild, isVerify, newestCards, phaseName, phaseOrder, verdictLabel, verdictTone } from './SpineLanes'
@@ -13,9 +13,8 @@ import type { LaneView, Tax } from './SpineLanes'
 
 type State = CheckV2['state']
 
-/** A stage's served state as its rail word (a rejecting state reads `Rejected`, never `Failed`). */
-const STATE_WORDS: Readonly<Record<State, string>> = { pending: 'Waiting', running: 'Running', pass: 'Passed', fail: 'Rejected', warn: 'Needs attention', skipped: 'Skipped' }
-export const stateWord = (s: State): string => STATE_WORDS[s] ?? 'Waiting'
+/** A check's served state as its rail word (a rejecting state reads `Rejected`, never `Failed`; a pending one waits). */
+export const stateWord = (s: State): string => capitalized(stageStateWord(s, 'waiting'))
 
 const time = (secs: number | null | undefined) => (typeof secs === 'number' && Number.isFinite(secs) ? fmtDur(secs) : null)
 
@@ -40,7 +39,7 @@ export function BuildRows({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Ta
 function PlainRow({ state, name, word, secs, sub = null, span = false }: { state: State; name: string; word: string; secs?: number | null; sub?: ReactNode; span?: boolean }) {
   const t = time(secs)
   return <li className="fc2-ln" data-name={name} data-state={state}>
-    <StateGlyph key="g" state={state} label={span ? undefined : `${name} ${stageStateWord(state)}`} />
+    <StateGlyph key="g" state={state} hint="waiting" label={span ? undefined : `${name} ${stageStateWord(state, 'waiting')}`} />
     <span key="n" className="fc2-ln-name">{name}</span>
     <span key="w" className="fc2-ln-word" data-tone={state === 'pass' && span ? 'ok' : state === 'fail' ? 'bad' : undefined} data-span={span ? 'end' : undefined}>{word}</span>
     {span ? null : t === null ? <span key="t" className="fc2-timer" data-live="false" aria-label="Duration unavailable">{'\u2014'}</span> : <span key="t" className="fc2-timer" data-live="false">{t}</span>}
@@ -122,8 +121,10 @@ export function PanelRows({ shown, all, taxonomy }: { shown: readonly LaneView[]
   </div>
 }
 
-/** Undecided lanes (no verdict yet): what a waiting or running panel still holds. */
-export const undecided = (lanes: readonly LaneView[]) => lanes.filter(l => l.verdict === null)
+const STOPPED: ReadonlySet<unknown> = new Set(['needs_input', 'blocked'])
+
+/** Undecided lanes (no verdict yet, or stopped whatever verdict they carry): what a waiting or running panel still holds. */
+export const undecided = (lanes: readonly LaneView[]) => lanes.filter(l => l.verdict === null || STOPPED.has(l.display))
 
 /** A Panel's served consensus (in its served tone once decided; a pending one is neutral), `<decided> of <expected>
  * lanes decided`, the served shortfall and, when a lane disagrees, the fixed `A lane disagrees.` (vendor and model
@@ -149,12 +150,23 @@ export function Panel({ unit, taxonomy, all }: { unit: UnitDetailV2 & { panel: P
 
 export const hasPanel = (u: UnitDetailV2): u is UnitDetailV2 & { panel: PanelV2 } => u.panel !== null
 
+/** One check's outcome in a round, as the server decided it: the stop that governs it (`check_display`), else its
+ * verdict; null when it has neither. */
+export function checkOutcome(r: RoundV2, phase: string, taxonomy: Tax): { glyph: ReactNode; word: string; ok: boolean } | null {
+  const stopped = displayView(r.check_display?.[phase])
+  if (stopped !== null) return { glyph: <StateMark view={stopped} />, word: capitalized(stopped.word), ok: false }
+  const v = r.verdicts[phase]
+  if (v === undefined) return null
+  const tone = verdictTone(taxonomy, v)
+  return { glyph: <ToneGlyph tone={tone} />, word: verdictLabel(taxonomy, v), ok: tone === 'ok' }
+}
+
 /** While a Build retry runs and AI Verification has nothing in its round: the previous round's checks that were
  * not green (what the retry answers), check phases first. */
 export function waitingPhases(unit: UnitDetailV2, taxonomy: Tax): string[] {
   const prev = unit.rounds.length > 1 ? unit.rounds.at(-2) : undefined
   if (prev === undefined || unit.panel !== null || aiLanes(unit).length > 0) return []
-  return phaseOrder(Object.keys(prev.verdicts)).filter(p => verdictTone(taxonomy, prev.verdicts[p] ?? '') !== 'ok')
+  return phaseOrder([...Object.keys(prev.verdicts), ...Object.keys(prev.check_display ?? {})]).filter(p => checkOutcome(prev, p, taxonomy)?.ok === false)
 }
 
 /** `Round N · ✕ Code Check Rejected`: the previous round's number, then each check that was not green. */
@@ -162,9 +174,11 @@ export function WaitingLine({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: 
   const open = waitingPhases(unit, taxonomy)
   const prev = unit.rounds.at(-2)
   if (open.length === 0 || prev === undefined) return null
-  const said = (p: string) => prev.verdicts[p] ?? ''
   return <p className="fc2-ctx" data-round={prev.index}>
     <span key="r">{`Round ${prev.index} \u00b7`}</span>
-    {open.map(p => <Was key={p} glyph={<ToneGlyph tone={verdictTone(taxonomy, said(p))} />} word={`${phaseName(taxonomy, p)} ${verdictLabel(taxonomy, said(p))}`} />)}
+    {open.map(p => {
+      const said = checkOutcome(prev, p, taxonomy)
+      return said === null ? null : <Was key={p} glyph={said.glyph} word={`${phaseName(taxonomy, p)} ${said.word}`} />
+    })}
   </p>
 }
