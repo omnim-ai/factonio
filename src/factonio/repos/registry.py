@@ -19,6 +19,7 @@ from ..config.config import (
     repos_store_lock,
     resolve_publish_policy,
     save_settings,
+    write_repos_store,
 )
 from ..config.config import specialists as _specialists
 from ..foundation.ports import ForgeError, RepoIdentity
@@ -782,25 +783,29 @@ def _locked_registry(stack: contextlib.ExitStack) -> dict[str, Any]:
 
 def _restore(repos: dict[str, Any], what: str) -> None:
     try:
-        save_settings({"repos": repos})
-    except OSError as exc:
+        write_repos_store(repos)
+    except (OSError, ValueError) as exc:
         raise RegistryUnavailableError(
             f"the {what} change was not recorded and could not be rolled back: restore repos.json") from exc
 
 
 def _save_recorded(repos: dict[str, Any], slug: str, entry: dict[str, Any], what: str,
                    record: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    """Save ``entry`` and append its Decision Trail row with ``record``; restore ``repos`` when the row is not written."""
+    """Save ``entry`` and append its Decision Trail row with ``record``; restore ``repos`` when the saved registry cannot
+    be read back or the row is not written."""
     try:
-        save_settings({"repos": {**repos, slug: entry}})
-    except OSError as exc:  # the store is replaced atomically, so a failed save changed nothing
+        write_repos_store({**repos, slug: entry})
+    except OSError as exc:  # the store is replaced atomically, so a failed write changed nothing
         raise RegistryUnavailableError("the repository registry is unwritable: nothing was written") from exc
+    failure = "the saved repository registry is unreadable"
     try:
+        list_repos()
+        failure = "trail.db is unwritable"
         return record()
     except Exception as exc:
         _restore(repos, what)
         raise RegistryUnavailableError(
-            f"trail.db is unwritable: the {what} change was not recorded and was rolled back") from exc
+            f"{failure}: the {what} change was not recorded and was rolled back") from exc
     except BaseException:  # an interrupt rolls back too, and still propagates when the rollback fails
         with contextlib.suppress(RegistryUnavailableError):
             _restore(repos, what)

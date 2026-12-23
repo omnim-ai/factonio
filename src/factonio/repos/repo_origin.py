@@ -145,8 +145,13 @@ def remote_repo_path(checkout: Path, remote: str, *, forge: str, host: Optional[
 
 
 def is_mirror_remote(checkout: Path, remote: str) -> bool:
-    values = _git_lines(checkout, "config", "--get-all", f"remote.{remote}.mirror")
-    return values is not None and values != ["false"]
+    """Whether pushing to ``remote`` may mirror every ref: ``False`` only when git reports the setting unset, or reads
+    every configured value as a false boolean (``no``, ``off``, ``0``, ...)."""
+    key = f"remote.{remote}.mirror"
+    if _config_absent(checkout, key):
+        return False
+    values = _git_lines(checkout, "config", "--type=bool", "--get-all", key)
+    return values is None or set(values) != {"false"}
 
 
 def git_origin_url(path: Path) -> Optional[str]:

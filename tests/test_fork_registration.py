@@ -15,6 +15,8 @@ from unittest import mock
 from tests import test_cli_and_tools as cli_tests
 from tests._env import WORKER_ORIGINS, isolated_hermes_home, worker_origin
 
+from factonio.foundation.git_cli import clean_git_env
+
 FIELDS = ("integration_remote", "integration_repo", "integration_publish_policy", "integration_merge_policy")
 PAIR = {"integration_remote": "fork", "integration_repo": "me/app"}
 URL = "/api/plugins/factonio/repos/acme-app"
@@ -22,7 +24,7 @@ SECRET = "ghp_topsecret"
 
 
 def _git(checkout: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=checkout, check=True, capture_output=True)
+    subprocess.run(["git", *args], cwd=checkout, check=True, capture_output=True, env=clean_git_env())
 
 
 class _Fork:
@@ -199,6 +201,14 @@ class TestForkRegistrationFlow(unittest.TestCase):
                 self.assertFalse((upstream / "refs" / "heads" / "x").exists())
                 self.assertTrue((fork / "refs" / "heads" / "x").exists())
 
+    def test_a_mirror_setting_git_reads_as_false_is_accepted(self) -> None:
+        with _fork() as fx:
+            for value in ("no", "off", "0", "FALSE"):
+                with self.subTest(value):
+                    fx.git("config", "remote.fork.mirror", value)
+                    fx.update(**PAIR)
+                    self.assertEqual(fx.resolve().path, "me/app")
+
     def test_a_new_repository_is_cloned_and_registered_with_its_fork(self) -> None:
         from factonio.repos import add_repo
 
@@ -274,6 +284,10 @@ class TestForkRegistrationGuard(unittest.TestCase):
             "rewritten to upstream": (("config", "url.https://github.com/acme/.insteadOf", "git@github.com:me/"),),
             "push rewritten": (("config", "url.https://github.com/acme/.pushInsteadOf", "git@github.com:me/"),),
             "mirror": (("config", "remote.fork.mirror", "true"),),
+            "mirror yes": (("config", "remote.fork.mirror", "yes"),),
+            "mirror not a boolean": (("config", "remote.fork.mirror", "notabool"),),
+            "mirror false and true": (("config", "remote.fork.mirror", "false"),
+                                      ("config", "--add", "remote.fork.mirror", "true")),
             "remote helper": (("config", "remote.fork.vcs", "elsewhere"),),
             "remote group to upstream": (("config", "remotes.fork", "origin"),),
             "remote group with no value": (("config", "remotes.fork", ""),),
@@ -308,17 +322,18 @@ class TestForkRegistrationGuard(unittest.TestCase):
                 self.assertEqual(res.status_code, 422, res.text)
                 self.assertEqual((fx.store.read_bytes(), fx.rows()), (before, []))
 
-    def test_an_unreadable_group_setting_is_not_taken_as_unset(self) -> None:
+    def test_an_unreadable_group_or_mirror_setting_is_not_taken_as_unset(self) -> None:
         from factonio.repos import repo_origin
 
         real = repo_origin.run_git_ro
+        for key in ("remotes.fork", "remote.fork.mirror"):
+            def failing(args: list[str], key: str = key, **kwargs: Any) -> Any:
+                proc = real(args, **kwargs)
+                return subprocess.CompletedProcess(args, 128, b"", b"") if args[-1] == key else proc
 
-        def failing(args: list[str], **kwargs: Any) -> Any:
-            proc = real(args, **kwargs)
-            return subprocess.CompletedProcess(args, 128, b"", b"") if args[-1] == "remotes.fork" else proc
-
-        with _fork() as fx, mock.patch.object(repo_origin, "run_git_ro", side_effect=failing):
-            self._unchanged(fx, fx.update, **PAIR)
+            with self.subTest(key), _fork() as fx, \
+                    mock.patch.object(repo_origin, "run_git_ro", side_effect=failing):
+                self._unchanged(fx, fx.update, **PAIR)
 
     def test_an_invalid_pair_is_refused_before_the_repository_is_cloned(self) -> None:
         from factonio.repos import add_repo
@@ -448,6 +463,25 @@ class TestForkRegistrationGuard(unittest.TestCase):
                         self.assertRaises(raised):
                     fx.update(**PAIR)
                 self.assertEqual(fx.store.read_bytes(), before)
+
+    def test_a_saved_registry_that_cannot_be_read_back_is_rolled_back(self) -> None:
+        from factonio.config import config
+        from factonio.repos import RegistryUnavailableError
+
+        with _fork() as fx:
+            before, real, broken = fx.store.read_bytes(), config._read_repos_store, []
+
+            def read() -> Any:
+                if broken or fx.store.read_bytes() != before:  # reads keep failing once the new registry is in place
+                    broken.append(True)
+                    raise ValueError("unreadable")
+                return real()
+
+            with mock.patch.object(config, "_read_repos_store", side_effect=read), \
+                    self.assertRaisesRegex(RegistryUnavailableError, "unreadable.*rolled back"):
+                fx.update(**PAIR)
+            self.assertTrue(broken)
+            self.assertEqual((fx.store.read_bytes(), fx.rows()), (before, []))
 
     def test_damaged_stored_settings_never_read_as_auto_or_leak(self) -> None:
         from factonio.repos import integration_view
