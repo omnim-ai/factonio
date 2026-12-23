@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -13,7 +14,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._harness_fixtures import _commit_all, _git, _write
-from tests._mechanical_verify import _feature_repo, _register_repo, skipped_mechanical_verify
+from tests._mechanical_verify import _feature_repo, _register_repo, start_legacy_gate_stub, stop_legacy_gate_stub
 from tests.test_verify_panel import (
     SPECIALISTS, TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _task_count, _tools,
 )
@@ -91,16 +92,34 @@ def _key() -> Optional[str]:
     return _rows()[0]["evidence"].get("review_key")
 
 
+RUN_GH = "factonio.adapters.forges.github.run_gh"
+
+
+def _gate(head: str, base: str = "main") -> Any:
+    return lambda *a, **k: {"ok": True, "head_sha": head, "base_branch": base}
+
+
+def _answer(payload: Any, returncode: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess([], returncode, json.dumps(payload), "" if returncode == 0 else "offline")
+
+
+def _pull(head: str, base: str, tip: Any) -> dict[str, Any]:
+    """GitHub's answer for a pull request at ``head`` whose base branch ``base`` is at ``tip`` right now."""
+    pull = {"headRefOid": head, "baseRefName": base, "baseRef": {"target": {"oid": tip}}}
+    return {"data": {"repository": {"pullRequest": pull}}}
+
+
 class TestVerifyIdentityTarget(unittest.TestCase):
     """The recorded key through the real Mechanical Verification over a real checkout."""
 
-    def _spawn(self, pr: Optional[int] = None, *, base: str = "main", **kw: Any) -> Optional[str]:
+    def _spawn(self, pr: Optional[int] = None, *, base: str = "main", tip: str = "b" * 40, **kw: Any) -> Optional[str]:
+        """The new round's key; a Change's forge answers with ``tip`` as the live commit of ``base``."""
         from factonio.orchestrator import spawn_verification_pair
 
         if pr is not None:
-            head = kw["head_sha"]
-            kw["pr_gate_fn"] = lambda *a, **k: {"ok": True, "head_sha": head, "base_branch": base}
-        res = spawn_verification_pair("acme/svc", WS, pr, gate_verify_on_ci="never", **kw)
+            kw.setdefault("pr_gate_fn", _gate(kw["head_sha"], base))
+        with mock.patch(RUN_GH, side_effect=lambda *a, **k: _answer(_pull(kw["head_sha"], base, tip))):
+            res = spawn_verification_pair("acme/svc", WS, pr, gate_verify_on_ci="never", **kw)
         self.assertTrue(res["ok"], res)
         self.assertNotIn("review_key", res)
         return _key()
@@ -216,24 +235,120 @@ class TestVerifyIdentityTarget(unittest.TestCase):
             build = spawn_build_card("acme/svc", WS, "U", "body")["task_id"]
             first = self._spawn(7, head_sha=head)
             self.assertEqual(self._spawn(7, head_sha=head), first)
+            _git(repo, "update-ref", "refs/remotes/origin/main", head)
+            self.assertEqual(self._spawn(7, head_sha=head), first, "only the cached ref moved, not the forge's base")
+            _git(repo, "update-ref", "refs/remotes/origin/main", base)
             keys = [first, self._spawn(8, head_sha=head), self._spawn(branch="feat", head_sha=head),
                     self._spawn(7, base="stack-base", head_sha=head), self._spawn(7, head_sha=head, unit="u1"),
                     self._spawn(7, head_sha=head, unit="u2"), self._spawn(7, head_sha=head, impl_card_id=build)]
-            _git(repo, "update-ref", "refs/remotes/origin/main", head)  # the same base name at another commit
-            keys.append(self._spawn(7, head_sha=head))
+            keys.append(self._spawn(7, head_sha=head, tip=head))  # the same base name at another commit
             self.assertNotIn(None, keys)
             self.assertEqual(len(set(keys)), len(keys))
             cards = [row["evidence"]["verify_code_task_id"] for row in _rows()]
             self.assertEqual(len(set(cards)), len(cards))
+
+    def test_verify_identity_target_of_a_change_never_reuses_a_stale_base_when_its_fetch_fails(self):
+        for shape in ({"rigor": "standard"}, {"rigor": "high", "panel_models": TWO_VENDORS}):
+            with self.subTest(shape["rigor"]), isolated_hermes_home(stores=True) as home:
+                self._base_moves_while_the_fetch_fails(home, shape)
+
+    def _base_moves_while_the_fetch_fails(self, home: Path, shape: dict[str, Any]) -> None:
+        from factonio.orchestrator import spawn_verification_pair
+        from factonio.repos import get_repo
+        from factonio.repos.pr_gate import _fetch_gate_refs
+
+        repo, base, head = _feature_repo(home, harness=False)
+        _register_repo(repo, specs=(WS,))
+        _set_repo_field("acme-svc", specialist_reviewers=SPECIALISTS)
+        origin, offline = home / "origin.git", home / "offline.git"
+        _git(repo, "clone", "-q", "--bare", str(repo), str(origin))
+        _git(repo, "remote", "add", "origin", str(origin))
+
+        def gate(*_a: Any, **_k: Any) -> dict[str, Any]:  # the live gate's own best-effort fetch
+            _fetch_gate_refs(repo, head_sha=head, head_branch="feat", base_branch="main",
+                             entry=get_repo("acme/svc"), change_id=7, remote="origin")
+            return {"ok": True, "head_sha": head, "base_branch": "main"}
+
+        def spawn(forge: Path) -> Optional[str]:
+            """The new round's key, with the forge serving the bare repository at ``forge``."""
+            def run_gh(*_a: Any, **_k: Any) -> subprocess.CompletedProcess[str]:
+                if not forge.is_dir():
+                    return _answer({}, 1)
+                return _answer(_pull(head, "main", _git(forge, "rev-parse", "refs/heads/main")))
+
+            with mock.patch(RUN_GH, side_effect=run_gh):
+                res = spawn_verification_pair("acme/svc", WS, 7, head_sha=head, gate_verify_on_ci="never",
+                                              pr_gate_fn=gate, **shape)
+            self.assertEqual((res["ok"], len(res["specialist_cards"])), (True, len(SPECIALISTS)), res)
+            return _key()
+
+        first = spawn(origin)
+        self.assertIsNotNone(first)
+        self.assertEqual(spawn(origin), first)
+        _git(origin, "update-ref", "refs/heads/main", head)
+        origin.rename(offline)
+        before = (len(_rows()), _task_count())
+        with self.assertRaisesRegex(ValueError, "live base commit of change 7 could not be read"):
+            spawn(origin)
+        self.assertEqual((len(_rows()), _task_count()), before)
+        moved = spawn(offline)  # the forge answers, Git still cannot fetch
+        self.assertEqual(_git(repo, "rev-parse", "origin/main"), base)
+        self.assertNotIn(moved, (None, first))
+        offline.rename(origin)
+        self.assertEqual(spawn(origin), moved, "recovering the fetch is not another base change")
+        self.assertEqual(_git(repo, "rev-parse", "origin/main"), head)
+
+    def test_verify_identity_target_refuses_a_change_whose_live_base_is_unusable_or_changed(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, base, head = _feature_repo(home, harness=False)
+            _register_repo(repo, specs=(WS,))
+            unread, changed = "live base commit of change 7 could not be read", "change 7 is now at"
+            no_ref = _pull(head, "main", base)
+            no_ref["data"]["repository"]["pullRequest"]["baseRef"] = None
+            for name, answer, reason in (
+                    ("transport", _answer({}, 1), unread), ("not an object", _answer([]), unread),
+                    ("errors", _answer({**_pull(head, "main", base), "errors": [{"message": "x"}]}), unread),
+                    ("no change", _answer({"data": {"repository": {"pullRequest": None}}}), unread),
+                    ("deleted base", _answer(no_ref), unread), ("short", _answer(_pull(head, "main", base[:12])), unread),
+                    ("head moved", _answer(_pull(base, "main", base)), changed),
+                    ("retargeted", _answer(_pull(head, "stack-base", base)), changed)):
+                with self.subTest(name), mock.patch(RUN_GH, return_value=answer), \
+                        self.assertRaisesRegex(ValueError, reason):
+                    spawn_verification_pair("acme/svc", WS, 7, head_sha=head, gate_verify_on_ci="never",
+                                            pr_gate_fn=_gate(head))
+            self.assertEqual((_rows(), _task_count()), ([], 0))
+
+    def test_verify_identity_target_of_a_merge_request_binds_its_target_tip_and_stored_diff_base(self):
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, base, head = _feature_repo(home, harness=False)
+            _register_repo(repo, specs=(WS,))
+            _set_repo_field("acme-svc", forge="gitlab")
+
+            def key(tip: str, diff_base: str) -> Optional[str]:
+                mr = {"iid": 7, "sha": head, "target_branch": "main",
+                      "diff_refs": {"head_sha": head, "base_sha": diff_base}}
+                with mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=lambda args, **k: _answer(
+                        mr if args[-1].endswith("/merge_requests/7") else {"commit": {"id": tip}})):
+                    res = spawn_verification_pair("acme/svc", WS, 7, head_sha=head, gate_verify_on_ci="never",
+                                                  pr_gate_fn=_gate(head))
+                self.assertTrue(res["ok"], res)
+                return _key()
+
+            keys = [key(base, base), key(head, base), key(head, head)]
+            self.assertNotIn(None, keys)
+            self.assertEqual((len(set(keys)), key(base, base)), (3, keys[0]))
 
 
 class TestVerifyIdentityPolicy(unittest.TestCase):
     """The recorded key over resolved review policy, with Mechanical Verification stubbed."""
 
     def setUp(self) -> None:
-        patcher = mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        start_legacy_gate_stub()
+        self.addCleanup(stop_legacy_gate_stub)
 
     def _spawn(self, **kw: Any) -> dict[str, Any]:
         from factonio.orchestrator import spawn_verification_pair

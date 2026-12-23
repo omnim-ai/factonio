@@ -63,6 +63,14 @@ def list_field(data: Mapping[str, Any], key: str) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def forge_sha(value: Any, what: str) -> str:
+    """One full commit id a forge returned as ``what``; anything else raises `ForgeError`."""
+    try:
+        return validate_full_sha(value, what)
+    except ValueError as exc:
+        raise ForgeError(str(exc)) from None
+
+
 def validated_land(req: LandReq, forge: str, *, methods: tuple[str, ...] = MERGE_METHODS) -> tuple[ChangeId, str]:
     """``(change_id, expected_head_sha)`` of a land request whose ``method`` is one of ``methods``; an invalid field
     raises ``ValueError``."""

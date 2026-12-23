@@ -9,7 +9,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests._mechanical_verify import _feature_repo, _register_repo
+from tests._mechanical_verify import _feature_repo, _register_repo, change_base_stub
 from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
 
 
@@ -208,7 +208,7 @@ class TestVerifyLinkPreflight(unittest.TestCase):
         from factonio.config.config import acceptance_file_path, spec_file_path
         from factonio.orchestrator import spawn_verification_pair
 
-        with isolated_hermes_home(stores=True) as home:
+        with isolated_hermes_home(stores=True) as home, change_base_stub():
             repo, _, head = _feature_repo(home, harness=False)
             _register_repo(repo)
             ws = "acme-svc-legacy"

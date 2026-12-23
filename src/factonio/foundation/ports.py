@@ -202,6 +202,19 @@ class ChangeMerge:
 
 
 @dataclass(frozen=True)
+class ChangeBase:
+    """What one numbered Change's forge diff compares right now: ``base_sha`` is the live tip of ``base_branch`` and
+    ``head_sha`` the Change's head. ``diff_base_sha`` is the stored base commit of a forge that keeps a diff until the
+    next push (GitLab), ``None`` when the forge derives the diff from the two commits (GitHub).
+    A forge that does not name each commit in full is a `ForgeError`, never a partial record."""
+
+    base_branch: str
+    base_sha: str
+    head_sha: str
+    diff_base_sha: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class CloseChangeReq:
     repo: RepoIdentity
     change_id: ChangeId
@@ -292,6 +305,8 @@ class ForgeAdapter(Protocol):
         """One targeted read of how ``change_id`` merged (`ChangeMerge`); `ForgeError` when it cannot be read."""
         ...
 
+    def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase: ...
+
     def create_change(self, req: CreateChangeReq) -> ChangeSummary: ...
 
     def land_change(self, req: LandReq) -> LandResult: ...
@@ -318,7 +333,6 @@ class ForgeAdapter(Protocol):
     ) -> ForgeCardSnippets: ...
 
     def doctor_checks(self) -> tuple[DoctorCheck, ...]: ...
-
 
 
 @dataclass(frozen=True)

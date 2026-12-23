@@ -172,9 +172,10 @@ REVIEW_KEY_VERSION = 1
 
 @dataclass(frozen=True)
 class ReviewTarget:
-    """What a Verify round reviews: a numbered ``change`` or a local ``branch``, never both. ``base_commit`` is
-    the base Mechanical Verification checked, ``None`` when its ref could not be resolved, which never equals a known
-    commit. ``review_base`` is the commit a local branch's reviewers diff against (``None`` for a change)."""
+    """What a Verify round reviews: a numbered ``change`` or a local ``branch``, never both. ``base_commit`` is the
+    live tip of a change's base branch on its forge, or the base Mechanical Verification checked for a local branch
+    (``None``: unresolved, which never equals a known commit). ``review_base`` is the commit a local branch's reviewers
+    diff against, or the base of a change's diff where its forge stores one (else ``None``)."""
 
     repository: RepoIdentity
     workstream: str
