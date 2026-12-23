@@ -64,7 +64,7 @@ State the proposed direction, its boundaries and each material trade-off; record
 ### 1d. Core vs. Shell and Verification Rung
 
 - **Core vs. Shell (Humble Object):** when a Unit adds or moves domain logic, name the **single** backend pure decision core and the thin I/O shell that only gathers inputs, calls the core and renders; frontend helper dirs hold presentation formatting only, never a second domain core. **Deep-module guardrail:** reject ceremonial single-implementation interfaces, pass-through wrappers and micro-function splitting.
-- **Verification Rung:** assign each material invariant to the highest rung that can enforce it: `DB/Schema constraint -> Types -> Architecture -> Code Health -> Use-Case Property Test -> Formal Spec`, naming the hook or test.
+- **Verification Rung:** assign each material invariant to the highest rung that can enforce it: `DB/Schema constraint -> Types -> Architecture -> Code Health -> Use-Case Property Test -> Formal Spec`, naming the hook or test. When that is a test, name the wrong behavior it catches; ask for a full setup per case only where a cheaper check cannot show it.
 - **Executable checks over agent prose:** never plan new agent-facing prose (`AGENTS.md`, rules, skills, architecture markdown) restating code, types, or file layouts or covering a mechanically enforceable invariant; assign enforceable rules to executable rungs (types, lints, AST/architecture checks, tests, or `.factonio/` hooks) and delete superseded prose.
 
 **Done when** each material invariant in `spec.md` names the hook or test that enforces it.
