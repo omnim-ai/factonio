@@ -699,6 +699,32 @@ class TestTimings(unittest.TestCase):
             self.assertEqual(rt.main(argv), 0)
             self.assertFalse(out.exists())
 
+    def test_unwritable_recording_never_changes_the_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stderr", new_callable=io.StringIO):
+            root, locked, out = Path(tmp), Path(tmp) / "locked", Path(tmp) / "timing-1.json"
+            _write_module(root, "test_m", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")
+            locked.mkdir()
+            (locked / "script.py").touch()  # writable, but its .json sibling cannot be created
+            locked.chmod(0o500)
+            for recorder, ran in ((root / "ok.py", ["test_m.T.test_a"]), (locked / "new.py", None), (locked / "script.py", None)):
+                res = rt.run_module(sys.executable, root, "test_m", rt._build_env(root), recorder=recorder)
+                self.assertEqual((res.returncode, res.tests_ran), (0, 1), res.output)
+                rt._write_timings(out, ["test_m"], [res], [])
+                self.assertEqual(json.loads(out.read_text())["ran"] if out.exists() else None, ran, recorder)
+
+    def test_a_helper_runner_during_discovery_does_not_take_over_the_recording(self):
+        body = ("import io, unittest\nclass Main(unittest.TestCase):\n    def test_outer(self): pass\n"
+                "class Helper(unittest.TestCase):\n    def helper(self): self.skipTest('x')\n"
+                "def load_tests(loader, tests, pattern):\n    unittest.TextTestRunner(io.StringIO()).run(Helper('helper'))\n"
+                "    return loader.loadTestsFromTestCase(Main)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_module(root, "test_m", body)
+            res = rt.run_module(sys.executable, root, "test_m", rt._build_env(root), recorder=root / "r.py")
+        self.assertEqual((res.returncode, res.tests_ran), (0, 1), res.output)
+        self.assertEqual(json.loads(res.cases), {"ran": ["test_m.Main.test_outer"], "skipped": []})
+        self.assertNotIn("lost check", self._report(json.loads(res.cases), [{"ran": ["test_m.Main.test_outer"]}] * 5))
+
     def _report(self, pr: dict, mains: list[dict], damage=None) -> str:
         with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
                 mock.patch("sys.stderr", new_callable=io.StringIO):

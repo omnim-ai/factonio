@@ -27,6 +27,7 @@ explicit dotted modules, classes and methods always run as requested.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -151,18 +152,13 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
     json.dump(result, fh)
 """
 
-# ``--timings`` worker: `python -m unittest <target>` whose outermost result also writes the case IDs it ran and
-# skipped to this script's ``.json`` sibling. It lives outside the checkout, so coverage never measures it. A case
-# with only some subtests skipped is in both lists.
+# ``--timings`` worker: `python -m unittest <target>` whose own runner (never one the tests start) also
+# writes the case IDs it ran and skipped to this script's ``.json`` sibling, best effort. It lives outside the
+# checkout, so coverage never measures it. A case with only some subtests skipped is in both lists.
 _RECORD_SCRIPT = """
-import json, os, runpy, sys, unittest
-sys.path[0] = os.getcwd()
-runner, base = unittest.TextTestRunner, unittest.TextTestResult
+import contextlib, json, os, sys, unittest
 started, whole, skipped = set(), set(), set()
-class Recorder(base):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        runner.resultclass = base
+class Recorder(unittest.TextTestResult):
     def startTest(self, test):
         started.add(test.id())
         super().startTest(test)
@@ -174,10 +170,14 @@ class Recorder(base):
             whole.update([case.id()] if case is test else [])
     def stopTestRun(self):
         super().stopTestRun()
-        with open(__file__[:-2] + "json", "w", encoding="utf-8") as fh:
+        with contextlib.suppress(OSError), open(__file__[:-2] + "json", "w", encoding="utf-8") as fh:
             json.dump({"ran": sorted(started - whole), "skipped": sorted(skipped)}, fh)
-runner.resultclass = Recorder
-runpy.run_module("unittest", run_name="__main__", alter_sys=True)
+class Runner(unittest.TextTestRunner):
+    resultclass = Recorder
+if __name__ == "__main__":  # a multiprocessing spawn child re-imports this script
+    sys.path[0] = os.getcwd()
+    sys.argv[0] = "python -m unittest"
+    unittest.main(module=None, testRunner=Runner)
 """
 
 
@@ -188,7 +188,7 @@ class ModuleResult:
     tests_ran: int
     duration_s: float
     output: str
-    cases: str = ""  # with --timings, the JSON _RECORD_SCRIPT wrote; empty when the worker died first
+    cases: str = ""  # with --timings, the JSON _RECORD_SCRIPT wrote; empty when there is none
 
 
 def default_workers() -> int:
@@ -460,9 +460,11 @@ def run_module(
     recorder: Optional[Path] = None,
 ) -> ModuleResult:
     """Execute one unittest module in an isolated subprocess."""
-    record = recorder and recorder.with_suffix(".json")
     if recorder is not None:
-        recorder.write_text(_RECORD_SCRIPT, encoding="utf-8")
+        try:
+            recorder.write_text(_RECORD_SCRIPT, encoding="utf-8")
+        except OSError:
+            recorder = None  # recording is advisory: run the plain worker instead
     started = time.monotonic()
     proc = subprocess.run(
         _worker_cmd(python_exe, module, coverage_dir, recorder),
@@ -477,13 +479,16 @@ def run_module(
     )
     elapsed = round(time.monotonic() - started, 3)
     output = proc.stdout or ""
+    cases = ""
+    with contextlib.suppress(OSError, ValueError):
+        cases = recorder.with_suffix(".json").read_text(encoding="utf-8") if recorder is not None else ""
     return ModuleResult(
         module=module,
         returncode=effective_returncode(proc.returncode, output),
         tests_ran=parse_ran_count(output),
         duration_s=elapsed,
         output=output,
-        cases=record.read_text(encoding="utf-8") if record is not None and record.is_file() else "",
+        cases=cases,
     )
 
 
