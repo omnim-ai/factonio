@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -272,7 +274,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual((res["head_sha"], res["expected_head_sha"]), (fx.sha, fx.sha))
             self.assertEqual((res["branch"], res["base_branch"]), ("feat/x", "main"))
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
-            self.assertIn(["push", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
+            self.assertIn(["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"], git_calls)
 
             create = next(c for c in gh.calls if c[:2] == ["pr", "create"])
             self.assertEqual(
@@ -306,6 +308,7 @@ class TestPublishPr(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home, verified_base="release")
             _git(fx.local, "branch", "release", fx.base_sha)
+            _git(fx.local, "push", "-q", "origin", "release")
             body = fx.local / "docs" / "briefing.md"
             body.parent.mkdir()
             body.write_text("Ünïcode body `$(rm -rf /)`\n", encoding="utf-8")
@@ -545,7 +548,7 @@ class TestPublishPr(unittest.TestCase):
                     mock.patch("factonio.repos._require_clean_str", lambda *a, **k: None):
                 res, _ = self._publish(fx, gh, body="bad \ud800 body")
             self.assertEqual((res["ok"], res["pushed"], res["created"], res["refused"]), (False, True, False, False))
-            self.assertIn("gh pr create failed", res["error"])
+            self.assertIn("its request could not be prepared", res["error"])
             self.assertEqual(gh.calls, [])
             self.assertTrue(made)
             self.assertFalse(any(Path(p).exists() for p in made))
@@ -567,10 +570,10 @@ class TestPublishPr(unittest.TestCase):
     def test_push_failure_is_error_without_gh(self):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home)
-            _git(fx.local, "remote", "set-url", "origin", str(home / "missing-origin.git"))
+            _origin_hook(fx, "pre-receive", "exit 1")  # the base lookup succeeds, then the push is rejected
             gh = PublishGh(head=fx.sha)
             res, git_calls = self._publish(fx, gh)
-            self.assertIn(["push", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
+            self.assertIn(["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"], git_calls)
             self.assertFalse(res["ok"])
             self.assertFalse(res["refused"])
             self.assertEqual((res["pushed"], res["created"], res["published"]), (False, False, False))
@@ -584,7 +587,8 @@ class TestPublishPr(unittest.TestCase):
             gh = PublishGh(head=fx.sha, create_rc=1)
             res, _ = self._publish(fx, gh)
             self.assertEqual((res["ok"], res["pushed"], res["created"], res["published"]), (False, True, False, False))
-            self.assertIn("gh pr create failed", res["error"])
+            self.assertEqual(res["error"], "Kept origin/feat/x. GitHub could not open the pull request because there are no "
+                                           "commits between main and feat/x.")
             self.assertFalse(Path(gh.body_path).exists())
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
             self.assertFalse(any(c[:2] == ["pr", "view"] for c in gh.calls))
@@ -1879,6 +1883,110 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
                         self.assertEqual(kick.call_args.args[0], [{
                             "forge": "github", "repo": fx.REPO, "repo_slug": "acme-api", "change_id": fx.CHANGE_ID,
                             "head_sha": fx.SHA, "merged": False}])
+
+
+def _origin_hook(fx: PublishFixture, name: str, line: str) -> None:
+    hook = fx.origin / "hooks" / name
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\n{line}\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+
+class TestPublishKeepsThePushedBranch(unittest.TestCase):
+    """A push whose Change was not opened: actual remote ref, Git calls, result and the one Trail row, per cause."""
+
+    def _attempt(self, *, seed=None, gh=None, stderr="", patch=None):
+        """The result of one publish whose creation fails; ``seed`` is a `PublishFixture` SHA the remote branch already
+        holds, ``gh(args)`` handles the request, ``patch`` is an active mock around the call."""
+        from factonio import repos
+
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            fx = PublishFixture(home)
+            if seed:
+                _git(fx.local, "push", "-q", "origin", f"{getattr(fx, seed)}:refs/heads/feat/x")
+            create = mock.Mock(side_effect=gh or (lambda args, **_k: subprocess.CompletedProcess(args, 1, "", stderr)))
+            with mock.patch.object(repos, "_run_gh", create), patch or contextlib.nullcontext(), \
+                    mock.patch.object(repos, "_run_git", wraps=repos._run_git) as git:
+                res = repos.publish_pr("acme/sample", "feat/x", expected_head_sha=fx.sha, title="T", workstream="t-pub")
+            pushes = [c.args[0] for c in git.call_args_list if c.args[0][0] == "push"]
+            self.assertEqual(pushes, [["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"]])
+            self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
+            (row,) = _publish_rows()
+            self.assertEqual([res[k] for k in ("ok", "refused", "check", "pushed", "created", "published")],
+                             [False, False, "create_failed", True, False, False])
+            self.assertEqual((row["result"], row["why"]), ("error", res["error"]))
+            for found in (res, row["evidence"]):
+                self.assertEqual([found[k] for k in ("remote", "branch", "head_sha")], ["origin", "feat/x", fx.sha])
+            self.assertEqual(row["evidence"]["gate"],
+                             {"check": "create_failed", "pushed": True, "created": False, "published": False})
+            self.assertNotIn("rollback", {**res, **row["evidence"]})
+            self.assertNotRegex(json.dumps([res, row["evidence"], row["why"]]), "ghp_|/home/me|GraphQL|" + re.escape(str(home)))
+            return res["error"], create.call_count
+
+    def test_a_new_or_existing_branch_stays_and_the_cause_is_named_without_noise(self):
+        noise = "HTTP 403: Resource not accessible token=ghp_s3cret /home/me/.config (https://api.github.com/graphql)"
+        for seed in (None, "base_sha", "sha"):
+            with self.subTest(seed=seed):
+                self.assertEqual(self._attempt(seed=seed, stderr=noise)[0],
+                                 "Kept origin/feat/x. GitHub denied permission to open a pull request on acme/sample.")
+
+    def test_a_call_that_never_returned_a_result_keeps_the_branch(self):
+        from factonio import repos
+
+        def raising(exc):
+            def gh(_args, **_kw):
+                raise exc
+            return gh
+
+        not_opened = "Kept origin/feat/x. The pull request was not opened because "
+        for says, asked, kw in (
+            ("Kept origin/feat/x. GitHub timed out before confirming whether the pull request was opened. "
+             "Check GitHub before trying again.", 1, {"gh": raising(subprocess.TimeoutExpired(["gh", "/home/me"], 60))}),
+            (not_opened + "gh is not installed.", 1, {"gh": raising(FileNotFoundError(2, "No such file", "/home/me/gh"))}),
+            (not_opened + "gh could not be started.", 1, {"gh": raising(PermissionError(13, "denied", "/home/me/gh"))}),
+            ("Kept origin/feat/x. gh returned a response that could not be read. It is not confirmed whether the pull "
+             "request was opened: check GitHub before trying again.", 1,
+             {"gh": raising(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"))}),
+            (not_opened + "its request could not be prepared.", 0,
+             {"patch": mock.patch.object(repos.tempfile, "mkstemp", side_effect=FileNotFoundError(2, "gone", "/home/me/t"))}),
+        ):
+            with self.subTest(says=says):
+                self.assertEqual(self._attempt(**kw), (says, asked))
+
+
+class TestPublishMissingBase(unittest.TestCase):
+    def test_verified_local_base_absent_on_origin(self):
+        from factonio import repos, trail
+
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            fx = PublishFixture(home, verified_base="redesign")
+            _git(fx.local, "branch", "redesign", fx.base_sha)
+            self.assertEqual(_git(fx.local, "rev-parse", "refs/heads/redesign"), fx.base_sha)
+            self.assertEqual(fx.origin_ref("main"), fx.base_sha)
+            self.assertIsNone(fx.origin_ref("redesign"))
+            self.assertIsNone(fx.origin_ref("feat/x"))
+            gh = PublishGh(head=fx.sha, base="redesign", create_rc=1)
+            with mock.patch.object(repos, "_run_gh", gh), mock.patch.object(
+                repos, "_run_git", wraps=repos._run_git
+            ) as git:
+                result = repos.publish_pr(
+                    "acme/sample", "feat/x", expected_head_sha=fx.sha, title="Add x",
+                    base_branch="redesign", workstream="t-pub",
+                )
+            self.assertIsNone(fx.origin_ref("feat/x"), "published a branch despite a missing remote base")
+            self.assertFalse(any(c.args[0][0] == "push" for c in git.call_args_list))
+            self.assertFalse(any(c[:2] == ["pr", "create"] for c in gh.calls))
+            self.assertEqual(result.get("check"), "base_missing")
+            self.assertTrue(result["refused"])
+            for key in ("ok", "pushed", "created", "published"):
+                self.assertIs(result[key], False)
+            self.assertIn("redesign", result["error"])
+            self.assertIn("acme/sample", result["error"])
+            rows = [r for r in trail.query_decisions(workstream="t-pub") if r["decision"] == "publish_change"]
+            self.assertEqual([r["result"] for r in rows], ["refused"])
+            self.assertEqual(rows[0]["evidence"]["gate"], {
+                "check": "base_missing", "pushed": False, "created": False, "published": False,
+            })
 
 
 if __name__ == "__main__":

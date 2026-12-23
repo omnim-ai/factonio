@@ -1396,5 +1396,21 @@ class TestJourneyReportHardening(unittest.TestCase):
 from tests.test_journey_loosening import TestJourneyLooseningRules  # noqa: E402,F401  (collected by unittest)
 
 
+class TestForgeRepoIdentity(unittest.TestCase):
+    def test_a_forge_repo_identity_is_comparable_across_paths_and_urls(self):
+        from factonio.foundation.registries import forge_repo_identity
+
+        for forge, host in (("github", "github.com"), ("gitlab", "gitlab.com")):
+            same = forge_repo_identity("acme/svc", forge)
+            self.assertEqual((same.forge, same.host, same.path), (forge, None, "acme/svc"))
+            self.assertEqual(forge_repo_identity(f"https://{host}/Acme/Svc", forge), same)
+            self.assertEqual(forge_repo_identity("https://git.example/acme/svc", forge).host, "git.example")
+            with self.assertRaises(ValueError):
+                forge_repo_identity("https://git.example/acme/svc", forge, host)
+        self.assertEqual(forge_repo_identity("a/b/c", "gitlab").path, "a/b/c")
+        with self.assertRaises(ValueError):
+            forge_repo_identity("a/b/c", "github")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
+from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import (
     TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows,
 )
@@ -917,6 +918,39 @@ class TestCheckpoint(_Refusals):
                 _board("UPDATE tasks SET status = 'archived' WHERE id = ?", first["task_id"])
             with mock.patch.object(build_module, "admit_replay", side_effect=archived_meanwhile):
                 self.assertIn("archived meanwhile", fx.build(unit="ledger-copy", idempotency_key="k1")["error"])
+            self.assertEqual(_task_count(), cards)
+
+    def test_a_selected_finding_retry_waits_for_the_approval_and_its_replay_names_the_same_selection(self) -> None:
+        with _owner() as fx, change_base_stub(), mock.patch("factonio.orchestrator.run_mechanical_verify",
+                                                            side_effect=skipped_mechanical_verify):
+            define, head = fx.defined(), "a" * 40
+            build = fx.build(unit="ledger-copy")["task_id"]
+            _complete(build, None, repo="acme/svc", pr_number=7, head_sha=head)
+            lanes = json.loads(_tools()["factonio_spawn_verify"]["handler"]({
+                "repo": "acme/svc", "workstream": WS, "unit": "ledger-copy", "change_id": 7, "head_sha": head,
+                "impl_card_id": build}))
+            defect = {"rule": "r", "kind": "code", "severity": "non-blocking", "location": "a.py:1", "issue": "no bound",
+                      "repro": "x", "attribution": "here", "fix": "y"}
+            _complete(lanes["verify_code_task_id"], "pass", head_sha=head, findings=[defect, defect])
+            _complete(lanes["verify_behavior_task_id"], "pass", head_sha=head, findings=[])
+            first, second = (f"{lanes['verify_code_task_id']}#{n}" for n in (1, 2))
+            asked = {"unit": "ledger-copy", "retry_finding_ids": [first], "idempotency_key": "retry"}
+            fx.policy("ask")
+            with mock.patch("factonio.orchestrator.build.guard_retry_limit", side_effect=AssertionError("spent")):
+                self._no_build(fx, "waits for the owner's approval", **asked)
+            approved = fx.choose("approve")
+            built = fx.build(**asked)
+            self.assertTrue(built["ok"], built)
+            body, evidence = _get_task(built["task_id"]).body, _trail_rows("spawn_build")[0]["evidence"]
+            self.assertIn(f"owner decision `{approved['decision_id']}`\n", body)
+            self.assertIn(f"- Selected findings: `{first}`\n", body)
+            self.assertEqual((evidence["plan_decision_id"], evidence["retry_finding_ids"]),
+                             (approved["decision_id"], [first]))
+            cards = _task_count()
+            self.assertEqual(fx.build(**asked)["task_id"], built["task_id"])
+            self.assertIn("use a new key", fx.build(**{**asked, "retry_finding_ids": [second]})["error"])
+            _board("UPDATE tasks SET idempotency_key = 'define' WHERE id = ?", define)
+            self.assertIn("is no Build of this Workstream", fx.build(**{**asked, "idempotency_key": "define"})["error"])
             self.assertEqual(_task_count(), cards)
 
     def test_direct_starts_are_refused_before_a_workstream_exists(self) -> None:

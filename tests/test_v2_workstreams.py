@@ -23,6 +23,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
+from tests._repo_fixtures import published_bases
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -255,18 +256,17 @@ class TestStatusAndActions(unittest.TestCase):
                  _card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="pass"),
                  _card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
                        verdict="pass")]
-        detail = ws.project_workstream(_facts(cards))
+        detail = ws.project_workstream(_facts(cards, publish_bases=published_bases()))
         publish = _kinds(detail["units"][0])["publish_change"]
         self.assertEqual((detail["status"], detail["units"][0]["state"]), ("needs_you", "human"))
         self.assertEqual(publish["pins"], {"repo": "acme/api", "branch": "feat-x", "expected_head_sha": SHA,
-                                           "title": "t_b1", "workstream": "ws-a", "card_id": "t_b1"})
+                                           "title": "t_b1", "workstream": "ws-a", "card_id": "t_b1", "base_branch": "main"})
         self.assertEqual(detail["units"][0]["change"]["forge"], "local")
 
         blocked = [_card("t_b1", "build", "blocked", T0, block_kind="needs_input", pr=_pr())]
         self.assertEqual(ws.project_workstream(_facts(blocked))["status"], "needs_you")
 
-        design = [_card("t_ds", "design", "done", T0)]
-        detail = ws.project_workstream(_facts(design))
+        detail = ws.project_workstream(_facts([_card("t_ds", "design", "done", T0)]))
         self.assertEqual([a["kind"] for a in detail["actions"]], ["approve_design", "request_design_revision"])
         self.assertEqual((detail["status"], detail["needs_you_count"]), ("needs_you", 1))
 

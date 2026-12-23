@@ -5,7 +5,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions } from '@hermes/plugin-sdk'
 import type { HostNode } from './harness'
-import { Hooks, byAttr, deferred, env, expand, find, findAll, get, makeClient, makeEvent, normText, tick } from './harness'
+import { Hooks, atLocation, byAttr, deferred, env, expand, find, findAll, get, makeClient, makeEvent, mountArea, normText, tick } from './harness'
 import type { ActionV2 } from '../types/api.generated'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
@@ -146,7 +146,7 @@ describe('ActionV2 executor', () => {
 
 const h = (type: unknown, props: Rec): unknown => ({ type, props, key: null })
 
-function mountControl(a: ActionV2, handler?: (path: string, opts?: PluginRestOptions) => unknown) {
+function mountControl(a: ActionV2 | (() => ActionV2), handler?: (path: string, opts?: PluginRestOptions) => unknown) {
   const { ctx, calls } = fakeCtx(handler)
   const hooks = new Hooks()
   afterAll(() => { hooks.unmount() })
@@ -154,7 +154,7 @@ function mountControl(a: ActionV2, handler?: (path: string, opts?: PluginRestOpt
   const render = () => {
     env.hooks = hooks
     env.client = client
-    const tree = expand(h(ActionControl, { ctx, action: a }))
+    const tree = expand(h(ActionControl, { ctx, action: typeof a === 'function' ? a() : a }))
     hooks.gc()
     hooks.flush()
     return tree
@@ -212,6 +212,49 @@ describe('ActionControl', () => {
     const reason = get(tree, byAttr('id', b.props['aria-describedby']))
     expect([b.props['disabled'], normText(reason)]).toEqual([true, 'Waiting for CI on the exact head.'])
     expect(m.calls).toEqual([])
+  })
+
+  test('publish: pins (base included) post once, and the whole failure stays readable once a refresh disables the action', async () => {
+    const reason = "Base branch 'redesign' does not exist on acme/api"
+    const lookup = "Could not check base branch 'redesign' on acme/api. Nothing was pushed."
+    const missing = `${reason}. Nothing was pushed.`
+    const kept = 'Kept origin/feat/x. GitHub could not open the pull request because there are no commits between redesign and feat/x.'
+    const unconfirmed = "Base branch 'redesign' has not yet been confirmed on acme/api."
+    const pins = { repo: 'acme/api', branch: 'feat/x', expected_head_sha: HEAD, base_branch: 'redesign' }
+    const alerts = (tree: unknown) => findAll(tree, byAttr('role', 'alert')).map(a => normText(a.node))
+    for (const [status, message, disabled, shown] of [
+      [409, missing, reason, [missing]], [409, reason, reason, [reason]], [502, lookup, unconfirmed, [lookup]], [502, kept, null, [kept]], [502, kept, unconfirmed, [kept]],
+    ] as const) {
+      const gate = deferred<unknown>()
+      let served = action({ kind: 'publish_change', label: 'Publish change', endpoint: '/publish-change', confirmation: 'hold_or_sha', pins })
+      const m = mountControl(() => served, () => gate.promise)
+      press(button(m.render(), 'type-sha'), 'onClick')
+      type(button(m.render(), 'sha'), 'a1b2c3d')
+      await settle()
+      if (disabled !== null) served = { ...served, enabled: false, disabled_reason: disabled }
+      m.render() // the refresh lands while the post is still pending
+      gate.reject({ status, body: { detail: { ok: false, error: message } } })
+      await settle()
+      const tree = m.render()
+      expect(alerts(tree)).toEqual([...shown])
+      expect(normText(tree).split(message)).toHaveLength(2)
+      expect(bodies(m.calls)).toEqual([{ ...pins, confirmed: true }])
+      if (disabled !== null) {
+        const off = get(tree, n => n.type === 'button')
+        expect([find(tree, byAttr('data-action', 'sha')), off.props['disabled']]).toEqual([null, true])
+        expect(normText(get(tree, byAttr('id', String(off.props['aria-describedby']))))).toBe(message.startsWith(disabled) ? message : disabled)
+        expect(normText(tree).split(disabled)).toHaveLength(2)
+      }
+    }
+  })
+
+  test('publish on a local-only Repository: disabled with its lasting reason, no typed alternative, no alert, nothing sent', () => {
+    const reason = 'district-tools is a local-only Repository: it has no remote to publish to.'
+    const m = mountControl(action({ kind: 'publish_change', label: 'Publish change', endpoint: '/publish-change', confirmation: 'hold_or_sha', enabled: false, disabled_reason: reason }))
+    const tree = m.render()
+    const off = get(tree, n => n.type === 'button')
+    expect([off.props['disabled'], normText(get(tree, byAttr('id', String(off.props['aria-describedby']))))]).toEqual([true, reason])
+    expect([find(tree, byAttr('data-action', 'type-sha')), find(tree, byAttr('role', 'alert')), m.calls]).toEqual([null, null, []])
   })
 
   test('confirm opens an inline step with the consequence and inputs (required, max_length); Cancel posts nothing', async () => {
@@ -345,6 +388,102 @@ describe('ActionControl', () => {
       .toEqual(['feedbee', 'a1b2c3d', null, null])
     // No hex pin: the hold is the only way in.
     expect(find(mountControl(action({ confirmation: 'hold_or_sha', pins: { repo: 'acme/api' } })).render(), byAttr('data-action', 'sha'))).toBeNull()
+  })
+})
+
+// --- a failed Publish in the Unit Inspector -----------------------------------------------------------
+
+describe('a failed Publish in the Unit Inspector', () => {
+  const PINS = { repo: 'acme/api', branch: 'feat/x', expected_head_sha: HEAD, base_branch: 'redesign' }
+  const LOOKUP = "Could not check base branch 'redesign' on acme/api. Nothing was pushed."
+  const KEPT = 'Kept origin/feat/x. GitHub denied permission to open a pull request on acme/api.'
+  const GONE = "Base branch 'redesign' does not exist on acme/api"
+  const UNCONFIRMED = "Base branch 'redesign' has not yet been confirmed on acme/api."
+
+  /** What `/v2` serves: Publish enabled with its Needs-you item, or (with a `disabled` reason) disabled without one. */
+  function serve(disabled: string | null, pins: ActionV2['pins'] = PINS) {
+    const publish = action({ kind: 'publish_change', label: 'Publish change', endpoint: '/publish-change', confirmation: 'hold_or_sha', pins, enabled: disabled === null, disabled_reason: disabled })
+    const need = { id: 'publish_change-1', kind: 'publish_change', needs_you: true, title: 'Unit x', sentence: 'Publish it.', context: null, workstream: 'ws-a', unit_key: 'local:feat/x', repo: 'acme-api', card_id: null, created_ms: null, deep_link: '', actions: [publish] }
+    const unit = { key: 'local:feat/x', title: 'Unit x', state: 'human', spine: [], badge: 'Ready to publish', tone: 'warn', change: null, stage_flow: [], checks: [], merge_gate: null, rounds: [], panel: null, countersign: null, actions: [publish], active_seconds: 0, wall_seconds: 0, anchor_epoch_ms: null, live_anchors_ms: [] }
+    const answers: Rec = {
+      status: { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, attention: null, capabilities: ['v2_inbox', 'v2_workstreams', 'v2_meta_taxonomy', 'v2_refresh'] },
+      taxonomy: { version: '1', decision_types: [], results: [], categories: [], inbox_kinds: [], phases: [], stages: [], workstream_statuses: [] },
+      workstream: { workstream: 'ws-a', title: 'W', repo: 'acme/api', mode: 'feature', status: 'waiting', status_label: 'Waiting', tone: 'muted', framing: {}, planned_units: 1, done_units: 0, running_count: 0, needs_you_count: 1, latest_activity_ms: null, created_ms: null, version: 'v1', arenas: [], actions: [], units: [unit] },
+      inbox: { scope: 'global', version: 'i', summary: { need_you_count: 1, running_count: 0, preview: [] }, items: disabled === null ? [need] : [] },
+    }
+    env.queryData = { v2: o => ({ data: answers[String(o.queryKey[2])], isLoading: answers[String(o.queryKey[2])] === undefined, isError: false }) }
+  }
+
+  function inspector() {
+    const answers: ReturnType<typeof deferred<unknown>>[] = []
+    const m = mountArea('page', { rest: path => {
+      if (path !== '/publish-change') return {}
+      const answer = deferred<unknown>()
+      answers.push(answer)
+      return answer.promise
+    } })
+    const block = () => atLocation('#/factonio?tab=work&ws=ws-a&unit=local%3Afeat%2Fx', () => { m.render(); return get(m.render(), byAttr('aria-label', 'Owner action')) })
+    return {
+      block,
+      alerts: () => findAll(block(), byAttr('role', 'alert')).map(a => normText(a.node)),
+      posts: () => m.rests.filter(r => r.path === '/publish-change').map(r => r.opts?.body),
+      /** Type the SHA prefix (the field stays open after a failure: clear it first), which posts once. */
+      publish: async () => {
+        if (find(block(), byAttr('data-action', 'sha')) === null) press(button(block(), 'type-sha'), 'onClick')
+        type(button(block(), 'sha'), '')
+        type(button(block(), 'sha'), 'a1b2c3d')
+        await settle()
+      },
+      fail: async (status: number, error: string) => {
+        answers.at(-1)?.reject({ status, body: { detail: { ok: false, error } } })
+        await settle()
+      },
+      succeed: async () => { answers.at(-1)?.resolve({ ok: true }); await settle() },
+    }
+  }
+  afterEach(() => { env.queryData = {} })
+
+  for (const [name, status, message, reason, early] of [
+    ['502 base_check_failed', 502, LOOKUP, UNCONFIRMED, false],
+    ['502 base_check_failed, disabled before the answer', 502, LOOKUP, UNCONFIRMED, true],
+    ['502 create_failed', 502, KEPT, UNCONFIRMED, false],
+    ['409 base_missing', 409, `${GONE}. Nothing was pushed.`, GONE, false],
+    ['409 with the very reason the action is disabled for', 409, GONE, GONE, false],
+  ] as const) {
+    test(`${name}: the explanation stays once a refresh disables Publish and drops its Needs-you item`, async () => {
+      serve(null)
+      const i = inspector()
+      await i.publish()
+      if (early) { serve(reason); expect(i.alerts()).toEqual([]) }
+      await i.fail(status, message)
+      expect(i.alerts()).toEqual([message])
+      serve(reason)
+      const block = i.block()
+      expect([find(block, byAttr('data-lane', 'needs_you')), get(block, byAttr('data-kind', 'publish_change')).props['data-state']]).toEqual([null, 'disabled'])
+      expect(i.alerts()).toEqual([message])
+      for (const said of [message, reason]) expect(normText(block).split(said)).toHaveLength(2)
+      expect(i.posts()).toEqual([{ ...PINS, confirmed: true }])
+    })
+  }
+
+  test('a still enabled Publish keeps its alert; other pins never show it; a new attempt clears it', async () => {
+    serve(null)
+    const i = inspector()
+    await i.publish()
+    await i.fail(502, KEPT)
+    expect(i.alerts()).toEqual([KEPT])
+    for (const pins of [{ ...PINS, base_branch: 'main' }, { ...PINS, expected_head_sha: 'f'.repeat(40) }]) {
+      for (const disabled of [null, UNCONFIRMED]) {
+        serve(disabled, pins)
+        expect(i.alerts()).toEqual([])
+      }
+    }
+    serve(null)
+    await i.publish()
+    expect([i.alerts(), i.posts().length]).toEqual([[], 2])
+    await i.succeed()
+    serve(UNCONFIRMED)
+    expect(i.alerts()).toEqual([])
   })
 })
 

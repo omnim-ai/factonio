@@ -86,6 +86,13 @@ def _join_verify_runs() -> None:
             thread.join()
 
 
+def _join_base_refreshers() -> None:
+    """Wait for the remote base checks a ``POST /v2/refresh`` left running: they record what they saw in this home."""
+    for thread in threading.enumerate():
+        if thread.name == "factonio-base-refresher":
+            thread.join()
+
+
 ANYIO_WORKER = "AnyIO worker thread"  # TestClient runs sync routes on it; it exits when its request loop closes
 
 
@@ -175,6 +182,7 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
         finally:
             _join_gate_refresher()
             _join_verify_runs()
+            _join_base_refreshers()
             for k, v in saved.items():
                 if v is None:
                     os.environ.pop(k, None)

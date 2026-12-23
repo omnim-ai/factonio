@@ -1985,7 +1985,6 @@ class TestRetryEvidenceClassification(unittest.TestCase):
                                ("ONE", "scenario", "TWO", {"kind": "code", "severity": "non-blocking"})])
 
 
-
 # retry_evidence cases kept apart for this file's size cap; imported so this suite (the mutation-core one) runs them.
 from tests.findings_ledger_review_cases import (  # noqa: E402,F401
     TestRetryEvidenceEarlierSlot, TestRetryEvidencePanelVotes, TestRetryEvidenceReadBinding,
@@ -1993,7 +1992,8 @@ from tests.findings_ledger_review_cases import (  # noqa: E402,F401
 )
 from tests.review_correction_cases import (  # noqa: E402,F401
     TestReviewCorrectionCorrections, TestReviewCorrectionHistory, TestReviewCorrectionHistoryBarrier,
-    TestReviewCorrectionReportContract, TestReviewCorrectionSharedCause,
+    TestReviewCorrectionDelivery, TestReviewCorrectionReportContract, TestReviewCorrectionSelection,
+    TestReviewCorrectionSharedCause,
 )
 
 if __name__ == "__main__":

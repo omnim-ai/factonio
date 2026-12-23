@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from ..foundation.ports import RepoIdentity
 from ..foundation.git_cli import clean_git_env, run_git_ro
 from ..foundation.validators import (
     DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, parse_forge_repo_spec, is_network_remote_url, normalize_repo,
@@ -80,6 +81,26 @@ def parse_github_origin(url: str, *, host: Optional[str] = None) -> Optional[str
         )[0]
     except ValueError:
         return None
+
+
+# The forges' own SSH-over-443 hosts.
+_SSH_HOST_ALIASES = {"ssh.github.com": DEFAULT_GITHUB_HOST, "altssh.gitlab.com": DEFAULT_GITLAB_HOST}
+
+
+def remote_names_repo(url: str, ident: RepoIdentity) -> bool:
+    """Whether the network remote ``url`` is the registered Repository on its registered host (GitHub or GitLab, nested
+    paths included). An ``http(s)`` URL's port (its scheme's default when it has none) must be the registered one; any
+    other port is transport."""
+    split = _split_origin(url)
+    if split is None or not split[0].isascii():
+        return False
+    want = ident.host or (DEFAULT_GITLAB_HOST if ident.forge == "gitlab" else DEFAULT_GITHUB_HOST)
+    default_port = {"http": "80", "https": "443"}.get(url.partition("://")[0].lower())
+    (host, _, port), (want_host, _, want_port) = split[0].lower().partition(":"), want.partition(":")
+    if default_port is not None and (port or default_port) != (want_port or default_port):
+        return False
+    return _SSH_HOST_ALIASES.get(host, host) == want_host and \
+        split[1].strip("/").removesuffix(".git").lower() == ident.path.lower()
 
 
 # The port a URL scheme implies, so an explicit default port still names the same forge host.
