@@ -41,6 +41,7 @@
     {"path": "src/factonio/harness/reports.py", "tests": ["tests.test_mutation_hardening_reports"]},
     {"path": "src/factonio/harness/gaps.py", "tests": ["tests.test_harness_gap_report"]},
     {"path": "src/factonio/harness/flags.py", "tests": ["tests.test_feature_flags"]},
+    {"path": "src/factonio/harness/resource_queue.py", "tests": ["tests.test_resource_queue.TestQueueCore"]},
     {"path": "src/factonio/harness/o11y_starter.py", "tests": ["tests.test_o11y_starters"]},
     {"path": "src/factonio/harness/arch_starter.py", "tests": ["tests.test_python_architecture_rules"]},
     {"path": "src/factonio/harness/structure_starter.py", "tests": ["tests.test_starter_helpers"]},
