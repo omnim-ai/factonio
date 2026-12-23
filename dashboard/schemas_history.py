@@ -1,8 +1,9 @@
 # The additive /v2 retry-history and Retry-limit wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like
-# it): a Unit's served `retry_limit` step (Design §8.1) and the `POST /retry-decision` result are at the end.
+# it): a Unit's served `retry_limit` step (Design §8.1), the `POST /retry-decision` result and the owner's
+# `rejection_choice` on one rejected review round are at the end.
 #
 # Never imported: `dashboard/schemas.py` is loaded by file path, so it runs this file in its own namespace after its
-# shared bases (``_Wire``, ``_FINITE_WIRE``, ``StageStatusV2``, ``ToneV2``, ``_non_blank_text``) and before the models
+# shared bases (``_Wire``, ``_FINITE_WIRE``, ``StageStatusV2``, ``ToneV2``, ``ActionV2``, ``_non_blank_text``) and before the models
 # that use these. The models below are therefore that module's own (its ``__module__``, ``__all__`` and OpenAPI).
 # No module docstring: it would replace that module's ``__doc__``. The TYPE_CHECKING import is for mypy only.
 
@@ -11,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 from pydantic import Field, field_validator, model_validator
 
 if TYPE_CHECKING:
-    from dashboard.schemas import _FINITE_WIRE, _UNIT_STAGES, StageStatusV2, ToneV2, _non_blank_text, _Wire
+    from dashboard.schemas import _FINITE_WIRE, _UNIT_STAGES, ActionV2, StageStatusV2, ToneV2, _non_blank_text, _Wire
 
 
 def _ensure(model: Any, ok: bool, message: str) -> Any:  # `model_validator` tail: ``model``, else ValueError
@@ -141,3 +142,23 @@ class RetryDecisionResponseV2(_Wire):  # `POST /retry-decision` 201: the one rec
     unit: Optional[str] = None  # the explicit Unit; absent for the implicit one
     notified: bool  # the host accepted the wake of the Workstream's driving session (never proof of a Build)
     message: str  # what the owner reads: recorded, and whether to tell the Workstream's session to continue
+
+
+class RejectionChoiceV2(_Wire):
+    """The one owner choice open on a rejection item: ``terms`` (server-rendered review text) and the Dashboard-only
+    ``action`` confirmed at ``review_path`` (on the signed-in Hermes Dashboard). Never part of the item's ``actions``."""
+
+    review_path: str = Field(pattern=r"^/factonio\?rejection=[A-Za-z0-9_-]+&version=[A-Za-z0-9_-]+$")
+    terms: str; action: ActionV2
+
+    @model_validator(mode="after")
+    def _confirmable(self) -> "RejectionChoiceV2":
+        act = self.action
+        return _ensure(self, bool(self.terms.strip()) and act.enabled and act.confirmation == "confirm" and not act.inputs
+                       and act.accepts_idempotency_key and set(act.pins) == {"workstream", "choice", "version", "intent"}
+                       and act.kind == {"dismiss": "dismiss_rejection", "undo": "undo_rejection_dismissal"}.get(
+                           str(act.pins["choice"])), "a rejection choice is one enabled confirmation with its exact pins")
+
+
+class RejectionDecisionResponse(_Wire):  # `POST /v2/inbox/{item_id}/rejection`: 201 recorded, 200 the original replayed
+    ok: Literal[True]; decision_id: str; choice: Literal["dismiss", "undo"]; replayed: bool

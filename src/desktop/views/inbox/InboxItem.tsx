@@ -17,6 +17,7 @@ import type { ActionV2, InboxItemV2, InterventionConditionV2, TaxonomyResponse }
 import { NavLink } from '../rail/NavLink'
 import { ArchiveWorkstream } from '../rail/WorkstreamMenu'
 import { InterventionCard, presentedIntervention, revealControl, typeLabel } from './InterventionCard'
+import { RejectionChoice, besideChoice, isDismissed } from './RejectionChoice'
 import { createdAgo } from './text'
 
 interface ItemLink { readonly label: string; readonly href: string }
@@ -115,7 +116,7 @@ export function railSummary(item: InboxItemV2, taxonomy: TaxonomyResponse | unde
 /** Under the title: the served `lane_reason` of a maintenance item, else the served sentence; on a closed rail
  * needs-you head its summary (`railSummary`). An opened rail item says it all in its card. */
 function headSub(item: InboxItemV2, rail: boolean, open: boolean, taxonomy: TaxonomyResponse | undefined): string | null {
-  if (rail && open) return null
+  if ((rail && open) || isDismissed(item)) return null  // a dismissed rejection says it beside its undo
   const lane = laneOf(item)
   if (lane === 'maintenance') return item.lane_reason || item.sentence
   return rail && lane === 'needs_you' ? railSummary(item, taxonomy) : item.sentence
@@ -187,9 +188,9 @@ const linksOnRow = (item: InboxItemV2, rail: boolean, open: boolean) => rail && 
 
 /** With any served action, the item has an action control to focus (draft buttons sit in the opened item). */
 const hasActionControl = (item: InboxItemV2) => rowActions(item.actions).length > 0
-/** In the rail only a closed needs-you row shows its actions (opened, its card does; maintenance actions live in
+/** In the rail only a closed needs-you or dismissed row shows its actions (opened, its card does; maintenance actions live in
  * `Work`). */
-const showsActions = (item: InboxItemV2, rail: boolean, open: boolean) => !rail || (laneOf(item) === 'needs_you' && !open)
+const showsActions = (item: InboxItemV2, rail: boolean, open: boolean) => !rail || ((laneOf(item) === 'needs_you' || isDismissed(item)) && !open)
 /** A reveal focuses the first control in front: an opened rail item's card control (`revealControl`), else a row
  * action, else the head. */
 function headTakesReveal(item: InboxItemV2, rail: boolean, open: boolean): boolean {
@@ -201,18 +202,20 @@ interface ActionsProps { ctx: PluginContext; item: InboxItemV2; rail: boolean; f
 
 /** The served actions; in the rail compact, the first takes `focus`. */
 function ItemActions({ ctx, item, rail, focus }: ActionsProps) {
-  if (!hasActionControl(item)) return null
+  const actions = besideChoice(item, rowActions(item.actions))
+  if (actions.length === 0) return null
   const density = rail ? 'compact' : 'regular'
   const target = rail ? item.title : undefined
   return <div className="fc2-item-act">
-    {rowActions(item.actions).map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} density={density} target={target} focus={i === 0 ? focus : undefined} />)}
+    {actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} density={density} target={target} focus={i === 0 ? focus : undefined} />)}
   </div>
 }
 
 /** Under a row's head: its served actions where it shows them, else (a closed rail Retry-limit decision) its links. */
 function RowFoot({ ctx, item, rail, open, focus, onShowUnit }: ActionsProps & { open: boolean; onShowUnit: ShowUnit | undefined }) {
   if (linksOnRow(item, rail, open)) return <RailLinks item={item} onShowUnit={onShowUnit} />
-  return showsActions(item, rail, open) ? <ItemActions ctx={ctx} item={item} rail={rail} focus={focus} /> : null
+  if (!showsActions(item, rail, open)) return null
+  return <RejectionChoice ctx={ctx} item={item} compact={rail}><ItemActions ctx={ctx} item={item} rail={rail} focus={focus} /></RejectionChoice>
 }
 
 export interface InboxItemProps {
@@ -245,6 +248,6 @@ export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page
       {rail ? <Reason key="reason" item={item} /> : null}
       <RowFoot key="foot" ctx={ctx} item={item} rail={rail} open={open} focus={focus} onShowUnit={onShowUnit} />
     </div>
-    {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail ctx={ctx} item={item} onShowUnit={onShowUnit} focus={focus} /> : <><InterventionCard key="card" ctx={ctx} item={item} actions={onRow} /><ItemLinks key="links" ctx={ctx} item={item} /></>}</div> : null}
+    {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail ctx={ctx} item={item} onShowUnit={onShowUnit} focus={focus} /> : <><InterventionCard key="card" ctx={ctx} item={item} actions={onRow} actionsElsewhere /><ItemLinks key="links" ctx={ctx} item={item} /></>}</div> : null}
   </li>
 }

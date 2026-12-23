@@ -785,6 +785,21 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-item[data-variant="rail"] .fc2-iv-resp { gap: 6px; }
 /* An opened rail item's actions sit in its card, after the brief, aligned with it. */
 .fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }
+/* A rejected round's owner choice: the effect, the equal outline pair (dismiss or undo, then Countersign), the handoff. */
+.fc2-rej { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
+.fc2-rej > p { margin: 0; overflow-wrap: anywhere; }
+.fc2-rej-status:empty { display: none; }
+.fc2-rej-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; min-width: 0; max-width: 100%; }
+.fc2-rej-row .fc2-btn { max-width: 100%; white-space: normal; text-align: left; }
+.fc2-rej .fc2-rej-row > :is(.fc2-item-act, .fc2-acts) { min-width: 0; max-width: 100%; margin: 0; padding: 0; }
+.fc2-rej-na { margin: 0; }
+.fc2-rej-hand { display: flex; flex-direction: column; align-items: stretch; gap: 8px; align-self: stretch; min-width: 0; margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--fc2-line); }
+.fc2-rej-hand > p { margin: 0; }
+.fc2-rej-h { margin: 0; font-size: inherit; font-weight: 600; }
+.fc2-rej-terms { margin: 0; padding-left: 12px; border-left: 2px solid var(--fc2-line-2); color: var(--fc2-fg-1); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fc2-rej-path { display: flex; flex-direction: column; gap: 4px; }
+.fc2-rej-path textarea.fc2-in { width: 100%; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); overflow-wrap: anywhere; resize: vertical; }
+.fc2-item[data-variant="rail"] .fc2-item-main > :is(.fc2-rej, .fc2-rej-na) { padding: 2px 8px 6px 27px; }
 /* An open item reads as one block, as an open unit does: the same tint, nothing else. */
 .fc2-item[data-variant="rail"][data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
 .fc2-item[data-variant="rail"] .fc2-iv-more .fc2-disc-body:not([hidden]) { padding: 2px 0 8px; }

@@ -22,6 +22,7 @@ import type { ActionV2, FramingStepV2, InboxItemV2, StageV2, TaxonomyResponse, U
 import { useGlobalInbox } from '../inbox/data'
 import { LaneGlyph } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
+import { RejectionChoice, besideChoice, isDismissed, rejectionChoice } from '../inbox/RejectionChoice'
 import { UnitDecisionPages } from '../rail/Decisions'
 import { StepTime, framingStepsOf } from '../rail/FramingRows'
 import { AuditLink } from '../rail/NavLink'
@@ -181,7 +182,21 @@ const laneReason = (item: InboxItemV2 | undefined): string | null => {
   return typeof reason === 'string' && reason.trim() !== '' ? reason : null
 }
 
-interface ActProps { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined; tone: string | null; onReviews: () => void }
+interface ActProps { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined; tone: string | null; onReviews: () => void
+  /** The Unit's built-in checks' rejection, which may not be its shown `item`: its choice sits beside its Countersign. */
+  check: InboxItemV2 | undefined }
+
+const ToReviews = ({ onReviews }: { onReviews: () => void }) =>
+  <button type="button" className="fc2-link" data-action="open-specialist-reviews" onClick={onReviews}>{'Go to Specialist reviews'}</button>
+
+/** A dismissed rejection's stamp and standing: the built-in checks' beside its undo here; a specialist's leads to its own. */
+function DismissedAct({ ctx, item, acts, check, onReviews }: Omit<ActProps, 'actions' | 'tone' | 'item'> & { item: InboxItemV2; acts: readonly ActionV2[] }) {
+  return <div className="fc2-insp-act" data-lane={laneOf(item)} role="region" aria-label="Owner action">
+    {item === check ? null : <p key="s">{[item.lane_reason, item.sentence].filter(Boolean).join(' ')}</p>}
+    {item === check ? null : <ToReviews key="g" onReviews={onReviews} />}
+    <RejectionChoice key="c" ctx={ctx} item={check}>{acts.length > 0 ? <Actions ctx={ctx} actions={acts} /> : null}</RejectionChoice>
+  </div>
+}
 
 /** Not needed from you: a maintenance item's reason, then its served actions without emphasis (a disabled one shows its
  * served reason), else a being-handled item's sentence. */
@@ -194,21 +209,27 @@ function QuietAct({ ctx, item, acts }: { ctx: PluginContext; item: InboxItemV2 |
   </div>
 }
 
+/** A needs-you item: a specialist rejection's pointer, else its intervention card with the unit's served actions, then
+ * the undo of a dismissed built-in rejection beside it. */
+function NeedsAct({ ctx, item, acts, check, onReviews }: Omit<ActProps, 'actions' | 'tone' | 'item'> & { item: InboxItemV2; acts: readonly ActionV2[] }) {
+  if (item.kind === SPECIALIST_KIND) return <ReviewsPointer ctx={ctx} item={item} acts={acts} check={check} onReviews={onReviews} />
+  // A blocked card's own served action (`Check again`) is the shown item's, not the unit's.
+  const own = (it: InboxItemV2) => (it.kind === 'reply_blocked' ? it.actions.filter(a => !acts.some(b => actionId(b) === actionId(a))) : [])
+  return <div className="fc2-insp-act" data-lane="needs_you" role="region" aria-label="Owner action">
+    <InterventionCard key={item.id} ctx={ctx} item={item} variant="insp" actions={it => [...acts, ...own(it)]} />
+    {isDismissed(check) ? <RejectionChoice key="check" ctx={ctx} item={check} /> : null}
+  </div>
+}
+
 /**
  * The owner action block under the header: a needs-you item's intervention card with the unit's served actions; else
  * `QuietAct`; with neither item nor action, "Nothing needed from you" unless the served tone is `bad`/`warn` (a
  * rejected unit without an action is not settled).
  */
-function ActionBlock({ ctx, actions, item, tone, onReviews }: ActProps) {
-  const acts = actions.filter(a => !IN_STAGE_PANEL.has(a.kind))
-  if (item?.needs_you === true && item.kind === SPECIALIST_KIND) return <ReviewsPointer ctx={ctx} item={item} acts={acts} onReviews={onReviews} />
-  if (item?.needs_you === true) {
-    // A blocked card's own served action (`Check again`) is the shown item's, not the unit's.
-    const own = (it: InboxItemV2) => (it.kind === 'reply_blocked' ? it.actions.filter(a => !acts.some(b => actionId(b) === actionId(a))) : [])
-    return <div className="fc2-insp-act" data-lane="needs_you" role="region" aria-label="Owner action">
-      <InterventionCard key={item.id} ctx={ctx} item={item} variant="insp" actions={it => [...acts, ...own(it)]} />
-    </div>
-  }
+function ActionBlock({ ctx, actions, item, tone, onReviews, check }: ActProps) {
+  const acts = besideChoice(check, actions.filter(a => !IN_STAGE_PANEL.has(a.kind)))
+  if (item?.needs_you === true) return <NeedsAct ctx={ctx} item={item} acts={acts} check={check} onReviews={onReviews} />
+  if (item !== undefined && isDismissed(item)) return <DismissedAct ctx={ctx} item={item} acts={acts} check={check} onReviews={onReviews} />
   if (item !== undefined || acts.length > 0) return <QuietAct ctx={ctx} item={item} acts={acts} />
   return UNSETTLED.has(tone) ? null : <p className="fc2-insp-calm">{'Nothing needed from you'}</p>
 }
@@ -217,28 +238,31 @@ const SPECIALIST_KIND = 'specialist_rejection'
 
 /**
  * A failing specialist review needs you: its countersign lives in `Specialist reviews`, so the block shows the served
- * sentence and leads there (never a second filled button), then any other served unit action.
+ * sentence (with an open choice, what failed and what dismissing does) and leads there (never a second filled button),
+ * then any other served unit action, the built-in checks' with their own choice.
  */
-function ReviewsPointer({ ctx, item, acts, onReviews }: { ctx: PluginContext; item: InboxItemV2; acts: readonly ActionV2[]; onReviews: () => void }) {
+function ReviewsPointer({ ctx, item, acts, check, onReviews }: { ctx: PluginContext; item: InboxItemV2; acts: readonly ActionV2[]; check: InboxItemV2 | undefined; onReviews: () => void }) {
+  const effect = rejectionChoice(item)?.action.consequence_label
   return <div className="fc2-insp-act" data-lane="needs_you" role="region" aria-label="Owner action">
-    <p key="t">{item.sentence}</p>
-    <button key="g" type="button" className="fc2-link" data-action="open-specialist-reviews" onClick={onReviews}>{'Go to Specialist reviews'}</button>
-    {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} /> : null}
+    <p key="t">{effect === undefined ? item.sentence : item.context ?? item.sentence}</p>
+    {effect === undefined ? null : <p key="e" className="fc2-help">{effect}</p>}
+    <ToReviews key="g" onReviews={onReviews} />
+    <RejectionChoice key="a" ctx={ctx} item={check}>{acts.length > 0 ? <Actions ctx={ctx} actions={acts} /> : null}</RejectionChoice>
   </div>
 }
 
 interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined
-  retry: InboxItemV2 | undefined; onReviews: () => void }
+  retry: InboxItemV2 | undefined; check: InboxItemV2 | undefined; onReviews: () => void }
 
 /** The action block of a unit (its served actions; a Retry-limit decision, served on the unit or needing you in the
  * inbox (`retry`): its own block, whatever the inbox read's state) or of a workstream (whose served actions live in
  * the Design step). */
-function UnitAction({ ctx, detail, unit, item, retry, onReviews }: UnitActionProps) {
+function UnitAction({ ctx, detail, unit, item, retry, check, onReviews }: UnitActionProps) {
   const recorded = useRecordedResult(ctx, unit) !== null  // a decision recorded here keeps its result
   if (unit !== null && (recorded || retry?.needs_you === true || unit.actions.some(a => a.kind === DECISION_KIND))) {
     return <RetryDecisionBlock ctx={ctx} item={retry} unit={unit} actions={unit.actions.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
   }
-  return <ActionBlock ctx={ctx} actions={unit === null ? [] : unit.actions} item={item} tone={unit === null ? detail.tone : unit.tone} onReviews={onReviews} />
+  return <ActionBlock ctx={ctx} actions={unit === null ? [] : unit.actions} item={item} tone={unit === null ? detail.tone : unit.tone} check={check} onReviews={onReviews} />
 }
 
 /** A design awaiting approval: its decision lives in the Design step; elsewhere the block points there. */
@@ -332,12 +356,12 @@ function Stages({ ctx, detail, unit, go, steps, stage, framing, designItem }: St
 }
 
 /** `Specialist reviews` (when the backend serves the capability and the unit a review), History, then decisions. */
-function UnitSections({ ctx, detail, unit, jump }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; jump: number }) {
+function UnitSections({ ctx, detail, unit, jump, rejection }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; jump: number; rejection: InboxItemV2 | undefined }) {
   const served = hasCapability(useStatusQuery(ctx).status.data, 'specialist_reviewers')
   const routed = useRoute().section === 'specialist_reviews'
   const review = served ? unit.specialist_review ?? null : null
   return <>
-    {review === null ? null : <SpecialistReviews key="sr" ctx={ctx} review={review} focus={jump} routed={routed} />}
+    {review === null ? null : <SpecialistReviews key="sr" ctx={ctx} review={review} item={rejection} focus={jump} routed={routed} />}
     <RoundsHistory key="hist" rounds={unit.rounds} entry={retryHistory(unit)} />
     <UnitDecisions key="dec" ctx={ctx} ws={detail.workstream} unit={unit} />
   </>
@@ -369,7 +393,8 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
   // The unit's served need names its item; else its first item in the served order.
   const item = items.find(i => unit?.need != null && i.id === unit.need.item_id)
     ?? items.find(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
-  const retry = unit === null ? undefined : items.find(i => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)
+  const unitItem = (kind: string) => (unit === null ? undefined : items.find(i => i.kind === kind && i.workstream === detail.workstream && i.unit_key === unit.key))
+  const retry = unitItem(RETRY_KIND)
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
   const steps = stepsOf(framing, unit, ci, taxonomy)
   const stage = selectedStage(steps, route.stage, featuredOf(unit))
@@ -378,11 +403,11 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
     <Header key="h" ctx={ctx} detail={detail} unit={unit} panel={panel} ci={ci} />
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
-    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} onReviews={onReviews} />}
+    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} check={unitItem('review_rejection')} onReviews={onReviews} />}
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
       ? <WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} />
-      : <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} jump={jump} />}
+      : <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} jump={jump} rejection={unitItem(SPECIALIST_KIND)} />}
   </>
 }
 

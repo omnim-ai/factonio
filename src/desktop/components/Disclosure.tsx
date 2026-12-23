@@ -13,13 +13,16 @@ interface DisclosureProps {
   children: ReactNode
 }
 
+/** The id of the button that toggles region `id`, for handing focus to it. */
+export const disclosureButtonId = (id: string): string => `${id}-b`
+
 /** A button that shows or hides `children` (rendered only while open); `id` names the controlled region. */
 export function Disclosure({ id, summary, defaultOpen = false, open: held, onToggle, children }: DisclosureProps) {
   const [own, setOwn] = useState(defaultOpen)
   const open = held ?? own
   const toggle = onToggle ?? (() => setOwn(o => !o))
   return <div className="fc2-disc" data-open={open ? 'true' : 'false'}>
-    <button key="b" type="button" className="fc2-disc-btn" aria-expanded={open ? 'true' : 'false'} aria-controls={id} onClick={toggle}>
+    <button key="b" id={disclosureButtonId(id)} type="button" className="fc2-disc-btn" aria-expanded={open ? 'true' : 'false'} aria-controls={id} onClick={toggle}>
       {CHEVRON}
       {summary}
     </button>

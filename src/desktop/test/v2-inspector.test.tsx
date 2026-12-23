@@ -1069,3 +1069,47 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
       .toBe('Paused. No new card starts until you resume. Still running 0 Held 1 Waiting for your decision 0 Already sent to the forge 0 Open in page ↗ Close')
   })
 })
+
+describe('Unit Inspector: a rejected round the owner does not accept', () => {
+  const CAPS_R = [...SR_CAPS, 'rejection_dismissal']
+  const choiceOf = (id: string, choice: 'dismiss' | 'undo') => ({
+    review_path: `/factonio?rejection=${id}&version=v1`, terms: 'Failures:\n- Rejected',
+    action: action({ kind: choice === 'undo' ? 'undo_rejection_dismissal' : 'dismiss_rejection', label: choice === 'undo' ? 'Undo dismissal' : "Don't accept this round", consequence_label: `Effect of ${choice}.`, pins: { workstream: WS, choice, version: 'v1', intent: 'i' } }),
+  })
+  const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
+  const off = (a: Rec) => ({ ...a, enabled: false, disabled_reason: 'You dismissed this round.' })
+  const CHECK = { ...SR_ITEM, id: 'review_rejection-1', kind: 'review_rejection', context: 'Rejected', actions: [SIGN], rejection_choice: choiceOf('review_rejection-1', 'dismiss') }
+  const SPEC = { ...SR_ITEM, rejection_choice: choiceOf(SR_ITEM.id, 'dismiss') }
+  const dismissed = (i: Rec) => ({ ...i, needs_you: false, lane: 'handled', lane_reason: 'Dismissed by owner · 23 Dec 2026, 11:32 UTC.', sentence: 'Not accepted. Landing remains blocked.', rejection_choice: choiceOf(String(i['id']), 'undo') })
+  const openWith = (items: Rec[], sign: unknown[], reviewActions: unknown[] = [COUNTERSIGN_SR], need: string | null = null) => {
+    v2Env({ workstream: ok(detailOf({ units: [{ ...UNIT, actions: sign, specialist_review: review({ actions: reviewActions }), need: need === null ? null : { item_id: need, kind: 'x' } }] })), trail: ok(TRAIL),
+      inbox: o => (o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items })) }, CAPS_R)
+    const tree = at(mountArea('page'), `${INSPECT}&unit=pr%3A42`)
+    const block = get(tree, byAttr('aria-label', 'Owner action'))
+    const section = get(tree, byAttr('data-section', 'specialist-reviews'))
+    const seenIn = (n: HostNode) => [findAll(n, byAttr('data-action', 'review-rejection')).map(h => normText(h.node)), findAll(n, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]
+    return { block, section, owner: seenIn(block), specialist: seenIn(section) }
+  }
+  const DISMISS = "Don't accept this round"
+
+  test('both failing: each pair sits at its own review, none filled', () => {
+    const r = openWith([CHECK, SPEC], [SIGN])
+    expect([r.owner, r.specialist]).toEqual([[[DISMISS], ['countersign']], [[DISMISS], ['countersign_specialists']]])
+    expect([...findAll(r.block, byAttr('data-emphasis', 'primary')), ...findAll(r.section, byAttr('data-emphasis', 'primary'))]).toEqual([])
+  })
+
+  test('one dismissed: its undo replaces its Countersign and the other prompt stays', () => {
+    const check = openWith([dismissed(CHECK), SPEC], [off(SIGN)], [COUNTERSIGN_SR], SPEC.id)
+    expect([check.owner, check.specialist]).toEqual([[['Undo dismissal'], []], [[DISMISS], ['countersign_specialists']]])
+    expect(normText(check.block)).toContain('SDK compatibility rejected this Change. Effect of dismiss. Go to Specialist reviews')
+    const spec = openWith([CHECK, dismissed(SPEC)], [SIGN], [off(COUNTERSIGN_SR)], CHECK.id)
+    expect([spec.owner, spec.specialist]).toEqual([[[DISMISS], ['countersign']], [['Undo dismissal'], []]])
+  })
+
+  test('a sole dismissal keeps its stamp and undo at the decision site, with no stale prompt', () => {
+    const check = openWith([dismissed(CHECK)], [off(SIGN)], [])
+    expect([check.owner, normText(get(check.block, byAttr('data-part', 'rejection-line')))]).toEqual([[['Undo dismissal'], []], 'Dismissed by owner · 23 Dec 2026, 11:32 UTC. Not accepted. Landing remains blocked.'])
+    const spec = openWith([dismissed(SPEC)], [], [off(COUNTERSIGN_SR)])
+    expect([spec.owner, spec.specialist, normText(spec.block)]).toEqual([[[], []], [['Undo dismissal'], []], 'Dismissed by owner · 23 Dec 2026, 11:32 UTC. Not accepted. Landing remains blocked. Go to Specialist reviews'])
+  })
+})

@@ -87,7 +87,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "harness_migrate",
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
-    "countersign_rejection", "countersign_specialist",
+    "countersign_rejection", "countersign_specialist", "dismiss_rejection", "undo_rejection_dismissal",
     # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
     # `retry-decision` CLI (also `--approve-promise`) / approval-gated `factonio_record_retry_decision`; Card spawns.
     "update_specialist_policy", "retry_limit_decision", "promise_approval", "spawn_assessment", "spawn_amendment", "spawn_revision",

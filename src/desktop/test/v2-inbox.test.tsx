@@ -6,7 +6,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, must, normText, patchHost, text, tick } from './harness'
+import { Hooks, atLocation, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, text, tick } from './harness'
+
+const { InboxItem } = await import('../views/inbox/InboxItem')
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -953,5 +955,116 @@ describe('Work tab: one coherent snapshot per opened card', () => {
     answer({ ok: true, check: 'cleared', checked_ms: t1 + 500, throttled: false })
     await tick()
     expect(fresh(shown(card(again(m))))).toBe('Cleared. Checked 1s ago. This report is out of date. No tracked file is modified in omnim-ai-factonio now.')
+  })
+})
+
+describe('Work tab: a rejected round the owner does not accept', () => {
+  const REJ = 'review_rejection-00000000000000aa'
+  const PATH = `/factonio?rejection=${REJ}&version=v1`
+  const TERMS = `Repository: acme-api\nUnit: Export <b>invoices</b>\nFailures:\n- Code Check · Rejected · t_code`
+  const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
+  const choiceOf = (choice: 'dismiss' | 'undo', version = 'v1') => ({
+    review_path: PATH.replace('v1', version), terms: TERMS,
+    action: action({
+      kind: choice === 'undo' ? 'undo_rejection_dismissal' : 'dismiss_rejection', label: choice === 'undo' ? 'Undo dismissal' : "Don't accept this round",
+      consequence_label: `Effect of ${choice}.`, endpoint: `/v2/inbox/${REJ}/rejection`, confirmation: 'confirm', accepts_idempotency_key: true, pins: { workstream: WS, choice, version, intent: 'i1' },
+    }),
+  })
+  const OPEN = item({ id: REJ, kind: 'review_rejection', title: 'Export invoices', sentence: 'Countersign the round to accept it.', actions: [SIGN], rejection_choice: choiceOf('dismiss') })
+  const DISMISSED = { ...OPEN, needs_you: false, lane: 'handled', lane_reason: 'Dismissed by owner · 23 Dec 2026, 11:32 UTC.', sentence: 'Not accepted. Landing remains blocked.',
+    actions: [{ ...SIGN, enabled: false, disabled_reason: 'You dismissed this round.' }], rejection_choice: choiceOf('undo') }
+  const REJECT_CAPS = [...CAPS, 'rejection_dismissal']
+  const show = (m: Mounted) => gate(at(m, `#/factonio?tab=work&item=${REJ}`))
+  const trigger = (g: HostNode) => find(g, byAttr('data-action', 'review-rejection'))
+  const handoff = (g: HostNode) => find(g, byAttr('data-part', 'rejection-handoff'))?.node ?? null
+
+  test('the choice sits before an unfilled Countersign with its effect in view; the handoff shows the served terms and path, and nothing is posted', async () => {
+    v2Env(ok(inboxOf([OPEN])), { caps: REJECT_CAPS })
+    const copied: string[] = []
+    const m = mountArea('page', { ctx: { os: { writeClipboard: (t: string) => { copied.push(t); return Promise.resolve(true) } } } })
+    let g = show(m)
+    const button = must(trigger(g)).node
+    expect([normText(button), button.props['aria-label'], button.props['aria-expanded'], button.props['className']]).toEqual(["Don't accept this round", "Don't accept this round: Export invoices", 'false', 'fc2-btn'])
+    expect(normText(get(g, n => n.props['id'] === button.props['aria-describedby']))).toBe('Effect of dismiss.')
+    expect([find(g, byAttr('data-part', 'sentence')), get(g, hasCls('fc2-item-act')).props['data-emphasis'], handoff(g)]).toEqual([null, undefined, null])
+    fire(trigger(g))
+    g = show(m)
+    const hand = must(handoff(g))
+    expect([text(get(hand, hasCls('fc2-rej-terms'))), get(hand, n => n.type === 'textarea').props['value'], get(hand, n => n.type === 'textarea').props['readOnly']]).toEqual([TERMS, PATH, true])
+    expect(must(trigger(g)).node.props['aria-controls']).toBe(hand.props['id'])
+    fire(find(hand, byAttr('data-action', 'copy-review-path')))
+    await tick()
+    g = show(m)
+    expect([copied, normText(get(must(handoff(g)), byAttr('data-part', 'copy-status')))]).toEqual([[PATH], 'Path copied. No decision made.'])
+    keydown(must(handoff(g)), 'Escape')
+    g = show(m)
+    expect([handoff(g), normText(get(g, hasCls('fc2-rej-status'))), m.posts()]).toEqual([null, 'Cancelled. No decision made.', []])
+  })
+
+  test('a changed round closes the open handoff, so stale terms are never on show', () => {
+    v2Env(ok(inboxOf([OPEN])), { caps: REJECT_CAPS })
+    const m = mountArea('page')
+    fire(trigger(show(m)))
+    expect(handoff(show(m))).not.toBeNull()
+    v2Env(ok(inboxOf([{ ...OPEN, rejection_choice: choiceOf('dismiss', 'v2') }])), { caps: REJECT_CAPS })
+    expect(handoff(show(m))).toBeNull()
+  })
+
+  test('a dismissed round shows its stamp and Undo dismissal in place of Countersign; an unsupported Dashboard says so in the handoff', () => {
+    v2Env(ok(inboxOf([DISMISSED])), { caps: REJECT_CAPS })
+    const answer = env.queryData['v2'] as (o: Opts) => QueryResult
+    const support = { dashboard: { state: 'unavailable', reason: 'Missing sign-in.', owner_input: false } }
+    env.queryData = { v2: (o: Opts) => (o.queryKey[2] === 'status' ? ok({ ...statusOf(REJECT_CAPS), decision_support: support }) : answer(o)) }
+    const m = mountArea('page')
+    const g = show(m)
+    expect([normText(must(trigger(g)).node), normText(get(g, byAttr('data-part', 'rejection-line'))), findAll(g, hasCls('fc2-act'))])
+      .toEqual(['Undo dismissal', 'Dismissed by owner · 23 Dec 2026, 11:32 UTC. Not accepted. Landing remains blocked.', []])
+    fire(trigger(g))
+    expect(normText(get(must(handoff(show(m))), byAttr('data-part', 'owner-input')))).toBe('Owner confirmation is unavailable on this Dashboard now. Missing sign-in.')
+  })
+
+  test('without the capability or a served choice nothing is offered or inferred: Countersign stays and dismissal reads unavailable', () => {
+    for (const [caps, over, words] of [[CAPS, {}, 'Update Factonio'], [REJECT_CAPS, { rejection_choice: null }, 'cannot offer it for this round']] as const) {
+      v2Env(ok(inboxOf([{ ...OPEN, ...over }])), { caps: [...caps] })
+      const g = show(mountArea('page'))
+      expect([trigger(g), findAll(g, hasCls('fc2-act')).length]).toEqual([null, 1])
+      expect(normText(get(g, byAttr('data-part', 'rejection-unavailable')))).toContain(words)
+    }
+    // A pending Retry serves no choice and needs no explanation.
+    v2Env(ok(inboxOf([{ ...DISMISSED, sentence: 'Retry 1 of 3 is queued.', lane_reason: null, rejection_choice: null }])), { caps: REJECT_CAPS })
+    const g = show(mountArea('page'))
+    expect([trigger(g), find(g, byAttr('data-part', 'rejection-unavailable')), normText(get(g, hasCls('fc2-lane-reason')))]).toEqual([null, null, 'Retry 1 of 3 is queued.'])
+  })
+})
+
+describe('sidebar: a rejected round the owner does not accept', () => {
+  const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
+  const choice = (kind: 'dismiss' | 'undo') => ({ review_path: '/factonio?rejection=rej&version=v1', terms: 'Failures:\n- Code Check · Rejected',
+    action: action({ kind, label: kind === 'undo' ? 'Undo dismissal' : "Don't accept this round", consequence_label: 'Effect.', pins: { choice: kind, version: 'v1' } }) })
+  const open = item({ id: 'rej', kind: 'review_rejection', actions: [SIGN], rejection_choice: choice('dismiss') })
+  const row = (it: Rec, opened = false) => {
+    v2Env(LOADING, { caps: [...CAPS, 'rejection_dismissal'] })
+    env.hooks = new Hooks()
+    env.client = makeClient()
+    const ctx = { rest: () => Promise.resolve({}), onDispose: () => undefined, storage: makeStorage() }
+    return expand({ type: InboxItem, props: { ctx, item: it, open: opened, onToggle: () => undefined, taxonomy: undefined, variant: 'rail' }, key: null })
+  }
+  const controls = (tree: unknown) => [findAll(tree, byAttr('data-action', 'review-rejection')).map(h => normText(h.node)), findAll(tree, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]
+
+  test('closed or opened, the row holds one pair in compact buttons with the effect in view', () => {
+    for (const opened of [false, true]) {
+      const tree = row(open, opened)
+      expect([opened, ...controls(tree)]).toEqual([opened, ["Don't accept this round"], ['countersign']])
+      expect([normText(get(tree, byAttr('data-part', 'rejection-line'))), get(tree, byAttr('data-action', 'review-rejection')).props['className']]).toEqual(['Effect.', 'fc2-btn fc2-btn--sm'])
+    }
+  })
+
+  test('a dismissed row reaches Undo dismissal without opening it; a quiet Retry row stays without controls', () => {
+    const held = item({ id: 'rej', kind: 'review_rejection', needs_you: false, lane: 'handled', lane_reason: 'Dismissed by owner · today.', sentence: 'Not accepted.', actions: [{ ...SIGN, enabled: false, disabled_reason: 'x' }], rejection_choice: choice('undo') })
+    for (const opened of [false, true]) {
+      const tree = row(held, opened)
+      expect([controls(tree), findAll(tree, byAttr('data-part', 'rejection-line')).map(h => normText(h.node))]).toEqual([[['Undo dismissal'], []], ['Dismissed by owner · today. Not accepted.']])
+    }
+    expect(controls(row({ ...held, rejection_choice: null }))).toEqual([[], []])
   })
 })
