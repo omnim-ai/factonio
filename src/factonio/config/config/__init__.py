@@ -74,10 +74,14 @@ from .panel import (
     validate_verify_panel as validate_verify_panel,
 )
 from .policies import (
+    PLAN_APPROVAL_INVALID as PLAN_APPROVAL_INVALID,
+    PlanApproval as PlanApproval,
     VERIFY_PANEL_AUX_KEY as VERIFY_PANEL_AUX_KEY,
     merge_policy_or_ask,
     normalize_rigor,
     resolve_generated_rebuild_command as resolve_generated_rebuild_command,
+    stored_plan_approval as stored_plan_approval,
+    with_plan_approval as with_plan_approval,
     strict_gate_verify_on_ci as strict_gate_verify_on_ci,
     strict_generated_rebuild_command as strict_generated_rebuild_command,
     strict_merge_method as strict_merge_method,
@@ -250,6 +254,21 @@ def repos_store_lock() -> Iterator[None]:
             os.close(fd)
 
 
+@contextlib.contextmanager
+def plan_approval_lock(*, exclusive: bool = False) -> Iterator[None]:
+    """Hold the plan approval setting still: admissions and owner choices share it (on any boards at once), a change
+    takes it ``exclusive``. Not re-entrant; taken after `kanban_spawn_lock` and before `repos_store_lock`."""
+    path = repos_store_file().with_name("plan-approval.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX if exclusive else _fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)  # closing the only descriptor releases the flock
+
+
 _SPAWN_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _SPAWN_THREAD_LOCKS_GUARD = threading.Lock()
 
@@ -408,6 +427,12 @@ def get_repo(slug_or_full: str, repos: Optional[dict[str, dict[str, Any]]] = Non
     except ValueError:
         return None
     return registered_entry(repos, canonical) if canonical != needle else None
+
+
+def live_plan_approval(repo_slug: str) -> PlanApproval:
+    """The registered Repository's plan approval setting read now; one no longer registered is never ``auto``."""
+    repo = get_repo(repo_slug)
+    return PlanApproval(PLAN_APPROVAL_INVALID) if repo is None else stored_plan_approval(repo)
 
 
 def registered_repo_for_path(path: str | os.PathLike[str]) -> Optional[dict[str, Any]]:

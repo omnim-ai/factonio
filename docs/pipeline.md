@@ -15,7 +15,12 @@ Canonical domain terms and pipeline boundaries are enforced in `vocabulary.py` a
 Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](https://factonio.omnim.ai/docs/learn/how-factonio-works/#the-four-phases) explains each Phase, Specification, Acceptance Contract, Holdout, Unit, Card and Change.
 
 1. **Define (`factonio:define`)** writes the **Specification** `spec.md` (criteria, plan, Unit DAG), the public **Acceptance Contract** `acceptance.md` and hidden prose **Holdouts** in `holdout/`.
-   - Read the result with `hermes factonio plan review <repo> <workstream>` in your own terminal, with or without a Design. `plan status` says whether a completed Define is ready to read. A review is a preview: it records no approval and holds no Build.
+   - Read the result with `hermes factonio plan review <repo> <workstream>` in your own terminal, with or without a Design. `plan status` says where the plan stands. A review alone is a preview and changes nothing.
+   - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Build starts until you approve its exact plan with `plan review <repo> <workstream> --choice approve`. This covers further Units, stacked Builds and Retries. Quick and skip-Define starts are refused.
+     - `--choice hold` keeps the plan waiting until you choose again. One approval covers every Unit of the unchanged plan.
+     - Any edit to `spec.md` or `acceptance.md`, a new Define result, or turning the setting off and on needs a fresh approval.
+     - Approving starts nothing. Continue the session that drives the Workstream, which requests the Build again. Work already created keeps running.
+     - It is separate from `design_approval`: neither one stands in for the other. The checkpoint covers Build only, so a Design can still start before you approve the plan.
 2. **Design, optional (`factonio:design`)** runs for UI (`has_ui: true` or on request). `design_provider: hermes` (default) builds HTML/CSS previews, `claude-design` uses the `claude` CLI, `design_provider: off` skips it.
    - `design_approval: ask` (default) waits for you before Build, `design_approval: auto` does not.
    - Design delivers the smallest design you can approve and Build can implement without guessing: a binding `DESIGN.md`, self-contained HTML previews and rendered screenshots, scaled to the change.
