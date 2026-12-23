@@ -717,22 +717,23 @@ def _v2_refresh_workstream(payload: Any) -> Optional[str]:
 def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
     """Kick the summary drainer and the TTL-throttled Merge Gate refresher: with ``workstream``, for its open,
     unmerged remote Changes (v1 `GET /cards?workstream=` semantics); without, for the countersign Changes whose
-    lifecycle is unknown or due (`inbox.countersign_refresh_targets`; skipped while a store is unreadable). Never waits
-    on the forge and never writes a store itself; ``404`` when the workstream has no live card, ``503`` when a store
-    is unreadable. ``202 {summaries_kicked, gate_refresh_kicked}``."""
+    lifecycle is unknown or due (`inbox.countersign_refresh_targets`; skipped while a store is unreadable); the due
+    remote bases of the publishable Units in scope too. Never waits on the forge and never writes a store itself;
+    ``404``: no live card, ``503``: unreadable store. ``202 {summaries_kicked, gate_refresh_kicked}``."""
     _v2_query(request, ())
     workstream = _v2_refresh_workstream(payload)
     if workstream is not None:
-        found = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
-        if not found:
+        views = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
+        if not views:
             raise _v2_error(404, "not_found", "No live workstream with that name.")
-        gate_kicked = _repos.kick_gate_refresh_if_due(found[0][1]["gate_targets"]) is not None
     else:
         try:
-            targets = _projection_inbox.countersign_refresh_targets(_projection_workstreams.load_views())
+            views = _projection_workstreams.load_views()
         except _projection_watermark.StoreUnavailableError:
-            targets = []
-        gate_kicked = bool(targets) and _repos.kick_gate_refresh_if_due(targets) is not None
+            views = []
+    targets = _projection_inbox.countersign_refresh_targets(views) if workstream is None else views[0][1]["gate_targets"]
+    gate_kicked = (workstream is not None or bool(targets)) and _repos.kick_gate_refresh_if_due(targets) is not None
+    _repos.kick_base_refresh([t for view in views for t in view[1]["publish_targets"]])
     return _v2_public(_schemas.V2RefreshResponse,
                       {"summaries_kicked": _kick_summary_drainer(), "gate_refresh_kicked": gate_kicked})
 

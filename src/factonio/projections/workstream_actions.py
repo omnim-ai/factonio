@@ -6,8 +6,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Collection, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
 
+from ..foundation.vocabulary import HOLDOUT_REDACTED
 from ..metrics.workstream_summary import (
     can_publish,
     chrono_key,
@@ -19,8 +20,10 @@ from ..metrics.workstream_summary import (
     unit_change,
     unit_head,
     unit_rounds,
+    verified_base,
 )
 from ..metrics.workstream_summary.core import unit_slug
+from ..repos.publish_rules import unavailable_reason
 from . import actions
 from .served import served_text
 from .workstream_units import (Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold,
@@ -77,18 +80,43 @@ def _land(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: Wor
         workstream=facts.workstream, disabled_reason=land_block_reason(unit, gate, merge_policy))]
 
 
-def _publish(unit: Mapping[str, Any], cards: Sequence[Card], facts: WorkstreamFacts, panels: Any
-             ) -> list[dict[str, Any]]:
-    if unit["state"] != "human":
-        return []
-    for card in sorted(unit["cards"], key=chrono_key, reverse=True):
+class PublishCandidate(NamedTuple):
+    """What a locally verified Unit would publish: its newest publishable Card, exact target and verified base."""
+
+    card: Card
+    repo: str
+    branch: str
+    head_sha: str
+    base: Optional[str]  # `verified_base`
+
+
+def publish_candidate(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> Optional[PublishCandidate]:
+    for card in sorted(unit["cards"], key=chrono_key, reverse=True) if unit["state"] == "human" else ():
         target = publish_target(card)
-        if target and can_publish(card, cards, panels) and not local_target_landed(card, unit.get("merged_prs", ())):
-            return [actions.publish_change_action(
-                repo=target[0], branch=target[1], expected_head_sha=target[2],
-                title=served_text(unit["title"], 256, facts.host_roots) or target[1], workstream=facts.workstream,
-                card_id=safe_card_id(card.get("id")))]
-    return []
+        if target and can_publish(card, facts.cards, panels) and not local_target_landed(card, unit.get("merged_prs", ())):
+            return PublishCandidate(card, *target, verified_base(card, facts.cards))
+    return None
+
+
+def publish_targets(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
+    """The remote base every publishable Unit rests on (`PublishBases.target`), whatever its state: what `POST
+    /v2/refresh` re-checks and the view's memo version follows."""
+    found = [publish_candidate(u, facts, panels) for u in units]
+    return [t for c in found if c is not None and (t := facts.publish_bases.target(c.repo, c.base)) is not None]
+
+
+def _publish(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
+    """Publish of the verified branch onto its verified base, enabled only while that base is freshly confirmed on the
+    remote (`PublishBases`, `publish_rules.unavailable_reason`)."""
+    found = publish_candidate(unit, facts, panels)
+    if found is None:
+        return []
+    reason = unavailable_reason(facts.publish_bases.state(found.repo, found.base), found.base, found.repo)
+    return [actions.publish_change_action(
+        repo=found.repo, branch=found.branch, expected_head_sha=found.head_sha, base_branch=found.base,
+        title=served_text(unit["title"], 256, facts.host_roots) or found.branch, workstream=facts.workstream,
+        card_id=safe_card_id(found.card.get("id")),
+        disabled_reason=reason and (served_text(reason, 1000, facts.host_roots) or HOLDOUT_REDACTED))]
 
 
 def retry_round(cards: Sequence[Card], rounds: Optional[Sequence[Sequence[Card]]] = None) -> Optional[int]:
@@ -297,7 +325,7 @@ def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], fac
     `unit_rounds`, when already computed)."""
     if unit["merged"]:
         return []
-    return [*_land(unit, gate, facts), *_publish(unit, facts.cards, facts, panels),
+    return [*_land(unit, gate, facts), *_publish(unit, facts, panels),
             *_countersign(unit, facts, panels, rounds, retired),
             *_revoke(unit, facts), *_refresh_gate(unit, facts), *_recheck_panel(unit, facts, panels)]
 

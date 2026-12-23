@@ -19,6 +19,7 @@ from ..foundation.git_cli import (
     git_err,
     run_gh,
     run_git,
+    run_git_lookup,
 )
 from ..foundation.validators import (
     DEFAULT_GITHUB_HOST,
@@ -92,7 +93,10 @@ def run_git_default(
     timeout: int = 30,
 ) -> subprocess.CompletedProcess[str]:
     """Default `git` runner, bound as the facade seam ``factonio.repos._run_git``. Every call targets its explicit
-    ``cwd``, so an inherited ``GIT_DIR`` / ``GIT_WORK_TREE`` (e.g. from a Git hook) never redirects it."""
+    ``cwd``, so an inherited ``GIT_DIR`` / ``GIT_WORK_TREE`` (e.g. from a Git hook) never redirects it. A remote lookup
+    (``ls-remote``) runs without a terminal and its timeout also ends the transport helper it started."""
+    if args[:1] == ["ls-remote"]:
+        return run_git_lookup(args, cwd=cwd, timeout=timeout, env=clean_git_env())
     return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, env=clean_git_env())
 
 

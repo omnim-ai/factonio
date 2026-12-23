@@ -1,6 +1,6 @@
 // Settings → Plugins → Factonio registration, the /factonio page shell (Work · Ledger · Insights · Settings, landing on
 // Work), the status-bar Beacon and the `::your-turn` Mark Done flow.
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
 import { Hooks, atLocation, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, mountArea, mountPage, must, normText, patchHost, registerPlugin, setLocation, tick } from './harness'
@@ -241,7 +241,27 @@ describe('status-bar Beacon', () => {
     expect([reveals, get(m.render(), hasCls('fc2-beacon')).props['aria-expanded']]).toEqual([[], 'true'])
   })
 
-  test('posts POST /v2/refresh {} once per session, only when v2_refresh is advertised', async () => {
+  test('keeps asking for the global refresh every 60 s while visible: a need can come back without a new visit', async () => {
+    const ticks: [() => void, number | undefined][] = []
+    const interval = spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void, ms?: number) => { ticks.push([fn, ms]); return 0 }) as unknown as typeof setInterval)
+    const clock = spyOn(Date, 'now').mockReturnValue(1_000_000)
+    try {
+      answerStatus(ok(statusOf(attention(0, 0))))
+      const m = mountArea('status-pill', { rest: () => ({ summaries_kicked: false, gate_refresh_kicked: false }) })
+      m.render()
+      const [tickOnce] = ticks.filter(([, ms]) => ms === 60_000).map(([fn]) => fn)
+      const counts = [1_000_000, 1_059_999, 1_060_000, 1_060_001].map(now => { clock.mockReturnValue(now); tickOnce?.(); return m.posts().length })
+      expect(counts).toEqual([1, 1, 2, 2])
+      answerStatus(ok(statusOf(attention(1, 0))))
+      m.render() // a status update keeps the running interval
+      expect(ticks.filter(([, ms]) => ms === 60_000)).toHaveLength(1)
+    } finally {
+      clock.mockRestore()
+      interval.mockRestore()
+    }
+  })
+
+  test('posts POST /v2/refresh {} once on open, only when v2_refresh is advertised', async () => {
     answerStatus(ok(statusOf(attention(0, 0), ['v2_inbox'])))
     const off = mountArea('status-pill', { rest: () => ({}) })
     off.render()

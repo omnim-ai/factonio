@@ -1,10 +1,9 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, KeyboardEvent, RefObject } from 'react'
-import { actionId, useActionExecutor } from '../api/actions'
+import { actionId, useActionExecutor, useFailedPosts } from '../api/actions'
 import { useFocusWhen } from '../api/host'
 import type { InputValues } from '../api/actions'
 import { useEffect, useQueryClient, useState } from '../api/runtime'
-import type { V2ClientError } from '../api/v2'
 import type { ActionInputV2, ActionV2 } from '../types/api.generated'
 import { marked } from './Marked'
 
@@ -27,12 +26,14 @@ const domId = (action: ActionV2, part: string) => `fc2-act-${actionId(action).re
 function useActionRun(ctx: PluginContext, action: ActionV2, onDone?: (result: unknown) => void) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<V2ClientError | null>(null)
   const [fields, setFields] = useState<Readonly<Record<string, string>>>({})
+  /** Why the last attempt was refused before it was sent; a failed post is kept by the executor instead. */
+  const [refused, setRefused] = useState<string | null>(null)
   const executor = useActionExecutor(ctx)
+  const failedPosts = useFailedPosts(ctx)
   const run = async (values: InputValues): Promise<boolean> => {
     setBusy(true)
-    setError(null)
+    setRefused(null)
     const out = await executor.run(action, values, client)
     setBusy(false)
     if (out.ok) {
@@ -41,16 +42,16 @@ function useActionRun(ctx: PluginContext, action: ActionV2, onDone?: (result: un
       return true
     }
     if (!('skipped' in out)) {
-      setError(out.error)
+      if (failedPosts.get(actionId(action)) === null) setRefused(out.error.message)
       setFields(out.fields ?? {})
     }
     return false
   }
-  return { busy: busy || executor.busy(action), error, fields, run }
+  return { busy: busy || executor.busy(action), error: failedPosts.get(actionId(action)) ?? refused, fields, run }
 }
 
-const ErrorLine = ({ error }: { error: V2ClientError | null }) =>
-  error ? <p className="fc2-err" role="alert">{marked(error.message)}</p> : null
+const ErrorLine = ({ error, id }: { error: string | null; id?: string | undefined }) =>
+  error ? <p id={id} className="fc2-err" role="alert">{marked(error)}</p> : null
 
 /** `compact`: the sidebar's small buttons. */
 export type ActionDensity = 'regular' | 'compact'
@@ -94,12 +95,17 @@ export function InputField({ id, input, value, error, onChange, inputRef }: { id
   </label>
 }
 
-function DisabledAction({ action, compact, name, focus }: Omit<Shared, 'ctx'>) {
+function DisabledAction({ ctx, action, compact, name, focus }: Shared) {
   const reason = domId(action, 'reason')
+  const why = action.disabled_reason ?? 'Not available right now.'
+  // A failure that opens with the reason already explains the disabled button: say it once.
+  const failed = useFailedPosts(ctx).get(actionId(action))
+  const said = failed?.startsWith(why) === true
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   return <div className="fc2-act" data-kind={action.kind} data-state="disabled" data-density={density(compact)}>
     <button key="b" ref={ref} type="button" className={btn(compact)} disabled aria-label={name} aria-describedby={reason}>{marked(action.label)}</button>
-    <p key="r" id={reason} className="fc2-act-reason">{marked(action.disabled_reason ?? 'Not available right now.')}</p>
+    {said ? null : <p key="r" id={reason} className="fc2-act-reason">{marked(why)}</p>}
+    <ErrorLine key="e" id={said ? reason : undefined} error={failed} />
   </div>
 }
 
@@ -245,7 +251,7 @@ function HoldAction({ ctx, action, compact, name, focus, onDone }: Shared) {
  * One server-served `ActionV2`: label and consequence from the descriptor; `none` posts on click, `confirm`
  * opens an inline confirm step with its `inputs[]`, `hold_or_sha` posts after a 1 s hold or a typed SHA
  * prefix (the typed field behind a `Type SHA instead` toggle; `density="compact"`: small buttons). A disabled
- * action shows its server `disabled_reason`; any unknown confirmation confirms. `target` names what the action
+ * action shows its server `disabled_reason`, and a failure of its own last post that says more; any unknown confirmation confirms. `target` names what the action
  * acts on in the main button's accessible name; a changed truthy `focus` focuses that button (an open form: its
  * first field, else Confirm). `onDone` receives a successful post's served result; `explain` shows a `none`
  * action's consequence under its button; `help`: a one-click action shows its consequence as visible text

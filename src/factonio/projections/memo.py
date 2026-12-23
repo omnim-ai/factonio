@@ -154,6 +154,14 @@ def get_or_compute(key: Hashable, version: Hashable, fn: Callable[[], _T]) -> _T
     return value
 
 
+def remember_bounded(records: dict[str, _T], name: str, record: _T, limit: int) -> None:
+    """``record`` as the newest of ``records``, dropping the oldest beyond ``limit`` (the caller holds its lock)."""
+    records.pop(name, None)
+    records[name] = record
+    while len(records) > limit:
+        del records[next(iter(records))]
+
+
 _INFLIGHT: dict[Hashable, _Flight] = {}
 
 
