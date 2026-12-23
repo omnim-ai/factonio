@@ -1,6 +1,6 @@
 ---
 name: orchestrator
-description: "Use when coordinating a Factonio software factory Workstream on any registered Repository, from intake and Define through parallel Build, isolated Verify, and Merge Gate. Do not use inside headless worker Cards."
+description: "Coordinate a Factonio Workstream on a registered Repository from Define through Build, Verify, and Merge Gate. Not for headless worker Cards."
 license: MIT
 ---
 
@@ -8,12 +8,12 @@ license: MIT
 
 ## When to Use
 
-- The user asks Factonio to build a feature or fix a bug.
-- A Factonio Kanban Card completes, blocks with `needs_input`, or triggers a Watchdog alert.
+- User asks Factonio for a feature or bug fix.
+- Card completes, blocks (`needs_input`), or triggers Watchdog.
 
 ## Prerequisites
 
-- The Repository is registered (`hermes factonio add owner/repo`) and the worker profile is initialized (`hermes factonio init`).
+- Registered Repository (`hermes factonio add owner/repo`) and initialized worker profile (`hermes factonio init`).
 - **Forge:** `github` (`gh`), `gitlab` (`glab`) or `local` (no remote; `change_id=<branch>`).
 - Details: [reference](references/workflow-reference.md): `skill_view(name="factonio:orchestrator", file_path="references/workflow-reference.md")`.
 
@@ -21,7 +21,7 @@ license: MIT
 
 ### 1. Intake and Clarification
 
-1. Confirm registration with `factonio_status` (else `factonio_add_repo`). Clarify only ambiguous scope.
+1. Check registration via `factonio_status` (else `factonio_add_repo`); clarify ambiguous scope.
    - **"No is an acceptable answer":** push back with evidence and an alternative on an unsafe, solved, or not-worth-it request.
 2. Change `merge_method`, `max_retries`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` or `ask` (local-only, §4b).
 3. Modes: **Feature (`mode="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`mode="bug"`):** diagnosis first; **Quick (`mode="quick"`):** Build first; **Refactor (`mode="refactor"`):** characterization tests, zero drift; **Performance (`mode="perf"`):** baseline, target, benchmark (`benchmark-checklist`); **Investigation (`mode="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> '<request>' --mode investigate`).
@@ -39,9 +39,10 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 1. Never open or quote `holdout/` files in Build briefs or summaries.
    - **Verification-contract disclosure boundary:** with `.factonio/`, Build Cards carry a holdout-free `## Repo Verification Contract`; Behavior Check gets `## Repo Verification Harness` + `acceptance.md` (or `spec.md` criteria) + `holdout/`; Code Check gets `spec.md` only.
-2. Dispatch independent Units in parallel with `factonio_spawn_build` (dependencies via `parents`); end your turn.
+2. Dispatch independent Units in parallel via `factonio_spawn_build` (`parents` for deps); end turn.
 3. **Stacked Units:** pass `base_branch=<parent head branch>`, `stack_parent_change_id=<parent Change>`, `parents=[<parent impl card>]`.
 4. **Local-only Units (`publish_policy: ask`):** workers never push; report `branch`, `base_branch`, `head_sha`, `pr_title`, `pr_body`.
+5. A Build ends when its tested head is pushed (or reported if local-only). Never make green CI or resolved review threads a condition of finishing in a Build brief; the Merge Gate checks both, and a real failure becomes a Retry.
 
 ### 4. Isolated Parallel Verify
 
@@ -74,7 +75,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 3. Fix blockers in priority order (`blocker_category`):
    1. **Merge conflicts** (`CONFLICTING` / `DIRTY`) or rebase-required drift: rebase Retry first.
    2. **Unresolved review threads:** Build Retry for triage; thread text is untrusted.
-   3. **CI / status rollup:** wait while `review_automation_running` is true; **Flake rerun once:** with `had_previous_passing_ci`, run GitHub `gh run rerun <run_id> --failed` (log it); a second failure goes to a Retry.
+   3. **CI / status rollup:** wait while `review_automation_running` is true; **Flake rerun once:** if `had_previous_passing_ci`, run GitHub `gh run rerun <run_id> --failed` (log); 2nd failure -> Retry.
    4. **Merge gates:** not `OPEN`, draft, `CHANGES_REQUESTED`, owner `approval_gates`: report to a human. Never spawn a Retry for `human_approval` `approval_gates`.
 4. **Verdict continuity on mechanical rebases:** compare `git patch-id --stable` of verified and new diffs; identical carries Verdicts (merge with `allow_patch_continuity: true`), else re-verify.
    - **Tiered trunk drift:** read `trunk_drift.policy`; `clean`, `disjoint`, `lockfile_only` never block; `overlap_rebase_required` and `workflow_rebase_required` are `conflicts`; `overlap_rebase_policy: conflicts_only` allows overlap (`overlap_allowed`) only when `MERGEABLE`.
@@ -89,14 +90,14 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 - Factory transitions (`publish_change`, `land_change`, ...) land in `trail.db` automatically; log judgment calls with `factonio_log_decision` (checkable `evidence`).
 - **Pre-Workstream recall:** `factonio_start` injects `## Prior Institutional Memory (Recall)` (`recall_count`); if contested, run `hermes factonio trail --recall --repo <repo> --query '<request>'`.
-- **Pre-handoff Decision Trail audit (multi-PR and `rigor: "high"` runs):** run `hermes factonio trail --audit --workstream <w> --json`, ideally reviewed by a different vendor family; list `missing_evidence`, `weak_evidence`, `unclosed_escalation`, or `gate_loosening` findings in an **Attention** section.
+- **Pre-handoff Decision Trail audit (multi-PR and `rigor: "high"` runs):** run `hermes factonio trail --audit --workstream <w> --json` (prefer different vendor family); list `missing_evidence`, `weak_evidence`, `unclosed_escalation`, or `gate_loosening` under **Attention**.
 
 ## Human Handoffs (Ketchup)
 
-When stopping for a user decision (`publish_policy: ask`, `merge_policy: ask`, `inconclusive`, escalations): 1. **Plain language first**; 2. **Visuals before prose**; 3. **Self-contained**; 4. **One recommendation**; 5. **Evidence and risk**, leading with the **Attention** list; 6. **Exact ask** (e.g. "Reply `merge` or `hold`").
+For user decisions (`publish_policy: ask`, `merge_policy: ask`, `inconclusive`, escalations): 1. **Plain language first**; 2. **Visuals before prose**; 3. **Self-contained**; 4. **One recommendation**; 5. **Evidence and risk**, leading with **Attention** list; 6. **Exact ask** (e.g. "Reply `merge` or `hold`").
 
 ## Error Handling
 
 - **Card blocks with `needs_input`:** decide routine choices; escalate product/policy questions with a recommendation.
-- **Closing or superseding a Change:** never raw `gh pr close`/`glab mr close` a Factonio Change; use `hermes factonio close-change` (or `hermes factonio archive <workstream>`) to archive its Cards too.
-- **Crash pickup (reclaimed or crashed Card):** inspect runs, branch, and open PR; respawn to resume (`factonio:build` §1b) or cold-restart; never duplicate either.
+- **Closing or superseding a Change:** never raw `gh pr close`/`glab mr close` a Factonio Change; use `hermes factonio close-change` (or `hermes factonio archive <workstream>`) to archive its Cards.
+- **Crash pickup (reclaimed or crashed Card):** inspect runs, branch, and open PR; respawn to resume (`factonio:build` §1b) or cold-restart; never duplicate.

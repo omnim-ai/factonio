@@ -670,8 +670,8 @@ class TestSuiteSelection(unittest.TestCase):
 
 
 class TestDefaultWorkers(unittest.TestCase):
-    def test_default_is_one_per_cpu_up_to_four_and_explicit_overrides_stay(self):
-        for cpus, expected in ((None, 1), (1, 1), (2, 2), (4, 4), (8, 4), (128, 4)):
+    def test_default_is_one_per_cpu_up_to_eight_and_explicit_overrides_stay(self):
+        for cpus, expected in ((None, 1), (1, 1), (2, 2), (4, 4), (8, 8), (128, 8)):
             with mock.patch.object(rt.os, "cpu_count", return_value=cpus):
                 self.assertEqual(rt.default_workers(), expected, cpus)
                 self.assertEqual(rt.build_parser().parse_args([]).workers, expected)
