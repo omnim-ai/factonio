@@ -166,7 +166,7 @@ def _commit_arena_spawn(
             body=body,
             assignee=WORKER_PROFILE,
             created_by=PLUGIN_ID,
-            workspace_kind="dir",
+            workspace_kind="worktree" if canon_target == "define" else "dir",
             workspace_path=repo_path,
             project_id="",
             workstream=workstream,

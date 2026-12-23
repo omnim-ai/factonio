@@ -884,7 +884,7 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
         "## Amendment\n"
         "Follow the Amendment section of `factonio:define`: amend the existing Specification, Acceptance Contract and "
         "this Unit's hidden scenarios (paths above) together so they stay consistent with each other, and keep every "
-        f"other Unit's content. {_promise_rule(h['reason'])} {_continuation(h['reason'])} "
+        f"other Unit's content. Read the Repository in this Card's own worktree. {_promise_rule(h['reason'])} {_continuation(h['reason'])} "
         "Complete as §4, with `planned_units` counting the whole Task DAG.\n\n"
         f"{_decision_section(decision, assessment)}"
         f"## Brief\n{brief.strip()}\n"

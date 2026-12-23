@@ -191,7 +191,7 @@ def _observe(repo: Mapping[str, Any], workstream: str) -> Plan:
     run_dir = runs_root() / safe_workstream_dirname(workstream)
     target = Target(facts.board, str(repo["repo"]), workstream)
     defines = {str(row["id"]): (row, card) for row in facts.cards
-               if (card := define_card_from_row(row, scratch_root=run_dir)) is not None}
+               if (card := define_card_from_row(row)) is not None}
     cards = {card_id: _define_facts(row, card, facts.runs.get(card_id, [])) for card_id, (row, card) in defines.items()}
     producer = current_producer(list(cards.values()), proven_producers(facts.rows, str(repo["slug"])))
     if isinstance(producer, NotReady):

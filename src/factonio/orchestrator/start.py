@@ -122,8 +122,8 @@ def build_investigate_card(ctx: dict[str, Any], *, mode: str, report_path: Optio
         f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Request\n{ctx['request'].strip()}\n\n"
         f"## Instructions\n"
-        f"Follow the preloaded `factonio:define` skill (§1c investigate contract). Inspect the repository at "
-        f"`{ctx['repo_path']}` read-only, reproduce and root-cause the problem, and write the report to "
+        f"Follow the preloaded `factonio:define` skill (§1c investigate contract). Read the repository in "
+        f"this Card's own worktree, never the registered checkout, reproduce and root-cause the problem, and write the report to "
         f"`{report_path}`. Complete the card with `report_path` and `root_cause` in metadata.\n\n"
         + ctx["mode_section"]
     )
@@ -181,7 +181,7 @@ def build_define_card(
         + f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Request\n{ctx['request'].strip()}\n\n"
         f"## Instructions\n"
-        f"Follow the preloaded `factonio:define` skill. From the repository at `{ctx['repo_path']}`, "
+        f"Follow the preloaded `factonio:define` skill. From this Card's own worktree, never the registered checkout, "
         f"write `{spec_path}` (goals and acceptance criteria, non-goals, technical approach, verification commands, "
         f"and a task DAG whose unit count matches the reported `planned_units`), "
         f"and write hidden black-box verification scenarios under `{holdout_dir}` (never referenced inside `spec.md`).\n"
@@ -342,7 +342,7 @@ def start_workstream(
                 body=plan["body"],
                 assignee=WORKER_PROFILE,
                 created_by=PLUGIN_ID,
-                workspace_kind="worktree" if go_direct else "dir",
+                workspace_kind="worktree",
                 workspace_path=str(repo["path"]),
                 project_id=project_slug if go_direct else "",
                 workstream=workstream,
