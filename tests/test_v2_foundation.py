@@ -545,6 +545,53 @@ class TestMemo(unittest.TestCase):
         self.assertEqual(inner, ["inner", "outer"])
         self.assertEqual(memo.get_or_compute("r", 1, lambda: "x"), "outer")
 
+    def _hit(self, version: Any) -> Any:
+        return memo.get_or_compute("k", version, lambda: self.fail(f"{version} was not retained"))
+
+    def test_a_late_store_keeps_only_the_versions_stored_while_it_ran(self):
+        self.results, calls = [], []
+        memo.get_or_compute("k", "v0", lambda: "before")
+        slow = [self._leader(version, version, calls) for version in ("v1", "v2")]
+        memo.get_or_compute("k", "v3", lambda: "current")
+        for leader, release in slow:
+            release.set()
+            leader.join(10)
+        self.assertEqual([self._hit(v) for v in ("v3", "v1", "v2")], ["current", "v1", "v2"])
+        self.assertEqual((memo.peek("k", "v3"), memo.peek("k", "v0"), memo.size()), ("current", None, 3))
+        memo.get_or_compute("other", 1, lambda: "o")
+        memo.get_or_compute("k", "v4", lambda: "next")  # overlapped none of them
+        self.assertEqual((self._hit("v4"), memo.peek("other", 1), memo.size()), ("next", "o", 2))
+
+    def test_an_overlapping_failure_or_clear_retains_nothing_of_its_own(self):
+        self.results, calls = [], []
+        leader, release = self._leader("v1", KeyError("boom"), calls)
+        memo.get_or_compute("k", "v2", lambda: "current")
+        release.set()
+        leader.join(10)
+        self.assertEqual((self._hit("v2"), memo.peek("k", "v1"), memo.size()), ("current", None, 1))
+        leader, release = self._leader("v3", "late", calls)
+        memo.get_or_compute("k", "v4", lambda: "current")
+        memo.clear()
+        release.set()
+        leader.join(10)
+        self.assertEqual((self._hit("v3"), memo.peek("k", "v4"), memo.size()), ("late", None, 1))
+
+    def test_overlapping_versions_of_one_key_share_the_entry_bound_and_age_out(self):
+        self.results, calls = [], []
+        with mock.patch.object(memo, "MAX_ENTRIES", 3):
+            memo.get_or_compute("old", 1, lambda: "old")
+            slow = [self._leader(version, version, calls) for version in range(5)]
+            for leader, release in slow:
+                release.set()
+                leader.join(10)
+                self.assertLessEqual(memo.size(), 3)
+            self.assertEqual([memo.peek("k", v) for v in range(5)], [None, None, 2, 3, 4])
+            self.assertEqual((self._hit(2), memo.peek("old", 1)), (2, None))
+            memo.get_or_compute("new", 1, lambda: "new")  # 3 is least recent: a hit keeps an overlapped version
+            self.assertEqual([memo.peek("k", v) for v in (2, 3, 4)], [2, None, 4])
+        memo.clear()
+        self.assertEqual((memo.size(), memo.peek("k", 2)), (0, None))
+
     def test_a_batch_computes_only_its_claims_waits_for_others_and_skips_left_out_names(self):
         self.results, calls = [], []
         leader, release = self._leader("v1", "a", calls)  # thread A owns ("k", "v1")
