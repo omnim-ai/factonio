@@ -1243,7 +1243,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 /* A rejected round's owner choice: the effect, the equal outline pair (dismiss or undo, then Countersign), the handoff. */
 .fc2-rej { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
 .fc2-rej > p { margin: 0; overflow-wrap: anywhere; }
-.fc2-rej-status:empty { display: none; }
+.fc2-rej-status:empty { position: absolute; }  /* no gap, yet still a live region */
 .fc2-rej-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; min-width: 0; max-width: 100%; }
 .fc2-rej-row .fc2-btn { max-width: 100%; white-space: normal; text-align: left; }
 .fc2-rej .fc2-rej-row > :is(.fc2-item-act, .fc2-acts) { min-width: 0; max-width: 100%; margin: 0; padding: 0; }
@@ -17862,6 +17862,8 @@ function NeedsAct({ ctx, item, acts, check, onReviews }) {
       onReviews
     });
   const own = (it) => it.kind === "reply_blocked" ? it.actions.filter((a) => !acts.some((b) => actionId(b) === actionId(a))) : [];
+  const apart = item !== check && rejectionChoice(check) !== null;
+  const signs = apart ? acts.filter((a) => a.kind === "countersign") : [];
   return /* @__PURE__ */ jsxs56("div", {
     className: "fc2-insp-act",
     "data-lane": "needs_you",
@@ -17872,11 +17874,15 @@ function NeedsAct({ ctx, item, acts, check, onReviews }) {
         ctx,
         item,
         variant: "insp",
-        actions: (it) => [...acts, ...own(it)]
+        actions: (it) => [...acts.filter((a) => !signs.includes(a)), ...own(it)]
       }, item.id),
-      isDismissed(check) ? /* @__PURE__ */ jsx64(RejectionChoice, {
+      apart ? /* @__PURE__ */ jsx64(RejectionChoice, {
         ctx,
-        item: check
+        item: check,
+        children: signs.length > 0 ? /* @__PURE__ */ jsx64(Actions, {
+          ctx,
+          actions: signs
+        }) : null
       }, "check") : null
     ]
   });

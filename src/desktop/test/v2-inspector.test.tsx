@@ -1106,6 +1106,14 @@ describe('Unit Inspector: a rejected round the owner does not accept', () => {
     expect([spec.owner, spec.specialist]).toEqual([[[DISMISS], ['countersign']], [['Undo dismissal'], []]])
   })
 
+  test('another item shown first: the rejection keeps its unfilled pair', () => {
+    const reply = { ...SR_ITEM, id: 'reply_blocked-1', kind: 'reply_blocked', actions: [], rejection_choice: null }
+    const r = openWith([reply, CHECK], [SIGN], [], reply.id)
+    expect(r.owner).toEqual([[DISMISS], ['countersign']])
+    expect(findAll(get(r.block, byAttr('data-rejection', CHECK.id)), hasCls('fc2-act'))).toHaveLength(1)
+    expect(findAll(r.block, byAttr('data-emphasis', 'primary'))).toEqual([])
+  })
+
   test('a sole dismissal keeps its stamp and undo at the decision site, with no stale prompt', () => {
     const check = openWith([dismissed(CHECK)], [off(SIGN)], [])
     expect([check.owner, normText(get(check.block, byAttr('data-part', 'rejection-line')))]).toEqual([[['Undo dismissal'], []], 'Dismissed by owner · 23 Dec 2026, 11:32 UTC. Not accepted. Landing remains blocked.'])

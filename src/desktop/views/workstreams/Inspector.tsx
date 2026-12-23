@@ -210,14 +210,16 @@ function QuietAct({ ctx, item, acts }: { ctx: PluginContext; item: InboxItemV2 |
 }
 
 /** A needs-you item: a specialist rejection's pointer, else its intervention card with the unit's served actions, then
- * the undo of a dismissed built-in rejection beside it. */
+ * the built-in rejection it is not, with its own choice and Countersign. */
 function NeedsAct({ ctx, item, acts, check, onReviews }: Omit<ActProps, 'actions' | 'tone' | 'item'> & { item: InboxItemV2; acts: readonly ActionV2[] }) {
   if (item.kind === SPECIALIST_KIND) return <ReviewsPointer ctx={ctx} item={item} acts={acts} check={check} onReviews={onReviews} />
   // A blocked card's own served action (`Check again`) is the shown item's, not the unit's.
   const own = (it: InboxItemV2) => (it.kind === 'reply_blocked' ? it.actions.filter(a => !acts.some(b => actionId(b) === actionId(a))) : [])
+  const apart = item !== check && rejectionChoice(check) !== null
+  const signs = apart ? acts.filter(a => a.kind === 'countersign') : []
   return <div className="fc2-insp-act" data-lane="needs_you" role="region" aria-label="Owner action">
-    <InterventionCard key={item.id} ctx={ctx} item={item} variant="insp" actions={it => [...acts, ...own(it)]} />
-    {isDismissed(check) ? <RejectionChoice key="check" ctx={ctx} item={check} /> : null}
+    <InterventionCard key={item.id} ctx={ctx} item={item} variant="insp" actions={it => [...acts.filter(a => !signs.includes(a)), ...own(it)]} />
+    {apart ? <RejectionChoice key="check" ctx={ctx} item={check}>{signs.length > 0 ? <Actions ctx={ctx} actions={signs} /> : null}</RejectionChoice> : null}
   </div>
 }
 

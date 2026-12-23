@@ -315,11 +315,14 @@
       const recorded = Boolean(res && res.ok && body && body.ok === true && text(body.decision_id)
                                && body.choice === choice.pins.choice);
       const refused = Boolean(res && res.status >= 400 && res.status < 500 && body && body.detail && body.detail.code);
-      const now = recorded ? await current() : null;
+      const now = recorded || refused ? await current() : null;
       busy = false;
       root.removeAttribute("aria-busy");
       close();
-      if (refused) fail(`Not recorded. ${problem(res, body)} ${choice.words.kept}`);
+      if (refused) {  // the round may have been decided elsewhere, so only a matching read says what stands
+        const stands = Boolean(now.choice) && now.choice.pins.version === choice.pins.version;
+        fail(`Not recorded. ${problem(res, body)} ${stands ? choice.words.kept : "Open the current review from Inbox."}`);
+      }
       else if (recorded && now.item && settled(choice, now)) {
         say(choice.pins.choice === "undo" ? choice.words.done : `${where(now.item)} ${now.item.sentence} ${choice.words.done}`);
       } else if (recorded) {

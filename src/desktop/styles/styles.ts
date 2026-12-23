@@ -788,7 +788,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 /* A rejected round's owner choice: the effect, the equal outline pair (dismiss or undo, then Countersign), the handoff. */
 .fc2-rej { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
 .fc2-rej > p { margin: 0; overflow-wrap: anywhere; }
-.fc2-rej-status:empty { display: none; }
+.fc2-rej-status:empty { position: absolute; }  /* no gap, yet still a live region */
 .fc2-rej-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; min-width: 0; max-width: 100%; }
 .fc2-rej-row .fc2-btn { max-width: 100%; white-space: normal; text-align: left; }
 .fc2-rej .fc2-rej-row > :is(.fc2-item-act, .fc2-acts) { min-width: 0; max-width: 100%; margin: 0; padding: 0; }

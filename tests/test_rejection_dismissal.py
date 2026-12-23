@@ -494,6 +494,18 @@ class TestDashboardReviewPage(unittest.TestCase):
             after = review.state()
             self.assertEqual((after["alert"], after["buttons"]),
                              ("Not recorded. It changed. This round still needs a decision.", []))
+        for item in (served("undo", "v2"), 503):  # decided elsewhere meanwhile, or unreadable: never "still needs"
+            api = Backend(served())
+
+            def refuse(body: Any, api: Any = api, item: Any = item) -> Any:
+                api.item = item
+                return 409, {"detail": {"code": "stale_snapshot", "message": "It changed."}}
+
+            api.post = refuse
+            with self.subTest(item=item), dashboard(api.forward) as review:
+                review.state()
+                review.click("Confirm dismissal")
+                self.assertEqual(review.state()["alert"], "Not recorded. It changed. Open the current review from Inbox.")
         api = Backend(served())
         with dashboard(api.forward) as review:
             review.state()
