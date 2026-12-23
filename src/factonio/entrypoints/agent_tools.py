@@ -123,7 +123,7 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         raise ValueError("allow_retry_overflow is no longer accepted: past the Retry limit the owner records a "
                          f"Retry-limit decision with {OWNER_SURFACES}; nothing was created.")
     # repro_test_path passes through raw so spawn_build_card fails closed on bad input.
-    extra = {**passthrough(args, "repro_test_path", "unit"), **present(args, "allow_closed_workstream")}
+    extra = {**passthrough(args, "repro_test_path", "unit"), **present(args, "allow_closed_workstream", "retry_finding_ids")}
     try:
         return spawn_build_card(
             str(args["repo"]),

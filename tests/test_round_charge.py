@@ -1,5 +1,6 @@
 """`summarize_unit_retries` charges Build Cards, never runs: the first Build of a Unit is free and a later one is free
-only after a Verify pass of the Build Card before it. A charge is never refunded."""
+only after a Verify pass of the Build Card before it, unless it was requested for selected findings. A charge is never
+refunded."""
 
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.verification.panel import check_unit_retry_budget, summarize_unit_retries  # noqa: E402
 from factonio.verification.panel_parts.stamps import specialist_stamp_line  # noqa: E402
+from factonio.verification.review_correction import selected_findings_stamp  # noqa: E402
 
 CRASH = {"outcome": "crashed", "error": "pid 9 exited with code 1"}
 # One Build Card: 4 review handoffs, 3 owner waits, 4 worker crashes, then the current run.
@@ -216,6 +218,21 @@ class TestRoundCharge(unittest.TestCase):
         self.assertEqual(_retries([_card("b1"), cancelled, _card("c", "verify-code"), _card("b2")], passed), 0)
         self.assertEqual(_retries([_card("b1"), _card("c", "verify-code"), cancelled, _card("b2")], passed), 0)
         self.assertEqual(_retries([_card("b1"), cancelled], {"b1": [{}], "x": [CRASH]}), 1)  # it ran: counted
+
+    def test_round_charge_a_selected_retry_is_charged_once_whatever_the_round_said(self):
+        one, many = selected_findings_stamp(["t_c#1"]), selected_findings_stamp(["t_c#1", "t_c#2", "t_s#1"])
+        for verdict, stamp, expected in (
+            ("pass", one, 1), ("pass", many, 1), ("reject", many, 1), ("inconclusive", one, 1), ("pass", "", 0),
+            ("pass", f"\n## Unit\n{one}", 0), ("pass", "- Selected findings: `nope`\n", 0), ("pass", one + many, 0),
+        ):
+            with self.subTest(verdict=verdict, stamp=stamp):
+                tasks = [_card("b1", stamp=one), _card("c", "verify-code"), _card("b2", stamp=stamp)]
+                out = summarize_unit_retries(tasks, {"c": _said(verdict), "b2": TWELVE_RUNS}, max_retries=1)
+                self.assertEqual(out["by_card"], {"b1": 0, "c": 0, "b2": expected})
+                self.assertEqual((out["by_unit"]["u"]["retries"], out["by_unit"]["u"]["budget_exhausted"]),
+                                 (expected, expected == 1))
+        never_ran = _card("b2", status="cancelled", stamp=one)
+        self.assertEqual(_retries([_card("b1"), _card("c", "verify-code"), never_ran], {"c": _said("pass")}), 0)
 
     def test_round_charge_each_build_reads_only_the_build_before_it(self):
         tasks = [_card("b1"), _card("c1", "verify-code"), _card("b2"), _card("c2", "verify-code"), _card("b3"),

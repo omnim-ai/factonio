@@ -47,10 +47,11 @@ from ..foundation.vocabulary import (
     WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE, barrier_text as _barrier,
     DEFERRED_CRITERIA_CONTRACT, VERIFY_HANDOFF_PREFIX as VERIFY_HANDOFF_PREFIX, hidden_names as hidden_names,
 )
+from .deferred_criteria import deferred_kinds
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
-    deferred_kinds, explicit_verify_verdict, local_target_from_body, newest_verdict_run as _verdict_run, parse_json_dict,
+    explicit_verify_verdict, local_target_from_body, newest_verdict_run as _verdict_run, parse_json_dict,
     parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
@@ -830,7 +831,7 @@ def _shown_id(value: str) -> str:
     return f"`{value}`" if _FINDING_ID_RE.fullmatch(value) else "an id that is not a finding id"
 
 
-def _finding_failures(lane: str, n: int, item: Any) -> list[str]:
+def finding_failures(lane: str, n: int, item: Any) -> list[str]:
     if not isinstance(item, Mapping):
         return [f"findings[{n}] must be an object with rule, severity and kind"]
     out = [] if _nonblank(item.get("rule")) else [f"findings[{n}].rule must be a non-blank string"]
@@ -933,7 +934,7 @@ def verify_handoff_failures(lane: str, prior: Optional[Mapping[str, tuple[str, s
     if not isinstance(findings, list):
         failures.append("findings must be a list of finding objects (empty when there is none)")
         findings = []
-    failures += [line for n, item in enumerate(findings, start=1) for line in _finding_failures(lane, n, item)]
+    failures += [line for n, item in enumerate(findings, start=1) for line in finding_failures(lane, n, item)]
     if repro_detail and lane == "code":
         failures += [line for n, item in enumerate(findings, start=1) for line in _repro_failures(n, item)]
     failures += _coverage_failures(meta.get("coverage"))

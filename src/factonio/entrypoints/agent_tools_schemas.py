@@ -40,6 +40,16 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
             "description": "Local-only Retry: seed the worktree branch at this previous attempt's branch tip "
             "(publish_policy ask only; never changes the target base or Stacking).",
         },
+        "retry_finding_ids": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^t_[A-Za-z0-9_]+#[1-9][0-9]*$"},
+            "minItems": 1,
+            "uniqueItems": True,
+            "description": "Request one Retry for these findings of the Unit's current Verify round, as "
+            "`<reporting Card id>#<finding number from 1>`: open `code` findings (blocking or not) or findings of a "
+            "specialist `reject`, required or advisory. The Build continues the reviewed Change or local branch. Any "
+            "ineligible id refuses the whole request; the Retry limit applies.",
+        },
         "repro_test_path": {
             "type": "string",
             "description": "Optional absolute path of the `bug` regression test from define (metadata.repro_test_path); "

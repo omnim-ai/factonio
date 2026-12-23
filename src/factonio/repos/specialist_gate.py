@@ -352,6 +352,16 @@ def _history(repo: str, rounds: list[tuple[dict[str, Any], dict[str, Any], int]]
         for row, roster, index in rounds]
 
 
+def round_reviewers(entry: Mapping[str, Any], rows: Iterable[Mapping[str, Any]], tasks: list[dict[str, Any]],
+                    runs: Mapping[str, Any]) -> dict[str, Optional[list[dict[str, Any]]]]:
+    """``{round id: its rostered reviewers as reviewed (`_history`)}`` of ``spawn_verify`` ``rows`` over already read
+    Cards and runs (``None``: a malformed roster), required and advisory alike; `trail.db` read errors propagate."""
+    cards = _cards_of(tasks, runs, RepoRounds(_trail_rows(entry)).owners())
+    rosters = {str(row["id"]): (row, parse_roster(row["evidence"].get("specialists"))) for row in rows}
+    return {rid: None if roster is None else _history(str(entry["repo"]), [(dict(row), roster, 0)], cards)[0]["reviewers"]
+            for rid, (row, roster) in rosters.items()}
+
+
 Gathered = tuple[Optional[str], bool, list[tuple[dict[str, Any], Any]], dict[str, Any], list[dict[str, Any]]]
 _TRAIL_UNREADABLE = "trail.db could not be read"
 # Private `specialist_reviews` key (never served): the recorded rounds an active owner countersign covers.
