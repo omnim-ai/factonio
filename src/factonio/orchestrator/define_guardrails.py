@@ -186,7 +186,7 @@ def _has_task_dag(spec: str) -> bool:
     return False
 
 
-def _references_scenarios(spec: str, scenario_dir: Path, entries: tuple[tuple[str, str], ...]) -> bool:
+def references_scenarios(spec: str, scenario_dir: Path, entries: tuple[tuple[str, str], ...]) -> bool:
     needles = {str(scenario_dir)}
     for rel, kind in entries:
         if kind != "dir":
@@ -223,7 +223,7 @@ def _use_cases_line(name: str) -> str:
             "section, write no code fences, HTML or entities: no ``` or ~~~, `<` or `&`.")
 
 
-def _use_case_failures(name: str, text: str) -> list[str]:
+def use_case_failures(name: str, text: str) -> list[str]:
     try:
         complete = has_use_cases(text)
     except ImportError as exc:  # fail closed: without the CommonMark parser no heading can be trusted
@@ -232,17 +232,17 @@ def _use_case_failures(name: str, text: str) -> list[str]:
     return [] if complete else [_use_cases_line(name)]
 
 
-def _spec_failures(scenario_dir: Path, state: HandoffState) -> list[str]:
+def spec_failures(scenario_dir: Path, state: HandoffState) -> list[str]:
     spec = state.spec_text
     if spec is None:
         return ["spec_missing: spec.md is missing or empty at the Specification output path."]
     failures = []
     if not _has_task_dag(spec):
         failures.append("spec_task_dag_missing: spec.md has no `## Task DAG` section with a Unit line.")
-    if _references_scenarios(spec, scenario_dir, state.scenario_entries):
+    if references_scenarios(spec, scenario_dir, state.scenario_entries):
         failures.append("spec_references_hidden_scenarios: spec.md names the hidden scenario directory or one of "
                         "its files; describe the behaviour instead.")
-    return failures + _use_case_failures("spec.md", spec)
+    return failures + use_case_failures("spec.md", spec)
 
 
 def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str, ...]:
@@ -256,13 +256,13 @@ def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str,
         return () if state.report_ok else (
             "report_missing: the investigation report is missing or empty at the Investigation report path.",)
     assert card.scenario_dir is not None  # narrowed by _undeclared
-    failures = _spec_failures(card.scenario_dir, state)
+    failures = spec_failures(card.scenario_dir, state)
     failures += promise_changed_failures(card.amendment_stamped, card.amendment, state.spec_text,
                                          approved=state.promise_approved)
     if state.acceptance_text is None:
         failures.append("acceptance_missing: acceptance.md is missing or empty at the Acceptance Contract output path.")
     else:
-        failures += _use_case_failures("acceptance.md", state.acceptance_text)
+        failures += use_case_failures("acceptance.md", state.acceptance_text)
     if not any(kind == "file" and rel.endswith(".md") for rel, kind in state.scenario_entries):
         failures.append("scenarios_missing: the hidden scenario directory holds no non-empty prose .md file.")
     bad = [(rel, kind) for rel, kind in state.scenario_entries if kind != "dir" and not _is_prose(rel, kind)]
@@ -307,7 +307,7 @@ def _read_text(path: Optional[Path]) -> Optional[str]:
     return text if text else None
 
 
-def _scan_scenarios(root: Optional[Path]) -> tuple[tuple[str, str], ...]:
+def scan_scenarios(root: Optional[Path]) -> tuple[tuple[str, str], ...]:
     """Every entry under ``root`` (no symlink followed); ``()`` when ``root`` is undeclared, missing or not a
     directory. Any other `OSError` is re-raised without the path, so a refusal never names a scenario."""
     if root is None:
@@ -347,7 +347,7 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
         spec_text=_read_text(card.spec_path),
         acceptance_text=_read_text(card.acceptance_path),
         report_ok=_nonempty_readable(card.report_path),
-        scenario_entries=_scan_scenarios(card.scenario_dir),
+        scenario_entries=scan_scenarios(card.scenario_dir),
         promise_approved=promise_approval_recorded(card.card_id, card.workstream, card.unit, card.amendment),
     )
 

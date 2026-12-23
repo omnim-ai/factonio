@@ -875,6 +875,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "verification.retry_assessment": frozenset(),
     "verification.retry_wake_notice": frozenset(),
     "verification.review_correction": frozenset(),
+    "verification.plan_review": frozenset(),
 }
 
 
@@ -1382,6 +1383,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
     **_domain("orchestrator", "define_executable_tests", "define_use_cases", "direct_build_spec", "journey_receipts",
+              "plan_review",
               "mechanical_verify_gate",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs",
               "workstream_modes", "workstream_done", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",

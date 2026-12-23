@@ -33,6 +33,20 @@ def _read_regular_prefix(path: Path, byte_count: int) -> Optional[bytes]:
         return None
 
 
+def document_text(raw: bytes) -> str:
+    """The text of a public document read up to one byte past `DOCUMENT_MAX_BYTES`; ``ValueError`` with a fixed public
+    predicate when it is oversized, not UTF-8 or blank."""
+    if len(raw) > DOCUMENT_MAX_BYTES:
+        raise ValueError("is larger than 1 MiB")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("is not valid UTF-8") from None
+    if not text.strip():
+        raise ValueError("is blank")
+    return text
+
+
 def read_run_document(path: Path) -> Optional[str]:
     """The optional `acceptance.md` candidate check. The non-blank UTF-8 text of ``path`` when it is a regular
     non-symlink file of at most `DOCUMENT_MAX_BYTES` in a
@@ -42,13 +56,10 @@ def read_run_document(path: Path) -> Optional[str]:
     raw = _read_regular_prefix(path, DOCUMENT_MAX_BYTES + 1)
     if raw is None:
         return None
-    if len(raw) > DOCUMENT_MAX_BYTES:
-        return None
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
+        return document_text(raw)
+    except ValueError:
         return None
-    return text if text.strip() else None
 
 
 def _starts_with(path: Path, prefix: bytes) -> bool:

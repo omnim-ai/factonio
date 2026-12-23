@@ -471,6 +471,7 @@ _INVISIBLE = frozenset(
     [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, *range(0x180B, 0x1810), *range(0xFE00, 0xFE10),
      *range(0xE0100, 0xE01F0)]
 )
+INVISIBLE_CODE_POINTS = _INVISIBLE
 
 
 # Complete terminal escape sequences (7-bit ESC and 8-bit C1 forms). Deleting only the ESC byte

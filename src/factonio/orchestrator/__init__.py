@@ -146,6 +146,7 @@ if TYPE_CHECKING:
     from .panel import detail_pause_fields, evaluate_verification_panel, listed_paused, pause_fields, workstream_status
     from .pause_actions import pause_workstream
     from .pause_resume import resume_workstream
+    from .plan_review import current_plan
     from .mechanical_verify import run_mechanical_verify
     from .start import RECALL_SECTION_MAX_CHARS, start_workstream
     from .verify import spawn_verification_pair
@@ -214,6 +215,7 @@ else:
         "_enqueue_panel_attention=enqueue_panel_attention",
         ".pause_actions": "pause_workstream",
         ".pause_resume": "resume_workstream",
+        ".plan_review": "current_plan",
         ".mechanical_verify": "run_mechanical_verify run_mechanical_verification=run_mechanical_verify _mv_log=mv_log",
         ".start": "RECALL_SECTION_MAX_CHARS start_workstream _build_define_card=build_define_card",
         ".verify": "spawn_verification_pair",
@@ -228,6 +230,7 @@ __all__ = [
     "FormalContractEntry",
     "IMPL_PREFLIGHT_COMMANDS",
     "RECALL_SECTION_MAX_CHARS",
+    "current_plan",
     "detail_pause_fields",
     "evaluate_verification_panel",
     "listed_paused",
