@@ -881,6 +881,7 @@ class TestForgeRouting(unittest.TestCase):
         _git(home, "init", "--bare", "-q", "-b", "main", str(remote))
         checkout = _local_git(home, "gl", branch="main", origin="https://gitlab.com/grp/sub/app.git")
         _git(checkout, "remote", "add", "pushme", str(remote))
+        _git(checkout, "push", "-q", "pushme", "main")
         with _git_env():
             _git(checkout, "checkout", "-q", "-b", "feat/x")
             sha = _commit(checkout, {"x.txt": "x\n"}, "feat")
@@ -927,9 +928,96 @@ class TestForgeRouting(unittest.TestCase):
             self.assertEqual((pub["ok"], pub["refused"], pub["pushed"], pub["check"]),
                              (False, True, False, "invalid_input"))
             self.assertIn("forge must be one of", pub["error"])
-            self.assertEqual(_git(remote, "for-each-ref").strip(), "")
+            self.assertEqual(_git(remote, "for-each-ref", "--format=%(refname)").strip(), "refs/heads/main")
             (row,) = _trail_rows("publish_change")
             self.assertEqual(row["result"], "refused")
+
+    def test_gitlab_publish_checks_the_base_and_settles_a_failed_creation(self):
+        from factonio.repos import publish_pr
+        from tests._repo_fixtures import _trail_rows
+
+        def tag_only(remote: Path, checkout: Path) -> None:
+            _git(checkout, "push", "-q", "pushme", "main:refs/tags/main")
+            _git(remote, "symbolic-ref", "HEAD", "refs/heads/other")
+            _git(remote, "update-ref", "-d", "refs/heads/main")
+
+        def two_targets(remote: Path, checkout: Path) -> None:
+            for url in (str(remote), str(remote) + "2"):
+                _git(checkout, "remote", "set-url", "--add", "--push", "pushme", url)
+
+        def point_at(url: str) -> Any:
+            return lambda _remote, checkout: _git(checkout, "remote", "set-url", "pushme", url)
+
+        def slow(*_a: Any, **_k: Any) -> Any:
+            return subprocess.CompletedProcess(["glab"], 128, "", "Command timed out after 60 seconds")
+
+        refused = subprocess.CompletedProcess(["glab"], 1, "", "POST https://gitlab.com/api: 403 {message: Forbidden}")
+        missing = "Base branch 'main' does not exist on grp/sub/app"
+        failed = "Could not check base branch 'main' on grp/sub/app. Nothing was pushed."
+        cases: dict[str, tuple[Any, Any, str, bool, str, bool]] = {
+            "only a tag": (tag_only, None, "base_missing", True, missing, False),
+            "unreachable": (point_at("/nonexistent/r.git"), None, "base_check_failed", False, failed, False),
+            "two push targets": (two_targets, None, "base_check_failed", False, failed, False),
+            "another repository": (point_at("https://u:s3cret@gitlab.com/grp/other.git"), None, "base_check_failed",
+                                   False, failed, False),
+            "refused": (None, lambda *_a, **_k: refused, "create_failed", False, "was deleted", False),
+            "timed out": (None, slow, "create_failed", False, "a Change may exist", True),
+        }
+        for name, (prepare, glab, check, is_refusal, says, stays) in cases.items():
+            with self.subTest(case=name), isolated_hermes_home(stores=True) as home:
+                checkout, remote, sha = self._gitlab_publish_fixture(home)
+                if prepare:
+                    prepare(remote, checkout)
+                with mock.patch("factonio.adapters.forges.gitlab.run_glab",
+                                side_effect=glab or AssertionError("no creation")):
+                    pub = publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
+                self.assertEqual((pub["check"], pub["refused"], pub["pushed"], pub["created"], pub["ok"]),
+                                 (check, is_refusal, check == "create_failed", False, False), pub)
+                self.assertIn(says, pub["error"])
+                self.assertNotIn("s3cret", json.dumps(pub))
+                refs = _git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/feat").split()
+                self.assertEqual(refs, ["refs/heads/feat/x"] if stays else [])
+                (row,) = _trail_rows("publish_change")
+                self.assertEqual((row["result"], row["why"], row["evidence"]["gate"]["check"]),
+                                 ("refused" if is_refusal else "error", pub["error"], check))
+
+    def test_remote_base_facts_are_never_guessed(self):
+        from factonio.foundation.ports import RepoIdentity
+        from factonio.repos.repo_origin import remote_names_repo
+        from factonio.verification import publish_remote as core
+
+        ref, sha = "refs/heads/main", "a" * 40
+        for want, rc, out in (("present", 0, f"{sha}\t{ref}\n"), ("missing", 2, ""), ("unknown", 0, ""),
+                              ("unknown", 0, f"{sha}\trefs/tags/main\n"), ("unknown", 0, f"{sha[:12]}\t{ref}\n"),
+                              ("unknown", 0, f"{sha}\t{ref}\n{sha}\t{ref}\n"), ("unknown", 128, ""),
+                              ("unknown", 0, f"{sha}\t{ref}\nnoise\n"), ("unknown", 2, "noise\n")):
+            with self.subTest(rc=rc, out=out):
+                self.assertEqual(core.lookup_state(rc, out, ref), want)
+        seen = {"state": "present", "started_ms": 1_000}
+        states = [core.observed_state(seen, at) for at in (999, 1_000, 999 + core.VALID_FOR_MS, 1_000 + core.VALID_FOR_MS)]
+        self.assertEqual(states, ["unknown", "present", "present", "unknown"])
+        self.assertEqual([core.is_due(o, 1_000 + core.REFRESH_AFTER_MS) for o in (None, seen)], [True, True])
+        self.assertFalse(core.is_due(seen, 1_001))
+
+        spec = f"{sha}:refs/heads/x"
+        for want, out in (("new", f"To r\n*\t{spec}\t[new branch]\nDone\n"), ("existing", f"=\t{spec}\t[up to date]\n"),
+                          ("existing", f" \t{spec}\ta..b\n"), ("unproven", "Done\n"), ("unproven", f"!\t{spec}\tno\n"),
+                          ("unproven", f"*\t{spec}\tn\n=\t{spec}\tn\n"), ("unproven", f"*\t{sha}:refs/heads/xy\tn\n")):
+            with self.subTest(out=out):
+                self.assertEqual(core.push_ownership(out, sha, "x"), want)
+
+        gitlab = RepoIdentity("gitlab", None, "grp/sub/app", "s")
+        selfhosted = RepoIdentity("gitlab", "git.acme.dev:8443", "grp/app", "s")
+        github = RepoIdentity("github", None, "acme/app", "s")
+        for want_ok, ident, url in (
+            (True, gitlab, "git@gitlab.com:grp/sub/app.git"), (True, gitlab, "https://t:k@GitLab.com/Grp/sub/app"),
+            (False, gitlab, "https://gitlab.com/grp/app.git"), (False, gitlab, "https://gitlab.com.evil.dev/grp/sub/app"),
+            (True, selfhosted, "https://git.acme.dev:8443/grp/app.git"), (True, selfhosted, "ssh://git@git.acme.dev:22/grp/app"),
+            (False, selfhosted, "https://git.acme.dev/grp/app.git"), (False, github, "git@gitlab.com:acme/app.git"),
+            (True, github, "ssh://git@ssh.github.com:443/acme/app.git"), (False, github, "https://github.com/acme/app?x=1"),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(remote_names_repo(url, ident), want_ok)
 
     def test_gate_fetch_falls_back_to_the_mr_head_ref_when_the_head_branch_fetch_times_out(self):
         from factonio.config.config import get_repo

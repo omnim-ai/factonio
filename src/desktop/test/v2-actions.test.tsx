@@ -146,7 +146,7 @@ describe('ActionV2 executor', () => {
 
 const h = (type: unknown, props: Rec): unknown => ({ type, props, key: null })
 
-function mountControl(a: ActionV2, handler?: (path: string, opts?: PluginRestOptions) => unknown) {
+function mountControl(a: ActionV2 | (() => ActionV2), handler?: (path: string, opts?: PluginRestOptions) => unknown) {
   const { ctx, calls } = fakeCtx(handler)
   const hooks = new Hooks()
   afterAll(() => { hooks.unmount() })
@@ -154,7 +154,7 @@ function mountControl(a: ActionV2, handler?: (path: string, opts?: PluginRestOpt
   const render = () => {
     env.hooks = hooks
     env.client = client
-    const tree = expand(h(ActionControl, { ctx, action: a }))
+    const tree = expand(h(ActionControl, { ctx, action: typeof a === 'function' ? a() : a }))
     hooks.gc()
     hooks.flush()
     return tree
@@ -212,6 +212,33 @@ describe('ActionControl', () => {
     const reason = get(tree, byAttr('id', b.props['aria-describedby']))
     expect([b.props['disabled'], normText(reason)]).toEqual([true, 'Waiting for CI on the exact head.'])
     expect(m.calls).toEqual([])
+  })
+
+  test('publish: pins (base included) post once, and the whole failure stays readable once a refresh disables the action', async () => {
+    const reason = "Base branch 'redesign' does not exist on acme/api"
+    const lookup = "Could not check base branch 'redesign' on acme/api. Nothing was pushed."
+    const orphan = "Pushed origin/feat/x, but could not create a Change against 'redesign' on acme/api. gh pr create failed. The remote branch origin/feat/x was retained: it existed before this attempt. Inspect origin/feat/x."
+    const pins = { repo: 'acme/api', branch: 'feat/x', expected_head_sha: HEAD, base_branch: 'redesign' }
+    const alerts = (tree: unknown) => findAll(tree, byAttr('role', 'alert')).map(a => normText(a.node))
+    for (const [status, message, disabled, shown] of [
+      [409, reason, reason, []], [502, lookup, "Base branch 'redesign' has not yet been confirmed on acme/api.", [lookup]], [502, orphan, null, [orphan]],
+    ] as const) {
+      const gate = deferred<unknown>()
+      let served = action({ kind: 'publish_change', label: 'Publish change', endpoint: '/publish-change', confirmation: 'hold_or_sha', pins })
+      const m = mountControl(() => served, () => gate.promise)
+      press(button(m.render(), 'type-sha'), 'onClick')
+      type(button(m.render(), 'sha'), 'a1b2c3d')
+      await settle()
+      if (disabled !== null) served = { ...served, enabled: false, disabled_reason: disabled }
+      m.render() // the refresh lands while the post is still pending
+      gate.reject({ status, body: { detail: { ok: false, error: message } } })
+      await settle()
+      const tree = m.render()
+      expect(alerts(tree)).toEqual([...shown])
+      expect(normText(tree).split(message)).toHaveLength(2)
+      expect(bodies(m.calls)).toEqual([{ ...pins, confirmed: true }])
+      if (disabled !== null) expect([find(tree, byAttr('data-action', 'sha')), get(tree, n => n.type === 'button').props['disabled']]).toEqual([null, true])
+    }
   })
 
   test('confirm opens an inline step with the consequence and inputs (required, max_length); Cancel posts nothing', async () => {

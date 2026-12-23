@@ -452,6 +452,15 @@ def seed_local_verification(repo: str, branch: str, sha: str, base: str = "main"
     return ids
 
 
+def published_bases(state: str = "present", *, repo: str = "acme/api", base: str = "main") -> Any:
+    """The `PublishBases` of one read in which ``base`` of the registered GitHub ``repo`` reads as ``state``."""
+    from factonio.projections.workstream_units import PublishBases
+    from factonio.trail import base_key
+
+    remote = {"forge": "github", "host": None, "repo": repo, "checkout": "/src/api", "remote": "origin", "base": ""}
+    return PublishBases({repo: remote}, {base_key({**remote, "base": base}): state})
+
+
 def _task_count() -> int:
     from hermes_cli.kanban_db_connect import connect_closing
 

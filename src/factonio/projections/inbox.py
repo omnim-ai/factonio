@@ -182,16 +182,17 @@ def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], comm
 
 def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],
                roots: Sequence[str] = (), retry: Optional[Mapping[str, Any]] = None) -> list[Item]:
-    """``publish_change`` (a publishable unit), ``land_change`` (an enabled land action: verified, Merge Gate green at
+    """``publish_change`` (an enabled publish action), ``land_change`` (an enabled land action: verified, Merge Gate green at
     head, policy ``ask``), ``review_rejection`` (a countersign action, in its `rejection_lane`: while a Build retry
     runs, its disabled reason is the retry context and sentence) and ``specialist_rejection`` (the served
     ``countersign_specialists`` action of its ``specialist_review``, in the same lanes; pending reviews have none)."""
     ident = (detail["workstream"], unit["key"])
     common: dict[str, Any] = {**base, "unit_key": unit["key"], "created_ms": _unit_ms(unit), "title": unit["title"], "roots": roots}
     out = retry_item(unit, retry, common)
-    if unit["state"] == "human":
-        out.append(make_item("publish_change", ident, context=detail["title"], reason=PUBLISH_REASON,
-                             actions_=_of_kind(unit, "publish_change"), **common))
+    publish = [a for a in _of_kind(unit, "publish_change") if a["enabled"]]
+    if publish:
+        out.append(make_item("publish_change", ident, context=detail["title"], reason=PUBLISH_REASON, actions_=publish,
+                             **common))
     land = [a for a in _of_kind(unit, "land_change") if a["enabled"]]
     if land:
         number = (unit.get("change") or {}).get("change_id")

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from ..foundation.ports import RepoIdentity
 from ..foundation.validators import (
     DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, parse_forge_repo_spec, is_network_remote_url, normalize_repo,
 )
@@ -77,6 +78,24 @@ def parse_github_origin(url: str, *, host: Optional[str] = None) -> Optional[str
         )[0]
     except ValueError:
         return None
+
+
+# The forges' own SSH-over-443 hosts.
+_SSH_HOST_ALIASES = {"ssh.github.com": DEFAULT_GITHUB_HOST, "altssh.gitlab.com": DEFAULT_GITLAB_HOST}
+
+
+def remote_names_repo(url: str, ident: RepoIdentity) -> bool:
+    """Whether the network remote ``url`` is the registered Repository on its registered host (GitHub or GitLab, nested
+    paths included). A port counts only for an ``http(s)`` URL of a host registered with one: an SSH port is transport."""
+    split = _split_origin(url)
+    if split is None or not split[0].isascii():
+        return False
+    want = ident.host or (DEFAULT_GITLAB_HOST if ident.forge == "gitlab" else DEFAULT_GITHUB_HOST)
+    host = split[0].lower()
+    if ":" not in want or not url.lower().startswith(("http://", "https://")):
+        want, host = want.partition(":")[0], host.partition(":")[0]
+    return _SSH_HOST_ALIASES.get(host, host) == want and \
+        split[1].strip("/").removesuffix(".git").lower() == ident.path.lower()
 
 
 def git_origin_url(path: Path) -> Optional[str]:

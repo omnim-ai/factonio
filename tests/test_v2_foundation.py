@@ -1176,5 +1176,186 @@ class TestV2Refresh(unittest.TestCase):
             self.assertEqual(gate.call_count, 1)
 
 
+class TestPublishAvailability(unittest.TestCase):
+    """The remote base of a locally verified Unit through the real routes: a real bare origin and the real background
+    refresh, whose completion each test awaits; the forge only ever answers through a fake ``gh``."""
+
+    def setUp(self) -> None:
+        from factonio import repos, trail
+        from factonio.repos import base_refresh
+        from factonio.verification import publish_remote
+        from tests import _repo_fixtures as rf
+
+        self.repos, self.trail, self.refresh, self.core, self.rf = repos, trail, base_refresh, publish_remote, rf
+        self.enterContext(rf._git_env())
+        self.home = self.enterContext(isolated_hermes_home(stores=True))
+        self.fx = rf.PublishFixture(self.home)
+        self._build("t-pub", "acme/sample", self.fx.sha)
+        self.api, self.client = _client()
+        self.addCleanup(self._settle)
+
+    def _build(self, workstream: str, repo: str, sha: str, branch: str = "feat/x", base: str = "main") -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        body = f"- Repository: `{repo}`\n- Local branch target: `{branch}` (base=`{base}`, head=`{sha}`)\n"
+        with connect_closing() as conn:
+            card = kb.create_task(conn, title=f"[build] {branch}", body=body, assignee="factonio", tenant=workstream,
+                                  skills=["factonio:build"])
+        self.rf._complete(card, None)
+
+    def _settle(self) -> None:
+        for thread in list(self.refresh._WORKERS):
+            thread.join(30)
+
+    def _post(self, body: dict[str, Any]) -> None:
+        res = self.client.post(f"{API}/v2/refresh", json=body)
+        self.assertEqual((res.status_code, sorted(res.json())), (202, ["gate_refresh_kicked", "summaries_kicked"]))
+        self._settle()
+
+    def _later(self) -> Any:
+        """The refresh cadence has passed: every stored observation is due but still valid."""
+        return mock.patch.object(self.core, "REFRESH_AFTER_MS", 0)
+
+    def _served(self, workstream: str = "t-pub") -> tuple[str, bool, int, int, int]:
+        """``(badge, publish enabled, needs of the list row, of the detail, publish items)``, as every GET agrees."""
+        page = self.client.get(f"{API}/v2/workstreams").json()["workstreams"]
+        [row] = [w for w in page if w["workstream"] == workstream]
+        detail = self.client.get(f"{API}/v2/workstreams/{workstream}").json()
+        items = [i for i in self.client.get(f"{API}/v2/inbox").json()["items"]
+                 if i["kind"] == "publish_change" and i["workstream"] == workstream]
+        [unit], [short] = detail["units"], row["units"]
+        self.assertEqual([unit[k] for k in ("badge", "tone", "activity", "status_line")],
+                         [short[k] for k in ("badge", "tone", "activity", "status_line")])
+        [action] = [a for a in unit["actions"] if a["kind"] == "publish_change"]
+        for item in items:
+            self.assertEqual(self.client.get(f"{API}/v2/inbox/{item['id']}").json()["item"]["actions"], [action])
+        self.action = action
+        return unit["badge"], action["enabled"], row["needs_you_count"], detail["needs_you_count"], len(items)
+
+    READY, BLOCKED, CHECKING = ("Ready to publish", True, 1, 1, 1), ("Blocked", False, 0, 0, 0), ("Checking", False, 0, 0, 0)
+
+    def test_refresh_follows_deletion_and_restoration_without_any_card_write(self):
+        rf, fx = self.rf, self.fx
+        self.assertEqual(self._served(), self.CHECKING)
+        cursor = self.client.get(f"{API}/v2/events").json()["cursor"]
+        self._post({"workstream": "t-pub"})
+        self.assertEqual(self._served(), self.READY)
+        self.assertEqual(self.action["pins"]["base_branch"], "main")
+        events = self.client.get(f"{API}/v2/events", params={"since": cursor}).json()["events"]
+        self.assertLessEqual({("workstream", "*"), ("inbox", "*"), ("status", "*")}, {(e["entity"], e["id"]) for e in events})
+        rf._git(fx.origin, "update-ref", "-d", "refs/heads/main")
+        self._post({"workstream": "t-pub"})
+        self.assertEqual(self._served(), self.READY)  # not due yet: the cadence bounds remote reads
+        with self._later():
+            self._post({})
+            self.assertEqual(self._served(), self.BLOCKED)
+            self.assertEqual(self.action["disabled_reason"], "Base branch 'main' does not exist on acme/sample")
+            rf._git(fx.origin, "update-ref", "refs/heads/main", fx.base_sha)
+            self._post({})
+            self.assertEqual(self._served(), self.READY)
+            fx.origin.rename(fx.origin.with_name("gone.git"))
+            self._post({})
+        self.assertEqual(self._served(), self.CHECKING)
+
+    def test_a_warm_view_expires_with_its_observation_and_reads_start_nothing(self):
+        self._post({})
+        self.assertEqual(self._served(), self.READY)
+        before = _snapshot(self.home)
+        with mock.patch("subprocess.run", side_effect=AssertionError("git")), \
+                mock.patch("subprocess.Popen", side_effect=AssertionError("git")), \
+                mock.patch.object(self.refresh, "check_base", side_effect=AssertionError("probe")):
+            self.assertEqual(self._served(), self.READY)
+            with mock.patch.object(self.core, "VALID_FOR_MS", 0):
+                self.assertEqual(self._served(), self.CHECKING)
+            self.assertEqual(self._served(), self.READY)
+        self.assertEqual(self.refresh._WORKERS, [])
+        after = _snapshot(self.home)
+        self.assertEqual({k for k in set(before) | set(after) if before.get(k) != after.get(k)
+                          and not k.endswith(("-wal", "-shm"))}, set())
+
+    def test_an_observation_change_reprojects_only_its_own_workstream(self):
+        from factonio.projections import workstreams as ws
+
+        self.rf._register(self.home, "acme/other")
+        self.rf.seed_local_verification("acme/other", "feat/x", self.fx.sha, workstream="t-other")
+        self._build("t-other", "acme/other", self.fx.sha)
+        self._post({"workstream": "t-pub"})  # `acme/other` has the same branch and base names, and no usable checkout
+        self.assertEqual((self._served(), self._served("t-other")), (self.READY, self.CHECKING))
+        self.rf._git(self.fx.origin, "update-ref", "-d", "refs/heads/main")
+        projected: list[str] = []
+        real = ws._project_batch
+        with self._later(), mock.patch.object(ws, "_project_batch",
+                                              side_effect=lambda own, *a: projected.extend(own) or real(own, *a)):
+            self._post({"workstream": "t-pub"})
+            self.assertEqual((self._served(), self._served("t-other")), (self.BLOCKED, self.CHECKING))
+        self.assertEqual(set(projected), {"t-pub"})
+
+    def test_a_stalled_remote_delays_no_response_and_every_candidate_is_checked_once(self):
+        for i in range(7):  # more candidates than workers, each on its own base
+            self.rf.seed_local_verification("acme/sample", f"feat/{i}", self.fx.sha, f"base-{i}", workstream=f"t-{i}")
+            self._build(f"t-{i}", "acme/sample", self.fx.sha, f"feat/{i}", f"base-{i}")
+        release, asked = threading.Event(), list[str]()
+
+        def stalled(_entry: Any, _cwd: Any, _remote: str, base: str) -> None:
+            asked.append(base)
+            release.wait(20)
+
+        with mock.patch.object(self.refresh, "check_base", stalled):
+            started = time.monotonic()
+            for body in ({}, {"workstream": "t-3"}, {}):
+                self.assertEqual(self.client.post(f"{API}/v2/refresh", json=body).status_code, 202)
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertLessEqual(len(asked), self.refresh.MAX_WORKERS)
+            release.set()
+            self._settle()
+        self.assertEqual(sorted(asked), sorted(["main", *(f"base-{i}" for i in range(7))]))
+
+    def test_a_late_older_result_never_replaces_a_newer_one(self):
+        target, now = {**dict.fromkeys(self.trail.remote_bases.TARGET_KEYS, "x")}, int(time.time() * 1000)
+        for state, started_ms, stored, kept in (("missing", now, True, "missing"), ("present", now - 1, False, "missing"),
+                                                ("present", now, False, "missing"), ("present", now + 1, True, "present")):
+            with self.subTest(state=state, started_ms=started_ms - now):
+                self.assertIs(self.trail.record_remote_base(target, state, started_ms), stored)
+                self.assertEqual(self.trail.read_remote_bases()[self.trail.base_key(target)]["state"], kept)
+
+    def test_confirming_a_stale_ready_action_is_refused_by_the_live_check(self):
+        fx, row = self.fx, lambda: self.rf._trail_rows("publish_change", "t-pub")[0]
+        self._post({})
+        self.assertEqual(self._served(), self.READY)
+        pins = {**self.action["pins"], "confirmed": True}
+        url = f"{API}/publish-change"
+        self.assertEqual(self.client.post(url, json={**pins, "base_branch": "dev"}).status_code, 409)
+
+        self.rf._git(fx.origin, "update-ref", "-d", "refs/heads/main")
+        res = self.client.post(url, json=pins)
+        self.assertEqual((res.status_code, res.json()["detail"]["check"], res.json()["detail"]["pushed"]),
+                         (409, "base_missing", False))
+        self.assertEqual(res.json()["detail"]["error"], "Base branch 'main' does not exist on acme/sample")
+        self.assertEqual(self._served(), self.BLOCKED)  # the refusal is the newest observation
+
+        fx.origin.rename(fx.origin.with_name("gone.git"))
+        res = self.client.post(url, json=pins)
+        self.assertEqual((res.status_code, res.json()["detail"]["check"]), (502, "base_check_failed"))
+        self.assertEqual(res.json()["detail"]["error"],
+                         "Could not check base branch 'main' on acme/sample. Nothing was pushed.")
+        self.assertEqual(self._served(), self.CHECKING)
+        fx.origin.with_name("gone.git").rename(fx.origin)
+        self.rf._git(fx.origin, "update-ref", "refs/heads/main", fx.base_sha)
+        self.assertIsNone(fx.origin_ref("feat/x"))
+
+        del pins["base_branch"]  # an older client: the verified base still applies
+        with mock.patch.object(self.repos, "_run_gh", self.rf.PublishGh(head=fx.sha, create_rc=1)):
+            res = self.client.post(url, json=pins)
+        detail = res.json()["detail"]
+        self.assertEqual((res.status_code, detail["check"], detail["rollback"]["status"], detail["remote"]),
+                         (502, "create_failed", "deleted", "origin"))
+        self.assertIn("The remote branch origin/feat/x was deleted", detail["error"])
+        self.assertIsNone(fx.origin_ref("feat/x"))
+        self.assertEqual((row()["why"], row()["evidence"]["rollback"]), (detail["error"], detail["rollback"]))
+        with mock.patch.object(self.repos, "_run_gh", self.rf.PublishGh(head=fx.sha)):
+            self.assertEqual(self.client.post(url, json=pins).status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main()

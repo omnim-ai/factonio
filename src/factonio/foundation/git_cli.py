@@ -267,6 +267,19 @@ def run_git(
     )
 
 
+def run_git_lookup(args: list[str], *, cwd: PathLike, timeout: float, env: Mapping[str, str]
+                   ) -> subprocess.CompletedProcess:
+    """A remote-reading Git command that can neither prompt nor outlive ``timeout``: it runs in its own session (no
+    terminal, no SSH passphrase dialog), and a timeout kills the transport helper too, which would otherwise keep
+    waiting on a stalled remote."""
+    quiet = {**{k: v for k, v in env.items() if k != "SSH_ASKPASS"}, "GIT_TERMINAL_PROMPT": "0",
+             "SSH_ASKPASS_REQUIRE": "never", "GCM_INTERACTIVE": "never"}
+    done = run_process_captured(["git", *args], cwd, timeout, quiet, max_output_chars=1 << 20)
+    if done["timed_out"]:
+        raise subprocess.TimeoutExpired(["git", *args], timeout)
+    return subprocess.CompletedProcess(["git", *args], done["exit_code"], done["stdout"], done["stderr"])
+
+
 def run_git_ro(
     args: list[str],
     *,

@@ -272,7 +272,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual((res["head_sha"], res["expected_head_sha"]), (fx.sha, fx.sha))
             self.assertEqual((res["branch"], res["base_branch"]), ("feat/x", "main"))
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
-            self.assertIn(["push", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
+            self.assertIn(["push", "--porcelain", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
 
             create = next(c for c in gh.calls if c[:2] == ["pr", "create"])
             self.assertEqual(
@@ -306,6 +306,7 @@ class TestPublishPr(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home, verified_base="release")
             _git(fx.local, "branch", "release", fx.base_sha)
+            _git(fx.local, "push", "-q", "origin", "release")
             body = fx.local / "docs" / "briefing.md"
             body.parent.mkdir()
             body.write_text("Ünïcode body `$(rm -rf /)`\n", encoding="utf-8")
@@ -567,10 +568,10 @@ class TestPublishPr(unittest.TestCase):
     def test_push_failure_is_error_without_gh(self):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home)
-            _git(fx.local, "remote", "set-url", "origin", str(home / "missing-origin.git"))
+            _origin_hook(fx, "pre-receive", "exit 1")  # the base lookup succeeds, then the push is rejected
             gh = PublishGh(head=fx.sha)
             res, git_calls = self._publish(fx, gh)
-            self.assertIn(["push", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
+            self.assertIn(["push", "--porcelain", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
             self.assertFalse(res["ok"])
             self.assertFalse(res["refused"])
             self.assertEqual((res["pushed"], res["created"], res["published"]), (False, False, False))
@@ -586,7 +587,8 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual((res["ok"], res["pushed"], res["created"], res["published"]), (False, True, False, False))
             self.assertIn("gh pr create failed", res["error"])
             self.assertFalse(Path(gh.body_path).exists())
-            self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
+            self.assertIsNone(fx.origin_ref("feat/x"))
+            self.assertEqual(res["rollback"]["status"], "deleted")
             self.assertFalse(any(c[:2] == ["pr", "view"] for c in gh.calls))
             self.assertEqual(_publish_rows()[0]["result"], "error")
 
@@ -1878,6 +1880,86 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
                         self.assertEqual(kick.call_args.args[0], [{
                             "forge": "github", "repo": fx.REPO, "repo_slug": "acme-api", "change_id": fx.CHANGE_ID,
                             "head_sha": fx.SHA, "merged": False}])
+
+
+def _origin_hook(fx: PublishFixture, name: str, line: str) -> None:
+    hook = fx.origin / "hooks" / name
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\n{line}\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+
+class TestPublishRollback(unittest.TestCase):
+    """A pushed branch whose Change was not created: actual remote ref, result and the one Trail row, per cause."""
+
+    REFUSED = "HTTP 403: Resource not accessible token=ghp_s3cret /home/me/.config"
+
+    def _attempt(self, *, before=None, create=None, stderr=REFUSED):
+        """``(result, row, origin feat/x, pushed sha, base sha)``; ``before(fx)`` prepares the remote and
+        ``create(fx)`` runs while the forge handles the request."""
+        from factonio import repos
+
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            fx = PublishFixture(home)
+            if before:
+                before(fx)
+
+            def gh(args, **_kw):
+                self.assertEqual(args[:2], ["pr", "create"])
+                if create:
+                    create(fx)
+                return subprocess.CompletedProcess(args, 1, "", stderr)
+
+            with mock.patch.object(repos, "_run_gh", gh):
+                res = repos.publish_pr("acme/sample", "feat/x", expected_head_sha=fx.sha, title="T", workstream="t-pub")
+            (row,) = _publish_rows()
+            self.assertEqual(_git(fx.local, "rev-parse", "feat/x"), fx.sha)
+            self.assertEqual([res[k] for k in ("ok", "refused", "check", "pushed", "created", "published")],
+                             [False, False, "create_failed", True, False, False])
+            self.assertEqual((res["remote"], res["branch"], res["head_sha"]), ("origin", "feat/x", fx.sha))
+            self.assertEqual((row["result"], row["why"], row["evidence"]["rollback"], row["evidence"]["remote"]),
+                             ("error", res["error"], res["rollback"], "origin"))
+            self.assertEqual(row["evidence"]["gate"],
+                             {"check": "create_failed", "pushed": True, "created": False, "published": False})
+            for text in (res["error"], res["rollback"]["reason"]):
+                self.assertNotRegex(text, "ghp_|/home/|403")
+            self.assertIn("on acme/sample", res["error"])
+            return res, fx.origin_ref("feat/x"), fx.sha, fx.base_sha
+
+    def test_only_an_unchanged_branch_this_push_created_is_deleted(self):
+        def advance(fx):  # another writer moves the branch before cleanup
+            _git(fx.origin, "update-ref", "refs/heads/feat/x", fx.base_sha)
+
+        def seed(sha):
+            return lambda fx: _git(fx.local, "push", "-q", "origin", f"{getattr(fx, sha)}:refs/heads/feat/x")
+
+        cases = {
+            "new": ({}, "deleted", None, "was deleted"),
+            "fast-forwarded": ({"before": seed("base_sha")}, "retained", "sha", "existed before"),
+            "same tip": ({"before": seed("sha")}, "retained", "sha", "existed before"),
+            "moved": ({"create": advance}, "failed", "base", "changed after the push"),
+            "deletion denied": ({"before": lambda fx: _git(fx.origin, "config", "receive.denyDeletes", "true")},
+                                "failed", "sha", "did not confirm the deletion"),
+        }
+        for name, (kw, status, left, says) in cases.items():
+            with self.subTest(case=name):
+                res, ref, sha, base = self._attempt(**kw)
+                self.assertEqual((res["rollback"]["status"], ref), (status, {None: None, "sha": sha, "base": base}[left]))
+                self.assertIn(says, res["error"])
+                self.assertEqual("Inspect origin/feat/x" in res["error"], status != "deleted")
+
+    def test_an_uncertain_creation_keeps_the_branch(self):
+        def lost(_fx):
+            raise subprocess.TimeoutExpired(["gh"], 60)
+
+        exists = 'already exists:\nhttps://github.com/acme/sample/pull/5'
+        for name, kw in {"timeout": {"create": lost}, "bad gateway": {"stderr": "HTTP 502: Bad Gateway"},
+                         "unrecognized": {"stderr": "boom"}, "existing Change": {"stderr": exists}}.items():
+            with self.subTest(case=name):
+                res, ref, sha, _ = self._attempt(**kw)
+                self.assertEqual((res["rollback"]["status"], ref), ("retained", sha))
+                self.assertIn("could not be confirmed", res["error"])
+                self.assertIn("a Change may exist", res["error"])
 
 
 class TestPublishMissingBase(unittest.TestCase):

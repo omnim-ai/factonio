@@ -29,8 +29,10 @@ from ..metrics.workstream_summary.core import low_text
 from ..metrics.workstream_summary.evidence import (
     EMPTY_EVIDENCE, RoundPlan, UnitEvidence, active_checks, receipt_index, round_plan,
 )
+from ..trail import base_key
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.panel import summarize_unit_retries
+from ..verification.publish_remote import UNAVAILABLE_WORDS, UNKNOWN
 from . import taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
@@ -169,6 +171,27 @@ def round_clock(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tuple
 
 
 @dataclass(frozen=True)
+class PublishBases:
+    """The remote base observations of one read. ``remotes``: lowercase registered Repository -> its observation target
+    without a base; ``states``: `trail.base_key` -> the state it reads as at the read."""
+
+    remotes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    states: Mapping[str, str] = field(default_factory=dict)
+
+    def target(self, repo: str, base: Optional[str]) -> Optional[dict[str, Any]]:
+        """The observation target of ``base`` on ``repo``; ``None`` when there is nothing to check."""
+        remote = self.remotes.get(repo.strip().lower())
+        return None if remote is None or base is None else {**remote, "base": base}
+
+    def state(self, repo: str, base: Optional[str]) -> str:
+        target = self.target(repo, base)
+        return UNKNOWN if target is None else self.states.get(base_key(target), UNKNOWN)
+
+
+NO_PUBLISH_BASES = PublishBases()
+
+
+@dataclass(frozen=True)
 class WorkstreamFacts:
     """Everything `project_workstream` reads, already loaded (no I/O in the core)."""
 
@@ -197,6 +220,7 @@ class WorkstreamFacts:
     retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
     builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)
     stacks: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # Build id -> `stack_parent.evidence`
+    publish_bases: PublishBases = NO_PUBLISH_BASES  # remote base observations of the read (none: nothing publishable)
 
     @cached_property
     def evidence(self) -> UnitEvidence:
@@ -642,17 +666,31 @@ def unit_word(badge: Any, tone: Optional[str], state: str, change_state: Optiona
 
 def unit_activity(unit: Mapping[str, Any]) -> str:
     """The served unit's coarse `UNIT_ACTIVITIES` code: ``merged``, ``waiting`` at a stopped Retry limit,
-    ``needs_you`` (a needs-you ``need``, a publishable or needs-input unit), then the live unit ``state`` (``attention``, ``running`` for running or waiting
+    ``needs_you`` (a needs-you ``need``, a needs-input unit or a verified one whose Publish is not on hold), then the live unit ``state`` (``attention``, ``running`` for running or waiting
     on CI, ``queued``) over a ``closed`` unmerged Change, else ``waiting`` (verified or countersigned, not merged)."""
     if unit["merge_state"] == "merged":
         return "merged"
     if (unit.get("retry_limit") or {}).get("state") == "stopped":
         return "waiting"  # the owner chose a verification fix: no Build follows, nothing is asked of them
-    if unit["need"] is not None or unit["state"] in ("human", "needs_input"):
+    if unit["need"] is not None or unit["state"] == "needs_input" or (
+            unit["state"] == "human" and unit.get("badge") not in PUBLISH_HOLD_LINES):
         return "needs_you"
     if live := _STATE_ACTIVITY.get(str(unit["state"])):
         return live
     return "closed" if (unit["change"] or {}).get("state") == "closed" else "waiting"
+
+
+# The badge of a verified Unit whose Publish is unavailable -> its status line (`publish_remote.UNAVAILABLE_WORDS`).
+PUBLISH_HOLD_LINES: dict[str, str] = {badge: line for badge, _, line in UNAVAILABLE_WORDS.values()}
+
+
+def publish_hold(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[tuple[str, str]]:
+    """``(badge, tone)`` of an unmerged Unit row whose only publication is disabled, else ``None``."""
+    held = [a["pins"] for a in unit["actions"] if a["kind"] == "publish_change" and not a["enabled"]]
+    if unit["merged"] or not held:
+        return None
+    state = facts.publish_bases.state(held[0]["repo"], held[0].get("base_branch"))
+    return UNAVAILABLE_WORDS[state][:2]
 
 
 def activity_rank(unit: Mapping[str, Any]) -> int:

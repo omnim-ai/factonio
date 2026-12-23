@@ -229,14 +229,14 @@ export function taxonomyLabel(taxonomy: TaxonomyResponse | null | undefined, gro
 
 export const REFRESH_WORKSTREAM_MS = 60_000
 
-interface RefreshState { opened: boolean; last: Map<string, number> }
+interface RefreshState { globalAt: number; last: Map<string, number> }
 
 const refreshes = new WeakMap<object, RefreshState>()
 
 function refreshState(ctx: Rest): RefreshState {
   let s = refreshes.get(ctx)
   if (s === undefined) {
-    s = { opened: false, last: new Map() }
+    s = { globalAt: 0, last: new Map() }
     refreshes.set(ctx, s)
   }
   return s
@@ -244,11 +244,11 @@ function refreshState(ctx: Rest): RefreshState {
 
 const quietly = (p: Promise<unknown>) => { p.catch(() => undefined) }
 
-/** `POST /v2/refresh {}` at most once per plugin session, only when `v2_refresh` is advertised. */
-export function refreshOnOpen(ctx: Rest, status: Pick<StatusResponse, 'capabilities'> | null | undefined): boolean {
+/** `POST /v2/refresh {}` at most once per 60 s, only when `v2_refresh` is advertised. */
+export function refreshAll(ctx: Rest, status: Pick<StatusResponse, 'capabilities'> | null | undefined, nowMs: number = Date.now()): boolean {
   const s = refreshState(ctx)
-  if (s.opened || !hasCapability(status, 'v2_refresh')) return false
-  s.opened = true
+  if (nowMs < s.globalAt + REFRESH_WORKSTREAM_MS || !hasCapability(status, 'v2_refresh')) return false
+  s.globalAt = nowMs
   quietly(postRefresh(ctx))
   return true
 }

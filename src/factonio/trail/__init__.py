@@ -8,7 +8,8 @@ append-only, enforced by SQLite triggers; a correction is a new row whose
 
 This package is the public facade over `store` (schema, migration, locking, retry budget),
 `decisions`, `audit`, `snapshots`, `recall`, `render`, `live_progress` (atomic live Mechanical Verification progress
-snapshots outside `trail.db`) and `gate_snapshots` (atomic remote Merge Gate snapshots outside `trail.db`). It is
+snapshots outside `trail.db`), `gate_snapshots` (atomic remote Merge Gate snapshots outside `trail.db`) and
+`remote_bases` (atomic remote base branch observations outside `trail.db`). It is
 also the single home of every
 patchable seam: the submodules look `_connect`, `_open`, `_open_trail_ro`, `log_decision`,
 `trail_db_path`, `audit_trail_evidence` and the `_BUSY_TIMEOUT_MS` / `_DURABLE_DEADLINE_S` /
@@ -126,6 +127,12 @@ if TYPE_CHECKING:
         merge_live_gates as merge_live_gates,
         read_live_check_progress as read_live_check_progress,
     )
+    from .remote_bases import (
+        base_key as base_key,
+        read_remote_bases as read_remote_bases,
+        record_remote_base as record_remote_base,
+        remote_bases_dir as remote_bases_dir,
+    )
     from .loosening_acceptance import journey_acceptances as journey_acceptances
     from .recall import (
         RECALL_DEFAULT_LIMIT as RECALL_DEFAULT_LIMIT,
@@ -214,6 +221,7 @@ else:
         "gate_snapshots_dir is_gate_snapshot_due public_gate_snapshot read_gate_snapshot "
         "read_gate_snapshots_for_targets write_gate_snapshot",
         ".live_progress": "LiveCheckTracker merge_live_gates read_live_check_progress",
+        ".remote_bases": "base_key read_remote_bases record_remote_base remote_bases_dir",
         ".loosening_acceptance": "journey_acceptances",
         ".recall": "RECALL_DEFAULT_LIMIT RECALL_MAX_LIMIT recall_decisions",
         ".render": "render_metric_snapshots_text render_recall_markdown render_recall_text render_trail_audit_markdown "

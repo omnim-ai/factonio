@@ -534,6 +534,15 @@ def _is_local_lane(card: Card, repo: str, branch: str, sha: str) -> bool:
     return lt.get("branch") == branch and low_text(lt.get("head_sha")) == sha and (not lane_repo or lane_repo == low_text(repo))
 
 
+def verified_base(card: Card, cards: Sequence[Card]) -> Optional[str]:
+    """The one base branch every local lane at ``card``'s exact publish target was verified against, else ``None``
+    (conflicting or unnamed: never guessed), as `verification.local_branch_verification_status` decides it."""
+    target = publish_target(card)
+    bases = {c["local_target"].get("base_branch") for c in cards if target is not None and _is_local_lane(c, *target)}
+    base = bases.pop() if len(bases) == 1 else None
+    return base if isinstance(base, str) and base.strip() else None
+
+
 def _standard_verified(standard: Sequence[Card]) -> bool:
     def passed(phase: str) -> bool:
         return any(norm_phase(c) == phase and c.get("status") == "done" and verdict_tone(c.get("verdict")) == "pass"

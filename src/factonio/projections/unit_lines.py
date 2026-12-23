@@ -6,7 +6,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from . import retry_limit, taxonomy
 from .served import served_text
-from .workstream_units import UNIT_STAGES
+from .workstream_units import PUBLISH_HOLD_LINES, UNIT_STAGES
 
 STATUS_LINE_MAX = 80
 _KIND_LABELS: dict[str, str] = dict(taxonomy.INBOX_KINDS)
@@ -40,9 +40,12 @@ def _stage_tally(unit: Mapping[str, Any]) -> list[str]:
     return [f"{word} {tally}"] if tally else []
 
 
-def _need_label(unit: Mapping[str, Any], kind: str) -> str:
-    """The inbox-kind label of a needs-you item; a land item names its Change number (``Land #352``)."""
-    change = unit["change"]
+def _need_label(unit: Mapping[str, Any], item: Mapping[str, Any]) -> str:
+    """The inbox-kind label of a needs-you item; a land item names its Change number (``Land #352``) and a publish item
+    says why it asks (its ``reason``)."""
+    change, kind = unit["change"], item["kind"]
+    if kind == "publish_change" and item.get("reason"):
+        return str(item["reason"])
     if kind == "land_change" and change is not None and type(change["change_id"]) is int:
         return f"Land #{change['change_id']}"
     return _KIND_LABELS.get(kind, unit["badge"])
@@ -52,10 +55,10 @@ def status_line(unit: Mapping[str, Any], item: Optional[Mapping[str, Any]] = Non
     """The served phase sentence of a unit detail (non-blank, at most `STATUS_LINE_MAX` chars), first match: its
     needs-you inbox ``item`` -> the kind label; any other ``item`` -> its ``lane_reason``, else ``context``;
     ``gate_wait`` -> ``Waiting on CI · CI n/m``; ``running`` -> ``<featured stage label> · <tally>`` (`_stage_tally`);
-    ``queued`` / ``merged``; else the unit ``badge``."""
+    ``queued`` / ``merged``; a Publish on hold -> its line; else the unit ``badge``."""
     state = unit["state"]
     if item is not None:
-        line = _need_label(unit, item["kind"]) if item["needs_you"] else \
+        line = _need_label(unit, item) if item["needs_you"] else \
             item.get("lane_reason") or item["context"] or _KIND_LABELS[item["kind"]]
     elif state == "gate_wait":
         line = " · ".join(["Waiting on CI", *_stage_tally({**unit, "featured_stage": "merge_gate"})])
@@ -63,7 +66,7 @@ def status_line(unit: Mapping[str, Any], item: Optional[Mapping[str, Any]] = Non
         line = retry_limit.LIVE_LINES.get(unit["badge"]) or " · ".join([_STAGE_LABELS[unit["featured_stage"]],
                                                                         *_stage_tally(unit)])
     else:
-        line = {"queued": "Queued", "merged": "Merged"}.get(state, unit["badge"])
+        line = {"queued": "Queued", "merged": "Merged", "human": PUBLISH_HOLD_LINES.get(unit["badge"])}.get(state) or unit["badge"]
     return served_text(line, STATUS_LINE_MAX) or served_text(unit["badge"], STATUS_LINE_MAX) or state
 
 

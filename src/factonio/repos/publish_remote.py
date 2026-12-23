@@ -1,0 +1,98 @@
+"""Remote side of Publish (Git shell over `verification.publish_remote`): the live lookup of the exact base branch on
+the configured push destination, the push receipt and the one SHA-pinned removal of a branch this push created.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+from ..foundation.validators import is_network_remote_url
+from ..trail import record_remote_base
+from ..verification import publish_remote as core
+from .forge import repo_identity
+from .repo_origin import remote_names_repo
+
+LOOKUP_TIMEOUT_S = 20
+DELETE_TIMEOUT_S = 60
+
+# Patch seams (`factonio.repos._run_git`, ...) resolve through the package facade at call time.
+_facade = sys.modules[__package__]
+_GIT_ERRORS = (OSError, subprocess.SubprocessError, ValueError)  # ValueError: output that is not UTF-8
+
+
+def base_target(entry: Mapping[str, Any], remote: str, base: str) -> dict[str, Any]:
+    """The exact observation target (`trail.remote_bases`) of ``base`` on ``remote`` of a registered Repository;
+    ``ValueError`` on a malformed stored forge or host."""
+    ident = repo_identity(entry)
+    return {"forge": ident.forge, "host": ident.host, "repo": ident.path.lower(), "checkout": str(entry.get("path") or ""),
+            "remote": remote, "base": base}
+
+
+def _urls(cwd: Path, remote: str, *flags: str) -> list[str]:
+    proc = _facade._run_git(["remote", "get-url", *flags, "--all", "--", remote], cwd=cwd)
+    return (proc.stdout or "").splitlines() if proc.returncode == 0 else []
+
+
+def push_destination(entry: Mapping[str, Any], cwd: Path, remote: str) -> Optional[str]:
+    """What names ``remote``'s one push destination to a read-only lookup: the remote itself, or its URL when it
+    fetches from elsewhere. ``None`` when it is ambiguous or on the network but not the registered Repository."""
+    push = _urls(cwd, remote, "--push")
+    if len(push) != 1 or not push[0]:
+        return None
+    if is_network_remote_url(push[0]) and not remote_names_repo(push[0], repo_identity(entry)):
+        return None
+    return remote if _urls(cwd, remote) == push else push[0]
+
+
+def check_base(entry: Mapping[str, Any], cwd: Path, remote: str, base: str) -> tuple[str, Optional[str]]:
+    """``(state, destination)`` of ``refs/heads/<base>`` on the push destination right now, recorded for the `/v2`
+    reads. Read-only, bounded and never interactive; every failure is ``unknown``."""
+    started_ms, ref = int(time.time() * 1000), f"refs/heads/{base}"
+    state, destination = core.UNKNOWN, None
+    try:
+        destination = push_destination(entry, cwd, remote)
+        if destination is not None:
+            proc = _facade._run_git(["ls-remote", "--exit-code", "--", destination, ref], cwd=cwd, timeout=LOOKUP_TIMEOUT_S)
+            state = core.lookup_state(proc.returncode, proc.stdout or "", ref)
+    except _GIT_ERRORS:
+        pass
+    record_remote_base(base_target(entry, remote, base), state, started_ms)
+    return state, destination
+
+
+@dataclass(frozen=True)
+class PushedBranch:
+    """The receipt of one successful push, carried through Change creation."""
+
+    entry: Mapping[str, Any]
+    cwd: Path
+    remote: str
+    destination: str  # `push_destination` the base was checked on
+    branch: str
+    base: str
+    sha: str
+    ownership: str  # `core.push_ownership`
+
+    def roll_back(self, creation_certain: bool) -> dict[str, str]:
+        """``{status, reason}`` of the pushed branch once no Change was created: removed by one compare-and-delete at
+        exactly ``sha`` when `core.retained_reason` allows it, never retried or forced."""
+        reason = core.retained_reason(self.ownership, creation_certain)
+        if reason is not None:
+            return {"status": core.RETAINED, "reason": reason}
+        ref = f"refs/heads/{self.branch}"
+        try:
+            if push_destination(self.entry, self.cwd, self.remote) != self.destination:
+                return {"status": core.RETAINED, "reason": "the remote's push destination changed after the push"}
+            proc = _facade._run_git(["push", "--porcelain", f"--force-with-lease={ref}:{self.sha}", self.remote, f":{ref}"],
+                                    cwd=self.cwd, timeout=DELETE_TIMEOUT_S)
+        except _GIT_ERRORS:
+            return {"status": core.FAILED, "reason": "the deletion did not complete"}
+        if core.deletion_confirmed(proc.returncode, proc.stdout or "", self.branch):
+            return {"status": core.DELETED, "reason": "this attempt created it and it was unchanged"}
+        reason = "it changed after the push" if "(stale info)" in (proc.stdout or "") else "the remote did not confirm the deletion"
+        return {"status": core.FAILED, "reason": reason}

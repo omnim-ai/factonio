@@ -24,10 +24,13 @@ const typedPrefix = (typed: string) => typed.trim().toLowerCase().slice(0, SHA_P
 
 const domId = (action: ActionV2, part: string) => `fc2-act-${actionId(action).replace(/[^A-Za-z0-9_-]+/g, '-')}-${part}`
 
-function useActionRun(ctx: PluginContext, action: ActionV2, onDone?: (result: unknown) => void) {
+/** The last failure of an action, held by its `ActionControl` so it outlives the control that posted: a refresh may
+ *  disable the action while its explanation still has to be read. */
+interface Failure { readonly error: V2ClientError | null; readonly set: (error: V2ClientError | null) => void }
+
+function useActionRun(ctx: PluginContext, action: ActionV2, { error, set: setError }: Failure, onDone?: (result: unknown) => void) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<V2ClientError | null>(null)
   const [fields, setFields] = useState<Readonly<Record<string, string>>>({})
   const executor = useActionExecutor(ctx)
   const run = async (values: InputValues): Promise<boolean> => {
@@ -58,6 +61,7 @@ export type ActionDensity = 'regular' | 'compact'
 interface Shared {
   ctx: PluginContext
   action: ActionV2
+  failure: Failure
   compact: boolean
   /** The accessible name of the main button: the action and what it acts on (unset: its label). */
   name: string | undefined
@@ -94,20 +98,21 @@ export function InputField({ id, input, value, error, onChange, inputRef }: { id
   </label>
 }
 
-function DisabledAction({ action, compact, name, focus }: Omit<Shared, 'ctx'>) {
+function DisabledAction({ action, failure, compact, name, focus }: Omit<Shared, 'ctx'>) {
   const reason = domId(action, 'reason')
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   return <div className="fc2-act" data-kind={action.kind} data-state="disabled" data-density={density(compact)}>
     <button key="b" ref={ref} type="button" className={btn(compact)} disabled aria-label={name} aria-describedby={reason}>{marked(action.label)}</button>
     <p key="r" id={reason} className="fc2-act-reason">{marked(action.disabled_reason ?? 'Not available right now.')}</p>
+    <ErrorLine key="e" error={failure.error?.message === action.disabled_reason ? null : failure.error} />
   </div>
 }
 
 /** What a plain action reads while its request is outstanding, where it differs from its label. */
 const BUSY_LABEL: Readonly<Partial<Record<string, string>>> = { refresh_gate: 'Refreshing gate\u2026' }
 
-function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help }: Shared) {
-  const r = useActionRun(ctx, action, onDone)
+function PlainAction({ ctx, action, failure, compact, name, focus, onDone, explain, help }: Shared) {
+  const r = useActionRun(ctx, action, failure, onDone)
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   const helpId = help ? domId(action, 'help') : undefined
   // While outstanding it stays focusable (aria-disabled, not disabled) and ignores further activation.
@@ -121,12 +126,12 @@ function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help 
   </div>
 }
 
-function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
+function ConfirmAction({ ctx, action, failure, compact, name, focus, onDone }: Shared) {
   const [open, setOpen] = useState(false)
   const [values, setValues] = useState<Readonly<Record<string, string>>>({})
   // Bumped when the form opens or a Confirm is refused by validation: the first field takes focus.
   const [fieldFocus, setFieldFocus] = useState(0)
-  const r = useActionRun(ctx, action, onDone)
+  const r = useActionRun(ctx, action, failure, onDone)
   // Closed: the opener. Open: the first field, else Confirm, so a reveal reaches the open form and keeps its values.
   const ref = useFocusWhen<Focusable>(focus, fieldFocus)
   const first = action.inputs.length > 0
@@ -218,8 +223,8 @@ function TypeInstead({ what, onOpen }: { what: string; onOpen: () => void }) {
 /** What a typed prefix must match: the head SHA when pinned, else the digest. */
 const pinWhat = (pins: ActionV2['pins']) => (typeof pins['expected_head_sha'] === 'string' ? 'head SHA' : 'digest')
 
-function HoldAction({ ctx, action, compact, name, focus, onDone }: Shared) {
-  const r = useActionRun(ctx, action, onDone)
+function HoldAction({ ctx, action, failure, compact, name, focus, onDone }: Shared) {
+  const r = useActionRun(ctx, action, failure, onDone)
   const hold = useHold(() => { void r.run({}) }, r.busy)
   // The typed alternative sits behind "Type SHA instead" at every density, so the row stays one button high; the
   // opened field takes focus (and keeps it on a reveal, its typed text kept), otherwise the hold button does.
@@ -245,7 +250,7 @@ function HoldAction({ ctx, action, compact, name, focus, onDone }: Shared) {
  * One server-served `ActionV2`: label and consequence from the descriptor; `none` posts on click, `confirm`
  * opens an inline confirm step with its `inputs[]`, `hold_or_sha` posts after a 1 s hold or a typed SHA
  * prefix (the typed field behind a `Type SHA instead` toggle; `density="compact"`: small buttons). A disabled
- * action shows its server `disabled_reason`; any unknown confirmation confirms. `target` names what the action
+ * action shows its server `disabled_reason`, and a failure of its own last post that says more; any unknown confirmation confirms. `target` names what the action
  * acts on in the main button's accessible name; a changed truthy `focus` focuses that button (an open form: its
  * first field, else Confirm). `onDone` receives a successful post's served result; `explain` shows a `none`
  * action's consequence under its button; `help`: a one-click action shows its consequence as visible text
@@ -253,7 +258,8 @@ function HoldAction({ ctx, action, compact, name, focus, onDone }: Shared) {
  */
 export function ActionControl({ ctx, action, density: d = 'regular', target, focus, onDone, explain, help = false }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; focus?: unknown
   onDone?: (result: unknown) => void; explain?: boolean; help?: boolean }) {
-  const shared: Shared = { ctx, action, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help }
+  const [error, set] = useState<V2ClientError | null>(null)
+  const shared: Shared = { ctx, action, failure: { error, set }, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help }
   if (!action.enabled) return <DisabledAction {...shared} />
   if (action.confirmation === 'none') return <PlainAction {...shared} />
   if (action.confirmation === 'hold_or_sha') return <HoldAction {...shared} />
