@@ -13540,18 +13540,31 @@ function Panel({ unit, taxonomy, all }) {
   });
 }
 var hasPanel = (u) => u.panel !== null;
+function checkOutcome(r, phase, taxonomy) {
+  const stopped = displayView(r.check_display?.[phase]);
+  if (stopped !== null)
+    return { glyph: /* @__PURE__ */ jsx49(StateMark, {
+      view: stopped
+    }), word: capitalized(stopped.word), ok: false };
+  const v = r.verdicts[phase];
+  if (v === undefined)
+    return null;
+  const tone = verdictTone(taxonomy, v);
+  return { glyph: /* @__PURE__ */ jsx49(ToneGlyph, {
+    tone
+  }), word: verdictLabel(taxonomy, v), ok: tone === "ok" };
+}
 function waitingPhases(unit, taxonomy) {
   const prev = unit.rounds.length > 1 ? unit.rounds.at(-2) : undefined;
   if (prev === undefined || unit.panel !== null || aiLanes(unit).length > 0)
     return [];
-  return phaseOrder(Object.keys(prev.verdicts)).filter((p) => verdictTone(taxonomy, prev.verdicts[p] ?? "") !== "ok");
+  return phaseOrder([...Object.keys(prev.verdicts), ...Object.keys(prev.check_display ?? {})]).filter((p) => checkOutcome(prev, p, taxonomy)?.ok === false);
 }
 function WaitingLine({ unit, taxonomy }) {
   const open = waitingPhases(unit, taxonomy);
   const prev = unit.rounds.at(-2);
   if (open.length === 0 || prev === undefined)
     return null;
-  const said = (p) => prev.verdicts[p] ?? "";
   return /* @__PURE__ */ jsxs41("p", {
     className: "fc2-ctx",
     "data-round": prev.index,
@@ -13559,12 +13572,13 @@ function WaitingLine({ unit, taxonomy }) {
       /* @__PURE__ */ jsx49("span", {
         children: `Round ${prev.index} ·`
       }, "r"),
-      open.map((p) => /* @__PURE__ */ jsx49(Was, {
-        glyph: /* @__PURE__ */ jsx49(ToneGlyph, {
-          tone: verdictTone(taxonomy, said(p))
-        }),
-        word: `${phaseName(taxonomy, p)} ${verdictLabel(taxonomy, said(p))}`
-      }, p))
+      open.map((p) => {
+        const said = checkOutcome(prev, p, taxonomy);
+        return said === null ? null : /* @__PURE__ */ jsx49(Was, {
+          glyph: said.glyph,
+          word: `${phaseName(taxonomy, p)} ${said.word}`
+        }, p);
+      })
     ]
   });
 }
@@ -13945,21 +13959,11 @@ function MechHistory({ unit }) {
   });
 }
 function checkCell(r, phase, taxonomy) {
-  const stopped = displayView(r.check_display?.[phase]);
-  if (stopped !== null)
+  const said = checkOutcome(r, phase, taxonomy);
+  if (said !== null)
     return /* @__PURE__ */ jsx51(Cell2, {
-      glyph: /* @__PURE__ */ jsx51(StateMark, {
-        view: stopped
-      }),
-      word: capitalized(stopped.word)
-    }, phase);
-  const v = r.verdicts[phase];
-  if (v !== undefined)
-    return /* @__PURE__ */ jsx51(Cell2, {
-      glyph: /* @__PURE__ */ jsx51(ToneGlyph, {
-        tone: verdictTone(taxonomy, v)
-      }),
-      word: verdictLabel(taxonomy, v)
+      glyph: said.glyph,
+      word: said.word
     }, phase);
   const c = r.cards.filter((x) => x.phase === phase).at(-1);
   if (c === undefined)

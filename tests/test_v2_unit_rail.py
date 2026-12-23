@@ -525,6 +525,12 @@ class TestHumanGateStatus(unittest.TestCase):
     """A question to the owner, a Design to approve, a passive wait and a real failure stay four served states on both
     `/v2` reads of one board (real Kanban and trail stores, the real router)."""
 
+    def setUp(self) -> None:
+        from hermes_cli import kanban_db, kanban_db_dispatch
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        self.kb, self.dispatch, self.connect = kanban_db, kanban_db_dispatch, connect_closing
+
     def _row(self, cid: str, phase: str, status: str = "done", kind: Any = None, **meta: Any) -> dict[str, Any]:
         framing = phase in ("define", "design")
         body = meta.pop("body", "")
@@ -672,6 +678,71 @@ class TestHumanGateStatus(unittest.TestCase):
                                           **({"verdict": said} if said else {})))
                 first = self._unit(*rows, self._row("t_b2", "build", "running"))["rounds"][0]
                 self.assertEqual((first["verdicts"].get("verify-code"), first["check_display"].get("verify-code")), (verdict, display))
+
+    def _ask(self, conn: Any, tid: str) -> None:
+        self.assertIsNotNone(self.kb.claim_task(conn, tid))
+        self.assertTrue(self.kb.block_task(conn, tid, reason="Which port?", kind="needs_input"))
+
+    def _give_up(self, conn: Any, tid: str, outcome: str) -> None:
+        """Two failed runs through the dispatcher's own failure recorder: the second one gives up."""
+        ends = outcome == "spawn_failed"  # a reclaim or crash has already closed its run
+        for tripped in (False, True):
+            self.assertIsNotNone(self.kb.claim_task(conn, tid))
+            if not ends:
+                with self.kb.write_txn(conn):
+                    self.kb._end_run(conn, tid, outcome=outcome, status=outcome, error="gone")
+                    conn.execute("UPDATE tasks SET status = 'ready', claim_lock = NULL WHERE id = ?", (tid,))
+                    self.kb._append_event(conn, tid, outcome, {})
+            self.assertIs(self.dispatch._record_task_failure(conn, tid, "gone", outcome=outcome, failure_limit=2,
+                                                           release_claim=ends, end_run=ends), tripped)
+
+    def _spend_budget(self, conn: Any, tid: str) -> None:
+        """The run that just asked was also the last one allowed: a give-up is recorded over its open question."""
+        self.assertTrue(self.dispatch._record_task_failure(conn, tid, "budget", outcome="timed_out", failure_limit=1,
+                                                         release_claim=True, end_run=True))
+
+    def _classify(self, conn: Any, tid: str) -> None:
+        self.assertTrue(self.kb.block_task(conn, tid, reason="Which port?", kind="needs_input"))
+
+    def _stopped(self, phase: str, *steps: Any) -> tuple[Any, ...]:
+        """``(status, hint, display status)`` of the step or stage of one real ``phase`` Card that ``steps`` leave
+        blocked, equal in list and detail."""
+        with _home() as home, self.connect(db_path=home / "kanban.db") as conn:
+            if phase == "verify-code":
+                _fixtures()[1]._insert_cards(home / "kanban.db", WS_GATE, [{**self._row("t_b", "build"), "offset": 0}])
+            tid = self.kb.create_task(conn, title=f"[{phase}] acme/api#1", assignee="factonio", tenant=WS_GATE,
+                                 skills=[f"factonio:{phase}"], body="https://github.com/acme/api/pull/1\n")
+            for step, *args in steps:
+                step(conn, tid, *args)
+            self.assertEqual(self.kb.get_task(conn, tid).status, "blocked")
+            _, client = _client()
+            detail = client.get(f"{API}/v2/workstreams/{WS_GATE}").json()
+            [listed] = client.get(f"{API}/v2/workstreams", params={"scope": "global"}).json()["workstreams"]
+        self.assertEqual((listed["framing"], listed["framing_steps"]), (detail["framing"], detail["framing_steps"]))
+        if phase in ("define", "design"):
+            step = next(s for s in detail["framing_steps"] if s["phase"] == phase)
+            [card] = detail["framing_cards"]
+            self.assertEqual(step["latest"]["display_status"], card["display_status"])
+            return step["status"], detail["framing"][phase], card["display_status"]
+        [unit], [row] = detail["units"], listed["units"]
+        self.assertEqual((row["spine"], row["stage_hints"]), (unit["spine"], unit["stage_hints"]))
+        at, stage = (0, "build") if phase == "build" else (2, "ai_verification")
+        return unit["spine"][at], unit["stage_hints"].get(stage), _card_of(unit, tid)["display_status"]
+
+    def test_a_give_up_after_an_answered_question_is_a_hard_block_whatever_triggered_it(self):
+        answered, never = ((self._ask,), (self.kb.unblock_task,)), (self._give_up, "spawn_failed")
+        for phase in ("build", "verify-code", "define", "design"):
+            framing = phase in ("define", "design")
+            stuck = ("fail", "attention" if framing else "blocked", "blocked")
+            asks = ("needs_input", "needs_input" if framing else None, "needs_input")
+            for name, steps, want in (
+                    *((trigger, (*answered, (self._give_up, trigger)), stuck)
+                      for trigger in ("spawn_failed", "reclaimed", "crashed", "timed_out")),
+                    ("open question", ((self._ask,),), asks), ("no question", (never,), stuck),
+                    ("classified in place", (never, (self._classify,)), asks),
+                    ("asked on its last run", ((self._ask,), (self._spend_budget,)), asks)):
+                with self.subTest(phase=phase, case=name):
+                    self.assertEqual(self._stopped(phase, *steps), want)
 
     def test_hints_and_display_codes_are_a_closed_optional_vocabulary(self):
         unit = self._unit(self._row("t_b", "build", "ready"))

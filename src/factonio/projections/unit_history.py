@@ -97,9 +97,11 @@ def crash_stop(status: Any, events: Sequence[tuple[str, Mapping[str, Any]]]) -> 
 
 
 def without_answered_block(card: Mapping[str, Any], events: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, Any]:
-    """``card`` without the ``block_kind`` of an earlier, already answered block when the crash give-up is what blocks
-    it now (kanban keeps the old kind across an unblock): it is ``Blocked``, never still waiting for that reply."""
-    stale = bool(events) and events[-1][0] == "gave_up" and crash_stop(card.get("status"), events) is not None
+    """``card`` without the ``block_kind`` of an earlier, already answered block when the dispatcher's give-up, whatever
+    triggered it, is what blocks it now (kanban keeps the old kind across an unblock): it is ``Blocked``, never still
+    waiting for that reply. A block nobody cleared stays: a run can ask and then exhaust its budget."""
+    block = next((kind for kind, _ in reversed(events) if kind in _BLOCKS or kind == "unblocked"), None)
+    stale = card.get("status") == "blocked" and bool(events) and events[-1][0] == "gave_up" and block != "blocked"
     return {**card, "block_kind": None} if stale else dict(card)
 
 

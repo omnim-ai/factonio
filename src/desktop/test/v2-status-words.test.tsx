@@ -1,4 +1,4 @@
-// One status, one meaning: folded AI history from the served `check_display`, the compact spine named as its expanded
+// One status, one meaning: folded AI history and the line a Build retry answers from the served `check_display`, the compact spine named as its expanded
 // rows, stage details that never deny a stage that started, and the tones of a card's served state.
 // No JSX: views load after ./harness mocks the jsx-runtime.
 import { describe, expect, test } from 'bun:test'
@@ -9,6 +9,7 @@ const { STYLES } = await import('../styles/styles')
 const { Spine, gateIdle, spineName, stageIdle, unitSpine } = await import('../components/Spine')
 const { ciSpine } = await import('../components/CiEvidence')
 const { AiHistory } = await import('../views/rail/StageHistory')
+const { WaitingLine } = await import('../views/rail/StageRows')
 const { CardRow } = await import('../views/workstreams/Rounds')
 const { stageSub } = await import('../views/workstreams/StagePanels')
 
@@ -56,6 +57,35 @@ describe('folded AI history reads the served outcome of each check', () => {
     ]
     for (const [name, cards, verdicts, display, want] of cases) {
       for (const taxonomy of TAXONOMIES) expect([name, ...cell(cards, verdicts, display, taxonomy)]).toEqual([name, 'Round Code Check Behavior Check', ...want])
+    }
+  })
+})
+
+describe('the line a Build retry answers agrees with the folded history of that round', () => {
+  const CODE = 'verify-code'
+  const PASSED = card('beh', 'verify-behavior', 'done', { verdict: 'pass' })
+  const said = (cards: Rec[], verdicts: Rec, check_display: Rec | undefined, taxonomy: unknown) => {
+    const round = { index: 1, started_ms: null, ended_ms: null, duration_seconds: null, verdicts, cards, mechanical: null, ...(check_display === undefined ? {} : { check_display }) }
+    const u = { panel: null, rounds: [round, { ...round, index: 2, verdicts: {}, check_display: {}, cards: [card('b2', 'build', 'running')] }] }
+    const line = find(renderOnce(() => h(WaitingLine, { unit: u, taxonomy })), hasCls('fc2-ctx'))?.node
+    const history = renderOnce(() => h(AiHistory, { unit: u, taxonomy }))
+    return [line === undefined ? null : normText(line), line === undefined ? null : find(line, n => n.type === 'svg')?.node.props['data-glyph'], normText(findAll(history, n => n.type === 'td')[0]?.node as HostNode)]
+  }
+
+  test('a stop outranks the verdict beside it, a stop alone is named, a rejection and a pass keep theirs', () => {
+    const cases: [string, Rec[], Rec, Rec | undefined, (string | null)[]][] = [
+      ['inconclusive beside a question', [lane('eh', 'done', { verdict: 'inconclusive' }), ASKS], { [CODE]: 'inconclusive' }, { [CODE]: 'needs_input' }, ['Round 1 · Code Check Needs input', 'dia', 'Needs input']],
+      ['a pass beside a question', [PASS, ASKS], { [CODE]: 'pass' }, { [CODE]: 'needs_input' }, ['Round 1 · Code Check Needs input', 'dia', 'Needs input']],
+      ['a question alone, the other check passed', [ASKS, PASSED], { 'verify-behavior': 'pass' }, { [CODE]: 'needs_input' }, ['Round 1 · Code Check Needs input', 'dia', 'Needs input']],
+      ['a hard block alone', [STUCK], {}, { [CODE]: 'blocked' }, ['Round 1 · Code Check Blocked', 'x', 'Blocked']],
+      ['a rejection beside a question', [REJECT, ASKS], { [CODE]: 'reject' }, {}, ['Round 1 · Code Check Rejected', 'x', 'Rejected']],
+      ['inconclusive alone', [lane('eh', 'done', { verdict: 'inconclusive' })], { [CODE]: 'inconclusive' }, {}, ['Round 1 · Code Check Inconclusive', 'dia', 'Inconclusive']],
+      ['an unknown stop: the verdict', [REJECT], { [CODE]: 'reject' }, { [CODE]: 'later' }, ['Round 1 · Code Check Rejected', 'x', 'Rejected']],
+      ['an older backend: the verdict', [REJECT, ASKS], { [CODE]: 'reject' }, undefined, ['Round 1 · Code Check Rejected', 'x', 'Rejected']],
+      ['a pass: no line', [PASS], { [CODE]: 'pass' }, {}, [null, null, 'Pass']],
+    ]
+    for (const [name, cards, verdicts, display, want] of cases) {
+      for (const taxonomy of TAXONOMIES) expect([name, ...said(cards, verdicts, display, taxonomy)]).toEqual([name, ...want])
     }
   })
 })

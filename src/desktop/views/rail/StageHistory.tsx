@@ -3,13 +3,12 @@
 // glyph and neutral word per cell, from served round indices, verdicts and receipts; an unavailable result is `—`.
 // A past round's own reruns stay in the Inspector.
 import type { ReactNode } from 'react'
-import { StateMark, ToneGlyph } from '../../components/Cell'
-import { StateGlyph, capitalized, displayView } from '../../components/Spine'
+import { StateGlyph } from '../../components/Spine'
 import { fmtDur, plural } from '../../pure/formatters'
 import type { MechanicalRunV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
-import { EarlierGlyph, cardLane, isBuild, isVerify, laneView, phaseName, phaseOrder, verdictLabel, verdictTone } from './SpineLanes'
+import { EarlierGlyph, cardLane, isBuild, isVerify, laneView, phaseName, phaseOrder } from './SpineLanes'
 import type { Tax } from './SpineLanes'
-import { harnessRunState, stateWord } from './StageRows'
+import { checkOutcome, harnessRunState, stateWord } from './StageRows'
 
 const ROUNDS_MAX = 3
 const DASH = '\u2014'
@@ -70,13 +69,10 @@ export function MechHistory({ unit }: { unit: UnitDetailV2 }) {
   return <History cols={[{ label: 'Harness' }, formal ? { label: 'Formal' } : { label: 'Time', kind: 'time' }]} rows={rows} />
 }
 
-/** One check's cell in a round, as the server decided it: the stop that governs it (`check_display`), else its verdict,
- * else its newest Card's word; none ran: `—`. */
+/** One check's cell in a round: its served outcome, else its newest Card's word; none ran: `—`. */
 function checkCell(r: RoundV2, phase: string, taxonomy: Tax): ReactNode {
-  const stopped = displayView(r.check_display?.[phase])
-  if (stopped !== null) return <Cell key={phase} glyph={<StateMark view={stopped} />} word={capitalized(stopped.word)} />
-  const v = r.verdicts[phase]
-  if (v !== undefined) return <Cell key={phase} glyph={<ToneGlyph tone={verdictTone(taxonomy, v)} />} word={verdictLabel(taxonomy, v)} />
+  const said = checkOutcome(r, phase, taxonomy)
+  if (said !== null) return <Cell key={phase} glyph={said.glyph} word={said.word} />
   const c = r.cards.filter(x => x.phase === phase).at(-1)
   if (c === undefined) return DASH
   const lane = cardLane(c)
