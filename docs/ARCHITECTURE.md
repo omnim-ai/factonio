@@ -100,7 +100,8 @@ makes one attempt to queue a fixed notice for the session key the owner named wh
 host's keyed `inject_message`, never to another session. A classic CLI host routes to its own REPL, so it gets no
 attempt. A replay sends nothing. A Desktop test makes no notice attempt, and its
 opening is checked again inside the write transaction. Settings → Plugins → Factonio reviews it
-([desktopTest.ts](../src/desktop/api/desktopTest.ts)): one submission per test, then readback only. HTTP owner input checks the process chain
+([desktopTest.ts](../src/desktop/api/desktopTest.ts)): one submission per test, sent only once its lock is
+saved on this Desktop, then readback only. HTTP owner input checks the process chain
 that started the server, not the gateway's own environment, which gains agent session keys as it runs turns. A
 committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).

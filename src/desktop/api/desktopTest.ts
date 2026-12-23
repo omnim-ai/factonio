@@ -28,7 +28,7 @@ export interface Review extends Terms {
 /** The one submission this Desktop made of a test, kept even once its receipt is seen: an open read may be older. */
 interface Attempt { readonly scope: string; readonly id: string; readonly choice: Choice; readonly terms: Terms; readonly refused: boolean }
 
-export type Phase = 'ready' | 'closed' | 'expired' | 'recorded' | 'uncertain' | 'refused' | 'changed' | 'mismatch' | 'stale' | 'unavailable'
+export type Phase = 'ready' | 'closed' | 'expired' | 'recorded' | 'uncertain' | 'refused' | 'changed' | 'mismatch' | 'stale' | 'unavailable' | 'unlockable'
 export interface Outcome { readonly phase: Phase; readonly review: Review | null; readonly choice: Choice | null; readonly reason: string }
 
 // --- served shapes -------------------------------------------------------------------------------
@@ -103,35 +103,53 @@ function parseReview(body: unknown): Review | null {
 
 // --- submissions ----------------------------------------------------------------------
 
-const ATTEMPTS_KEY = 'desktop-test.attempts'
-/** shortcut: only the newest 50 are kept; a test expires after 30 minutes, so an older one has no choice left to lock. */
-const ATTEMPTS_CAP = 50
-const held = new WeakMap<object, readonly Attempt[]>()
+/** One key per test, so saving one attempt never rewrites another's.
+ * shortcut: attempts are never pruned (about 500 bytes each); prune by age if owners ever run thousands of tests. */
+const attemptKey = (id: string): string => `desktop-test.attempt.${id}`
+const CHECK_KEY = 'desktop-test.storage-check'
+/** This window's own attempts by test ID, which outlive a storage failure after they were saved. */
+const held = new WeakMap<object, Map<string, Attempt>>()
 
 function isAttempt(v: unknown): v is Attempt {
   return isRecord(v) && typeof v['scope'] === 'string' && typeof v['id'] === 'string' && isChoice(v['choice'])
     && typeof v['refused'] === 'boolean' && isRecord(v['terms']) && parseTerms(v['terms']) !== null
 }
 
-function storedAttempts(ctx: Ctx): readonly Attempt[] {
+/** The attempt on test `id` by any window, run or profile; null when none is stored, 'unreadable' when that is unknown. */
+function lockOf(ctx: Ctx, id: string): Attempt | 'unreadable' | null {
+  const mine = held.get(ctx)?.get(id)
+  if (mine !== undefined) return mine
   try {
-    const v: unknown = ctx.storage.get<unknown>(ATTEMPTS_KEY, [])
-    return Array.isArray(v) ? v.filter(isAttempt) : []
-  } catch { return [] }
+    const v: unknown = ctx.storage.get<unknown>(attemptKey(id), null) ?? null
+    return v === null || (isAttempt(v) && v.id === id) ? v : 'unreadable'
+  } catch { return 'unreadable' }
 }
 
-const same = (a: Pick<Attempt, 'scope' | 'id'>, b: Pick<Attempt, 'scope' | 'id'>): boolean => a.scope === b.scope && a.id === b.id
-
-/** This window's attempts plus those another window or an earlier run stored. */
-function attempts(ctx: Ctx): readonly Attempt[] {
-  const mine = held.get(ctx) ?? []
-  return [...storedAttempts(ctx).filter(s => !mine.some(m => same(m, s))), ...mine]
+function attemptOn(ctx: Ctx, id: string): Attempt | undefined {
+  const lock = lockOf(ctx, id)
+  return lock === null || lock === 'unreadable' ? undefined : lock
 }
 
-function keepAttempt(ctx: Ctx, next: Attempt): void {
-  const all = [...attempts(ctx).filter(a => !same(a, next)), next].slice(-ATTEMPTS_CAP)
-  held.set(ctx, all)
-  try { ctx.storage.set(ATTEMPTS_KEY, all) } catch { /* this window still holds it */ }
+/** The attempt on test `id` made in `scope`; one made elsewhere stays locked but says nothing about these terms. */
+function ownAttempt(ctx: Ctx, scope: string, id: string): Attempt | undefined {
+  const attempt = attemptOn(ctx, id)
+  return attempt?.scope === scope ? attempt : undefined
+}
+
+/** Write `value` and read it back: the host reports neither a failed write nor a failed read. */
+function saved(ctx: Ctx, key: string, value: unknown): boolean {
+  try {
+    ctx.storage.set(key, value)
+    return JSON.stringify(ctx.storage.get<unknown>(key, null)) === JSON.stringify(value)
+  } catch { return false }
+}
+
+/** Whether test `id` is known to have no attempt. A failed read looks like an absent key, so storage first has to return
+ * a value it was just given. */
+const isUnclaimed = (ctx: Ctx, id: string): boolean => saved(ctx, CHECK_KEY, newIdempotencyKey()) && lockOf(ctx, id) === null
+
+function hold(ctx: Ctx, attempt: Attempt): void {
+  held.set(ctx, new Map(held.get(ctx)).set(attempt.id, attempt))
 }
 
 // --- judging one answer --------------------------------------------------------------------------
@@ -162,19 +180,19 @@ export const expiresInMs = (review: Terms): number => Date.parse(review.expires_
 const UNRESOLVED = 'A previous attempt is unresolved.'
 const ELSEWHERE = 'A previous attempt on this test, from another profile or connection, is unresolved.'
 
-function openPhase(review: Review): Phase {
+function openPhase(ctx: Ctx, review: Review): Phase {
   if (review.state === 'expired' || expiresInMs(review) <= 0) return 'expired'
-  return review.intents === null ? 'closed' : 'ready'
+  if (review.intents === null) return 'closed'
+  return isUnclaimed(ctx, review.id) ? 'ready' : 'unlockable'
 }
 
 /** What an answer that matches the expected test means, given any submission of it. */
 function settled(ctx: Ctx, scope: string, got: Review): Outcome {
-  const mine = attempts(ctx).filter(a => a.id === got.id)
-  const attempt = mine.find(a => a.scope === scope)
+  const attempt = attemptOn(ctx, got.id)
   if (got.receipt !== null) return { phase: 'recorded', review: got, choice: null, reason: '' }
-  if (attempt !== undefined) return unresolved(attempt, got, `The test still reads ${got.state}. Your choice may still be recorded.`)
-  if (mine.length > 0) return { phase: 'uncertain', review: got, choice: null, reason: ELSEWHERE }
-  return { phase: openPhase(got), review: got, choice: null, reason: '' }
+  if (attempt === undefined) return { phase: openPhase(ctx, got), review: got, choice: null, reason: '' }
+  if (attempt.scope !== scope) return { phase: 'uncertain', review: got, choice: null, reason: ELSEWHERE }
+  return unresolved(attempt, got, `The test still reads ${got.state}. Your choice may still be recorded.`)
 }
 
 const unresolved = (attempt: Attempt, review: Review | null, reason: string): Outcome =>
@@ -197,7 +215,7 @@ async function fetchReview(ctx: Ctx, id: string): Promise<Review | null> {
 
 /** Read test `id` once and judge it against the terms (and any receipt) already `shown`. Never submits. */
 export async function readTest(ctx: Ctx, scope: string, id: string, shown: Review | null): Promise<Outcome> {
-  const attempt = attempts(ctx).find(a => same(a, { scope, id }))
+  const attempt = ownAttempt(ctx, scope, id)
   const got = await fetchReview(ctx, id)
   if (got !== null) return judge(ctx, scope, shown, expectedOf(id, shown, attempt), got)
   if (attempt !== undefined && !shown?.receipt) return unresolved(attempt, shown, 'The test could not be read.')
@@ -207,17 +225,20 @@ export async function readTest(ctx: Ctx, scope: string, id: string, shown: Revie
 /** Statuses with which the host or Factonio explicitly turned a submission away. */
 const REFUSALS: ReadonlySet<number | null> = new Set([401, 403, 404, 409, 422])
 
-/** Lock `review` for `choice`; false once this Desktop has submitted any choice of this test. */
+/** Lock `review` for `choice`; false, and nothing may be sent, when this Desktop already submitted a choice of this test
+ * or the lock could not be saved where a restart finds it. */
 export function claimChoice(ctx: Ctx, scope: string, review: Review, choice: Choice): boolean {
-  if (attempts(ctx).some(a => a.id === review.id)) return false
+  if (!isUnclaimed(ctx, review.id)) return false
   const { version, question, effect, expires_at, terms_digest } = review
-  const terms = { version, question, effect, expires_at, terms_digest }
-  keepAttempt(ctx, { scope, id: review.id, choice, terms, refused: false })
+  const attempt: Attempt = { scope, id: review.id, choice, terms: { version, question, effect, expires_at, terms_digest }, refused: false }
+  if (!saved(ctx, attemptKey(review.id), attempt)) return false
+  hold(ctx, attempt)
   return true
 }
 
-/** What `readTest` would say about a test locked by another view, without a request. */
-export const alreadyClaimed = (review: Review): Outcome => ({ phase: 'uncertain', review, choice: null, reason: UNRESOLVED })
+/** Why `claimChoice` refused `review`, without a request: another view's attempt, or no lock to rely on. */
+export const unclaimable = (ctx: Ctx, review: Review): Outcome =>
+  ({ phase: attemptOn(ctx, review.id) === undefined ? 'unlockable' : 'uncertain', review, choice: null, reason: UNRESOLVED })
 
 /** Submit the claimed `choice` exactly once. No answer releases the lock. */
 export async function submitChoice(ctx: Ctx, scope: string, review: Review, choice: Choice): Promise<Outcome> {
@@ -228,8 +249,12 @@ export async function submitChoice(ctx: Ctx, scope: string, review: Review, choi
       body: { version: review.version, choice, inputs: {}, idempotency_key: newIdempotencyKey(), intent: review.intents?.[choice] } })
   } catch (err) {
     if (!REFUSALS.has(parseV2Error(err).status)) return lost
-    const attempt = attempts(ctx).find(a => same(a, { scope, id: review.id }))
-    if (attempt !== undefined) keepAttempt(ctx, { ...attempt, refused: true })
+    const attempt = ownAttempt(ctx, scope, review.id)
+    if (attempt !== undefined) {
+      const refused = { ...attempt, refused: true }
+      hold(ctx, refused)
+      saved(ctx, attemptKey(review.id), refused) // when it is not, the attempt stays locked as uncertain
+    }
     return { ...lost, phase: 'refused', reason: '' }
   }
   const got = parseReview(body)

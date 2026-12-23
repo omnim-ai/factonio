@@ -19808,31 +19808,42 @@ function parseReview(body) {
   const state = parseState(v);
   return terms && state && { id: v["id"], ...terms, ...state };
 }
-var ATTEMPTS_KEY = "desktop-test.attempts";
-var ATTEMPTS_CAP = 50;
+var attemptKey = (id) => `desktop-test.attempt.${id}`;
+var CHECK_KEY = "desktop-test.storage-check";
 var held = new WeakMap;
 function isAttempt(v) {
   return isRecord5(v) && typeof v["scope"] === "string" && typeof v["id"] === "string" && isChoice(v["choice"]) && typeof v["refused"] === "boolean" && isRecord5(v["terms"]) && parseTerms(v["terms"]) !== null;
 }
-function storedAttempts(ctx) {
+function lockOf(ctx, id) {
+  const mine = held.get(ctx)?.get(id);
+  if (mine !== undefined)
+    return mine;
   try {
-    const v = ctx.storage.get(ATTEMPTS_KEY, []);
-    return Array.isArray(v) ? v.filter(isAttempt) : [];
+    const v = ctx.storage.get(attemptKey(id), null) ?? null;
+    return v === null || isAttempt(v) && v.id === id ? v : "unreadable";
   } catch {
-    return [];
+    return "unreadable";
   }
 }
-var same = (a, b) => a.scope === b.scope && a.id === b.id;
-function attempts(ctx) {
-  const mine = held.get(ctx) ?? [];
-  return [...storedAttempts(ctx).filter((s) => !mine.some((m) => same(m, s))), ...mine];
+function attemptOn(ctx, id) {
+  const lock = lockOf(ctx, id);
+  return lock === null || lock === "unreadable" ? undefined : lock;
 }
-function keepAttempt(ctx, next) {
-  const all = [...attempts(ctx).filter((a) => !same(a, next)), next].slice(-ATTEMPTS_CAP);
-  held.set(ctx, all);
+function ownAttempt(ctx, scope, id) {
+  const attempt = attemptOn(ctx, id);
+  return attempt?.scope === scope ? attempt : undefined;
+}
+function saved(ctx, key, value) {
   try {
-    ctx.storage.set(ATTEMPTS_KEY, all);
-  } catch {}
+    ctx.storage.set(key, value);
+    return JSON.stringify(ctx.storage.get(key, null)) === JSON.stringify(value);
+  } catch {
+    return false;
+  }
+}
+var isUnclaimed = (ctx, id) => saved(ctx, CHECK_KEY, newIdempotencyKey()) && lockOf(ctx, id) === null;
+function hold(ctx, attempt) {
+  held.set(ctx, new Map(held.get(ctx)).set(attempt.id, attempt));
 }
 var expectedOf = (id, shown, attempt) => ({ id, terms: shown ?? attempt?.terms ?? null, choice: attempt?.choice ?? null, receipt: shown?.receipt ?? null });
 var RECEIPT = [["id", "receipt ID"], ["choice", "choice"], ["surface", "audience"], ["recorded_at", "recorded time"]];
@@ -19854,21 +19865,22 @@ function termDifference({ id, terms }, got) {
 var expiresInMs = (review) => Date.parse(review.expires_at) - Date.now();
 var UNRESOLVED = "A previous attempt is unresolved.";
 var ELSEWHERE = "A previous attempt on this test, from another profile or connection, is unresolved.";
-function openPhase(review) {
+function openPhase(ctx, review) {
   if (review.state === "expired" || expiresInMs(review) <= 0)
     return "expired";
-  return review.intents === null ? "closed" : "ready";
+  if (review.intents === null)
+    return "closed";
+  return isUnclaimed(ctx, review.id) ? "ready" : "unlockable";
 }
 function settled(ctx, scope, got) {
-  const mine = attempts(ctx).filter((a) => a.id === got.id);
-  const attempt = mine.find((a) => a.scope === scope);
+  const attempt = attemptOn(ctx, got.id);
   if (got.receipt !== null)
     return { phase: "recorded", review: got, choice: null, reason: "" };
-  if (attempt !== undefined)
-    return unresolved(attempt, got, `The test still reads ${got.state}. Your choice may still be recorded.`);
-  if (mine.length > 0)
+  if (attempt === undefined)
+    return { phase: openPhase(ctx, got), review: got, choice: null, reason: "" };
+  if (attempt.scope !== scope)
     return { phase: "uncertain", review: got, choice: null, reason: ELSEWHERE };
-  return { phase: openPhase(got), review: got, choice: null, reason: "" };
+  return unresolved(attempt, got, `The test still reads ${got.state}. Your choice may still be recorded.`);
 }
 var unresolved = (attempt, review, reason) => ({ phase: attempt.refused ? "refused" : "uncertain", review, choice: attempt.choice, reason });
 function judge(ctx, scope, shown, expected, got) {
@@ -19887,7 +19899,7 @@ async function fetchReview(ctx, id) {
   }
 }
 async function readTest(ctx, scope, id, shown) {
-  const attempt = attempts(ctx).find((a) => same(a, { scope, id }));
+  const attempt = ownAttempt(ctx, scope, id);
   const got = await fetchReview(ctx, id);
   if (got !== null)
     return judge(ctx, scope, shown, expectedOf(id, shown, attempt), got);
@@ -19897,14 +19909,16 @@ async function readTest(ctx, scope, id, shown) {
 }
 var REFUSALS = new Set([401, 403, 404, 409, 422]);
 function claimChoice(ctx, scope, review, choice) {
-  if (attempts(ctx).some((a) => a.id === review.id))
+  if (!isUnclaimed(ctx, review.id))
     return false;
   const { version, question, effect, expires_at, terms_digest } = review;
-  const terms = { version, question, effect, expires_at, terms_digest };
-  keepAttempt(ctx, { scope, id: review.id, choice, terms, refused: false });
+  const attempt = { scope, id: review.id, choice, terms: { version, question, effect, expires_at, terms_digest }, refused: false };
+  if (!saved(ctx, attemptKey(review.id), attempt))
+    return false;
+  hold(ctx, attempt);
   return true;
 }
-var alreadyClaimed = (review) => ({ phase: "uncertain", review, choice: null, reason: UNRESOLVED });
+var unclaimable = (ctx, review) => ({ phase: attemptOn(ctx, review.id) === undefined ? "unlockable" : "uncertain", review, choice: null, reason: UNRESOLVED });
 async function submitChoice(ctx, scope, review, choice) {
   const lost = { phase: "uncertain", review, choice, reason: "No usable response received." };
   let body;
@@ -19916,9 +19930,12 @@ async function submitChoice(ctx, scope, review, choice) {
   } catch (err) {
     if (!REFUSALS.has(parseV2Error(err).status))
       return lost;
-    const attempt = attempts(ctx).find((a) => same(a, { scope, id: review.id }));
-    if (attempt !== undefined)
-      keepAttempt(ctx, { ...attempt, refused: true });
+    const attempt = ownAttempt(ctx, scope, review.id);
+    if (attempt !== undefined) {
+      const refused = { ...attempt, refused: true };
+      hold(ctx, refused);
+      saved(ctx, attemptKey(review.id), refused);
+    }
     return { ...lost, phase: "refused", reason: "" };
   }
   const got = parseReview(body);
@@ -20002,7 +20019,7 @@ class DesktopTestSession {
     if (expiresInMs(at.review) <= 0)
       this.show({ ...at, phase: "expired" });
     else if (!claimChoice(this.ctx, at.scope, at.review, choice))
-      this.show({ ...at, ...alreadyClaimed(at.review) });
+      this.show({ ...at, ...unclaimable(this.ctx, at.review) });
     else
       this.follow({ ...at, phase: "sending", choice }, submitChoice(this.ctx, at.scope, at.review, choice));
   }
@@ -20029,11 +20046,12 @@ var COPY2 = {
   changed: ["Test does not match", `{reason} Stop the trial. ${READ_ONLY2}`],
   mismatch: ["Receipt does not match", `{reason} Stop the trial. ${READ_ONLY2}`],
   stale: ["Cannot refresh", "These are the last terms shown. Do not choose from this copy."],
-  unavailable: ["Test unavailable", "Cannot read an eligible Desktop test. Check the ID, host and profile. Stop if access was refused."]
+  unavailable: ["Test unavailable", "Cannot read an eligible Desktop test. Check the ID, host and profile. Stop if access was refused."],
+  unlockable: ["Test unavailable", "This Desktop cannot save a submission lock, so no choice is offered. Nothing was sent from this review. An earlier attempt may still be recorded. Check again only reads this test."]
 };
-var WARN = new Set(["closed", "expired", "uncertain", "refused", "changed", "mismatch", "stale", "unavailable"]);
+var WARN = new Set(["closed", "expired", "uncertain", "refused", "changed", "mismatch", "stale", "unavailable", "unlockable"]);
 var NO_CHECK = new Set(["loading", "checking", "sending", "closed", "expired", "unavailable"]);
-var CHANGE_ID = new Set(["ready", "closed", "expired", "recorded", "stale", "unavailable"]);
+var CHANGE_ID = new Set(["ready", "closed", "expired", "recorded", "stale", "unavailable", "unlockable"]);
 function textOf(view) {
   const [title, copy] = COPY2[view.phase];
   const choice = view.phase === "uncertain" && view.choice !== null ? ` · ${view.choice}` : view.choice ?? "";

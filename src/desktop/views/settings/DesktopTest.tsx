@@ -28,11 +28,12 @@ const COPY: Readonly<Record<TestView['phase'], readonly [title: string, copy: st
   mismatch: ['Receipt does not match', `{reason} Stop the trial. ${READ_ONLY}`],
   stale: ['Cannot refresh', 'These are the last terms shown. Do not choose from this copy.'],
   unavailable: ['Test unavailable', 'Cannot read an eligible Desktop test. Check the ID, host and profile. Stop if access was refused.'],
+  unlockable: ['Test unavailable', 'This Desktop cannot save a submission lock, so no choice is offered. Nothing was sent from this review. An earlier attempt may still be recorded. Check again only reads this test.'],
 }
-const WARN: ReadonlySet<string> = new Set<Phase>(['closed', 'expired', 'uncertain', 'refused', 'changed', 'mismatch', 'stale', 'unavailable'])
+const WARN: ReadonlySet<string> = new Set<Phase>(['closed', 'expired', 'uncertain', 'refused', 'changed', 'mismatch', 'stale', 'unavailable', 'unlockable'])
 /** Phases with nothing left to read back, and phases that may move on to another test. */
 const NO_CHECK: ReadonlySet<string> = new Set<View['phase']>(['loading', 'checking', 'sending', 'closed', 'expired', 'unavailable'])
-const CHANGE_ID: ReadonlySet<string> = new Set<Phase>(['ready', 'closed', 'expired', 'recorded', 'stale', 'unavailable'])
+const CHANGE_ID: ReadonlySet<string> = new Set<Phase>(['ready', 'closed', 'expired', 'recorded', 'stale', 'unavailable', 'unlockable'])
 
 function textOf(view: TestView): { title: string; copy: string } {
   const [title, copy] = COPY[view.phase]

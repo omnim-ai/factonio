@@ -1,7 +1,7 @@
 // One mounted Desktop test review: its view and transitions. An answer counts only for the view that asked, while requests
 // still reach the profile and connection it was asked of; everything else is dropped.
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { alreadyClaimed, claimChoice, expiresInMs, isTestId, readTest, submitChoice } from './desktopTest'
+import { claimChoice, expiresInMs, isTestId, readTest, submitChoice, unclaimable } from './desktopTest'
 import type { Choice, Outcome, Phase } from './desktopTest'
 import { onRequestScope, requestScope } from './host'
 
@@ -79,7 +79,7 @@ export class DesktopTestSession {
     const at = this.view
     if (!this.inScope() || at.phase !== 'ready' || at.review === null || at.scope === null) return
     if (expiresInMs(at.review) <= 0) this.show({ ...at, phase: 'expired' })
-    else if (!claimChoice(this.ctx, at.scope, at.review, choice)) this.show({ ...at, ...alreadyClaimed(at.review) })
+    else if (!claimChoice(this.ctx, at.scope, at.review, choice)) this.show({ ...at, ...unclaimable(this.ctx, at.review) })
     else void this.follow({ ...at, phase: 'sending', choice }, submitChoice(this.ctx, at.scope, at.review, choice))
   }
 

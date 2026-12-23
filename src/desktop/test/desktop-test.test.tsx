@@ -296,20 +296,13 @@ describe('remounts and profiles', () => {
     expect([phase(older), actions(older)]).toEqual(['uncertain', ['check-again']])
   })
 
-  test('two reviews of one test cannot both submit, and broken storage still locks this window', async () => {
+  test('two reviews of one test cannot both submit', async () => {
     const open = probe()
-    const storage = makeStorage({ 'desktop-test.attempts': [null, { scope: 1 }, { scope: 's', id: ID, choice: 'land', refused: false, terms: {} }] })
-    const opts = serving((_p, post) => (post ? new Promise(() => undefined) : { request: open }), { storage })
+    const opts = serving((_p, post) => (post ? new Promise(() => undefined) : { request: open }), { storage: makeStorage() })
     const [a, b] = [await reviewed(opts), await reviewed(opts)]
     await click(a, 'confirm')
     await click(b, 'decline')
     expect([phase(a), phase(b), posts(a).length, posts(b).length]).toEqual(['sending', 'uncertain', 1, 0])
-
-    const throws = () => { throw new Error('quota') }
-    const c = await reviewed({ ...serving((_p, post) => { if (post) throw new Error('lost'); return { request: open } }), ctx: { storage: { get: throws, set: throws } } })
-    await click(c, 'confirm')
-    await click(c, 'check-again')
-    expect([phase(c), posts(c).length]).toEqual(['uncertain', 1])
   })
 
   test('a profile or connection change clears the review and drops the late answer', async () => {
@@ -354,6 +347,134 @@ describe('remounts and profiles', () => {
     pending.resolve({ request: probe() })
     await tick()
     expect(phase(late)).toBe('entry')
+  })
+})
+
+// --- locks and storage ---------------------------------------------------------------------------------
+
+describe('submission locks', () => {
+  const LOCK = `desktop-test.attempt.${ID}`
+  const fallback = <T,>(_k: string, fb: T): T => fb
+  const throws = (): never => { throw new Error('storage') }
+  const drop = () => undefined
+  /** A backend whose tests stay open while every submission's answer is lost; `sent` lists the IDs submitted, over all mounts. */
+  function losing(storage: unknown) {
+    const sent: string[] = []
+    const expires_at = new Date(Date.now() + 20 * 60_000).toISOString()
+    const opts = serving((path, post) => {
+      const id = must(/d_[0-9a-f]{12}/.exec(path)?.[0])
+      if (!post) return { request: probe({ id, expires_at }) }
+      sent.push(id)
+      throw new Error('lost')
+    }, { ctx: { storage } })
+    /** Review `id` in a fresh SDK context, as after a restart, and make `choice` if it is offered. */
+    const attempt = async (choice: string, id = ID): Promise<Mounted> => {
+      const m = mount(opts)
+      await lookUp(m, id)
+      if (actions(m).includes(choice)) await click(m, choice)
+      return m
+    }
+    return { sent, attempt, opts }
+  }
+  const expectNoLock = (m: Mounted) => {
+    expect([phase(m), actions(m)]).toEqual(['unlockable', ['check-again', 'change-id']])
+    expect(said(m)).toStartWith('Test unavailable This Desktop cannot save a submission lock, so no choice is offered. Nothing was sent from this review.')
+    expect(normText(region(m))).toContain('9'.repeat(64))
+  }
+
+  test('storage that cannot keep a lock offers no choice and sends nothing, before and after a restart', async () => {
+    const kept = makeStorage()
+    const broken = [
+      { get: fallback, set: () => false }, { get: throws, set: throws }, { get: fallback, set: drop }, { get: throws, set: drop },
+      { get: fallback, set: throws }, { get: fallback, set: kept.set }, { get: () => 'other', set: drop },
+    ]
+    for (const storage of broken) {
+      const { sent, attempt } = losing(storage)
+      const first = await attempt('confirm')
+      expectNoLock(first)
+      await click(first, 'check-again')
+      expectNoLock(first)
+      expectNoLock(await attempt('decline'))
+      expect(sent).toEqual([])
+    }
+    const working = losing(makeStorage())
+    expect(phase(await working.attempt('confirm'))).toBe('uncertain')
+    const again = await working.attempt('decline')
+    expect([phase(again), actions(again), said(again).startsWith('Outcome uncertain · confirm'), working.sent]).toEqual(['uncertain', ['check-again'], true, [ID]])
+  })
+
+  test('storage that fails or fills up after the review stops the click; once it works, the choice is sent once', async () => {
+    for (const set of [() => false, throws, drop]) {
+      for (const full of [false, true]) {
+        const kept = makeStorage()
+        let working = true
+        const { sent, attempt, opts } = losing({ get: kept.get, set: (k: string, v: unknown) => (working || (full && k !== LOCK) ? kept.set(k, v) : set()) })
+        const m = await reviewed(opts)
+        expect(phase(m)).toBe('ready')
+        working = false
+        await click(m, 'confirm')
+        expectNoLock(m)
+        expect([sent, LOCK in kept.data]).toEqual([[], false])
+        working = true
+        await click(m, 'check-again')
+        expect([phase(m), sent]).toEqual(['ready', []])
+        await click(m, 'decline')
+        expect([phase(m), phase(await attempt('confirm')), sent]).toEqual(['uncertain', 'uncertain', [ID]])
+      }
+    }
+  })
+
+  test('a saved lock that cannot be read is neither permission nor overwritten, and works again once readable', async () => {
+    const kept = makeStorage()
+    const { sent, attempt } = losing(kept)
+    const first = await attempt('confirm')
+    const lock = structuredClone(kept.data[LOCK])
+    for (const get of [fallback, throws]) {
+      const blind = losing({ get, set: kept.set })
+      expectNoLock(await blind.attempt('decline'))
+      expect([blind.sent, kept.data[LOCK]]).toEqual([[], lock])
+    }
+    for (const damaged of [0, 'x', [], {}, { ...lock as Rec, choice: 'land' }, { ...lock as Rec, id: 'd_000000000001' }]) {
+      const other = losing(makeStorage({ [LOCK]: damaged }))
+      expectNoLock(await other.attempt('decline'))
+      expect(other.sent).toEqual([])
+    }
+    delete kept.data[LOCK]
+    await click(first, 'check-again')
+    expect([phase(first), actions(first)]).toEqual(['uncertain', ['check-again']])
+    kept.data[LOCK] = lock
+    expect([phase(await attempt('decline')), sent]).toEqual(['uncertain', [ID]])
+  })
+
+  test('a refusal that cannot be saved still leaves the test locked', async () => {
+    const kept = makeStorage()
+    let working = true
+    const storage = { get: kept.get, set: (k: string, v: unknown) => { if (!working) throws(); kept.set(k, v) } }
+    const open = probe()
+    const opts = serving((_p, post) => { if (post) { working = false; throw refusal(409) } return { request: open } }, { ctx: { storage } })
+    const m = await reviewed(opts)
+    await click(m, 'confirm')
+    await click(m, 'check-again')
+    expect([phase(m), posts(m).length]).toEqual(['refused', 1])
+    const later = await reviewed(opts)
+    expect([phase(later), actions(later)]).toEqual(['uncertain', ['check-again']])
+  })
+
+  test('many live unresolved tests never unlock an earlier one; its matching receipt still resolves it', async () => {
+    const storage = makeStorage()
+    const { sent, attempt } = losing(storage)
+    const ids = [ID, ...Array.from({ length: 60 }, (_, n) => `d_${n.toString(16).padStart(12, '0')}`)]
+    for (const id of ids) expect(phase(await attempt('confirm', id))).toBe('uncertain')
+    for (const id of ids) {
+      const again = await attempt('decline', id)
+      expect([id, phase(again), actions(again)]).toEqual([id, 'uncertain', ['check-again']])
+    }
+    expect(sent).toEqual(ids)
+    const { expires_at } = (storage.data[LOCK] as { terms: { expires_at: string } }).terms
+    for (const [choice, want] of [['decline', 'mismatch'], ['confirm', 'recorded']] as const) {
+      const settled = await reviewed(serving(() => ({ request: decided(probe({ expires_at }), { choice }) }), { storage }))
+      expect([phase(settled), posts(settled)]).toEqual([want, []])
+    }
   })
 })
 

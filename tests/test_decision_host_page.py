@@ -302,6 +302,17 @@ class TestAuthorityPage(unittest.TestCase):
         self.assertIn("Only Hermes Desktop can answer this test", state["status"])
         self.assertEqual((state["choices"], state["recheck"]), ([], []))
 
+    def test_authority_page_says_nothing_can_be_recorded_for_an_expired_desktop_test(self):
+        api = _Http()
+        with owner_home() as home:
+            opened = datetime.now(timezone.utc) - timedelta(hours=1)
+            probe_id = dh.open_probe(owner_cli(), driver_session=None, desktop_test=True, now=lambda: opened)["id"]
+            with review(api, probe_id) as page:
+                state = page.settled(1)
+            self.assertEqual(trail_rows(home), [("decision_host_probe", "cli")])
+        self.assertEqual(state["status"], "This probe is expired; nothing can be recorded.")
+        self.assertEqual((state["choices"], state["recheck"]), ([], []))
+
     def test_authority_page_an_unreadable_check_after_a_lost_answer_stays_unknown_and_never_unlocks(self):
         api = _Http()
         with owner_home():
