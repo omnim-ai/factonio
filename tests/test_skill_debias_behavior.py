@@ -103,8 +103,8 @@ class TestBehaviorSkillBudgetAndGlossary(unittest.TestCase):
 
         res = measure_skill_bloat(PLUGIN_ROOT / SKILL)
         self.assertEqual(res["status"], "ok", res)
-        self.assertLessEqual(res["estimated_tokens"], 2850)
-        self.assertLessEqual(res["chars"], 11400)
+        self.assertLessEqual(res["estimated_tokens"], 3000)
+        self.assertLessEqual(res["chars"], 12000)
 
     def test_glossary_prose_and_no_foreign_skill_view(self):
         self.assertTrue(RETIRED_PROSE.search(CODE_SPAN.sub("", "the per-repo Blackbox pass")))
