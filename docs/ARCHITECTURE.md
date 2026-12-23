@@ -210,8 +210,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `watermark.py` reads `kanban.db` / `trail.db` `mode=ro` plus `os.stat` fingerprints of `pr-gates/`, `repos.json`,
   `harness_approvals.json` and the root `config.yaml`. The long scope read of `workstreams.load_scope` holds one
   `query_only` WAL snapshot per store instead (`pin_kanban`, `pin_trail`), so commits neither tear it nor wait for it.
-  The last of this process's overlapping `/v2` reads closes that connection (`foundation/shared_reads.py`), so SQLite
-  removes its sidecars.
+  SQLite removes its sidecars when it closes: a guarded read (`foundation/shared_reads.py`, in any process) opens
+  neither while the WAL is empty, and after a commit the last of this process's overlapping reads closes it.
   The watermark binds each database's lineage (file identity plus the row at the cursor's maximum), so a same-path
   recreation resets. Its opaque base64url cursor is the stateless, restart-safe
   key of `events.py` (`GET /v2/events`, ETag / `304` / long-poll) and of the bounded in-process `memo.py`.

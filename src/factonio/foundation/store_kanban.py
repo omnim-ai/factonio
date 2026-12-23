@@ -47,36 +47,6 @@ def sqlite_idle(path: Path) -> bool:
     return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
 
 
-class StoreChangedError(sqlite3.OperationalError):
-    """An idle store read ``immutable=1`` changed before its reads finished: the result may mix revisions (retry)."""
-
-
-def _file_token(path: Path) -> Optional[tuple[int, int, int, int]]:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
-
-
-@contextmanager
-def guarded_ro(path: Path, opener: Callable[[Path, bool], Optional[sqlite3.Connection]]
-               ) -> Iterator[Optional[sqlite3.Connection]]:
-    """``opener(path, immutable)``: ``mode=ro``, plus ``immutable=1`` while the store is `sqlite_idle` so a GET leaves
-    no ``-wal`` / ``-shm`` behind. An immutable reader takes no lock, so when the file changed under it (a
-    checkpoint, a recreation) before the reads finished, `StoreChangedError` discards everything read."""
-    before = _file_token(path)
-    immutable = before is not None and sqlite_idle(path)
-    conn = opener(path, immutable)
-    try:
-        yield conn
-    finally:
-        if conn is not None:
-            conn.close()
-    if immutable and conn is not None and _file_token(path) != before:
-        raise StoreChangedError(f"{path.name} changed during an immutable read")
-
-
 def get_hermes_home_path() -> Path:
     """Resolve the active HERMES_HOME path via Hermes core."""
     from hermes_constants import get_hermes_home

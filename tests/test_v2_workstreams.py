@@ -1633,14 +1633,14 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(sorted(str(p.relative_to(home)) for p in home.rglob("*")), before)
 
     def test_an_immutable_read_changed_by_every_attempt_fails_closed(self):
-        from factonio.foundation import store_kanban
+        from factonio.foundation import shared_reads
 
         with _home(fresh=True) as home:
             enrichment = _seed(home)
             _, client = _client()
             with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
                 conn.execute("PRAGMA journal_mode=DELETE")  # not WAL: no snapshot to pin, so read immutable=1
-            with mock.patch.object(store_kanban, "_file_token", side_effect=range(100)):  # every stat differs
+            with mock.patch.object(shared_reads, "_file_token", side_effect=range(100)):  # every stat differs
                 res = self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}")
             self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
             self.assertEqual(memo.size(), 0)

@@ -28,14 +28,12 @@ from typing import Any, Optional
 
 from .. import trail
 from ..config.config import get_root_hermes_home_path, repos_store_path
-from ..foundation.shared_reads import overlapping_read
+from ..foundation.shared_reads import StoreChangedError as StoreChangedError, guarded_ro, overlapping_read
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     chunked_in_query,
     open_kanban_ro,
     resolve_kanban_db_path,
-    StoreChangedError as StoreChangedError,
-    guarded_ro,
 )
 from ..foundation.validators import no_duplicate_keys
 from ..harness.approval import APPROVALS_FILE
@@ -122,18 +120,14 @@ def read_fingerprints() -> tuple[tuple[str, str], ...]:
     )
 
 
-@contextlib.contextmanager
-def open_kanban() -> Iterator[Optional[sqlite3.Connection]]:
+def open_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
     """The active `kanban.db` opened ``mode=ro`` (`guarded_ro`; ``None`` when absent; ``sqlite3.Error`` when
     unusable or changed under the read)."""
-    path = resolve_kanban_db_path()
-    with overlapping_read(path), \
-            guarded_ro(path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
-        yield conn
+    return guarded_ro(resolve_kanban_db_path(),
+                      lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable))
 
 
-@contextlib.contextmanager
-def open_trail(unreadable_absent: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
+def open_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
     """`trail.db` opened ``mode=ro`` (`guarded_ro`; ``None`` when absent; ``OSError`` / ``sqlite3.Error`` when
     unusable or changed under the read). ``unreadable_absent`` (the `/v2` Workstream reads, which then serve
     ``paused: null``) also reads as absent a `trail.db` holding no readable Decision Trail: one that cannot be opened,
@@ -155,9 +149,7 @@ def open_trail(unreadable_absent: bool = False) -> Iterator[Optional[sqlite3.Con
         conn.close()
         return None
 
-    store = trail.trail_db_path()
-    with overlapping_read(store), guarded_ro(store, opener) as opened:
-        yield opened
+    return guarded_ro(trail.trail_db_path(), opener)
 
 
 def _open_wal(path: Path, table: str, timeout: float) -> Optional[sqlite3.Connection]:
@@ -192,7 +184,7 @@ def _pinned(path: Path, table: str, timeout: float,
     sees nor wait for it (an ``immutable=1`` read holds no snapshot, so a checkpoint discards it). ``fallback`` (a
     `guarded_ro` read, with its errors) serves any store `_open_wal` declines. A store replaced at ``path`` meanwhile
     is no commit: `StoreChangedError` discards everything read. An overlapping read that ends later closes the
-    connection (`overlapping_read`), so no read of this process leaves the sidecars this one made."""
+    connection (`overlapping_read`); until a commit, reads of any process hold no sidecar of it (`guarded_ro`)."""
     before = _file_identity(path)
     with overlapping_read(path) as hand_over:
         conn = _open_wal(path, table, timeout)

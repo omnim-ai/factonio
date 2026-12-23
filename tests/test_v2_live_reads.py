@@ -6,6 +6,8 @@ import contextlib
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -21,7 +23,7 @@ from tests.test_v2_inbox import _seed_mixed
 from tests.test_v2_workstreams import API, _client, _home
 
 from factonio import metrics, trail
-from factonio.foundation.store_kanban import StoreChangedError, read_snapshot
+from factonio.foundation.store_kanban import read_snapshot
 from factonio.orchestrator import pause, pause_owner
 from factonio.projections import memo, watermark
 from factonio.projections.workstream_grains import VIEW
@@ -188,7 +190,64 @@ class TestCommitsDuringReads(unittest.TestCase):
         self.assertEqual(client.get(f"{API}{route}").json()["title"], f"Board {times - 1}")
 
 
+# Another process: a real reader held after its last query until told to finish.
+_READER = """
+import sys
+from unittest import mock
+from factonio.projections import events, intervention_reads, ledger, watermark
+
+module, seam, read = {
+    "events": (watermark, "watermark_on", lambda: events.changes_since(None)),
+    "trail": (ledger, "_audit_flags", lambda: ledger.load_ledger(ledger.parse_query({}), {})),
+    "card": (intervention_reads, "watermark_on", lambda: intervention_reads._card_facts("t_other", {})),
+}[sys.argv[1]]
+query = getattr(module, seam)
+
+def held(*args):
+    result = query(*args)
+    print("READY", flush=True)
+    sys.stdin.readline()
+    if sys.argv[2] == "fails":
+        raise OSError("disk I/O")
+    return result
+
+with mock.patch.object(module, seam, side_effect=held):
+    try:
+        read()
+    except (OSError, watermark.StoreUnavailableError):
+        print("FAILED")
+    else:
+        print("SERVED")
+"""
+
+
 class TestOverlappingReads(unittest.TestCase):
+    def test_a_reader_in_another_process_that_outlasts_a_detail_read_leaves_no_sidecar(self) -> None:
+        for reader, end in (("events", "serves"), ("trail", "serves"), ("card", "serves"), ("card", "fails")):
+            with self.subTest(reader=reader, end=end), _home() as home, contextlib.ExitStack() as cleanup:
+                _seed_cards(home, time.time())
+                _, client = _client()
+                files, fetch = _files(home), metrics.thread_cards
+                self.assertEqual([f for f in files if f.endswith(("-wal", "-shm"))], [])
+                others: list[subprocess.Popen[str]] = []
+
+                def start_then_fetch(*args: Any, reader: str = reader, end: str = end, fetch: Any = fetch,
+                                     others: Any = others, cleanup: Any = cleanup, **kwargs: Any) -> Any:
+                    other = cleanup.enter_context(subprocess.Popen(
+                        [sys.executable, "-B", "-c", _READER, reader, end], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}))
+                    cleanup.callback(other.kill)
+                    self.assertEqual(other.stdout.readline(), "READY\n")
+                    others.append(other)
+                    return fetch(*args, **kwargs)
+
+                with mock.patch.object(metrics, "thread_cards", side_effect=start_then_fetch):
+                    detail = client.get(f"{API}/v2/workstreams/{OTHER}")
+                self.assertEqual((detail.status_code, len(others)), (200, 1), detail.text)
+                out, _ = others[0].communicate("\n", timeout=30)
+                self.assertEqual((out, others[0].returncode), ("SERVED\n" if end == "serves" else "FAILED\n", 0))
+                self.assertEqual(_files(home), files)
+
     def test_a_change_feed_read_that_outlasts_a_detail_read_leaves_no_sidecar(self) -> None:
         for commit in (False, True):
             with self.subTest(commit=commit), isolated_hermes_home() as home:
@@ -270,6 +329,7 @@ class TestOverlappingReads(unittest.TestCase):
             with contextlib.ExitStack() as other:
                 with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O"), watermark.pin_kanban() as conn, \
                         read_snapshot(conn):
+                    _rename(board, "[define] In the WAL")  # so the other read joins the WAL
                     other.enter_context(watermark.open_kanban())
                     raise sqlite3.OperationalError("disk I/O")
                 _rename(board, "[define] Newer")  # no snapshot is left to hold the checkpoint back
@@ -332,7 +392,7 @@ class TestPinnedStore(unittest.TestCase):
             board = home / "kanban.db"
             with closing(sqlite3.connect(board)) as conn:
                 conn.execute("PRAGMA journal_mode=DELETE")
-            with self.assertRaises(StoreChangedError), watermark.pin_kanban() as pinned, read_snapshot(pinned):
+            with self.assertRaises(watermark.StoreChangedError), watermark.pin_kanban() as pinned, read_snapshot(pinned):
                 self._title(pinned)
                 _rename(board, "[define] Newer")
 
