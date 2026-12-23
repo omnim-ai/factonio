@@ -31,16 +31,15 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
 from ..metrics.workstream_summary import (
     change_lifecycle,
-    chrono_key,
     completion_durations,
     design_awaiting,
-    norm_phase,
     settled_gate_snapshot,
     strip_tags,
     unit_gate_snapshot,
     unit_rounds,
     workstream_projection,
 )
+from ..metrics.workstream_summary.core import chrono_key, norm_phase
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..trail import receipt_history_from_trail
