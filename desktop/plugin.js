@@ -5133,14 +5133,18 @@ function beaconTitle(a) {
 function useBeaconView(ctx) {
   const { status } = useStatusQuery(ctx);
   const data = status.data;
+  const refreshable = hasCapability(data, "v2_refresh");
   useEffect(() => {
-    refreshAll(ctx, data);
+    if (!refreshable)
+      return;
+    const ask = () => refreshAll(ctx, { capabilities: ["v2_refresh"] });
+    ask();
     const timer = setInterval(() => {
       if (visible())
-        refreshAll(ctx, data);
+        ask();
     }, REFRESH_WORKSTREAM_MS);
     return () => clearInterval(timer);
-  }, [ctx, data]);
+  }, [ctx, refreshable]);
   const attention = data?.attention ?? null;
   if (data === undefined) {
     if (!status.isError)

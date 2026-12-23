@@ -27,12 +27,16 @@ interface BeaconView { state: string; text: string; title: string; attention: At
 function useBeaconView(ctx: PluginContext): BeaconView {
   const { status } = useStatusQuery(ctx)
   const data = status.data
+  const refreshable = hasCapability(data, 'v2_refresh')
   // The served evidence behind every need (a remote base, a Change's lifecycle) expires: keep asking while visible.
+  // Keyed on the capability, not the status: a status update must not restart the 60 s.
   useEffect(() => {
-    refreshAll(ctx, data)
-    const timer = setInterval(() => { if (visible()) refreshAll(ctx, data) }, REFRESH_WORKSTREAM_MS)
+    if (!refreshable) return undefined
+    const ask = () => refreshAll(ctx, { capabilities: ['v2_refresh'] })
+    ask()
+    const timer = setInterval(() => { if (visible()) ask() }, REFRESH_WORKSTREAM_MS)
     return () => clearInterval(timer)
-  }, [ctx, data])
+  }, [ctx, refreshable])
   const attention = data?.attention ?? null
   if (data === undefined) {
     if (!status.isError) return { state: 'loading', text: 'Factonio', title: 'Loading Factonio status…', attention: null }

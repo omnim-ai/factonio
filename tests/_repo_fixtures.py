@@ -234,7 +234,8 @@ class PublishGh:
             self.body_text = Path(self.body_path).read_text(encoding="utf-8")
             self.draft = "--draft" in args
             if self.create_rc:
-                return _proc("", rc=self.create_rc, stderr="a pull request already exists")
+                return _proc("", rc=self.create_rc, stderr=f"pull request create failed: GraphQL: No commits between "
+                             f"{self.base} and feat/x (createPullRequest)\n")
             return _proc(f"https://github.com/acme/sample/pull/{self.number}\n")
         if args[:2] == ["pr", "view"]:
             if self.view_rc:

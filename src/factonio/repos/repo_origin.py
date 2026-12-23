@@ -86,15 +86,17 @@ _SSH_HOST_ALIASES = {"ssh.github.com": DEFAULT_GITHUB_HOST, "altssh.gitlab.com":
 
 def remote_names_repo(url: str, ident: RepoIdentity) -> bool:
     """Whether the network remote ``url`` is the registered Repository on its registered host (GitHub or GitLab, nested
-    paths included). A port counts only for an ``http(s)`` URL of a host registered with one: an SSH port is transport."""
+    paths included). An ``http(s)`` URL's port (its scheme's default when it has none) must be the registered one; any
+    other port is transport."""
     split = _split_origin(url)
     if split is None or not split[0].isascii():
         return False
     want = ident.host or (DEFAULT_GITLAB_HOST if ident.forge == "gitlab" else DEFAULT_GITHUB_HOST)
-    host = split[0].lower()
-    if ":" not in want or not url.lower().startswith(("http://", "https://")):
-        want, host = want.partition(":")[0], host.partition(":")[0]
-    return _SSH_HOST_ALIASES.get(host, host) == want and \
+    default_port = {"http": "80", "https": "443"}.get(url.partition("://")[0].lower())
+    (host, _, port), (want_host, _, want_port) = split[0].lower().partition(":"), want.partition(":")
+    if default_port is not None and (port or default_port) != (want_port or default_port):
+        return False
+    return _SSH_HOST_ALIASES.get(host, host) == want_host and \
         split[1].strip("/").removesuffix(".git").lower() == ident.path.lower()
 
 

@@ -40,9 +40,10 @@ def remote_bases_dir() -> Path:
 
 def _load(path: Path) -> Optional[Observation]:
     raw = read_regular_json(path)
-    if not isinstance(raw, dict) or raw.get("state") not in STATES or type(raw.get("started_ms")) is not int:
+    state = raw.get("state") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or not isinstance(state, str) or state not in STATES or type(raw.get("started_ms")) is not int:
         return None
-    return {"state": raw["state"], "started_ms": raw["started_ms"]}
+    return {"state": state, "started_ms": raw["started_ms"]}
 
 
 def read_remote_bases() -> dict[str, Observation]:

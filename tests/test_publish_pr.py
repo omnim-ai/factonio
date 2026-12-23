@@ -272,7 +272,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual((res["head_sha"], res["expected_head_sha"]), (fx.sha, fx.sha))
             self.assertEqual((res["branch"], res["base_branch"]), ("feat/x", "main"))
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
-            self.assertIn(["push", "--porcelain", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
+            self.assertIn(["push", "--porcelain", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"], git_calls)
 
             create = next(c for c in gh.calls if c[:2] == ["pr", "create"])
             self.assertEqual(
@@ -571,7 +571,7 @@ class TestPublishPr(unittest.TestCase):
             _origin_hook(fx, "pre-receive", "exit 1")  # the base lookup succeeds, then the push is rejected
             gh = PublishGh(head=fx.sha)
             res, git_calls = self._publish(fx, gh)
-            self.assertIn(["push", "--porcelain", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
+            self.assertIn(["push", "--porcelain", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"], git_calls)
             self.assertFalse(res["ok"])
             self.assertFalse(res["refused"])
             self.assertEqual((res["pushed"], res["created"], res["published"]), (False, False, False))

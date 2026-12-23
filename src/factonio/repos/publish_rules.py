@@ -7,12 +7,13 @@ this is a later operational precondition. No Git, storage or clock reads; no raw
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from ..foundation.validators import FULL_SHA_RE
 from ..trail import PENDING_TTL_S, TERMINAL_TTL_S
 
 PRESENT, MISSING, UNKNOWN = "present", "missing", "unknown"
+LOCAL_ONLY = "local_only"  # never observed: the Repository has no remote to publish to
 # The Merge Gate refresh cadence: an observation is re-checked once older than the first, and never served past the second.
 REFRESH_AFTER_MS, VALID_FOR_MS = 1000 * PENDING_TTL_S, 1000 * TERMINAL_TTL_S
 
@@ -24,6 +25,7 @@ DELETED, RETAINED, FAILED = "deleted", "retained", "failed"
 UNAVAILABLE_WORDS: Mapping[str, tuple[str, str, str]] = {
     MISSING: ("Blocked", "warn", "Verified locally · Base branch missing"),
     UNKNOWN: ("Checking", "info", "Verified locally · Base branch not yet confirmed"),
+    LOCAL_ONLY: ("Held", "muted", "Verified locally · Local-only Repository"),
 }
 
 
@@ -64,6 +66,8 @@ def check_failed_error(base: str, repo: str) -> str:
 def unavailable_reason(state: str, base: Optional[str], repo: str) -> Optional[str]:
     """Why Publish is unavailable while the verified ``base`` (``None``: verification names no single one) is in
     ``state``; ``None`` only for a named base that is ``present``."""
+    if state == LOCAL_ONLY:
+        return f"{repo} is a local-only Repository: it has no remote to publish to."
     if base is None:
         return f"The verified base branch for {repo} has not yet been confirmed."
     if state == PRESENT:
@@ -92,23 +96,39 @@ def deletion_confirmed(returncode: int, stdout: str, branch: str) -> bool:
     return returncode == 0 and _ref_flags(stdout, f":refs/heads/{branch}") == ["-"]
 
 
-_CHANGE_REFERENCE_RE = re.compile(r"/pull/\d+|/merge_requests/\d+|(?<!\w)!\d+")
+_EXISTING_CHANGE_RE = re.compile(r"already\s+exists|/pull/\d+|/merge_requests/\d+|(?<!\w)!\d+", re.IGNORECASE)
+# A failure as `gh` / `glab` report it: on its own line, after at most their own "... failed: " prefixes. Nothing they echo
+# (a progress line, a branch, a title) starts a line this way.
+_FAILURE = r"^[^\w\n]*(?:[\w ]+: )*"
+# `glab` wraps its lines, inside the request URL too.
+_HTTP_STATUS_RE = re.compile(
+    _FAILURE + r"(?:HTTP |[A-Z]+ https?://\S+(?:\s*\n\s*\S+){0,9}?:\s+)(\d{3})\b", re.MULTILINE)
+_GRAPHQL_ERROR_RE = re.compile(_FAILURE + r"GraphQL: (.*)$", re.MULTILINE)
+_NOT_STARTED_RE = re.compile(_FAILURE + r"\[Errno (?:2|13)\] ", re.MULTILINE)  # `run_command`: no such command, or not executable
+_COMPARED_RE = re.compile(r"\bbetween \S+ and \S+")  # "No commits between <base> and <head>"
 _AMBIGUOUS_RE = re.compile(
-    r"time[d -]*out|deadline|cancell?ed|\beof\b|connect|network|broken pipe|reset by|\btls\b|handshake|dial tcp|"
-    r"no such host|gateway|unavailable|internal server|something went wrong|try again|(?:http |: )(?:5\d\d|408)\b",
+    r"time[d -]*out|deadline|cancell?ed|connection|network|gateway|unavailable|internal|something went wrong|try again|"
+    r"createPullRequest\.",  # an error below the mutation's own result: the Change itself was created
     re.IGNORECASE)
-_REJECTED_RE = re.compile(
-    r"(?:http |: )4\d\d\b|graphql:|already exists|no commits between|validation failed|unprocessable|forbidden|"
-    r"unauthorized|permission|denied|not (?:found|accessible|allowed|authorized|logged)|must be|could not resolve to|"
-    r"auth login|authenticat|invalid|rejected|does not exist|unknown (?:flag|command)|required|"
-    r"no such file or directory", re.IGNORECASE)
 
 
-def creation_refused(output: str) -> bool:
-    """Whether a failed create command's ``output`` shows the forge refused it (or that the command never ran), so no
-    Change can exist: a recognized refusal without any sign of a lost response or of an existing Change. Everything else stays uncertain."""
-    return bool(_REJECTED_RE.search(output)) and not _AMBIGUOUS_RE.search(output) \
-        and not _CHANGE_REFERENCE_RE.search(output)
+def creation_refused(returncode: int, output: str, names: Iterable[str]) -> bool:
+    """Whether a failed create command proves that no Change can exist: the forge answered with an HTTP 4xx (but 408) or
+    a GraphQL error on ``createPullRequest`` itself, or the command never started. Everything else is uncertain: a
+    signal, a lost or unreadable answer, any sign of an existing Change. ``names`` (Repository, base, branch) may be
+    echoed and decide nothing; only a name with a ``/`` is dropped, which no sign of uncertainty contains."""
+    if returncode < 0:
+        return False
+    for name in names:
+        if "/" in name:
+            output = re.sub(rf"(?<![\w./-]){re.escape(name)}(?![\w/-])", "", output)
+    if _EXISTING_CHANGE_RE.search(output):
+        return False
+    statuses, errors = _HTTP_STATUS_RE.findall(output), [e.rstrip() for e in _GRAPHQL_ERROR_RE.findall(output)]
+    if any(s[0] != "4" or s == "408" for s in statuses) \
+            or any(not e.endswith("(createPullRequest)") or _AMBIGUOUS_RE.search(_COMPARED_RE.sub("", e)) for e in errors):
+        return False
+    return bool(statuses or errors or _NOT_STARTED_RE.search(output))
 
 
 def retained_reason(ownership: str, creation_certain: bool) -> Optional[str]:

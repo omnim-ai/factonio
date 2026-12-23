@@ -32,7 +32,7 @@ from ..metrics.workstream_summary.evidence import (
 from ..trail import base_key
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.panel import summarize_unit_retries
-from ..repos.publish_rules import UNAVAILABLE_WORDS, UNKNOWN
+from ..repos.publish_rules import LOCAL_ONLY, UNAVAILABLE_WORDS, UNKNOWN
 from . import taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
@@ -181,9 +181,11 @@ class PublishBases:
     def target(self, repo: str, base: Optional[str]) -> Optional[dict[str, Any]]:
         """The observation target of ``base`` on ``repo``; ``None`` when there is nothing to check."""
         remote = self.remotes.get(repo.strip().lower())
-        return None if remote is None or base is None else {**remote, "base": base}
+        return None if remote is None or remote["forge"] == "local" or base is None else {**remote, "base": base}
 
     def state(self, repo: str, base: Optional[str]) -> str:
+        if (self.remotes.get(repo.strip().lower()) or {}).get("forge") == "local":
+            return LOCAL_ONLY
         target = self.target(repo, base)
         return UNKNOWN if target is None else self.states.get(base_key(target), UNKNOWN)
 
@@ -673,15 +675,15 @@ def unit_activity(unit: Mapping[str, Any]) -> str:
     if (unit.get("retry_limit") or {}).get("state") == "stopped":
         return "waiting"  # the owner chose a verification fix: no Build follows, nothing is asked of them
     if unit["need"] is not None or unit["state"] == "needs_input" or (
-            unit["state"] == "human" and unit.get("badge") not in PUBLISH_HOLD_LINES):
+            unit["state"] == "human" and (unit.get("badge"), unit.get("tone")) not in PUBLISH_HOLD_LINES):
         return "needs_you"
     if live := _STATE_ACTIVITY.get(str(unit["state"])):
         return live
     return "closed" if (unit["change"] or {}).get("state") == "closed" else "waiting"
 
 
-# The badge of a verified Unit whose Publish is unavailable -> its status line (`publish_rules.UNAVAILABLE_WORDS`).
-PUBLISH_HOLD_LINES: dict[str, str] = {badge: line for badge, _, line in UNAVAILABLE_WORDS.values()}
+# ``(badge, tone)`` of a verified Unit whose Publish is unavailable -> its status line (`publish_rules.UNAVAILABLE_WORDS`).
+PUBLISH_HOLD_LINES: dict[tuple[Any, Any], str] = {(badge, tone): line for badge, tone, line in UNAVAILABLE_WORDS.values()}
 
 
 def publish_hold(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[tuple[str, str]]:

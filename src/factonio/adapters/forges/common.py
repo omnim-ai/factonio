@@ -19,9 +19,9 @@ def command_error(proc: subprocess.CompletedProcess, what: str) -> str:
 
 
 def require_ok(proc: subprocess.CompletedProcess, what: str) -> str:
-    """``proc.stdout`` of a successful command; a non-zero exit raises `ForgeError`."""
+    """``proc.stdout`` of a successful command; a non-zero exit raises `ForgeError`, its cause holding the code."""
     if proc.returncode != 0:
-        raise ForgeError(command_error(proc, what))
+        raise ForgeError(command_error(proc, what)) from subprocess.CalledProcessError(proc.returncode, what)
     return str(proc.stdout or "")
 
 

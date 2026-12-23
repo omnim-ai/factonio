@@ -252,6 +252,9 @@ describe('status-bar Beacon', () => {
       const [tickOnce] = ticks.filter(([, ms]) => ms === 60_000).map(([fn]) => fn)
       const counts = [1_000_000, 1_059_999, 1_060_000, 1_060_001].map(now => { clock.mockReturnValue(now); tickOnce?.(); return m.posts().length })
       expect(counts).toEqual([1, 1, 2, 2])
+      answerStatus(ok(statusOf(attention(1, 0))))
+      m.render() // a status update keeps the running interval
+      expect(ticks.filter(([, ms]) => ms === 60_000)).toHaveLength(1)
     } finally {
       clock.mockRestore()
       interval.mockRestore()

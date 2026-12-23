@@ -20,16 +20,15 @@ REMOTE = "origin"  # what `POST /publish-change` publishes to
 
 
 def load(registry: Mapping[str, Any]) -> PublishBases:
-    """Every stored observation as it reads now, with the remote each registered GitHub / GitLab Repository publishes
-    to (none for a malformed entry: its Publish stays unconfirmed)."""
+    """Every stored observation as it reads now, with the remote each registered Repository publishes to (none for a
+    malformed entry: its Publish stays unconfirmed; ``forge`` ``local``: it never publishes)."""
     now_ms, remotes = int(time.time() * 1000), dict[str, Mapping[str, Any]]()
     for entry in registry.values():
         try:
             target = base_target(entry, REMOTE, "")
         except (AttributeError, ValueError):
             continue
-        if target["forge"] != "local":
-            remotes[target["repo"]] = target
+        remotes[target["repo"]] = target
     return PublishBases(remotes, {key: observed_state(seen, now_ms) for key, seen in read_remote_bases().items()})
 
 
@@ -63,10 +62,7 @@ def record(name: str, under: Hashable, version: Hashable, view: Any, bases: Publ
     """Record what the ``view`` of ``name`` stored under ``version`` decided from (`versions` reads it back)."""
     keys = tuple(base_key(t) for t in view[1]["publish_targets"])
     with _LOCK:
-        _RECORDS.pop(name, None)
-        _RECORDS[name] = _Record(under, keys, _states(bases, keys), version)
-        while len(_RECORDS) > _RECORDS_MAX:
-            del _RECORDS[next(iter(_RECORDS))]
+        memo.remember_bounded(_RECORDS, name, _Record(under, keys, _states(bases, keys), version), _RECORDS_MAX)
 
 
 def persistable(views: Mapping[str, Any]) -> dict[str, Any]:

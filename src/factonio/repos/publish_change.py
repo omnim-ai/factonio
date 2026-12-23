@@ -14,7 +14,7 @@ from typing import Any, Callable, Optional
 
 from ..config.config import get_repo, single_line
 from ..foundation.git_cli import git_err
-from ..foundation.ports import ChangeCreatedError, CreateChangeReq, ForgeError
+from ..foundation.ports import ChangeCreatedError, CreateChangeReq
 from ..foundation.validators import (
     normalize_repo,
     validate_branch_field,
@@ -50,6 +50,7 @@ _facade = sys.modules[__package__]
 
 
 _PR_URL_RE = re.compile(r"https://\S+/pull/(\d+)\b")
+_GH_NOT_LOGGED_IN = 4  # `gh help exit-codes`: it stopped before sending anything
 _WHY_MAX_CHARS = 2000  # a creation failure names long refs several times: keep its whole explanation
 _PUBLISH_EVIDENCE_KEYS = (
     "repo", "branch", "base_branch", "head_sha", "expected_head_sha", "change_id", "url", "draft", "worktree_cleanup",
@@ -352,7 +353,10 @@ def _publish_push(
     if state != remote_core.PRESENT or destination is None:
         return None, finish("error", "base_check_failed", remote_core.check_failed_error(target_base, repo))
     try:
-        push = _facade._run_git(["push", "--porcelain", remote, f"{sha}:refs/heads/{branch}"], cwd=cwd, timeout=120)
+        push = _facade._run_git(["push", "--porcelain", "--", destination, f"{sha}:refs/heads/{branch}"], cwd=cwd,
+                                timeout=120)
+    except subprocess.TimeoutExpired as exc:  # its text repeats the command, destination included
+        return None, finish("error", "push_failed", f"git push failed: timed out after {exc.timeout} seconds")
     except (OSError, subprocess.SubprocessError) as exc:
         return None, finish("error", "push_failed", f"git push failed: {exc}")
     if push.returncode != 0:
@@ -407,7 +411,8 @@ def _publish_create(
                 os.unlink(tmp_path)
             except FileNotFoundError:
                 pass
-    return created, remote_core.creation_refused(f"{created.stderr or ''}\n{created.stdout or ''}")
+    return created, created.returncode == _GH_NOT_LOGGED_IN or remote_core.creation_refused(
+        created.returncode, f"{created.stderr or ''}\n{created.stdout or ''}", (full_repo, target_base, clean_branch))
 
 
 def _publish_readback(full_repo: str, pr_ref: str, host: Optional[str] = None) -> tuple[Any, str]:
@@ -530,7 +535,8 @@ def _create_via_forge(
         # A ``ValueError`` is a request refused before it was sent, except undecodable output of a sent one.
         certain = isinstance(exc, (FileNotFoundError, PermissionError)) or (
             isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)) or (
-            isinstance(exc, ForgeError) and remote_core.creation_refused(str(exc)))
+            isinstance(exc.__cause__, subprocess.CalledProcessError) and remote_core.creation_refused(
+                exc.__cause__.returncode, str(exc), (str(result["repo"]), target_base, clean_branch)))
         return _finish_create_failed(finish, result, pushed, "glab mr create", certain)
     result.update(created=True, change_id=summary.change_id, url=summary.url, draft=summary.draft, state="OPEN")
     if summary.head_sha != sha or summary.base_branch != target_base:

@@ -66,7 +66,7 @@ def status_line(unit: Mapping[str, Any], item: Optional[Mapping[str, Any]] = Non
         line = retry_limit.LIVE_LINES.get(unit["badge"]) or " · ".join([_STAGE_LABELS[unit["featured_stage"]],
                                                                         *_stage_tally(unit)])
     else:
-        line = {"queued": "Queued", "merged": "Merged", "human": PUBLISH_HOLD_LINES.get(unit["badge"])}.get(state) or unit["badge"]
+        line = {"queued": "Queued", "merged": "Merged", "human": PUBLISH_HOLD_LINES.get((unit["badge"], unit.get("tone")))}.get(state) or unit["badge"]
     return served_text(line, STATUS_LINE_MAX) or served_text(unit["badge"], STATUS_LINE_MAX) or state
 
 

@@ -39,15 +39,30 @@ def _urls(cwd: Path, remote: str, *flags: str) -> list[str]:
     return (proc.stdout or "").splitlines() if proc.returncode == 0 else []
 
 
+def _rewritten(cwd: Path, url: str) -> bool:
+    """Whether Git would send ``url`` elsewhere: the longest matching ``insteadOf`` / ``pushInsteadOf`` changes it."""
+    proc = _facade._run_git(["config", "-z", "--get-regexp", r"^url\..*\.(push)?insteadof$"], cwd=cwd)
+    if proc.returncode not in (0, 1):  # 1: no such setting
+        return True
+    rules = [row.partition("\n") for row in (proc.stdout or "").split("\0") if row]
+    for setting in (".insteadof", ".pushinsteadof"):
+        found = [(old, key[len("url."):-len(setting)]) for key, _, old in rules
+                 if key.endswith(setting) and url.startswith(old)]
+        if found and (rule := max(found, key=lambda r: len(r[0])))[1] + url[len(rule[0]):] != url:
+            return True
+    return False
+
+
 def push_destination(entry: Mapping[str, Any], cwd: Path, remote: str) -> Optional[str]:
-    """What names ``remote``'s one push destination to a read-only lookup: the remote itself, or its URL when it
-    fetches from elsewhere. ``None`` when it is ambiguous or on the network but not the registered Repository."""
+    """The URL or path ``remote`` pushes to right now, never its name: the name follows a later configuration change.
+    It may carry credentials, so it stays out of every result. ``None`` when it is ambiguous, on the network but not the
+    registered Repository, or something Git would resolve once more (another remote's name, a URL it rewrites)."""
     push = _urls(cwd, remote, "--push")
     if len(push) != 1 or not push[0]:
         return None
     if is_network_remote_url(push[0]) and not remote_names_repo(push[0], repo_identity(entry)):
         return None
-    return remote if _urls(cwd, remote) == push else push[0]
+    return None if _urls(cwd, push[0]) or _rewritten(cwd, push[0]) else push[0]
 
 
 def check_base(entry: Mapping[str, Any], cwd: Path, remote: str, base: str) -> tuple[str, Optional[str]]:
@@ -86,7 +101,7 @@ class PushedBranch:
     entry: Mapping[str, Any]
     cwd: Path
     remote: str
-    destination: str  # `push_destination` the base was checked on
+    destination: str  # `push_destination` the base was checked on and the branch pushed to; never public
     branch: str
     base: str
     sha: str
@@ -102,8 +117,8 @@ class PushedBranch:
         try:
             if push_destination(self.entry, self.cwd, self.remote) != self.destination:
                 return {"status": core.RETAINED, "reason": "the remote's push destination changed after the push"}
-            proc = _facade._run_git(["push", "--porcelain", f"--force-with-lease={ref}:{self.sha}", self.remote, f":{ref}"],
-                                    cwd=self.cwd, timeout=DELETE_TIMEOUT_S)
+            proc = _facade._run_git(["push", "--porcelain", f"--force-with-lease={ref}:{self.sha}", "--", self.destination,
+                                     f":{ref}"], cwd=self.cwd, timeout=DELETE_TIMEOUT_S)
         except _GIT_ERRORS:
             return {"status": core.FAILED, "reason": "the deletion did not complete"}
         if core.deletion_confirmed(proc.returncode, proc.stdout or "", self.branch):

@@ -1322,6 +1322,28 @@ class TestPublishAvailability(unittest.TestCase):
             self._settle()
         self.assertEqual(sorted(asked), sorted(["main", *(f"base-{i}" for i in range(7))]))
 
+    def test_a_local_only_repository_says_it_never_publishes(self):
+        self.rf._register(self.home, "local/loc", git_repo=True, local_only=True)
+        self.rf.seed_local_verification("local/loc", "feat/x", self.fx.sha, workstream="t-loc")
+        self._build("t-loc", "local/loc", self.fx.sha)
+        for _ in range(2):  # a refresh changes nothing: there is no remote to check
+            self.assertEqual(self._served("t-loc"), ("Held", False, 0, 0, 0))
+            self.assertEqual(self.action["disabled_reason"],
+                             "local/loc is a local-only Repository: it has no remote to publish to.")
+            [unit] = self.client.get(f"{API}/v2/workstreams/t-loc").json()["units"]
+            self.assertEqual((unit["tone"], unit["activity"], unit["status_line"]),
+                             ("muted", "waiting", "Verified locally · Local-only Repository"))
+            self._post({})
+
+    def test_a_corrupt_observation_is_skipped_and_repaired_by_the_next_check(self):
+        self._post({})
+        [path] = self.trail.remote_bases_dir().glob("*.json")
+        for state in ([], {}, None, 1, "gone"):
+            path.write_text(json.dumps({"state": state, "started_ms": int(time.time() * 1000)}), encoding="utf-8")
+            self.assertEqual(self.trail.read_remote_bases(), {})
+        self._post({})
+        self.assertEqual(self._served(), self.READY)
+
     def test_a_late_older_result_never_replaces_a_newer_one(self):
         target, now = {**dict.fromkeys(self.trail.remote_bases.TARGET_KEYS, "x")}, int(time.time() * 1000)
         for state, started_ms, stored, kept in (("missing", now, True, "missing"), ("present", now - 1, False, "missing"),
