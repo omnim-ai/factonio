@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, kanban_spawn_lock
+from ..foundation.shared_reads import overlapping_read
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     BoardUnavailable,
@@ -38,9 +39,8 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.store_kanban import board_health, guarded_ro
 from ..foundation.validators import is_full_sha
-from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
+from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX, StateUnknown
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DECISION, WORKSTREAM_BOARD_DECISION
-from ..foundation.vocabulary import StateUnknown
 from ..metrics.kpi import card_expected_head
 from ..trail import log_decision_once, query_decisions_by_name
 from ..trail.pause import (decision_row, histories_on, latest_on, origin_board_on, origin_on, pause_row, require_writable,
@@ -580,14 +580,14 @@ def listed_states(workstreams: Sequence[str], *, board: Optional[str] = None) ->
     """`governed_pause_snapshot`'s answer (`listed_state`) for every row of a `/v2` list page, never per Workstream: the
     store checks once, one chunked hold Card query on this board and each other board a row's pause recorded, and one
     Trail snapshot (the rows and the pauses resumes name), read `guarded_ro`. A failed check or read raises."""
-    names, path = list(workstreams), resolve_kanban_db_path(board)
+    names, path, store = list(workstreams), resolve_kanban_db_path(board), resolve_db_path(None)
     board_health(path)
     require_writable()
     here, holds = listed_holds(path, names)
     if holds is None:
         raise BoardUnavailable(f"the board {path.name} is missing or unreadable")
-    with guarded_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as trail_conn, \
-            read_trail_snapshot(trail_conn):
+    with overlapping_read(store), guarded_ro(store, lambda p, immutable: query_trail_ro(p, immutable=immutable)) \
+            as trail_conn, read_trail_snapshot(trail_conn):
         if trail_conn is None:
             return dict.fromkeys(names)
         histories, known = histories_on(trail_conn, names)

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import in_worker_context
+from ..foundation.shared_reads import overlapping_read
 from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, CardStateUnknown,
                                        StoreChangedError, board_file, chunked_in_query, guarded_ro, open_kanban_ro,
                                        resolve_kanban_db_path, sqlite_problem)
@@ -188,7 +189,8 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
 def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[dict[str, list[dict[str, Any]]]]]:
     """``(board file, {workstream: its hold Cards})`` at ``path``; ``None`` holds for a missing or unreadable board."""
     try:
-        with guarded_ro(path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
+        with overlapping_read(path), \
+                guarded_ro(path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
             if conn is None:
                 return None, None
             out: dict[str, list[dict[str, Any]]] = {}

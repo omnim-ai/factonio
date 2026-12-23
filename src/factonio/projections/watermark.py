@@ -28,6 +28,7 @@ from typing import Any, Optional
 
 from .. import trail
 from ..config.config import get_root_hermes_home_path, repos_store_path
+from ..foundation.shared_reads import overlapping_read
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     chunked_in_query,
@@ -121,14 +122,18 @@ def read_fingerprints() -> tuple[tuple[str, str], ...]:
     )
 
 
-def open_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+@contextlib.contextmanager
+def open_kanban() -> Iterator[Optional[sqlite3.Connection]]:
     """The active `kanban.db` opened ``mode=ro`` (`guarded_ro`; ``None`` when absent; ``sqlite3.Error`` when
     unusable or changed under the read)."""
-    return guarded_ro(resolve_kanban_db_path(),
-                      lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable))
+    path = resolve_kanban_db_path()
+    with overlapping_read(path), \
+            guarded_ro(path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
+        yield conn
 
 
-def open_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+@contextlib.contextmanager
+def open_trail(unreadable_absent: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
     """`trail.db` opened ``mode=ro`` (`guarded_ro`; ``None`` when absent; ``OSError`` / ``sqlite3.Error`` when
     unusable or changed under the read). ``unreadable_absent`` (the `/v2` Workstream reads, which then serve
     ``paused: null``) also reads as absent a `trail.db` holding no readable Decision Trail: one that cannot be opened,
@@ -150,7 +155,9 @@ def open_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextMan
         conn.close()
         return None
 
-    return guarded_ro(trail.trail_db_path(), opener)
+    store = trail.trail_db_path()
+    with overlapping_read(store), guarded_ro(store, opener) as opened:
+        yield opened
 
 
 def _open_wal(path: Path, table: str, timeout: float) -> Optional[sqlite3.Connection]:
@@ -163,7 +170,7 @@ def _open_wal(path: Path, table: str, timeout: float) -> Optional[sqlite3.Connec
         if not stat.S_ISREG(os.stat(real).st_mode) or os.path.lexists(f"{real}-journal") \
                 or not os.access(real, os.R_OK | os.W_OK) or not os.access(real.parent, os.W_OK | os.X_OK):
             return None
-        conn = sqlite3.connect(f"{real.as_uri()}?mode=rw", uri=True, timeout=timeout)
+        conn = sqlite3.connect(f"{real.as_uri()}?mode=rw", uri=True, timeout=timeout, check_same_thread=False)
     except (OSError, sqlite3.Error):
         return None
     try:
@@ -184,11 +191,17 @@ def _pinned(path: Path, table: str, timeout: float,
     """One store for a read too long to redo: inside its read snapshot, commits and checkpoints neither change what it
     sees nor wait for it (an ``immutable=1`` read holds no snapshot, so a checkpoint discards it). ``fallback`` (a
     `guarded_ro` read, with its errors) serves any store `_open_wal` declines. A store replaced at ``path`` meanwhile
-    is no commit: `StoreChangedError` discards everything read."""
+    is no commit: `StoreChangedError` discards everything read. An overlapping read that ends later closes the
+    connection (`overlapping_read`), so no read of this process leaves the sidecars this one made."""
     before = _file_identity(path)
-    conn = _open_wal(path, table, timeout)
-    with fallback if conn is None else contextlib.closing(conn) as opened:
-        yield opened
+    with overlapping_read(path) as hand_over:
+        conn = _open_wal(path, table, timeout)
+        with fallback if conn is None else contextlib.nullcontext(conn) as opened:
+            try:
+                yield opened
+            finally:
+                if conn is not None:
+                    hand_over(conn)
     if opened is not None and _file_identity(path) != before:
         raise StoreChangedError(f"{path.name} was replaced during a read")
 
