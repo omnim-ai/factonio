@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -190,8 +191,8 @@ class TestSnapshot(unittest.TestCase):
 
     def test_one_listing_that_misses_a_held_lock_does_not_free_it(self) -> None:
         row = f"1: POSIX  ADVISORY  WRITE 7 00:1c:{os.stat(self.dir).st_ino} 100 200\n"
-        for listings, held in ((["", "", row], True), ([row], True), (["", "", ""], False),
-                               ([row.replace("WRITE", "READ ")] * 3, False), ([row.replace("1: ", "1: -> ")] * 3, False)):
+        for listings, held in (([*[""] * (ss._LISTINGS - 1), row], True), ([row], True), ([""] * ss._LISTINGS, False),
+                               ([row.replace("WRITE", "READ ")] * ss._LISTINGS, False), ([row.replace("1: ", "1: -> ")] * ss._LISTINGS, False)):
             with self.subTest(listings=listings), mock.patch.object(ss, "_LOCKS") as locks:
                 locks.read_text.side_effect = listings
                 self.assertIs(ss._write_locked(self.dir, 120), held)
@@ -275,6 +276,27 @@ class TestSnapshot(unittest.TestCase):
                         writer.commit()
                     with mock.patch.object(ss, step, side_effect=later), ss.snapshot_ro(self.db, _open, tries):
                         self.assertGreater(tries.captured[self.db.resolve()].at, earlier[0])
+
+    def test_no_read_is_placed_between_the_ticket_of_a_capture_and_the_state_it_holds(self) -> None:
+        self._create("WAL")
+        older, newer, placed = ss.Tries(), ss.Tries(), list[tuple[int, bool]]()
+        real, asked = os.fstat, threading.Thread(target=lambda: placed.append(older.instant(ss.stat_token)))
+        with self._writer() as writer:
+            with ss.snapshot_ro(self.db, _open, older) as conn:
+                self.assertEqual(_rows(conn), [0, 1])
+
+            def fstat(fd: int) -> os.stat_result:
+                if not asked.ident:
+                    asked.start()
+                    asked.join(0.3)  # answered now, or only once this capture knows its state
+                    writer.execute("INSERT INTO marks VALUES (2, '')")
+                    writer.commit()
+                return real(fd)
+
+            with mock.patch.object(ss.os, "fstat", fstat), ss.snapshot_ro(self.db, _open, newer) as conn:
+                self.assertEqual(_rows(conn), [0, 1, 2])
+            asked.join(5)
+        self.assertGreater(newer.captured[self.db.resolve()].at, placed[0][0])
 
     def test_each_store_that_is_still_current_counts_as_captured_now(self) -> None:
         board, trail, tries = Path("board"), Path("trail"), ss.Tries()

@@ -37,17 +37,19 @@ _HELD_S = 3.0  # how long a read waits for a connection that holds a whole WAL s
 _WAL_HEADER, _CHUNK = 32, 1 << 20
 # The bytes SQLite locks for writing: the main file of an exclusive holder, the ``-shm`` of a WAL store's writer.
 _EXCLUSIVE_LOCK, _WAL_WRITE_LOCK = 0x40000002, 120
-_LOCKS, _LISTINGS = Path("/proc/locks"), 3
+_LOCKS, _LISTINGS = Path("/proc/locks"), 8
 
 Opener = Callable[[Path, bool], Optional[sqlite3.Connection]]
 FileToken = Optional[tuple[int, int, int, int]]
 _T = TypeVar("_T")
-_TICKETS, _SIZING = itertools.count(1), threading.Lock()
+_TICKETS, _ORDER = itertools.count(1), threading.RLock()
 
 
 def ticket() -> int:
-    """The next instant in this process's one order of events (`Capture`, `Tries.instant`)."""
-    return next(_TICKETS)
+    """The next instant in this process's one order of events (`Capture`, `Tries.instant`). Whoever holds `_ORDER` across
+    a ticket and a look at a store saw that store at that instant, as far as every other ticket can tell."""
+    with _ORDER:
+        return next(_TICKETS)
 
 
 class Capture(NamedTuple):
@@ -97,8 +99,9 @@ class Tries:
         the earliest over the stores of the last `ticket` at which each captured state was known to be the newest: now
         while it still is, else its capture (also when that cannot be told). ``token`` (`stat_token`) is asked after the
         ticket is drawn, so no later state can have an earlier one."""
-        now = ticket()
-        current = [c.token is not None and token(path) == c.token for path, c in self.captured.items()]
+        with _ORDER:
+            now = ticket()
+            current = [c.token is not None and token(path) == c.token for path, c in self.captured.items()]
         return min(now if still else c.at for still, c in zip(current, self.captured.values(), strict=True)), all(current)
 
 
@@ -303,7 +306,7 @@ def _recovered(path: Path, opener: Opener, wal: BinaryIO, header: bytes, before:
         with closing(source), closing(sqlite3.connect(private)) as copy:
             copy.execute("PRAGMA synchronous = OFF")
             _back_up(source, copy)
-        with _SIZING:  # what is copied is the newest state right now: tickets follow the order of these sizes
+        with _ORDER:  # what is copied is the newest state right now
             at, held = ticket(), os.fstat(wal.fileno())
         now = file_token(Path(f"{path.resolve()}-wal"))
         if now is None or now[:2] != (held.st_dev, held.st_ino) or (file_token(path) or ())[:2] != (before or ())[:2]:
