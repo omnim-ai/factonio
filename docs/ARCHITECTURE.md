@@ -276,6 +276,10 @@ contract: every label, state, eligibility and change notification a `/v2` client
   regular file, no outward pointer, within an entry budget. `git_cli.inert_status_paths` then reads it pinned to that
   storage with checkout-configured code, locks and lazy fetches off. A gitlink in the index or `HEAD` makes it `unavailable`. One `blocker_recheck` Trail row records the verdict (`interventions.recheck_verdict`), and the throttle
   check shares its write transaction. The list brief projects the newest row into `condition.check`.
+- `guarded_resume.py` (pure) decides whether a saved answer still addresses the exact worker wait it was given for.
+  `orchestrator/guarded_resume.py` releases that wait at most once through Hermes's `unblock_task`, on a single-use
+  connection whose TEMP trigger vetoes any update the decision does not prove inside the same transaction. It supports
+  only the Hermes sources and board schema it pins. It is internal: no CLI, API, tool or UI calls it.
 - `specialists.py` serves a Unit's `specialist_review`, the `specialist_rejection` inbox item and the Repository
   policy view. It never decides a review. Its shell calls `repos/specialist_gate.specialist_reviews`, the reader the
   publication and landing gates use, over the Workstream read's lent `trail.db` / `kanban.db` snapshots. One batch
