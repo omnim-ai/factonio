@@ -5,8 +5,8 @@ Every rule is `verification.retry_assessment`'s and the existing budget's: this 
 inputs `orchestrator.retry_limit.guard_retry_limit` reads (`workstream_reads.load_retry_inputs`) and never calls it,
 because that guard spawns the assessment Card. First match (after a merged or closed Unit, which serves nothing):
 no decision and a Build allowed -> none; ``verification_problem`` -> ``stopped``; awaiting the amendment ->
-``amendment``; an owner-directed decision (`decision_effect` ``directed_build``) whose newest Build has no new
-rejection -> ``verify``; a Build allowed under the decision, or its one stamped ``complete_fix`` Build not yet
+``amendment``; an owner-directed decision (`decision_effect` ``directed_build``) with fresh budget left whose newest
+Build has no new rejection -> ``verify``; a Build allowed under the decision, or its one stamped ``complete_fix`` Build not yet
 assessable -> ``build_allowed``; the newest round not assessable -> ``verify``; no current assessment Card ->
 ``not_started``; that Card not done -> ``assessment``; done -> ``owner_decision``. Choices whose owner reason directs
 the next Build serve the required ``why`` input. Served text is folded, barrier / host-path scrubbed and

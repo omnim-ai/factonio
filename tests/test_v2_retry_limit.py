@@ -707,6 +707,73 @@ class TestQuickRetryDecisionApi(unittest.TestCase):
             self.assertEqual((limit["state"], limit["decision"], limit["featured"]), ("verify", None, False))
             self.assertIn("Only a new rejection lets another Build follow it.", limit["sentence"])
 
+    def test_quick_inconclusive_rounds_serve_the_same_step_as_the_tool(self):
+        for choice, index in (("different_approach", 1), ("spec_conflict", 2)):
+            with self.subTest(choice=choice), _home():
+                self.check_inconclusive_rounds(_Api(), _tools(), index)
+
+    def check_inconclusive_rounds(self, api: _Api, tools: dict[str, Any], index: int) -> None:
+        def spawn() -> dict[str, Any]:
+            return _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Fix", body="Fix", unit="u1")
+
+        def served(state: str) -> Optional[str]:
+            """The assessment Card id of the one served step; list and detail agree on it and create nothing."""
+            before = set(_cards())
+            for _ in range(2):
+                limit = api.unit()["retry_limit"]
+                memo.clear()
+                rows = api.client.get(f"{API}/v2/workstreams").json()["workstreams"]
+                [listed] = [u["retry_limit"] for w in rows if w["workstream"] == WS for u in w["units"] if u["retry_limit"]]
+                self.assertEqual((limit["state"], listed), (state, {k: limit[k] for k in rl.SUMMARY_KEYS}))
+            self.assertEqual(set(_cards()), before)
+            return limit["assessment"]["card"]["id"] if limit["assessment"] else None
+
+        def refused(awaiting: str) -> Optional[str]:
+            """The assessment Card id of a refused request that adds nothing, matching the Dashboard before and after."""
+            before, card_id = set(_cards()), served(awaiting)
+            out = spawn()
+            self.assertEqual((out["ok"], out["retry_limit"]["awaiting"], out["retry_limit"]["assessment_task_id"]),
+                             (False, awaiting, card_id), out)
+            self.assertEqual((set(_cards()), served(awaiting)), (before, card_id))
+            return card_id
+
+        def lane(card_id: str, kind: str, n: int, build_id: str, verdict: Optional[str]) -> None:
+            verify = {**card(card_id, kind, 10 + n, status="done" if verdict else "running"), "parents": (build_id,)}
+            _seed([verify], {card_id: [run(verdict, [], head_sha=f"{n}" * 40)]} if verdict else {})
+
+        def built(build_id: str, n: int) -> None:
+            _complete(build_id, {"pr_number": 7, "repo": REPO, "head_sha": f"{n}" * 40})
+
+        previous, acts = self._ready(api, tools)
+        self.assertEqual(api.post({**_pins(acts[index]), "why": "Stream rows."}).status_code, 201)
+        first = spawn()["task_id"]
+        built(first, 3)
+        lane("t_c3", "code", 3, first, "inconclusive")
+        self.assertIsNone(refused("verify"))  # a Retry is left, but nothing was rejected
+        with contextlib.closing(_db()) as conn, conn:
+            conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c3'",
+                         (json.dumps({"verdict": "reject", "findings": [], "head_sha": "3" * 40}),))
+        final = spawn()
+        self.assertIs(final["ok"], True, final)
+        self.assertIsNone(refused("verify"))  # the last Retry runs
+        built(final["task_id"], 4)
+        self.assertIsNone(refused("verify"))  # done, no evidence of its round
+        lane("t_c4", "code", 4, final["task_id"], "inconclusive")
+        lane("t_h4", "behavior", 4, final["task_id"], None)
+        self.assertIsNone(refused("verify"))  # one lane unfinished
+        _complete("t_h4", {"verdict": "pass", "findings": [], "head_sha": "4" * 40})
+        self.assertIsNone(served("not_started"))  # the previous decision's assessment does not stand in
+        before = set(_cards())
+        limit = spawn()["retry_limit"]
+        current = limit["assessment_task_id"]
+        self.assertEqual((limit["awaiting"], set(_cards()) - before), ("assessment", {current}))
+        self.assertNotEqual(current, previous)
+        self.assertEqual(refused("assessment"), current)
+        _set(current, "running", started=1_790_000_000.0)
+        self.assertEqual(refused("assessment"), current)
+        _complete(current, {"outcome": "spec_conflict", "why": "w", "recommendation": "Narrow it."})
+        self.assertEqual([refused("owner_decision") for _ in range(2)], [current, current])
+
 
 class TestOwnerSurfaces(unittest.TestCase):
     def test_every_owner_surface_refusal_names_the_dashboard(self):
