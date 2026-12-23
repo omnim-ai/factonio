@@ -679,9 +679,27 @@ class TestHumanGateStatus(unittest.TestCase):
                 first = self._unit(*rows, self._row("t_b2", "build", "running"))["rounds"][0]
                 self.assertEqual((first["verdicts"].get("verify-code"), first["check_display"].get("verify-code")), (verdict, display))
 
-    def _ask(self, conn: Any, tid: str) -> None:
+    def _ask(self, conn: Any, tid: str, kind: str = "needs_input") -> None:
         self.assertIsNotNone(self.kb.claim_task(conn, tid))
-        self.assertTrue(self.kb.block_task(conn, tid, reason="Which port?", kind="needs_input"))
+        self.assertTrue(self.kb.block_task(conn, tid, reason="Which port?", kind=kind))
+
+    def _unblock(self, conn: Any, tid: str) -> None:
+        self.assertTrue(self.kb.unblock_task(conn, tid))
+
+    def _promote(self, conn: Any, tid: str) -> None:
+        self.assertEqual(self.kb.promote_task(conn, tid, actor="owner"), (True, None))
+
+    def _move_to_todo(self, conn: Any, tid: str) -> None:
+        """The Kanban dashboard's own status PATCH, then the dispatcher's promotion."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from plugins.kanban.dashboard import plugin_api as kanban_api
+
+        app = FastAPI()
+        app.include_router(kanban_api.router)
+        res = TestClient(app).patch(f"/tasks/{tid}", json={"status": "todo"})
+        self.assertEqual((res.status_code, res.json()["task"]["status"]), (200, "todo"), res.text)
+        self.assertEqual(self.kb.recompute_ready(conn), 1)
 
     def _give_up(self, conn: Any, tid: str, outcome: str) -> None:
         """Two failed runs through the dispatcher's own failure recorder: the second one gives up."""
@@ -704,9 +722,9 @@ class TestHumanGateStatus(unittest.TestCase):
     def _classify(self, conn: Any, tid: str) -> None:
         self.assertTrue(self.kb.block_task(conn, tid, reason="Which port?", kind="needs_input"))
 
-    def _stopped(self, phase: str, *steps: Any) -> tuple[Any, ...]:
-        """``(status, hint, display status)`` of the step or stage of one real ``phase`` Card that ``steps`` leave
-        blocked, equal in list and detail."""
+    def _stopped(self, phase: str, *steps: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        """What one real ``phase`` Card that ``steps`` leave blocked serves, equal in list and detail: ``(status, hint or
+        framing word, display status, Inbox item kinds)`` and, for a Unit card, ``(badge, crash stop, earlier runs)``."""
         with _home() as home, self.connect(db_path=home / "kanban.db") as conn:
             if phase == "verify-code":
                 _fixtures()[1]._insert_cards(home / "kanban.db", WS_GATE, [{**self._row("t_b", "build"), "offset": 0}])
@@ -718,31 +736,48 @@ class TestHumanGateStatus(unittest.TestCase):
             _, client = _client()
             detail = client.get(f"{API}/v2/workstreams/{WS_GATE}").json()
             [listed] = client.get(f"{API}/v2/workstreams", params={"scope": "global"}).json()["workstreams"]
+            inbox = [item["kind"] for item in client.get(f"{API}/v2/inbox").json()["items"]]
         self.assertEqual((listed["framing"], listed["framing_steps"]), (detail["framing"], detail["framing_steps"]))
         if phase in ("define", "design"):
             step = next(s for s in detail["framing_steps"] if s["phase"] == phase)
             [card] = detail["framing_cards"]
             self.assertEqual(step["latest"]["display_status"], card["display_status"])
-            return step["status"], detail["framing"][phase], card["display_status"]
+            return (step["status"], detail["framing"][phase], card["display_status"], inbox), ()
         [unit], [row] = detail["units"], listed["units"]
-        self.assertEqual((row["spine"], row["stage_hints"]), (unit["spine"], unit["stage_hints"]))
+        for key in ("spine", "stage_hints", "badge"):
+            self.assertEqual(row[key], unit[key], key)
         at, stage = (0, "build") if phase == "build" else (2, "ai_verification")
-        return unit["spine"][at], unit["stage_hints"].get(stage), _card_of(unit, tid)["display_status"]
+        card = _card_of(unit, tid)
+        return ((unit["spine"][at], unit["stage_hints"].get(stage), card["display_status"], inbox),
+                (unit["badge"], card["crash_stop"], [run["label"] for run in card["earlier_runs"]]))
 
-    def test_a_give_up_after_an_answered_question_is_a_hard_block_whatever_triggered_it(self):
-        answered, never = ((self._ask,), (self.kb.unblock_task,)), (self._give_up, "spawn_failed")
+    def test_a_give_up_after_a_released_question_is_a_hard_block_whatever_released_or_triggered_it(self):
+        first_end = {"spawn_failed": "Failed to start", "reclaimed": "Interrupted", "crashed": "Crashed", "timed_out": "Timed out"}
         for phase in ("build", "verify-code", "define", "design"):
-            framing = phase in ("define", "design")
-            stuck = ("fail", "attention" if framing else "blocked", "blocked")
-            asks = ("needs_input", "needs_input" if framing else None, "needs_input")
+            unit = phase in ("build", "verify-code")
+            stuck = ("fail", "blocked" if unit else "attention", "blocked", [])
+            for release in (self._unblock, self._promote, self._move_to_todo):
+                for trigger, ended in first_end.items():
+                    with self.subTest(phase=phase, release=release.__name__, trigger=trigger):
+                        served, facts = self._stopped(phase, (self._ask,), (release,), (self._give_up, trigger))
+                        self.assertEqual(served, stuck)
+                        crashes = {"crashes": 2} if trigger in ("crashed", "timed_out") else None
+                        self.assertEqual(facts, ("Blocked", crashes, ["Needs input", ended]) if unit else ())
+
+    def test_a_give_up_keeps_a_question_nobody_released_and_one_asked_since(self):
+        never, last_run = (self._give_up, "spawn_failed"), ((self._ask,), (self._spend_budget,))
+        for phase in ("build", "verify-code", "define", "design"):
+            unit = phase in ("build", "verify-code")
+            stuck = ("fail", "blocked" if unit else "attention", "blocked", [])
+            asks = ("needs_input", None if unit else "needs_input", "needs_input", ["reply_blocked"])
             for name, steps, want in (
-                    *((trigger, (*answered, (self._give_up, trigger)), stuck)
-                      for trigger in ("spawn_failed", "reclaimed", "crashed", "timed_out")),
                     ("open question", ((self._ask,),), asks), ("no question", (never,), stuck),
-                    ("classified in place", (never, (self._classify,)), asks),
-                    ("asked on its last run", ((self._ask,), (self._spend_budget,)), asks)):
+                    ("classified in place", (never, (self._classify,)), asks), ("asked on its last run", last_run, asks),
+                    ("asked after a released block", ((self._ask, "capability"), (self._promote,), *last_run), asks)):
                 with self.subTest(phase=phase, case=name):
-                    self.assertEqual(self._stopped(phase, *steps), want)
+                    served, facts = self._stopped(phase, *steps)
+                    self.assertEqual(served, want)
+                    self.assertEqual(facts[:2], ("Needs reply" if want is asks else "Blocked", None) if unit else ())
 
     def test_hints_and_display_codes_are_a_closed_optional_vocabulary(self):
         unit = self._unit(self._row("t_b", "build", "ready"))

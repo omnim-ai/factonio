@@ -91,17 +91,18 @@ def crash_stop(status: Any, events: Sequence[tuple[str, Mapping[str, Any]]]) -> 
             stop = min(crashes, counted) if payload.get("trigger_outcome") in CRASHED and type(counted) is int else None
         elif kind in _BLOCKS:
             stop = stop if payload.get("classified_in_place") is True else None
-        else:
+        elif kind != "claimed":
             crashes += 1
     return {"crashes": stop} if status == "blocked" and stop is not None and stop > 0 else None
 
 
 def without_answered_block(card: Mapping[str, Any], events: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, Any]:
     """``card`` without the ``block_kind`` of an earlier, already answered block when the dispatcher's give-up, whatever
-    triggered it, is what blocks it now (kanban keeps the old kind across an unblock): it is ``Blocked``, never still
-    waiting for that reply. A block nobody cleared stays: a run can ask and then exhaust its budget."""
-    block = next((kind for kind, _ in reversed(events) if kind in _BLOCKS or kind == "unblocked"), None)
-    stale = card.get("status") == "blocked" and bool(events) and events[-1][0] == "gave_up" and block != "blocked"
+    triggered it, is what blocks it now (kanban keeps the old kind across every release): it is ``Blocked``, never still
+    waiting for that reply. An unblock or a later run (``claimed``: a promotion or a move to todo records no unblock)
+    ends a block; one with neither after it stays: a run can ask and then exhaust its own budget."""
+    last = next((kind for kind, _ in reversed(events) if kind in _BLOCKS or kind in ("unblocked", "claimed")), None)
+    stale = card.get("status") == "blocked" and bool(events) and events[-1][0] == "gave_up" and last != "blocked"
     return {**card, "block_kind": None} if stale else dict(card)
 
 

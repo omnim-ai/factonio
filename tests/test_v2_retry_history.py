@@ -622,7 +622,7 @@ class TestQuietRunHistory(unittest.TestCase):
     def test_quiet_run_history_only_a_standing_give_up_after_crashes_is_a_crash_stop(self):
         crash, trip = ("crashed", {}), ("gave_up", {"failures": 2, "trigger_outcome": "crashed"})
         slow = ("gave_up", {"failures": 2, "trigger_outcome": "timed_out"})
-        ask, clear = ("blocked", {"kind": "needs_input"}), ("unblocked", {})
+        ask, clear, run = ("blocked", {"kind": "needs_input"}), ("unblocked", {}), ("claimed", {"run_id": 1})
         exits = ("gave_up", {"failures": 1, "protocol_violations": 3, "trigger_outcome": "crashed"})
         for events, crashes in (
                 ([crash, crash, trip], 2), ([crash, ("timed_out", {}), slow], 2),
@@ -633,7 +633,10 @@ class TestQuietRunHistory(unittest.TestCase):
                 ([crash, crash, ask], None), ([ask], None), ([crash, crash, trip, ask], None),
                 ([crash, crash, trip, ("block_loop_detected", {"kind": "capability"})], None),
                 ([("gave_up", {"failures": 2, "trigger_outcome": "spawn_failed"})], None),
-                ([crash, ("gave_up", {"trigger_outcome": "crashed"})], None), ([trip], None), ([], None)):
+                ([crash, ("gave_up", {"trigger_outcome": "crashed"})], None), ([trip], None), ([], None),
+                # A new run is neither a crash nor a fresh streak.
+                ([run, ask, run, crash, run, crash, trip], 2), ([run, crash, trip, run, crash, trip], 2),
+                ([run, crash, run, trip], 1), ([run, run, trip], None)):
             with self.subTest(events=events):
                 self.assertEqual(uh.crash_stop("blocked", events), crashes and {"crashes": crashes})
                 self.assertIsNone(uh.crash_stop("ready", events))
