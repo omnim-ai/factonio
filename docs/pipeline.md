@@ -16,13 +16,23 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
 
 1. **Define (`factonio:define`)** writes the **Specification** `spec.md` (criteria, plan, Unit DAG), the public **Acceptance Contract** `acceptance.md` and hidden prose **Holdouts** in `holdout/`.
    - Read the result with `hermes factonio plan review <repo> <workstream>` in your own terminal, with or without a Design. `plan status` says where the plan stands. A review alone is a preview and changes nothing.
-   - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Build starts until you approve its exact plan with `plan review <repo> <workstream> --choice approve`. This covers further Units, stacked Builds and Retries. Quick and skip-Define starts are refused.
+   - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Design or Build starts until you approve its exact plan with `plan review <repo> <workstream> --choice approve`. This covers a Design Arena, further Units, stacked Builds and Retries. A Define Arena can still write the plan. Quick and skip-Define starts are refused.
      - `--choice hold` keeps the plan waiting until you choose again. One approval covers every Unit of the unchanged plan.
      - Any edit to `spec.md` or `acceptance.md`, a new Define result, or turning the setting off and on needs a fresh approval.
-     - Approving starts nothing. Continue the session that drives the Workstream, which requests the Build again. Work already created keeps running.
-     - It is separate from `design_approval`: neither one stands in for the other. The checkpoint covers Build only, so a Design can still start before you approve the plan.
+     - Approving starts nothing. Continue the session that drives the Workstream, which requests the Design or Build again. Work already created keeps running.
+     - It is separate from `design_approval`: neither one stands in for the other. The Design step below shows how the two combine.
 2. **Design, optional (`factonio:design`)** runs for UI (`has_ui: true` or on request). `design_provider: hermes` (default) builds HTML/CSS previews, `claude-design` uses the `claude` CLI, `design_provider: off` skips it.
    - `design_approval: ask` (default) waits for you before Build, `design_approval: auto` does not.
+   - While plan approval is on, a UI plan (`has_ui: true`, or any plan you asked a Design for) goes plan, then Design, then Build:
+
+     | `plan_approval` | `design_approval` | Before Build |
+     |---|---|---|
+     | `ask` | `ask` | You approve the plan, Design runs, you approve that Design |
+     | `ask` | `auto` | You approve the plan, then Design runs and completes |
+     | `auto` | either | No plan stop, and Design works as described above |
+
+     - Every Build of that plan waits, because Factonio cannot tell which of its Units touch the UI. A plan with no UI, or with `design_provider: off`, skips Design but never the plan approval.
+     - Only the newest Design counts, made for the approved plan. After a revision request or a changed plan, a new Design is needed. Files left in `design/` release nothing.
    - Design delivers the smallest design you can approve and Build can implement without guessing: a binding `DESIGN.md`, self-contained HTML previews and rendered screenshots, scaled to the change.
 3. **Build, parallel (`factonio:build`)** runs each Unit as a `[build]` Card in its own Worktree. It reads `spec.md` and approved `design/`, never `holdout/`, and opens a Change (PR or MR).
 4. **Verify, isolated (`factonio:verify-code` + `factonio:verify-behavior`)** has two stages.
@@ -130,7 +140,7 @@ A Repository owner can add reviewers for one concern each, such as SDK compatibi
 
 An Arena runs rival candidates for a contested Specification or Design. The [Manual](https://factonio.omnim.ai/docs/learn/retries-panels-stacking-and-trail/#the-arena) explains the judge.
 
-- `factonio_spawn_arena` (`hermes factonio arena spawn`) spawns one Define or Design candidate per vendor family (>= 2, else it fails closed) and a judge that grafts the canonical artifact.
+- `factonio_spawn_arena` (`hermes factonio arena spawn`) spawns one Define or Design candidate per vendor family (>= 2, else it fails closed) and a judge that grafts the canonical artifact. While plan approval is on, a Design Arena and its judge need the approved plan.
 - `factonio_evaluate_arena` (`hermes factonio arena status`): read-only progress (`ready_for_synthesis`, `synthesized`).
 
 ## Formal backends

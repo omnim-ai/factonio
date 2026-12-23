@@ -50,6 +50,7 @@ from .verify_cards import (
     verify_models,
     verify_task_ids,
 )
+from .plan_design import design_for_verify
 from .run_documents import require_linked_documents
 from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
@@ -204,7 +205,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
             "sha_line": f"- Expected HEAD SHA: `{head_sha}`\n" if head_sha else "",
             "workstream": workstream,
             "spec_path": spec_file_path(workstream),
-            "design_dir": has_design_artifacts(workstream),
+            "design_dir": design_for_verify(repo, workstream, board, impl_card_id),
             "local": local,
             "unit_line": unit_line(unit),
         },

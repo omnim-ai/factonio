@@ -182,8 +182,8 @@ def _documents(producer: Producer, arena_id: Optional[str], runs: list[dict[str,
 def _checkpoint(repo: Mapping[str, Any], choices: list[dict[str, Any]]) -> Checkpoint:
     setting = stored_plan_approval(repo)
     if setting.policy == PLAN_APPROVAL_INVALID:
-        raise PlanRefused("The Repository's stored plan approval setting is invalid, so Build waits. The owner sets it "
-                          f"with `{policy_command(str(repo['repo']))} --set ask` or `--set auto`.")
+        raise PlanRefused("The Repository's stored plan approval setting is invalid, so Design and Build wait. The "
+                          f"owner sets it with `{policy_command(str(repo['repo']))} --set ask` or `--set auto`.")
     return Checkpoint(setting.policy, setting.period, owner_choices(choices, str(repo["slug"])))
 
 

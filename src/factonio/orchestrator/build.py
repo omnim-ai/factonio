@@ -19,7 +19,6 @@ from ..config.config import (
 )
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..foundation.store_kanban import (
-    create_workstream_task,
     find_idempotent_task,
     open_board,
     preflight_card_creation,
@@ -58,8 +57,9 @@ from ..verification.review_correction import correction_section, mandatory_findi
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
 from .plan_checkpoint import (
-    ApprovedPlan, PlanApprovalRequired, admit_build, admit_replay, approved_spec_path, pin_approved_spec,
+    ApprovedPlan, admit_replay, approved_spec_path, create_admitted_task, pin_approved_spec,
 )
+from .plan_design import DESIGN_LINE, admit_build
 from .retry_limit import guard_retry_limit
 from .verify_cards import ref_check_cwd, validate_local_branch
 
@@ -164,9 +164,9 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
                        allow_closed: bool, idempotency_key: Optional[str]
                        ) -> tuple[dict[str, Any], Optional[str], str, str, Optional[ApprovedPlan]]:
     """``(trail evidence, replayed card id, header stamp lines, generated sections, approved plan)``: closed-workstream,
-    non-code-only (`guards.guard_non_code_only`), plan approval (`plan_checkpoint.admit_build`), advisory-only and
-    Retry-limit (`retry_limit.guard_retry_limit`) and complete-round guards, then a Retry's ``## Fix Inventory``
-    (under an owner's ``complete_fix``) or ``## Owner Direction`` (an
+    non-code-only (`guards.guard_non_code_only`), plan approval and its due Design (`plan_design.admit_build`),
+    advisory-only and Retry-limit (`retry_limit.guard_retry_limit`) and complete-round guards, then a Retry's
+    ``## Fix Inventory`` (under an owner's ``complete_fix``) or ``## Owner Direction`` (an
     owner-directed ``different_approach`` / ``spec_conflict``) and generated ``## Findings
     Ledger`` (``""`` for a Unit's first Build), whose ``Open: fix in this Change`` ids a Retry's ``- Mandatory
     findings:`` stamp and ``## Correction Report`` list for its completion's ``corrections``, each bound to the source
@@ -198,18 +198,6 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     }, None, (approved.card_line if approved else "") + \
         (retry_decision_stamp_line(decision_id) if decision_id else "") + mandatory, \
         limit["decision_section"] + ledger + correction_section(owed), approved
-
-
-def create_build_task(conn: Any, replay: Optional[str], **card: Any) -> str:
-    """`create_workstream_task` that commits only the ``replay`` Card when the guards were skipped for one: a Card
-    archived since then would otherwise be replaced by a new, unguarded Build."""
-    from hermes_cli.kanban_db_connect import write_txn
-
-    with write_txn(conn):
-        task_id = create_workstream_task(conn, **card)
-        if replay not in (None, task_id):
-            raise PlanApprovalRequired(f"Card {replay} was archived meanwhile; no Build was created. Request it again.")
-    return task_id
 
 
 def spawn_build_card(
@@ -315,11 +303,11 @@ def spawn_build_locked(
     repo_path = str(repo["path"])
     project_slug = str(repo.get("project_slug") or slug)
     spec_path = approved_spec_path(workstream, approved) if approved else spec_file_path(workstream)
-    design_dir = has_design_artifacts(workstream)
+    design_dir = approved.design if approved else has_design_artifacts(workstream)
     model_info = phase_model_kwargs("build", slug)
     publish_policy = resolve_publish_policy(repo=repo)
     contract = completion_contract_for_repo(repo)
-    design_line = f"- Approved Design directory: `{design_dir}` (treat `DESIGN.md` and previews as binding UI acceptance)\n" if design_dir else ""
+    design_line = f"{DESIGN_LINE}{design_dir}` (treat `DESIGN.md` and previews as binding UI acceptance)\n" if design_dir else ""
     design_barrier_note = f" and `{design_dir}`" if design_dir else ""
     default_branch = str(repo.get("default_branch") or "main")
     target_base = base_branch or default_branch
@@ -383,9 +371,10 @@ def spawn_build_locked(
     card_title = f"[build] {_LEADING_BUILD_TAGS_RE.sub('', unit_title.strip())}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
     with open_board(board) as conn:
-        task_id = create_build_task(
+        task_id = create_admitted_task(
             conn,
             replay,
+            "Build",
             title=card_title,
             body=body,
             assignee=WORKER_PROFILE,

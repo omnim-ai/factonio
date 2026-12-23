@@ -1,10 +1,11 @@
-"""What the package binds at registration for modules loaded only at first use: the host's LLM and plugin context, and
-the Arena listeners. A leaf, so binding loads no consumer."""
+"""What the package binds at registration for modules loaded only at first use: the host's LLM and plugin context, the
+Arena listeners and the plan gate of new Design Cards. A leaf, so binding loads no consumer."""
 
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 Listener = Callable[[dict[str, Any]], None]
 ARENA_SPAWN_LISTENERS: list[Listener] = []
@@ -15,6 +16,33 @@ def add_listener(listeners: list[Listener], listener: Listener) -> None:
     """Append ``listener`` once."""
     if listener not in listeners:
         listeners.append(listener)
+
+
+class AdmittedDesign(NamedTuple):
+    """The approved plan new Design Cards are bound to: its version, the read-only Specification copy they read, their
+    header line and their Trail evidence."""
+
+    version: str
+    spec_path: Path
+    card_line: str
+    evidence: dict[str, str]
+
+
+# ``(repository entry, workstream) -> AdmittedDesign``, or ``None`` when plan approval is ``auto``; it raises while the
+# plan waits. Bound by the package: the Arena cannot import the orchestrator that owns the rule.
+DesignGate = Callable[[Mapping[str, Any], str], Optional[AdmittedDesign]]
+_DESIGN_GATE: list[DesignGate] = []
+
+
+def register_design_gate(gate: DesignGate) -> None:
+    _DESIGN_GATE[:] = [gate]
+
+
+def admit_design_cards(repo: Mapping[str, Any], workstream: str) -> Optional[AdmittedDesign]:
+    """The registered gate's answer, under `kanban_spawn_lock` and `plan_approval_lock`; ``ValueError`` without one."""
+    if not _DESIGN_GATE:
+        raise ValueError("no plan approval gate is registered, so no Design was created")
+    return _DESIGN_GATE[0](repo, workstream)
 
 
 _PLUGIN_LLM_LOCK = threading.Lock()

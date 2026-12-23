@@ -21,11 +21,17 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from ...config.config import PLUGIN_ID, WORKER_PROFILE, get_repo, kanban_spawn_lock, single_line, spec_file_path
-from ...foundation.host_bindings import ARENA_EVALUATE_LISTENERS, ARENA_SPAWN_LISTENERS, Listener, add_listener
+from ...config.config import (
+    PLUGIN_ID, WORKER_PROFILE, get_repo, kanban_spawn_lock, plan_approval_lock, single_line, spec_file_path,
+)
+from ...foundation.host_bindings import (
+    ARENA_EVALUATE_LISTENERS, ARENA_SPAWN_LISTENERS, AdmittedDesign, Listener, add_listener, admit_design_cards,
+)
 from ...foundation.store_kanban import (
     auto_subscribe_task,
+    check_card_creation,
     create_workstream_task,
+    find_idempotent_task,
     open_board,
     preflight_card_creation,
     require_known_state,
@@ -140,13 +146,14 @@ def _commit_arena_spawn(
     session_id: Optional[str],
     board: Optional[str],
     manifest_extra: dict[str, Any],
+    admitted: Optional[AdmittedDesign],
 ) -> dict[str, Any]:
     """Create every candidate card, the optional judge card, and the manifest inside one transaction."""
     canon_target = spec["target"]
     repo = spec["repo"]
     judge = spec["judge"]
     repo_path = str(repo["path"])
-    canonical_spec = spec_file_path(workstream)
+    canonical_spec = admitted.spec_path if admitted else spec_file_path(workstream)
     for cand in candidates:
         body = candidate_body(
             target=canon_target,
@@ -158,6 +165,7 @@ def _commit_arena_spawn(
             arena_dir=arena_dir,
             request=spec["request"],
             canonical_spec=canonical_spec,
+            plan_line=admitted.card_line if admitted else "",
         )
         vendor_tag = stamp_token(cand["vendor"], "unknown")
         cand["task_id"] = create_workstream_task(
@@ -196,6 +204,7 @@ def _commit_arena_spawn(
             short_title=short_title,
             session_id=session_id,
             board=board,
+            admitted=admitted,
         )
     judge_info = {k: judge[k] for k in MANIFEST_JUDGE_KEYS}
     judge_info["task_id"] = judge_task_id
@@ -219,6 +228,7 @@ def _commit_arena_spawn(
         "canonical": manifest_extra["canonical"],
         "canonical_baseline": manifest_extra["canonical_baseline"],
         "advisories": manifest_extra["advisories"],
+        **({"plan_version": admitted.version} if admitted else {}),
     }
     _write_json_atomic(manifest_path, manifest)
     return judge_info
@@ -293,7 +303,8 @@ def spawn_arena(
     Fails closed with ``ValueError`` before any directory or card is created when ``target`` is
     unknown, the repo is unregistered, the candidate panel has fewer than 2 members across 2
     distinct known vendor families, or ``strict_cross_vendor`` and the judge is not provably from
-    another vendor family. ``workstream`` may be empty to derive a new workstream.
+    another vendor family. ``workstream`` may be empty to derive a new workstream. While plan approval is required, a
+    ``design`` Arena also needs the owner's approval of the current plan (`admit_design_cards`); ``define`` never does.
     """
     workstream = optional_workstream(workstream)
     spec = validate_spawn_arena(
@@ -312,12 +323,9 @@ def spawn_arena(
     workstream = workstream or validate_workstream_slug(make_workstream(slug, label=short_title))
     require_known_state(workstream, board)  # unknown state: refused before any preparation
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
-    arena_dir = arena_dir_path(workstream, arena_id)
-    manifest_path = arena_dir / MANIFEST_NAME
     full_repo = str(repo["repo"])
 
     created_at_ns = time.time_ns()
-    canonical = arena_canonical(workstream, canon_target)
     canonical_baseline = _canonical_baseline(canonical_artifact_path(workstream, canon_target))
 
     advisories = list(panel.get("advisories") or [])
@@ -327,13 +335,18 @@ def spawn_arena(
     from hermes_cli.kanban_db_connect import write_txn
 
     effective_session_id = resolve_calling_session_id(session_id)
-    candidates: list[dict[str, Any]] = []
+    arena_dir: Optional[Path] = None
     committed = False
     try:
-        candidates = prepare_candidate_slots(panel["entries"], arena_dir, canon_target)
         # One lock hold and one outer transaction: the Card creation point refuses a paused Workstream there, and a
         # failure on any card, or on the manifest write, rolls back every card, so no partial arena is ever seen.
-        with kanban_spawn_lock(resolve_kanban_db_path(board)), open_board(board) as conn:
+        with kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock(), open_board(board) as conn:
+            check_card_creation(conn, workstream)
+            admitted = admit_design_cards(repo, workstream) if canon_target == "design" else None
+            canonical = arena_canonical(workstream, canon_target)
+            arena_dir = arena_dir_path(workstream, arena_id)
+            manifest_path = arena_dir / MANIFEST_NAME
+            candidates = prepare_candidate_slots(panel["entries"], arena_dir, canon_target)
             with write_txn(conn):
                 judge_info = _commit_arena_spawn(
                     conn,
@@ -355,6 +368,7 @@ def spawn_arena(
                         "canonical_baseline": canonical_baseline,
                         "advisories": advisories,
                     },
+                    admitted=admitted,
                 )
             committed = True
             judge_task_id = judge_info["task_id"]
@@ -366,7 +380,7 @@ def spawn_arena(
                 effective_session_id,
             )
     except BaseException:
-        if not committed:
+        if not committed and arena_dir is not None:
             shutil.rmtree(arena_dir, ignore_errors=True)
         raise
 
@@ -388,6 +402,7 @@ def spawn_arena(
             "judge_cross_vendor": judge["cross_vendor"],
             "strict_cross_vendor": bool(strict_cross_vendor),
             "panel_source": panel["source"],
+            **(admitted.evidence if admitted else {}),
         },
         result="spawned",
     )
@@ -525,6 +540,15 @@ def _evaluate_manifest_state(
     return state
 
 
+def _admit_judge(manifest: dict[str, Any], repo: dict[str, Any], workstream: str) -> Optional[AdmittedDesign]:
+    """The approved plan a new Design judge is bound to (``None`` under ``auto``): the one its candidates designed."""
+    admitted = admit_design_cards(repo, workstream)
+    if admitted is not None and manifest.get("plan_version") != admitted.version:
+        raise ValueError("No Design judge was created: the candidates of this Arena were not made for the plan the owner "
+                         "approved. Start a new Design Arena.")
+    return admitted
+
+
 def _spawn_judge_card_txn(
     manifest: dict[str, Any],
     manifest_path: Path,
@@ -538,7 +562,7 @@ def _spawn_judge_card_txn(
     effective_strict: bool,
     session_id: Optional[str],
     board: Optional[str],
-) -> tuple[Any, Any, bool, Optional[dict[str, Any]]]:
+) -> tuple[Any, Any, bool, Optional[dict[str, Any]], Optional[AdmittedDesign]]:
     from hermes_cli.kanban_db_connect import write_txn
 
     effective_session_id = resolve_calling_session_id(session_id)
@@ -548,9 +572,12 @@ def _spawn_judge_card_txn(
     except OSError:
         prior_manifest = None
     updated_manifest: Optional[dict[str, Any]] = None
+    admitted: Optional[AdmittedDesign] = None
     committed = False
     try:
-        with kanban_spawn_lock(resolve_kanban_db_path(board)), open_board(board) as conn:
+        with kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock(), open_board(board) as conn:
+            if target == "design" and find_idempotent_task(resolve_kanban_db_path(board), judge_key) is None:
+                admitted = _admit_judge(manifest, repo, arena_workstream)
             # The manifest write happens inside the judge card's transaction so a failed write
             # rolls the card back: kanban.db and manifest.json must never diverge.
             with write_txn(conn):
@@ -570,6 +597,7 @@ def _spawn_judge_card_txn(
                     short_title=str(manifest.get("title") or "arena"),
                     session_id=effective_session_id,
                     board=board,
+                    admitted=admitted,
                 )
                 row = conn.execute("SELECT status, model_override FROM tasks WHERE id = ?", (judge_id,)).fetchone()
                 if existing is None:
@@ -594,7 +622,7 @@ def _spawn_judge_card_txn(
             except OSError:
                 pass
         raise
-    return judge_id, row, created, updated_manifest
+    return judge_id, row, created, updated_manifest, admitted
 
 
 def _maybe_spawn_deferred_judge(
@@ -628,7 +656,7 @@ def _maybe_spawn_deferred_judge(
         has_unknown_candidate=any(not c.get("vendor") for c in cand_meta),
         saved_judge=manifest_judge,
     )
-    judge_id, row, created, updated_manifest = _spawn_judge_card_txn(
+    judge_id, row, created, updated_manifest, admitted = _spawn_judge_card_txn(
         manifest,
         manifest_path,
         aid=aid,
@@ -665,6 +693,7 @@ def _maybe_spawn_deferred_judge(
             "judge_source": judge.get("source"),
             "judge_cross_vendor": judge["cross_vendor"],
             "strict_cross_vendor": effective_strict,
+            **(admitted.evidence if admitted else {}),
         },
         result="spawned",
     )
@@ -703,7 +732,8 @@ def evaluate_arena(
     """Report an arena's progress from read-only `kanban.db` plus on-disk candidate artifacts.
 
     With ``spawn_judge`` (and no live judge card yet) it also creates the dependent judge card,
-    which is the only `kanban.db` / manifest write this function performs. With ``notify`` (default) the
+    which is the only `kanban.db` / manifest write this function performs (a ``design`` one only for the approved plan
+    its candidates designed, while plan approval is required). With ``notify`` (default) the
     outcome is passed to every `add_evaluate_listener` observer.
     """
     aid = optional_arena_id(arena_id)

@@ -25,7 +25,7 @@ ACTIONS = ("review", "status", "policy")
 def build_plan_parser(p: Any) -> Any:
     p.add_argument("action", choices=ACTIONS,
                    help="review: read the exact plan and optionally decide on it (owner, interactive terminal) | status: "
-                        "its state (read-only) | policy: whether Build waits for plan approval (--set: owner).")
+                        "its state (read-only) | policy: whether Design and Build wait for plan approval (--set: owner).")
     p.add_argument("repo", help="Registered Repository (owner/repo or slug).")
     p.add_argument("workstream", nargs="?", default=None, help="Workstream id (review, status).")
     p.add_argument("--choice", choices=PLAN_CHOICES, default=None,

@@ -811,7 +811,7 @@ def _parser_plan(sub: Any) -> Any:
     p = sub.add_parser(
         "plan",
         help="Read and decide on a Workstream's completed Specification (review, owner), show its state (status), or "
-             "whether Build waits for that decision (policy).",
+             "whether Design and Build wait for that decision (policy).",
     )
     return build_plan_parser(p)
 
