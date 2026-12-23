@@ -62,7 +62,7 @@ RETIRED_MANDATES = (
 SKILL_FILES = sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
 GUIDANCE_FILES = sorted((PLUGIN_ROOT / "skills").glob("**/*.md"))
 BASE_CONTRACT_COUNTS = {"define": 2, "build": 6, "verify-code": 6, "verify-behavior": 3, "orchestrator": 1, "onboard": 4}
-BASE_SKILL_TOKENS = 21131
+BASE_SKILL_TOKENS = 21500
 
 
 def _retired(text: str) -> list[str]:

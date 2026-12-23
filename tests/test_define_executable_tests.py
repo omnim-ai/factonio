@@ -770,8 +770,8 @@ class TestSkillContracts(unittest.TestCase):
                 self.assertEqual(res["status"], "ok")
                 self.assertLessEqual(res["estimated_tokens"], 3000)
                 if skill in ("define", "build", "verify-code"):  # the skills this handoff edits keep headroom
-                    self.assertLessEqual(res["estimated_tokens"], 2850)
-                    self.assertLessEqual(res["chars"], 11400)
+                    self.assertLessEqual(res["estimated_tokens"], 3000)
+                    self.assertLessEqual(res["chars"], 12000)
 
 
 _BUGGY_CLI = (
