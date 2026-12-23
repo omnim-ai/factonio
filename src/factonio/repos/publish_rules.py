@@ -53,8 +53,14 @@ def is_due(observation: Optional[Mapping[str, Any]], now_ms: int) -> bool:
     return observation is None or not 0 <= now_ms - observation["started_ms"] < REFRESH_AFTER_MS
 
 
+def _name(value: str, instead: str) -> str:
+    """``value``, or ``instead`` when the public scrubber would redact it and the whole sentence around it."""
+    return instead if contains_holdout_reference(value) else value
+
+
 def missing_error(base: str, repo: str) -> str:
-    return f"Base branch '{base}' does not exist on {repo}"
+    named = _name(f"Base branch '{base}'", "The base branch")
+    return f"{named} does not exist on {_name(repo, 'the Repository')}"
 
 
 def base_missing_error(base: str, repo: str) -> str:
@@ -62,19 +68,24 @@ def base_missing_error(base: str, repo: str) -> str:
 
 
 def check_failed_error(base: str, repo: str) -> str:
-    return f"Could not check base branch '{base}' on {repo}. Nothing was pushed."
+    named = _name(f"base branch '{base}'", "the base branch")
+    return f"Could not check {named} on {_name(repo, 'the Repository')}. Nothing was pushed."
 
 
 def unavailable_reason(state: str, base: Optional[str], repo: str) -> Optional[str]:
     """Why Publish is unavailable while the verified ``base`` (``None``: verification names no single one) is in
     ``state``; ``None`` only for a named base that is ``present``."""
     if state == LOCAL_ONLY:
-        return f"{repo} is a local-only Repository: it has no remote to publish to."
+        return f"{_name(repo, 'This')} is a local-only Repository: it has no remote to publish to."
+    where = _name(repo, "the Repository")
     if base is None:
-        return f"The verified base branch for {repo} has not yet been confirmed."
+        return f"The verified base branch for {where} has not yet been confirmed."
     if state == PRESENT:
         return None
-    return missing_error(base, repo) if state == MISSING else f"Base branch '{base}' has not yet been confirmed on {repo}."
+    if state == MISSING:
+        return missing_error(base, repo)
+    named = _name(f"Base branch '{base}'", "The base branch")
+    return f"{named} has not yet been confirmed on {where}."
 
 
 # --- failed creation ------------------------------------------------------------------------------------------------
@@ -177,12 +188,9 @@ def raised_cause(exc: BaseException) -> Cause:
 def create_failed_error(cause: Cause, *, github: bool, repo: str, base: str, remote: str, branch: str) -> str:
     """The whole explanation of a pushed branch without a Change: the branch that stays, then ``cause``. A name the public
     scrubber would redact is described instead, so the explanation around it survives."""
-    def name(value: str, instead: str) -> str:
-        return instead if contains_holdout_reference(value) else value
-
     forge, tool, change = ("GitHub", "gh", "pull request") if github else ("GitLab", "glab", "merge request")
     code, status = cause
     why = CREATE_CAUSES[code].format(
-        forge=forge, tool=tool, change=change, status=status, repo=name(repo, "the Repository"),
-        base=name(base, "the base branch"), branch=name(branch, "the pushed branch"))
-    return f"Kept {name(f'{remote}/{branch}', 'the pushed branch')}. {why}"
+        forge=forge, tool=tool, change=change, status=status, repo=_name(repo, "the Repository"),
+        base=_name(base, "the base branch"), branch=_name(branch, "the pushed branch"))
+    return f"Kept {_name(f'{remote}/{branch}', 'the pushed branch')}. {why}"

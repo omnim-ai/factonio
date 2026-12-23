@@ -1,10 +1,9 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, KeyboardEvent, RefObject } from 'react'
-import { actionId, useActionExecutor } from '../api/actions'
+import { actionId, useActionExecutor, useFailedPosts } from '../api/actions'
 import { useFocusWhen } from '../api/host'
 import type { InputValues } from '../api/actions'
 import { useEffect, useQueryClient, useState } from '../api/runtime'
-import type { V2ClientError } from '../api/v2'
 import type { ActionInputV2, ActionV2 } from '../types/api.generated'
 import { marked } from './Marked'
 
@@ -24,18 +23,17 @@ const typedPrefix = (typed: string) => typed.trim().toLowerCase().slice(0, SHA_P
 
 const domId = (action: ActionV2, part: string) => `fc2-act-${actionId(action).replace(/[^A-Za-z0-9_-]+/g, '-')}-${part}`
 
-/** The last failure of an action, held by its `ActionControl` so it outlives the control that posted: a refresh may
- *  disable the action while its explanation still has to be read. */
-interface Failure { readonly error: V2ClientError | null; readonly set: (error: V2ClientError | null) => void }
-
-function useActionRun(ctx: PluginContext, action: ActionV2, { error, set: setError }: Failure, onDone?: (result: unknown) => void) {
+function useActionRun(ctx: PluginContext, action: ActionV2, onDone?: (result: unknown) => void) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
   const [fields, setFields] = useState<Readonly<Record<string, string>>>({})
+  /** Why the last attempt was refused before it was sent; a failed post is kept by the executor instead. */
+  const [refused, setRefused] = useState<string | null>(null)
   const executor = useActionExecutor(ctx)
+  const failedPosts = useFailedPosts(ctx)
   const run = async (values: InputValues): Promise<boolean> => {
     setBusy(true)
-    setError(null)
+    setRefused(null)
     const out = await executor.run(action, values, client)
     setBusy(false)
     if (out.ok) {
@@ -44,16 +42,16 @@ function useActionRun(ctx: PluginContext, action: ActionV2, { error, set: setErr
       return true
     }
     if (!('skipped' in out)) {
-      setError(out.error)
+      if (failedPosts.get(actionId(action)) === null) setRefused(out.error.message)
       setFields(out.fields ?? {})
     }
     return false
   }
-  return { busy: busy || executor.busy(action), error, fields, run }
+  return { busy: busy || executor.busy(action), error: failedPosts.get(actionId(action)) ?? refused, fields, run }
 }
 
-const ErrorLine = ({ error, id }: { error: V2ClientError | null; id?: string | undefined }) =>
-  error ? <p id={id} className="fc2-err" role="alert">{marked(error.message)}</p> : null
+const ErrorLine = ({ error, id }: { error: string | null; id?: string | undefined }) =>
+  error ? <p id={id} className="fc2-err" role="alert">{marked(error)}</p> : null
 
 /** `compact`: the sidebar's small buttons. */
 export type ActionDensity = 'regular' | 'compact'
@@ -61,7 +59,6 @@ export type ActionDensity = 'regular' | 'compact'
 interface Shared {
   ctx: PluginContext
   action: ActionV2
-  failure: Failure
   compact: boolean
   /** The accessible name of the main button: the action and what it acts on (unset: its label). */
   name: string | undefined
@@ -98,24 +95,25 @@ export function InputField({ id, input, value, error, onChange, inputRef }: { id
   </label>
 }
 
-function DisabledAction({ action, failure, compact, name, focus }: Omit<Shared, 'ctx'>) {
+function DisabledAction({ ctx, action, compact, name, focus }: Shared) {
   const reason = domId(action, 'reason')
   const why = action.disabled_reason ?? 'Not available right now.'
   // A failure that opens with the reason already explains the disabled button: say it once.
-  const said = failure.error?.message.startsWith(why) === true
+  const failed = useFailedPosts(ctx).get(actionId(action))
+  const said = failed?.startsWith(why) === true
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   return <div className="fc2-act" data-kind={action.kind} data-state="disabled" data-density={density(compact)}>
     <button key="b" ref={ref} type="button" className={btn(compact)} disabled aria-label={name} aria-describedby={reason}>{marked(action.label)}</button>
     {said ? null : <p key="r" id={reason} className="fc2-act-reason">{marked(why)}</p>}
-    <ErrorLine key="e" id={said ? reason : undefined} error={failure.error} />
+    <ErrorLine key="e" id={said ? reason : undefined} error={failed} />
   </div>
 }
 
 /** What a plain action reads while its request is outstanding, where it differs from its label. */
 const BUSY_LABEL: Readonly<Partial<Record<string, string>>> = { refresh_gate: 'Refreshing gate\u2026' }
 
-function PlainAction({ ctx, action, failure, compact, name, focus, onDone, explain, help }: Shared) {
-  const r = useActionRun(ctx, action, failure, onDone)
+function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help }: Shared) {
+  const r = useActionRun(ctx, action, onDone)
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   const helpId = help ? domId(action, 'help') : undefined
   // While outstanding it stays focusable (aria-disabled, not disabled) and ignores further activation.
@@ -129,12 +127,12 @@ function PlainAction({ ctx, action, failure, compact, name, focus, onDone, expla
   </div>
 }
 
-function ConfirmAction({ ctx, action, failure, compact, name, focus, onDone }: Shared) {
+function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
   const [open, setOpen] = useState(false)
   const [values, setValues] = useState<Readonly<Record<string, string>>>({})
   // Bumped when the form opens or a Confirm is refused by validation: the first field takes focus.
   const [fieldFocus, setFieldFocus] = useState(0)
-  const r = useActionRun(ctx, action, failure, onDone)
+  const r = useActionRun(ctx, action, onDone)
   // Closed: the opener. Open: the first field, else Confirm, so a reveal reaches the open form and keeps its values.
   const ref = useFocusWhen<Focusable>(focus, fieldFocus)
   const first = action.inputs.length > 0
@@ -226,8 +224,8 @@ function TypeInstead({ what, onOpen }: { what: string; onOpen: () => void }) {
 /** What a typed prefix must match: the head SHA when pinned, else the digest. */
 const pinWhat = (pins: ActionV2['pins']) => (typeof pins['expected_head_sha'] === 'string' ? 'head SHA' : 'digest')
 
-function HoldAction({ ctx, action, failure, compact, name, focus, onDone }: Shared) {
-  const r = useActionRun(ctx, action, failure, onDone)
+function HoldAction({ ctx, action, compact, name, focus, onDone }: Shared) {
+  const r = useActionRun(ctx, action, onDone)
   const hold = useHold(() => { void r.run({}) }, r.busy)
   // The typed alternative sits behind "Type SHA instead" at every density, so the row stays one button high; the
   // opened field takes focus (and keeps it on a reveal, its typed text kept), otherwise the hold button does.
@@ -261,8 +259,7 @@ function HoldAction({ ctx, action, failure, compact, name, focus, onDone }: Shar
  */
 export function ActionControl({ ctx, action, density: d = 'regular', target, focus, onDone, explain, help = false }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; focus?: unknown
   onDone?: (result: unknown) => void; explain?: boolean; help?: boolean }) {
-  const [error, set] = useState<V2ClientError | null>(null)
-  const shared: Shared = { ctx, action, failure: { error, set }, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help }
+  const shared: Shared = { ctx, action, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help }
   if (!action.enabled) return <DisabledAction {...shared} />
   if (action.confirmation === 'none') return <PlainAction {...shared} />
   if (action.confirmation === 'hold_or_sha') return <HoldAction {...shared} />

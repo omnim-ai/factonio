@@ -1049,6 +1049,36 @@ class TestForgeRouting(unittest.TestCase):
                          "Kept the pushed branch. GitHub could not open the pull request because there are no commits between main "
                          "and the pushed branch.")
 
+    def test_base_explanations_survive_the_public_scrubber(self):
+        from factonio.foundation.vocabulary import scrub_public
+        from factonio.repos import publish_rules as core
+
+        def said(base, repo):
+            return [core.base_missing_error(base, repo), core.check_failed_error(base, repo),
+                    *(core.unavailable_reason(state, base, repo) for state in (core.MISSING, core.UNKNOWN, core.LOCAL_ONLY)),
+                    core.unavailable_reason(core.UNKNOWN, None, repo)]
+
+        local, unnamed = " is a local-only Repository: it has no remote to publish to.", "has not yet been confirmed"
+        for base, repo, want in (
+            ("main", "acme/app", [
+                "Base branch 'main' does not exist on acme/app. Nothing was pushed.",
+                "Could not check base branch 'main' on acme/app. Nothing was pushed.",
+                "Base branch 'main' does not exist on acme/app", f"Base branch 'main' {unnamed} on acme/app.",
+                f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
+            ("holdout-v2", "acme/app", [
+                "The base branch does not exist on acme/app. Nothing was pushed.",
+                "Could not check the base branch on acme/app. Nothing was pushed.",
+                "The base branch does not exist on acme/app", f"The base branch {unnamed} on acme/app.",
+                f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
+            ("main", "acme/holdout-tools", [
+                "Base branch 'main' does not exist on the Repository. Nothing was pushed.",
+                "Could not check base branch 'main' on the Repository. Nothing was pushed.",
+                "Base branch 'main' does not exist on the Repository", f"Base branch 'main' {unnamed} on the Repository.",
+                f"This{local}", f"The verified base branch for the Repository {unnamed}."]),
+        ):
+            with self.subTest(base=base, repo=repo):
+                self.assertEqual(scrub_public(said(base, repo)), want)
+
     def test_cli_and_tool_report_the_kept_branch_and_its_cause(self):
         from factonio import repos
 

@@ -2929,6 +2929,7 @@ function announce(ctx, action, result) {
   else
     host.notify({ kind: "success", message: `${action.label} · done` });
 }
+var FAILED_POST = "action";
 
 class ActionExecutor {
   ctx;
@@ -2962,11 +2963,13 @@ class ActionExecutor {
       return { ok: false, error: { status: null, code: "disabled", message: action.disabled_reason ?? UNAVAILABLE } };
     if (!isSafeEndpoint(action.endpoint))
       return { ok: false, error: { status: null, code: "invalid_action", message: UNAVAILABLE } };
+    const id = actionId(action);
+    const failures = refusalsFor(this.ctx, FAILED_POST);
+    failures.set(id, null);
     const fields = inputErrors(action, values);
     const first = Object.values(fields)[0];
     if (first !== undefined)
       return { ok: false, error: { status: null, code: "invalid_request", message: first }, fields };
-    const id = actionId(action);
     if (this.inflight.has(id))
       return { ok: false, skipped: true };
     this.running.set(id, action);
@@ -2983,6 +2986,7 @@ class ActionExecutor {
       return { ok: true, result };
     } catch (err) {
       const error = parseV2Error(err);
+      failures.set(id, error.message);
       if (refreshesOnStale(action, error))
         refreshStale(client, error.message);
       return { ok: false, error };
@@ -3001,6 +3005,7 @@ function actionExecutorFor(ctx) {
   }
   return ex;
 }
+var useFailedPosts = (ctx) => useRefusals(ctx, FAILED_POST);
 function useActionExecutor(ctx) {
   const executor = actionExecutorFor(ctx);
   const [, setVersion] = useState(0);
@@ -3022,14 +3027,16 @@ function shaPrefix(pins) {
 }
 var typedPrefix = (typed) => typed.trim().toLowerCase().slice(0, SHA_PREFIX_LEN);
 var domId = (action, part) => `fc2-act-${actionId(action).replace(/[^A-Za-z0-9_-]+/g, "-")}-${part}`;
-function useActionRun(ctx, action, { error, set: setError }, onDone) {
+function useActionRun(ctx, action, onDone) {
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [fields, setFields] = useState({});
+  const [refused, setRefused] = useState(null);
   const executor = useActionExecutor(ctx);
+  const failedPosts = useFailedPosts(ctx);
   const run = async (values) => {
     setBusy(true);
-    setError(null);
+    setRefused(null);
     const out = await executor.run(action, values, client);
     setBusy(false);
     if (out.ok) {
@@ -3038,18 +3045,19 @@ function useActionRun(ctx, action, { error, set: setError }, onDone) {
       return true;
     }
     if (!("skipped" in out)) {
-      setError(out.error);
+      if (failedPosts.get(actionId(action)) === null)
+        setRefused(out.error.message);
       setFields(out.fields ?? {});
     }
     return false;
   };
-  return { busy: busy || executor.busy(action), error, fields, run };
+  return { busy: busy || executor.busy(action), error: failedPosts.get(actionId(action)) ?? refused, fields, run };
 }
 var ErrorLine = ({ error, id }) => error ? /* @__PURE__ */ jsx6("p", {
   id,
   className: "fc2-err",
   role: "alert",
-  children: marked(error.message)
+  children: marked(error)
 }) : null;
 var btn = (compact, extra = "") => `fc2-btn${compact ? " fc2-btn--sm" : ""}${extra}`;
 var density = (compact) => compact ? "compact" : undefined;
@@ -3091,10 +3099,11 @@ function InputField({ id, input, value, error, onChange, inputRef }) {
     ]
   });
 }
-function DisabledAction({ action, failure, compact, name, focus }) {
+function DisabledAction({ ctx, action, compact, name, focus }) {
   const reason = domId(action, "reason");
   const why = action.disabled_reason ?? "Not available right now.";
-  const said = failure.error?.message.startsWith(why) === true;
+  const failed = useFailedPosts(ctx).get(actionId(action));
+  const said = failed?.startsWith(why) === true;
   const ref = useFocusWhen(focus);
   return /* @__PURE__ */ jsxs3("div", {
     className: "fc2-act",
@@ -3118,14 +3127,14 @@ function DisabledAction({ action, failure, compact, name, focus }) {
       }, "r"),
       /* @__PURE__ */ jsx6(ErrorLine, {
         id: said ? reason : undefined,
-        error: failure.error
+        error: failed
       }, "e")
     ]
   });
 }
 var BUSY_LABEL = { refresh_gate: "Refreshing gate…" };
-function PlainAction({ ctx, action, failure, compact, name, focus, onDone, explain, help }) {
-  const r = useActionRun(ctx, action, failure, onDone);
+function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help }) {
+  const r = useActionRun(ctx, action, onDone);
   const ref = useFocusWhen(focus);
   const helpId = help ? domId(action, "help") : undefined;
   return /* @__PURE__ */ jsxs3("div", {
@@ -3162,11 +3171,11 @@ function PlainAction({ ctx, action, failure, compact, name, focus, onDone, expla
     ]
   });
 }
-function ConfirmAction({ ctx, action, failure, compact, name, focus, onDone }) {
+function ConfirmAction({ ctx, action, compact, name, focus, onDone }) {
   const [open, setOpen] = useState(false);
   const [values, setValues] = useState({});
   const [fieldFocus, setFieldFocus] = useState(0);
-  const r = useActionRun(ctx, action, failure, onDone);
+  const r = useActionRun(ctx, action, onDone);
   const ref = useFocusWhen(focus, fieldFocus);
   const first = action.inputs.length > 0;
   if (!open) {
@@ -3344,8 +3353,8 @@ function TypeInstead({ what, onOpen }) {
   });
 }
 var pinWhat = (pins) => typeof pins["expected_head_sha"] === "string" ? "head SHA" : "digest";
-function HoldAction({ ctx, action, failure, compact, name, focus, onDone }) {
-  const r = useActionRun(ctx, action, failure, onDone);
+function HoldAction({ ctx, action, compact, name, focus, onDone }) {
+  const r = useActionRun(ctx, action, onDone);
   const hold = useHold(() => {
     r.run({});
   }, r.busy);
@@ -3409,8 +3418,7 @@ function HoldAction({ ctx, action, failure, compact, name, focus, onDone }) {
   });
 }
 function ActionControl({ ctx, action, density: d = "regular", target, focus, onDone, explain, help = false }) {
-  const [error, set] = useState(null);
-  const shared = { ctx, action, failure: { error, set }, compact: d === "compact", name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help };
+  const shared = { ctx, action, compact: d === "compact", name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help };
   if (!action.enabled)
     return /* @__PURE__ */ jsx6(DisabledAction, {
       ...shared
