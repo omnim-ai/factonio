@@ -22,18 +22,20 @@ from .failure_log import collect_hook_runs, failed_hook_runs, failure_log_fields
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (
     classify_scenarios,
+    failing_hook_error,
     first_output_line,
     harness_flags,
     hook_evidence,
-    host_suffix,
     optional_hook_evidence,
-    public_error,
     public_gate as _gate,
     remove_temp_dir,
     resolve_holdout_scope,
     supported_kwargs,
 )
-from .loosening import accepted_head, committed_text, existed_at
+from .public_evidence import (
+    formal_evidence, public_check_errors, public_error, withheld_names, withhold_names,
+)
+from .loosening import accepted_head, baseline_gates, committed_text, existed_at
 from .runtime import (
     CONTAINER_RUNNER,
     ProgressCallback,
@@ -494,45 +496,11 @@ def _pure_core_globs(info: dict[str, Any]) -> list[str]:
     return [g for g in globs if isinstance(g, str) and g.strip()]
 
 
-def _formal_duration(chk: dict[str, Any]) -> dict[str, Any]:
-    """``{"duration_s": total}`` of the `formal_spec` hooks that ran (wall seconds), else ``{}``."""
-    durations = [r["duration_s"] for r in (chk.get("hook_results") or {}).get("results") or []
-                 if isinstance(r, dict) and r.get("kind") == "formal_spec" and type(r.get("duration_s")) in (int, float)]
-    return {"duration_s": round(sum(durations), 3)} if durations else {}
-
-
-def _formal_spec(chk: dict[str, Any], in_sync: bool, hidden: tuple[str, ...]) -> dict[str, Any]:
-    formal = chk.get("formal_invariants") or {}
-    count = sum(1 for h in chk.get("hooks") or [] if isinstance(h, dict) and h.get("kind") == "formal_spec")
-    status = "skipped" if not count and in_sync else "pass" if in_sync else "fail"
-    return {"status": status, "in_sync": in_sync, "checked": bool(formal.get("checked")), "hook_count": count,
-            "stale_count": len(formal.get("stale_formal_specs") or []),
-            "errors": [public_error(str(e), hidden) for e in formal.get("errors") or []], **_formal_duration(chk)}
-
-
 def _removed_harness_files(work: Path, base_ref: str) -> list[str]:
     """One finding per `.factonio/` harness file committed at ``base_ref`` but missing from ``work``."""
     names = (f"{HARNESS_DIR_NAME}/{name}" for name in (VERIFY_MD_NAME, HARNESS_JSON_NAME))
     return [f"Gate loosening: {rel} committed at the base was removed"
             for rel in names if existed_at(work, base_ref, rel) and not os.path.lexists(work / rel)]
-
-
-def failing_hook_error(entry: Mapping[str, Any]) -> Optional[str]:
-    """The public error line of one failing ``hook_results`` entry (with its `failing_hook_diagnostics`), ``None``
-    for a passing one: ``Required hook '<name>' exited <code>: <excerpt>`` (or ``timed out after <n>s``), then
-    ``; report: <first violation or error_code>`` when the hook has a failing report, ending with its `host_suffix`."""
-    if entry.get("ok") is not False:
-        return None
-    if entry.get("timed_out") is True:
-        why = f"timed out after {entry.get('timeout_s')}s"
-    elif entry.get("exit_code") is None:
-        why = "failed without an exit code"
-    else:
-        why = f"exited {entry['exit_code']}"
-    excerpt = entry.get("output_excerpt")
-    line = f"Required hook '{entry['name']}' {why}" + (f": {excerpt}" if excerpt else "")
-    report = next(iter(entry.get("report_violations") or []), None) or entry.get("report_error_code")
-    return line + (f"; report: {report}" if report else "") + host_suffix(entry.get("host"))
 
 
 def _raw_failure_text(chk: dict[str, Any]) -> list[str]:
@@ -561,11 +529,11 @@ def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, Path
     flags = harness_flags(chk)
     required, results = hook_evidence(with_full_streams(chk, failed), timings=True, worktree_paths=public[0], hidden=hidden)
     removed = _removed_harness_files(work, base_ref)
-    errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or []),
+    errors = [*removed, *public_check_errors(chk, hidden),
               *(public_error(line, hidden) for line in map(failing_hook_error, results) if line)]
     return {
         "flags": flags,
-        "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),
+        "formal_spec": formal_evidence(chk, flags["formal_specs_in_sync"], hidden),
         "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, hidden),
         "watched_file_changes": _watched(chk.get("watched_file_changes"), hidden),
         "required_hooks": required,
@@ -779,6 +747,7 @@ def submodule_failure_evidence(raw_outputs: Sequence[str], public_errors: Sequen
 
 
 _RUNTIME_FAILED = "Harness runtime session failed ({}); " + _FAILED_CLOSED
+_TEARDOWN_FAILED = "Harness runtime session failed ({}) after the checks ran"
 
 
 def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
@@ -827,16 +796,20 @@ def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Op
     runner that cannot start, or whose startup tampered with the clone, fails closed (``None``) reporting the gate
     loosening of the clone as it stands against the pinned base and ``sha`` (read-only). The root's fixed fallback
     warning lands once in ``warnings`` (nested consumers share the root, so add none)."""
+    flags: Optional[dict[str, bool]] = None
     try:
         effective = effective_stack_metadata(manifest)
         with cache_root_scope(work, effective["cache_env"], progress[1], slotted=effective["slotted_cache_env"]) as (
                 cache_root, cache_warnings), open_runner_session(work, manifest) as session:
             result["warnings"].extend(cache_warnings)
-            return _checks_in_session(work, sha, refs, plan, result, public, progress, session, cache_root)
+            flags = _checks_in_session(work, sha, refs, plan, result, public, progress, session, cache_root)
     except EnvRunnerError as exc:
+        if flags is not None:  # only the teardown failed: every check keeps its outcome, the run still fails
+            result["public_errors"].append(public_error(_TEARDOWN_FAILED.format(exc), public[1]))
+            return flags
         gate = _tamper_gate(work, (refs[2], sha), public[1])
         _setup_failed(result, _RUNTIME_FAILED.format(exc), public[1], gate)
-        return None
+    return flags
 
 
 def _valid_manifest(info: dict[str, Any]) -> bool:
@@ -844,6 +817,14 @@ def _valid_manifest(info: dict[str, Any]) -> bool:
     manifest = info.get("manifest")
     return bool(info.get("present") and not info.get("manifest_error") and isinstance(manifest, dict)
                 and not validate_manifest(manifest))
+
+
+def _base_hooks(work: Path, base_sha: str) -> list[dict[str, Any]]:
+    """The hooks committed at the base, which gate loosening findings may name; ``[]`` when it cannot be read."""
+    try:
+        return list((baseline_gates(work, base_sha) or {"hooks": []})["hooks"])
+    except (OSError, ValueError):
+        return []
 
 
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
@@ -857,7 +838,8 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     root_base, base_ref, base_sha = refs
     info = discover_harness(work)
     result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
-    result.update(ran=True, changed_files=_changed_files(root, root_base, sha), pure_core_globs=_pure_core_globs(info))
+    result.update(ran=True, changed_files=_changed_files(root, root_base, sha), pure_core_globs=_pure_core_globs(info),
+                  _declared_hooks=[*info["hooks"], *_base_hooks(work, base_sha)])
     gate = _ref_tamper_gate(work, base_ref, hidden, stage=_UNCOMPARABLE_BEFORE_RUN, accepted=progress[2])
     if gate["loosened"]:  # before approval and setup_command: a loosened gate runs zero repository commands
         return _setup_failed(result, _GATE_LOOSENED_BEFORE_RUN, hidden, gate)
@@ -988,13 +970,18 @@ def _worktree_paths(run: RunDir, wt: Path) -> PathSpellings:
 
 def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: tuple[str, ...]) -> dict[str, Any]:
     """No temp clone path or hidden scenario reference in ``public_errors``, ``gate_loosening.findings`` /
-    ``loosened_journeys``, ``formal_spec.errors`` or the ``git_advisories`` path lists and hints."""
-    advisories = result["git_advisories"]
-    for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"),
-                        (result["formal_spec"], "errors"), *((advisories, k) for k in _ADVISORY_LISTS)):
-        holder[key] = [public_error(scrub_worktree_paths(str(text), paths), hidden) for text in holder.get(key) or []]
-    gate = result["gate_loosening"]
+    ``loosened_journeys``, ``formal_spec.errors`` or the ``git_advisories`` path lists and hints,
+    and no path-like name of a hook declared here or at the base (`withheld_names`) in any but the latter."""
+    names = withheld_names(result.pop("_declared_hooks", None))
+
+    def clean(text: Any) -> str:
+        return public_error(withhold_names(scrub_worktree_paths(str(text), paths), names), hidden)
+
+    for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"), (result["formal_spec"], "errors")):
+        holder[key] = [clean(text) for text in holder.get(key) or []]
+    gate, advisories = result["gate_loosening"], result["git_advisories"]
+    for key in _ADVISORY_LISTS:
+        advisories[key] = [public_error(scrub_worktree_paths(str(text), paths), hidden) for text in advisories.get(key) or []]
     if "loosened_journeys" in gate:
-        gate["loosened_journeys"] = [{k: public_error(scrub_worktree_paths(str(v), paths), hidden) for k, v in j.items()}
-                                     for j in gate["loosened_journeys"]]
+        gate["loosened_journeys"] = [{k: clean(v) for k, v in j.items()} for j in gate["loosened_journeys"]]
     return result

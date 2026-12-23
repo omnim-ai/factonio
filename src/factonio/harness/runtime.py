@@ -77,8 +77,8 @@ from .runtime_parts.git_repo import (
     verify_md_hook_errors as verify_md_hook_errors,
 )
 from .runtime_parts.hook_runs import (
-    CHANGED_FILES_FILE_NAME, MAX_PARALLEL_HOOKS, PARALLEL_HOOKS_ENV, ProgressCallback, hook_cache_env, hook_env,
-    hook_public, journey_env, hook_schedule, resolve_parallel_hooks, run_flake_attempts, serialized_progress,
+    CHANGED_FILES_FILE_NAME, InterruptedHooks, MAX_PARALLEL_HOOKS, PARALLEL_HOOKS_ENV, ProgressCallback,
+    hook_cache_env, hook_env, hook_public, journey_env, hook_schedule, resolve_parallel_hooks, run_flake_attempts, serialized_progress,
     summarize_hook_results, CHANGED_FILES_FILE_ENV as CHANGED_FILES_FILE_ENV, HOOK_CACHE_ENV as HOOK_CACHE_ENV,
     HOOK_ENV_VARS as HOOK_ENV_VARS, attempt_outcome as attempt_outcome,
 )
@@ -800,7 +800,8 @@ def run_harness_hooks(
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails or the session this
     call opened failed (its `SESSION_FAILED_ERROR` in ``error``; nothing ran after a failed startup, and after a failed
-    hook no queued hook starts while those that already finished stay in the report). Fails closed
+    hook no queued hook starts while those that already finished stay in the report; a failure of the caller's
+    ``runner_session`` raises that report in `InterruptedHooks`). Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved the live harness digest of ``approval_key``
     (default: the checkout's key), every selected hook command, explicit ``hooks`` included, and the discovered
     manifest's active ``runtime`` and ``hook_batches`` plan; ``approval`` is a verdict the caller already
@@ -853,7 +854,7 @@ def run_harness_hooks(
     cache_warnings: list[str] = []
     batches = (manifest or {}).get("hook_batches")  # validated by `selected_hooks`: None only when undeclared
     skipped: list[str] = []
-    failure: dict[str, Any] = {}
+    failure: Optional[EnvRunnerError] = None
     try:
         with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
                 cache_root_scope(root, cache_env, approval_key, verdict, cache_root, slotted=slotted_cache_env) as (
@@ -878,9 +879,14 @@ def run_harness_hooks(
 
             skipped = _run_batches(hook_list, batches, parallel, run, completed)
     except EnvRunnerError as exc:
-        failure = {"ok": False, "error": owned_session_failure(exc, runner_session)}
-    return {**summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings),
-            **({} if batches is None else {"skipped": skipped}), **failure}
+        failure = exc
+    report = {**summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings),
+              **({} if batches is None else {"skipped": skipped})}
+    if failure is None:
+        return report
+    if runner_session is not None:  # back to the session's opener, with what had finished
+        raise InterruptedHooks(failure, report) from failure
+    return {**report, "ok": False, "error": owned_session_failure(failure, None)}
 
 
 def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT, *,

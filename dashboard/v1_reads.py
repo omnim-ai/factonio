@@ -15,6 +15,7 @@ _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.forge")
 _summaries = importlib.import_module(f"{bootstrap.PKG_NAME}.summaries")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
+_REQUIRED_HARNESS_KEY = importlib.import_module(f"{bootstrap.PKG_NAME}.trail.live_progress").REQUIRED_HARNESS_KEY
 
 
 def cards(session_id: Optional[str], workstream: Optional[str], limit: Optional[int], ungrouped: bool,
@@ -30,6 +31,8 @@ def cards(session_id: Optional[str], workstream: Optional[str], limit: Optional[
             if isinstance(entry, dict) and key in entry:
                 entry[key] = validation.scrub_public(entry[key])
         if isinstance(entry, dict):
+            for gate in entry.get("mechanical_verifications") or []:
+                gate.pop(_REQUIRED_HARNESS_KEY, None)
             _recheck_workstream_summaries(entry)
     entries: dict[str, Any] = {}
     for card in result.get("cards") or []:

@@ -11,11 +11,13 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.ports import EnvSession
-from ..foundation.vocabulary import redact_holdout_text
 from .approval import resolve_approval_key
 from .check import check_harness
 from .failure_log import collect_hook_runs, failed_hook_runs, with_full_streams
 from .journey_acceptance import ACCEPTED_KEY, valid_acceptance
+from .public_evidence import (
+    public_check_errors, public_error, required_inventory, shown_name, withheld_names, withhold_names,
+)
 from .runtime_parts.fs_primitives import facade, make_tree_writable
 from .runtime_parts.git_repo import resolve_repo
 from .schema import (
@@ -200,10 +202,10 @@ def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths:
     Mechanical Verification receipt) results also keep each hook's public ``kind`` and ``duration_s`` / ``timeout_s`` when known.
     A failing result also carries its barrier-safe `failing_hook_diagnostics` (sanitized with ``worktree_paths`` and
     ``hidden``), plus with ``timings`` its path-free ``host`` facts (`host_hook_lock`); a passing one is unchanged."""
-    required = [{"name": h["name"], "kind": h["kind"], "optional": False} for h in (chk.get("hooks") or [])
-                if isinstance(h, dict) and not h.get("optional", False) and h.get("name") and h.get("kind")]
+    required = required_inventory(chk.get("hooks"))
+    names = withheld_names(chk.get("hooks"))
     results = [{"name": r["name"], "ok": bool(r.get("ok")), **(_hook_timing(r) if timings else {}),
-                **({} if r.get("ok") else {**failing_hook_diagnostics(r, worktree_paths, hidden),
+                **({} if r.get("ok") else {**failing_hook_diagnostics(r, worktree_paths, hidden, names),
                                             **({"host": dict(r["host"])} if timings and isinstance(r.get("host"), dict)
                                                else {})})}
                for r in ((chk.get("hook_results") or {}).get("results") or [])
@@ -251,12 +253,13 @@ def first_output_line(res: Mapping[str, Any]) -> str:
 
 
 def failing_hook_diagnostics(result: Mapping[str, Any], worktree_paths: Sequence[str] = (),
-                             hidden: Sequence[str] = ()) -> dict[str, Any]:
+                             hidden: Sequence[str] = (), names: Optional[re.Pattern[str]] = None) -> dict[str, Any]:
     """Barrier-safe diagnostics of one failing hook ``result``: ``exit_code`` (int or ``None``), ``timed_out``, the
     `sanitize_public_excerpt` of its `first_output_line` (``output_excerpt``, at most 200 chars) and, when it has a
-    ``report``, its ``report_error_code`` and first `MAX_REPORT_VIOLATIONS` ``report_violations`` (each sanitized)."""
+    ``report``, its ``report_error_code`` and first `MAX_REPORT_VIOLATIONS` ``report_violations`` (each sanitized).
+    ``names``: the `withheld_names` never shown in them."""
     def clean(text: Any) -> str:
-        return sanitize_public_excerpt(str(text), worktree_paths=worktree_paths, hidden=hidden)
+        return sanitize_public_excerpt(withhold_names(str(text), names), worktree_paths=worktree_paths, hidden=hidden)
 
     code = result.get("exit_code")
     out: dict[str, Any] = {"exit_code": code if type(code) is int else None, "timed_out": result.get("timed_out") is True,
@@ -289,6 +292,24 @@ def host_suffix(host: Any) -> str:
             f"{cpus if type(cpus) is int else '?'} CPUs, {lock} lock after {_one_decimal(host.get('lock_wait_s'))} s wait")
 
 
+def failing_hook_error(entry: Mapping[str, Any]) -> Optional[str]:
+    """The public error line of one failing ``hook_results`` entry (with its `failing_hook_diagnostics`), ``None``
+    for a passing one: ``Required hook '<name>' exited <code>: <excerpt>`` (or ``timed out after <n>s``), then
+    ``; report: <first violation or error_code>`` when the hook has a failing report, ending with its `host_suffix`."""
+    if entry.get("ok") is not False:
+        return None
+    if entry.get("timed_out") is True:
+        why = f"timed out after {entry.get('timeout_s')}s"
+    elif entry.get("exit_code") is None:
+        why = "failed without an exit code"
+    else:
+        why = f"exited {entry['exit_code']}"
+    excerpt = entry.get("output_excerpt")
+    line = f"Required hook '{shown_name(entry['name'])}' {why}" + (f": {excerpt}" if excerpt else "")
+    report = next(iter(entry.get("report_violations") or []), None) or entry.get("report_error_code")
+    return line + (f"; report: {report}" if report else "") + host_suffix(entry.get("host"))
+
+
 def _hook_timing(result: dict[str, Any]) -> dict[str, Any]:
     """The public ``kind`` / ``duration_s`` / ``timeout_s`` of one hook result, each only when present."""
     return {k: result[k] for k in ("kind", "duration_s", "timeout_s") if result.get(k) is not None}
@@ -304,12 +325,6 @@ def optional_hook_evidence(chk: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _path_spellings(path: Path) -> tuple[str, ...]:
     return tuple(dict.fromkeys([str(path), os.path.realpath(path)]))
-
-
-def public_error(text: str, hidden: tuple[str, ...]) -> str:
-    for secret in hidden:
-        text = text.replace(secret, "[scenario-dir]")
-    return redact_holdout_text(text)
 
 
 def public_gate(gate: Mapping[str, Any], removed: Sequence[str], hidden: tuple[str, ...]) -> dict[str, Any]:
@@ -389,7 +404,7 @@ def run_mechanical_checks(
         "hook_results": hook_results,
         "mechanical_checks_result": {"ran": True, "ok": ok, **flags},
         "holdout_scenarios": scenarios,
-        "errors": [public_error(str(e), hidden) for e in chk.get("errors") or []],
+        "errors": public_check_errors(chk, hidden),
         **({} if clean_unit is None else {"unit": clean_unit}),
         **({"gate_loosening": gate} if "loosened_journeys" in gate else {}),
     }
