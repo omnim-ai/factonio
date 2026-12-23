@@ -17,8 +17,8 @@ from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_
 from ..foundation.validators import safe_workstream_dirname
 from ..metrics.design_decision import effective_choices
 from ..trail import governing_decisions_from_trail
-from ..verification.panel import classify_phase_from_card, parse_json_dict
-from ..verification.panel_parts.stamps import card_header_block
+from ..verification.panel_parts.refs import parse_json_dict
+from ..verification.panel_parts.stamps import card_header_block, classify_phase
 from ..verification.plan_review import (
     AUTO, DesignFacts, Plan, PlanRefused, Producer, define_kind, due_design, stamped_version, ui_signal,
 )
@@ -35,7 +35,7 @@ def _design_facts(cards: Sequence[Mapping[str, Any]], runs: Mapping[str, list[di
     for card in cards:
         card_id = str(card["id"])
         follows = follows or card_id == define_id
-        if classify_phase_from_card(card) != "design":
+        if classify_phase(dict(card)) != "design":
             continue
         header = card_header_block(card.get("body"))
         kind, arena_id = define_kind(header, "")
