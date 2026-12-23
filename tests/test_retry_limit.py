@@ -21,7 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.verification import findings_ledger as fl, retry_assessment as ra, retry_wake_notice as wn  # noqa: E402
 from tests._repeat_fixtures import (  # noqa: E402
-    BLOCKER, Edit, _add, _corrects, _header, _local, _meta, _open, repeat_board,
+    BLOCKER, CONTROLS, Edit, _add, _corrects, _header, _local, _meta, _open, archive, repeat_board,
 )
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
@@ -95,6 +95,10 @@ class TestStampsAndDecisions(unittest.TestCase):
                 ra.retry_decision_stamp_line(bad)
         self.assertEqual(ra.assessment_idempotency_key("ws", None, "t_b2"), "retry-assessment:ws:-:t_b2")
         self.assertEqual(ra.assessment_idempotency_key("ws", "u1", "t_b2"), "retry-assessment:ws:u1:t_b2")
+
+    def test_a_repeat_that_no_header_can_record_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "cannot record the repeated blockers"):
+            ra.stamp_repeated_blockers("## H\n- Repeated blockers: ``\n- Repeated blockers: `x`\n- Repeated blockers: `y`\n", ["a#1"])
 
     def test_the_newest_valid_decision_of_the_unit_governs(self):
         rows = [decision(D1, "complete_fix"), decision(D2, "verification_problem"),
@@ -1809,10 +1813,10 @@ class TestEarlyAssessment(unittest.TestCase):
         """One request is refused below the limit with no Build; the assessment id it waits on."""
         builds = len(_rows("spawn_build"))
         out = _spawn(self.tools)
+        self.assertIs(out["ok"], False, out)
         self.assertEqual({**out["retry_limit"], "assessment_task_id": None},
                          {"unit": "u1", "retries_used": used, "max_retries": 3, "assessment_task_id": None,
                           "decision_id": decision_id, "awaiting": awaiting}, out)
-        self.assertIs(out["ok"], False)
         self.assertIn(f"same blocking findings open ({blocker}); this is no exhausted limit", out["error"])
         self.assertEqual(len(_rows("spawn_build")), builds)
         return str(out["retry_limit"]["assessment_task_id"])
@@ -1868,6 +1872,54 @@ class TestEarlyAssessment(unittest.TestCase):
             with self.subTest(name), self.board(*edits):
                 self.assertIn(self.assert_waits(used=used), _cards())
 
+    def recheck_clears_the_repeat(self) -> None:
+        _seed([{**card("t_v3", "code", 40), "parents": ("t_b2",)}], {"t_v3": [run(
+            "reject", [BLOCKER], prior_findings=_open("t_v1#1", status="fixed"), head_sha=SHA2)]})
+
+    def assert_release(self, assess_id: str) -> None:
+        """Only the owner's decision on the finished ``assess_id`` ends its wait, with one decision-stamped Build."""
+        _complete(assess_id, _full_fix(assess_id))  # an archived Card is restored to Ready and finishes
+        self.assertEqual(self.assert_waits("owner_decision"), assess_id)
+        self.assertEqual((_rows("spawn_build"), len(_rows("spawn_assessment"))), ([], 1))
+        decision_id = self.decide(assess_id, "complete_fix")
+        archive(assess_id)  # a recorded decision keeps its effect
+        self.assert_builds(decision_id)
+
+    def test_early_assessment_wait_outlives_archival_of_its_assessment(self):
+        for finished in (True, False):
+            with self.subTest(finished=finished), self.board():
+                assess_id = self.assert_waits()
+                if finished:
+                    _complete(assess_id, _full_fix(assess_id))
+                archive(assess_id)
+                if not finished:
+                    self.assertEqual(self.assert_waits(), assess_id)
+                self.recheck_clears_the_repeat()
+                self.assertEqual(self.assert_waits(), assess_id)  # archived is neither an outcome nor a decision
+                self.assertIn("if it is archived, restore it to Ready", _spawn(self.tools)["error"])
+                self.assertEqual(_run_cli("retry-decision", REPO, "--workstream", WS, "--unit", "u1", "--assessment", assess_id,
+                                          "--choice", "complete_fix", "--why", "w", "--confirm", "--json")[0], 1)
+                self.assert_release(assess_id)
+
+    def test_early_assessment_wait_is_kept_on_a_reused_limit_assessment(self):
+        for archived in (False, True):
+            with self.subTest(archived=archived), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                repeat_board()
+                assess_id = _spawn(self.tools)["retry_limit"]["assessment_task_id"]
+                body = _cards()[assess_id]["body"]
+                self.assertEqual(ra.parse_repeated_blockers(body), [])
+                if archived:
+                    archive(assess_id)
+                _register(home, max_retries=3)
+                self.assertEqual(self.assert_waits(), assess_id)
+                kept = _cards()[assess_id]["body"]
+                self.assertEqual(kept.replace("- Repeated blockers: `t_v1#1`\n", "", 1), body)
+                self.recheck_clears_the_repeat()
+                self.assertEqual(self.assert_waits(), assess_id)
+                self.assertEqual(_cards()[assess_id]["body"], kept)
+                self.assert_release(assess_id)
+
     def test_early_assessment_release_needs_the_owners_decision_on_that_assessment(self):
         from factonio import trail
 
@@ -1907,30 +1959,7 @@ class TestEarlyAssessment(unittest.TestCase):
             self.assertNotEqual(again, assess_id)
 
     def test_early_assessment_control_without_a_confirmed_repeat_repairs_as_usual(self):
-        fixed, f1 = _open("t_v1#1", status="fixed"), "t_v1#1"
-        controls: dict[str, tuple[Edit, ...]] = {
-            "same head": (_meta("t_b2", head_sha=SHA1), _meta("t_v2", head_sha=SHA1)),
-            "identical wording, earlier cause fixed": (_meta("t_v2", findings=[BLOCKER], prior_findings=fixed),),
-            "carried open without a report": (_meta("t_v2", findings=[BLOCKER], prior_findings=[]),),
-            "id reported twice": (_meta("t_v2", prior_findings=_open(f1, f1)),),
-            "no correction": (_meta("t_b2", corrections=None),),
-            "correction of another id": (_meta("t_b2", corrections=_corrects("t_v1#2")),),
-            "correction without proof": (_meta("t_b2", corrections=_corrects(f1, proof=" ")),),
-            "malformed correction ids": (_meta("t_b2", corrections=[{"finding_ids": f1, "scope": "s", "proof": "p"}]),),
-            "repair not completed": (lambda board: board[0]["t_b2"].update(status="blocked"),),
-            "unknown first head": (_meta("t_v1", head_sha=None),), "unknown second head": (_meta("t_v2", head_sha="abc"),),
-            "another Change": (_meta("t_b2", pr_number=8),),
-            "no recorded Change": (_meta("t_b1", pr_number=None), _meta("t_b2", pr_number=None)),
-            "check of another Change": (_header("t_v2", f"- Pull Request: `{REPO}#9`"),),
-            "unseeded local branch": (_local("t_b1", "f/one"), _local("t_b2", "f/two")),
-            "first Verdict no reject": (_meta("t_v1", verdict="pass"),),
-            "second Verdict no reject": (_meta("t_v2", verdict="inconclusive"),),
-            "another lane": (_add("t_v2", "behavior", 3, "t_b2", verdict="reject", findings=[BLOCKER], head_sha=SHA2,
-                                  prior_findings=_open(f1)),),
-            "a newer pass governs": (_add("t_v3", "code", 4, "t_b2", "- Prior findings: none\n", verdict="pass",
-                                          head_sha=SHA2),),
-        }
-        for name, edits in controls.items():
+        for name, edits in CONTROLS.items():
             with self.subTest(name), self.board(*edits):
                 self.assert_builds()
 

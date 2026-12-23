@@ -36,6 +36,15 @@ def repeat_board(*edits: Edit, lane: str = "code") -> None:
     _seed(list(tasks.values()), {cid: [run(**meta)] for cid, meta in runs.items()})
 
 
+def archive(card_id: str) -> None:
+    """Archive one Card as the owner's `hermes kanban archive` does."""
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        assert kanban_db.archive_task(conn, card_id)
+
+
 def _meta(cid: str, **values: Any) -> Edit:
     return lambda board: board[1][cid].update(values)
 
@@ -53,3 +62,30 @@ def _add(cid: str, kind: str, n: int, parent: Optional[str] = None, header: str 
 
 def _local(cid: str, branch: str) -> Edit:
     return _meta(cid, pr_number=None, repo=None, branch=branch)
+
+
+F1 = "t_v1#1"
+FIXED = _open(F1, status="fixed")
+# Recorded histories that are no confirmed repeat, by what each lacks.
+CONTROLS: dict[str, tuple[Edit, ...]] = {
+    "same head": (_meta("t_b2", head_sha=SHA1), _meta("t_v2", head_sha=SHA1)),
+    "identical wording, earlier cause fixed": (_meta("t_v2", findings=[BLOCKER], prior_findings=FIXED),),
+    "carried open without a report": (_meta("t_v2", findings=[BLOCKER], prior_findings=[]),),
+    "id reported twice": (_meta("t_v2", prior_findings=_open(F1, F1)),),
+    "no correction": (_meta("t_b2", corrections=None),),
+    "correction of another id": (_meta("t_b2", corrections=_corrects("t_v1#2")),),
+    "correction without proof": (_meta("t_b2", corrections=_corrects(F1, proof=" ")),),
+    "malformed correction ids": (_meta("t_b2", corrections=[{"finding_ids": F1, "scope": "s", "proof": "p"}]),),
+    "repair not completed": (lambda board: board[0]["t_b2"].update(status="blocked"),),
+    "unknown first head": (_meta("t_v1", head_sha=None),), "unknown second head": (_meta("t_v2", head_sha="abc"),),
+    "another Change": (_meta("t_b2", pr_number=8),),
+    "no recorded Change": (_meta("t_b1", pr_number=None), _meta("t_b2", pr_number=None)),
+    "check of another Change": (_header("t_v2", f"- Pull Request: `{REPO}#9`"),),
+    "unseeded local branch": (_local("t_b1", "f/one"), _local("t_b2", "f/two")),
+    "first Verdict no reject": (_meta("t_v1", verdict="pass"),),
+    "second Verdict no reject": (_meta("t_v2", verdict="inconclusive"),),
+    "another lane": (_add("t_v2", "behavior", 3, "t_b2", verdict="reject", findings=[BLOCKER], head_sha=SHA2,
+                          prior_findings=_open(F1)),),
+    "a newer pass governs": (_add("t_v3", "code", 4, "t_b2", "- Prior findings: none\n", verdict="pass",
+                                  head_sha=SHA2),),
+}

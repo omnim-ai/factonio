@@ -16,7 +16,8 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Repeated blocker** (`early_wait`): an otherwise allowed Build waits for the same assessment and decision when a
   built-in lane reports one of its own blocking ``code`` findings still open on a new head of the same Change after a
   completed repair of it (`repeated_blockers`; recorded ids only, never similar text). The wait outlives later
-  evidence (the Card's ``- Repeated blockers:`` stamp) and ends only with a decision on that assessment.
+  evidence and archival (the Card's ``- Repeated blockers:`` stamp, added to a reused Card by
+  `stamp_repeated_blockers`) and ends only with a decision on that assessment.
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
   (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
@@ -477,23 +478,42 @@ def parse_repeated_blockers(body: Any) -> list[str]:
     return (_one(_REPEATED_RE, body) or "").replace("`", "").split()
 
 
+def stamp_repeated_blockers(body: Any, repeats: Sequence[str]) -> str:
+    """The assessment Card ``body`` with its ``- Repeated blockers:`` stamp: unchanged when it has one, else ``repeats``
+    under its first heading; ``ValueError`` unless the added stamp parses back."""
+    text = str(body or "")
+    if parse_repeated_blockers(text):
+        return text
+    heading, _, rest = text.partition("\n")
+    stamped = f"{heading}\n{REPEATED_LABEL} {' '.join(f'`{i}`' for i in repeats)}\n{rest}"
+    if parse_repeated_blockers(stamped) != list(repeats):
+        raise ValueError("the assessment Card's header cannot record the repeated blockers a Build waits on")
+    return stamped
+
+
 def assesses_build(card: Optional[Mapping[str, Any]], build_id: str) -> bool:
     """Is ``build_id`` the newest Build the assessment Card's trusted header was created for?"""
     return card is not None and _PREVIOUS_BUILD_RE.findall(card_header_block(card.get("body")))[-1:] == [build_id]
 
 
-def early_wait(tasks: Sequence[Any], build_id: str, assessment_id: Optional[str], decision: Optional[Mapping[str, Any]],
+def build_assessment(tasks: Any, unit: Optional[str], build_id: str) -> Optional[dict[str, Any]]:
+    """The Unit's newest assessment Card, archived too, when it was created for ``build_id``, else ``None``."""
+    card = newest_assessment(tasks, unit)
+    return card if assesses_build(card, build_id) else None
+
+
+def early_wait(tasks: Sequence[Any], unit: Optional[str], build_id: str, decision: Optional[Mapping[str, Any]],
                repeats: Sequence[str]) -> list[str]:
     """The repeated blockers another Build must wait on below the Retry limit (``[]``: none).
 
     A governing ``decision`` on the assessment of the newest Build ``build_id`` ends the wait and has its own effect;
-    one on an older Build's assessment does not. Until then the ids the open assessment ``assessment_id`` is stamped
-    with keep it, whatever is reported later; without such a stamp, the ``repeats`` confirmed now.
+    one on an older Build's assessment does not. Until then the ids that Build's assessment (`build_assessment`) is
+    stamped with keep it, whatever is reported later; without such a stamp, the ``repeats`` confirmed now.
     """
     if decision is not None and assesses_build(_assessment_card(tasks, decision["assessment_card_id"]), build_id):
         return []
-    card = _assessment_card(tasks, assessment_id) if assessment_id is not None else None
-    return parse_repeated_blockers(card.get("body") if card else None) or list(repeats)
+    card = build_assessment(tasks, unit, build_id)
+    return parse_repeated_blockers(card["body"] if card else None) or list(repeats)
 
 
 # --- Assessment outcome ------------------------------------------------------------------------------------------

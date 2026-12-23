@@ -32,14 +32,14 @@ from ..verification.retry_assessment import (
     AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PROMISE_APPROVAL_DECISION, PROMISE_APPROVAL_SURFACE,
     RETRY_LIMIT_DECISION, advisory_only_retry, amendment_binding_failures, amendment_done, amendment_idempotency_key,
     amendment_refusal, amendment_stamp_lines, amendment_stamps, assessment_awaiting, assessment_idempotency_key,
-    assessment_metadata, bound_decision, can_assess, change_diff_command, decision_binding_failures, decision_effect,
-    early_wait, ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_failures,
+    assessment_metadata, bound_decision, build_assessment, can_assess, change_diff_command,
+    decision_binding_failures, decision_effect, ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_failures,
     owner_reason_required, promise_approval_failures, promise_digest, render_amendment_card, render_assessment_card,
     render_fix_inventory, render_owner_direction, repeat_reason, retry_allowance, retry_choice_failures,
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    closure_cards, confirmed_repeats, guard_closed_workstream, ledger_snapshot, linked_cards, mechanical_receipts,
+    awaited_repeats, closure_cards, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
     restricted_scenario_names, unit_label, workstream_mode,
 )
 
@@ -111,7 +111,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                               newest_rejected=directed and newest_build_rejected(
                                   builds, newest_round_verdicts(linked_cards(board, tasks), runs, unit=unit),
                                   unfinished_verify_cards(tasks, unit)))
-    repeats = _early_wait(workstream, board, repo, unit, tasks, runs, builds, decision, verdict["allowed"])
+    repeats = awaited_repeats(workstream, board, repo, unit, tasks, runs, builds, decision, verdict["allowed"])
     if verdict["allowed"] and not repeats:
         return {"entry": entry, "decision_id": verdict["decision_id"],
                 "decision_section": _decision_section(decision, runs, mode) if decision else ""}
@@ -121,18 +121,6 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
         payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, repeats))
     raise RetryLimitReached(_refusal_message(unit, repeat_reason(repeats) or verdict["reason"], payload, early=bool(repeats),
                                              directed=directed and not verdict["limit"]), payload)
-
-
-def _early_wait(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
-                decision: Optional[Mapping[str, Any]], allowed: bool) -> list[str]:
-    """The repeated blockers this request waits on (`early_wait`), confirmed anew only for an ``allowed`` Build."""
-    if not builds:
-        return []
-    newest = str(builds[-1]["id"])
-    card_id = find_idempotent_task(resolve_kanban_db_path(board), assessment_idempotency_key(workstream, unit, newest))
-    return early_wait(tasks, newest, card_id, decision, confirmed_repeats(
-        workstream, board, str(repo["repo"]), unit, tasks, runs) if allowed else [])
 
 
 def _refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
@@ -158,7 +146,8 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
               "finish verifying the Unit's newest Build first; then the Retry limit spawns one assessment Card")
     nxt = {
         "verify": verify,
-        "assessment": f"the assessment Card {payload['assessment_task_id']} decides the outcome first",
+        "assessment": f"the assessment Card {payload['assessment_task_id']} decides the outcome first" + (
+            "; if it is archived, restore it to Ready on the Hermes Kanban board so it can finish" if early else ""),
         "owner_decision": f"the owner records a Retry-limit decision on assessment {payload['assessment_task_id']} "
                           f"with {OWNER_COMMANDS if early else OWNER_SURFACES}; nothing proceeds without it",
         "amendment": "a Build waits for the done amendment Card of the owner's decision (`factonio_spawn_amendment`)",
@@ -172,13 +161,16 @@ def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, 
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
                       payload: Mapping[str, Any], mode: Optional[str], repeats: list[str]) -> dict[str, Any]:
     """``{awaiting, assessment_task_id}``: ``verify`` with nothing to assess yet, else the one Card (one that ``repeats``
-    already waits on stays the answer while a later Verify Card runs)."""
+    already waits on stays the answer while a later Verify Card runs or once archived)."""
     linked, receipts = linked_cards(board, tasks), mechanical_receipts(workstream)
     newest = builds[-1] if builds else None
     if newest is None:
         return {"awaiting": "verify"}
     key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
-    card_id = find_idempotent_task(resolve_kanban_db_path(board), key)
+    waiting = build_assessment(tasks, unit, str(newest["id"])) if repeats else None
+    if waiting is not None:
+        keep_wait(board, waiting, repeats)
+    card_id = str(waiting["id"]) if waiting else find_idempotent_task(resolve_kanban_db_path(board), key)
     if not (repeats and card_id) and not can_assess(
             newest, has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit),
             unfinished=unfinished_verify_cards(tasks, unit)):

@@ -1,4 +1,4 @@
-"""Read-only Workstream closure projection and Unit Retry budget guards (kanban.db + trail.db)."""
+"""Read-only Workstream closure projection and Unit Retry budget guards (kanban.db + trail.db); only `keep_wait` writes."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import (
+    current_board, open_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path,
+)
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
@@ -26,7 +28,9 @@ from ..verification.findings_ledger import (
     build_findings_ledger, has_build_card, open_non_code_only, render_findings_ledger, review_reports,
     unfinished_verify_cards, unit_builds,
 )
-from ..verification.retry_assessment import PROMISE_APPROVAL_DECISION, AmendmentStamps, promise_approved, repeated_blockers
+from ..verification.retry_assessment import (
+    PROMISE_APPROVAL_DECISION, AmendmentStamps, early_wait, promise_approved, repeated_blockers, stamp_repeated_blockers,
+)
 from .common import facade
 
 
@@ -240,6 +244,27 @@ def confirmed_repeats(workstream: str, board: Optional[str], repository: str, un
     ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)
     return repeated_blockers(ledger, review_reports(linked, runs, unit=unit), unit_builds(tasks, unit), linked, runs,
                              repo=repository)
+
+
+def awaited_repeats(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+                    tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
+                    decision: Optional[Mapping[str, Any]], allowed: bool) -> list[str]:
+    """The repeated blockers this request waits on (`early_wait`), confirmed anew only for an ``allowed`` Build."""
+    if not builds:
+        return []
+    return early_wait(tasks, unit, str(builds[-1]["id"]), decision, confirmed_repeats(
+        workstream, board, str(repo["repo"]), unit, tasks, runs) if allowed else [])
+
+
+def keep_wait(board: Optional[str], card: Mapping[str, Any], repeats: list[str]) -> None:
+    """Record the ``repeats`` a Build waits on in a reused assessment Card created without them."""
+    from hermes_cli import kanban_db
+
+    body = stamp_repeated_blockers(card["body"], repeats)
+    if body != card["body"]:
+        with open_board(board) as conn:
+            if not kanban_db.edit_task(conn, str(card["id"]), body=body, board=board):
+                raise ValueError(f"assessment Card {card['id']} cannot record the repeated blockers a Build waits on")
 
 
 def promise_approval_recorded(card_id: str, workstream: str, unit: Optional[str],
