@@ -339,9 +339,10 @@ SPAWN_VERIFY_TOOL = ToolSpec(
         "no Holdouts) and Behavior Check (built artifact + Holdouts, no diff), both using the Verify model. "
         "Target either change_id OR (publish_policy: ask) an unpublished local branch via branch + full head_sha "
         "(+ optional base_branch); passing both, neither, or a branch without a full SHA fails closed. "
-        "rigor='high' (or the Repository's default_rigor) instead fans out one Code Check + Behavior Check pair per "
-        "member of a multi-vendor Verification Panel under a shared panel_id, failing closed unless it spans >= 2 vendor "
-        "families; aggregate the lanes with factonio_evaluate_panel. Optional fast_path evidence (from "
+        "rigor='high' (or the Repository's default_rigor) instead spawns one Code Check per member of a "
+        "multi-vendor Verification Panel plus one Behavior Check on the Verify model under a shared panel_id, "
+        "failing closed unless the panel spans >= 2 vendor families; aggregate the lanes with "
+        "factonio_evaluate_panel. Optional fast_path evidence (from "
         "factonio_bootstrap_verify action=run-mechanical-checks) can earn a fast_path Code Check and, at rigor=standard with a "
         "clean passing Mechanical Checks receipt and zero Holdouts, replace the Behavior Check Card with the Mechanical Checks "
         "(blackbox_mode: mechanical_only). The zero-LLM Mechanical Verification always runs (or reuses a "
@@ -427,7 +428,8 @@ EVALUATE_PANEL_TOOL = ToolSpec(
     description=(
         "Aggregate a rigor='high' Verification Panel's lanes (read-only from Kanban) into a fail-closed "
         "consensus: any reject -> reject, any inconclusive -> inconclusive, unfinished lanes -> pending, pass "
-        "only when every lane passed across >= 2 vendor families. Returns merge_allowed, per-Verdict lanes, "
+        "only when every lane passed, Behavior Check included, with Code Checks across >= 2 vendor families. "
+        "Returns merge_allowed, per-Verdict lanes, "
         "disagreement_summary and aggregated findings, and records terminal consensus in the Decision Trail (trail.db)."
     ),
     parameters={

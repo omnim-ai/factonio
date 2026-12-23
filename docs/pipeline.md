@@ -27,7 +27,7 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
 3. **Build, parallel (`factonio:build`)** runs each Unit as a `[build]` Card in its own Worktree. It reads `spec.md` and approved `design/`, never `holdout/`, and opens a Change (PR or MR).
 4. **Verify, isolated (`factonio:verify-code` + `factonio:verify-behavior`)** has two stages.
    - **Mechanical Verification (zero-LLM)** runs the [Harness](https://factonio.omnim.ai/docs/reference/glossary/#term-harness) (Doctor, required hooks, read-only probes, Gate Loosening checks) and **Formal Check** on the exact `head_sha` in a throwaway worktree, never the prose Holdouts.
-   - `gate_verify_on_ci` sets a CI pre-gate: `auto` waits for green CI only before `rigor: high` Verification Panels (multi-vendor check pairs), `always` before every AI check, `never` never. The **Merge Gate** still enforces CI.
+   - `gate_verify_on_ci` sets a CI pre-gate: `auto` waits for green CI only before `rigor: high` Verification Panels (multi-vendor Code Checks plus one Behavior Check), `always` before every AI check, `never` never. The **Merge Gate** still enforces CI.
    - Its `head_sha`-pinned `mechanical_verify` receipt goes to the Decision Trail (the decision log). A failed or pending one spawns no AI check.
    - A passing receipt earns the fast path: Behavior Check is skipped only when zero Holdouts exist.
    - **AI Verification** runs two isolated checks in parallel that skip what Mechanical Verification proved.
@@ -107,7 +107,7 @@ With `publish_policy: ask`, nothing reaches the forge until you approve. The [Ma
 
 ## Verification Panels (`rigor: high`)
 
-A high-Rigor Verify runs one isolated check pair per model of a multi-vendor `verify_panel`. The [Manual](https://factonio.omnim.ai/docs/learn/retries-panels-stacking-and-trail/#verification-panels) explains the consensus.
+A high-Rigor Verify runs one isolated Code Check per model of a multi-vendor `verify_panel` and one Behavior Check on the Verify model. It passes only when every lane does and the Code Checks span >= 2 known vendor families. Panels recorded earlier with a Behavior Check per model stay readable. The [Manual](https://factonio.omnim.ai/docs/learn/retries-panels-stacking-and-trail/#verification-panels) explains the consensus.
 
 - `rigor: "high"` applies per call or via `default_rigor: high`, failing closed below 2 vendor families.
 - `gate_verify_on_ci: auto` waits for green CI.

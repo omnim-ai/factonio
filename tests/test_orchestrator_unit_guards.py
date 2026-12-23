@@ -415,10 +415,8 @@ class TestSpawnVerifyUnit(unittest.TestCase):
             for target in ({"pr_number": 5}, {"branch": "feat/x", "head_sha": SHA}):
                 res = spawn_verification_pair(REPO, WS, rigor="high", panel_models=TWO_VENDORS, unit="api-guards",
                                               **target)
-                lanes = res["panel"]["lanes"]
-                self.assertEqual(len(lanes), 2)
-                self._assert_stamped([lane[k] for lane in lanes for k in ("verify_code_task_id",
-                                                                         "verify_behavior_task_id")])
+                self.assertEqual(len(res["spawned_cards"]), 3)
+                self._assert_stamped(res["spawned_cards"])
                 self.assertEqual(res["unit"], "api-guards")
 
     def test_invalid_unit_fails_before_gate_or_cards(self):

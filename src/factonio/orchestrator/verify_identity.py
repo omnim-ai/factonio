@@ -105,13 +105,12 @@ def _model(resolved: Mapping[str, Any]) -> ReviewModel:
 
 def review_policy(ctx: Mapping[str, Any], lanes: Sequence[Mapping[str, Any]],
                   plan: Optional[Mapping[str, Any]]) -> ReviewPolicy:
-    """The policy of a round with these ``lanes`` (``code_model`` / ``behavior_model`` as resolved for their Cards) and
-    specialist ``plan``."""
+    """The policy of a round with these ``lanes`` (``code_model`` / ``behavior_model`` as resolved for their Cards,
+    ``None`` for a role the lane has no Card for) and specialist ``plan``."""
     entries = [] if plan is None else plan["entries"]
     return ReviewPolicy(
         **ctx["review_checks"],
-        lanes=tuple(ReviewLane(_model(lane["code_model"]),
-                               None if lane["behavior_model"] is None else _model(lane["behavior_model"]))
+        lanes=tuple(ReviewLane(*(None if lane[k] is None else _model(lane[k]) for k in ("code_model", "behavior_model")))
                     for lane in lanes),
         specialists=tuple(ReviewSpecialist(e["reviewer"]["id"], e["reviewer"]["role"], brief_sha256(e["reviewer"]["brief"]),
                                            _model(e["model"]["resolved"])) for e in entries))

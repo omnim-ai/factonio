@@ -28,7 +28,7 @@ Seven Hermes Auxiliary Model slots, one per Phase or helper ([Manual](https://fa
 | `factonio_summary` | Human-readable names and plain-English attention summaries (opt-in: `Off (not configured)` until set; never falls back to the profile default) | Low-cost fast model |
 | `factonio_evidence` | `Draft from session` evidence drafts for flagged Ledger rows (`POST /v2/trail/evidence-draft`; opt-in: off until set, never falls back to the profile default, no per-repository override). Unset: zero model calls, drafts use only the Trail and the card. Owner-only: a worker context never calls it | Low-cost fast model |
 
-- **Single-provider multi-vendor routers work out of the box:** with **Nous Portal (`nous`)**, **OpenRouter (`openrouter`)**, **Vertex (`vertex`)** or **Bedrock (`bedrock`)**, cross-vendor Verify and `rigor="high"` Verification Panels (multi-vendor check pairs) need no second provider.
+- **Single-provider multi-vendor routers work out of the box:** with **Nous Portal (`nous`)**, **OpenRouter (`openrouter`)**, **Vertex (`vertex`)** or **Bedrock (`bedrock`)**, cross-vendor Verify and `rigor="high"` Verification Panels (multi-vendor Code Checks, one Behavior Check) need no second provider.
 - Pick models from different vendor families on that provider, e.g. `nous` with `anthropic/claude-...` for `factonio_build` and `nous` with `openai/gpt-...` or `google/gemini-...` for `factonio_verify`.
 - Set the slots in `hermes model` → **Auxiliary Models** or Hermes Desktop **Settings → Model → Auxiliary**. `--phase build`, `verify-code` or `verify-behavior` shows one pass, and historical `implement` / `verify-diff` / `verify-blackbox` spellings are still read.
 

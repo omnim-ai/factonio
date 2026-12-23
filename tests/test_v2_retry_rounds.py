@@ -125,15 +125,16 @@ class TestGoverningChecks(unittest.TestCase):
         b = _card("t_b1", "build", "done", T0, pr=_pr())
         old = _card("t_old", "verify-code", "done", T0 + 5, pr=_pr(head=OTHER_SHA), parents=["t_b1"],
                     verdict="reject", panel_id="vp_old", vendor="openai", panel_vendor="openai")
-        lanes = [_card(f"t_l{i}", "verify-code", "done", T0 + 10 + i, pr=_pr(), parents=["t_b1"], verdict="pass",
-                       panel_id=PANEL, vendor=v, panel_vendor=v) for i, v in enumerate(("openai", "anthropic"))]
+        lanes = [_card(f"t_l{i}", phase, "done", T0 + 10 + i, pr=_pr(), parents=["t_b1"], verdict="pass",
+                       panel_id=PANEL, vendor=v, panel_vendor=v) for i, (phase, v) in enumerate((
+                           ("verify-code", "openai"), ("verify-code", "anthropic"), ("verify-behavior", "openai")))]
         consensus = {"id": "d_con", "decision": "verify_panel_consensus", "result": "pass", "is_superseded": False,
-                     "ts": "2026-01-01T00:00:00+00:00", "evidence": {"panel_id": PANEL, "lanes": ["t_l0", "t_l1"]}}
+                     "ts": "2026-01-01T00:00:00+00:00", "evidence": {"panel_id": PANEL, "lanes": ["t_l0", "t_l1", "t_l2"]}}
         unit = _unit([b, old, *lanes], receipts=[_receipt(T0 + 50, decision="d1")],
                      meta={"governing_trail": [consensus]})
         self.assertEqual((unit["spine"][2], unit["rounds"][0]["verdicts"], _mech(unit)["state"]),
-                         ("pass", {"verify-code": "pass"}, "pass"))
-        self.assertEqual(len(unit["rounds"][0]["cards"]), 4)  # every lane stays disclosed
+                         ("pass", {"verify-code": "pass", "verify-behavior": "pass"}, "pass"))
+        self.assertEqual(len(unit["rounds"][0]["cards"]), 5)  # every lane stays disclosed
 
 
 class TestRecordedSpecialistRounds(unittest.TestCase):
@@ -434,13 +435,13 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
         watched = {c for c in _codes(wu._ai_stage.__code__)
                    if any(i.opname == "IS_OP" for i in dis.get_instructions(c))}
         self.assertEqual(watched, set())
-        for phase in ("verify-code", "verify-behavior"):
+        for phase, other in (("verify-code", "verify-behavior"), ("verify-behavior", "verify-code")):
             with self.subTest(phase=phase):
                 n = 64
                 cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
                 for i in range(n):
                     vendor = "openai" if i % 2 else "anthropic"
-                    cards.append(_card(f"t_l{i}", phase, "done", T0 + i + 10, pr=_pr(), parents=["t_b1"],
+                    cards.append(_card(f"t_l{i}", phase if i > 1 else other, "done", T0 + i + 10, pr=_pr(), parents=["t_b1"],
                                        verdict="pass", panel_id=PANEL, panel_vendor=vendor, vendor=vendor))
                 attempts = ws.card_attempts(cards, {c["id"]: [(c["created_at"] + 1, c["created_at"] + 4)]
                                                     for c in cards})

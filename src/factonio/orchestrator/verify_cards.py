@@ -6,7 +6,7 @@ import shlex
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config.config import holdout_dir_path
+from ..config.config import holdout_dir_path, infer_model_vendor
 from ..verification.formal import evaluate_verification_fast_path
 from ..foundation.git_cli import run_git, run_git_ro
 from ..harness import HOOK_KINDS, REQUIRED_SECTIONS, resolve_holdout_scope, scenario_inventory
@@ -368,10 +368,17 @@ PANEL_LANE_NOTE = (
 )
 
 
-def panel_card_line(panel_id: str, entry: dict[str, Any]) -> str:
+def panel_card_line(panel_id: str, entry: Mapping[str, Any]) -> str:
     vendor = stamp_token(entry.get("vendor"), "unknown")
     model = stamp_token(entry.get("label") or entry.get("model"), "unknown")
     return f"- Verification panel: `{panel_id}` (rigor=`high`, vendor=`{vendor}`, model=`{model}`)\n"
+
+
+def behavior_entry(resolved: Mapping[str, Any]) -> dict[str, Any]:
+    """The Behavior Check's model as a panel stamps it: its actual vendor family and label (``None``: not named)."""
+    provider, model = resolved.get("provider") or None, resolved.get("model") or None
+    return {"provider": provider, "model": model, "vendor": infer_model_vendor(provider, model),
+            "label": f"{provider}/{model}" if provider and model else model}
 
 
 FAST_PATH_KEYS = frozenset({
