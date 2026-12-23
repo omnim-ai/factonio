@@ -404,7 +404,7 @@ def _log_role_drift_once(card: define_guardrails.DefineCard, drift: define_guard
 
 def role_drift_directive(card_id: str) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for any tool but ``kanban_block`` of the worker's own Define Card: block while one of
-    its checkouts reports a modified tracked file or it can see a copy of a registered Repository (``None`` for any
+    its stop conditions holds, tracked edits or the output deadline (`role_drift_decision`; ``None`` for any
     other Card). The first detection per process appends one ``role_drift`` Decision Trail row; a failed write is
     retried on the next call and never unblocks."""
     from ..orchestrator import define_guardrails

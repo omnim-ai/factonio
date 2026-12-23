@@ -29,7 +29,7 @@ def _card(mode: str = "feature") -> dg.DefineCard:
     p = Path("/w")
     spec_mode = mode != "investigate"
     return dg.DefineCard(
-        card_id="t_x", workstream="ws", mode=mode, arena=False, factory=True, workspace=None, scratch=p,
+        card_id="t_x", workstream="ws", mode=mode, arena=False, factory=True, workspace=None,
         spec_path=p / "spec.md" if spec_mode else None, acceptance_path=p / "acceptance.md" if spec_mode else None,
         scenario_dir=p / "holdout" if spec_mode else None, report_path=None if spec_mode else p / "report.md")
 

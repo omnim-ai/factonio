@@ -125,7 +125,7 @@ class TestArenaFailsClosed(unittest.TestCase):
 
 class TestDefineArena(unittest.TestCase):
     def test_candidates_isolated_judge_depends_on_all_and_trail_logged(self):
-        from factonio.orchestrator import holdout_dir_path, spec_file_path
+        from factonio.orchestrator import define_guardrails, holdout_dir_path, spec_file_path
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
@@ -163,6 +163,9 @@ class TestDefineArena(unittest.TestCase):
 
             judge = _get_task(res["judge_task_id"])
             self.assertEqual(judge.title, "[define] [arena:judge] Retry policy")
+            cards = [define_guardrails.load_define_card(i) for i in (*res["candidate_task_ids"], judge.id)]
+            self.assertEqual([(c.isolated, str(c.primary_path)) for c in cards], [
+                (True, path) for path in (*(c["spec_path"] for c in res["candidates"]), str(spec_file_path(workstream)))])
             self.assertEqual(_parents(res["judge_task_id"]), sorted(res["candidate_task_ids"]))
             self.assertEqual(judge.model_override, "gemini-2.5-pro")
             self.assertEqual(judge.provider_override, "google")
@@ -226,11 +229,11 @@ class TestDesignArena(unittest.TestCase):
                 self.assertNotIn("spec_path", cand)
                 task = _get_task(cand["task_id"])
                 self.assertEqual(task.title, f"[design] [arena:{cand['vendor']}] Retry policy")
-                self.assertIn("factonio:design", task.skills)
+                self.assertEqual((task.skills, task.workspace_kind), (["factonio:design"], "dir"))
                 self.assertIn(f"{cand['design_dir']}/DESIGN.md", task.body)
                 bodies.append(task.body)
             judge = _get_task(res["judge_task_id"])
-            self.assertIn("factonio:design", judge.skills)
+            self.assertEqual((judge.skills, judge.workspace_kind), (["factonio:design"], "dir"))
             self.assertIn(str(design_dir_path(workstream)), judge.body)
             bodies.append(judge.body)
             for body in bodies:
@@ -400,6 +403,7 @@ class TestArenaFixRound1(unittest.TestCase):
             self.assertTrue(ev["spawned_judge"])
             task = _get_task(ev["judge"]["task_id"])
             self.assertEqual((task.provider_override, task.model_override), ("google", "gemini-2.5-pro"))
+            self.assertEqual(task.workspace_kind, "worktree")
             manifest = _manifest(res)
             self.assertEqual(manifest["judge"]["label"], GOOGLE_JUDGE)
             self.assertEqual(manifest["judge"]["source"], "manifest")
