@@ -18,7 +18,7 @@ import type { StageHint } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CardV2, CheckV2, FramingStepV2, InboxItemV2, MechanicalRunV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { framingIdle } from '../rail/FramingRows'
-import { harnessRunState } from '../rail/StageRows'
+import { harnessRunState, keyedChecks } from '../rail/StageRows'
 import { phaseName } from '../rail/SpineLanes'
 import { useTaxonomy } from './data'
 import { Group, RetryPanel } from './RetryPanel'
@@ -134,7 +134,7 @@ function Receipts({ unit }: { unit: UnitDetailV2 }) {
 function MechanicalPanel({ ctx, unit, ci }: { ctx: PluginContext; unit: UnitDetailV2; ci: CiShownAt }) {
   const past = <Receipts key="p" unit={unit} />
   if (unit.checks.length === 0) return <>{past}<NotStarted key="n">{stageIdle(unit, 'mechanical_verification')}</NotStarted></>
-  return <>{past}<ul key="c" className="fc2-checks">{unit.checks.map(c => <CheckRow key={`${c.group}/${c.name}`} ctx={ctx} check={c} last={ci.view} />)}</ul></>
+  return <>{past}<ul key="c" className="fc2-checks">{keyedChecks(unit.checks).map(([key, c]) => <CheckRow key={key} ctx={ctx} check={c} last={ci.view} />)}</ul></>
 }
 
 function PanelLanes({ panel, cards }: { panel: PanelV2; cards: readonly CardV2[] }) {

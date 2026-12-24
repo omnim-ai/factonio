@@ -940,6 +940,21 @@ class TestJourneyAcceptanceMechanicalVerification(unittest.TestCase):
             self.assertEqual((moved["reused"], moved["status"], spy.calls), (False, "fail", 2),
                              "the acceptance binds the old base: the moved base loosens the gate again")
 
+    def test_a_failed_teardown_keeps_the_acceptance_unless_it_loosened_more(self):
+        from tests.test_hook_accounting import failing_teardown
+
+        for removes in (False, True):
+            with self.subTest(removes=removes), isolated_hermes_home() as home:
+                _, _, head = self._relaxed(home)
+                self._accept(head)
+                with failing_teardown(lambda work, on=removes: (work / ".factonio/verify.md").unlink() if on else None):
+                    res = self._run(head)
+                gate = res["receipt"]["gate_loosening"]
+                self.assertEqual((res["status"], gate["loosened"], ja.ACCEPTED_KEY in res["receipt"]),
+                                 ("fail", removes, not removes))
+                self.assertEqual(len(gate["findings"]), 2 if removes else 1)
+                self.assertIn("container still running", res["public_errors"][0])
+
     def test_a_revoked_acceptance_is_neither_reused_nor_landed(self):
         from factonio.repos import publish_verify as pv
         from factonio.trail import log_decision

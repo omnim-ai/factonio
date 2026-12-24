@@ -496,7 +496,9 @@ def checks_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]] = Non
     rows = []
     for group, items in (("harness", receipt.get("hooks") or ()), ("formal", _formal_rows(receipt)), ("ci", ci)):
         for item in map(_mapping, items if isinstance(items, (list, tuple)) else ()):
-            name = served_text(item.get("name"), 120, roots)
+            name = item.get("name")
+            if group != "harness" or name != HOLDOUT_REDACTED:  # a restricted hook keeps its own outcome and timing
+                name = served_text(name, 120, roots)
             if name:
                 rows.append({"group": group, "name": name, "repro_command": None,
                              "url": _https_url(item.get("url"), roots) if group == "ci" else None,

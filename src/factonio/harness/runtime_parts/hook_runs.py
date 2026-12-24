@@ -10,7 +10,9 @@ import threading
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ...foundation.git_cli import minimal_subprocess_env
-from ...foundation.ports import HEAD_SHA_ENV, JOURNEY_CONTRACTS_ENV, QUARANTINED_TESTS_ENV, ReportConfig
+from ...foundation.ports import (
+    EnvRunnerError, HEAD_SHA_ENV, JOURNEY_CONTRACTS_ENV, QUARANTINED_TESTS_ENV, ReportConfig,
+)
 
 
 HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -61,6 +63,15 @@ def hook_env(hook: dict[str, Any], base_ref: Optional[str],
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
+
+
+class InterruptedHooks(EnvRunnerError):
+    """The caller's runner session failed mid-run; ``report`` is the `run_harness_hooks` report (``ok`` False, the
+    failure in ``error``) of the hooks that had finished."""
+
+    def __init__(self, failure: EnvRunnerError, report: Mapping[str, Any]) -> None:
+        super().__init__(str(failure))
+        self.report = {**report, "ok": False, "error": str(failure)}
 
 
 def serialized_progress(progress_cb: ProgressCallback) -> ProgressCallback:
@@ -143,6 +154,14 @@ def summarize_hook_results(entries: list[dict[str, Any]], warnings_first: Sequen
         "warnings": warnings,
         "results": entries,
     }
+
+
+def hook_failed_error(name: str) -> str:
+    return f"Required hook {name!r} failed"
+
+
+def hooks_not_run_error(names: Sequence[str]) -> str:
+    return f"Hook(s) not run after the failed batch: {', '.join(map(repr, names))}"
 
 
 HOOK_CACHE_ENV = (("PYTHONPYCACHEPREFIX", "pycache"), ("MYPY_CACHE_DIR", "mypy"), ("RUFF_CACHE_DIR", "ruff"))

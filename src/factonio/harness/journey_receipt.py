@@ -11,6 +11,7 @@ import math
 from datetime import date
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from ..foundation.hook_accounting import hook_label
 from ..foundation.journey_contract import parse_review_date
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_public
@@ -97,6 +98,17 @@ def distinct_redacted_ids(fields: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(fields.get("target_misses"), list):
         out["target_misses"] = [label(m) for m in fields["target_misses"]]
     return out
+
+
+def _with_hook_labels(fields: dict[str, Any]) -> dict[str, Any]:
+    """``fields`` with each journey's ``hook`` as its public label (`HOLDOUT_REDACTED` for a path-like one). A malformed
+    ``hook`` stays malformed."""
+    def labelled(result: Any) -> Any:
+        hook = result.get("hook") if isinstance(result, Mapping) else None
+        return {**result, "hook": hook_label(hook) or HOLDOUT_REDACTED} if isinstance(hook, str) and hook else result
+
+    results = fields.get("journey_results")
+    return {**fields, "journey_results": [labelled(r) for r in results]} if isinstance(results, list) else fields
 
 
 def _number(value: Any, *, positive: bool) -> bool:
@@ -192,7 +204,7 @@ def with_journey_fields(receipt: dict[str, Any], fields: Mapping[str, Any]) -> d
     journey = {k: fields[k] for k in JOURNEY_RECEIPT_KEYS if k in fields}
     if not journey:
         return receipt
-    receipt.update(scrub_public(distinct_redacted_ids(journey)))
+    receipt.update(scrub_public(_with_hook_labels(distinct_redacted_ids(journey))))
     errors = journey_receipt_shape_errors(receipt)
     if errors:
         receipt.update(public_errors=[*receipt["public_errors"], *errors], status="fail", ok=False)
