@@ -200,7 +200,7 @@ A zero-build Hermes Desktop UI (`desktop/plugin.js`) uses only public `@hermes/p
 
 ### Metrics Dashboard (`/factonio`)
 
-The `/factonio` page has four tabs: **Work**, **Ledger**, **Insights** and **Settings**. The [Manual](https://factonio.omnim.ai/docs/guides/desktop-ui/#insights) describes them.
+The `/factonio` page has five tabs: **Work**, **Ledger**, **Insights**, **Resources** and **Settings**. Resources shows the host's shared pools live. An eligible owner replaces them under Settings → Factory policy & Doctor → Shared Resources, after a reviewed preview. The [Manual](https://factonio.omnim.ai/docs/guides/desktop-ui/#insights) describes them.
 
 - The Unit Inspector shows **Specialist reviews** apart from Code Check, Behavior Check and the Verification Panel. It prints each reviewer's served status, Verdict, model, reason, findings and next action, with earlier rounds under the head they reviewed.
 - Its only controls are the served `countersign_specialists` or `revoke_countersign` action. A needs-you `specialist_rejection` gate leads to the section with **Go to Specialist reviews**.
