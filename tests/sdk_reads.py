@@ -8,12 +8,13 @@ Not named ``test_*.py``, like ``tests/sdk_status.py``: it needs a Hermes with ``
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import sqlite3
 import sys
 import unittest
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any, Optional
 from unittest import mock
 
@@ -109,10 +110,12 @@ class _Reads(pins._Case):
         before = self.stored(), approvals()
         self.drainer.reset_mock()
         self.events.clear()
-        with attempts() as seen:
-            yield
-        self.assertEqual((seen, self.events, self.drainer.call_count), ([], [], 0))
-        self.assertEqual((self.stored(), approvals()), before)
+        try:
+            with attempts() as seen:
+                yield
+        finally:  # an expected refusal must not skip these
+            self.assertEqual((seen, self.events, self.drainer.call_count), ([], [], 0))
+            self.assertEqual((self.stored(), approvals()), before)
 
     def sdk(self, args: Any, tool: str = "", **services: Any) -> Any:
         with TestHost(plugin, services=FakeServices(session_id="sess_a", **services)) as host, self.silent():
@@ -272,6 +275,31 @@ class TestRefusal(_Reads):
                 self.assertEqual(domain.call_count, 0)
                 self.assertEqual(self.sdk(VALID[tool], tool), {"ok": True})  # the control: a valid call does reach it
                 self.assertEqual(domain.call_count, 1)
+
+    def test_read_refusal_does_not_hide_an_effect(self) -> None:
+        """Faults injected here, none seen in the adapter: each is caught although the expected error is raised too."""
+        held = self.enterContext((self.home / "held").open("a", encoding="utf-8"))
+        effects: dict[str, Callable[[], object]] = {
+            "file": (self.home / "scratch").touch, "listener": lambda: self.events.append("told"), "job": self.drainer,
+            "approval": lambda: agent_tools._PENDING_ESCALATIONS.update(probe=mock.sentinel.approval),
+            "stored": lambda: print("unaudited", file=held, flush=True)}  # opened before, so only the store shows it
+        call_tool, raised = TestHost.call_tool, []
+
+        def refuse(host: TestHost, name: str, args: Any, effect: Callable[[], object]) -> Any:
+            try:
+                return call_tool(host, name, args)
+            except ArgumentError as error:
+                raised.append(error)
+                effect()
+                raise
+
+        for tool, args in ((PANEL, {"panel_id": "vp_1"}), (ARENA, {"arena_id": "ar_1", "spawn_judge": True})):
+            for name, effect in {"none": lambda: None, **effects}.items():
+                with (self.subTest(tool=tool, effect=name), mock.patch.dict(agent_tools._PENDING_ESCALATIONS),
+                      mock.patch.object(TestHost, "call_tool", functools.partialmethod(refuse, effect=effect))):
+                    with self.assertRaises(self.failureException if name in effects else ArgumentError) as caught:
+                        self.sdk(args, tool)
+                    self.assertIs(caught.exception.__context__ if name in effects else caught.exception, raised[-1])
 
     def test_read_refusal_of_an_effect_native_has(self) -> None:
         split = self.bound({"panel_id": "<split>"})

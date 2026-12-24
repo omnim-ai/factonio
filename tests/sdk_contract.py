@@ -100,7 +100,11 @@ def _drift(actual: Any, expected: Any, path: str = "") -> Iterator[str]:
     """Where two JSON values differ: ``1``, ``1.0`` and ``true`` do, and so do a missing and a null field."""
     if isinstance(actual, dict) and isinstance(expected, dict):
         for key in sorted({*actual, *expected}):
-            yield from _drift(actual.get(key, "<missing>"), expected.get(key, "<missing>"), f"{path}.{key}".lstrip("."))
+            where = f"{path}.{key}".lstrip(".")
+            if key in actual and key in expected:
+                yield from _drift(actual[key], expected[key], where)
+            else:
+                yield where
     elif json.dumps(actual) != json.dumps(expected):
         yield path
 
@@ -142,6 +146,10 @@ RELAXED = {  # the names stay right, the schema does not
         _redeclared(PANEL, "PanelParams", "record: bool = Field(default=True, description=panel['record'].description)"),
         [f"tools.{PANEL}.parameters.properties.record.const", f"tools.{PANEL}.parameters.properties.record.default",
          f"tools.{PANEL}.parameters.required"]),
+    "a default that reads as missing": (
+        _redeclared(PANEL, "PanelParams",
+                    "panel_id: sdk.Selector = Field(default='<missing>', description=panel['panel_id'].description)"),
+        [f"tools.{PANEL}.parameters.properties.panel_id.default"]),
     "a judge allowed": (
         _redeclared(ARENA, "ArenaParams", "spawn_judge: bool = Field(default=False, description=arena['spawn_judge'].description)"),
         [f"tools.{ARENA}.parameters.properties.spawn_judge.const"]),
@@ -277,6 +285,14 @@ class TestSchemaDrift(_Disposable):
                     holder = holder[key]
                 holder[last] = value
                 self.assertEqual(list(_drift(changed, CONTRACT)), [path])
+
+    def test_schema_drift_of_an_absent_key_is_found_whatever_its_value(self) -> None:
+        for value in ("<missing>", "", None, False, 0, [], {}):
+            with self.subTest(value=value):
+                having: dict[str, Any] = {"field": {"default": value}}
+                self.assertEqual(list(_drift(having, {"field": {}})), ["field.default"])
+                self.assertEqual(list(_drift({"field": {}}, having)), ["field.default"])
+                self.assertEqual(list(_drift(having, copy.deepcopy(having))), [])
 
     def test_schema_drift_from_native_is_only_the_intended_narrowing(self) -> None:
         with isolated_hermes_home():  # native registers these tools for no worker
