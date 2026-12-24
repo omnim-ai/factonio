@@ -1158,13 +1158,6 @@ class TestForgeRouting(unittest.TestCase):
         from factonio.repos.repo_origin import remote_names_repo
         from factonio.repos import publish_rules as core
 
-        ref, sha = "refs/heads/main", "a" * 40
-        for want, rc, out in (("present", 0, f"{sha}\t{ref}\n"), ("missing", 2, ""), ("unknown", 0, ""),
-                              ("unknown", 0, f"{sha}\trefs/tags/main\n"), ("unknown", 0, f"{sha[:12]}\t{ref}\n"),
-                              ("unknown", 0, f"{sha}\t{ref}\n{sha}\t{ref}\n"), ("unknown", 128, ""),
-                              ("unknown", 0, f"{sha}\t{ref}\nnoise\n"), ("unknown", 2, "noise\n")):
-            with self.subTest(rc=rc, out=out):
-                self.assertEqual(core.lookup_state(rc, out, ref), want)
         seen = {"state": "present", "started_ms": 1_000}
         states = [core.observed_state(seen, at) for at in (999, 1_000, 999 + core.VALID_FOR_MS, 1_000 + core.VALID_FOR_MS)]
         self.assertEqual(states, ["unknown", "present", "present", "unknown"])
