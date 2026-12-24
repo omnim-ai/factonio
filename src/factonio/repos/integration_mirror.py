@@ -5,6 +5,7 @@ or switches a branch or worktree: a mirror it cannot fast-forward is left as it 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -137,17 +138,17 @@ def resolve_integration_head(entry: Mapping[str, Any], branch: Any) -> Integrati
     return IntegrationHead(name, seed, "upstream")
 
 
-def _git_lines(cwd: Path, *args: str) -> list[str]:
-    """NUL- or line-separated output of one Git query; ``OSError`` when it fails."""
+def _git_output(cwd: Path, *args: str) -> str:
+    """The exact output of one Git query (a path in it may hold newlines); ``OSError`` when it fails or says nothing."""
     proc = _facade._run_git_ro(list(args), cwd=cwd)
-    if proc.returncode != 0:
+    if proc.returncode != 0 or not proc.stdout:
         raise OSError(f"git {args[0]} failed")
-    return [item for item in (proc.stdout or "").replace("\0", "\n").split("\n") if item]
+    return str(proc.stdout)
 
 
 def _holds_in_progress(worktree: Path, ref: str) -> bool:
     """Whether a rebase or bisect started from ``ref`` is unfinished in ``worktree`` (its HEAD then reads detached)."""
-    git_dir = Path(_git_lines(worktree, "rev-parse", "--absolute-git-dir")[0])
+    git_dir = Path(re.sub(r"\r?\n\Z", "", _git_output(worktree, "rev-parse", "--absolute-git-dir")))
     held = [(git_dir / name).read_text(encoding="utf-8", errors="replace").strip()
             for name in _IN_PROGRESS if (git_dir / name).is_file()]
     return any(name in (ref, ref.removeprefix("refs/heads/")) for name in held)
@@ -156,7 +157,7 @@ def _holds_in_progress(worktree: Path, ref: str) -> bool:
 def _occupant(cwd: Path, ref: str) -> Optional[Path]:
     """The worktree that has ``ref`` checked out; ``OSError`` while one holds it in an unfinished rebase or bisect."""
     worktree, occupant = cwd, None
-    for line in _git_lines(cwd, "worktree", "list", "--porcelain", "-z"):
+    for line in _git_output(cwd, "worktree", "list", "--porcelain", "-z").split("\0"):
         key, _, value = line.partition(" ")
         if key == "worktree":
             worktree = Path(value)

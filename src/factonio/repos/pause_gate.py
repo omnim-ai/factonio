@@ -12,7 +12,9 @@ creates anything.
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 from contextlib import closing
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
@@ -20,15 +22,17 @@ from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import CardStateUnknown, forge_gate_refusal, task_workstream
 from ..foundation.validators import DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST
 from ..foundation.vocabulary import StateUnknown
-from ..trail.audit import ACTIVE_DV_SQL
+from ..trail.audit import ACTIVE_DV_SQL, find_active_spawn_verify
 from ..trail.decisions import workstream_repos_on_conn
-from ..trail.integration import binding_rows_on, verified_before_binding, workstreams_naming_branch
+from ..trail.integration import binding_rows_on, recorded_before, workstreams_naming_branch
 from ..trail.store import (
     query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
 )
 from ..verification.delivery_target import UNBOUND, DeliveryBinding, recorded_binding
 from .build_records import board_builds, recorded_target
-from .git_ops import repo_host
+from .git_ops import repo_host, verify_commit
+
+_READ_ERRORS = (StateUnknown, sqlite3.Error, OSError, ValueError, subprocess.SubprocessError)
 
 
 def records_change(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: Optional[str], change: Any) -> bool:
@@ -47,8 +51,8 @@ def records_change(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: Op
     return change in {target["pr_number"], (pr or {}).get("number"), handoff.get("pr_number")}
 
 
-def _publish_rows(repo: str) -> list[dict[str, Any]]:
-    """Every active ``publish_change`` row of ``repo`` (any spelling its rows carry); `CardStateUnknown` when
+def _active_rows(repo: str, decision: str) -> list[dict[str, Any]]:
+    """Every active ``decision`` row of ``repo`` (any spelling its rows carry), newest first; `CardStateUnknown` when
     `trail.db` is missing or unhealthy (`trail_health`: a row there may link the Change). Never creates it."""
     entry = get_repo(repo)
     spellings = sorted({str((entry or {}).get("slug") or ""), repo, repo.lower()} - {""})
@@ -58,7 +62,7 @@ def _publish_rows(repo: str) -> list[dict[str, Any]]:
         raise CardStateUnknown(f"the Decision Trail {path.name} is {problem}")
     sql = ACTIVE_DV_SQL.format(decisions="?", where=f"AND d.repo_slug IN ({', '.join('?' * len(spellings))})")
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
-        return [row_to_dict(r) for r in conn.execute(sql, ["publish_change", *spellings])]
+        return [row_to_dict(r) for r in conn.execute(sql, [decision, *spellings])]
 
 
 def _published(repo: Optional[str], change: Any) -> tuple[set[str], set[str]]:
@@ -68,7 +72,7 @@ def _published(repo: Optional[str], change: Any) -> tuple[set[str], set[str]]:
     if isinstance(change, bool) or not isinstance(change, int) or not repo:
         return set(), set()
     try:
-        rows = _publish_rows(repo)
+        rows = _active_rows(repo, "publish_change")
     except (sqlite3.Error, OSError, ValueError) as exc:
         raise CardStateUnknown(f"the Decision Trail publish records are unreadable ({exc})") from None
     links = [r["evidence"] | {"workstream": r["workstream"]} for r in rows
@@ -134,24 +138,33 @@ def workstream_binding(workstream: str) -> DeliveryBinding:
 
 
 def branch_owners(repo: Optional[str], branch: Any) -> list[str]:
-    """The Workstreams of ``repo`` whose integration branch is ``branch`` now: delivering it is delivering their work."""
+    """The Workstreams of ``repo`` whose integration branch is ``branch`` now: delivering it is delivering their work.
+    One that named it and whose binding cannot be read now may still own it, so it is kept (as ``unknown``)."""
     entry = get_repo(repo) if repo and isinstance(branch, str) else None
     if entry is None:
         return []
     return [name for name in workstreams_naming_branch(str(entry["slug"]), branch)
-            if recorded_workstream(name)[0].branch == branch]
+            if (bind := recorded_workstream(name)[0]).branch == branch
+            or (bind.state == "unknown" and bind.branch is None)]
 
 
 def governing_binding(named: Optional[str], repo: Optional[str], change: Any) -> DeliveryBinding:
-    """The integration binding governing ``change`` of ``repo``: the ``named`` Workstream's when it is bound, else that
-    of any Workstream recorded for the Change or bound to that very branch, so naming another Workstream (or none) never
-    hides a binding. ``unknown`` wins over ``unbound``. A missing ``change`` checks only ``named``."""
+    """The integration binding governing ``change`` of ``repo``: that of the ``named`` Workstream or of any Workstream
+    recorded for the Change or bound to that very branch, so naming another Workstream (or none) never hides a binding.
+    ``unknown`` wins over ``bound``, which wins over ``unbound``. A missing ``change`` checks only ``named``."""
     try:
-        found = _change_bindings(named, repo, change)
-    except (StateUnknown, sqlite3.Error, OSError, ValueError) as exc:
-        return DeliveryBinding("unknown", getattr(exc, "workstream", None) or named, reason=str(exc))
+        return _governing(_change_bindings(named, repo, change))
+    except _READ_ERRORS as exc:
+        return _unreadable(named, exc)
+
+
+def _governing(found: list[DeliveryBinding]) -> DeliveryBinding:
     unbound = next((b for b in found if b.decision), UNBOUND)
-    return next((b for state in ("bound", "unknown") for b in found if b.state == state), unbound)
+    return next((b for state in ("unknown", "bound") for b in found if b.state == state), unbound)
+
+
+def _unreadable(named: Optional[str], exc: Exception) -> DeliveryBinding:
+    return DeliveryBinding("unknown", getattr(exc, "workstream", None) or named, reason=str(exc))
 
 
 def _change_bindings(named: Optional[str], repo: Optional[str], change: Any) -> list[DeliveryBinding]:
@@ -161,17 +174,45 @@ def _change_bindings(named: Optional[str], repo: Optional[str], change: Any) -> 
     return [workstream_binding(name) for name in dict.fromkeys(names)]
 
 
-def _stale_proof(named: Optional[str], repo: Optional[str], change: Any) -> Optional[str]:
-    """The unbound Workstream whose Verification of ``change`` predates its newest integration branch change."""
-    targets = [change, *sorted(_published(repo, change)[1])]
-    return next((str(b.workstream) for b in _change_bindings(named, repo, change)
-                 if b.decision and verified_before_binding(str(b.workstream), targets)), None)
+def _deciding_round(named: Optional[str], repo: str, change: Any) -> Optional[str]:
+    """The id of the active Verification round the delivery gate (`publish_verify`) judges for ``change``, whichever
+    Workstream recorded it. A numbered Change: its newest round, else the newest of a branch published as it. A branch:
+    the newest round of its current commit, among those of the ``named`` Workstream when it has any."""
+    branches, head = [change], None
+    if isinstance(change, str):
+        path = (get_repo(repo) or {}).get("path")
+        head = verify_commit(Path(path), f"refs/heads/{change}") if path else None
+    else:
+        newest = find_active_spawn_verify(repo, change)
+        if newest is not None:
+            return str(newest["id"])
+        branches = sorted(_published(repo, change)[1])
+    rounds = [r for r in _active_rows(repo, "spawn_verify")
+              if isinstance(r["evidence"], dict) and r["evidence"].get("branch") in branches]
+    if isinstance(change, str):
+        rounds = [r for r in rounds if r["workstream"] == named] or rounds
+        rounds = [r for r in rounds if r["evidence"].get("head_sha") == head] or rounds
+    return str(rounds[0]["id"]) if rounds else None
+
+
+def _stale_proof(found: list[DeliveryBinding], named: Optional[str], repo: Optional[str], change: Any) -> Optional[str]:
+    """The Workstream of ``found`` whose newest integration branch change came after the round that vouches for
+    ``change``: that proof was for another destination."""
+    changed = [(str(b.workstream), b.decision) for b in found if b.decision]
+    round_id = _deciding_round(named, repo, change) if changed and repo and change else None
+    return None if round_id is None else next((ws for ws, decision in changed if recorded_before(round_id, decision)), None)
 
 
 def _binding_refusal(named: Optional[str], repo: Optional[str], change: Any, action: str) -> Optional[dict[str, Any]]:
-    bind = governing_binding(named, repo, change)
+    stale = None
+    try:
+        found = _change_bindings(named, repo, change)  # read once: both decisions below judge the same bindings
+        bind = _governing(found)
+        if bind.state == "unbound" and action in ("publishing", "landing"):
+            stale = _stale_proof(found, named, repo, change)
+    except _READ_ERRORS as exc:
+        bind = _unreadable(named, exc)
     if bind.state == "unbound":
-        stale = _stale_proof(named, repo, change) if bind.decision and action in ("publishing", "landing") else None
         return None if stale is None else {
             "workstream": stale, "blocked_by": "verification_outdated",
             "error": f"Workstream {stale!r} changed its integration branch after this work was verified, so {action} it "

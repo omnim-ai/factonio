@@ -347,6 +347,9 @@ def spawn_build_locked(
 
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before any guard or branch
     integration = bound_build_base(repo, workstream, base_branch=base_branch, stack_parent_pr=stack_parent_pr)
+    if seed_branch is not None:  # the owner may have cleared the binding since the check before the lock
+        seed_branch = validate_seed_branch(repo, seed_branch, base_branch=base_branch, stack_parent_pr=stack_parent_pr,
+                                           integration=integration)
     overrides, replay, decision_line, ledger_section, approved, selected = spawn_build_guards(
         workstream, board, repo, clean_unit, allow_closed, idempotency_key, finding_ids=finding_ids,
         asked=RetryRoute(base_branch, seed_branch, stack_parent_pr), integration=integration)

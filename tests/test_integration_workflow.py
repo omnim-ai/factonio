@@ -8,9 +8,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import subprocess
 import threading
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -140,6 +142,23 @@ def _flow(config: dict[str, str] = GITHUB, policy: str = "auto") -> Iterator[_Fl
             assert fx.remotes() == fx.expected, "a remote changed"
 
 
+def _verified(fx: _Flow, ws: str, **target: Any) -> None:
+    from factonio.trail import log_decision
+
+    log_decision("spawn_verify", workstream=ws, repo_slug=fx.slug, phase="verify", evidence=target, result="spawned")
+
+
+def _bind_raw(fx: _Flow, ws: str, stored: str) -> None:
+    """A newest binding row of ``ws`` whose stored evidence is exactly ``stored``, as a damaged store would hold it."""
+    with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
+        columns = [r[1] for r in conn.execute("PRAGMA table_info(decisions)")]
+        row = dict(zip(columns, conn.execute("SELECT * FROM decisions WHERE decision = 'integration_binding' ORDER BY rowid "
+                                             "DESC").fetchone(), strict=True))
+        row.update(id=f"d_{uuid.uuid4().hex[:12]}", evidence_json=stored)
+        assert ws in row.values(), row
+        conn.execute(f"INSERT INTO decisions ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+
+
 def _run(*argv: str) -> tuple[int, Any]:
     code, out, err = cli_tests.TestUpdateCli._cli()("--json", *argv)
     return code, json.loads(out) if out.startswith("{") else out + err
@@ -179,6 +198,15 @@ class TestIntegrationWorkflowFlow(unittest.TestCase):
             fx.start()
             self.assertEqual((fx.ref("integ"), _git(fx.checkout, "status", "--porcelain")), (tip, ""))
             self.assertTrue((fx.checkout / "unit.txt").is_file())
+
+    def test_a_clean_worktree_whose_path_holds_a_newline_follows_the_fast_forward(self) -> None:
+        with _flow() as fx:
+            linked = fx.home / "linked\none"
+            _git(fx.checkout, "worktree", "add", "-q", "-b", "integ", str(linked))
+            tip = fx.advance("fork", "integ", "unit")
+            fx.start()
+            self.assertEqual((fx.ref("integ"), _git(linked, "status", "--porcelain")), (tip, ""))
+            self.assertTrue((linked / "unit.txt").is_file())
 
     def test_a_repeated_start_keeps_the_binding_and_its_revision(self) -> None:
         with _flow() as fx:
@@ -384,6 +412,44 @@ class TestIntegrationWorkflowGuard(unittest.TestCase):
                 done = refresh_local_mirror(fx.checkout, "integ", tip)
             self.assertEqual((done.synced, fx.ref("integ")), (False, mine), done)
 
+    def test_an_unfinished_rebase_is_seen_when_the_checkout_path_holds_a_newline(self) -> None:
+        from factonio.repos.integration_mirror import refresh_local_mirror
+
+        with _flow() as fx:
+            checkout = fx.home / "main\ntwo"
+            _git(fx.home, "clone", "-q", str(fx.bares["origin"]), str(checkout))
+            _git(checkout, "branch", "integ")
+            _git(checkout, "checkout", "-q", "--detach")
+            tip = fx.advance("origin", "topic", "next")
+            _git(checkout, "fetch", "-q", "origin", "topic")
+            (checkout / ".git" / "rebase-merge").mkdir()
+            (checkout / ".git" / "rebase-merge" / "head-name").write_text("refs/heads/integ\n", encoding="utf-8")
+            done = refresh_local_mirror(checkout, "integ", tip)
+            self.assertEqual((done.synced, fx.ref("integ", checkout)), (False, fx.main), done)
+
+    def test_a_binding_cleared_while_a_build_waits_refuses_its_seed(self) -> None:
+        from factonio.orchestrator import build
+
+        for policy in ("auto", "ask"):
+            with self.subTest(policy=policy), _flow(policy=policy) as fx:
+                ws = fx.start()["workstream"]
+                first = fx.build(ws)["branch_name"]
+                count, check = len(fx.cards()), build.validate_seed_branch
+
+                def cleared_after(*args: Any, check: Any = check, ws: str = ws, **kw: Any) -> str:
+                    name = check(*args, **kw)
+                    if kw["integration"] is not None:  # the owner wins the lock right after the first check
+                        self.assertEqual(_run("integration-branch", ws, "--clear")[0], 0)
+                    return name
+
+                with mock.patch.object(build, "validate_seed_branch", cleared_after):
+                    if policy == "ask":
+                        self.assertEqual(fx.build(ws, seed_branch=first)["base_branch"], "main")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "only supported for publish_policy 'ask'"):
+                            fx.build(ws, seed_branch=first)
+                        self.assertEqual(len(fx.cards()), count)
+
     def test_a_start_never_attaches_or_replaces_a_binding(self) -> None:
         with _flow() as fx:
             fx.start(issue_number=7)
@@ -454,17 +520,87 @@ class TestIntegrationWorkflowGuard(unittest.TestCase):
             self.assertEqual(land_change("acme/app", 5, expected_head_sha=fx.main, workstream=ws)["check"],
                              "integration_unavailable")
 
+    def test_an_unreadable_binding_still_guards_the_branch_it_named(self) -> None:
+        from factonio.repos import pause_gate, publish_pr, update_repo
+
+        def blocked(branch: str = "integ") -> Any:
+            return (pause_gate.forge_pause_refusal(None, "acme/app", branch, "publishing") or {}).get("blocked_by")
+
+        with _flow() as fx:
+            ws = fx.start()["workstream"]
+            self.assertEqual(_run("integration-branch", ws, "--set", "next")[0], 0)
+            self.assertEqual((blocked(), blocked("next")), (None, "integration_unavailable"))
+            _git(fx.checkout, "remote", "add", "second", "https://github.com/me/second.git")
+            update_repo(fx.slug, actor="cli", integration_remote="second", integration_repo="me/second")
+            self.assertEqual((blocked(), blocked("next")), (None, "state_unknown"), "a changed fork still names one branch")
+            for stored in ('{"integration_branch": 7}', "not json"):
+                with self.subTest(stored=stored):
+                    _bind_raw(fx, ws, stored)
+                    self.assertEqual((blocked(), blocked("next")), ("state_unknown", "state_unknown"))
+                    res = publish_pr("acme/app", "integ", expected_head_sha=fx.main, title="t")
+                    self.assertEqual((res["blocked_by"], res["pushed"]), ("state_unknown", False), res)
+            _bind_raw(fx, ws, '{"integration_branch": null}')
+            self.assertEqual((blocked(), blocked("next")), (None, None), "a readable clear frees the branch")
+
+    def test_one_reading_of_the_bindings_decides_the_whole_refusal(self) -> None:
+        from factonio.repos import pause_gate
+        from factonio.verification.delivery_target import DeliveryBinding
+
+        cleared, lost = DeliveryBinding("unbound", "w", decision="d_1"), DeliveryBinding("unknown", "w", reason="lost")
+        bound = DeliveryBinding("bound", "v", "integ", "d_2", decision="d_2")
+        with _flow() as fx:
+            _verified(fx, "w", branch="feat/a")
+            for reads, expected in (([[cleared], [lost]], None), ([[cleared, lost]], "state_unknown"),
+                                    ([[bound, lost]], "state_unknown")):
+                with self.subTest(reads=reads), mock.patch.object(pause_gate, "_change_bindings", side_effect=reads) as read:
+                    res = pause_gate.forge_pause_refusal("w", "acme/app", "feat/a", "publishing")
+                    self.assertEqual(((res or {}).get("blocked_by"), read.call_count), (expected, 1))
+
+    def test_the_round_the_gate_reads_is_checked_whichever_workstream_recorded_it(self) -> None:
+        from factonio.repos.pause_gate import forge_pause_refusal
+
+        def blocked(named: Optional[str], change: Any) -> Any:
+            action = "publishing" if isinstance(change, str) else "landing"
+            return (forge_pause_refusal(named, "acme/app", change, action) or {}).get("blocked_by")
+
+        with _flow() as fx:
+            other, ws = (fx.start(title, integration_branch=None)["workstream"] for title in ("Other", "Mine"))
+            fx.finish(fx.build(ws)["task_id"], repo="acme/app", branch="feat/a", pr_number=9, head_sha=fx.main)
+            _git(fx.checkout, "branch", "feat/a")
+            _verified(fx, other, pr_number=9)
+            _verified(fx, other, branch="feat/a", head_sha=fx.main)
+            for flag in (("--set", "integ"), ("--clear",)):
+                self.assertEqual(_run("integration-branch", ws, *flag)[0], 0)
+            for named in (ws, other, None):
+                for change in (9, "feat/a"):
+                    with self.subTest(named=named, change=change):
+                        self.assertEqual(blocked(named, change), "verification_outdated")
+            _verified(fx, ws, branch="feat/a", head_sha="b" * 40)
+            self.assertEqual(blocked(None, "feat/a"), "verification_outdated", "a round of another commit proves nothing")
+            self.assertEqual(blocked(None, 9), "verification_outdated", "a branch round is not the Change's round")
+            _verified(fx, other, pr_number=9)
+            _verified(fx, other, branch="feat/a", head_sha=fx.main)
+            self.assertEqual((blocked(None, 9), blocked(None, "feat/a")), (None, None))
+
+    def test_a_named_workstream_is_judged_by_its_own_local_round(self) -> None:
+        from factonio.repos.pause_gate import forge_pause_refusal
+
+        with _flow() as fx:
+            other, ws = (fx.start(title, integration_branch=None)["workstream"] for title in ("Other", "Mine"))
+            _verified(fx, ws, branch="feat/a")
+            for flag in (("--set", "integ"), ("--clear",)):
+                self.assertEqual(_run("integration-branch", ws, *flag)[0], 0)
+            _verified(fx, other, branch="feat/a")
+            self.assertEqual((forge_pause_refusal(ws, "acme/app", "feat/a", "publishing") or {}).get("blocked_by"),
+                             "verification_outdated")
+
     def test_a_round_from_before_the_change_never_counts_again(self) -> None:
         from factonio.repos.pause_gate import forge_pause_refusal, governing_binding
-        from factonio.trail import log_decision
-
-        def verified(ws: str, **target: Any) -> None:
-            log_decision("spawn_verify", workstream=ws, repo_slug=fx.slug, phase="verify", evidence=target, result="spawned")
 
         with _flow() as fx:
             ws = fx.start(integration_branch=None)["workstream"]
-            verified(ws, branch="feat/a")
-            verified(ws, pr_number=9)
+            _verified(fx, ws, branch="feat/a")
+            _verified(fx, ws, pr_number=9)
             before = governing_binding(ws, "acme/app", "feat/a").revision
             self.assertIsNone(forge_pause_refusal(ws, "acme/app", "feat/a", "publishing"))
             for flag in (("--set", "integ"), ("--clear",)):
@@ -474,7 +610,7 @@ class TestIntegrationWorkflowGuard(unittest.TestCase):
                 self.assertEqual((forge_pause_refusal(ws, "acme/app", change, action) or {}).get("blocked_by"),
                                  "verification_outdated")
             self.assertIsNone(forge_pause_refusal(ws, "acme/app", "feat/new", "publishing"))
-            verified(ws, branch="feat/a")
+            _verified(fx, ws, branch="feat/a")
             self.assertIsNone(forge_pause_refusal(ws, "acme/app", "feat/a", "publishing"))
 
     def test_the_dashboard_route_fails_closed_with_safe_details(self) -> None:
