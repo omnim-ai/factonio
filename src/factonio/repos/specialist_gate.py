@@ -43,6 +43,8 @@ from ..trail.store import (
 from .forge import entry_checkout, repo_forge_id
 from .git_ops import verify_commit
 from .roster_index import RosterIndex, index_rosters, repo_spellings
+from .round_scope import published_branches as _published_branches
+from .round_scope import read_landing_round, round_matches as _round_matches
 from ..verification.land_gate import (
     SPECIALIST_ACTIONS,
     SPECIALIST_VERDICTS,
@@ -56,6 +58,7 @@ from ..verification.panel import (
 )
 from ..verification.deferred_criteria import store_loss_refusal
 from ..verification.findings_ledger import card_target_head
+from ..verification.rounds import SubjectClaim
 from ..verification.panel_parts.stamps import (
     BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block, classify_phase, parse_specialist_stamp,
 )
@@ -107,36 +110,6 @@ def _query_rows(conn: sqlite3.Connection, entry: Mapping[str, Any]) -> list[dict
             return []
         raise
     return [row_to_dict(r) for r in cursor]
-
-
-def _published_branches(rows: list[dict[str, Any]], pr_number: int) -> dict[str, list[tuple[str, str]]]:
-    """Branch -> every ``(head_sha, base_branch)`` a ``published`` ``publish_change`` row links to Change
-    ``pr_number`` (the only proof that a local-first round belongs to that Change)."""
-    links: dict[str, list[tuple[str, str]]] = {}
-    for row in rows:
-        ev = row["evidence"]
-        if row["decision"] == "publish_change" and row.get("result") == "published" \
-                and ev.get("change_id") == pr_number and isinstance(ev.get("branch"), str):
-            links.setdefault(ev["branch"], []).append((str(ev.get("head_sha") or "").lower(),
-                                                       str(ev.get("base_branch") or "")))
-    return links
-
-
-def _round_matches(ev: Mapping[str, Any], target: Target, links: Mapping[str, list[tuple[str, str]]]) -> bool:
-    if "branch" in target:
-        return ev.get("pr_number") is None and ev.get("branch") == target["branch"]
-    if ev.get("pr_number") == target["pr_number"]:
-        return True
-    branch = ev.get("branch")
-    linked = links.get(branch, []) if ev.get("pr_number") is None and isinstance(branch, str) else []
-    return (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")) in linked
-
-
-def target_rounds(rows: list[dict[str, Any]], target: Target) -> list[dict[str, Any]]:
-    """The target's active ``spawn_verify`` rows among ``rows`` (`_trail_rows`), newest first: a local branch's own
-    rows; a numbered Change's rows plus the rows of a branch a ``published`` ``publish_change`` row links to it at
-    the same head and base."""
-    return [row for row, _ in RepoRounds(rows).rounds_of(target)]
 
 
 # Only a row that may carry a roster or a published link (`index_rosters` checks each exactly).
@@ -218,7 +191,7 @@ class RepoRounds:
         return self._rosters[at]
 
     def rounds_of(self, target: Target) -> list[tuple[dict[str, Any], Any]]:
-        """``[(round row, parsed roster)]`` of ``target`` (the rows `target_rounds` finds), newest first."""
+        """``[(round row, parsed roster)]`` of ``target`` (the rows `_round_matches` finds), newest first."""
         links: Mapping[str, list[tuple[str, str]]] = {}
         if "branch" in target:
             found = self._by_branch.get(target["branch"], []) if _hashable(target["branch"]) else []
@@ -420,20 +393,34 @@ def _round_drift(target: Target, newest: Optional[tuple[dict[str, Any], Any]], v
            f"({verify_round_id or 'none'}); retry once the rounds settle"
 
 
+def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: SubjectClaim) -> Gathered:
+    """``gathered`` narrowed to the rounds of the Unit a landing's ``claim`` names, its governing round first: another
+    Unit's round neither clears nor blocks it, and an unknown Unit or round is an evidence error."""
+    found = read_landing_round(repo, target, claim)
+    by_id = {str(row["id"]): (row, roster) for row, roster in gathered[2]}
+    rounds = [by_id[i] for i in found.round_ids if i in by_id]
+    error = found.refusal or found.problem or (_MALFORMED_ROSTER if rounds and rounds[0][1] is None else None)
+    return (error if found.readable else _TRAIL_UNREADABLE), gathered[1], rounds, gathered[3], gathered[4]
+
+
 def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_base: Any,
-                      verify_round_id: Any = _UNBOUND, raise_unavailable: bool = False) -> dict[str, Any]:
+                      verify_round_id: Any = _UNBOUND, raise_unavailable: bool = False,
+                      claim: Optional[SubjectClaim] = None) -> dict[str, Any]:
     """The required specialist review of ``target`` at ``live_head`` against ``target_base``: ``state``
     (`land_gate.SPECIALIST_STATES`), ``reason``, ``policy_revision``, the deciding ``round`` (the target's newest,
     never an older passing one), ``countersignable``, ``failing_reviewer_ids``, ``countersign_id``, every current
     policy reviewer's row and, in ``history``, the earlier rounds plus the deciding one while any of its recorded
     reviewers is not shown fresh in ``reviewers`` (stale or removed). A gate passes ``verify_round_id``, the
     `VerifyOutcome.round_id` its built-in checks judged: a different deciding round blocks while a review applies.
+    A landing passes its ``claim`` too, so only its own Unit's rounds are read (``None``: every Unit's, for status).
     With ``raise_unavailable``, an unreadable store raises `SpecialistStoreUnavailableError` instead. Strictly
     read-only."""
     entry, error, reviewers, revision = _repo_policy(repo_spec)
     gathered: Gathered = (error, entry is None, [], {}, [])  # `_repo_policy` returns no entry only when unreadable
     if error is None and entry is not None:
         gathered = _gather(entry, target)
+        if claim is not None and not gathered[1]:
+            gathered = _unit_gathered(gathered, str(entry.get("repo") or repo_spec), target, claim)
     if gathered[1] and raise_unavailable:
         raise SpecialistStoreUnavailableError(f"specialist review evidence is unavailable: {gathered[0]}")
     return _assemble(entry or {"repo": repo_spec}, target, reviewers, revision, gathered, live_head=live_head,
@@ -906,7 +893,7 @@ def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: T
     unless it is ``None``); a numbered Change's PR-target card unless its recorded head (`_card_head`) is
     known and differs from a given ``head_sha`` (an unknown head stays bound: fail closed), or a local-target card at a
     ``(head_sha, base_branch)`` a ``published`` ``publish_change`` row links to it (`_published_branches`, the rule
-    `target_rounds` applies) and, given ``head_sha``, at exactly that head (an older-head card binds no deferral)."""
+    `_round_matches` applies) and, given ``head_sha``, at exactly that head (an older-head card binds no deferral)."""
     try:
         pr, local = card_targets(task, runs)
     except (TypeError, ValueError):
@@ -927,10 +914,10 @@ def land_store_health() -> dict[str, Optional[str]]:
     return {"kanban.db": _store_state(_kanban_present), "trail.db": _store_state(_trail_present)}
 
 
-def land_store_refusal(full_repo: str, target: Target) -> Optional[str]:
+def land_store_refusal(full_repo: str, target: Target, claim: Optional[SubjectClaim] = None) -> Optional[str]:
     """Why landing ``target`` is refused for lost Factonio state (``None``: it is not), decided by
     `store_loss_refusal` over one read of both stores' health, of whether any Verify row binds the Change (tracked)
-    and of the cards its newest active round names (the round the Verify gate decides on). Strictly read-only; a
+    and of the cards the round governing ``claim``'s Unit names (the round the Verify gate decides on). Strictly read-only; a
     store that fails mid-read refuses as unreadable."""
     health = land_store_health()
     if any(health.values()):
@@ -944,9 +931,9 @@ def land_store_refusal(full_repo: str, target: Target) -> Optional[str]:
         cards = _verify_cards() if tracked else []
     except (sqlite3.Error, OSError, ValueError):
         return store_loss_refusal({})
-    rounds = target_rounds(active, target)
+    row = read_landing_round(full_repo, target, claim).row
     return store_loss_refusal(
-        health, tracked=tracked, named=_round_cards(rounds[0] if rounds else None),
+        health, tracked=tracked, named=_round_cards(row),
         on_board=frozenset(str(t["id"]) for t, _ in cards),
         bound_on_board=any(_bound(t, r, key, target, None, links) for t, r in cards))
 

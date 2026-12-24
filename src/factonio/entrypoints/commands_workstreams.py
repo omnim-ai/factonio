@@ -522,8 +522,12 @@ def build_land_change_parser(p: Any) -> Any:
                    help="Accept a live head whose `git patch-id --stable` matches the verified patch.")
     p.add_argument("--allow-stacked-merge", action="store_true", help="Land a stacked Change into its parent branch.")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
-    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail.")
-    p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
+    p.add_argument("--workstream", default=None,
+                   help="Workstream for the Decision Trail; when several reviewed this Change, also the one whose "
+                        "Verify round must pass.")
+    p.add_argument("--card-id", default=None,
+                   help="Kanban Card id for the Decision Trail; when several Units of the Workstream reviewed this "
+                        "Change, pass one of the Unit's own Verify Cards to choose that Unit (its latest round decides).")
     return p
 
 

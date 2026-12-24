@@ -50,6 +50,7 @@ from ..trail.countersign import (
 )
 from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
+from .round_scope import landing_claim
 from .publish_merge import VerifyOutcome, local_verify_outcome, record_land, verify_state_outcome
 from .registry import RepoNotFoundError
 from .specialist_gate import SpecialistStoreUnavailableError, countersign_expectation, specialist_review
@@ -172,12 +173,13 @@ def _live_state(state: Any, sha: str, forge: str, expected: dict[str, Any]) -> s
 
 
 def _outcome(entry: Mapping[str, Any], forge: str, cid: Any, sha: str, state: Any,
-             workstream: Optional[str]) -> VerifyOutcome:
-    full_repo = str(entry["repo"])
+             workstream: Optional[str], cards: Sequence[str], panel: Optional[str]) -> VerifyOutcome:
+    """The round of the Unit whose failing Cards or Panel the request names, as a landing of that Unit reads it."""
+    full_repo, claim = str(entry["repo"]), landing_claim(None, cards[0] if cards else None, None if cards else panel)
     if forge == "local":
-        return local_verify_outcome(full_repo, str(cid), sha, getattr(state, "base_branch", None), workstream)
+        return local_verify_outcome(full_repo, str(cid), sha, getattr(state, "base_branch", None), workstream, claim)
     return verify_state_outcome(full_repo, int(cid), head_sha=sha, cwd=entry_checkout(entry),
-                                base_branch=getattr(state, "base_branch", None))
+                                base_branch=getattr(state, "base_branch", None), claim=claim)
 
 
 def _workstream(requested: Optional[str], outcome: VerifyOutcome) -> str:
@@ -300,7 +302,7 @@ def countersign_change(
 
     _require_trail_storage()
     state = _live_change(entry, cid)
-    outcome = _outcome(entry, forge, cid, sha, state, requested_ws)
+    outcome = _outcome(entry, forge, cid, sha, state, requested_ws, cards, panel)
     _failing_set_conflict(outcome, cards, panel, sha)
     live = _live_state(state, sha, forge, _expected(outcome))
     ws = _workstream(requested_ws, outcome)

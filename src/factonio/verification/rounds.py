@@ -7,7 +7,8 @@ that stamp) `run_seen` from the board's run ids and timestamps.
 
 `review_key` names the work a Verify round was asked to do, so two rounds are equivalent exactly when their keys match;
 `decide_round` decides from the recorded rounds and the board whether a request starts a round, returns the active one or
-is refused.
+is refused. `resolve_subject` names the one Unit a landing is for and `governing_round` picks the round that decides for
+it: Verify reuse and the Merge Gate share that selection, so both answer from the same round.
 """
 
 from __future__ import annotations
@@ -243,13 +244,18 @@ def review_key(target: ReviewTarget, policy: ReviewPolicy) -> Optional[str]:
 
 @dataclass(frozen=True)
 class RoundRecord:
-    """One ``spawn_verify`` row; ``card_ids``: every Card its roster names (`verification.pause.round_lane_ids`)."""
+    """One ``spawn_verify`` row, its ``repo_slug`` canonical; ``card_ids``: every Card its roster names
+    (`verification.pause.round_lane_ids`), ``parent``: its Build Card, ``linked_change``: the Change an exact
+    publication link proves this local branch round became."""
 
     decision_id: str
     repo_slug: str
     superseded: bool
     evidence: Mapping[str, Any]
     card_ids: tuple[str, ...]
+    workstream: str
+    parent: Optional[str] = None
+    linked_change: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -311,11 +317,205 @@ def _on_other_revision(evidence: Mapping[str, Any], policy_revision: Optional[st
     return isinstance(roster, Mapping) and roster.get("policy_revision", policy_revision) != policy_revision
 
 
-def _same_subject(record: RoundRecord, target: ReviewTarget) -> bool:
-    """Whether the round reviewed ``target``'s Unit of its Change or branch, at any head, base or policy."""
-    evidence = record.evidence
-    return (record.repo_slug, evidence.get("unit"), evidence.get("pr_number"), evidence.get("branch")) \
-        == (target.repository.slug, target.unit, target.change, target.branch)
+@dataclass(frozen=True)
+class RoundTarget:
+    """A numbered ``change`` or a local ``branch`` of one Repository, at any head."""
+
+    repo_slug: str
+    change: Optional[int]
+    branch: Optional[str]
+
+
+@dataclass(frozen=True)
+class RoundSubject:
+    """What a round governs: one Unit (``None``: a round recorded without one, never any Unit) of one Workstream on
+    one target."""
+
+    target: RoundTarget
+    workstream: str
+    unit: Optional[str]
+
+
+@dataclass(frozen=True)
+class GoverningRound:
+    """``record``: the round that decides for a subject (``None``: it has none); ``refusal``: why that is unknown."""
+
+    record: Optional[RoundRecord] = None
+    refusal: Optional[str] = None
+
+
+def _on_round_target(record: RoundRecord, target: RoundTarget) -> bool:
+    change = record.evidence.get("pr_number") if record.linked_change is None else record.linked_change
+    if record.repo_slug != target.repo_slug or change != target.change:
+        return False
+    return change is not None or record.evidence.get("branch") == target.branch
+
+
+def _round_owner(record: RoundRecord) -> tuple[str, Optional[str]]:
+    unit = record.evidence.get("unit")
+    return record.workstream, unit if isinstance(unit, str) else None
+
+
+def _unidentified(record: RoundRecord, target: RoundTarget) -> bool:
+    """Whether the round's evidence cannot say what it reviewed: undecodable (stored as ``{}`` or a bare ``value``), a
+    malformed Change number, or on ``target`` a malformed Unit."""
+    evidence, change = record.evidence, record.evidence.get("pr_number")
+    if not evidence or evidence.keys() == {"value"} or type(change) not in (int, float, type(None)):
+        return True
+    return not isinstance(evidence.get("unit"), (str, type(None))) and _on_round_target(record, target)
+
+
+def subject_rounds(rounds: Sequence[RoundRecord], subject: RoundSubject) -> list[RoundRecord]:
+    """Every recorded round of ``subject`` (superseded too), in the append order of ``rounds``."""
+    return [r for r in rounds if _on_round_target(r, subject.target)
+            and _round_owner(r) == (subject.workstream, subject.unit)]
+
+
+def governing_round(rounds: Sequence[RoundRecord], subject: RoundSubject) -> GoverningRound:
+    """The last appended round of ``subject`` that is not superseded, whatever its head, base or policy: whether it
+    applies is the caller's question, and no older round answers it instead. A later round of the same Workstream and
+    Repository that cannot say what it reviewed may be the subject's, so it leaves the answer unknown."""
+    mine = {r.decision_id for r in subject_rounds(rounds, subject)}
+    for record in reversed(rounds):
+        if record.superseded or (record.repo_slug, record.workstream) != (subject.target.repo_slug, subject.workstream):
+            continue
+        if _unidentified(record, subject.target):
+            return GoverningRound(refusal=f"the recorded Verify round {record.decision_id} cannot be read, so the round "
+                                          "that decides for this Unit is unknown; run Verify again")
+        if record.decision_id in mine:
+            return GoverningRound(record)
+    return GoverningRound()
+
+
+@dataclass(frozen=True)
+class SubjectCard:
+    """One Code Check or Behavior Check on the board: its Workstream (``""``: none), the Unit its header stamps and
+    whether it reviews the landing's target."""
+
+    id: str
+    workstream: str
+    unit: Optional[str]
+    on_target: bool
+
+
+@dataclass(frozen=True)
+class SubjectClaim:
+    """What a caller said its landing is for. A Card or Panel names a Unit, never which of its rounds decides."""
+
+    workstream: Optional[str] = None
+    card_id: Optional[str] = None
+    panel_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class SubjectDecision:
+    """The one ``subject`` of a landing; ``refusal``: why the claim does not name it (``subject`` is then the only
+    reviewed one, or ``None``); neither: the target was never reviewed."""
+
+    subject: Optional[RoundSubject] = None
+    refusal: Optional[str] = None
+
+
+_Owner = tuple[str, Optional[str]]  # (Workstream, Unit)
+
+
+def _reviewed_owners(target: RoundTarget, rounds: Sequence[RoundRecord], cards: Sequence[SubjectCard]) -> list[_Owner]:
+    """Every Unit with an active round on ``target`` or a Card there no active round names. A Card that names no Unit
+    counts only when nothing else in its Workstream could own it."""
+    on = [r for r in rounds if _on_round_target(r, target)]
+    owners = dict.fromkeys(_round_owner(r) for r in on if not r.superseded)
+    rostered = {i for r in on if not r.superseded for i in r.card_ids}
+    retired = {i: _round_owner(r) for r in on if r.superseded for i in r.card_ids}
+    loose = [retired.get(c.id, (c.workstream, c.unit)) for c in cards if c.on_target and c.id not in rostered]
+    owners.update(dict.fromkeys(o for o in loose if o[1] is not None))
+    for workstream, unit in loose:
+        if unit is None and not any(workstream in ("", o[0]) for o in owners):
+            owners[workstream, None] = None
+    return list(owners)
+
+
+def _claimed_owner(target: RoundTarget, claim: SubjectClaim, rounds: Sequence[RoundRecord],
+                   cards: Sequence[SubjectCard]) -> tuple[Optional[_Owner], Optional[str]]:
+    """``(owner, refusal)`` of the claim's Card or Panel; neither when it names no review (Decision Trail metadata)."""
+    named = claim.card_id or claim.panel_id
+    if named is None:
+        return None, None
+    naming = [r for r in rounds if named in r.card_ids or r.evidence.get("panel_id") == named]
+    card = next((c for c in cards if c.id == named), None)
+    built = [] if naming or card is not None else [r for r in rounds if r.parent == named]
+    owners = {_round_owner(r) for r in naming or built if _on_round_target(r, target)}
+    if not naming and card is not None and card.on_target:
+        owners = {(card.workstream, card.unit)}
+    if len(owners) == 1:
+        return owners.pop(), None
+    if not naming and card is None and (owners or not built):
+        return None, None
+    why = "names several Units" if owners else "belongs to a review of another target"
+    return None, f"Card or Panel {named} {why}, so it cannot name the Unit to land"
+
+
+def _owner_label(owner: _Owner) -> str:
+    return f"{owner[0] or '(no Workstream)'}/{owner[1] or '(no Unit)'}"
+
+
+def resolve_subject(target: RoundTarget, claim: SubjectClaim, rounds: Sequence[RoundRecord],
+                    cards: Sequence[SubjectCard]) -> SubjectDecision:
+    """Which Unit a landing of ``target`` is for, proven by the recorded rounds and Cards of its Repository: the one
+    the claim's Card names, else the only one reviewed (in the claim's Workstream). Never a guess between several."""
+    owner, refusal = _claimed_owner(target, claim, rounds, cards)
+    if refusal is not None:
+        return SubjectDecision(refusal=refusal)
+    owners = _reviewed_owners(target, rounds, cards)
+    if owner is not None and owner not in owners:  # e.g. an unstamped old Card beside another Unit's rounds
+        return SubjectDecision(refusal=f"Card or Panel {claim.card_id or claim.panel_id} does not prove which Unit it "
+                                       "reviewed; pass a Verify Card of the Unit to land")
+    if owner is not None:
+        if claim.workstream not in (None, owner[0]):
+            return SubjectDecision(refusal=f"Card or Panel {claim.card_id or claim.panel_id} belongs to "
+                                           f"{_owner_label(owner)}, not to Workstream {claim.workstream}")
+        return SubjectDecision(RoundSubject(target, *owner))
+    own = [o for o in owners if claim.workstream is None or o[0] in ("", claim.workstream)]
+    if len(own) == 1:
+        return SubjectDecision(RoundSubject(target, *own[0]))
+    listed = ", ".join(sorted(map(_owner_label, own or owners)))
+    if own:
+        return SubjectDecision(refusal=f"the Unit to land cannot be determined: {listed} each reviewed this target; pass "
+                                       "its Workstream and the Card id of one of its Verify Cards")
+    if not owners:
+        return SubjectDecision()
+    return SubjectDecision(RoundSubject(target, *owners[0]) if len(owners) == 1 else None,
+                           f"Workstream {claim.workstream} has no Verification of this target; {listed} reviewed it")
+
+
+def foreign_card_ids(subject: RoundSubject, rounds: Sequence[RoundRecord],
+                     cards: Sequence[SubjectCard]) -> frozenset[str]:
+    """The Cards on the subject's target proven to be another Unit's: by their Workstream, their Unit stamp or, without
+    a stamp, a round that names them. A Card nothing identifies is not foreign, nor is one the subject's rounds name."""
+    own = {i for r in subject_rounds(rounds, subject) for i in r.card_ids}
+    rostered = {(i, r.workstream) for r in rounds if _on_round_target(r, subject.target) for i in r.card_ids}
+
+    def foreign(card: SubjectCard) -> bool:
+        if card.workstream not in ("", subject.workstream):
+            return True
+        if card.unit is not None:
+            return card.unit != subject.unit
+        return any(i == card.id and card.workstream in ("", ws) for i, ws in rostered)
+
+    return frozenset(c.id for c in cards if c.on_target and c.id not in own and foreign(c))
+
+
+def mixed_roster(record: RoundRecord, cards: Sequence[SubjectCard]) -> Optional[str]:
+    """Why the round's roster is not one review: a Card on the board that it names belongs to another Workstream or
+    Unit, or (a Panel) reviews another target. ``None`` when every one it names there is its own."""
+    workstream, unit = _round_owner(record)
+    for card in cards:
+        if card.id not in record.card_ids:
+            continue
+        if workstream and card.workstream not in ("", workstream) or card.unit not in (None, unit) \
+                or record.evidence.get("panel_id") and not card.on_target:
+            return (f"Verify round {record.decision_id} of {_owner_label((workstream, unit))} names Card {card.id}, which "
+                    "belongs to another review; run Verify again")
+    return None
 
 
 def _started_cards(evidence: Mapping[str, Any], policy: ReviewPolicy) -> Optional[list[_Started]]:
@@ -398,8 +598,10 @@ def decide_round(target: ReviewTarget, policy: ReviewPolicy, policy_revision: Op
     found = active[0]
     problem = _roster_problem(found.evidence, target, policy, policy_revision, cards)
     if problem is None:
-        newest = [r for r in recorded if r is found or _same_subject(r, target)][-1]
-        if newest is found:
+        governing = governing_round(rounds, RoundSubject(
+            RoundTarget(target.repository.slug, target.change, target.branch), target.workstream, target.unit))
+        if governing.record is found:
             return RoundDecision(reuse=found)
-        problem = f"the newer round {newest.decision_id} decides the Merge Gate for this target"
+        problem = governing.refusal or (f"the newer round {governing.record.decision_id} decides the Merge Gate for this "
+                                        "target" if governing.record else "its own target is not the requested one")
     return RoundDecision(refusal=f"round {found.decision_id} is active for this request but {problem}; {_SETTLE}")

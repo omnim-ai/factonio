@@ -43,7 +43,6 @@ from .audit import (
     audit_trail_evidence,
     audit_trail_on_conn,
     extract_merged_pr,
-    find_active_spawn_verify as find_active_spawn_verify,
     find_mechanical_verify_receipt as find_mechanical_verify_receipt,
     merged_prs_from_trail as merged_prs_from_trail,
     published_changes_from_trail as published_changes_from_trail,
@@ -630,9 +629,9 @@ def query_decisions_by_name_safe(
         return None
 
 
-def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: str,
+def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: Optional[str],
                                     db_path: Optional[Path] = None) -> list[dict[str, Any]]:
-    """Every ``workstream`` row named in ``decisions`` (superseded too, never windowed) in Decision Trail append order
+    """Every ``workstream`` row (``None``: of all) named in ``decisions`` (superseded too, never windowed) in append order
     (``rowid``, oldest first, whatever its ``ts``), read-only like `query_decisions_by_name`; ``ValueError`` for an
     empty ``decisions`` or a blank / non-string name."""
     if not decisions or not all(isinstance(d, str) and d.strip() for d in decisions):
