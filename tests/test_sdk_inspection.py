@@ -237,6 +237,25 @@ class TestCoverageEvidence(unittest.TestCase):
                 self.assertEqual(_suite(*rest, line, ran=ran, last=end, exit_code=exit_code).state, state)
 
 
+    def test_coverage_evidence_of_every_read_and_drift_group_must_be_complete(self) -> None:
+        groups = ("panel_read", "arena_read", "read_refusal", "read_worker", "manifest_drift", "schema_drift")
+        self.assertLessEqual(set(groups), set(advisory.TEST_FILTERS))
+        ran = len(self.LINES) + 1
+        for word in groups:
+            # Beside a passing case of the same group, which must not stand in for this one.
+            name = f"test_{word}_more (tests.sdk_x.T.test_{word}_more) ... "
+            for case, line, last, exit_code, state in (
+                    ("skipped", f"{name}skipped 'no host'", "OK (skipped=1)", 0, "no_evidence"),
+                    ("a skipped part", f"{name}\n  test_{word}_more (tests.sdk_x.T.test_{word}_more) (args={{}}) ... skipped ''",
+                     "OK (skipped=1)", 0, "no_evidence"),
+                    ("cut off", name, "OK", 0, "no_evidence"), ("missing", "", "OK", 0, "no_evidence"),
+                    ("failed", f"{name}FAIL", "FAILED (failures=1)", 1, "fail"), ("passed", f"{name}ok", "OK", 0, "pass")):
+                with self.subTest(word=word, case=case):
+                    found = _suite(*self.LINES, line, ran=ran, last=last, exit_code=exit_code)
+                    self.assertEqual(found.state, state)
+            self.assertRegex(found.detail, rf"\b{word} 2\b")
+
+
 class TestCoverageEvidenceCommand(unittest.TestCase):
     """The whole command over the stand-in checkouts of the pinned tests."""
 
