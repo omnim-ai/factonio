@@ -68,7 +68,7 @@ class TestVocabularyV4(unittest.TestCase):
             with self.subTest(manifest=manifest):
                 self.assertIs(voc.is_v3_plus_manifest(manifest), want)
         self.assertEqual((hs.V4_ONLY_MANIFEST_KEYS, hs.V4_MANIFEST_KEYS - hs.V3_MANIFEST_KEYS),
-                         ({"toolkit", "gap_waivers", "hook_batches"}, {"toolkit", "gap_waivers", "hook_batches"}))
+                         ({"toolkit", "gap_waivers", "hook_batches", "publish_preview"},) * 2)
 
 
 class TestSchemaV4(unittest.TestCase):

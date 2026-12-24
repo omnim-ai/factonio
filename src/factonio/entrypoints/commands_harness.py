@@ -8,7 +8,7 @@ import sys
 from typing import Any, Callable, Optional
 
 from ..foundation.journey_contract import format_ms
-from ..foundation.vocabulary import DEFAULT_HOOK_TIMEOUT, FORMAL_STARTER_BACKENDS
+from ..foundation.vocabulary import DEFAULT_HOOK_TIMEOUT, FORMAL_STARTER_BACKENDS, is_host_path_value
 
 
 def _print_visual_baseline_changes(res: dict[str, Any]) -> None:
@@ -220,6 +220,15 @@ def _fmt_cmd(cmd: Any) -> str:
     return shlex.join(cmd) if isinstance(cmd, list) and all(isinstance(c, str) for c in cmd) else str(cmd)
 
 
+def _mask_host_paths(value: Any) -> Any:
+    """``value`` with every string that embeds a host path shown as ``<path>`` (`--json` keeps the exact recipe)."""
+    if isinstance(value, dict):
+        return {_mask_host_paths(key): _mask_host_paths(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_host_paths(item) for item in value]
+    return "<path>" if is_host_path_value(value) else value
+
+
 def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
     lines = [f"  setup_command: {_fmt_cmd(commands['setup_command'])}"] if commands.get("setup_command") else []
     lines += [f"  setup_steps: ({step.get('cwd')}) {_fmt_cmd(step.get('argv'))}"
@@ -231,6 +240,8 @@ def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
     for probe in commands.get("sensitivity_probes") or []:
         pair = f"{_fmt_cmd(probe.get('command'))} / {_fmt_cmd(probe.get('negative_command'))}"
         lines.append(f"  sensitivity_probes: {pair}")
+    if "publish_preview" in commands:
+        lines.append(f"  publish_preview: {json.dumps(_mask_host_paths(commands['publish_preview']), sort_keys=True)}")
     return lines
 
 

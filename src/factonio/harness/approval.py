@@ -179,6 +179,15 @@ def hook_resources(hooks: Any) -> list[dict[str, Any]]:
     return [hook_resource_entry(h) for h in items if isinstance(h, dict) and "resource" in h]
 
 
+def publish_preview_entry(source: Any) -> dict[str, Any]:
+    """The approval identity ``{"publish_preview": raw}`` of a manifest (or an `extract_harness_commands` result)
+    declaring the recipe, ``{}`` without the key. Raw, so an omitted default and an explicit one differ; always
+    wrapped, so approving a recipe never approves its argvs as hook, setup or probe commands."""
+    if not isinstance(source, dict) or "publish_preview" not in source:
+        return {}
+    return {"publish_preview": source["publish_preview"]}
+
+
 def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text: Optional[str] = None
                              ) -> dict[str, Any]:
     """The 6 auto-executed command sources of a harness: ``setup_command``, Doctor (``phases.doctor``), every hook
@@ -191,8 +200,8 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     unchanged), and likewise ``hook_flake_runs`` each `hook_flake_runs_entry` and
     ``hook_resources`` each `hook_resource_entry`; a declared ``gap_waivers`` adds its
     raw value (absent otherwise), so adding, editing or removing a waiver needs re-approval, and a declared
-    ``hook_batches`` adds its `hook_batch_plan` (never an executable command). Hooks and Doctor follow the same
-    per-field harness.json /
+    ``hook_batches`` adds its `hook_batch_plan` (never an executable command) and a declared ``publish_preview`` its
+    `publish_preview_entry`. Hooks and Doctor follow the same per-field harness.json /
     verify.md fallback as discovery (``verify_md_text`` None = no verify.md). Metadata (``sync_commit``,
     ``base_commit``, ``generated_at``, ``paths``, ``scenarios``, ``bounds``, ``discovered_surfaces``, Launch / Drive /
     Evidence / Cleanup prose, ...) is never part of the result."""
@@ -221,6 +230,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
         **({"hook_resources": resources} if resources else {}),
         **({"gap_waivers": data["gap_waivers"]} if "gap_waivers" in data else {}),
         **hook_batch_plan(data, hooks),
+        **publish_preview_entry(data),
     }
 
 
@@ -268,7 +278,8 @@ def flatten_commands(commands: Any) -> list[Any]:
     flat.extend(commands.get("hook_reports") or [])
     flat.extend(commands.get("hook_flake_runs") or [])
     flat.extend(commands.get("hook_resources") or [])
-    return flat
+    preview = publish_preview_entry(commands)
+    return [*flat, preview] if preview else flat
 
 
 def v3_required_entries(setup_steps: Any = None, cache_env: Any = None, runtime: Any = None, *,

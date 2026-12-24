@@ -286,7 +286,10 @@ def command_text(command: Any) -> str:
 
 
 def _command_texts(commands: Iterable[Any], aliases: Iterable[str]) -> list[str]:
-    unique = {approval.command_key(c): c for c in commands}
+    """The display text of each distinct command; a structured identity is redacted value by value first, since its
+    compact JSON reads as one token that a single host path would blank out."""
+    aliases = tuple(aliases)
+    unique = {approval.command_key(c): public_tree(c, aliases) if isinstance(c, dict) else c for c in commands}
     return [redact_host_paths(command_text(c), aliases) for c in unique.values()]
 
 

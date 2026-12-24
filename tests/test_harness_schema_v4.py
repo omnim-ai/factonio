@@ -4,6 +4,9 @@ added or widened gap waiver is gate loosening (the pure in-memory rules live in 
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import itertools
 import json
 import sys
@@ -16,7 +19,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
     _commit_all, _git, _harnessed_repo, _make_repo, approve_test_repo, as_v2_manifest, harness_cli,
 )
-from tests.test_harness_schema_v4_core import TOOLKIT, V2_RETIRED, WAIVERS, _report_hook, _v3
+from tests.test_harness_schema_v4_core import TOOLKIT, V2_RETIRED, WAIVERS, _report_hook, _v2, _v3, _v4
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -823,6 +826,151 @@ class TestAuditGapReport(unittest.TestCase):
             self.assertEqual((tests["status"], tests["hooks"]), ("gated", ["tests-python"]))
             toolkit = next(e for e in report["toolkit"] if (e["stack"], e["category"]) == ("python", "tests"))
             self.assertEqual((toolkit["status"], toolkit["action"]), ("starter", None))
+
+
+RECIPE: dict[str, Any] = {"kind": "live", "start": ["tools/serve", " a  b "], "cleanup": ["tools/stop"]}
+
+
+class TestPreviewRecipeSchema(unittest.TestCase):
+    """The optional v4 ``publish_preview`` recipe: strict types, no echoed values (pure: also a mutation target)."""
+
+    def test_defaults_fill_only_the_validated_copy(self) -> None:
+        self.assertEqual(hs.validate_publish_preview(RECIPE),
+                         {**RECIPE, "run_setup": True, "start_timeout": 300, "cleanup_timeout": 60})
+        full = {**RECIPE, "kind": "artifact", "run_setup": False, "start_timeout": 1, "cleanup_timeout": 3600}
+        self.assertEqual(hs.validate_publish_preview(full), full)
+        for recipe in (RECIPE, full):
+            manifest = _v4(publish_preview=recipe)
+            self.assertEqual(hs.validate_manifest(manifest), [])
+            self.assertEqual(hs.migrate_manifest(manifest), manifest)
+
+    def test_malformed_recipes_fail_closed_without_echoing_values(self) -> None:
+        secret = "/home/owner/private"
+        cases: list[tuple[Any, str]] = [
+            *((bad, "publish_preview must be an object with `kind`, `start` and `cleanup`")
+              for bad in (None, [], secret, 1, True)),
+            ({}, "publish_preview is missing kind, start, cleanup"),
+            *(({k: v for k, v in RECIPE.items() if k != key}, f"publish_preview is missing {key}") for key in RECIPE),
+            ({**RECIPE, secret: 1}, "publish_preview has unknown key(s); allowed: kind, start, cleanup, run_setup, "
+                                    "start_timeout, cleanup_timeout"),
+            *(({**RECIPE, "kind": bad}, "publish_preview.kind must be one of live, artifact")
+              for bad in (None, "", "Live", " live", secret, ["live"], {}, True)),
+            *(({**RECIPE, "run_setup": bad}, "publish_preview.run_setup must be a boolean")
+              for bad in (None, 0, 1, "true", [])),
+            *(({**RECIPE, key: bad}, f"publish_preview.{key} must be a non-empty argv list of non-blank UTF-8 strings "
+                                     "without NUL bytes (never a shell string)")
+              for key in ("start", "cleanup")
+              for bad in (None, [], secret, {}, [""], ["ok", " \t"], [1], [None], [["x"]], [secret + "\x00"],
+                          ["\ud800"])),
+            *(({**RECIPE, key: bad}, f"publish_preview.{key} must be an integer from 1 to 3600 (seconds)")
+              for key in ("start_timeout", "cleanup_timeout")
+              for bad in (None, 0, -1, 3601, 5.0, True, "60", float("nan"), float("inf"))),
+        ]
+        for value, want in cases:
+            with self.subTest(value=value):
+                self.assertEqual(hs.validate_manifest(_v4(publish_preview=value)), [f"harness.json {want}"])
+
+    def test_older_schemas_refuse_the_recipe(self) -> None:
+        want = f"harness.json `publish_preview` requires schema_version 4 ({hs.MIGRATE_HINT})"
+        for manifest in (_v2(publish_preview=RECIPE), _v3(publish_preview=RECIPE), _v3(publish_preview=None)):
+            with self.subTest(manifest=manifest):
+                self.assertEqual(hs.version_key_errors(manifest), [want])
+                with self.assertRaisesRegex(ValueError, "cannot migrate"):
+                    hs.migrate_manifest(manifest)
+
+
+class TestPreviewRecipeDigest(unittest.TestCase):
+    """The approval digest pins the raw recipe. Grants here are in-memory records, so this runs in a worker too."""
+
+    MANIFEST = _v4(hooks=[{"name": "lint", "kind": "static_check", "command": "make lint"}])
+
+    def _grant(self, **fields: Any) -> dict[str, Any]:
+        digest, commands = ha.compute_harness_command_digest({**self.MANIFEST, **fields})
+        return json.loads(json.dumps({"digest": digest, "commands": commands}))  # as the store returns it
+
+    def test_omission_keeps_the_digest_and_every_declared_difference_moves_it(self) -> None:
+        commands = {"setup_command": None, "doctor": ["true"], "hooks": ["make lint"], "mutation_proofs": [],
+                    "sensitivity_probes": [], "read_only_probe_commands": [], "setup_steps": None, "cache_env": None,
+                    "runtime": None}
+        self.assertEqual(ha.extract_harness_commands(self.MANIFEST), commands)
+        payload = json.dumps({"schema_version": 1, **commands}, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(self._grant()["digest"], hashlib.sha256(payload.encode()).hexdigest())
+        variants: list[Any] = [
+            RECIPE, None, {}, {**RECIPE, "kind": "artifact"}, {**RECIPE, "start": ["tools/serve", "a  b"]},
+            {**RECIPE, "cleanup": ["tools/stop", "x"]}, {**RECIPE, "run_setup": True}, {**RECIPE, "run_setup": False},
+            {**RECIPE, "start_timeout": 300}, {**RECIPE, "start_timeout": 301}, {**RECIPE, "cleanup_timeout": 60},
+        ]
+        digests = [self._grant()["digest"], *(self._grant(publish_preview=v)["digest"] for v in variants)]
+        self.assertEqual(len(set(digests)), len(digests))
+        self.assertEqual(self._grant(publish_preview=dict(reversed(RECIPE.items())))["digest"], digests[1])
+
+    def test_grants_coexist_and_only_the_exact_recipe_matches(self) -> None:
+        plain, live = self._grant(), self._grant(publish_preview=RECIPE)
+        edited = self._grant(publish_preview={**RECIPE, "cleanup": ["true"]})
+        grants = ha.entry_grants({"grants": [plain, live]})
+        assert grants is not None
+        for grant, want in ((plain, True), (live, True), (edited, False)):
+            with self.subTest(digest=grant["digest"]):
+                record = ha.select_grant(grants, grant["digest"])
+                self.assertIs(ha.evaluate_approval_match(grant["digest"], record)[0], want)
+        forged = {**live, "commands": {**live["commands"], "publish_preview": edited["commands"]["publish_preview"]}}
+        self.assertFalse(ha.valid_grant(forged))
+
+    def test_an_approved_recipe_authorizes_no_other_command(self) -> None:
+        grant = self._grant(publish_preview=RECIPE)
+
+        def allowed(command: Any) -> bool:
+            return ha.evaluate_approval_match(grant["digest"], grant, required_commands=[command])[0]
+
+        self.assertTrue(allowed("make lint"))
+        self.assertTrue(allowed({"publish_preview": RECIPE}))
+        for command in (RECIPE["start"], RECIPE["cleanup"], "tools/stop", {"cwd": ".", "argv": RECIPE["cleanup"]}, RECIPE,
+                        {"publish_preview": {**RECIPE, "run_setup": True}}):
+            with self.subTest(command=command):
+                self.assertFalse(allowed(command))
+
+
+class TestPreviewRecipeHarness(unittest.TestCase):
+    """The recipe through real `.factonio/` files and on the surfaces where the owner reviews commands."""
+
+    def test_force_regeneration_and_migrate_keep_the_recipe_and_refuse_an_invalid_one(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, check_harness, migrate_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            _save(repo, {**data, "publish_preview": RECIPE})
+            _commit_all(repo, "recipe")
+            self.assertTrue(migrate_harness(str(repo))["already_current"])
+            self.assertTrue(bootstrap_verify_harness(str(repo), force=True)["written"])
+            self.assertEqual(json.dumps(_load(repo)["publish_preview"]), json.dumps(RECIPE))
+            self.assertEqual(check_harness(str(repo))["errors"], [])
+            _save(repo, {**data, "publish_preview": None})
+            before = _manifest_path(repo).read_bytes()
+            self.assertFalse(check_harness(str(repo))["ok"])
+            with self.assertRaisesRegex(ValueError, "Refusing to regenerate over invalid setup fields: harness.json "
+                                                    "publish_preview must be an object"):
+                bootstrap_verify_harness(str(repo), force=True)
+            self.assertEqual(_manifest_path(repo).read_bytes(), before)
+
+    def test_owner_review_shows_the_recipe_without_host_paths(self) -> None:
+        from factonio.entrypoints.commands_harness import print_harness
+        from factonio.projections.repos import HarnessFacts, harness_view
+
+        recipe = {**RECIPE, "start": ["/home/owner/serve", "--port"]}
+        shown = {**RECIPE, "start": ["<path>", "--port"]}
+        plain = ha.compute_harness_command_digest(_v4())
+        digest, commands = ha.compute_harness_command_digest(_v4(publish_preview=recipe))
+        view = harness_view("svc", HarnessFacts(checkout=True, present=True, digest=digest, commands=commands,
+                                                grants=({"digest": plain[0], "commands": plain[1]},)), worker=False)
+        self.assertFalse(view["approved"])
+        self.assertEqual([json.loads(c) for c in view["added_commands"]], [{"publish_preview": shown}])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            print_harness("approve", {"repo": "svc", "approval_key": "repo:svc", "digest": digest,
+                                      "commands": commands})
+        self.assertIn(f"  publish_preview: {json.dumps(shown, sort_keys=True)}\n", out.getvalue())
+        self.assertNotIn("/home/owner", out.getvalue())
 
 
 if __name__ == "__main__":
