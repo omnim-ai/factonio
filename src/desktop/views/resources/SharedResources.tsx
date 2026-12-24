@@ -60,7 +60,10 @@ export function SharedResources({ ctx, policy, onRetryPolicy }: { ctx: PluginCon
   const feed = useResourceFeed(ctx, supported)
   const editor = useResourceEditor(ctx)
   useEffect(() => { editor.guard(writable, policy) }, [editor, writable, policy])
-  useEffect(() => () => editor.leave(), [editor])
+  useEffect(() => {
+    editor.takeFocus() // asked for while no view was mounted (a save that ended elsewhere): focus has moved on
+    return () => editor.leave()
+  }, [editor])
   const { register, within } = useFocusKeys(() => editor.takeFocus(), ['retry', 'keep', 'check', 'edit', 'title'])
   const retry = () => {
     if (policy !== 'ok') onRetryPolicy()

@@ -189,6 +189,38 @@ describe('the Shared Resources draft', () => {
     expect([d.editor.notice, d.editor.current, d.feed.error?.message]).toEqual(['Host pools saved.', sorted, 'Down.'])
   })
 
+  test('the saved notice lasts until a manual refresh, or a later failed read or other list', async () => {
+    const after = listOf(pool('gpu', 2))
+    const saved = async () => {
+      const d = await drafting()
+      await d.review(['gpu', 2])
+      void d.editor.confirm()
+      await d.write().answer({ confirmed: true, revision: after.revision, resources: limits(['gpu', 2]), preview: null })
+      await d.read().answer(after)
+      elapse()
+      await d.read().answer(listOf(pool('gpu', 2, [1]))) // the same list, now in use
+      expect(d.editor.notice).toBe('Host pools saved.')
+      return d
+    }
+    const manual = await saved()
+    manual.feed.refresh()
+    expect([manual.editor.notice, manual.feed.announce]).toEqual(['', 'Refreshing…'])
+    for (const settle of [(d: Awaited<ReturnType<typeof saved>>) => d.read().reject(refusal(503, 'Down.')), (d: Awaited<ReturnType<typeof saved>>) => d.read().answer(BASE)]) {
+      const d = await saved()
+      elapse()
+      await settle(d)
+      expect(d.editor.notice).toBe('')
+    }
+    // A second save is reported on its own terms, not judged by the first one's.
+    const again = await saved()
+    again.editor.open()
+    await again.review(['gpu', 3])
+    void again.editor.confirm()
+    await again.write().answer({ confirmed: true, revision: 'r:gpu=3', resources: limits(['gpu', 3]), preview: null })
+    await again.read().answer(listOf(pool('gpu', 3)))
+    expect(again.editor.notice).toBe('Host pools saved.')
+  })
+
   test('a read that started before the save cannot bring the old list back', async () => {
     const d = await drafting()
     await d.review(['gpu', 2])

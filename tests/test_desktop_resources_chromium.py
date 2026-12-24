@@ -42,6 +42,13 @@ FIT_JS = r"""(() => {
 HOST_JS = """window.__list = {list}; window.__fcRestFault = (path) => path !== '/v2/resources' || window.__harnessRequests.at(-1).method === 'PUT' ? undefined
   : window.__list ? Promise.resolve(window.__list) : Promise.reject({{ status: 503, body: {{ detail: {{ code: 'store_unavailable', message: 'Store down.' }} }} }});"""
 
+# Accepts every `/v2/resources` write after `{ms}` ms; reads keep the fault installed before.
+WRITE_JS = """window.__reads = window.__fcRestFault; window.__fcRestFault = (path) => {{
+  const last = window.__harnessRequests.at(-1);
+  if (path !== '/v2/resources' || last.method !== 'PUT') return window.__reads(path);
+  const {{ confirmed, revision, resources }} = last.body;
+  return new Promise(done => setTimeout(() => done({{ confirmed, revision, resources, preview: confirmed ? null : 'proof' }}), {ms}));
+}}; 0"""
 
 def _list(**pools: int) -> str:
     rows = [{"name": n, "capacity": c, "in_use": 0, "holders": [], "waiting": []} for n, c in sorted(pools.items())]
@@ -69,6 +76,17 @@ class _Session:
     def click(self, action: str, ms: int = 400) -> dict[str, Any]:
         self.page.evaluate(f"document.querySelector('.fc2-page [data-action={action}]').click()")
         return self.read(ms)
+
+    def mouse(self, x: float, y: float, count: int = 1) -> None:
+        """One real left click at a point; `count` 2 is the second click of a double-click."""
+        for kind in ("mousePressed", "mouseReleased"):
+            self.page.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": count})
+
+    def section(self, value: str, ms: int = 400) -> dict[str, Any]:
+        """Open a Settings section by keyboard: `list` (no resource surface) or `policy`."""
+        self.page.evaluate(f"document.querySelector('.fc2-seg-btn[data-value={value}]').focus()")
+        self.page.press("Enter", ms)
+        return self.read() if value == "policy" else {}
 
     def press(self, *keys: str, ms: int = 400) -> dict[str, Any]:
         for key in keys:
@@ -161,6 +179,53 @@ def _safety(s: _Session) -> dict[str, Any]:
     s.page.evaluate(f"window.__list = {_list(browser=4, gpu=2, macos=1)}")
     out["conflict"] = s.click("retry")
     out["kept"] = s.click("keep-draft")
+    return out
+
+
+def _double_click(s: _Session, delay: int, below: int, then: str) -> dict[str, Any]:
+    """Double-click Review replacement `below` px under its top edge, one of three pools removed, then activate Confirm."""
+    s.open(f"{EDITOR}&scene=resources-editor")
+    s.run(HOST_JS.format(list=_list(p0=1, p1=1, p2=1)))
+    s.section("list")
+    s.section("policy")
+    s.click("edit-pools", 60)
+    s.click("remove-pool", 60)
+    s.page.evaluate(WRITE_JS.format(ms=delay))
+    left, top = s.page.evaluate("(({ left, top }) => [left, top])(document.querySelector('.fc2-res [data-action=review-pools]').getBoundingClientRect())")
+    x, y = left + 20, top + below
+    s.mouse(x, y)
+    s.page.settle(120)
+    under = s.page.evaluate(f"document.elementFromPoint({x}, {y}).closest('[data-action]')?.dataset.action")
+    s.mouse(x, y, 2)
+    out = {"under": under, "double": s.read(600)}
+    if then == "click":
+        s.mouse(x, y)
+        out["then"] = s.read(400)
+    else:
+        s.page.evaluate("document.querySelector('.fc2-res [data-action=confirm-pools]')?.focus()")
+        out["then"] = s.press(then)
+    return out
+
+
+DOUBLE_CLICKS = ((20, 24, "click"), (60, 24, "Enter"), (60, 24, "Space"), (20, 4, "Enter"))
+
+
+def _after(s: _Session) -> dict[str, Any]:
+    out: dict[str, Any] = {case: _double_click(s, *case) for case in DOUBLE_CLICKS}
+    # Leave while the save runs and come back after its answer.
+    s.open(f"{EDITOR}&scene=resources-editor")
+    s.click("edit-pools")
+    s.click("remove-pool")
+    s.click("review-pools")
+    s.click("confirm-pools", 0)
+    s.section("list", 600)
+    out["returned"] = s.section("policy")
+    out["returned-focus"] = s.page.evaluate("document.activeElement.dataset.value")
+    s.run(HOST_JS.format(list="null"))
+    s.section("list")
+    out["failed"] = s.section("policy")
+    s.page.evaluate(f"window.__list = {_list(other=9)}")
+    out["retried"] = s.click("retry")
     return out
 
 
@@ -283,6 +348,34 @@ class TestDraftSafetyInChromium(_Chromium):
         self.assertIn("macos added (1 slot)", conflict["alerts"][0])
         self.assertEqual((kept["alerts"], kept["inputs"], kept["actions"]["review-pools"], kept["focus"]), ([], conflict["inputs"], True, "review-pools"))
         self.assertEqual(kept["puts"], conflict["puts"])
+
+
+class TestReviewGestureAndSavedNoticeInChromium(_Chromium):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.drive(_after)
+
+    def test_a_double_click_on_review_never_confirms_and_a_separate_activation_does_once(self):
+        kept = [{"name": "p1", "capacity": 1}, {"name": "p2", "capacity": 1}]
+        for case in DOUBLE_CLICKS:
+            with self.subTest(case):
+                got = self.out[case]
+                if case[1] == 24:
+                    self.assertEqual(got["under"], "confirm-pools")  # else the second click proves nothing
+                double, then = got["double"], got["then"]
+                self.assertEqual(([p["confirmed"] for p in double["puts"]], double["removed"]), ([False], ["p0 (1 slot)"]))
+                self.assertIn("confirm-pools", double["actions"])
+                self.assertEqual([(p["confirmed"], p["resources"]) for p in then["puts"]], [(False, kept), (True, kept)])
+                self.assertEqual(then["puts"][1]["preview"], "proof")
+
+    def test_a_save_that_ends_elsewhere_is_reported_without_taking_focus(self):
+        got = self.out["returned"]
+        self.assertEqual((got["status"], got["pools"], self.out["returned-focus"]), ("Host pools saved.", ["gpu 2 slots"], "policy"))
+
+    def test_the_saved_notice_gives_way_to_later_readings(self):
+        failed, retried = self.out["failed"], self.out["retried"]
+        self.assertEqual((failed["states"], failed["status"]), (["stale"], ""))
+        self.assertEqual((retried["status"], retried["pools"]), ("Resources refreshed.", ["other 9 slots"]))
 
 
 class TestResourcesFitInChromium(_Chromium):

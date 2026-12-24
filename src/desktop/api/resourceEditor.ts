@@ -21,6 +21,8 @@ export interface PoolChange { readonly name: string; readonly from: number | nul
 
 interface HostList { readonly revision: string; readonly pools: readonly ResourceLimitV2[] }
 type Reply = { readonly data: ResourceReplacementResponse } | { readonly error: V2ClientError }
+/** The last save: its list and revision, the first read `seq` that reflects it, and the manual refreshes before it. */
+interface Saved extends HostList { readonly after: number; readonly refreshes: number }
 interface Review { readonly pools: readonly ResourceLimitV2[]; readonly preview: string }
 
 const limitsOf = (pools: readonly ResourceLimitV2[]): ResourceLimitV2[] => pools.map(({ name, capacity }) => ({ name, capacity }))
@@ -50,7 +52,7 @@ export class ResourceEditor extends Emitter {
   notice = ''
   /** The host list the draft replaces. */
   base: HostList = { revision: '', pools: [] }
-  private saved: { readonly pools: readonly ResourceLimitV2[]; readonly after: number } | null = null
+  private saved: Saved | null = null
   private policy: PolicyHealth = 'loading'
   private writable = false
   private stuck = false
@@ -160,7 +162,7 @@ export class ResourceEditor extends Emitter {
 
   cancel(): void {
     if (this.rows === null || this.pending !== null) return
-    this.close('')
+    this.close()
     this.emit()
   }
 
@@ -204,8 +206,9 @@ export class ResourceEditor extends Emitter {
     const reply = await this.send('saving', { ...terms, confirmed: true })
     if ('error' in reply) this.refuse(reply.error, review.pools.map(p => rows.find(r => r.name === p.name)?.id), 'Save not verified.')
     else {
-      this.close('Host pools saved.')
-      this.saved = { pools: limitsOf(reply.data.resources), after: this.feed.supersede() }
+      this.close()
+      this.saved = { pools: limitsOf(reply.data.resources), revision: reply.data.revision, after: this.feed.supersede(), refreshes: this.feed.refreshes }
+      this.notice = 'Host pools saved.'
     }
     this.settle()
   }
@@ -233,11 +236,11 @@ export class ResourceEditor extends Emitter {
     this.dropReview()
   }
 
-  private close(notice: string): void {
+  private close(): void {
     this.rows = null
     this.errors = new Map()
     this.failure = null
-    this.notice = notice
+    this.notice = ''
     this.focusKey = 'edit'
     this.dropReview()
   }
@@ -286,8 +289,18 @@ export class ResourceEditor extends Emitter {
     this.focusKey = `${field}:${id}`
   }
 
+  /** Drop a saved notice that no longer describes the page: after a manual refresh, or, once a read has reflected the
+   * save, a failed read or another list. Until then a failed read leaves the save reported beside its own warning. */
+  private retireSaved(): void {
+    const { rows, saved, feed: { reading, error, refreshes } } = this
+    if (rows !== null || saved === null) return
+    const moved = reading !== null && reading.seq >= saved.after && (error !== null || reading.data.revision !== saved.revision)
+    if (moved || refreshes !== saved.refreshes) this.notice = ''
+  }
+
   /** Re-derive what the latest reads allow: a draft that cannot be confirmed now loses its review for good. */
   private settle(): void {
+    this.retireSaved()
     const stuck = this.rows !== null && (this.block !== null || this.changed)
     if (stuck && this.pending !== 'saving') this.dropReview()
     if (this.pending === null && stuck !== this.stuck) {

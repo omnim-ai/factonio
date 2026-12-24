@@ -9671,6 +9671,7 @@ class ResourceFeed extends Emitter {
   reading = null;
   error = null;
   announce = "";
+  refreshes = 0;
   seq = 0;
   floor = 0;
   watchers = 0;
@@ -9710,6 +9711,7 @@ class ResourceFeed extends Emitter {
   }
   refresh() {
     this.manual = true;
+    this.refreshes++;
     this.announce = "Refreshing…";
     this.emit();
     this.read();
@@ -10273,7 +10275,7 @@ class ResourceEditor extends Emitter {
   cancel() {
     if (this.rows === null || this.pending !== null)
       return;
-    this.close("");
+    this.close();
     this.emit();
   }
   keepAgainstLatest() {
@@ -10317,8 +10319,9 @@ class ResourceEditor extends Emitter {
     if ("error" in reply)
       this.refuse(reply.error, review.pools.map((p) => rows.find((r) => r.name === p.name)?.id), "Save not verified.");
     else {
-      this.close("Host pools saved.");
-      this.saved = { pools: limitsOf(reply.data.resources), after: this.feed.supersede() };
+      this.close();
+      this.saved = { pools: limitsOf(reply.data.resources), revision: reply.data.revision, after: this.feed.supersede(), refreshes: this.feed.refreshes };
+      this.notice = "Host pools saved.";
     }
     this.settle();
   }
@@ -10342,11 +10345,11 @@ class ResourceEditor extends Emitter {
     this.notice = "";
     this.dropReview();
   }
-  close(notice) {
+  close() {
     this.rows = null;
     this.errors = new Map;
     this.failure = null;
-    this.notice = notice;
+    this.notice = "";
     this.focusKey = "edit";
     this.dropReview();
   }
@@ -10389,7 +10392,16 @@ class ResourceEditor extends Emitter {
     this.errors = new Map([[id, { [field]: `${LABEL[field]} ${at[3]}` }]]);
     this.focusKey = `${field}:${id}`;
   }
+  retireSaved() {
+    const { rows, saved, feed: { reading, error, refreshes } } = this;
+    if (rows !== null || saved === null)
+      return;
+    const moved = reading !== null && reading.seq >= saved.after && (error !== null || reading.data.revision !== saved.revision);
+    if (moved || refreshes !== saved.refreshes)
+      this.notice = "";
+  }
   settle() {
+    this.retireSaved();
     const stuck = this.rows !== null && (this.block !== null || this.changed);
     if (stuck && this.pending !== "saving")
       this.dropReview();
@@ -10623,8 +10635,9 @@ function PoolReview({ editor, pools, register }) {
             className: "fc2-btn fc2-btn--pri",
             "data-action": "confirm-pools",
             "aria-disabled": saving ? "true" : undefined,
-            onClick: () => {
-              editor.confirm();
+            onClick: (e) => {
+              if (e.detail <= 1)
+                editor.confirm();
             },
             children: saving ? "Saving…" : "Confirm"
           }, "s")
@@ -10764,7 +10777,10 @@ function SharedResources({ ctx, policy, onRetryPolicy }) {
   useEffect(() => {
     editor.guard(writable, policy);
   }, [editor, writable, policy]);
-  useEffect(() => () => editor.leave(), [editor]);
+  useEffect(() => {
+    editor.takeFocus();
+    return () => editor.leave();
+  }, [editor]);
   const { register, within } = useFocusKeys(() => editor.takeFocus(), ["retry", "keep", "check", "edit", "title"]);
   const retry = () => {
     if (policy !== "ok")

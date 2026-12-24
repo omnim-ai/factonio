@@ -43,6 +43,8 @@ export class ResourceFeed extends Emitter {
   error: V2ClientError | null = null
   /** What a screen reader hears of a requested refresh or a recovery; an ordinary poll says nothing. */
   announce = ''
+  /** How many refreshes were requested by hand. */
+  refreshes = 0
   private seq = 0
   /** Only a reading of a request started at or after this one counts as current (`supersede`). */
   private floor = 0
@@ -78,6 +80,7 @@ export class ResourceFeed extends Emitter {
   /** The Refresh and Retry controls: read now, or share the read in flight. */
   refresh(): void {
     this.manual = true
+    this.refreshes++
     this.announce = 'Refreshing…'
     this.emit()
     void this.read()
