@@ -1215,7 +1215,12 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
   .fc2-res-label { display: block; }
   .fc2-res-meter { max-width: none; }
   .fc2-res-row { grid-template-columns: minmax(0, 1fr) 90px; padding: 12px; }
+  .fc2-res .fc2-btn { flex: 0 1 auto; white-space: normal; }
   .fc2-res-row > .fc2-btn { justify-self: start; margin-top: 0; }
+}
+@container (max-width: 240px) {
+  .fc2-res-row { grid-template-columns: minmax(0, 1fr); }
+  .fc2-res-pairs > li { flex-direction: column; gap: 0; padding-inline: 8px; }
 }
 @media (forced-colors: active) { .fc2-res :is(.fc2-res-board, .fc2-res-pairs, .fc2-res-rows, .fc2-res-warn, .fc2-res-meter) { border-color: CanvasText; } .fc2-res-meter { border: 1px solid; } .fc2-res-meter > div { background: CanvasText; } }
 

@@ -38,6 +38,16 @@ FIT_JS = r"""(() => {
     clipped: boxes.filter(e => e.getBoundingClientRect().right > edge.right + 0.5 || (e.tagName !== 'INPUT' && e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== 'inline')).map(e => e.className || e.tagName),
     columns: getComputedStyle(res.querySelector('.fc2-res-pool, .fc2-res-row')).gridTemplateColumns.split(' ').length, scheme: getComputedStyle(document.documentElement).colorScheme };
 })()"""
+# Each pool row as drawn: tops of Name, Capacity and Remove, per-field room and need for its text, and whether the label (one
+# line) and any error can be seen once scrolled to.
+ROWS_JS = r"""(() => {
+  const seen = e => { e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return document.elementFromPoint(r.left + 2, r.top + r.height / 2) === e && document.elementFromPoint(r.right - 2, r.top + r.height / 2) === e; };
+  const need = e => { const c = document.createElement('canvas').getContext('2d'); c.font = getComputedStyle(e).font; return c.measureText(e.value).width; };
+  const room = e => { const c = getComputedStyle(e); return e.getBoundingClientRect().width - ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((n, k) => n + parseFloat(c[k]), 0); };
+  return [...document.querySelectorAll('.fc2-res-row')].map(row => ({ tops: [...row.children].map(e => e.getBoundingClientRect().top - row.getBoundingClientRect().top),
+    fields: [...row.querySelectorAll('.fc2-field')].map(f => { const input = f.querySelector('input'), label = f.querySelector('label'), error = f.querySelector('.fc2-err');
+      return { value: input.value, room: room(input), need: need(input), label: seen(label) && label.offsetHeight <= 16, error: error && seen(error) }; }) }));
+})()"""
 # Answers `/v2/resources` reads from `window.__list` (a rejection when null), leaving writes to the scene.
 HOST_JS = """window.__list = {list}; window.__fcRestFault = (path) => path !== '/v2/resources' || window.__harnessRequests.at(-1).method === 'PUT' ? undefined
   : window.__list ? Promise.resolve(window.__list) : Promise.reject({{ status: 503, body: {{ detail: {{ code: 'store_unavailable', message: 'Store down.' }} }} }});"""
@@ -62,11 +72,11 @@ class _Session:
     def __init__(self, page: Any, base: str) -> None:
         self.page, self.base = page, base
 
-    def open(self, query: str, width: int = 1060, height: int = 1100) -> dict[str, Any]:
+    def open(self, query: str, width: int = 1060, height: int = 1100, host_nav: bool = False) -> dict[str, Any]:
         self.page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
         self.page.goto(f"{self.base}/__harness/dashboard.html?{query}")
-        # Narrow widths measure the page itself, without the mock host's own navigation column.
-        self.page.evaluate("document.head.insertAdjacentHTML('beforeend', '<style>.hd-nav{display:none!important}</style>')")
+        if not host_nav:  # measure the page itself, without the mock host's own navigation column
+            self.page.evaluate("document.head.insertAdjacentHTML('beforeend', '<style>.hd-nav{display:none!important}</style>')")
         return self.read(300)
 
     def read(self, ms: int = 0) -> dict[str, Any]:
@@ -319,6 +329,31 @@ def _fit(s: _Session) -> dict[str, Any]:
     return out
 
 
+def _shell(s: _Session) -> dict[str, Any]:
+    """The editor beside the host's own navigation column: rename a pool, add one, and have the added name refused."""
+    out: dict[str, Any] = {}
+    for theme in ("dark", "light"):
+        for width in (360, 390, 480):
+            s.open(f"{EDITOR}&scene=resources-editor&theme={theme}", width, 1000, host_nav=True)
+            nav = s.page.evaluate("document.querySelector('.hd-nav').offsetWidth")
+            s.click("edit-pools")
+            s.focus("Name, pool 1")
+            s.type("chromium")
+            s.click("add-pool")
+            s.type("Linux")
+            s.focus("Capacity, pool 3")
+            s.type("8")
+            read = s.click("review-pools")
+            out[f"{theme} {width}"] = {"nav": nav, "read": read, "fit": s.page.evaluate(FIT_JS), "rows": s.page.evaluate(ROWS_JS)}
+            # The same names in the conflict panel, the narrowest place the host list is shown.
+            s.run(HOST_JS.format(list=_list(browser=4, gpu=2, macos=1)))
+            s.section("list")
+            s.section("policy")
+            out[f"{theme} {width}"]["listed"] = s.page.evaluate("[...document.querySelectorAll('.fc2-res-pairs code')].map(e => [e.textContent, e.getClientRects().length, e.offsetHeight])")
+            out[f"{theme} {width}"]["conflict"] = s.page.evaluate(FIT_JS)["clipped"]
+    return out
+
+
 class _Chromium(unittest.TestCase):
     out: dict[str, Any]
 
@@ -494,6 +529,29 @@ class TestResourcesFitInChromium(_Chromium):
                 self.assertEqual((got["scheme"], got["low"], got["small"], got["clipped"]), (theme, [], 0, []))
                 self.assertGreater(got["texts"], 8)
                 self.assertEqual(got["columns"], {("board", "360"): 1, ("board", "1060"): 3, ("editor", "360"): 2, ("editor", "1060"): 3}[(surface, width)])
+
+
+class TestEditorBesideTheHostNavigationInChromium(_Chromium):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.drive(_shell)
+
+    def test_names_stay_readable_and_fields_stack_only_when_two_do_not_fit(self):
+        for name, got in self.out.items():
+            theme, width = name.split()
+            with self.subTest(name):
+                fit, rows = got["fit"], got["rows"]
+                self.assertEqual((got["nav"], fit["scheme"], fit["low"], fit["small"], fit["clipped"]), (172, theme, [], 0, []))
+                self.assertEqual((got["read"]["inputs"], got["read"]["focus"]), (["chromium", "4", "gpu", "2", "Linux", "8"], "Name, pool 3"))
+                for row in rows:
+                    top, capacity, remove = row["tops"]
+                    self.assertGreater(remove, capacity)
+                    (self.assertEqual if width == "480" else self.assertLess)(top, capacity)
+                    for field in row["fields"]:
+                        self.assertGreaterEqual(field["room"], field["need"], field)
+                        self.assertTrue(field["label"], field)
+                self.assertEqual([[f["error"] for f in row["fields"]] for row in rows], [[None, None], [None, None], [True, None]])
+                self.assertEqual((got["listed"], got["conflict"]), ([["browser", 1, 20], ["gpu", 1, 20], ["macos", 1, 20]], []))
 
 
 if __name__ == "__main__":
