@@ -433,7 +433,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
     def test_spawn_excludes_managed_worktrees_before_creating_the_card_and_replay_skips_it(self):
         from factonio import repos
         from factonio.foundation import store_kanban
-        from factonio.orchestrator import build, spawn_build_card
+        from factonio.orchestrator import plan_checkpoint, spawn_build_card
 
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = StackFixture(home)
@@ -451,7 +451,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
                 return real_create(*args, **kw)
 
             with mock.patch("factonio.repos.ensure_worktrees_excluded", ensure), \
-                    mock.patch.object(build, "create_workstream_task", create):
+                    mock.patch.object(plan_checkpoint, "create_workstream_task", create):
                 first = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A", "Do A", idempotency_key="k-a")
                 replay = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A", "Do A", idempotency_key="k-a")
             self.assertEqual(order[:2], [f"ensure:{fx.local}", "create"])
