@@ -14,6 +14,7 @@ _integration = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.integ
 _mirror = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.integration_mirror")
 _vocabulary = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.vocabulary")
 
+_UNAVAILABLE = (503, "store_unavailable")
 _STATUS = {"invalid": (422, "invalid_request"), "forbidden": (403, "forbidden"), "not_found": (404, "not_found"),
            "conflict": (409, "conflict"), "forge": (502, "forge_unavailable")}
 
@@ -39,7 +40,7 @@ def patch_integration(workstream: str, payload: Any, served: Callable[[Any], Any
     try:
         res = _integration.change_integration_branch(workstream, branch, actor="human", binding_revision=revision)
     except _mirror.IntegrationRefused as exc:
-        raise _refusal(served, *_STATUS[exc.kind], str(exc)) from None
+        raise _refusal(served, *_STATUS.get(exc.kind, _UNAVAILABLE), str(exc)) from None
     except (_vocabulary.StateUnknown, OSError, ValueError):  # their text can name host paths
-        raise _refusal(served, 503, "store_unavailable", "A store that governs this Workstream is unavailable.") from None
+        raise _refusal(served, *_UNAVAILABLE, "A store that governs this Workstream is unavailable.") from None
     return validation.scrub_public({k: res[k] for k in ("ok", "workstream", "integration_branch", "binding_revision")})
