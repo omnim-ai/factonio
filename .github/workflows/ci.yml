@@ -183,7 +183,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
           # Coverage data stays outside the checkout so the harness's read-only probes see a clean tree.
           COV_DIR: ${{ runner.temp }}/factonio-coverage
-          # tests/test_owner_cli_e2e.py fails instead of skipping its owner-context CLI flows.
+          # tests/test_owner_cli_e2e.py and tests/test_v2_resources.py fail instead of skipping their owner-context flows.
           FACTONIO_REQUIRE_OWNER_CLI_TESTS: "1"
           FULL_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_suite }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

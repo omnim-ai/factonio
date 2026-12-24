@@ -37,6 +37,8 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_policy": ("GET", "/v2/policy"),
     "v2_refresh": ("POST", "/v2/refresh"),
     "v2_repos": ("GET", "/v2/repos"),
+    "v2_resources": ("GET", "/v2/resources"),
+    "v2_resources_write": ("PUT", "/v2/resources"),
     "v2_trail": ("GET", "/v2/trail"),
     "v2_trail_decisions": ("POST", "/v2/trail/decisions"),
     "v2_workstreams": ("GET", "/v2/workstreams"),

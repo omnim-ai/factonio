@@ -866,6 +866,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "harness.gaps": frozenset(),
     "harness.flags": frozenset(),
     "harness.resource_queue": frozenset(),
+    "harness.resource_policy": frozenset(),
     "harness.o11y_starter": frozenset(),
     "harness.arch_starter": frozenset(),
     "harness.structure_starter": frozenset(),
@@ -1074,7 +1075,7 @@ class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
     def test_v2_get_routes_reach_no_write_or_kick_helper(self):
         violations = _v2_route_violations(_source("dashboard.plugin_api"))
         self.assertTrue({"v2_events", "v2_meta_taxonomy", "v2_repos", "v2_repo", "v2_repo_harness", "v2_policy",
-                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox", "v2_inbox_item"}
+                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox", "v2_inbox_item", "v2_resources"}
                         <= set(violations), violations)
         self.assertEqual({k: v for k, v in violations.items() if v}, {})
 
@@ -1361,7 +1362,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies", "ci_snapshot_freshness", "v2_ci_freshness",
               "rejection_retry", "rejection_retry_fresh", "rejection_retry_mixed", "rejection_retry_repos",
               "rejection_retry_stamps", "v2_rejection_retirement", "v2_stack_run_evidence", "rejection_dismissal",
-               "rejection_dismissal_owner"),
+               "rejection_dismissal_owner", "v2_resources"),
     **_domain("desktop-ui", "dashboard_dependencies_chromium", "desktop_capture_scene_routing", "desktop_plugin", "desktop_rail_chromium",
               "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),

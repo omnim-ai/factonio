@@ -7,7 +7,8 @@ holder, so a dead or cancelled request stops counting without a timeout, and a s
 lock belongs to the open file: a duplicate of `ResourceLease.fd` held elsewhere keeps the slots after `close`.
 
 An `flock` on the directory itself serializes every state change and is never held while waiting or running. The
-directory must not be deleted while jobs run. Finish running jobs before lowering a capacity or removing a pool.
+directory must not be deleted while jobs run. `replace_policy` saves the owner's reviewed pools under that same lock
+and refuses to lower or remove a pool with live requests. Before editing the file by hand, let such a pool drain.
 """
 
 from __future__ import annotations
@@ -16,13 +17,17 @@ import contextlib
 import fcntl
 import os
 import re
+import secrets
 import stat
 import time
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
-from ...config.config import PLUGIN_ID
+from ...config.config import PLUGIN_ID, in_worker_context
 from ...foundation.store_kanban import get_root_hermes_home_path
 from ..checked_directory import DIR_OPEN, open_checked_dir
+from ..resource_policy import (
+    STALE, Replacement, ReplacementConflict, check_replacement, encode_policy, preview_proof,
+)
 from ..resource_queue import (
     RESOURCE_NAME_RE, PoolState, ResourceError, ResourceRequest, Ticket, decode_ticket, encode_ticket, parse_policy,
     pool_state, pool_states, required_capacity,
@@ -38,6 +43,9 @@ _UNSAFE_POLICY = ("host resource policy must be a regular file with one link, ow
                   "others (chmod 600)")
 _NO_POLICY = "this host has no resource policy"
 _UNSAFE_STATE = "resource scheduling state has an unsafe owner, type or permissions"
+OWNER_ONLY = "Host resource pools are owner-only: a Factonio worker cannot change them."
+# Signs previews. Never stored, so a restart needs a fresh review; a new key after each save retires earlier previews.
+_PREVIEW_KEY = {"key": secrets.token_bytes(32)}
 
 
 @contextlib.contextmanager
@@ -68,12 +76,15 @@ def _read_all(fd: int) -> bytes:
     return raw
 
 
-def _open_data_dir() -> Optional[int]:
-    """The checked ``<root>/plugin-data/factonio`` descriptor, or None when it does not exist."""
+def _open_data_dir(create: bool) -> Optional[int]:
+    """The checked ``<root>/plugin-data/factonio`` descriptor, or None when it does not exist (made when ``create``)."""
     fd: Optional[int] = None
     try:
         fd = os.open(get_root_hermes_home_path(), DIR_OPEN & ~os.O_NOFOLLOW)
         for name, forbidden in (("plugin-data", 0o002), (PLUGIN_ID, 0o022)):
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, 0o700, dir_fd=fd)
             child = open_checked_dir(fd, name, forbidden, None, 0o700, _UNSAFE_STATE)
             os.close(fd)
             fd = child
@@ -87,8 +98,8 @@ def _open_data_dir() -> Optional[int]:
 
 
 @contextlib.contextmanager
-def _data_dir() -> Iterator[Optional[int]]:
-    fd = _open_data_dir()
+def _data_dir(*, create: bool = False) -> Iterator[Optional[int]]:
+    fd = _open_data_dir(create)
     try:
         yield fd
     finally:
@@ -248,8 +259,9 @@ def enqueue(request: ResourceRequest) -> ResourceLease:
     with _refusing(), _data_dir() as data:
         if data is None:
             raise ResourceError(_NO_POLICY)
-        capacity = _capacity(data, request)
+        _capacity(data, request)  # a refused request creates no queue
         with _queue(data, write=True) as queue:
+            capacity = _capacity(data, request)  # the owner may have replaced the pools while this waited for the lock
             live = _live_tickets(queue, request.name, reap=True).get(request.name, [])
             pool_state(request.name, capacity, live)
             seq = live[-1].seq + 1 if live else 1
@@ -275,14 +287,76 @@ def resource_slots(request: ResourceRequest) -> Iterator[ResourceLease]:
         lease.close()
 
 
+def _queue_exists(data: int) -> bool:
+    try:
+        os.stat(QUEUE_DIR, dir_fd=data, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _snapshot(data: Optional[int]) -> tuple[Optional[dict[str, int]], dict[str, list[Ticket]]]:
+    """The policy and every live ticket at one instant. Changes nothing."""
+    if data is None:
+        return None, {}
+    if not _queue_exists(data):
+        policy = _read_policy(data)
+        if not _queue_exists(data):  # else the first request arrived meanwhile: read both under its lock
+            return policy, {}
+    with _queue(data, write=False) as queue:
+        return _read_policy(data), _settled_tickets(queue)
+
+
 def read_pools() -> tuple[PoolState, ...]:
     """One coherent snapshot of every configured pool, ordered by name. Changes nothing."""
     with _refusing(), _data_dir() as data:
+        return pool_states(*_snapshot(data))
+
+
+def _publish_policy(data: int, current: Optional[dict[str, int]], raw: bytes) -> None:
+    """Atomically replace the policy file, still holding ``current``, with ``raw``; a failure leaves it as it was."""
+    partial = f".{POLICY_NAME}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_OPEN, 0o600, dir_fd=data)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if _read_policy(data) != current:  # edited by hand since the check
+            raise ReplacementConflict(STALE)
+        os.replace(partial, POLICY_NAME, src_dir_fd=data, dst_dir_fd=data)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(partial, dir_fd=data)
+        raise
+    with contextlib.suppress(OSError):  # already visible to every reader: no longer a failure to save
+        os.fsync(data)
+
+
+def replace_policy(request: Replacement, check_settings: Callable[[], None]) -> Optional[str]:
+    """Preview ``request`` (its proof is returned and nothing changes) or, when it carries that proof, save it.
+
+    Owner only (`PermissionError`). ``check_settings`` raises when the host's other settings are unusable. It runs
+    first and again under the lock that serializes saves with each other and with every queue change. Refusals
+    (`ResourceError`, `ReplacementConflict`) change neither the pools nor a ticket."""
+    if in_worker_context():
+        raise PermissionError(OWNER_ONLY)
+    check_settings()
+    with _refusing(), _data_dir() as data:
+        current, tickets = _snapshot(data)
+    check_replacement(request, current, tickets, _PREVIEW_KEY["key"])
+    if request.preview is None:
+        return preview_proof(_PREVIEW_KEY["key"], request)
+    if request.pools == (current or {}):
+        return None
+    with _refusing(), _data_dir(create=True) as data:
         if data is None:
-            return ()
-        try:
-            os.stat(QUEUE_DIR, dir_fd=data, follow_symlinks=False)
-        except FileNotFoundError:  # nothing was ever queued
-            return pool_states(_read_policy(data), {})
-        with _queue(data, write=False) as queue:
-            return pool_states(_read_policy(data), _settled_tickets(queue))
+            raise ResourceError("host resource state is unavailable: the Hermes home does not exist")
+        with _queue(data, write=True) as queue:
+            current = _read_policy(data)
+            check_replacement(request, current, _settled_tickets(queue), _PREVIEW_KEY["key"])
+            check_settings()
+            _publish_policy(data, current, encode_policy(request.pools))
+            _PREVIEW_KEY["key"] = secrets.token_bytes(32)
+    return None
