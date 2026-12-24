@@ -52,7 +52,7 @@ class _Gh(ask_suite.FakeGh):
 
     def __init__(self, source: str = "feat/a", base: str = "main", default: str = "main") -> None:
         super().__init__()
-        self.source, self.base, self.default = source, base, default
+        self.source, self.base, self.default, self.merged_base = source, base, default, base
 
     def __call__(self, args: list[str], **kwargs: Any) -> Any:
         proc = super().__call__(args, **kwargs)
@@ -62,6 +62,8 @@ class _Gh(ask_suite.FakeGh):
             body["data"]["repository"]["pullRequest"].update(headRefName=self.source, baseRefName=self.base,
                                                              isCrossRepository=False)
             proc.stdout = json.dumps(body)
+        elif args[:2] == ["pr", "view"]:
+            proc.stdout = json.dumps({**json.loads(proc.stdout), "baseRefName": self.merged_base})
         return proc
 
 
@@ -146,6 +148,12 @@ def _delivery(upstream: str = "acme/app", origin: str = "https://github.com/acme
 
 GITLAB = {"upstream": "https://gitlab.com/grp/sub/app", "origin": "https://gitlab.com/grp/sub/app.git",
           "fork": "git@gitlab.com:me/team/app.git", "fork_repo": "me/team/app"}
+
+
+SELF_HOSTED = {"upstream": "https://gitlab.internal:8443/group/repo", "origin": "https://gitlab.internal:8443/group/repo.git",
+               "fork": "https://gitlab.internal:8443/me/repo.git", "fork_repo": "me/repo", "forge": "gitlab"}
+SSH_ORIGINS = ((SELF_HOSTED, "git@gitlab.internal:group/repo.git", "group/repo"),
+               ({}, "ssh://git@ssh.github.com:443/acme/app.git", "acme/app"))
 
 
 class TestTargetConsentFlow(unittest.TestCase):
@@ -247,6 +255,28 @@ class TestTargetConsentFlow(unittest.TestCase):
                 fx.handlers[PUBLISH](args)
                 self.assertEqual(pushes, ["https://github.com/acme/app.git"])
 
+    def test_an_ssh_origin_of_the_registered_repository_is_a_direct_publish(self) -> None:
+        for config, url, repo in SSH_ORIGINS:
+            for policy in ("ask", "auto"):
+                with self.subTest(url=url, policy=policy), _delivery(publish_policy=policy, **config) as fx:
+                    fx.fork.git("remote", "set-url", "origin", url)
+                    if policy == "ask":
+                        self.assertIn(f"to remote origin ({repo})", fx.approve(PUBLISH, DIRECT))
+                    self.assertEqual((fx.run(PUBLISH, DIRECT), len(fx.calls)), ({"ok": True}, 1))
+
+    def test_an_expired_approval_never_hides_an_older_one_that_still_holds(self) -> None:
+        with _landing("github") as fx:
+            args, now = {**fx.args, "allow_stacked_merge": True}, [0.0]
+            with mock.patch.object(fx.gate, "_clock", lambda: now[0]):
+                first = fx.ask(args, base="main")
+                now[0] = 100.0
+                fx.approve(args, base="release")
+                fx.gate.post_approval_response(pattern_key=f"plugin_rule:{first['rule_key']}", choice="once")
+                now[0] = fx.gate.ESCALATION_TTL_SECONDS + 50.0  # the newest answer has expired, "release" has not
+                res, merges = fx.land(args, base="release")
+                self.assertEqual((res.get("merged"), merges), (True, 1), res)
+                self.assertEqual(fx.land(args, base="main")[1], 0, "the expired approval authorizes nothing")
+
     def test_an_approved_direct_landing_names_its_branches_and_merges_once(self) -> None:
         for forge in ("github", "gitlab"):
             for base, stacked in (("main", False), ("feat/parent", True)):
@@ -256,7 +286,7 @@ class TestTargetConsentFlow(unittest.TestCase):
                     for term in (f"onto branch {base} at head {SHA}", f"from {fx.repo} branch feat/a", f"target upstream: {fx.repo}"):
                         self.assertIn(term, message)
                     res, merges = fx.land(args, base=base)
-                    self.assertEqual((res["merged"], res["base_branch"], merges), (True, base, 1), res)
+                    self.assertEqual((res["ok"], res["merged"], res["base_branch"], merges), (True, True, base, 1), res)
                     self.assertEqual(fx.land(args, base=base)[1], 0, "one-shot")
 
     def test_an_auto_landing_may_still_omit_the_head_it_pins(self) -> None:
@@ -328,19 +358,22 @@ class _Landing:
         update_repo(self.repo, **fields)
 
     @contextlib.contextmanager
-    def live(self, source: str, base: str, default: str) -> Iterator[Any]:
-        """The Change as its forge reports it; yields a callable counting the merges sent."""
+    def live(self, source: str, base: str, default: str, merged_base: Optional[str] = None) -> Iterator[Any]:
+        """The Change as its forge reports it, merged onto ``merged_base`` (default: ``base``); yields a callable
+        counting the merges sent."""
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
 
         if self.forge == "github":
             gh = _Gh(source, base, default)
+            gh.merged_base = merged_base or base
             with mock.patch("factonio.repos._run_gh", gh):
                 yield lambda: len(gh.merge_flags())
             return
         state = ChangeState(forge="gitlab", change_id=21, state="open", head_sha=SHA, head_branch=source,
                             base_branch=base, mergeable=True, approved=True, is_cross_repository=False,
                             checks=(ChangeCheck("ci", "pass"),))
-        landed = LandResult(ok=True, change_id=21, method="squash", merged=True, landed_sha=OTHER)
+        landed = LandResult(ok=True, change_id=21, method="squash", merged=True, landed_sha=OTHER,
+                            merged_base_branch=merged_base or base)
         with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=state), \
                 mock.patch.object(GitLabForgeAdapter, "land_change", return_value=landed) as land:
             yield lambda: land.call_count
@@ -356,9 +389,9 @@ class _Landing:
         self.gate.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once")
         return str(out["message"])
 
-    def land(self, args: dict[str, Any], source: str = "feat/a", base: str = "main", default: str = "main"
-             ) -> tuple[dict[str, Any], int]:
-        with self.live(source, base, default) as merges:
+    def land(self, args: dict[str, Any], source: str = "feat/a", base: str = "main", default: str = "main",
+             merged_base: Optional[str] = None) -> tuple[dict[str, Any], int]:
+        with self.live(source, base, default, merged_base) as merges:
             return ask_suite._tool(LAND)(args), merges()
 
 
@@ -425,6 +458,49 @@ class TestTargetConsentGuard(unittest.TestCase):
             with self.subTest(change=change.__name__), _publishing("auto") as (fx, args, pushes):
                 change(fx)
                 refused(fx, args, pushes, "origin")
+
+    def test_an_ssh_remote_of_another_repository_is_never_a_direct_publish(self) -> None:
+        for (config, own, _), others in zip(SSH_ORIGINS, (
+            ("git@gitlab.internal:me/repo.git", "git@gitlab.internal:group/other.git", "git@gitlab.example:group/repo.git",
+             "https://gitlab.internal/group/repo.git"),
+            ("ssh://git@ssh.github.com:443/me/app.git", "ssh://git@ssh.github.com:443/acme/other.git",
+             "ssh://git@altssh.gitlab.com:443/acme/app.git", "https://ssh.github.com:8443/acme/app.git")), strict=True):
+            with _delivery(publish_policy="auto", **config) as fx:
+                for url in others:
+                    for push_only in (False, True):
+                        with self.subTest(url=url, push_only=push_only):
+                            fx.fork.git("remote", "set-url", "origin", own if push_only else url)
+                            fx.fork.git("remote", "set-url", "--push", "origin", url)
+                            self.assertEqual((fx.ask(PUBLISH, DIRECT) or {}).get("action"), "block")
+                            self._refused(fx, PUBLISH, DIRECT, "remote")
+
+    def test_a_malformed_branch_pin_is_refused_before_the_change_is_inspected(self) -> None:
+        from factonio.repos import land_change, publish_merge
+
+        for forge in ("github", "gitlab"):
+            with _landing(forge) as fx, fx.live("feat/a", "main", "main") as merges:
+                for pin in ("expected_base_branch", "expected_source_branch"):
+                    for value in ("feat/x\n", "", "--force", "a:b", 7):
+                        with self.subTest(forge=forge, pin=pin, value=value), \
+                                mock.patch("factonio.repos._run_gh") as gh, \
+                                mock.patch.object(publish_merge, "inspect_forge_gate") as gate:
+                            res = land_change(fx.repo, 21, expected_head_sha=SHA, **{pin: value})
+                            self.assertEqual((res["ok"], res["merged"], res["refused"]), (False, False, True), res)
+                            self.assertIn(pin, res["error"])
+                            self.assertEqual((gh.call_count, gate.call_count, merges()), (0, 0, 0))
+                self.assertTrue(land_change(fx.repo, 21, expected_head_sha=SHA)["merged"], "no pin stays valid")
+
+    def test_a_change_retargeted_during_the_merge_is_reported_merged_but_not_ok(self) -> None:
+        for forge in ("github", "gitlab"):
+            with self.subTest(forge=forge), _landing(forge) as fx:
+                fx.approve(fx.args)
+                res, merges = fx.land(fx.args, merged_base="release")
+                self.assertEqual((res["ok"], res["merged"], res["merged_base_branch"], merges),
+                                 (False, True, "release", 1), res)
+                self.assertIn("merged onto 'release', not the approved base 'main'", res["error"])
+                self.assertEqual([r["result"] for r in ask_suite._merge_rows()], ["merged"])
+                fx.update(merge_policy="auto")
+                self.assertTrue(fx.land(fx.args, merged_base="release")[0]["ok"], "an unpinned landing has no approved base")
 
     def test_a_publish_approval_dies_when_its_remote_is_repointed(self) -> None:
         fork = "https://github.com/me/app.git"

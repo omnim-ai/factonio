@@ -258,11 +258,12 @@ def consume_authorized_escalation(key: EscalationKey) -> bool:
 
 
 def _as_approved(decision: DeliveryDecision) -> DeliveryDecision:
-    """``decision`` with the branches of its newest armed approval (`approved_landing`); unchanged without one."""
+    """``decision`` with the branches of its newest unexpired approval (`approved_landing`); unchanged without one."""
     if not decision.needs_branches:
         return decision
     with _ESCALATION_LOCK:
-        armed = [key for key, _ in reversed(_AUTHORIZED_ESCALATIONS)]
+        now = _clock()
+        armed = [key for key, expires_at in reversed(_AUTHORIZED_ESCALATIONS) if now <= expires_at]
     return next((d for d in (approved_landing(decision, key) for key in armed) if d is not None), decision)
 
 

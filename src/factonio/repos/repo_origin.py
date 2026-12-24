@@ -174,6 +174,12 @@ def remote_repo_path(checkout: Path, remote: str, *, forge: str, host: Optional[
     return paths.pop() if len(paths) == 1 else None
 
 
+def remote_reaches_repo(checkout: Path, remote: str, ident: RepoIdentity) -> bool:
+    """Whether every effective fetch and push URL of ``remote`` is the registered Repository (`remote_names_repo`)."""
+    urls = _effective_urls(checkout, remote)
+    return bool(urls) and all(remote_names_repo(url, ident) for url in urls or ())
+
+
 def remote_filesystem_path(checkout: Path, remote: str) -> Optional[str]:
     """The one filesystem location every effective URL of ``remote`` names, else ``None``."""
     urls = _effective_urls(checkout, remote) or set()

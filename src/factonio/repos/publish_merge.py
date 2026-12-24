@@ -32,8 +32,8 @@ from ..trail.countersign import merged_landing
 from ..foundation.validators import (
     is_full_sha,
     normalize_repo,
+    validate_branch_field,
     validate_change_id,
-    validate_default_branch,
     validate_full_sha,
     validate_pr_number,
 )
@@ -472,6 +472,22 @@ def _pin_refusal(gate: dict[str, Any], base_branch: Optional[str], source_branch
     return refusal
 
 
+def _validate_pins(base_branch: Optional[str], source_branch: Optional[str]) -> None:
+    """``ValueError`` unless each pinned branch is a plain branch name (``None``: not pinned)."""
+    for value, field in ((base_branch, "expected_base_branch"), (source_branch, "expected_source_branch")):
+        if value is not None:
+            validate_branch_field(value, field)
+
+
+def _report_retarget(res: dict[str, Any], base_branch: Optional[str]) -> None:
+    """A confirmed merge whose forge readback names another base than the pinned one stays ``merged`` but not ``ok``."""
+    merged_base = res.get("merged_base_branch")
+    if res.get("merged") and base_branch is not None and merged_base and merged_base != base_branch:
+        error = (f"merged onto {merged_base!r}, not the approved base {base_branch!r}: the change was retargeted "
+                 "just before the merge; do not land it again")
+        res.update(ok=False, error=f"{res['error']}; {error}" if res.get("error") else error)
+
+
 def _merge_pr(
     repo_spec: str,
     pr_number: int,
@@ -513,6 +529,10 @@ def _merge_pr(
     resolved = _resolve_merge_method_or_refuse(repo_spec, method)
     if isinstance(resolved, dict):
         return resolved
+    try:
+        _validate_pins(expected_base_branch, expected_source_branch)
+    except ValueError as exc:
+        return _refusal({}, str(exc))
     gate = inspect_pr_gate(
         repo_spec,
         pr_number,
@@ -567,7 +587,8 @@ def _merge_pr(
         return _with_review(refusal, review)
     return _with_review(_run_merge_and_readback(repo_spec, gate, pr_number, resolved, delete_branch=delete_branch,
                                                 expected_head_sha=expected_head_sha, countersign_id=countersign_id,
-                                                workstream=workstream, verified_head_sha=verified_head), review)
+                                                workstream=workstream, verified_head_sha=verified_head,
+                                                expected_base_branch=expected_base_branch), review)
 
 
 def _specialist_reason(review: Optional[dict[str, Any]]) -> Optional[str]:
@@ -582,7 +603,7 @@ def _with_review(res: dict[str, Any], review: Optional[dict[str, Any]]) -> dict[
 def _run_merge_and_readback(
     repo_spec: str, gate: dict[str, Any], pr_number: int, resolved: str, *, delete_branch: bool,
     expected_head_sha: Optional[str], countersign_id: Optional[str], workstream: Optional[str],
-    verified_head_sha: Optional[str] = None,
+    verified_head_sha: Optional[str] = None, expected_base_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """An authorized `gh pr merge`, its live readback and (confirmed, branch-deleting merges only) the landing cleanup."""
     host = repo_host(get_repo(str(gate["repo"])))
@@ -603,6 +624,7 @@ def _run_merge_and_readback(
     if countersign_id:
         base_result.update(countersigned=True, countersign_decision_id=countersign_id)
     res = _readback_merge_state(repo_spec, gate, pr_number, base_result, workstream=workstream, host=host)
+    _report_retarget(res, expected_base_branch)
     if res.get("merged") and delete_branch:
         _land_cleanup(res, get_repo(repo_spec) or get_repo(str(gate["repo"])), gate.get("head_branch"),
                       gate["head_sha"])
@@ -768,8 +790,7 @@ def _land_via_forge(
         if expected_head_sha is None:
             raise ValueError(f"expected_head_sha is required to land a {forge} change (exact verified HEAD)")
         sha = validate_full_sha(expected_head_sha)
-        if expected_base_branch is not None:
-            validate_default_branch(expected_base_branch)
+        _validate_pins(expected_base_branch, expected_source_branch)
         resolved = resolve_land_method(forge=forge, repo_slug=str(entry["slug"]), override=method)
     except ValueError as exc:
         return _refusal(res, str(exc))
@@ -804,6 +825,7 @@ def _land_via_forge(
         res.update(ok=True, merged=True, refused=False)
     elif not _land_with_adapter(res, entry, cid, sha, resolved, gate.get("base_branch"), delete_branch, local):
         return res
+    _report_retarget(res, expected_base_branch)
     if res["merged"] and delete_branch:
         _release_landed(res, entry, cid, sha, gate)
     return res
@@ -880,7 +902,7 @@ def land_change(
     the branch is kept. An invalid ``change_id`` raises ``ValueError`` before any forge call or row.
     ``expected_base_branch`` / ``expected_source_branch`` (every forge) refuse, with no merge, a Change whose live
     base or source branch is another one; no forge can pin them in the merge call itself, so a retarget after this
-    inspection is only visible in the readback. A local branch is
+    inspection still merges: the readback then reports ``merged`` with ``ok: False`` and both bases. A local branch is
     refused before any Git update while ``trail.db`` is unwritable, and a landing whose row then fails to record
     returns ``merged`` with ``ok: False`` and ``trail_recorded: False`` (settlement pending, never re-land).
     ``merge_policy`` / ``approved_head_sha``: the consent facts of `merge_pr`, on every forge. While the Workstream

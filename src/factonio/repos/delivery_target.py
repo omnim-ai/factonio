@@ -25,13 +25,13 @@ from ..verification.delivery_target import (
     push_target,
     route_facts,
 )
-from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, repo_forge_id
+from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, repo_forge_id, repo_identity
 from .gate_query import GateQueryError, gate_graphql
 from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .integration_fork import integration_policy, resolve_integration_fork
 from .pause_gate import governing_binding
 from .pr_gate import head_repository
-from .repo_origin import remote_filesystem_path, remote_repo_path, stored_host
+from .repo_origin import remote_filesystem_path, remote_reaches_repo, stored_host
 
 _LIVE_ERRORS: tuple[type[BaseException], ...] = (GateQueryError, *FORGE_ERRORS)
 _DEFAULT_HOSTS = {"github": DEFAULT_GITHUB_HOST, "gitlab": DEFAULT_GITLAB_HOST}
@@ -96,9 +96,9 @@ def _push(entry: Mapping[str, Any], remote: Any) -> Optional[tuple[str, str]]:
     checkout = entry_checkout(entry)
     if checkout is None:
         return None
-    path = remote_repo_path(checkout, remote, forge=repo_forge_id(entry), host=stored_host(entry))
-    if path is not None:
-        return "repo", path
+    ident = repo_identity(entry)
+    if remote_reaches_repo(checkout, remote, ident):
+        return "repo", ident.path
     local = remote_filesystem_path(checkout, remote) if stored_host(entry) is None else None
     return ("path", local) if local is not None else ("unknown", "")
 
