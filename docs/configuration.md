@@ -170,7 +170,8 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
   countersigned rejection is not a pass.
 - An approval under `ask` names the binding it was given for. After any change it authorizes nothing: approve again.
 - A Change that comes from the integration branch or a Build branch of a bound Workstream, in the fork or the upstream,
-  never lands directly, even when it was opened by hand.
+  never lands directly, even when it was opened by hand. After the binding is cleared or changed it needs fresh
+  Verification and approval like any other Change of that Workstream.
 - A landing and an owner change wait for each other, and so do an agent's publish and an owner change. The branch is read
   once more right before the merge, so one attached while the landing was being checked stops it.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets

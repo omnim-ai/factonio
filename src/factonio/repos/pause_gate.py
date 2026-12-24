@@ -14,6 +14,7 @@ from __future__ import annotations
 import sqlite3
 import subprocess
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
@@ -30,7 +31,7 @@ from ..trail.integration import binding_rows_on, recorded_at, recorded_before, w
 from ..trail.store import (
     query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
 )
-from ..verification.delivery_target import DeliveryBinding, governing, recorded_binding
+from ..verification.delivery_target import DeliveryBinding, DeliveryDecision, governing, recorded_binding
 from ..verification.findings_ledger import card_target_head
 from ..verification.panel import card_targets, local_branch_verification_status, parse_json_dict, verdict_bucket
 from ..verification.pause import card_phase, round_lane_ids
@@ -38,6 +39,7 @@ from .build_records import board_builds, board_checks, recorded_target
 from .git_ops import repo_host, verify_commit
 from .mechanical_checks import mechanical_checks_stand_in
 
+UNIDENTIFIED_REPO = "an unidentified repository"  # the source of a Change whose forge does not name it
 _READ_ERRORS = (StateUnknown, sqlite3.Error, OSError, ValueError, subprocess.SubprocessError)
 
 
@@ -165,12 +167,14 @@ def branch_owners(repo: Optional[str], branch: Any) -> list[str]:
             or (bind.state == "unknown" and bind.branch is None)]
 
 
-def governing_binding(named: Optional[str], repo: Optional[str], change: Any) -> DeliveryBinding:
+def governing_binding(named: Optional[str], repo: Optional[str], change: Any,
+                      source: Optional[ChangeSource] = None) -> DeliveryBinding:
     """The integration binding governing ``change`` of ``repo``: that of the ``named`` Workstream or of any Workstream
     recorded for the Change or bound to that very branch, so naming another Workstream (or none) never hides a binding.
-    ``unknown`` wins over ``bound``, which wins over ``unbound``. A missing ``change`` checks only ``named``."""
+    ``unknown`` wins over ``bound``, which wins over ``unbound``. A missing ``change`` checks only ``named``. ``source``:
+    where a numbered Change comes from, whose owners (`_source_owners`) then count too."""
     try:
-        return governing(_change_bindings(named, repo, change))
+        return governing(_with_owners(_change_bindings(named, repo, change), _source_owners(repo, change, source)))
     except _READ_ERRORS as exc:
         return _unreadable(named, exc)
 
@@ -191,29 +195,42 @@ def _change_bindings(named: Optional[str], repo: Optional[str], change: Any) -> 
             *(recorded_workstream(name)[0] for name in sorted(verified.difference(names)))]
 
 
-class LiveChange(NamedTuple):
-    """A Change about to land: the ``branch`` and ``source`` repository it comes from, as its Merge Gate read them
-    (``None``: the forge does not say), and why its own Verification does not pass at a head
-    (`publish_verify.verify_state_refusal`)."""
+class ChangeSource(NamedTuple):
+    """The ``branch`` and ``repo`` a numbered Change comes from, as its forge reports them (``None``: it does not say)."""
 
     branch: Any
-    source: Any
+    repo: Any
+
+
+class LiveChange(NamedTuple):
+    """A Change about to land: where it comes from, and why its own Verification does not pass at a head
+    (`publish_verify.verify_state_refusal`)."""
+
+    source: ChangeSource
     unverified: Callable[..., Optional[str]]
 
 
-def _source_owners(repo: Optional[str], live: Optional[LiveChange]) -> list[DeliveryBinding]:
-    """The bindings, bound or unknown, whose work the ``live`` branch is: their integration branch or a Build's branch, in
-    the fork or in ``repo`` itself. The same name in any other repository is somebody else's."""
-    if live is None or not repo or not isinstance(live.branch, str) or not live.branch:
+def _source_owners(repo: Optional[str], change: Any, source: Optional[ChangeSource]) -> list[DeliveryBinding]:
+    """The bindings of every Workstream whose work the ``source`` branch of a numbered Change is, as if that branch were
+    delivered itself: bound, unknown or unbound now, in the fork or in ``repo``. The same name in any other repository is
+    somebody else's."""
+    if source is None or not repo or not isinstance(change, int) or not isinstance(source.branch, str) or not source.branch:
         return []
-    names = dict.fromkeys([*recording_workstreams(repo, live.branch), *branch_owners(repo, live.branch)])
-    return [b for b in map(workstream_binding, names) if b.state != "unbound" and (
-        not live.source or not b.fork_repo or str(live.source).lower() in (repo.lower(), b.fork_repo.lower()))]
+    fork = str((get_repo(repo) or {}).get("integration_repo") or repo)
+    return [b for b in _change_bindings(None, repo, source.branch) if not source.repo or not b.fork_repo
+            or str(source.repo).lower() in (repo.lower(), fork.lower(), b.fork_repo.lower())]
+
+
+def _with_owners(found: list[DeliveryBinding], owners: list[DeliveryBinding]) -> list[DeliveryBinding]:
+    """``found`` and those of ``owners`` it does not name yet: a Workstream counts once."""
+    names = {b.workstream for b in found}
+    return [*found, *(b for b in owners if b.workstream not in names)]
 
 
 class _Proof(NamedTuple):
     """The Verification records that may vouch for a Change: its own newest round, else its own Check Cards; for a branch,
-    or a Change without either, those of ``branches``, by any commit. ``runs`` are those of every Check Card."""
+    or a Change without either, those of ``branches`` (published as it, or its live source), by any commit. ``runs`` are
+    those of every Check Card."""
 
     rounds: list[dict[str, Any]]
     cards: list[dict[str, Any]]
@@ -234,7 +251,7 @@ def _check_target(card: Mapping[str, Any], runs: list[dict[str, Any]]) -> tuple[
     return str(target.get("repo") or "").lower(), target.get("branch", target.get("number"))
 
 
-def _proof(repo: str, change: Any) -> _Proof:
+def _proof(repo: str, change: Any, source: Optional[str] = None) -> _Proof:
     full = str((get_repo(repo) or {}).get("repo") or repo).lower()
     cards, runs = board_checks()
     targets = [(card, _check_target(card, list(runs.get(card["id"]) or []))) for card in cards]
@@ -244,7 +261,7 @@ def _proof(repo: str, change: Any) -> _Proof:
         own = [] if newest is not None else [card for card, target in targets if target == (full, change)]
         if newest is not None or own:
             return _Proof([newest] if newest is not None else [], own, set(), runs)
-        branches = _published(repo, change)[1]
+        branches = _published(repo, change)[1] | ({source} if source else set())
     rounds = _active_rows(repo, "spawn_verify") if trail_db_exists(resolve_db_path(None)) else []
     return _Proof([r for r in rounds if isinstance(r["evidence"], dict) and r["evidence"].get("branch") in branches],
                   [card for card, (where, name) in targets if where == full and name in branches], branches, runs)
@@ -316,14 +333,18 @@ def _outdated(proof: _Proof, named: Optional[str], repo: str, change: Any, head:
 
 
 def _stale_proof(found: list[DeliveryBinding], named: Optional[str], repo: Optional[str], change: Any,
-                 head: Optional[str], live: Optional[LiveChange]) -> Optional[str]:
+                 head: Optional[str], live: Optional[LiveChange], source: Optional[str]) -> Optional[str]:
     """The Workstream of ``found`` whose newest integration branch change left ``change`` without current proof: what
     passed before it was for another destination. A ``live`` numbered Change's own newer round must pass by now: one that is
-    pending or rejected never lends its age to an earlier pass."""
+    pending or rejected never lends its age to an earlier pass. ``source``: its live branch,
+    when that is a Workstream's, whose passes at this very commit then count; a Change with no other proof waits for
+    that reading."""
     changed = [(str(b.workstream), b.decision) for b in found if b.decision]
     if not changed or not repo or not change:
         return None
-    proof = _proof(repo, change)
+    proof = _proof(repo, change, source)
+    if live is None and not (proof.rounds or proof.cards or proof.branches):
+        return None
     if live is not None and isinstance(change, int) and live.unverified(repo, change, head_sha=head) is not None:
         return changed[0][0]
     return next((ws for ws, decision in changed if _outdated(proof, named, repo, change, head, decision)), None)
@@ -334,9 +355,11 @@ def _binding_refusal(named: Optional[str], repo: Optional[str], change: Any, act
     stale = None
     try:
         found = _change_bindings(named, repo, change)  # read once: both decisions below judge the same bindings
-        bind = governing([*found, *_source_owners(repo, live)])
+        owners = _source_owners(repo, change, live and live.source)
+        found = _with_owners(found, owners)
+        bind = governing(found)
         if bind.state == "unbound" and action in ("publishing", "landing"):
-            stale = _stale_proof(found, named, repo, change, head, live)
+            stale = _stale_proof(found, named, repo, change, head, live, live.source.branch if live and owners else None)
     except _READ_ERRORS as exc:
         bind = _unreadable(named, exc)
     if bind.state == "unbound":
@@ -371,15 +394,24 @@ def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: 
     return _binding_refusal(named, repo, change, action, head, live)
 
 
-def consent_refusal(workstream: Optional[str], repo: Optional[str], change: Any, approved: Optional[str], check: str
-                    ) -> Optional[dict[str, Any]]:
+def consent_refusal(workstream: Optional[str], repo: Optional[str], change: Any, approved: Optional[str], check: str,
+                    source: Optional[ChangeSource] = None) -> Optional[dict[str, Any]]:
     """Why the human approval of this delivery no longer counts, as refusal fields naming the policy ``check``: the
     integration branch governing it changed since. ``approved`` is the revision the approval names (``""``: never bound;
     ``None``: nothing was approved here, so nothing is compared)."""
-    if approved is None or (governing_binding(workstream or None, repo, change).consent_revision or "") == approved:
+    if approved is None or (governing_binding(workstream or None, repo, change, source).consent_revision or "") == approved:
         return None
     return {"check": check, "error": "the integration branch of its Workstream changed after the human approval; "
                                      "request a new approval"}
+
+
+def bind_source_owners(decision: DeliveryDecision) -> DeliveryDecision:
+    """``decision``, a landing with its branches bound, naming the integration binding of whoever owns the source branch
+    too, as `consent_refusal` compares it at the merge. Local reads only."""
+    route = decision.route
+    source = ChangeSource(route.source_branch, None if route.source_repo == UNIDENTIFIED_REPO else route.source_repo)
+    bind = governing_binding(route.workstream, route.registered_repo, dict(decision.terms)["change_id"], source)
+    return replace(decision, route=replace(route, binding_revision=bind.consent_revision))
 
 
 def live_head_refusal(workstream: Optional[str], change: Any, pinned: Optional[str], approved: Optional[str],
@@ -390,10 +422,10 @@ def live_head_refusal(workstream: Optional[str], change: Any, pinned: Optional[s
     head, repo = gate.get("head_sha"), gate.get("repo")
     if pinned is not None and head != pinned:
         return None
-    refusal = forge_pause_refusal(workstream, repo, change, "landing", head=head,
-                                  live=LiveChange(gate.get("head_branch"), gate.get("head_repository"), unverified))
+    source = ChangeSource(gate.get("head_branch"), gate.get("head_repository"))
+    refusal = forge_pause_refusal(workstream, repo, change, "landing", head=head, live=LiveChange(source, unverified))
     if refusal is None:
-        return consent_refusal(workstream, repo, change, approved, "merge_policy")
+        return consent_refusal(workstream, repo, change, approved, "merge_policy", source)
     return {**refusal, "check": refusal.get("blocked_by") or "workstream_paused"}
 
 

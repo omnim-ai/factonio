@@ -28,6 +28,18 @@ def _from_live(text: str, live: dict[str, Any]) -> str:
     return json.dumps(body)
 
 
+def _link(fx: _Flow, ws: str, by_hand: bool) -> None:
+    """Change 21 of ``feat/a`` belongs to ``ws``: published as it, or, ``by_hand``, opened from the branch its Build made."""
+    from factonio.trail import log_decision
+
+    if by_hand:
+        fx.finish(fx.build(ws)["task_id"], repo=ask_suite.REPO, branch="feat/a", head_sha=fx.main)
+        fx.live = {"head_branch": "feat/a", "head_repository": ask_suite.REPO}
+    else:
+        log_decision("publish_change", workstream=ws, repo_slug=fx.slug, phase="publish", result="published", evidence={
+            "change_id": 21, "branch": "feat/a", "head_sha": fx.main, "repo": ask_suite.REPO, "published": True})
+
+
 class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
     def _land(self, sha: str, *, read: Any = None, **asked: Any) -> dict[str, Any]:
         """`factonio_land_change` of Change 21, live at ``sha``; ``read`` runs while the forge reports it."""
@@ -277,6 +289,37 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                     res, sent = land()
                 self.assertEqual((res["merged"], res["check"], sent), (False, "integration_unavailable", 0), res)
 
+    def test_a_change_opened_by_hand_from_cleared_work_needs_a_pass_since(self) -> None:
+        """Nothing but its live source branch links Change 21 to the Workstream that built, or only verified, that branch."""
+        for config in (SAMPLE, GITLAB):
+            for built in (True, False):
+                with self.subTest(upstream=config["upstream"], built=built), self._landing(config) as (fx, _, _, land):
+                    fork, own = config["fork_repo"], "grp/sub/app" if config is GITLAB else ask_suite.REPO
+                    owner = fx.start("Owner", integration_branch=None)["workstream"]
+                    _git(fx.checkout, "branch", "feat/source")
+                    if built:
+                        fx.finish(fx.build(owner)["task_id"], repo=own, branch="feat/source", head_sha=fx.main)
+                    fx.config = {**config, "upstream": own}
+                    _round(fx, owner, "feat/source", fx.main)
+                    fx.live = {"head_branch": "feat/source", "head_repository": own}
+                    self.assertTrue(land(workstream=None)[0]["merged"], "its binding never changed")
+                    _attach_and_clear(owner)
+                    for source, named, stale in ((own, None, True), (fork.upper(), None, True), (None, None, True),
+                                                 (own, owner, True), ("someone/else", None, False)):
+                        with self.subTest(source=source, named=named):
+                            fx.live["head_repository"] = source
+                            res, sent = land(workstream=named)
+                            self.assertEqual((res["merged"], res.get("check"), sent),
+                                             (False, "verification_outdated", 0) if stale else (True, None, 1), res)
+                    fx.live = {"head_branch": "feat/unrelated", "head_repository": own}
+                    self.assertEqual(land(workstream=None)[1], 1)
+                    fx.live = {"head_branch": "feat/source", "head_repository": own}
+                    newer = _round(fx, owner, "feat/source", fx.main, None)
+                    self.assertEqual(land(workstream=None)[0]["check"], "verification_outdated", "still pending")
+                    for card in newer:
+                        _complete(card, "pass", head_sha=fx.main)
+                    self.assertEqual((land(workstream=None)[1], land(workstream=owner)[1]), (1, 1))
+
     def test_a_binding_change_waits_for_a_merge_in_flight(self) -> None:
         for config in (SAMPLE, GITLAB):
             with self.subTest(upstream=config["upstream"]), self._landing(config) as (_, ws, during, land):
@@ -313,13 +356,13 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                 self.assertEqual((res["merged"], sent), (True, 1), res)
 
     @contextlib.contextmanager
-    def _consenting(self) -> Iterator[tuple[_Flow, str, Any, Any, list[Any]]]:
+    def _consenting(self, by_hand: bool = False) -> Iterator[tuple[_Flow, str, Any, Any, list[Any]]]:
         """``(fx, Workstream, approve(tool), call(tool), effects)`` under ``ask``: ``feat/a`` is verified and published as Change
         21, and the tools reach a stand-in forge. ``call`` returns the result and how many pushes, creations and merges it made;
-        ``effects`` are functions to run inside the next push."""
+        ``effects`` are functions to run inside the next push. ``by_hand``: only its source branch, which a Build recorded, links
+        the Change to the Workstream, and no call names it."""
         from factonio import repos
         from factonio.entrypoints import agent_tools
-        from factonio.trail import log_decision
 
         sent, during = list[str](), list[Any]()
         with _flow(SAMPLE, policy="ask") as fx, mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []), \
@@ -329,8 +372,7 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
             ws = fx.start("Mine", integration_branch=None)["workstream"]
             _git(fx.checkout, "branch", "feat/a")
             _round(fx, ws, "feat/a", fx.main)
-            log_decision("publish_change", workstream=ws, repo_slug=fx.slug, phase="publish", result="published", evidence={
-                "change_id": 21, "branch": "feat/a", "head_sha": fx.main, "repo": ask_suite.REPO, "published": True})
+            _link(fx, ws, by_hand)
             merging, opening, git = ask_suite.FakeGh(), PublishGh(head=fx.main), repos._run_git
 
             def gh(args: list[str], **kw: Any) -> Any:
@@ -338,7 +380,7 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                     sent.append(args[1])
                 opened = args[:2] == ["pr", "create"] or "headRefOid" in str(args) and args[0] == "pr"
                 out = (opening if opened else merging)(args, **kw)
-                return subprocess.CompletedProcess(args, 0, out.stdout.replace(ask_suite.SHA, fx.main), "")
+                return subprocess.CompletedProcess(args, 0, _from_live(out.stdout, fx.live).replace(ask_suite.SHA, fx.main), "")
 
             def run_git(args: list[str], **kw: Any) -> Any:
                 if args[0] == "push":
@@ -354,8 +396,8 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                 "land": {"change_id": 21, "delete_branch": False}, "publish": {"branch": "feat/a", "title": "Add a"}}
 
             def args(operation: str) -> tuple[str, dict[str, Any]]:
-                return f"factonio_{operation}_change", {"repo": ask_suite.REPO, "workstream": ws, "expected_head_sha": fx.main,
-                                                        **asked[operation]}
+                return f"factonio_{operation}_change", {"repo": ask_suite.REPO, "expected_head_sha": fx.main, **asked[operation],
+                                                        **({} if by_hand else {"workstream": ws})}
 
             def approve(operation: str) -> None:
                 tool, terms = args(operation)
@@ -375,9 +417,10 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
         from factonio.entrypoints import agent_tools
 
         done = {"land": ["merge"], "publish": ["push", "create"]}
-        for operation, effects in done.items():
+        for operation, by_hand in (("land", False), ("land", True), ("publish", False)):
+            effects = done[operation]
             for used in ("before the change", "never changed", "during the change"):
-                with self.subTest(operation=operation, used=used), self._consenting() as (fx, ws, approve, call, _):
+                with self.subTest(operation=operation, by_hand=by_hand, used=used), self._consenting(by_hand) as (fx, ws, approve, call, _):
                     approve(operation)
                     consume = agent_tools.consume_authorized_escalation
 

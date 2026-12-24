@@ -23,7 +23,7 @@ from ..projections.interventions import parse_run_id
 from ..trail import log_decision
 from .agent_tools_common import json_err, json_ok, passthrough, present, strict_int, ToolSpec
 from .agent_tools_delivery import (
-    dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
+    approved_landing, dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
@@ -34,7 +34,6 @@ from .agent_tools_verify_handoff import verify_handoff_gate
 from .agent_tools_policy import (
     approval_message,
     approve_directive,
-    approved_landing,
     APPROVING_CHOICES,
     completion_barrier_block_message,
     COMPLETION_BARRIER_TOOLS,

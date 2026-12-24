@@ -54,7 +54,8 @@ class DeliveryBinding:
     """The integration binding governing a request: ``state`` is ``bound``, ``unbound`` or ``unknown``. ``workstream`` is
     the bound one, ``reason`` why the state is ``unknown``. ``revision`` is opaque: the decision that recorded a binding,
     else a digest of the governing decision and the current fork settings (``None``: the history is unreadable).
-    ``decision`` is that governing decision (``None``: never bound) and ``fork_repo`` the fork it recorded."""
+    ``decision`` is that governing decision (``None``: never bound) and ``fork_repo`` the fork it recorded, after a clear
+    the last one recorded before."""
 
     state: str
     workstream: Optional[str] = None
@@ -186,8 +187,15 @@ def recorded_binding(workstream: str, rows: Sequence[Mapping[str, Any]], fork: O
         if evidence is None:
             return DeliveryBinding("unknown", workstream, reason="a start or binding record is unreadable")
         if BINDING_KEY in evidence:
-            return _governing(workstream, str(row["id"]), str(row["repo_slug"]), evidence, fork)
+            bind = _governing(workstream, str(row["id"]), str(row["repo_slug"]), evidence, fork)
+            return bind if bind.state != "unbound" else \
+                replace(bind, fork_repo=next(filter(None, (_fork_repo(r["evidence"] or {}) for r in reversed(rows))), None))
     return DeliveryBinding("unbound", workstream, revision=_state_revision(workstream, None, fork))
+
+
+def _fork_repo(evidence: Mapping[str, Any]) -> Optional[str]:
+    recorded = evidence.get(BINDING_FORK_KEY)
+    return str(recorded.get("repo") or "") if isinstance(recorded, Mapping) else None
 
 
 def _governing(workstream: str, decision: str, slug: str, evidence: Mapping[str, Any],
@@ -200,9 +208,8 @@ def _governing(workstream: str, decision: str, slug: str, evidence: Mapping[str,
     except ValueError:
         return DeliveryBinding("unknown", workstream, revision=digest, repo_slug=slug, decision=decision,
                                reason="its recorded integration branch is not a branch name")
-    recorded = evidence.get(BINDING_FORK_KEY)
-    fork_repo = str(recorded.get("repo") or "") if isinstance(recorded, Mapping) else None
-    if BINDING_FORK_KEY in evidence and recorded != fork:
+    fork_repo = _fork_repo(evidence)
+    if BINDING_FORK_KEY in evidence and evidence[BINDING_FORK_KEY] != fork:
         return DeliveryBinding("unknown", workstream, branch, digest, slug, decision=decision, fork_repo=fork_repo,
                                reason="the registered integration fork changed since the branch was bound; the owner "
                                       "must set the integration branch again")

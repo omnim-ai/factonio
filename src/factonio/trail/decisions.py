@@ -187,6 +187,8 @@ def log_decision_once(
     ``evidence`` an optional ``late()`` returns then (what ``existing`` observed), else the given ones. The key's
     request fingerprint covers ``request_evidence`` (default: the evidence), so mutable observations can stay out of
     it. An exception from ``existing`` or ``late`` writes nothing.
+    ``before_commit()`` runs once the row is in the transaction, right before its commit: a store that cannot be written
+    never reaches it, and its exception writes nothing. A retried append may run it again.
     ``row_id`` (a fresh `new_decision_id`) is the id a written row gets.
     """
     return _append_decision(decision, existing=existing, request_evidence=request_evidence, **kwargs)
@@ -244,7 +246,7 @@ def _append_decision(
     db_path: Optional[Path] = None, reject_reserved: bool = False, idempotency_key: Optional[str] = None,
     existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
     request_evidence: Optional[Mapping[str, Any]] = None, chain: Optional[Chain] = None, late: Optional[Late] = None,
-    row_id: Optional[str] = None,
+    row_id: Optional[str] = None, before_commit: Optional[Callable[[], None]] = None,
 ) -> tuple[dict[str, Any], str]:
     text = str(decision or "").strip()
     if not text:
@@ -281,6 +283,8 @@ def _append_decision(
                                                            existing=existing, late=late)
                 stored = conn.execute("SELECT * FROM decisions WHERE id = ?", (stored_id,)).fetchone()
                 row = enrich(conn, [stored])[0]
+                if before_commit is not None and status == "written":
+                    before_commit()
                 # A replay wrote nothing: release the write lock without a commit.
                 if status == "replayed":
                     conn.rollback()

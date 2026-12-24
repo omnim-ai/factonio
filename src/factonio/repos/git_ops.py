@@ -91,15 +91,13 @@ def run_git_default(
     cwd: Path,
     input_text: Optional[str] = None,
     timeout: int = 30,
-    env: Optional[Mapping[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Default `git` runner, bound as the facade seam ``factonio.repos._run_git``. Every call targets its explicit
     ``cwd``, so an inherited ``GIT_DIR`` / ``GIT_WORK_TREE`` (e.g. from a Git hook) never redirects it. A remote lookup
-    (``ls-remote``) runs without a terminal and its timeout also ends the transport helper it started. ``env`` adds
-    variables to this one local call."""
+    (``ls-remote``) runs without a terminal and its timeout also ends the transport helper it started."""
     if args[:1] == ["ls-remote"]:
         return run_git_lookup(args, cwd=cwd, timeout=timeout, env=clean_git_env())
-    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, env={**clean_git_env(), **(env or {})})
+    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, env=clean_git_env())
 
 
 def run_git_ro_default(args: list[str], *, cwd: Path, timeout: int = 30) -> subprocess.CompletedProcess[str]:

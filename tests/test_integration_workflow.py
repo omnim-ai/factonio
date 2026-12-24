@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
+from factonio.foundation.vocabulary import StateUnknown
 from tests import test_cli_and_tools as cli_tests
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._env import WORKER_ORIGINS, isolated_hermes_home, worker_origin
@@ -394,6 +395,22 @@ def _unopenable(lock: Path) -> Iterator[None]:
     finally:
         lock.rmdir()
         aside.rename(lock)
+
+
+@contextlib.contextmanager
+def _unwritable_trail(fx: _Flow, fault: str) -> Iterator[None]:
+    """`trail.db` stays readable, but another connection holds its write lock (``locked``) or its files are read-only."""
+    store = fx.home / "plugin-data" / "factonio" / "trail.db"
+    if fault == "locked":
+        with contextlib.closing(sqlite3.connect(store, isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield
+        return
+    store.chmod(0o444)
+    try:
+        yield
+    finally:
+        store.chmod(0o644)
 
 
 class _SlowCheckout(_Stopped):
@@ -1565,6 +1582,44 @@ class TestIntegrationWorkflowGuard(_RequestCase):
             self.assertEqual((res.status_code, fx.ref("integ")), (200, fx.main), res.text)
             [row] = _trail_rows("integration_binding")
             self.assertEqual((row["id"], row["actor"]), (res.json()["binding_revision"], "human"))
+
+    def test_a_trail_that_cannot_be_written_leaves_no_local_branch(self) -> None:
+        """Another connection holds the write lock, or the store is read-only: every surface refuses with nothing made, and the
+        same change then binds the fork's newer tip."""
+        from factonio import trail as trail_package
+
+        for surface in ("dashboard", "owner", "define", "quick"):
+            for fault in ("locked", "read-only") if os.geteuid() else ("locked",):  # root writes a read-only file
+                with self.subTest(surface=surface, fault=fault), _flow() as fx:
+                    fx.advance("fork", "integ", "first", start=fx.main)
+                    ws = fx.start("Mine", integration_branch=None)["workstream"]
+                    revision, (client, auth) = fx.status(ws)["binding_revision"], _client()
+                    body = {"confirmed": True, "integration_branch": "integ", "binding_revision": revision}
+                    before = [len(fx.cards()), len(_trail_rows("start_workstream")), 0]
+                    with _unwritable_trail(fx, fault), mock.patch.object(trail_package, "_BUSY_TIMEOUT_MS", 5), \
+                            mock.patch.object(trail_package, "_DURABLE_DEADLINE_S", 0.2):
+                        if surface == "dashboard":
+                            res = client.patch(API.format(ws), headers=auth, json=body)
+                            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"), res.text)
+                            self.assertNotIn(str(fx.home), res.text)
+                        elif surface == "owner":
+                            code, out = _run("integration-branch", ws, "--set", "integ")
+                            self.assertEqual((code, out["ok"], out["blocked_by"]), (1, False, "state_unknown"), out)
+                        else:
+                            with self.assertRaises(StateUnknown):
+                                fx.start(**({"mode": "quick"} if surface == "quick" else {}))
+                    self.assertEqual(([len(fx.cards()), len(_trail_rows("start_workstream")), len(_trail_rows("integration_binding"))],
+                                      fx.status(ws)["binding_revision"], fx.ref("integ")), (before, revision, ""))
+                    tip = fx.advance("fork", "integ", "second")
+                    self.assertEqual((self._request(fx, surface, ws), fx.ref("integ")), ((True, ""), tip))
+
+    def test_a_refused_local_branch_records_no_change(self) -> None:
+        with _flow() as fx:
+            ws = fx.start("Mine", integration_branch=None)["workstream"]
+            revision = fx.status(ws)["binding_revision"]
+            with _racing_move(fx, "before lock", lambda fx: _git(fx.checkout, "branch", "integ/inner")):
+                self.assertFalse(self._request(fx, "dashboard", ws)[0])
+            self.assertEqual((fx.status(ws)["binding_revision"], fx.ref("integ")), (revision, ""))
 
     def test_a_worker_or_an_agent_tool_never_changes_a_binding(self) -> None:
         from factonio.trail import log_decision

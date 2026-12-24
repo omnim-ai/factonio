@@ -4,7 +4,8 @@ Workstream start may record a new Workstream's binding in its own ``start_workst
 changes it (`change_integration_branch`, one ``integration_binding`` row each). Both read remotes and fetch before the
 board lock, then decide again under it and the registry's lock (`registration_held`), create the local mirror
 when it is missing (`repos.integration_mirror`) and append their row only while the governing decision is still the one
-they decided on. Nothing here writes to a remote.
+they decided on. Neither creates the mirror while `trail.db` cannot be written: a start has just proven that it can
+(`pause.start_bootstrap`), and the owner's change creates it inside its append. Nothing here writes to a remote.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import sqlite3
 import subprocess
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
@@ -223,10 +225,10 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
             raise _stale(workstream)
         if head is not None:
             _require_registration(first.repo, now.repo)
-            _mirror(now.repo, head)
-        if now.binding.branch == name and now.binding.state == "bound":  # only the local mirror needed repair
-            return _changed(workstream, name, now.binding.revision, now, changed=False)
-        _record_change(workstream, name, now, path, actor)
+            if now.binding.branch == name and now.binding.state == "bound":  # only the local mirror needs repair
+                _mirror(now.repo, head)
+                return _changed(workstream, name, now.binding.revision, now, changed=False)
+        _record_change(workstream, head, now, path, actor)
         now = _current(workstream)
     return _changed(workstream, now.binding.branch, now.binding.revision, now, changed=True)
 
@@ -236,11 +238,14 @@ def _stale(workstream: str) -> IntegrationRefused:
                                           "read it again")
 
 
-def _record_change(workstream: str, branch: Optional[str], now: _Current, path: Path, actor: str) -> None:
+def _record_change(workstream: str, head: Optional[IntegrationHead], now: _Current, path: Path, actor: str) -> None:
+    """One row binding ``head``'s branch, or clearing it, committed only once its local mirror is in place."""
+    branch = None if head is None else head.branch
     log_decision_once(
         INTEGRATION_BINDING_DECISION, existing=unchanged_since(workstream, now.binding.decision), workstream=workstream,
         repo_slug=str(now.repo["slug"]), phase="gate", actor=actor, result="unbound" if branch is None else "bound",
         why="The owner cleared the integration branch" if branch is None else f"The owner set integration branch {branch}",
         evidence={BINDING_KEY: branch, BINDING_FORK_KEY: None if branch is None else fork_context(now.repo),
                   "previous_branch": now.binding.branch, "previous_revision": now.binding.revision,
-                  "board": str(path.resolve())})
+                  "board": str(path.resolve())},
+        before_commit=None if head is None else partial(_mirror, now.repo, head))

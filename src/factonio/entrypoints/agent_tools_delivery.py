@@ -7,8 +7,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, Mapping, NamedTuple, Optional
 
 from .agent_tools_policy import (
-    MERGE_FLAGS, OPERATION, consent_kwargs, delivery_decision, needs_approval, registered_entry, strict_flag,
-    undecided_consent,
+    EscalationKey, MERGE_FLAGS, OPERATION, consent_kwargs, delivery_decision, escalation_key, needs_approval,
+    registered_entry, strict_flag, undecided_consent,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +64,21 @@ def promptable(decision: DeliveryDecision) -> DeliveryDecision:
     # A registration that vanished meanwhile raises, which blocks the call: never a prompt without its branches.
     return bind_live_branches(registered_entry(decision.route.slug) or {}, decision) if decision.needs_branches \
         else decision
+
+
+def approved_landing(decision: DeliveryDecision, key: EscalationKey) -> Optional[DeliveryDecision]:
+    """``decision`` bound to the branches the approval ``key`` names and to the current binding of their owners, when
+    it approves exactly this landing. The handler never asks the forge which branches are live: ``land_change`` compares
+    the approved ones with them."""
+    from ..repos.pause_gate import bind_source_owners
+
+    named: dict[str, Any] = dict(part for part in key if isinstance(part, tuple))
+    pins = {name: named.get(name) for name in ("source_repo", "source_branch", "base_branch")}
+    bound = decision.landing(**pins)
+    if bound.needs_branches:
+        return None
+    bound = bind_source_owners(bound)
+    return bound if escalation_key(bound) == key else None
 
 
 def _approved_binding(route: Optional[DeliveryRoute]) -> Optional[str]:
