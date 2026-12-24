@@ -318,6 +318,16 @@ def spawn_build_card(
         )
 
 
+def _delivery_section(repo: dict[str, Any], target_base: str, integration: Optional[BuildBase], publish_policy: str,
+                      publication: str) -> str:
+    """How the Build hands over its work; ``publication`` is that of a reviewed Change it continues, else empty."""
+    if integration is not None:
+        return integration_delivery_section(target_base)
+    if publish_policy == "ask":
+        return local_only_delivery_section(target_base)
+    return publication or forge_publication_section(repo, target_base)
+
+
 def spawn_build_locked(
     repo: dict[str, Any],
     workstream: str,
@@ -384,12 +394,7 @@ def spawn_build_locked(
         (f"- Seed branch: `{seed_branch}`\n", retry_continuation_section(seed_branch, target_base, repro_base))
         if seed_branch is not None else ("", "")
     )
-    if integration is not None:
-        local_section = "\n" + integration_delivery_section(target_base)
-    elif publish_policy == "ask":
-        local_section = "\n" + local_only_delivery_section(target_base)
-    else:
-        local_section = "\n" + (publication or forge_publication_section(repo, target_base))
+    delivery_section = _delivery_section(repo, target_base, integration, publish_policy, publication)
     contract_section = facade()._format_impl_verification_contract(repo_path)
     contract_block = f"{contract_section}\n" if contract_section else ""
 
@@ -407,7 +412,7 @@ def spawn_build_locked(
         f"{publish_line(publish_policy, integration)}"
         f"- Max retries: `{resolve_repo_max_retries(repo) or 3}`\n\n"
         f"## Unit\n{unit_body.strip()}\n"
-        f"{stack_section}{retry_section}{local_section}\n"
+        f"{stack_section}{retry_section}\n{delivery_section}\n"
         f"{repro_block}"
         f"{contract_block}"
         f"## Information Barrier\n"

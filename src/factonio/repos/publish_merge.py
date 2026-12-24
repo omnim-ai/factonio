@@ -492,6 +492,11 @@ def _report_retarget(res: dict[str, Any], base_branch: Optional[str]) -> None:
         res.update(ok=False, error=f"{res['error']}; {error}" if res.get("error") else error)
 
 
+def _live_refusal(gate: dict[str, Any], refuse_live: Optional[LiveRefusal]) -> Optional[dict[str, Any]]:
+    stale = None if refuse_live is None else refuse_live(gate)
+    return stale and {"ok": False, "merged": False, "queued": False, "refused": True, "gate": gate, **stale}
+
+
 def _merge_pr(
     repo_spec: str,
     pr_number: int,
@@ -557,12 +562,9 @@ def _merge_pr(
     moved = _pin_refusal(gate, expected_base_branch, expected_source_branch)
     if moved is not None:
         return {"ok": False, "merged": False, "queued": False, "refused": True, "error": moved, "gate": gate}
-    stacked = stacked_refusal(gate, pr_number, allow_stacked_merge)
-    if stacked is not None:
-        return stacked
-    stale = None if refuse_live is None else refuse_live(gate)
-    if stale is not None:
-        return {"ok": False, "merged": False, "queued": False, "refused": True, "gate": gate, **stale}
+    held = stacked_refusal(gate, pr_number, allow_stacked_merge) or _live_refusal(gate, refuse_live)
+    if held:
+        return held
     facts = {**pr_gate_facts(gate, expected_head_sha=expected_head_sha, allow_patch_continuity=allow_patch_continuity),
              "merge_policy": merge_policy,
              "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
@@ -787,6 +789,17 @@ def _land_with_adapter(
     return True
 
 
+def _unfit_at_live_head(res: dict[str, Any], gate: dict[str, Any], cid: Any, refuse_live: LiveRefusal) -> Optional[str]:
+    """Why ``cid`` must not land as its Merge Gate read it; the fields of a ``refuse_live`` refusal join ``res``."""
+    if res["forge"] == "local":
+        return f"cannot land {cid!r} onto itself" if str(cid) == gate.get("base_branch") else None
+    stale = refuse_live(gate) if gate.get("ok") else None
+    if stale is None:
+        return None
+    res.update(stale)
+    return str(stale["error"])
+
+
 def _land_via_forge(
     repo_spec: str, entry: dict[str, Any], cid: Any, res: dict[str, Any], *, expected_head_sha: Any,
     method: Any, delete_branch: bool, allow_stacked_merge: bool, check_trunk_drift: bool, fetch: bool,
@@ -810,12 +823,9 @@ def _land_via_forge(
                head_branch=gate.get("head_branch"), default_branch=gate.get("default_branch"),
                head_repository=gate.get("head_repository"), is_cross_repository=gate.get("is_cross_repository"))
     local = forge == "local"
-    if local and str(cid) == gate.get("base_branch"):  # before the MERGED shortcut, which would skip this refusal
-        return _refusal(res, f"cannot land {cid!r} onto itself")
-    stale = refuse_live(gate) if gate.get("ok") and not local else None
-    if stale is not None:
-        res.update(stale)
-        return _refusal(res, stale["error"])
+    unfit = _unfit_at_live_head(res, gate, cid, refuse_live)  # before the MERGED shortcut, which would skip it
+    if unfit is not None:
+        return _refusal(res, unfit)
     # A verified local branch still at ``sha`` but already merged into its base is a landing interrupted before its
     # branch was released: it skips the Merge Gate (nothing is merged again) and only finishes the release.
     landed_before = bool(local and delete_branch and gate.get("ok") and gate.get("state") == "MERGED"

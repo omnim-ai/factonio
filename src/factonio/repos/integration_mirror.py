@@ -289,6 +289,16 @@ class _Update(NamedTuple):
             return "a file in its worktree is in the way"
         return None
 
+    def _swap_files(self, swap: FileSwap, tree: Path, originals: Mapping[str, Optional[Identity]]) -> None:
+        """Move each changed file of the worktree to its state in ``tree``: every removal first, as a new file may need the
+        place of a removed one."""
+        for path, original in originals.items():
+            if not os.path.lexists(tree / path):
+                swap.remove(self.worktree / path, original)
+        for path, original in originals.items():
+            if os.path.lexists(tree / path):
+                swap.replace(self.worktree / path, original, tree / path)
+
     def install(self, swap: FileSwap, commit: Callable[[], bool]) -> Optional[str]:
         """Prepare the changed files apart, then move files, index and branch; why not, with ``swap`` to undo."""
         tree, index = self.files / "tree", self.git_dir / "index"
@@ -306,12 +316,7 @@ class _Update(NamedTuple):
         refused = self.blocked()  # after the identities: an edit from here on no longer matches them
         if refused is not None:
             return refused
-        for path in paths:
-            if not os.path.lexists(tree / path):
-                swap.remove(self.worktree / path, originals[path])
-        for path in paths:
-            if os.path.lexists(tree / path):
-                swap.replace(self.worktree / path, originals[path], tree / path)
+        self._swap_files(swap, tree, originals)
         if not (self.git("after", "update-index", "--ignore-submodules", "--refresh") and swap.originals_unchanged()):
             return "a file in its worktree changed meanwhile, or would read as modified afterwards"
         swap.exchange(index, self.indexes / "after", self.indexes / "original")
