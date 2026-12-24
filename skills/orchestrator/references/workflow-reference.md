@@ -75,7 +75,7 @@ A handle lives in the plugin host only (lost on restart, or after 64 later runs 
 | `[verify:code]` / `[verify:diff]` | `spec.md`, approved `design/`, the diff | the Harness playbook, hidden scenarios |
 | `[verify:behavior]` / `[verify:blackbox]` | `acceptance.md` when Define wrote one (else `spec.md` acceptance criteria), `## Repo Verification Harness`, the hidden scenario directory | source, diffs, `spec.md` Technical approach |
 
-Build workers run the validate-only `hermes factonio harness check . --json` and `hermes factonio harness audit . --json`, then each declared hook's command and the Repository's own tests directly in the Worktree, before opening a PR (`factonio:build` §2a), so Harness failures surface before Verify instead of as Retries. Workers never run `harness approve` (owner-only, refused in Kanban worker runs); Mechanical Verification runs the approved hooks after push.
+Build workers run the validate-only `hermes factonio harness check . --json` and `hermes factonio harness audit . --json`, then each declared hook's command (or, when a hook declares a host `resource`, the one managed `harness check . --run-hooks --json`) and the Repository's own tests directly in the Worktree, before opening a PR (`factonio:build` §2a), so Harness failures surface before Verify instead of as Retries. Workers never run `harness approve` (owner-only, refused in Kanban worker runs); Mechanical Verification runs the approved hooks after push.
 
 ### Earned fast path (§4.3)
 

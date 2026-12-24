@@ -8,7 +8,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..foundation.hook_accounting import FORMAL_KIND, formal_outcome, hook_label
 from ..foundation.vocabulary import HOLDOUT_REDACTED, fold_text, redact_holdout_text
-from .runtime_parts.hook_runs import hook_failed_error, hooks_not_run_error
+from .runtime_parts.hook_runs import hook_failed_error, hooks_not_run_error, not_run_reason as not_run_reason
 
 
 def required_inventory(hooks: Any) -> list[dict[str, Any]]:

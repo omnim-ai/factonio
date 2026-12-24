@@ -12,8 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import contains_holdout_reference
-from .resource_queue import Ticket, pool_states
-from .schema_parts.resource_request import MAX_SLOTS, ResourceError, valid_resource_name, valid_slot_count
+from .resource_queue import MAX_SLOTS, ResourceError, Ticket, pool_states, valid_resource_name, valid_slot_count
 
 NAME_HINT = "1 to 48 characters: a lowercase letter, then lowercase letters, digits or underscores."
 CAPACITY_HINT = f"A whole number of slots from 1 to {MAX_SLOTS}."

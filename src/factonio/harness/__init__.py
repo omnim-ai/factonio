@@ -201,12 +201,15 @@ if TYPE_CHECKING:
         prove as _prove,
     )
 
+    from .runtime_parts import hook_slots as _hook_slots
+
     # Patchable seams and legacy private names (tests and older callers reach them through `harness`).
     _ARCHITECTURE_TEMPLATE = _prove.ARCHITECTURE_TEMPLATE
     _GATE_LIST_KEYS = _schema.GATE_LIST_KEYS
     _HOOK_LINE_RE = _markdown.HOOK_LINE_RE
     _MAX_LIVE_SCAN = _schema.MAX_LIVE_SCAN
     _TEST_DIRS = _schema.TEST_DIRS
+    _admit_hook = _hook_slots.admit_hook
     _any_match = _schema.any_match
     _changed_files = _runtime.changed_files
     _committed_blob_mismatches = _loosening.committed_blob_mismatches
@@ -283,6 +286,7 @@ else:
         "FORMAL_STARTER_STACKS render_formal_starter",
         ".o11y_starter": "O11Y_STARTER_STACKS",
         ".arch_starter": "ARCH_STARTER_STACKS",
+        ".runtime_parts.hook_slots": "_admit_hook=admit_hook",
         ".dep_snapshot": "setup_with_dep_cache",
     })
 

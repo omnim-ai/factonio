@@ -13,15 +13,16 @@ import fcntl
 import os
 import time
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 from ...foundation.store_kanban import get_root_hermes_home_path
+from .hook_runs import NOT_RUN_PREFIX
 
 
 HOST_LOCK_ENV = "FACTONIO_HOST_HOOK_LOCK"
 
 
-LOCK_UNAVAILABLE_PREFIX = "hook did not run: host hook lock unavailable: "
+LOCK_UNAVAILABLE_PREFIX = f"{NOT_RUN_PREFIX}host hook lock unavailable: "
 
 
 class HostLockUnavailable(Exception):
@@ -68,6 +69,21 @@ def _acquire(directory: Path, exclusive: bool) -> int:
 def held_lock_env(directory: Optional[Path] = None) -> dict[str, str]:
     """The variable a hook's command inherits while its run holds the host lock: the lock file's realpath."""
     return {HOST_LOCK_ENV: os.path.realpath((directory or host_lock_dir()) / "hooks.lock")}
+
+
+# Names the Hermes home whose slots or host lock the calling hook may hold. It only ever refuses a wait for slots.
+HOOK_HOME_ENV = "FACTONIO_CALLING_HOOK"
+
+
+def nested_hook_run() -> bool:
+    """Whether a hook that may hold host slots or the host lock of this Hermes home started this process."""
+    lock = held_lock_env()[HOST_LOCK_ENV]
+    return os.environ.get(HOST_LOCK_ENV) == lock or os.environ.get(HOOK_HOME_ENV) == lock
+
+
+def calling_hook_env(hook: Mapping[str, Any]) -> dict[str, str]:
+    """`HOOK_HOME_ENV` for the command of a hook that holds host slots, or that runs below a hook that may."""
+    return {HOOK_HOME_ENV: held_lock_env()[HOST_LOCK_ENV]} if "resource" in hook or nested_hook_run() else {}
 
 
 def _facts(lock: str, waited: float) -> dict[str, Any]:

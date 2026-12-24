@@ -121,10 +121,23 @@ def _report_failure_reason(report: Mapping[str, Any]) -> str:
     return "report thresholds not met: " + "; ".join(violations[:3]) + more
 
 
+NOT_RUN_PREFIX = "hook did not run: "
+
+
+def not_run_reason(text: Any) -> Optional[str]:
+    """The reason in the ``stderr`` (or its excerpt) of a hook whose command never started, else None."""
+    return text[len(NOT_RUN_PREFIX):] if isinstance(text, str) and text.startswith(NOT_RUN_PREFIX) else None
+
+
+def _entry_not_run(entry: Mapping[str, Any]) -> Optional[str]:
+    return not_run_reason(entry.get("stderr")) if entry.get("exit_code") is None else None
+
+
 def _hook_failure_reason(entry: Mapping[str, Any]) -> str:
     report = entry.get("report")
     command_ok = entry.get("exit_code") == 0 and entry.get("timed_out") is not True
-    why = "timed out" if entry["timed_out"] else f"exit {entry['exit_code']}"
+    not_run = _entry_not_run(entry)
+    why = "timed out" if entry["timed_out"] else f"exit {entry['exit_code']}" if not_run is None else f"did not run: {not_run}"
     if not isinstance(report, Mapping) or report.get("ok") is True:
         return why
     reason = _report_failure_reason(report)
@@ -133,7 +146,8 @@ def _hook_failure_reason(entry: Mapping[str, Any]) -> str:
 
 def summarize_hook_results(entries: list[dict[str, Any]], warnings_first: Sequence[str] = ()) -> dict[str, Any]:
     """The `run_harness_hooks` report of per-hook ``entries``, every list in ``entries`` order. A failed hook report
-    is named in ``warnings`` (required hooks too, which also land in ``failed_required``) after ``warnings_first``."""
+    or a hook that did not run is named in ``warnings`` (required hooks too, which also land in ``failed_required``)
+    after ``warnings_first``."""
     warnings: list[str] = list(warnings_first)
     failed_required: list[str] = []
     for entry in entries:
@@ -144,7 +158,7 @@ def summarize_hook_results(entries: list[dict[str, Any]], warnings_first: Sequen
             warnings.append(f"Optional hook {entry['name']!r} ({entry['kind']}) failed: {why}")
         else:
             failed_required.append(entry["name"])
-            if "report" in entry:
+            if "report" in entry or _entry_not_run(entry) is not None:
                 warnings.append(f"Required hook {entry['name']!r} ({entry['kind']}) failed: {why}")
     return {
         "ok": not failed_required,

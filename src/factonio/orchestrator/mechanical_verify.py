@@ -6,7 +6,7 @@ import inspect
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from ..config.config import holdout_dir_path, resolve_gate_verify_on_ci, resolve_rigor
 from ..verification.formal import (
@@ -104,7 +104,8 @@ def mv_target(repo: dict[str, Any], workstream: Any, pr_number: Any, branch: Any
 
 def mv_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, Any]] = None,
                decision_id: Optional[str] = None, reasons: Optional[list[str]] = None, reused: bool = False,
-               mode: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+               mode: Optional[dict[str, Any]] = None, not_run: Sequence[str] = ()) -> dict[str, Any]:
+    """``not_run``: this run's own warnings about optional hooks that did not run (the receipt keeps no reason)."""
     rec = receipt or {}
     return {
         "ok": status in ("pass", "skipped"),
@@ -115,7 +116,7 @@ def mv_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, Any
         "reused": reused,
         "reasons": list(reasons or []),
         "public_errors": list(rec.get("public_errors") or []),
-        "warnings": checkout_root_warnings(rec),
+        "warnings": [*checkout_root_warnings(rec), *not_run],
         "verification_mode": mode,
         "workstream": t["workstream"],
         "repo": t["full_repo"],
@@ -463,6 +464,7 @@ def mv_run(t: dict[str, Any], live: LiveCheckTracker, *, head_sha: Optional[str]
         decision_id, receipt, _ = reused
         return mv_result(t, "pass", receipt=receipt, decision_id=decision_id, reused=True,
                           mode=mv_mode(t, receipt, has_ui, pure_core_globs))
+    not_run: list[str] = []
     if reused is not None:
         receipt = reused[1]
     elif ci["status"] in ("fail", "pending"):
@@ -473,13 +475,14 @@ def mv_run(t: dict[str, Any], live: LiveCheckTracker, *, head_sha: Optional[str]
         fields = mv_local(t, run_mechanical_checks_fn=run_mechanical_checks_fn, timeout=timeout, head_drift=drift,
                            progress_cb=live.progress)
         live.check_group("harness", status_of_local(fields))
+        not_run = [str(scrub_public(line)) for line in fields.get("optional_not_run") or []]
         receipt = mv_receipt(t, ci, {**fields, "has_ui": has_ui,
                                       **({"pure_core_globs": pure_core_globs} if pure_core_globs else {})},
                               duration_s=time.monotonic() - started)
     decision_id = facade()._mv_log(t, receipt, impl_card_id=impl_card_id, actor=actor)
     fail, waiting = mechanical_verify_blocking_reasons(receipt)
     return mv_result(t, receipt["status"], receipt=receipt, decision_id=decision_id, reasons=fail + waiting,
-                      mode=mv_mode(t, receipt, has_ui, pure_core_globs))
+                      mode=mv_mode(t, receipt, has_ui, pure_core_globs), not_run=not_run)
 
 
 def status_of_local(fields: Any) -> str:
