@@ -62,8 +62,8 @@ class _Session:
     def __init__(self, page: Any, base: str) -> None:
         self.page, self.base = page, base
 
-    def open(self, query: str, width: int = 1060) -> dict[str, Any]:
-        self.page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1100, "deviceScaleFactor": 1, "mobile": False})
+    def open(self, query: str, width: int = 1060, height: int = 1100) -> dict[str, Any]:
+        self.page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
         self.page.goto(f"{self.base}/__harness/dashboard.html?{query}")
         # Narrow widths measure the page itself, without the mock host's own navigation column.
         self.page.evaluate("document.head.insertAdjacentHTML('beforeend', '<style>.hd-nav{display:none!important}</style>')")
@@ -182,14 +182,20 @@ def _safety(s: _Session) -> dict[str, Any]:
     return out
 
 
-def _double_click(s: _Session, delay: int, below: int, then: str) -> dict[str, Any]:
-    """Double-click Review replacement `below` px under its top edge, one of three pools removed, then activate Confirm."""
-    s.open(f"{EDITOR}&scene=resources-editor")
-    s.run(HOST_JS.format(list=_list(p0=1, p1=1, p2=1)))
+def _draft(s: _Session, pools: int, removed: int, width: int = 1060) -> None:
+    """Open the editor on `pools` pools of one slot each and drop the first `removed` of them from the draft."""
+    s.open(f"{EDITOR}&scene=resources-editor", width, 2000)
+    s.run(HOST_JS.format(list=_list(**{f"p{i}": 1 for i in range(pools)})))
     s.section("list")
     s.section("policy")
     s.click("edit-pools", 60)
-    s.click("remove-pool", 60)
+    for _ in range(removed):
+        s.click("remove-pool", 60)
+
+
+def _double_click(s: _Session, delay: int, below: int, then: str) -> dict[str, Any]:
+    """Double-click Review replacement `below` px under its top edge, one of three pools removed, then activate Confirm."""
+    _draft(s, 3, 1)
     s.page.evaluate(WRITE_JS.format(ms=delay))
     left, top = s.page.evaluate("(({ left, top }) => [left, top])(document.querySelector('.fc2-res [data-action=review-pools]').getBoundingClientRect())")
     x, y = left + 20, top + below
@@ -205,6 +211,63 @@ def _double_click(s: _Session, delay: int, below: int, then: str) -> dict[str, A
         s.page.evaluate("document.querySelector('.fc2-res [data-action=confirm-pools]')?.focus()")
         out["then"] = s.press(then)
     return out
+
+
+BOXES_JS = "[...document.querySelectorAll('.fc2-res [data-action={}]')].map(e => e.getBoundingClientRect()).map(r => [r.left, r.top, r.right, r.bottom])"
+UNDER_JS = "document.elementFromPoint({}, {}).closest('[data-action]')"
+# (pressed control, width, pools, removed, the control its first click puts under the pointer, how that one is then used)
+SWAPS = (
+    ("review-pools", 1060, 3, 1, "cancel-pools", "click"), ("review-pools", 360, 3, 2, "cancel-pools", "Enter"),
+    ("back-to-edit", 1060, 3, 1, "cancel-pools", "Space"), ("back-to-edit", 360, 2, 1, "cancel-pools", "click"),
+    ("back-to-edit", 360, 3, 1, "remove-pool", "click"), ("back-to-edit", 360, 4, 0, "remove-pool", "Enter"),
+    ("back-to-edit", 1060, 3, 1, "add-pool", "click"),
+    ("keep-draft", 1060, 1, 0, "cancel-pools", "Enter"), ("keep-draft", 360, 1, 0, "cancel-pools", "click"),
+    ("keep-draft", 360, 3, 0, "remove-pool", "Space"),
+)
+
+
+def _swap(s: _Session, press: str, width: int, pools: int, removed: int, target: str, then: str) -> dict[str, Any]:
+    """Double-click `press` where its first click puts `target`, then use `target` by a separate click or a key."""
+    _draft(s, pools, removed, width)
+    s.focus("Capacity, pool 1")
+    s.type("7")
+    s.page.evaluate(WRITE_JS.format(ms=20))
+
+    def reach(capacity: int) -> None:
+        if press == "back-to-edit":
+            s.click("review-pools")
+        if press == "keep-draft":  # the host list gains (then changes) pool z; reopening the section reads it
+            s.page.evaluate(f"window.__list = {_list(**{f'p{i}': 1 for i in range(pools)}, z=capacity)}; 0")
+            s.section("list")
+            s.section("policy")
+
+    # Rehearse the first click to learn where the two controls overlap, then return to the same layout.
+    reach(1)
+    (before,) = s.page.evaluate(BOXES_JS.format(press))
+    s.click(press)
+    shared = [[max(before[0], b[0]), max(before[1], b[1]), min(before[2], b[2]), min(before[3], b[3])] for b in s.page.evaluate(BOXES_JS.format(target))]
+    left, top, right, bottom = max(shared, key=lambda b: min(b[2] - b[0], b[3] - b[1]))
+    if press == "review-pools":
+        s.click("back-to-edit")
+    reach(2)
+    x, y = (left + right) / 2, (top + bottom) / 2
+    out: dict[str, Any] = {"pressed": s.page.evaluate(UNDER_JS.format(x, y) + "?.dataset.action")}
+    s.mouse(x, y)
+    s.page.settle(120)
+    out["under"] = s.page.evaluate(UNDER_JS.format(x, y) + "?.dataset.action")
+    s.mouse(x, y, 2)
+    out["double"] = s.read(600)
+    if then == "click":
+        s.mouse(x, y)
+        out["then"] = s.read(400)
+    else:
+        s.page.evaluate(UNDER_JS.format(x, y) + "?.focus()")
+        out["then"] = s.press(then)
+    return out
+
+
+def _swaps(s: _Session) -> dict[str, Any]:
+    return {case: _swap(s, *case) for case in SWAPS}
 
 
 DOUBLE_CLICKS = ((20, 24, "click"), (60, 24, "Enter"), (60, 24, "Space"), (20, 4, "Enter"))
@@ -390,6 +453,33 @@ class TestReviewGestureAndSavedNoticeInChromium(_Chromium):
         failed, retried = self.out["failed"], self.out["retried"]
         self.assertEqual((failed["states"], failed["status"]), (["stale"], ""))
         self.assertEqual((retried["status"], retried["pools"]), ("Resources refreshed.", ["other 9 slots"]))
+
+
+class TestDoubleClickKeepsTheDraftInChromium(_Chromium):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.drive(_swaps)
+
+    def test_a_double_click_never_reaches_the_control_that_appears_and_a_separate_activation_does(self):
+        for case in SWAPS:
+            with self.subTest(case):
+                press, _width, pools, removed, target, _then = case
+                got, double, then = self.out[case], self.out[case]["double"], self.out[case]["then"]
+                self.assertEqual((got["pressed"], got["under"]), (press, target))  # else the second click proves nothing
+                names = [f"p{i}" for i in range(removed, pools)]
+                draft = [text for name in names for text in (name, "7" if name == names[0] else "1")]
+                if press == "review-pools":
+                    self.assertEqual((double["pools"], double["removed"]), ([f"{n} {'7 slots' if n == names[0] else '1 slot'}" for n in names], [f"p{i} (1 slot)" for i in range(removed)]))
+                    self.assertIn("confirm-pools", double["actions"])
+                else:
+                    self.assertEqual((double["inputs"], double["actions"].get("review-pools")), (draft, True))
+                if press == "keep-draft":
+                    self.assertTrue(double["status"].startswith("Draft kept."), double["status"])
+                if target == "cancel-pools":
+                    self.assertEqual((then["inputs"], list(then["actions"])), ([], ["edit-pools"]))
+                else:
+                    self.assertEqual(len(then["inputs"]), len(draft) + (2 if target == "add-pool" else -2))
+                self.assertNotIn(True, [p["confirmed"] for p in then["puts"]])
 
 
 class TestResourcesFitInChromium(_Chromium):

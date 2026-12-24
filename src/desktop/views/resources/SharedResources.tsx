@@ -7,7 +7,7 @@ import { useEffect } from '../../api/runtime'
 import { hasCapability } from '../../api/v2'
 import { PoolForm } from './PoolForm'
 import { PoolConflict, PoolReview } from './PoolReview'
-import { FirstRead, PoolPairs, RetryButton, StaleWarning, Unsupported, Warning, useFocusKeys } from './parts'
+import { FirstRead, PoolPairs, RetryButton, StaleWarning, Unsupported, Warning, singleClick, useFocusKeys } from './parts'
 import type { RegisterRef } from './parts'
 
 const UNSUPPORTED = 'This server does not support Shared Resources. Update Factonio to see and change host pools.'
@@ -74,7 +74,7 @@ export function SharedResources({ ctx, policy, onRetryPolicy }: { ctx: PluginCon
   return <section className="fc2-res fc2-res--edit" aria-labelledby="fc2-res-edit-h" data-section="fc2-res-edit-h" {...within}>
     <div key="bar" className="fc2-res-bar">
       <h3 key="h" id="fc2-res-edit-h" className="fc2-res-h" ref={register('title')} tabIndex={-1}>{'Shared Resources'}</h3>
-      {editing || !supported || !editor.mayEdit ? null : <button key="e" type="button" ref={register('edit')} className="fc2-btn" data-action="edit-pools" aria-disabled={blocked ? 'true' : undefined} onClick={() => editor.open()}>{'Edit pools'}</button>}
+      {editing || !supported || !editor.mayEdit ? null : <button key="e" type="button" ref={register('edit')} className="fc2-btn" data-action="edit-pools" aria-disabled={blocked ? 'true' : undefined} onClick={singleClick(() => editor.open())}>{'Edit pools'}</button>}
     </div>
     <p key="scope" className="fc2-res-line">{'These limits apply to all repositories and profiles on this host.'}</p>
     <p key="notice" className="fc2-res-line fc2-res-notice" role="status">{editor.notice || (supported ? feed.announce : '')}</p>

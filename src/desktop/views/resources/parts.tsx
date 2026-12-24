@@ -1,5 +1,5 @@
 // Pieces shared by the Resources board and the Shared Resources editor.
-import type { ReactNode } from 'react'
+import type { MouseEvent, ReactNode } from 'react'
 import { readFailure } from '../../api/resources'
 import type { ResourceFeed } from '../../api/resources'
 import { useEffect, useRef } from '../../api/runtime'
@@ -8,6 +8,12 @@ import { plural } from '../../pure/formatters'
 import type { ResourceLimitV2 } from '../../types/api.generated'
 
 export const slots = (n: number): string => plural(n, 'slot', 'slots')
+
+/**
+ * The click handler of every editor action and Retry. One action can put another under the pointer, so a click that
+ * continues a double-click (`detail` 2 or more) does nothing; a keyboard activation has `detail` 0.
+ */
+export const singleClick = (act: () => void) => (e: MouseEvent): void => { if (e.detail <= 1) act() }
 
 type Refs = Record<string, HTMLElement | null>
 export type RegisterRef = (key: string) => (el: HTMLElement | null) => void
@@ -53,7 +59,7 @@ export function Warning({ state, label, children, action }: { state: string; lab
 }
 
 export function RetryButton({ register, onRetry }: { register: RegisterRef; onRetry: () => void }) {
-  return <div className="fc2-act-row"><button type="button" ref={register('retry')} className="fc2-btn" data-action="retry" onClick={onRetry}>{'Retry'}</button></div>
+  return <div className="fc2-act-row"><button type="button" ref={register('retry')} className="fc2-btn" data-action="retry" onClick={singleClick(onRetry)}>{'Retry'}</button></div>
 }
 
 /** Name and capacity pairs of one list. */

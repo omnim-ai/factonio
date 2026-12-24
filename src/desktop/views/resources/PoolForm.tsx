@@ -1,5 +1,6 @@
 import type { ChangeEvent } from 'react'
 import type { PoolField, PoolRow, ResourceEditor } from '../../api/resourceEditor'
+import { singleClick } from './parts'
 import type { RegisterRef } from './parts'
 
 const HINT_ID: Readonly<Record<PoolField, string>> = { name: 'fc2-res-name-hint', capacity: 'fc2-res-capacity-hint' }
@@ -24,17 +25,17 @@ function Row(props: RowProps) {
   return <div className="fc2-res-row" role="group" aria-label={`Pool ${at + 1}`}>
     <Field key="n" {...props} field="name" />
     <Field key="c" {...props} field="capacity" />
-    <button key="r" type="button" className="fc2-btn" data-action="remove-pool" aria-label={`Remove pool ${at + 1}`} disabled={editor.frozen} onClick={() => editor.remove(row.id)}>{'Remove'}</button>
+    <button key="r" type="button" className="fc2-btn" data-action="remove-pool" aria-label={`Remove pool ${at + 1}`} disabled={editor.frozen} onClick={singleClick(() => editor.remove(row.id))}>{'Remove'}</button>
   </div>
 }
 
 function FormActions({ editor, register }: { editor: ResourceEditor; register: RegisterRef }) {
   const checking = editor.pending === 'checking'
   return <div className="fc2-act-row">
-    <button key="a" type="button" ref={register('add')} className="fc2-btn" data-action="add-pool" disabled={editor.frozen} onClick={() => editor.add()}>{'Add pool'}</button>
-    <button key="c" type="button" className="fc2-btn" data-action="cancel-pools" disabled={editor.pending !== null} onClick={() => editor.cancel()}>{'Cancel'}</button>
+    <button key="a" type="button" ref={register('add')} className="fc2-btn" data-action="add-pool" disabled={editor.frozen} onClick={singleClick(() => editor.add())}>{'Add pool'}</button>
+    <button key="c" type="button" className="fc2-btn" data-action="cancel-pools" disabled={editor.pending !== null} onClick={singleClick(() => editor.cancel())}>{'Cancel'}</button>
     <button key="r" type="button" ref={register('check')} className="fc2-btn fc2-btn--pri" data-action="review-pools" disabled={!editor.ready && !checking} aria-disabled={checking ? 'true' : undefined}
-      onClick={() => { void editor.check() }}>{checking ? 'Checking…' : 'Review replacement'}</button>
+      onClick={singleClick(() => { void editor.check() })}>{checking ? 'Checking…' : 'Review replacement'}</button>
   </div>
 }
 

@@ -9795,6 +9795,10 @@ function useResourceFeed(ctx, supported) {
 // src/desktop/views/resources/parts.tsx
 import { jsx as jsx30, jsxs as jsxs22 } from "react/jsx-runtime";
 var slots = (n) => plural(n, "slot", "slots");
+var singleClick = (act) => (e) => {
+  if (e.detail <= 1)
+    act();
+};
 function heldElsewhere(doc) {
   const held = doc?.activeElement ?? null;
   return held !== null && held !== doc?.body && held.closest(".fc2-res") === null;
@@ -9851,7 +9855,7 @@ function RetryButton2({ register, onRetry }) {
       ref: register("retry"),
       className: "fc2-btn",
       "data-action": "retry",
-      onClick: onRetry,
+      onClick: singleClick(onRetry),
       children: "Retry"
     })
   });
@@ -10482,7 +10486,7 @@ function Row2(props) {
         "data-action": "remove-pool",
         "aria-label": `Remove pool ${at + 1}`,
         disabled: editor.frozen,
-        onClick: () => editor.remove(row.id),
+        onClick: singleClick(() => editor.remove(row.id)),
         children: "Remove"
       }, "r")
     ]
@@ -10499,7 +10503,7 @@ function FormActions({ editor, register }) {
         className: "fc2-btn",
         "data-action": "add-pool",
         disabled: editor.frozen,
-        onClick: () => editor.add(),
+        onClick: singleClick(() => editor.add()),
         children: "Add pool"
       }, "a"),
       /* @__PURE__ */ jsx32("button", {
@@ -10507,7 +10511,7 @@ function FormActions({ editor, register }) {
         className: "fc2-btn",
         "data-action": "cancel-pools",
         disabled: editor.pending !== null,
-        onClick: () => editor.cancel(),
+        onClick: singleClick(() => editor.cancel()),
         children: "Cancel"
       }, "c"),
       /* @__PURE__ */ jsx32("button", {
@@ -10517,9 +10521,9 @@ function FormActions({ editor, register }) {
         "data-action": "review-pools",
         disabled: !editor.ready && !checking,
         "aria-disabled": checking ? "true" : undefined,
-        onClick: () => {
+        onClick: singleClick(() => {
           editor.check();
-        },
+        }),
         children: checking ? "Checking…" : "Review replacement"
       }, "r")
     ]
@@ -10625,7 +10629,7 @@ function PoolReview({ editor, pools, register }) {
             className: "fc2-btn",
             "data-action": "back-to-edit",
             disabled: saving,
-            onClick: () => editor.back(),
+            onClick: singleClick(() => editor.back()),
             children: "Back to edit"
           }, "b"),
           /* @__PURE__ */ jsx33("button", {
@@ -10633,7 +10637,7 @@ function PoolReview({ editor, pools, register }) {
             className: "fc2-btn",
             "data-action": "cancel-pools",
             disabled: saving,
-            onClick: () => editor.cancel(),
+            onClick: singleClick(() => editor.cancel()),
             children: "Cancel"
           }, "c"),
           /* @__PURE__ */ jsx33("button", {
@@ -10641,10 +10645,9 @@ function PoolReview({ editor, pools, register }) {
             className: "fc2-btn fc2-btn--pri",
             "data-action": "confirm-pools",
             "aria-disabled": saving ? "true" : undefined,
-            onClick: (e) => {
-              if (e.detail <= 1)
-                editor.confirm();
-            },
+            onClick: singleClick(() => {
+              editor.confirm();
+            }),
             children: saving ? "Saving…" : "Confirm"
           }, "s")
         ]
@@ -10688,7 +10691,7 @@ function PoolConflict({ editor, register }) {
           className: "fc2-btn",
           "data-action": "keep-draft",
           disabled: editor.block !== null,
-          onClick: () => editor.keepAgainstLatest(),
+          onClick: singleClick(() => editor.keepAgainstLatest()),
           children: "Keep draft against latest list"
         })
       }, "acts")
@@ -10817,7 +10820,7 @@ function SharedResources({ ctx, policy, onRetryPolicy }) {
             className: "fc2-btn",
             "data-action": "edit-pools",
             "aria-disabled": blocked ? "true" : undefined,
-            onClick: () => editor.open(),
+            onClick: singleClick(() => editor.open()),
             children: "Edit pools"
           }, "e")
         ]

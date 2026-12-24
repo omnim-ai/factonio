@@ -1,16 +1,13 @@
-import type { MouseEvent } from 'react'
 import { poolChanges } from '../../api/resourceEditor'
 import type { ResourceEditor } from '../../api/resourceEditor'
 import type { ResourceLimitV2 } from '../../types/api.generated'
-import { PoolPairs, Warning, slots } from './parts'
+import { PoolPairs, Warning, singleClick, slots } from './parts'
 import type { RegisterRef } from './parts'
 
 const removedBy = (before: readonly ResourceLimitV2[], after: readonly ResourceLimitV2[]): ResourceLimitV2[] =>
   before.filter(p => !after.some(a => a.name === p.name))
 
-/** The previewed replacement: every pool that will remain, every pool it removes, and the only control that saves. Confirm
- * can appear under the pointer that just pressed Review, so a click that continues a double-click (`detail` 2 or more)
- * never saves; a keyboard activation has `detail` 0. */
+/** The previewed replacement: every pool that will remain, every pool it removes, and the only control that saves. */
 export function PoolReview({ editor, pools, register }: { editor: ResourceEditor; pools: readonly ResourceLimitV2[]; register: RegisterRef }) {
   const removed = removedBy(editor.base.pools, pools)
   const saving = editor.pending === 'saving'
@@ -25,9 +22,9 @@ export function PoolReview({ editor, pools, register }: { editor: ResourceEditor
         </div>
       </div>}
     <div key="acts" className="fc2-act-row">
-      <button key="b" type="button" className="fc2-btn" data-action="back-to-edit" disabled={saving} onClick={() => editor.back()}>{'Back to edit'}</button>
-      <button key="c" type="button" className="fc2-btn" data-action="cancel-pools" disabled={saving} onClick={() => editor.cancel()}>{'Cancel'}</button>
-      <button key="s" type="button" className="fc2-btn fc2-btn--pri" data-action="confirm-pools" aria-disabled={saving ? 'true' : undefined} onClick={(e: MouseEvent) => { if (e.detail <= 1) void editor.confirm() }}>{saving ? 'Saving…' : 'Confirm'}</button>
+      <button key="b" type="button" className="fc2-btn" data-action="back-to-edit" disabled={saving} onClick={singleClick(() => editor.back())}>{'Back to edit'}</button>
+      <button key="c" type="button" className="fc2-btn" data-action="cancel-pools" disabled={saving} onClick={singleClick(() => editor.cancel())}>{'Cancel'}</button>
+      <button key="s" type="button" className="fc2-btn fc2-btn--pri" data-action="confirm-pools" aria-disabled={saving ? 'true' : undefined} onClick={singleClick(() => { void editor.confirm() })}>{saving ? 'Saving…' : 'Confirm'}</button>
     </div>
   </div>
 }
@@ -47,7 +44,7 @@ export function PoolConflict({ editor, register }: { editor: ResourceEditor; reg
     </ul>
     <PoolPairs key="latest" pools={latest} label="Latest host pools" />
     <div key="acts" className="fc2-act-row">
-      <button type="button" ref={register('keep')} className="fc2-btn" data-action="keep-draft" disabled={editor.block !== null} onClick={() => editor.keepAgainstLatest()}>{'Keep draft against latest list'}</button>
+      <button type="button" ref={register('keep')} className="fc2-btn" data-action="keep-draft" disabled={editor.block !== null} onClick={singleClick(() => editor.keepAgainstLatest())}>{'Keep draft against latest list'}</button>
     </div>
   </Warning>
 }
