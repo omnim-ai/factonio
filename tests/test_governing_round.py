@@ -1,5 +1,7 @@
 """Issue #764: another Workstream's green round cannot clear our rejection."""
 
+from __future__ import annotations
+
 import argparse
 import contextlib
 import dataclasses
@@ -568,10 +570,11 @@ def _on(card_id: str, workstream: str = "w", unit: Optional[str] = "u", on_targe
 class TestSubjectSelection(unittest.TestCase):
     """The pure selection (`verification.rounds`)."""
 
-    SUBJECT = r.RoundSubject(_target(), "w", "u")
+    def setUp(self) -> None:
+        self.subject = r.RoundSubject(_target(), "w", "u")
 
-    def _governs(self, *rounds: r.RoundRecord, subject: r.RoundSubject = SUBJECT) -> Optional[str]:
-        found = r.governing_round(rounds, subject)
+    def _governs(self, *rounds: r.RoundRecord, subject: Optional[r.RoundSubject] = None) -> Optional[str]:
+        found = r.governing_round(rounds, subject or self.subject)
         self.assertIsNone(found.refusal)
         return found.record.decision_id if found.record else None
 
@@ -596,8 +599,8 @@ class TestSubjectSelection(unittest.TestCase):
             return dataclasses.replace(_rec("d_x", **kw), evidence=evidence)
 
         for evidence in ({}, {"value": [1]}, {"pr_number": True}, {"pr_number": "7"}, {"pr_number": 7, "unit": 5}):
-            self.assertIn("d_x cannot be read", str(r.governing_round([_rec("d_1"), raw(evidence)], self.SUBJECT).refusal))
-            self.assertIn("d_x cannot be read", str(r.governing_round([raw(evidence)], self.SUBJECT).refusal))
+            self.assertIn("d_x cannot be read", str(r.governing_round([_rec("d_1"), raw(evidence)], self.subject).refusal))
+            self.assertIn("d_x cannot be read", str(r.governing_round([raw(evidence)], self.subject).refusal))
             self.assertEqual(self._governs(raw(evidence), _rec("d_1")), "d_1")
             for kw in ({"superseded": True}, {"slug": "other"}, {"owner": ("w2", "u")}):
                 self.assertEqual(self._governs(_rec("d_1"), raw(evidence, **kw)), "d_1")
@@ -659,7 +662,7 @@ class TestSubjectSelection(unittest.TestCase):
         cards = [_on("mine", unit=None), _on("odd", "v", "b"), _on("named", unit=None), _on("strayed", "", None),
                  _on("far", "v"), _on("sibling", unit="b"), _on("ours"), _on("loose", unit=None), _on("blank", "", None),
                  _on("past", unit=None), _on("away", "v", on_target=False)]
-        self.assertEqual(r.foreign_card_ids(self.SUBJECT, rounds, cards), {"named", "strayed", "far", "sibling"})
+        self.assertEqual(r.foreign_card_ids(self.subject, rounds, cards), {"named", "strayed", "far", "sibling"})
 
     def test_a_roster_naming_another_reviews_card_is_not_one_review(self):
         def mixed(card: r.SubjectCard, **evidence: Any) -> bool:
