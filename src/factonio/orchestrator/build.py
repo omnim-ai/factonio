@@ -62,6 +62,7 @@ from .integration import (
     BuildBase, bound_build_base, require_replay_target, require_same_target, seed_bound_branch, seed_card_branch,
 )
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
+from .merge_only import refuse_merge_only_key
 from .plan_checkpoint import (
     ApprovedPlan, admit_replay, approved_spec_path, create_admitted_task, pin_approved_spec,
 )
@@ -189,6 +190,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     ``integration`` (a bound Workstream's base) limits a Retry to work built for that same base, and a replay to a Card
     created for the Workstream's current destination.
     """
+    refuse_merge_only_key(idempotency_key, workstream)
     existing = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key)
     if existing is not None:
         admit_replay(repo, workstream, board, existing)

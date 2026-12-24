@@ -31,6 +31,7 @@ from .absorption import exact_verified_head
 from .forge import entry_checkout
 from .round_scope import CardRuns as CardRuns
 from .round_scope import LandingRound, landing_claim, read_landing_round
+from ..verification.merge_only import freshness_problem
 from ..verification.panel import (
     explicit_verify_verdict,
     load_panel_lanes,
@@ -55,6 +56,7 @@ from ..foundation.vocabulary import (
 )
 from .git_ops import remote_branch_commit, verify_commit, verify_patch_continuity
 from .mechanical_checks import mechanical_checks_stand_in
+from .merge_freshness import fresh_verify_facts, owes_fresh_verify
 from ..verification.deferred_criteria import LAND_STORES, store_loss_refusal
 from ..verification.land_gate import VerifyOutcome, held_refusal
 from ..verification.rounds import SubjectClaim
@@ -336,6 +338,20 @@ def verify_state_refusal(
                                 cwd=cwd, base_branch=base_branch, claim=claim).refusal
 
 
+def _stale_merge(full_repo: str, pr_number: int, found: LandingRound, live_head: Optional[str]) -> Optional[str]:
+    """Why the governing round is not the fresh Verify a merge-only Build of this Change requires, else ``None``."""
+    try:
+        facts = fresh_verify_facts(full_repo, pr_number, found)
+    except ValueError:
+        return "the merge-only Build records of this Change could not be read; refusing to merge"
+    return None if facts is None else freshness_problem(facts, None if live_head is None else live_head.lower())
+
+
+def patch_pass_carries(full_repo: str, change_id: int) -> bool:
+    """Whether patch continuity may carry a pass of this Change to another head at all: never after a merge-only Build."""
+    return not owes_fresh_verify(full_repo, change_id)
+
+
 def verify_state_outcome(
     full_repo: str, pr_number: int, *, head_sha: Optional[str] = None, allow_patch_continuity: bool = False,
     cwd: Optional[Path] = None, base_branch: Optional[str] = None,
@@ -353,7 +369,8 @@ def verify_state_outcome(
     state refuses. Strictly read-only. Only the governing round's rejected / inconclusive verdict or consensus
     carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none. ``found`` is the
     `LandingRound` the caller already read (``None``: read it here). ``pinned`` also refuses a deciding
-    verdict or round that records no head (positive exact-head proof, `absorption.exact_verified_head`)."""
+    verdict or round that records no head (positive exact-head proof, `absorption.exact_verified_head`). After a
+    merge-only Build only a fresh round of its merged head can pass (`verification.merge_only.freshness_problem`)."""
     if found is None:
         found = read_landing_round(full_repo, {"pr_number": pr_number}, claim)
     if not found.readable:
@@ -363,6 +380,9 @@ def verify_state_outcome(
     bind = head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch,
                         pinned=pinned or found.needs_head)
     outcome = _unit_outcome(found, full_repo, pr_number, bind, head_sha=head_sha, base_branch=base_branch)
+    stale = _stale_merge(full_repo, pr_number, found, head_sha)
+    if stale is not None:  # a missing fresh Verify is no Verdict: no failing set, so no countersign covers it
+        return VerifyOutcome("; ".join(w for w in (stale, found.refusal, outcome.refusal) if w))
     if found.refusal is not None:  # another Workstream's review: its own refusal is named, its pass never used
         return VerifyOutcome("; ".join(w for w in (found.refusal, outcome.refusal) if w))
     return outcome

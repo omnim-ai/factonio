@@ -42,7 +42,7 @@ from ..metrics.workstream_summary import (
 from ..metrics.workstream_summary.core import chrono_key, norm_phase
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
-from ..trail import receipt_history_from_trail, rejection_dismissals
+from ..trail import merge_only_card_ids, receipt_history_from_trail, rejection_dismissals
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, publish_bases, rejection_dismissal, retry_limit, specialists, stack_parent, store, taxonomy
 from . import unit_history
 from .intervention_reads import load_blocks
@@ -685,7 +685,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     humans, remotes, dismissals = ledger.human_counts_on(tconn, names), stack_parent.registered(registry), rejection_dismissals.rows_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
         ws) or {}, policies) for ws in names})
-    batch: dict[str, WorkstreamFacts] = {}
+    batch, merge_only = dict[str, WorkstreamFacts](), merge_only_card_ids(conn=tconn) if tconn is not None else frozenset[str]()
     for ws in names:
         mine = by_ws.get(ws, [])
         if reads is not None:
@@ -694,7 +694,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stop_events=stops, publish_bases=published, dismissals=dismissals.get(ws, ()), stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stop_events=stops, publish_bases=published, merge_only=merge_only, dismissals=dismissals.get(ws, ()), stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..foundation.validators import FULL_SHA_RE, IDEMPOTENCY_KEY_MAX_LEN, WORKSTREAM_RE
 from ..foundation.vocabulary import DELIVERY_TARGETS, HOOK_KINDS, LAND_METHODS, TRIAGE_ACTIONS
 from .agent_tools_common import ALLOW_CLOSED_SCHEMA, CHANGE_ID_SCHEMA, UNIT_SCHEMA
 
@@ -71,6 +72,50 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
         "allow_closed_workstream": ALLOW_CLOSED_SCHEMA,
     },
     "required": ["repo", "workstream", "title", "body"],
+}
+
+
+# Its own tool: Hermes and provider APIs drop or reject top-level `oneOf` / `anyOf` / `allOf` in a tool schema, so one
+# schema cannot require different fields for an ordinary and a merge-only Build.
+SPAWN_MERGE_ONLY_BUILD_DESCRIPTION = (
+    "Orchestrator only. Create one Build Card that only integrates the moved default base into a published Change that "
+    "`rebase_only` cannot update. It continues the Unit of `card_id`, which also gives its title and brief. No Retry is "
+    "spent, at most 2 per Change without an owner grant, and the merged head needs a fresh Verify. At the cap the refusal "
+    "carries `request_id` and the owner's `review_command`; after a grant, resubmit the unchanged request."
+)
+
+
+_FULL_SHA_PATTERN = f"^({FULL_SHA_RE.pattern})$"
+
+
+SPAWN_MERGE_ONLY_BUILD_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "repo": {"type": "string", "pattern": "^[!-~]+$", "description": "Registered Repository slug or 'owner/repo'."},
+        "workstream": {"type": "string", "pattern": f"^{WORKSTREAM_RE.pattern}$", "description": "Workstream slug."},
+        "idempotency_key": {"type": "string", "pattern": f"^[^\\s]{{1,{IDEMPOTENCY_KEY_MAX_LEN}}}$",
+                            "description": "Retry-safe key bound to this exact request."},
+        "merge_only": {
+            "type": "object",
+            "description": "The integration to run.",
+            "properties": {
+                "change_id": {"type": "integer", "minimum": 1, "description": "The published PR / MR number."},
+                "card_id": {"type": "string", "pattern": "^[!-~]+$", "description": "The Unit's newest completed Build Card."},
+                "expected_head_sha": {"type": "string", "pattern": _FULL_SHA_PATTERN,
+                                      "description": "The Change's recorded live head (full SHA)."},
+                "expected_base_sha": {"type": "string", "pattern": _FULL_SHA_PATTERN,
+                                      "description": "The default branch's live head (full SHA)."},
+                "reason": {"type": "string",
+                           "enum": ["semantic_conflict", "generated_rebuild", "formal_reproof", "replay_refused"],
+                           "description": "Why `rebase_only` cannot do it. `replay_refused`: it does not support this "
+                                          "integration, never a missing permission, transport error or unconfirmed push."},
+            },
+            "required": ["change_id", "card_id", "expected_head_sha", "expected_base_sha", "reason"],
+            "additionalProperties": False,
+        },
+    },
+    "required": ["repo", "workstream", "idempotency_key", "merge_only"],
+    "additionalProperties": False,
 }
 
 

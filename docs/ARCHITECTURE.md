@@ -112,9 +112,25 @@ A Workstream may deliver through an integration branch on the owner's fork. Its 
 decides what it means. [orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
 changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integration.py) gives a bound Build its local base.
 [`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) only ever creates the local branch, under
-Git's own locks: it never moves an existing one and never writes to a remote. A binding that cannot be established blocks
+Git's own locks, and takes back only one it just created whose Trail row was not committed: it never moves an existing one
+and never writes to a remote. A binding that cannot be established blocks
 Build and delivery. A landing, and a publish through the agent tool, judges the binding again under the locks a change
 takes, board then registry, and holds them through its forge calls ([`repos/pause_gate.py`](../src/factonio/repos/pause_gate.py)).
+
+### Merge-only builds
+
+`factonio_spawn_merge_only_build` integrates a moved base into a published Change on its existing Unit. It is a separate tool
+because Hermes and provider APIs drop or reject top-level schema alternatives, so each tool's schema states its own required fields.
+[verification/merge_only.py](../src/factonio/verification/merge_only.py) (Pure Core) owns the closed request, the cap of 2 per
+Change, the owner grant, the Retry exemption and the fresh-Verify rule.
+[orchestrator/merge_only.py](../src/factonio/orchestrator/merge_only.py) admits one: the Card and its reserved `spawn_build` row
+commit together, and the count is checked again inside the Decision Trail's write transaction, so boards cannot race.
+Past the cap, one reserved `merge_only_request` asks the owner. `hermes factonio merge-only-limit` records the one
+`merge_only_choice` through the owner decision boundary above, and the admission that uses a grant names it.
+Retry accounting reads Cards through `merge_only.repair_cards`, which drops only Cards the Decision Trail admitted.
+[merge_freshness.py](../src/factonio/repos/merge_freshness.py) gives the Verify gate the facts to refuse a round from
+before the admission. It judges the round that `round_scope` selected and never selects one itself. Verify reuse
+([verify_identity.py](../src/factonio/orchestrator/verify_identity.py)) refuses such a round too.
 
 ### Storage write ownership
 
@@ -155,9 +171,10 @@ production component, and an unmapped component fails closed.
 | Domain Operations | Repositories, Orchestrator, issues, watchdog, summary hooks, `/v2` read-model projections | Compose core decisions with forge and storage effects (`projections/` composes them read-only) |
 | Adapters | CLI, agent tools, Dashboard router, forge adapters, Env Runners, Report Parsers, Formal Backends, Stack Packs, root `__init__` | Gather inputs, call the core, render; no shadow policy |
 
-[agent_tools_sdk.py](../src/factonio/entrypoints/agent_tools_sdk.py) declares `factonio_status` through the public Hermes
-Python SDK over the registered native handler. Only the offline suite `tests/sdk_status.py` loads it. Native
-`register(ctx)` stays the one live registration.
+[agent_tools_sdk.py](../src/factonio/entrypoints/agent_tools_sdk.py) declares `factonio_status`, alone and beside
+`factonio_evaluate_panel` and `factonio_evaluate_arena`, through the public Hermes Python SDK. They reuse the native
+handlers and evaluators but can only read: no recording, no judge, no Arena notification. Only the offline suites
+`tests/sdk_*.py` load it. Native `register(ctx)` stays the one live registration.
 
 Forge adapters ([adapters/](../src/factonio/adapters/__init__.py)) are registered explicitly in code, before the
 first access to any adapter registry (`registries.defer_adapters`).

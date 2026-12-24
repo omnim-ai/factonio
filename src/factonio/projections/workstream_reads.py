@@ -18,6 +18,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
 from ..metrics.cards import load_card_parents
+from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION
 from .retry_limit import RetryInputs
@@ -152,8 +153,9 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         kconn, "SELECT id, idempotency_key FROM tasks WHERE id IN ({placeholders}) AND idempotency_key IS NOT NULL",
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
     out = {}
+    merge_only = trail.merge_only_card_ids(conn=tconn) if tconn is not None else frozenset()
     for name in wanted:
-        mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks.get(name, [])]
+        mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(tasks.get(name, []), merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},
