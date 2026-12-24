@@ -221,6 +221,15 @@ def _after(s: _Session) -> dict[str, Any]:
     s.section("list", 600)
     out["returned"] = s.section("policy")
     out["returned-focus"] = s.page.evaluate("document.activeElement.dataset.value")
+    # Stay in the section, but move to a control outside the surface while the preview, then the save, runs.
+    s.run(HOST_JS.format(list=_list(gpu=2)))
+    s.page.evaluate(WRITE_JS.format(ms=300))
+    s.click("edit-pools")
+    for step in ("review-pools", "confirm-pools"):
+        s.page.evaluate(f"document.querySelector('.fc2-res [data-action={step}]').focus()")
+        s.press("Enter", ms=0)
+        s.page.evaluate("document.querySelector('.fc2-page [data-action=recheck-doctor]').focus()")
+        out[f"moved {step}"] = s.read(600)
     s.run(HOST_JS.format(list="null"))
     s.section("list")
     out["failed"] = s.section("policy")
@@ -371,6 +380,11 @@ class TestReviewGestureAndSavedNoticeInChromium(_Chromium):
     def test_a_save_that_ends_elsewhere_is_reported_without_taking_focus(self):
         got = self.out["returned"]
         self.assertEqual((got["status"], got["pools"], self.out["returned-focus"]), ("Host pools saved.", ["gpu 2 slots"], "policy"))
+
+    def test_a_reply_never_takes_focus_from_a_control_outside_the_surface(self):
+        review, saved = self.out["moved review-pools"], self.out["moved confirm-pools"]
+        self.assertIn("confirm-pools", review["actions"])
+        self.assertEqual((saved["status"], review["focus"], saved["focus"]), ("Host pools saved.", "recheck-doctor", "recheck-doctor"))
 
     def test_the_saved_notice_gives_way_to_later_readings(self):
         failed, retried = self.out["failed"], self.out["retried"]

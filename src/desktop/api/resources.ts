@@ -26,6 +26,7 @@ export const readFailure = (error: V2ClientError): string =>
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const listOf = (v: unknown, ok: (item: Record<string, unknown>) => boolean): boolean => Array.isArray(v) && v.every(i => isRecord(i) && ok(i))
 const hasSlots = (r: Record<string, unknown>) => typeof r['slots'] === 'number'
+const isWaiter = (w: Record<string, unknown>) => hasSlots(w) && typeof w['reason'] === 'string'
 
 /** A list of `{name, capacity}` pools; other fields are ignored. */
 export const isPoolList = (v: unknown): boolean => listOf(v, p => typeof p['name'] === 'string' && Number.isSafeInteger(p['capacity']))
@@ -33,7 +34,8 @@ export const isPoolList = (v: unknown): boolean => listOf(v, p => typeof p['name
 /** A reading this client can render; unknown extra fields and reasons are fine. */
 function isResources(v: unknown): v is ResourcesResponse {
   return isRecord(v) && typeof v['revision'] === 'string' && v['revision'] !== '' && isPoolList(v['resources'])
-    && listOf(v['resources'], p => typeof p['in_use'] === 'number' && listOf(p['holders'], hasSlots) && listOf(p['waiting'], hasSlots))
+    && typeof v['name_hint'] === 'string' && typeof v['capacity_hint'] === 'string'
+    && listOf(v['resources'], p => typeof p['in_use'] === 'number' && listOf(p['holders'], hasSlots) && listOf(p['waiting'], isWaiter))
 }
 
 const visibilityTarget = (): Partial<Document> | undefined => (globalThis as { document?: Partial<Document> }).document

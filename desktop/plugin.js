@@ -9660,9 +9660,10 @@ var readFailure = (error) => error.status === 404 ? "This server does not suppor
 var isRecord5 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var listOf = (v, ok) => Array.isArray(v) && v.every((i) => isRecord5(i) && ok(i));
 var hasSlots = (r) => typeof r["slots"] === "number";
+var isWaiter = (w) => hasSlots(w) && typeof w["reason"] === "string";
 var isPoolList = (v) => listOf(v, (p) => typeof p["name"] === "string" && Number.isSafeInteger(p["capacity"]));
 function isResources(v) {
-  return isRecord5(v) && typeof v["revision"] === "string" && v["revision"] !== "" && isPoolList(v["resources"]) && listOf(v["resources"], (p) => typeof p["in_use"] === "number" && listOf(p["holders"], hasSlots) && listOf(p["waiting"], hasSlots));
+  return isRecord5(v) && typeof v["revision"] === "string" && v["revision"] !== "" && isPoolList(v["resources"]) && typeof v["name_hint"] === "string" && typeof v["capacity_hint"] === "string" && listOf(v["resources"], (p) => typeof p["in_use"] === "number" && listOf(p["holders"], hasSlots) && listOf(p["waiting"], isWaiter));
 }
 var visibilityTarget = () => globalThis.document;
 
@@ -9794,12 +9795,17 @@ function useResourceFeed(ctx, supported) {
 // src/desktop/views/resources/parts.tsx
 import { jsx as jsx30, jsxs as jsxs22 } from "react/jsx-runtime";
 var slots = (n) => plural(n, "slot", "slots");
+function heldElsewhere(doc) {
+  const held = doc?.activeElement ?? null;
+  return held !== null && held !== doc?.body && held.closest(".fc2-res") === null;
+}
 function useFocusKeys(take, fallbacks) {
   const targetsRef = useRef({});
   const insideRef = useRef(false);
   useEffect(() => {
-    const key = take();
     const doc = globalThis.document;
+    const asked = take();
+    const key = heldElsewhere(doc) ? null : asked;
     const lost = insideRef.current && doc?.body !== undefined && doc.activeElement === doc.body;
     const keys = key === null ? [] : [key];
     const target = [...keys, ...lost || key !== null ? fallbacks : []].map((k) => targetsRef.current[k]).find((el) => el !== null && el !== undefined);

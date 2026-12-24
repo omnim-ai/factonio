@@ -12,17 +12,24 @@ export const slots = (n: number): string => plural(n, 'slot', 'slots')
 type Refs = Record<string, HTMLElement | null>
 export type RegisterRef = (key: string) => (el: HTMLElement | null) => void
 
+/** A control outside the resource surface holds focus, wherever it was when the request started. */
+function heldElsewhere(doc: Partial<Document> | undefined): boolean {
+  const held = doc?.activeElement ?? null
+  return held !== null && held !== doc?.body && held.closest('.fc2-res') === null
+}
+
 /**
  * Keyed focus targets of one surface. Each commit focuses the key `take` returns (a user action asked for it); else,
  * when the control that held focus was removed or disabled, the first present `fallbacks` key. Focus held elsewhere on
- * the page is never taken.
+ * the page is never taken: a key asked for meanwhile is dropped.
  */
 export function useFocusKeys(take: () => string | null, fallbacks: readonly string[]) {
   const targetsRef = useRef<Refs>({})
   const insideRef = useRef(false)
   useEffect(() => {
-    const key = take()
     const doc = (globalThis as { document?: Partial<Document> }).document
+    const asked = take()
+    const key = heldElsewhere(doc) ? null : asked
     const lost = insideRef.current && doc?.body !== undefined && doc.activeElement === doc.body
     const keys = key === null ? [] : [key]
     const target = [...keys, ...(lost || key !== null ? fallbacks : [])].map(k => targetsRef.current[k]).find(el => el !== null && el !== undefined)

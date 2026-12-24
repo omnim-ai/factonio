@@ -2,13 +2,14 @@
 // permission and queue states. Focus, themes and layout run in Chromium (tests/test_desktop_resources_chromium.py).
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions } from '@hermes/plugin-sdk'
-import { byAttr, deferred, env, find, findAll, fire, hasCls, get, mountPage, must, normText, text, tick } from './harness'
+import { Hooks, attachRefs, byAttr, deferred, env, expand, find, findAll, fire, hasCls, get, mountPage, must, normText, text, tick } from './harness'
 import type { HostNode, Mounted } from './harness'
 import type { ResourcePoolV2, ResourceWaiterV2 } from '../types/api.generated'
 
 // Host-runtime modules load only after ./harness has mocked react and @hermes/plugin-sdk.
 const { ResourceEditor } = await import('../api/resourceEditor')
 const { RESOURCE_POLL_MS, ResourceFeed } = await import('../api/resources')
+const { SharedResources } = await import('../views/resources/SharedResources')
 
 const HINTS = { name_hint: 'Lowercase names.', capacity_hint: 'A whole number of slots from 1 to 4096.' }
 const pool = (name: string, capacity: number, holders: number[] = [], waiting: [number, string][] = []): ResourcePoolV2 => ({
@@ -35,7 +36,8 @@ function fakeHost() {
   return { ctx: { rest, onDispose: () => undefined } as unknown as PluginContext, reads, writes, read: () => must(reads.at(-1), 'read'), write: () => must(writes.at(-1), 'write') }
 }
 
-// Long timers (the refresh schedule) are held here and run by hand; short ones (`tick`) run normally.
+// The refresh schedule's timers are held here and run by hand; every other timer runs normally, including the event-feed
+// retries of mounts that earlier test files left open.
 const realSet = globalThis.setTimeout
 const realClear = globalThis.clearTimeout
 let timers = new Map<number, { fn: () => void; ms: number }>()
@@ -48,7 +50,7 @@ let onVisibility: (() => void) | null = null
 beforeEach(() => {
   timers = new Map()
   globalThis.setTimeout = ((fn: () => void, ms = 0) => {
-    if (ms < 1000) return realSet(fn, ms)
+    if (ms < 1000 || !(new Error().stack ?? '').includes('/api/resources.ts')) return realSet(fn, ms)
     timers.set(++nextTimer, { fn, ms })
     return nextTimer
   }) as unknown as typeof setTimeout
@@ -140,6 +142,22 @@ describe('the resource refresh schedule', () => {
       await h.read().answer(bad)
       expect([feed.reading, feed.error?.code]).toEqual([null, 'unreadable'])
     }
+  })
+
+  test('hints and waiting reasons must be text; an unknown reason is still read', async () => {
+    const opaque = { toString: null } // throws when rendered as text
+    const waiting = (reason: unknown) => ({ ...BASE, resources: [{ ...pool('gpu', 2), waiting: [{ slots: 1, reason }] }] })
+    const { name_hint: _name, ...unnamed } = BASE
+    const { capacity_hint: _capacity, ...unsized } = BASE
+    const code = async (data: unknown) => {
+      const h = fakeHost()
+      const feed = new ResourceFeed(h.ctx)
+      feed.watch()
+      await h.read().answer(data)
+      return feed.error?.code
+    }
+    for (const bad of [waiting(opaque), waiting(null), waiting(undefined), { ...BASE, name_hint: opaque }, { ...BASE, capacity_hint: 4096 }, unnamed, unsized]) expect(await code(bad)).toBe('unreadable')
+    for (const good of [waiting('fifo'), waiting('added_later')]) expect(await code(good)).toBeUndefined()
   })
 })
 
@@ -450,5 +468,49 @@ describe('Settings → Shared Resources', () => {
     fire(find(tree, byAttr('data-action', 'edit-pools')))
     expect(find(view.tree(), n => n.type === 'input')).toBeNull()
     expect((await mounted('settings', BASE)).calls()).toEqual([]) // the Repositories section never polls
+  })
+
+  test('a reply focuses its result unless the owner moved to a control outside the surface', async () => {
+    const control = (inside: boolean) => ({ closest: (selector: string) => (inside && selector === '.fc2-res' ? {} : null) })
+    const body = {}
+    env.queryData = { v2: () => ({ data: { capabilities: CAPS } }) }
+    const review = 'fc2-res-review-h'
+    for (const [held, reviewed, saved] of [[control(false), null, null], [control(true), review, 'Edit pools'], [body, review, 'Edit pools'], [null, review, 'Edit pools']]) {
+      const h = fakeHost()
+      const hooks = new Hooks()
+      const focusLog: string[] = []
+      const attached = new Set<unknown>()
+      const render = () => {
+        env.hooks = hooks
+        const tree = expand(<SharedResources ctx={h.ctx} policy="ok" onRetryPolicy={() => undefined} />)
+        attachRefs(tree, focusLog, attached)
+        hooks.flush()
+        return tree
+      }
+      const press = (action: string) => { (must(button(render(), action)).props['onClick'] as (e: object) => void)({ detail: 1 }) }
+      /** The control focused by the answer to the write in flight, given while `held` has focus. */
+      const answered = async (reply: object) => {
+        render()
+        focusLog.length = 0
+        Object.assign(globalThis.document, { body, activeElement: held })
+        await h.write().answer({ revision: BASE.revision, resources: limits(['browser', 4], ['gpu', 2]), ...reply })
+        render()
+        Object.assign(globalThis.document, { activeElement: body })
+        render() // a dropped request is not kept for later
+        return focusLog.at(-1) ?? null
+      }
+      try {
+        render()
+        await h.read().answer(BASE)
+        press('edit-pools')
+        press('review-pools')
+        expect(await answered({ confirmed: false, preview: 'proof' })).toBe(reviewed as string | null)
+        press('confirm-pools')
+        expect(await answered({ confirmed: true, preview: null })).toBe(saved as string | null)
+      } finally {
+        hooks.unmount()
+        for (const k of ['body', 'activeElement']) Reflect.deleteProperty(globalThis.document, k)
+      }
+    }
   })
 })
