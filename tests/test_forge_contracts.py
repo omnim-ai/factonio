@@ -346,6 +346,22 @@ class TestGitHubAdapter(unittest.TestCase):
         for pull, exists in (({"headRef": None}, False), ({"headRef": {"name": "a"}}, True), ({}, None)):
             script = Script((["gh", "api", "graphql"], {"data": {"repository": {"pullRequest": pull}}}))
             self.assertIs(script.run(self.gh.source_branch_exists, self.repo, 7), exists)
+        plain = {"branchProtectionRule": None, "refUpdateRule": None, "rules": {"totalCount": 0}}
+        for ref, protected in (
+            (plain, False), ({**plain, "branchProtectionRule": {"id": "x"}}, True),
+            ({**plain, "refUpdateRule": {"pattern": "release"}}, True), ({**plain, "rules": {"totalCount": 1}}, True),
+            ({**plain, "rules": None}, None), ({**plain, "rules": {"totalCount": True}}, None),
+            ({"rules": {"totalCount": 0}}, None), (None, None), ("release", None),
+        ):
+            with self.subTest(ref=ref):
+                script = Script((["gh", "api", "graphql"], {"data": {"repository": {"pullRequest": {"headRef": ref}}}}))
+                self.assertIs(script.run(self.gh.source_branch_protected, self.repo, 7), protected)
+        for pull in ({}, None):
+            script = Script((["gh", "api", "graphql"], {"data": {"repository": {"pullRequest": pull}}}))
+            self.assertIsNone(script.run(self.gh.source_branch_protected, self.repo, 7))
+        with self.assertRaises(ForgeError):
+            Script((["gh", "api", "graphql"], {"errors": [{"type": "FORBIDDEN"}], "data": {"repository": {
+                "pullRequest": {"headRef": plain}}}})).run(self.gh.source_branch_protected, self.repo, 7)
         with self.assertRaisesRegex(ForgeError, "more than 1000 open pull requests"):
             Script((["gh", "pr", "list"], rows * 501)).run(self.gh.list_open_changes, self.repo)
         every = [{**rows[0], "state": "MERGED", "isCrossRepository": False},
@@ -721,6 +737,9 @@ class TestGitLabAdapter(unittest.TestCase):
             script = Script((GLAB_API, _mr()), (["glab", "api", "--method", "GET"], answer))
             self.assertIs(script.run(self.gl.source_branch_exists, self.repo, 7), exists)
             self.assertIn("/repository/branches/", script.calls[1][0][4])
+        for answer, protected in (({"protected": True}, True), ({"protected": False}, False), ({}, None)):
+            script = Script((GLAB_API, _mr()), (["glab", "api", "--method", "GET"], answer))
+            self.assertIs(script.run(self.gl.source_branch_protected, self.repo, 7), protected)
         meta = Script((GLAB_API + ["projects/grp%2Fsub%2Fsvc"], {
             "default_branch": "main", "visibility": "internal", "only_allow_merge_if_pipeline_succeeds": True,
             "merge_method": "rebase_merge"})).run(self.gl.inspect_repo, self.repo)
@@ -1457,6 +1476,7 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertIsNone(self.local.retarget_change(self.repo, "feat/x", "main"))
         self.assertEqual([self.local.source_branch_exists(self.repo, b, checkout=self.cwd) for b in ("main", "gone")],
                          [True, False])
+        self.assertIsNone(self.local.source_branch_protected(self.repo, "main"))
         with self.assertRaises(ValueError):
             self.local.retarget_change(self.repo, "feat/x", "-x")
 

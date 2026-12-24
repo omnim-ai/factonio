@@ -26,7 +26,9 @@ class ChildOutcome(TypedDict):
 
 class ChildProtection(TypedDict):
     """What a merged landing did about its source branch and the open Changes based on it. ``branch_action`` is
-    Factonio's own action: ``unknown`` when the branch is gone or unreadable without proof that Factonio deleted it."""
+    Factonio's own action. A remote landing never deletes the branch, so it reads ``kept`` even when the branch could
+    not be read, and ``unknown`` only when the forge says it is gone. A local landing reads ``deleted`` only with proof,
+    and ``unknown`` when the branch is gone without it or could not be read."""
     branch_action: Literal["kept", "deleted", "unknown"]
     reason: str
     discovery: Literal["complete", "incomplete", "not_applicable"]
@@ -54,8 +56,10 @@ def direct_children(parent: ParentLanding, listed: Iterable[ChangeSummary]) -> t
     return found, complete
 
 
-def edit_refusal(parent: ParentLanding, *, delete_requested: bool, forge_edits: bool) -> Optional[str]:
-    """Why this landing edits no child at all (``None``: each one is judged on its own)."""
+def edit_refusal(parent: ParentLanding, *, delete_requested: bool, forge_edits: bool,
+                 source_protected: Optional[bool]) -> Optional[str]:
+    """Why this landing edits no child at all (``None``: each one is judged on its own). Open Changes based on a
+    long-lived branch (the default branch, or one the forge protects) are not stacked on the parent."""
     if not delete_requested:
         return "the landing asked to keep the source branch"
     if not forge_edits:
@@ -66,6 +70,12 @@ def edit_refusal(parent: ParentLanding, *, delete_requested: bool, forge_edits: 
         return "the parent merged into another branch than the approved one"
     if not is_branch(parent.default_branch) or parent.head_branch in (parent.default_branch, parent.base_branch):
         return "the source branch is, or may be, a permanent branch"
+    if source_refusal(parent) is not None:
+        return source_refusal(parent)
+    if source_protected is None:
+        return "the forge did not say whether the source branch is protected, so it may be a long-lived branch"
+    if source_protected:
+        return "the source branch is protected on the forge, so it is a long-lived branch"
     return None
 
 
@@ -103,7 +113,7 @@ def _kept_reason(parent: ParentLanding, blocked: Optional[str], complete: bool, 
     unlisted = None if complete else "the forge gave no complete list of the open Changes based on it"
     found = [blocked, source_refusal(parent) or unlisted,
              f"{unresolved} child Change(s) were not moved" if unresolved and blocked is None else None]
-    return "; ".join(r for r in found if r) or "a new child could still target it, and no forge delete rules that out"
+    return "; ".join(dict.fromkeys(r for r in found if r)) or "a new child could still target it, and no forge delete rules that out"
 
 
 def remote_report(parent: ParentLanding, *, blocked: Optional[str], complete: bool, children: list[ChildOutcome],

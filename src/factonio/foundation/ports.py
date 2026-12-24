@@ -307,6 +307,11 @@ class ForgeAdapter(Protocol):
         """Whether ``change_id``'s head branch exists right now; ``None`` when the forge does not say."""
         ...
 
+    def source_branch_protected(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[bool]:
+        """Whether a branch protection or rule covers ``change_id``'s head branch; ``None`` when the forge does not
+        say."""
+        ...
+
     def list_open_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
     ) -> tuple[ChangeSummary, ...]: ...

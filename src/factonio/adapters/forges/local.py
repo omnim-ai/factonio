@@ -465,6 +465,9 @@ class LocalForgeAdapter:
         branch = validate_change_id(change_id, forge=self.id)
         return _rev(_cwd(checkout), f"refs/heads/{branch}") is not None
 
+    def source_branch_protected(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[bool]:
+        return None  # Git has no branch protection to ask about
+
     def list_open_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
     ) -> tuple[ChangeSummary, ...]:

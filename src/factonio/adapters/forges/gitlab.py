@@ -611,6 +611,12 @@ class GitLabForgeAdapter:
             return True
         return False if "HTTP 404" in command_error(proc, "glab api branch") else None
 
+    def source_branch_protected(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[bool]:
+        iid = self._iid(change_id)
+        proc = self._glab(repo, ["api", "--method", "GET", _source_branch_path(self._mr(repo, iid), iid)])
+        protected = json_object(proc, "glab api branch").get("protected")
+        return protected if isinstance(protected, bool) else None
+
     def list_open_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
     ) -> tuple[ChangeSummary, ...]:

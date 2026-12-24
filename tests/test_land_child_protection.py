@@ -22,6 +22,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 HEAD = "a" * 40
 KEPT, MOVED = "branch_kept", "retargeted"
+UNPROTECTED = {"name": PARENT, "branchProtectionRule": None, "refUpdateRule": None, "rules": {"totalCount": 0}}
 
 
 def _done(argv: list[str], data: Any = "", rc: int = 0) -> subprocess.CompletedProcess:
@@ -34,7 +35,7 @@ class Gh:
     ``history`` lists every state or base change in order; ``after_merge`` runs right after the merge."""
 
     def __init__(self, children: dict[int, dict[str, Any]], *, base: str = "main", **parent: Any) -> None:
-        self.prs = {725: {**pull(725, PARENT, base, HEAD), **parent}}
+        self.prs = {725: {**pull(725, PARENT, base, HEAD), "headRef": UNPROTECTED, **parent}}
         for n, fields in children.items():
             self.prs[n] = {**pull(n, f"child/{n}", PARENT, f"{n:x}".rjust(40, "0")), **fields}
         self.history: list[tuple[str, int, str]] = []
@@ -167,13 +168,46 @@ class TestInventory(_Case):
                 gh = Gh({730: {}}, **parent)
                 report = self.landed(gh)
                 self.assertEqual((report["discovery"], report["children"], gh.edits()), ("incomplete", [], []))
-                self.assertIn("not confirmed to be in this repository", report["reason"])
+                self.assertEqual(report["reason"].count("not confirmed to be in this repository"), 1)
+                self.assertNotIn("protected", report["reason"])
 
     def test_inventory_of_a_permanent_source_branch_is_reported_but_not_moved(self) -> None:
         gh = Gh({730: {"baseRefName": "main"}}, base="release", headRefName="main")
         report = self.landed(gh, allow_stacked_merge=True)
         self.assertEqual((self.outcomes(report), gh.edits()), ([(730, KEPT, "main")], []))
         self.assertIn("permanent branch", report["reason"])
+
+    def test_inventory_of_a_long_lived_release_branch_keeps_every_base(self) -> None:
+        protected = "protected on the forge, so it is a long-lived branch"
+        unknown = "did not say whether the source branch is protected"
+        for label, head_ref, why in (
+            ("classic rule", {**UNPROTECTED, "branchProtectionRule": {"id": "BPR_1"}}, protected),
+            ("rule seen without admin access", {**UNPROTECTED, "refUpdateRule": {"pattern": "release"}}, protected),
+            ("ruleset", {**UNPROTECTED, "rules": {"totalCount": 1}}, protected),
+            ("not said", {"name": "release"}, unknown), ("no branch", None, unknown),
+        ):
+            with self.subTest(label), isolated_hermes_home(stores=True):
+                gh = Gh({730: {"baseRefName": "release"}, 731: {"baseRefName": "release"}}, headRefName="release",
+                        headRef=head_ref)
+                report = self.landed(gh, delete_branch=True)
+                self.assertEqual(self.outcomes(report), [(730, KEPT, "release"), (731, KEPT, "release")])
+                self.assertEqual((gh.edits(), gh.state(730, 731)), ([], [("OPEN", "release")] * 2))
+                for text in (report["reason"], *(c["reason"] for c in report["children"])):
+                    self.assertIn(why, text)
+                self.assertEqual(report["branch_action"], "unknown" if head_ref is None else "kept")
+
+    def test_inventory_moves_no_child_when_the_protection_read_fails(self) -> None:
+        gh = Gh({730: {}})
+        answer = gh.__call__
+
+        def forge(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            if any("branchProtectionRule" in a for a in argv):
+                return _done(argv, "HTTP 403 token=/home/me/secret", rc=1)
+            return answer(argv, **kwargs)
+        report = self.landed(forge)
+        self.assertEqual((self.outcomes(report), gh.edits()), ([(730, KEPT, PARENT)], []))
+        self.assertIn("did not say whether the source branch is protected", report["reason"])
+        self.assertNotIn("secret", json.dumps(report))
 
 
 class TestOutcomes(_Case):
@@ -228,7 +262,7 @@ class TestOutcomes(_Case):
 
     def test_outcomes_name_an_existing_branch_and_a_child_that_cannot_target_the_destination(self) -> None:
         gh = Gh({730: {"headRefName": "release"}, 731: {"headRefName": "release", "isCrossRepository": True}},
-                base="release", headRef={"name": PARENT})
+                base="release")
         report = self.landed(gh, allow_stacked_merge=True)
         self.assertEqual(self.outcomes(report), [(730, KEPT, PARENT), (731, MOVED, "release")])
         self.assertEqual(report["branch_action"], "kept")
@@ -329,6 +363,43 @@ class TestBoundaries(_Case):
                 gh = Gh({730: {}})
                 self.assertIn(why, self.landed(gh)["children"][0]["reason"])
                 self.assertEqual(gh.edits(), [])
+
+    def test_boundaries_a_pause_is_honored_when_the_build_recorded_only_its_branch(self) -> None:
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from factonio.repos.pause_gate import forge_pause_refusal
+        from tests.test_workstream_pause import WS, _board
+        from tests.test_workstream_pause_forge import _built
+
+        with _board() as conn:
+            _built(conn, "[build] child", branch="child/730", head_sha="b" * 40)
+        self.assertEqual(self.outcomes(self.landed(Gh({730: {}}))), [(730, MOVED, "main")])  # not paused yet
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                _built(conn, "[build] child", branch="child/730", head_sha="b" * 40)
+            self.assertTrue(pause_workstream(WS)["ok"])
+            self.assertIsNone(forge_pause_refusal(None, REPO, 730, "retargeting"))
+            self.assertIsNotNone(forge_pause_refusal(None, REPO, "child/730", "retargeting"))
+            # 731 is a fork's own `child/730`, 732 has no record, 733 names no head branch
+            gh = Gh({730: {}, 731: {"headRefName": "child/730", "isCrossRepository": True}, 732: {},
+                     733: {"headRefName": ""}})
+            report = self.landed(gh)
+        self.assertEqual(self.outcomes(report), [(730, KEPT, PARENT), (731, MOVED, "main"), (732, MOVED, "main"),
+                                                 (733, KEPT, PARENT)])
+        self.assertEqual((gh.edits(), gh.state(730)), ([731, 732], [("OPEN", PARENT)]))
+        self.assertEqual(report["children"][0]["reason"], "its Workstream is paused")
+        self.assertIn("could not be read", report["children"][3]["reason"])
+
+    def test_boundaries_an_unknown_pause_state_of_the_head_branch_keeps_the_child(self) -> None:
+        from factonio.foundation.vocabulary import StateUnknown
+
+        def gate(workstream: Any, repo: Any, change: Any, action: str) -> None:
+            if change == "child/730":
+                raise StateUnknown("lost")
+        gh = Gh({730: {}, 731: {}})
+        with mock.patch("factonio.repos.land_children.forge_pause_refusal", gate):
+            report = self.landed(gh)
+        self.assertEqual((self.outcomes(report), gh.edits()), ([(730, KEPT, PARENT), (731, MOVED, "main")], [731]))
+        self.assertIn("could not be read", report["children"][0]["reason"])
 
     def test_boundaries_a_paused_parent_lands_nothing(self) -> None:
         from factonio.orchestrator.pause_actions import pause_workstream

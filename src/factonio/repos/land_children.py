@@ -8,11 +8,11 @@ undoes the landing: it is logged, and the report says what is not known.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional
+from dataclasses import dataclass, field, replace
+from typing import Any, Mapping, Optional, Union
 
 from ..foundation.ports import ChangeMerge, ChangeSummary
-from .absorption import ParentLanding
+from .absorption import ParentLanding, is_branch
 from .child_protection import (
     ChildOutcome,
     ChildProtection,
@@ -35,12 +35,32 @@ _STATE_UNREAD = "its Workstream state could not be read"
 
 @dataclass(frozen=True)
 class Inventory:
-    """The direct children one forge listing showed; not ``complete`` when it failed or was partial."""
+    """The direct children one forge listing showed; not ``complete`` when it failed or was partial.
+    ``source_protected``: whether the forge protects the source branch (``None``: not known)."""
     rows: Mapping[int, ChangeSummary] = field(default_factory=dict)
     complete: bool = False
+    source_protected: Optional[bool] = None
 
 
 def list_children(entry: Mapping[str, Any], parent: ParentLanding) -> Inventory:
+    """What `protect_children` needs from before the merge: the children, and whether their base is protected (asked
+    while the branch certainly exists: the forge may remove it on merge)."""
+    if source_refusal(parent) is not None:
+        return Inventory()
+    return replace(_listed(entry, parent), source_protected=_source_protected(entry, parent.change_id))
+
+
+def _source_protected(entry: Mapping[str, Any], change_id: Any) -> Optional[bool]:
+    if not is_github(entry):  # no other forge's children are moved
+        return None
+    try:
+        return repo_forge(entry).source_branch_protected(repo_identity(entry), change_id)
+    except Exception as exc:  # an unknown protection keeps the children
+        logger.warning("factonio: protection of the source branch of #%s not read: %s", change_id, exc)
+        return None
+
+
+def _listed(entry: Mapping[str, Any], parent: ParentLanding) -> Inventory:
     """The open Changes based on ``parent``'s head branch right now (nothing is listed for a fork or unknown head)."""
     if source_refusal(parent) is not None:
         return Inventory()
@@ -60,12 +80,13 @@ def _read(entry: Mapping[str, Any], number: int) -> Optional[ChangeMerge]:
         return None
 
 
-def _pause_reason(entry: Mapping[str, Any], number: int) -> Optional[str]:
-    """Why the child's own Workstream forbids editing it (`forge_pause_refusal`), else ``None``."""
+def _pause_reason(entry: Mapping[str, Any], change: Union[int, str]) -> Optional[str]:
+    """Why the Workstream recorded for a child's number or head branch forbids editing it (`forge_pause_refusal`),
+    else ``None``."""
     try:
-        refusal = forge_pause_refusal(None, str(entry["repo"]), number, "retargeting")
+        refusal = forge_pause_refusal(None, str(entry["repo"]), change, "retargeting")
     except Exception as exc:  # an unknown pause state protects the child
-        logger.warning("factonio: pause state of child #%s unknown: %s", number, exc)
+        logger.warning("factonio: pause state of child %s unknown: %s", change, exc)
         return _STATE_UNREAD
     if refusal is None:
         return None
@@ -75,13 +96,21 @@ def _pause_reason(entry: Mapping[str, Any], number: int) -> Optional[str]:
         if refusal["blocked_by"] == "integration_unavailable" else _STATE_UNREAD
 
 
+def _child_pause(entry: Mapping[str, Any], number: int, child: ChangeMerge) -> Optional[str]:
+    """`_pause_reason` by number, then by head branch: a Build may have recorded only its branch. A fork's branch is
+    another branch than the same-named one of this repository, so only its number counts."""
+    by_number = _pause_reason(entry, number)
+    if by_number is not None or child.is_cross_repository is True:
+        return by_number
+    return _pause_reason(entry, child.head_branch) if is_branch(child.head_branch) else _STATE_UNREAD
+
+
 def _protect_one(entry: Mapping[str, Any], parent: ParentLanding, number: int) -> ChildOutcome:
     """Move one child to the parent's destination, judged on its live state right before and after the edit."""
-    paused = _pause_reason(entry, number)
     child = _read(entry, number)
     if child is None:
         return branch_kept(number, "its live state could not be read, so it was not moved")
-    refusal = paused or move_refusal(parent, child)
+    refusal = _child_pause(entry, number, child) or move_refusal(parent, child)
     if refusal is not None or not awaits_move(parent, child):
         return child_outcome(parent, child, refusal or "")
     try:
@@ -114,8 +143,9 @@ def protect_children(entry: Mapping[str, Any], parent: ParentLanding, before: In
                      delete_requested: bool) -> ChildProtection:
     """After ``parent``'s confirmed merge: retarget each eligible open child listed ``before`` the merge or now
     (GitHub only; GitLab keeps every base) and report every one of them, with the source branch always kept."""
-    after = list_children(entry, parent)
-    blocked = edit_refusal(parent, delete_requested=delete_requested, forge_edits=is_github(entry))
+    after = _listed(entry, parent)
+    blocked = edit_refusal(parent, delete_requested=delete_requested, forge_edits=is_github(entry),
+                           source_protected=before.source_protected)
     children = [
         _protect_one(entry, parent, n) if blocked is None else _blocked_one(entry, parent, n, after.rows.get(n), blocked)
         for n in sorted({*before.rows, *after.rows})

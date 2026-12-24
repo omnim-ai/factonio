@@ -81,6 +81,11 @@ _HEAD_REF_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
     "pullRequest(number:$number){headRef{name}}}}"
 )
+# Without admin access `branchProtectionRule` is null even on a protected branch; `refUpdateRule` is not.
+_HEAD_RULES_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$number){headRef{branchProtectionRule{id} refUpdateRule{pattern} rules(first:1){totalCount}}}}}"
+)
 _SOURCE_FIELDS = "headRepository,headRepositoryOwner"
 _VIEW_FIELDS = ("number,state,isDraft,headRefOid,headRefName,baseRefName,mergeable,reviewDecision,statusCheckRollup,url,"
                 f"isCrossRepository,{_SOURCE_FIELDS}")
@@ -288,6 +293,18 @@ class GitHubForgeAdapter:
     ) -> Optional[bool]:
         pull = self._queried_pull(repo, change_id, _HEAD_REF_QUERY)
         return pull["headRef"] is not None if "headRef" in pull else None
+
+    def source_branch_protected(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[bool]:
+        pull = self._queried_pull(repo, change_id, _HEAD_RULES_QUERY)
+        if pull and "headRef" not in pull:  # it answered for the pull request and reports no rule on its head
+            return False
+        ref = dict_field(pull, "headRef")
+        if ref.get("branchProtectionRule") or ref.get("refUpdateRule"):
+            return True
+        count = dict_field(ref, "rules").get("totalCount")
+        if type(count) is not int or "branchProtectionRule" not in ref or "refUpdateRule" not in ref:
+            return None
+        return count > 0
 
     def _queried_pull(self, repo: RepoIdentity, change_id: ChangeId, query: str) -> dict[str, Any]:
         owner, name = repo.path.split("/", 1)
