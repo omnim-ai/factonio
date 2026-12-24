@@ -71,6 +71,8 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("undo_rejection_dismissal", "Undid dismissal", "human", "key"),
     DecisionType("journey_contract_acceptance", "Journey loosening accepted", "human", "attention"),
     DecisionType("harness_approval", "Harness approval", "human", "key"),
+    DecisionType("merge_only_request", "Merge-only Build limit reached", "lifecycle", "attention"),
+    DecisionType("merge_only_choice", "Merge-only Build limit decided", "human", "key"),
     DecisionType("update_repo", "Repository settings updated", "human", "key"),
     DecisionType("note", "Note", "human", "routine"),
     DecisionType("correction", "Correction", "human", "key"),

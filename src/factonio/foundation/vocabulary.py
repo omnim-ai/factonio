@@ -29,6 +29,10 @@ PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 PLAN_CHOICES: tuple[str, ...] = ("approve", "hold", "request-changes")
 # The owner's choice on one exact reviewed plan (`verification.plan_review`): written only by `hermes factonio plan`.
 PLAN_DECISION = "plan_decision"
+# A further merge-only Build past the cap: the question, and the owner's one answer (`hermes factonio merge-only-limit`).
+MERGE_ONLY_REQUEST = "merge_only_request"
+MERGE_ONLY_CHOICE = "merge_only_choice"
+MERGE_ONLY_DECISIONS = (MERGE_ONLY_REQUEST, MERGE_ONLY_CHOICE)
 # Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the
 # Card run that decided it.
 DECIDING_RUNS = "_deciding_run_ids"

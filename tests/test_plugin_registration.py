@@ -152,7 +152,7 @@ class TestPluginRegistration(unittest.TestCase):
             owner = Ctx()
             register_tools(owner)
             self.assertEqual(sorted(owner.tools), sorted(spec.name for spec in TOOL_SPECS))
-            self.assertEqual(len(owner.tools), 21)
+            self.assertEqual(len(owner.tools), 22)
             for label, ctx, env in (("profile", Ctx("factonio"), {}), ("kanban run", Ctx(), {"HERMES_KANBAN_TASK": "t_w"})):
                 with self.subTest(label), mock.patch.dict(os.environ, env):
                     register_tools(ctx)
@@ -278,8 +278,8 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         self.assertEqual(manifest["provides_hooks"], [
             "on_kanban_dispatch_tick", "kanban_task_blocked", "kanban_task_completed", "on_kanban_worker_exited",
             "pre_tool_call", "post_approval_response", "pre_llm_call", "post_compaction", "post_api_request"])
-        self.assertEqual(len(manifest["provides_tools"]), 21)
-        self.assertEqual(len(set(manifest["provides_tools"])), 21)
+        self.assertEqual(len(manifest["provides_tools"]), 22)
+        self.assertEqual(len(set(manifest["provides_tools"])), 22)
         for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_land_change",
                      "factonio_publish_change", "factonio_evaluate_panel", "factonio_triage_issues"):
             self.assertIn(tool, manifest["provides_tools"])
@@ -1827,11 +1827,11 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.entrypoints.commands import COMMAND_SPECS
 
         readme = readme_and_guides()
-        self.assertEqual(len(COMMAND_SPECS), 35)
+        self.assertEqual(len(COMMAND_SPECS), 36)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]
-        self.assertEqual(len(tools), 21)
+        self.assertEqual(len(tools), 22)
         for tool in tools:
             self.assertIn(f"- `{tool}` —", readme, tool)
         self.assertIn(f"all {len(tools)} agent tool names (including `factonio_spawn_build`) and all {len(COMMAND_SPECS)} CLI subcommands", readme)

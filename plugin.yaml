@@ -26,6 +26,7 @@ provides_tools:
   - factonio_start
   - factonio_spawn_design
   - factonio_spawn_build
+  - factonio_spawn_merge_only_build
   - factonio_spawn_verify
   - factonio_status
   - factonio_mark_done

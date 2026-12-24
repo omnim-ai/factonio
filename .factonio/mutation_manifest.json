@@ -58,6 +58,7 @@
     {"path": "src/factonio/verification/retry_assessment.py", "tests": ["tests.test_retry_limit"]},
     {"path": "src/factonio/verification/review_correction.py", "tests": ["tests.review_correction_cases", "tests.test_findings_ledger"]},
     {"path": "src/factonio/verification/retry_wake_notice.py", "tests": ["tests.test_retry_limit"]},
+    {"path": "src/factonio/verification/merge_only.py", "tests": ["tests.test_merge_only_build.TestMergeOnlyCore"]},
     {"path": "src/factonio/verification/plan_review.py", "tests": ["tests.test_plan_review.TestPlanCore"]},
     {"path": "src/factonio/projections/guarded_resume.py", "tests": ["tests.test_guarded_resume.TestDecision"]}
   ]

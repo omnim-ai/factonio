@@ -16,13 +16,14 @@ from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Mapping, Optional
+from typing import Any, Collection, Mapping, Optional
 
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, resolve_kanban_db_path, table_columns,
 )
-from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
+from ..trail import BEST_EFFORT_BUDGET_S, merge_only_card_ids, query_decisions as _UNPATCHED_QUERY_DECISIONS
 from ..foundation.validators import is_full_sha
+from ..verification.merge_only import repair_cards
 from ..verification.panel import (
     PanelRoster,
     card_targets,
@@ -517,7 +518,8 @@ def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]], rosters: Mapping[
 
 
 def _tally_metric_tasks(
-    tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any]
+    tasks: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], totals: dict[str, Any],
+    merge_only: Collection[str] = (),
 ) -> dict[str, Any]:
     """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes."""
     phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
@@ -555,7 +557,7 @@ def _tally_metric_tasks(
         "phase_counts": phase_counts,
         "verdicts": verdicts,
         "impl_run_counts": impl_run_counts,
-        "unit_executions": unit_executions(impl_tasks, runs_by_task),
+        "unit_executions": unit_executions(repair_cards(impl_tasks, merge_only), runs_by_task),
         "escape_count": escape_count,
         "panel_lanes": panel_lanes,
     }
@@ -591,7 +593,7 @@ def _compute_kanban_metrics(
 
             runs_by_task = metric_runs(conn, [t["id"] for t in tasks])
 
-            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"])
+            acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"], merge_only_card_ids(db_path=trail_db))
             phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]
             impl_run_counts, escape_count = acc["impl_run_counts"], acc["escape_count"]
 

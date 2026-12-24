@@ -58,6 +58,7 @@ from ..verification.review_correction import (
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .finding_retry import NO_ROUTE, OMITTED, SelectedRetry, replay_selection, resolve_selection
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
+from .merge_only import refuse_merge_only_key
 from .plan_checkpoint import (
     ApprovedPlan, admit_replay, approved_spec_path, create_admitted_task, pin_approved_spec,
 )
@@ -183,6 +184,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     the caller's ``asked`` route. They replace only the reason for the Retry that the non-code-only and advisory-only
     refusals look for; a replay must also name the Card created for that same selection.
     """
+    refuse_merge_only_key(idempotency_key, workstream)
     existing = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key)
     if existing is not None:
         admit_replay(repo, workstream, board, existing)

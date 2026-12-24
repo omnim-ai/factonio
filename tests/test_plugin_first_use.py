@@ -334,7 +334,7 @@ class TestWorkerAndOwnerInventory(_FreshHome):
 
         self.assertEqual(tools(worker["inv"]), {"factonio_change_gate", "factonio_log_decision",
                                                 "factonio_request_intervention"})
-        self.assertEqual(len(tools(owner["inv"])), 21)
+        self.assertEqual(len(tools(owner["inv"])), 22)
         self.assertEqual([i for i in owner["inv"] if not i.startswith("tool:")],
                          [i for i in worker["inv"] if not i.startswith("tool:")])
         self.assertIn("refused in the factonio worker profile", worker["land"][0])

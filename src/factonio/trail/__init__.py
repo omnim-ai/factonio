@@ -48,7 +48,6 @@ from typing import (
 )
 
 # Eager: importing this submodule rebinds its name on the package, which a deferred function would lose.
-from .design_decided import design_decided as design_decided
 from ..foundation.lazy_exports import lazy_exports
 
 if TYPE_CHECKING:
@@ -107,7 +106,15 @@ if TYPE_CHECKING:
         workstream_repos_from_trail as workstream_repos_from_trail,
     )
     from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
-    from .retry_decided import retry_decided_id as retry_decided_id, retry_decided_locked as retry_decided_locked
+    from .reserved_rows import (
+        decision_seq as decision_seq,
+        design_decided as design_decided,
+        merge_only_card_ids as merge_only_card_ids,
+        merge_only_rows as merge_only_rows,
+        merge_only_rows_on as merge_only_rows_on,
+        retry_decided_id as retry_decided_id,
+        retry_decided_locked as retry_decided_locked,
+    )
     from .gate_snapshots import (
         MAX_GATE_CHECKS as MAX_GATE_CHECKS,
         PENDING_TTL_S as PENDING_TTL_S,
@@ -215,7 +222,8 @@ else:
         "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail "
         "workstream_repos_from_trail",
         ".closure_marks": "workstream_closure_marks_from_trail",
-        ".retry_decided": "retry_decided_id retry_decided_locked",
+        ".reserved_rows": "decision_seq design_decided merge_only_card_ids merge_only_rows merge_only_rows_on "
+        "retry_decided_id retry_decided_locked",
         ".gate_snapshots": "MAX_GATE_CHECKS PENDING_TTL_S TERMINAL_TTL_S capture_gate_snapshot gate_snapshot_tokens "
         "gate_snapshots_dir is_gate_snapshot_due public_gate_snapshot read_gate_snapshot "
         "read_gate_snapshots_for_targets write_gate_snapshot",
@@ -322,6 +330,10 @@ __all__ = [
     "validate_user_decision",
     "workstream_column",
     "workstream_closure_marks_from_trail",
+    "decision_seq",
+    "merge_only_card_ids",
+    "merge_only_rows",
+    "merge_only_rows_on",
     "retry_decided_id",
     "retry_decided_locked",
     "design_decided",

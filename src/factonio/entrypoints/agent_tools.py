@@ -67,6 +67,8 @@ from .agent_tools_schemas import (
     RESTACK_CHANGE_PARAMETERS,
     SPAWN_BUILD_DESCRIPTION,
     SPAWN_BUILD_PARAMETERS,
+    SPAWN_MERGE_ONLY_BUILD_DESCRIPTION,
+    SPAWN_MERGE_ONLY_BUILD_PARAMETERS,
     TRIAGE_ISSUES_DESCRIPTION,
     TRIAGE_ISSUES_PARAMETERS,
 )
@@ -121,6 +123,12 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..orchestrator import spawn_build_card
     from ..orchestrator.retry_limit import OWNER_SURFACES, RetryLimitReached
 
+    if "merge_only" in args:  # present, even null: never an ordinary Build
+        raise ValueError("merge_only is not an option of factonio_spawn_build: call factonio_spawn_merge_only_build with "
+                         "repo, workstream, idempotency_key and merge_only; nothing was created.")
+    missing = [name for name in ("title", "body") if name not in args]
+    if missing:
+        raise ValueError(f"{' and '.join(missing)} required")
     if "allow_retry_overflow" in args:
         raise ValueError("allow_retry_overflow is no longer accepted: past the Retry limit the owner records a "
                          f"Retry-limit decision with {OWNER_SURFACES}; nothing was created.")
@@ -149,6 +157,20 @@ _SPAWN_BUILD_TOOL = ToolSpec(
     description=SPAWN_BUILD_DESCRIPTION,
     parameters=SPAWN_BUILD_PARAMETERS,
     handler=_tool_spawn_build,
+)
+
+
+def _tool_spawn_merge_only_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator.merge_only import spawn_merge_only
+
+    return spawn_merge_only(args, session_id=kwargs.get("session_id"))
+
+
+_SPAWN_MERGE_ONLY_BUILD_TOOL = ToolSpec(
+    name="factonio_spawn_merge_only_build",
+    description=SPAWN_MERGE_ONLY_BUILD_DESCRIPTION,
+    parameters=SPAWN_MERGE_ONLY_BUILD_PARAMETERS,
+    handler=_tool_spawn_merge_only_build,
 )
 
 
@@ -898,6 +920,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     START_TOOL,
     SPAWN_DESIGN_TOOL,
     _SPAWN_BUILD_TOOL,
+    _SPAWN_MERGE_ONLY_BUILD_TOOL,
     SPAWN_VERIFY_TOOL,
     EVALUATE_PANEL_TOOL,
     SPAWN_ARENA_TOOL,
