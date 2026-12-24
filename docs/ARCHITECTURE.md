@@ -145,6 +145,10 @@ production component, and an unmapped component fails closed.
 | Domain Operations | Repositories, Orchestrator, issues, watchdog, summary hooks, `/v2` read-model projections | Compose core decisions with forge and storage effects (`projections/` composes them read-only) |
 | Adapters | CLI, agent tools, Dashboard router, forge adapters, Env Runners, Report Parsers, Formal Backends, Stack Packs, root `__init__` | Gather inputs, call the core, render; no shadow policy |
 
+[agent_tools_sdk.py](../src/factonio/entrypoints/agent_tools_sdk.py) declares `factonio_status` through the public Hermes
+Python SDK over the registered native handler. Only the offline suite `tests/sdk_status.py` loads it. Native
+`register(ctx)` stays the one live registration.
+
 Forge adapters ([adapters/](../src/factonio/adapters/__init__.py)) are registered explicitly in code, before the
 first access to any adapter registry (`registries.defer_adapters`).
 They are reached only through `registries.FORGE_REGISTRY` and the `ports.ForgeAdapter` protocol, never imported by
@@ -287,7 +291,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `guarded_resume.py` (pure) decides whether a saved answer still addresses the exact worker wait it was given for.
   `orchestrator/guarded_resume.py` releases that wait at most once through Hermes's `unblock_task`, on a single-use
   connection whose TEMP trigger vetoes any update the decision does not prove inside the same transaction. It supports
-  only the Hermes sources and board schema it pins. It is internal: no CLI, API, tool or UI calls it.
+  only the complete Hermes source sets and the board schema it pins. It is internal: no CLI, API, tool or UI calls it.
 - `specialists.py` serves a Unit's `specialist_review`, the `specialist_rejection` inbox item and the Repository
   policy view. It never decides a review. Its shell calls `repos/specialist_gate.specialist_reviews`, the reader the
   publication and landing gates use, over the Workstream read's lent `trail.db` / `kanban.db` snapshots. One batch
