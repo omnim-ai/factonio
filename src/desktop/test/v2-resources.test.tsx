@@ -202,6 +202,16 @@ describe('the Shared Resources draft', () => {
     expect([d.editor.current.length, d.feed.healthy]).toEqual([1, true])
   })
 
+  test('a poll that sees the new list before the save is answered is not a conflict', async () => {
+    const d = await drafting()
+    await d.review(['gpu', 2])
+    void d.editor.confirm()
+    await d.reread(listOf(pool('gpu', 2)))
+    expect([d.editor.review?.preview, d.editor.pending]).toEqual(['proof', 'saving'])
+    await d.write().answer({ confirmed: true, revision: 'r:gpu=2', resources: limits(['gpu', 2]), preview: null })
+    expect([d.editor.rows, d.editor.notice, d.editor.failure]).toEqual([null, 'Host pools saved.', null])
+  })
+
   test('a capacity JSON cannot carry exactly is refused as typed and nothing is sent', async () => {
     const d = await drafting()
     for (const raw of ['', ' 4', '1.5', '04', '1e2', '+4', '-1', '9007199254740993', 'four']) {
