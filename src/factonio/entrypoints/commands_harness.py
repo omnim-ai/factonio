@@ -8,7 +8,7 @@ import sys
 from typing import Any, Callable, Optional
 
 from ..foundation.journey_contract import format_ms
-from ..foundation.vocabulary import DEFAULT_HOOK_TIMEOUT, FORMAL_STARTER_BACKENDS, is_host_path_value
+from ..foundation.vocabulary import DEFAULT_HOOK_TIMEOUT, FORMAL_STARTER_BACKENDS
 
 
 def _print_visual_baseline_changes(res: dict[str, Any]) -> None:
@@ -220,16 +220,17 @@ def _fmt_cmd(cmd: Any) -> str:
     return shlex.join(cmd) if isinstance(cmd, list) and all(isinstance(c, str) for c in cmd) else str(cmd)
 
 
-def _mask_host_paths(value: Any) -> Any:
-    """``value`` with every string that embeds a host path shown as ``<path>`` (`--json` keeps the exact recipe)."""
-    if isinstance(value, dict):
-        return {_mask_host_paths(key): _mask_host_paths(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_mask_host_paths(item) for item in value]
-    return "<path>" if is_host_path_value(value) else value
+def _recipe_text(recipe: Any, repo_path: Any) -> str:
+    """The recipe as JSON under the Dashboard's command redaction: each value first, then the text, which covers the
+    keys (`--json` keeps the exact recipe)."""
+    from ..config.config import list_repos
+    from ..projections.host_paths import public_tree, redact_host_paths, registry_aliases
+
+    aliases = registry_aliases({**list_repos(), "": {"path": repo_path}})
+    return redact_host_paths(json.dumps(public_tree(recipe, aliases), sort_keys=True), aliases)
 
 
-def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
+def _approval_command_lines(commands: dict[str, Any], repo_path: Any = None) -> list[str]:
     lines = [f"  setup_command: {_fmt_cmd(commands['setup_command'])}"] if commands.get("setup_command") else []
     lines += [f"  setup_steps: ({step.get('cwd')}) {_fmt_cmd(step.get('argv'))}"
               for step in commands.get("setup_steps") or [] if isinstance(step, dict)]
@@ -241,7 +242,7 @@ def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
         pair = f"{_fmt_cmd(probe.get('command'))} / {_fmt_cmd(probe.get('negative_command'))}"
         lines.append(f"  sensitivity_probes: {pair}")
     if "publish_preview" in commands:
-        lines.append(f"  publish_preview: {json.dumps(_mask_host_paths(commands['publish_preview']), sort_keys=True)}")
+        lines.append(f"  publish_preview: {_recipe_text(commands['publish_preview'], repo_path)}")
     return lines
 
 
@@ -263,7 +264,7 @@ def _print_harness_approve(res: dict[str, Any]) -> None:
     print(f"  sha256: {res['digest']}")
     for digest in res.get("approved_digests") or []:
         print(f"  approved digest: {digest}{' (this approval)' if digest == res['digest'] else ''}")
-    for line in _approval_command_lines(res.get("commands") or {}) or ["  (no auto-executed commands)"]:
+    for line in _approval_command_lines(res.get("commands") or {}, res.get("repo_path")) or ["  (no auto-executed commands)"]:
         print(line)
     accepted = res.get("journey_acceptance")
     if accepted:
