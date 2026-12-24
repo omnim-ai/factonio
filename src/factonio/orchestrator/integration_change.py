@@ -96,7 +96,7 @@ def admit_start(conn: sqlite3.Connection, repo: Mapping[str, Any], workstream: s
 def _mirror(repo: Mapping[str, Any], head: IntegrationHead) -> None:
     done = refresh_local_mirror(checkout_path(repo), head.branch, head.sha)
     if not done.synced:
-        raise IntegrationRefused("conflict", f"{done.note}. Nothing was started or changed.")
+        raise IntegrationRefused("conflict", f"{done.note}. Nothing was started or recorded.")
 
 
 def unchanged_since(workstream: str, decision: Optional[str], claim: Optional[Callable[[sqlite3.Connection], Any]] = None

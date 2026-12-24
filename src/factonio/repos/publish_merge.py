@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -46,7 +47,7 @@ from .git_ops import (
 )
 from .absorbed_stack import settle_absorbed_children
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
-from .pause_gate import forge_pause_refusal
+from .pause_gate import forge_pause_refusal, live_head_refusal
 from .pr_gate import (
     enqueue_gate_hold,
     inspect_forge_gate,
@@ -98,6 +99,8 @@ from .publish_verify import (
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
+# Why a Change must not land at the live head its Merge Gate read, as refusal fields (`live_head_refusal`).
+LiveRefusal = Callable[[dict[str, Any]], Optional[dict[str, Any]]]
 # Former private names of this module, still imported by callers and tests.
 _card_header = card_header
 _read_confined_body_file = read_confined_body_file
@@ -216,15 +219,16 @@ def merge_pr(
     approved_head_sha: Optional[str] = None,
     expected_base_branch: Optional[str] = None,
     expected_source_branch: Optional[str] = None,
+    refuse_live: Optional[LiveRefusal] = None,
 ) -> dict[str, Any]:
     """Merge a verified GitHub PR; with ``record_trail`` append one ``land_change`` row (merged/queued/refused).
 
     The internal gate inspection never records its own ``change_gate`` row. See ``_merge_pr``. ``merge_policy`` /
     ``approved_head_sha`` are the consent facts `verification.land_gate.land_authorization` decides on (the owner
     CLI / Dashboard call is itself the approval: ``auto``; the policy-gated agent tool passes ``ask`` and the head
-    its one-shot human approval names). ``expected_base_branch`` / ``expected_source_branch`` are those of `land_change`.
-    A blank ``workstream`` is inferred read-only from ``kanban.db`` (see ``_resolve_merge_trail_context``)
-    for both the trail row and the merge metrics snapshot. An omitted ``method`` resolves through
+    its one-shot human approval names). ``expected_base_branch`` / ``expected_source_branch`` are those of `land_change`,
+    which also passes ``refuse_live``. A blank ``workstream`` is inferred read-only from ``kanban.db`` (see
+    ``_resolve_merge_trail_context``) for both the trail row and the merge metrics snapshot. An omitted ``method`` resolves through
     ``resolve_merge_method``; an invalid one refuses with zero ``gh`` calls.
     """
     if not isinstance(pr_number, int):
@@ -247,9 +251,9 @@ def merge_pr(
         workstream=workstream, allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
         check_trunk_drift=check_trunk_drift, fetch=fetch, merge_policy=merge_policy,
         approved_head_sha=approved_head_sha, expected_base_branch=expected_base_branch,
-        expected_source_branch=expected_source_branch,
+        expected_source_branch=expected_source_branch, refuse_live=refuse_live,
     )
-    if record_trail:
+    if record_trail and res.get("check") != "state_unknown":  # as in `_paused_land`
         row = record_land(
             repo_spec, pr_number, res, expected_head_sha=expected_head_sha if res.get("check") != "expected_head_sha"
             else None, method=resolved, delete_branch=bool(delete_branch),
@@ -504,6 +508,7 @@ def _merge_pr(
     approved_head_sha: Optional[str] = None,
     expected_base_branch: Optional[str] = None,
     expected_source_branch: Optional[str] = None,
+    refuse_live: Optional[LiveRefusal] = None,
 ) -> dict[str, Any]:
     """Verify PR gates, merge via `gh pr merge`, then confirm the live PR state.
 
@@ -555,6 +560,9 @@ def _merge_pr(
     stacked = stacked_refusal(gate, pr_number, allow_stacked_merge)
     if stacked is not None:
         return stacked
+    stale = None if refuse_live is None else refuse_live(gate)
+    if stale is not None:
+        return {"ok": False, "merged": False, "queued": False, "refused": True, "gate": gate, **stale}
     facts = {**pr_gate_facts(gate, expected_head_sha=expected_head_sha, allow_patch_continuity=allow_patch_continuity),
              "merge_policy": merge_policy,
              "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
@@ -783,7 +791,7 @@ def _land_via_forge(
     repo_spec: str, entry: dict[str, Any], cid: Any, res: dict[str, Any], *, expected_head_sha: Any,
     method: Any, delete_branch: bool, allow_stacked_merge: bool, check_trunk_drift: bool, fetch: bool,
     expected_base_branch: Optional[str], expected_source_branch: Optional[str], merge_policy: str,
-    approved_head_sha: Optional[str],
+    approved_head_sha: Optional[str], refuse_live: LiveRefusal,
 ) -> dict[str, Any]:
     forge = res["forge"]
     try:
@@ -804,6 +812,10 @@ def _land_via_forge(
     local = forge == "local"
     if local and str(cid) == gate.get("base_branch"):  # before the MERGED shortcut, which would skip this refusal
         return _refusal(res, f"cannot land {cid!r} onto itself")
+    stale = refuse_live(gate) if gate.get("ok") and not local else None
+    if stale is not None:
+        res.update(stale)
+        return _refusal(res, stale["error"])
     # A verified local branch still at ``sha`` but already merged into its base is a landing interrupted before its
     # branch was released: it skips the Merge Gate (nothing is merged again) and only finishes the release.
     landed_before = bool(local and delete_branch and gate.get("ok") and gate.get("state") == "MERGED"
@@ -907,17 +919,20 @@ def land_change(
     returns ``merged`` with ``ok: False`` and ``trail_recorded: False`` (settlement pending, never re-land).
     ``merge_policy`` / ``approved_head_sha``: the consent facts of `merge_pr`, on every forge. While the Workstream
     (``workstream``, else each one that recorded or published the Change: `recording_workstreams`) is paused, or its
-    state is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``)."""
+    state is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``), and the
+    same check runs again at the live head the merge is pinned to (`live_head_refusal`)."""
     entry = get_repo(repo_spec)
     forge = repo_forge_id(entry)
     cid = validate_change_id(change_id, forge=forge)
     # A lost store refuses below as unknown state (`store_loss_refusal`); otherwise the pause is checked first.
     lost_store = any(land_store_health().values())
+    delivered = None if allow_patch_continuity else expected_head_sha  # a proven rebase lands another head than the pin
     paused = None if lost_store else forge_pause_refusal(
-        workstream, (entry or {}).get("repo") or _canonical_repo(repo_spec), cid, "landing", head=expected_head_sha)
+        workstream, (entry or {}).get("repo") or _canonical_repo(repo_spec), cid, "landing", head=delivered)
     if paused is not None:
         return _paused_land(repo_spec, cid, paused, forge=forge, entry=entry, delete_branch=bool(delete_branch),
                             record_trail=record_trail, card_id=card_id, actor=actor)
+    refuse_live = partial(live_head_refusal, workstream, cid, delivered)
     if forge == "github":
         return {**merge_pr(
             repo_spec, int(cid), expected_head_sha=expected_head_sha, method=method,
@@ -925,7 +940,7 @@ def land_change(
             allow_stacked_merge=allow_stacked_merge, check_trunk_drift=check_trunk_drift, fetch=fetch,
             record_trail=record_trail, card_id=card_id, actor=actor, merge_policy=merge_policy,
             approved_head_sha=approved_head_sha, expected_base_branch=expected_base_branch,
-            expected_source_branch=expected_source_branch,
+            expected_source_branch=expected_source_branch, refuse_live=refuse_live,
         ), "change_id": int(cid)}
     assert entry is not None  # a non-github forge id only resolves from a registered entry
     res: dict[str, Any] = {
@@ -950,8 +965,8 @@ def land_change(
                         check_trunk_drift=bool(check_trunk_drift), fetch=bool(fetch),
                         expected_base_branch=expected_base_branch,
                         expected_source_branch=expected_source_branch, merge_policy=merge_policy,
-                        approved_head_sha=approved_head_sha)
-    if record_trail:
+                        approved_head_sha=approved_head_sha, refuse_live=refuse_live)
+    if record_trail and res.get("check") != "state_unknown":
         recorded = record_land(repo_spec, cid, res, expected_head_sha=res.get("expected_head_sha"),
                                method=res.get("method"), delete_branch=bool(delete_branch),
                                allow_patch_continuity=bool(allow_patch_continuity),

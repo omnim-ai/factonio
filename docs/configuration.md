@@ -154,11 +154,14 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
 - The branch must be a plain Git branch name, different from the default branch of both the upstream and the fork.
 - Nothing is pushed. The local branch is created or fast-forwarded from the fork's tip or, only when the fork is confirmed
   not to have it, from the upstream default. Local commits or uncommitted work in the way refuse the change and stay as they are.
+  So does another Git command at work in any worktree, such as a slow checkout (or an `index.lock` it left behind): run the
+  command again once it has finished. A clean worktree on the branch follows, or keeps its files if a filter or the disk fails.
 - Every Build of the Workstream starts from that local branch and stays local under either `publish_policy`.
   Another base branch or a stack parent is refused. The worker of a Build created before the branch was attached is
   blocked from pushing or opening a Change too.
 - A repeated start keeps the branch. Every owner change is recorded and gets a new `binding_revision`, also when it returns
-  to an earlier branch: earlier approvals and Verification stop counting.
+  to an earlier branch: earlier approvals and Verification stop counting. A Change then lands only after a newer round
+  passes for its live commit.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
   or clears it.
 

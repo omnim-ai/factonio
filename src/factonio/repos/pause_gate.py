@@ -22,7 +22,7 @@ from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import CardStateUnknown, forge_gate_refusal, resolve_kanban_db_path, task_workstream
 from ..foundation.validators import DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST
 from ..foundation.vocabulary import (
-    BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, VERIFY_PHASES, StateUnknown, canonical_or_legacy,
+    VERIFY_PHASES, StateUnknown,
 )
 from ..trail.audit import ACTIVE_DV_SQL, find_active_spawn_verify
 from ..trail.decisions import workstream_repos_on_conn
@@ -31,12 +31,11 @@ from ..trail.store import (
     query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
 )
 from ..verification.delivery_target import UNBOUND, DeliveryBinding, recorded_binding
-from ..verification.panel import (
-    card_targets, local_branch_verification_status, valid_mechanical_checks_receipt, verdict_bucket,
-)
-from ..verification.pause import BEHAVIOR_TASK_KEYS, card_phase, round_lane_ids
+from ..verification.panel import card_targets, local_branch_verification_status, verdict_bucket
+from ..verification.pause import card_phase, round_lane_ids
 from .build_records import board_builds, board_checks, recorded_target
 from .git_ops import repo_host, verify_commit
+from .mechanical_checks import mechanical_checks_stand_in
 
 _READ_ERRORS = (StateUnknown, sqlite3.Error, OSError, ValueError, subprocess.SubprocessError)
 
@@ -71,13 +70,12 @@ def _active_rows(repo: str, decision: str) -> list[dict[str, Any]]:
         return [row_to_dict(r) for r in conn.execute(sql, [decision, *spellings])]
 
 
-def _published(repo: Optional[str], change: Any) -> tuple[set[str], dict[str, Any]]:
-    """``(Workstreams, {branch: newest published commit})`` named by every active ``publish_change`` row of ``repo`` that
-    created Change number ``change``; `CardStateUnknown` when the Repository registry or `trail.db` cannot be read (a row
-    there may link it).
+def _published(repo: Optional[str], change: Any) -> tuple[set[str], set[str]]:
+    """``(Workstreams, branches)`` named by every active ``publish_change`` row of ``repo`` that created Change number
+    ``change``; `CardStateUnknown` when the Repository registry or `trail.db` cannot be read (a row there may link it).
     """
     if isinstance(change, bool) or not isinstance(change, int) or not repo:
-        return set(), {}
+        return set(), set()
     try:
         rows = _active_rows(repo, "publish_change")
     except (sqlite3.Error, OSError, ValueError) as exc:
@@ -86,7 +84,7 @@ def _published(repo: Optional[str], change: Any) -> tuple[set[str], dict[str, An
              if isinstance(r["evidence"], dict) and r["evidence"].get("change_id") == change
              and r["evidence"].get("target") != "integration"]  # a fork numbers its own Changes
     return ({str(e["workstream"]) for e in links if e["workstream"]},
-            {e["branch"]: e.get("head_sha") for e in reversed(links) if isinstance(e.get("branch"), str)})
+            {e["branch"] for e in links if isinstance(e.get("branch"), str)})
 
 
 def recording_workstreams(repo: Optional[str], change: Any) -> list[str]:
@@ -199,11 +197,11 @@ def _change_bindings(named: Optional[str], repo: Optional[str], change: Any) -> 
 
 class _Proof(NamedTuple):
     """The Verification records that may vouch for a Change: its own newest round, else its own Check Cards; for a branch,
-    or a Change without either, those of ``branches`` (by any commit), each with the commit it was published at."""
+    or a Change without either, those of ``branches``, by any commit."""
 
     rounds: list[dict[str, Any]]
     cards: list[dict[str, Any]]
-    branches: dict[str, Any]
+    branches: set[str]
 
     def workstreams(self) -> set[str]:
         return {str(r["workstream"]) for r in self.rounds if r["workstream"]} | {task_workstream(c) for c in self.cards} - {""}
@@ -223,17 +221,16 @@ def _proof(repo: str, change: Any) -> _Proof:
     full = str((get_repo(repo) or {}).get("repo") or repo).lower()
     cards, runs = board_checks()
     targets = [(card, _check_target(card, list(runs.get(card["id"]) or []))) for card in cards]
-    branches: dict[str, Any] = {change: None}
+    branches = {change}
     if not isinstance(change, str):
         newest = find_active_spawn_verify(repo, change)
         own = [] if newest is not None else [card for card, target in targets if target == (full, change)]
         if newest is not None or own:
-            return _Proof([newest] if newest is not None else [], own, {})
+            return _Proof([newest] if newest is not None else [], own, set())
         branches = _published(repo, change)[1]
     rounds = _active_rows(repo, "spawn_verify") if trail_db_exists(resolve_db_path(None)) else []
-    names = list(branches)
-    return _Proof([r for r in rounds if isinstance(r["evidence"], dict) and r["evidence"].get("branch") in names],
-                  [card for card, (where, name) in targets if where == full and name in names], branches)
+    return _Proof([r for r in rounds if isinstance(r["evidence"], dict) and r["evidence"].get("branch") in branches],
+                  [card for card, (where, name) in targets if where == full and name in branches], branches)
 
 
 def _passed_since(proof: _Proof, full: str, branch: str, sha: str, workstream: Optional[str], decision: str) -> bool:
@@ -256,34 +253,30 @@ def _passed_since(proof: _Proof, full: str, branch: str, sha: str, workstream: O
               and not lane["panel_id"] and lane["status"] == "done" and verdict_bucket(lane["verdict"]) == "pass"}
     if set(passed.values()) == set(VERIFY_PHASES):
         return True
-    # Passing Mechanical Checks of exactly this target replace the Behavior Check: the newest round without one decides.
-    alone: Mapping[str, Any] = next((r["evidence"] for r in after
-                                     if r["evidence"].get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY
-                                     and "verify-code" in map(passed.get, round_lane_ids(r["evidence"]))), {})
-    target = (alone.get("branch"), alone.get("base_branch"), alone.get("head_sha"))
-    return target == (branch, status["base_branch"], sha) and not any(alone.get(key) for key in BEHAVIOR_TASK_KEYS) \
-        and valid_mechanical_checks_receipt(canonical_or_legacy(alone, "mechanical_checks_receipt", "layer_a_receipt"))
+    return mechanical_checks_stand_in(after, {card for card, phase in passed.items() if phase == "verify-code"},
+                                      branch=branch, base_branch=status["base_branch"], sha=sha)
 
 
 def _outdated(proof: _Proof, named: Optional[str], repo: str, change: Any, head: Optional[str], decision: str) -> bool:
-    """Whether ``proof`` holds records, yet none that passes for the delivered commit was made after ``decision``. A
-    Change's own round or Cards are only dated: the delivery gate judges their outcome and commit itself."""
-    if proof.branches:
-        entry = get_repo(repo) or {}
-        full, path, scope = str(entry.get("repo") or repo), entry.get("path"), None
-        heads = {branch: head or published for branch, published in proof.branches.items()}
-        if isinstance(change, str):
-            if not (proof.rounds or proof.cards):
-                return False
-            scope, heads = named, {change: verify_commit(Path(path), f"refs/heads/{change}") if path else None}
-        return not any(sha and _passed_since(proof, full, branch, str(sha), scope, decision)
-                       for branch, sha in heads.items())
-    if proof.rounds:
+    """Whether nothing in ``proof`` that passes for the delivered commit was made after ``decision``. A Change's own
+    round or Cards are only dated: the delivery gate judges their outcome and commit itself. A Change without them is
+    judged once ``head`` is known, and a branch that was never verified is left to the delivery gate."""
+    if not proof.branches and proof.rounds:
         return recorded_before(str(proof.rounds[0]["id"]), decision)
-    newest: dict[Optional[str], float] = {}  # per phase; Card times are whole seconds, so a tie counts as earlier
-    for card in proof.cards:
-        newest[card_phase(card)] = max(newest.get(card_phase(card), 0.0), float(card["created_at"] or 0))
-    return bool(newest) and min(newest.values()) <= recorded_at(decision)
+    if not proof.branches and proof.cards:
+        newest: dict[Optional[str], float] = {}  # per phase; Card times are whole seconds, so a tie counts as earlier
+        for card in proof.cards:
+            newest[card_phase(card)] = max(newest.get(card_phase(card), 0.0), float(card["created_at"] or 0))
+        return min(newest.values()) <= recorded_at(decision)
+    entry = get_repo(repo) or {}
+    full, path, scope = str(entry.get("repo") or repo), entry.get("path"), None
+    if isinstance(change, str):
+        if not (proof.rounds or proof.cards):
+            return False
+        scope, head = named, verify_commit(Path(path), f"refs/heads/{change}") if path else None
+    elif head is None:
+        return False
+    return head is None or not any(_passed_since(proof, full, branch, head, scope, decision) for branch in proof.branches)
 
 
 def _stale_proof(found: list[DeliveryBinding], named: Optional[str], repo: Optional[str], change: Any,
@@ -325,8 +318,8 @@ def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: 
     """``{workstream, error}`` when ``action`` on ``change`` of ``repo`` is refused because its Workstream is paused,
     plus ``blocked_by`` when its state cannot be established (``state_unknown``), it is bound to an integration
     branch (``integration_unavailable``) or that branch changed since the delivered commit passed Verification
-    (``verification_outdated``); else ``None``. ``head``: the commit a numbered Change is landed at (default: the one it
-    was published at); a branch is judged at its current commit."""
+    (``verification_outdated``); else ``None``. ``head``: the commit a numbered Change is landed at, without which its
+    branch's proof is not judged yet (`live_head_refusal`); a branch is judged at its current commit."""
     named = workstream.strip() if isinstance(workstream, str) and workstream.strip() else None
     try:
         for name in [named] if named else recording_workstreams(repo, change):
@@ -336,3 +329,14 @@ def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: 
     except StateUnknown as exc:
         return {"workstream": exc.workstream or named, "error": str(exc), "blocked_by": exc.blocked_by}
     return _binding_refusal(named, repo, change, action, head)
+
+
+def live_head_refusal(workstream: Optional[str], change: Any, pinned: Optional[str], gate: Mapping[str, Any]
+                      ) -> Optional[dict[str, Any]]:
+    """`forge_pause_refusal` of landing ``change`` at the live head its Merge Gate ``gate`` read, the commit the merge is
+    pinned to, as refusal fields. A head other than ``pinned`` is left to the gate's own mismatch refusal."""
+    head = gate.get("head_sha")
+    if isinstance(pinned, str) and head != pinned.lower():
+        return None
+    refusal = forge_pause_refusal(workstream, gate.get("repo"), change, "landing", head=head)
+    return refusal and {**refusal, "check": refusal.get("blocked_by") or "workstream_paused"}
