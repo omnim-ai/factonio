@@ -29,6 +29,7 @@ from ..foundation.validators import (
     validate_default_branch,
     validate_forge_host,
 )
+from .publish_rules import PRESENT, UNKNOWN, lookup_state
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -561,19 +562,28 @@ def verify_commit(cwd: Path, rev: str) -> Optional[str]:
     return sha or None
 
 
-def remote_branch_commit(cwd: Path, remote: str, branch: str) -> Optional[str]:
-    """The commit ``branch`` points to on ``remote`` right now (`git ls-remote`, read-only: no ref is updated), else
-    ``None`` (unreachable remote, missing branch, ambiguous or malformed answer)."""
+def lookup_remote_branch(cwd: Path, destination: str, branch: str, timeout: float) -> tuple[str, Optional[str]]:
+    """``(state, commit)`` of ``branch`` on ``destination`` (a remote or URL) right now (`git ls-remote`, read-only: no ref
+    is updated): `publish_rules.lookup_state`'s answer, ``unknown`` too when Git cannot run; the commit only if present."""
+    ref = f"refs/heads/{branch}"
     try:
-        ref = f"refs/heads/{validate_default_branch(branch)}"
-        proc = _facade._run_git(["ls-remote", "--exit-code", remote, ref], cwd=cwd, timeout=60)
+        proc = _facade._run_git(["ls-remote", "--exit-code", "--", destination, ref], cwd=cwd, timeout=timeout)
     except (ValueError, OSError, subprocess.SubprocessError):
+        return UNKNOWN, None
+    out = proc.stdout or ""
+    state = lookup_state(proc.returncode, out, ref)
+    if state != PRESENT:
+        return state, None
+    return state, next(sha for sha, name in (line.split("\t") for line in out.splitlines()) if name == ref).lower()
+
+
+def remote_branch_commit(cwd: Path, remote: str, branch: str) -> Optional[str]:
+    """The commit ``branch`` points to on ``remote`` right now, else ``None`` (unreachable remote, missing branch, ambiguous
+    or malformed answer)."""
+    try:
+        return lookup_remote_branch(cwd, remote, validate_default_branch(branch), 60)[1]
+    except ValueError:
         return None
-    if proc.returncode != 0:
-        return None
-    shas = {sha.lower() for sha, _, name in (line.partition("\t") for line in proc.stdout.splitlines()) if name == ref}
-    sha = shas.pop() if len(shas) == 1 else ""
-    return sha if FULL_SHA_RE.fullmatch(sha) else None
 
 
 def fetch_refspec(cwd: Path, remote: str, refspec: str) -> bool:

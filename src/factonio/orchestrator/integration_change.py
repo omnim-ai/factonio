@@ -5,7 +5,8 @@ changes it (`change_integration_branch`, one ``integration_binding`` row each). 
 board lock, then decide again under it and the registry's lock (`registration_held`), create the local mirror
 when it is missing (`repos.integration_mirror`) and append their row only while the governing decision is still the one
 they decided on. Neither creates the mirror while `trail.db` cannot be written: a start has just proven that it can
-(`pause.start_bootstrap`), and the owner's change creates it inside its append. Nothing here writes to a remote.
+(`pause.start_bootstrap`), and the owner's change creates it inside its append. A row that is not committed all the same
+takes back a branch made for it (`unrecorded_undone`). Nothing here writes to a remote.
 """
 
 from __future__ import annotations
@@ -22,14 +23,14 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, open_board_ro, resolve_kanban_db_path,
 )
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_KEY, INTEGRATION_BINDING_DECISION
-from ..repos.git_ops import verify_commit
+from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_KEY, INTEGRATION_BINDING_DECISION, StateUnknown
+from ..repos.git_ops import drop_branch, verify_commit
 from ..repos.integration_mirror import (
     IntegrationHead, IntegrationRefused, refresh_local_mirror, resolve_integration_head, usable_fork,
-    validate_integration_branch,
+    validate_integration_branch, withdraw_local_mirror,
 )
 from ..repos.pause_gate import fork_context, recorded_workstream, workstream_binding
-from ..trail import log_decision_once, new_decision_id
+from ..trail import get_decision, log_decision_once, new_decision_id
 from ..trail.integration import binding_rows_on
 from ..verification.delivery_target import DeliveryBinding, recorded_binding
 from ..verification.pause import TERMINAL_STATUSES, card_phase
@@ -66,6 +67,60 @@ def _require_registration(read: Mapping[str, Any], live: Optional[Mapping[str, A
     usable_fork(live)
 
 
+# --- the local branches a row needs ------------------------------------------------------------------------------------
+
+
+class PendingRow(NamedTuple):
+    """The start or binding row about to be appended as ``row_id``, and the local branches made for it so far."""
+
+    repo: Mapping[str, Any]
+    row_id: str
+    mirrors: list[IntegrationHead]
+    seeds: list[str]  # fresh branches for the Card's worktree
+
+    def mirror(self, head: IntegrationHead) -> None:
+        if _mirror(self.repo, head):
+            self.mirrors.append(head)
+
+
+@contextmanager
+def unrecorded_undone(repo: Mapping[str, Any]) -> Iterator[PendingRow]:
+    """A `PendingRow` for the append made inside. When that raises and its row was not committed, only what this block itself
+    created is removed again, still under the caller's locks: the same request then meets no branch of its own that fell
+    behind. A mirror that has to stay is named in an `IntegrationRefused`.
+
+    shortcut: a process that dies between the creation and the commit leaves the branch, which the owner's `_behind`
+    command repairs; record the intent first if that ever matters."""
+    row = PendingRow(repo, new_decision_id(), [], [])
+    try:
+        yield row
+    except BaseException as exc:
+        if (row.mirrors or row.seeds) and not _undone(row) and isinstance(exc, Exception):
+            raise _leftover(row, exc) from exc
+        raise
+
+
+def _undone(row: PendingRow) -> bool:
+    """Whether no mirror made for ``row`` is left without it. The store itself says whether it was committed: a request can
+    fail after its row was stored, and a stored row keeps its branches."""
+    try:
+        if get_decision(row.row_id) is not None:
+            return True
+    except (StateUnknown, sqlite3.Error, OSError, ValueError):
+        return not row.mirrors
+    cwd = checkout_path(row.repo)
+    for seed in row.seeds:
+        drop_branch(cwd, seed)
+    return all([withdraw_local_mirror(cwd, head.branch, head.sha) for head in row.mirrors])
+
+
+def _leftover(row: PendingRow, exc: Exception) -> IntegrationRefused:
+    kind, why = (exc.kind, f"{exc}. ") if isinstance(exc, IntegrationRefused) else ("unavailable", "")
+    return IntegrationRefused(kind, f"{why}Nothing was confirmed as recorded, but local branch {row.mirrors[0].branch!r}, created "
+                                    "for it, could not be safely removed (a worktree or another Git command may use it); "
+                                    "check it and try again")
+
+
 # --- Workstream start --------------------------------------------------------------------------------------------------
 
 
@@ -100,38 +155,39 @@ def prepare_start(repo: Mapping[str, Any], workstream: str, branch: Optional[str
 
 
 class AdmittedStart(NamedTuple):
-    """The binding a start records (``evidence``, ``{}`` when it records none), its Build base and its row's id."""
+    """The binding a start records (``evidence``, ``{}`` when it records none) and its Build base."""
 
-    row_id: str
     evidence: dict[str, Any]
     base: Optional[BuildBase]
     decision: Optional[str]
 
 
-def admit_start(conn: sqlite3.Connection, repo: Mapping[str, Any], workstream: str, asked: StartBinding, *,
+def admit_start(conn: sqlite3.Connection, row: PendingRow, workstream: str, asked: StartBinding, *,
                 go_direct: bool) -> AdmittedStart:
-    """Under the board lock and `registration_held`, before the Card: decide the binding again on fresh state and make
-    sure of the local mirror. `IntegrationRefused` / ``ValueError`` / `CardStateUnknown` admit no Card."""
+    """Under the board lock and `registration_held`, before the Card: decide the binding of the start ``row`` again on fresh
+    state and make sure of the local mirror. `IntegrationRefused` / ``ValueError`` / `CardStateUnknown` admit no Card."""
+    repo, head = row.repo, asked.head
     bind, slug = recorded_workstream(workstream)
     known = bool(slug) or conn.execute(
         f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT 1", (workstream,)).fetchone() is not None
-    head, row_id = asked.head, new_decision_id()
     _refuse_start(workstream, bind, None if head is None else head.branch, known)
     if head is None:
-        return AdmittedStart(row_id, {}, bound_build_base(repo, workstream) if go_direct else None, bind.decision)
+        return AdmittedStart({}, bound_build_base(repo, workstream) if go_direct else None, bind.decision)
     _require_registration(repo, facade().get_repo(str(repo["slug"])))
-    _mirror(repo, head)
+    row.mirror(head)
     if bind.state == "bound":
-        return AdmittedStart(row_id, {}, bound_base(repo, bind), bind.decision)
+        return AdmittedStart({}, bound_base(repo, bind), bind.decision)
     fork = dict(asked.fork or {})
-    return AdmittedStart(row_id, {BINDING_KEY: head.branch, BINDING_FORK_KEY: fork},
-                         BuildBase(head.branch, row_id, fork["repo"]), bind.decision)
+    return AdmittedStart({BINDING_KEY: head.branch, BINDING_FORK_KEY: fork}, BuildBase(head.branch, row.row_id, fork["repo"]),
+                         bind.decision)
 
 
-def _mirror(repo: Mapping[str, Any], head: IntegrationHead) -> None:
+def _mirror(repo: Mapping[str, Any], head: IntegrationHead) -> bool:
+    """Make sure of the local mirror; whether this call created it."""
     done = refresh_local_mirror(checkout_path(repo), head.branch, head.sha)
     if not done.synced:
         raise IntegrationRefused("conflict", f"{done.note}. Nothing was started or recorded.")
+    return done.created
 
 
 def unchanged_since(workstream: str, decision: Optional[str], claim: Optional[Callable[[sqlite3.Connection], Any]] = None
@@ -241,11 +297,13 @@ def _stale(workstream: str) -> IntegrationRefused:
 def _record_change(workstream: str, head: Optional[IntegrationHead], now: _Current, path: Path, actor: str) -> None:
     """One row binding ``head``'s branch, or clearing it, committed only once its local mirror is in place."""
     branch = None if head is None else head.branch
-    log_decision_once(
-        INTEGRATION_BINDING_DECISION, existing=unchanged_since(workstream, now.binding.decision), workstream=workstream,
-        repo_slug=str(now.repo["slug"]), phase="gate", actor=actor, result="unbound" if branch is None else "bound",
-        why="The owner cleared the integration branch" if branch is None else f"The owner set integration branch {branch}",
-        evidence={BINDING_KEY: branch, BINDING_FORK_KEY: None if branch is None else fork_context(now.repo),
-                  "previous_branch": now.binding.branch, "previous_revision": now.binding.revision,
-                  "board": str(path.resolve())},
-        before_commit=None if head is None else partial(_mirror, now.repo, head))
+    with unrecorded_undone(now.repo) as row:
+        log_decision_once(
+            INTEGRATION_BINDING_DECISION, existing=unchanged_since(workstream, now.binding.decision), row_id=row.row_id,
+            workstream=workstream, repo_slug=str(now.repo["slug"]), phase="gate", actor=actor,
+            result="unbound" if branch is None else "bound",
+            why="The owner cleared the integration branch" if branch is None else f"The owner set integration branch {branch}",
+            evidence={BINDING_KEY: branch, BINDING_FORK_KEY: None if branch is None else fork_context(now.repo),
+                      "previous_branch": now.binding.branch, "previous_revision": now.binding.revision,
+                      "board": str(path.resolve())},
+            before_commit=None if head is None else partial(row.mirror, head))

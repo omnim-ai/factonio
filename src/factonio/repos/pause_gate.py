@@ -11,6 +11,7 @@ creates anything.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import subprocess
 from contextlib import ExitStack, closing, contextmanager
@@ -23,7 +24,7 @@ from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import CardStateUnknown, forge_gate_refusal, resolve_kanban_db_path, task_workstream
 from ..foundation.validators import DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST
 from ..foundation.vocabulary import (
-    VERIFY_PHASES, StateUnknown,
+    BINDING_FORK_KEY, VERIFY_PHASES, StateUnknown,
 )
 from ..trail import read_trail_snapshot
 from ..trail.audit import ACTIVE_DV_SQL
@@ -164,12 +165,17 @@ def worker_push_refusal(workstream: str) -> Optional[str]:
 def branch_owners(repo: Optional[str], branch: Any) -> list[str]:
     """The Workstreams of ``repo`` whose integration branch is ``branch`` now: delivering it is delivering their work.
     One that named it and whose binding cannot be read now may still own it, so it is kept (as ``unknown``)."""
+    return [name for name in _naming(repo, branch) if _named_now(name, branch)]
+
+
+def _naming(repo: Optional[str], branch: Any) -> dict[str, list[dict[str, Any]]]:
     entry = get_repo(repo) if repo and isinstance(branch, str) else None
-    if entry is None:
-        return []
-    return [name for name in workstreams_naming_branch(str(entry["slug"]), branch)
-            if (bind := recorded_workstream(name)[0]).branch == branch
-            or (bind.state == "unknown" and bind.branch is None)]
+    return {} if entry is None else workstreams_naming_branch(str(entry["slug"]), branch)
+
+
+def _named_now(workstream: str, branch: str) -> bool:
+    bind = recorded_workstream(workstream)[0]
+    return bind.branch == branch or (bind.state == "unknown" and bind.branch is None)
 
 
 def governing_binding(named: Optional[str], repo: Optional[str], change: Any,
@@ -179,7 +185,9 @@ def governing_binding(named: Optional[str], repo: Optional[str], change: Any,
     ``unknown`` wins over ``bound``, which wins over ``unbound``. A missing ``change`` checks only ``named``. ``source``:
     where a numbered Change comes from, whose owners (`_source_owners`) then count too."""
     try:
-        return governing(_with_owners(_change_bindings(named, repo, change), _source_owners(repo, change, source)))
+        read: Bindings = {}
+        return governing(_with_owners(_change_bindings(named, repo, change, read=read),
+                                      _source_owners(repo, change, source, read)))
     except _READ_ERRORS as exc:
         return _unreadable(named, exc)
 
@@ -188,17 +196,25 @@ def _unreadable(named: Optional[str], exc: Exception) -> DeliveryBinding:
     return DeliveryBinding("unknown", getattr(exc, "workstream", None) or named, reason=str(exc))
 
 
-def _change_bindings(named: Optional[str], repo: Optional[str], change: Any,
-                     claim: Optional[SubjectClaim] = None) -> list[DeliveryBinding]:
-    """The bindings of ``named``, of every Workstream recorded for ``change`` or bound to it, and of those that only
-    verified it (what they recorded alone counts; a named branch delivery reads the named one's Cards only)."""
+Bindings = dict[str, DeliveryBinding]  # those read so far for one decision, by Workstream: each is read once
+
+
+def _change_bindings(named: Optional[str], repo: Optional[str], change: Any, claim: Optional[SubjectClaim] = None, *,
+                     read: Bindings, owners: Optional[list[str]] = None) -> list[DeliveryBinding]:
+    """The bindings of ``named``, of every Workstream recorded for ``change`` or bound to it (``owners`` instead, when
+    given), and of those that only verified it (what they recorded alone counts; a named branch delivery reads the named
+    one's Cards only)."""
     names, verified = [named] if named else [], set[str]()
     if change:
-        names += [*recording_workstreams(repo, change), *branch_owners(repo, change)]
+        names += [*recording_workstreams(repo, change), *(branch_owners(repo, change) if owners is None else owners)]
         if repo and not (named and isinstance(change, str)):
             verified = _proof(repo, change, claim).workstreams()
-    return [*(workstream_binding(name) for name in dict.fromkeys(names)),
-            *(recorded_workstream(name)[0] for name in sorted(verified.difference(names)))]
+    for name in names:
+        if name not in read:
+            read[name] = workstream_binding(name)
+    for name in verified.difference(read):
+        read[name] = recorded_workstream(name)[0]
+    return [read[name] for name in (*dict.fromkeys(names), *sorted(verified.difference(names)))]
 
 
 class ChangeSource(NamedTuple):
@@ -216,15 +232,25 @@ class LiveChange(NamedTuple):
     unverified: Callable[..., Optional[str]]
 
 
-def _source_owners(repo: Optional[str], change: Any, source: Optional[ChangeSource]) -> list[DeliveryBinding]:
-    """The bindings of every Workstream whose work the ``source`` branch of a numbered Change is, as if that branch were
-    delivered itself: bound, unknown or unbound now, in the fork or in ``repo``. The same name in any other repository is
-    somebody else's."""
+def _source_owners(repo: Optional[str], change: Any, source: Optional[ChangeSource], read: Bindings
+                   ) -> list[DeliveryBinding]:
+    """The bindings of every Workstream whose work the ``source`` branch of a numbered Change is: those a delivery of that
+    branch itself belongs to, and those of this board that ever had it as their integration branch, whatever they are bound
+    to now (a clear or a move does not make what the branch holds somebody else's work). In the fork, one it was recorded
+    with, or ``repo``: the same name in any other repository is somebody else's."""
     if source is None or not repo or not isinstance(change, int) or not isinstance(source.branch, str) or not source.branch:
         return []
-    fork = str((get_repo(repo) or {}).get("integration_repo") or repo)
-    return [b for b in _change_bindings(None, repo, source.branch) if not source.repo or not b.fork_repo
-            or str(source.repo).lower() in (repo.lower(), fork.lower(), b.fork_repo.lower())]
+    naming, board = _naming(repo, source.branch), os.path.realpath(resolve_kanban_db_path())
+    owners = [name for name, rows in naming.items()
+              if any(row.get("board") in (None, board) for row in rows) or _named_now(name, source.branch)]
+    own = {repo.lower(), str((get_repo(repo) or {}).get("integration_repo") or repo).lower()}
+
+    def forks(bind: DeliveryBinding) -> set[str]:
+        recorded = [row.get(BINDING_FORK_KEY) for row in naming.get(str(bind.workstream), [])]
+        return own | {str(f.get("repo")).lower() for f in (*recorded, {"repo": bind.fork_repo}) if isinstance(f, Mapping)}
+
+    return [b for b in _change_bindings(None, repo, source.branch, read=read, owners=owners)
+            if not source.repo or not b.fork_repo or str(source.repo).lower() in forks(b)]
 
 
 def _with_owners(found: list[DeliveryBinding], owners: list[DeliveryBinding]) -> list[DeliveryBinding]:
@@ -375,8 +401,9 @@ def _binding_refusal(named: Optional[str], repo: Optional[str], change: Any, act
                      live: Optional[LiveChange], claim: Optional[SubjectClaim]) -> Optional[dict[str, Any]]:
     stale = None
     try:
-        found = _change_bindings(named, repo, change, claim)  # read once: both decisions below judge the same bindings
-        owners = _source_owners(repo, change, live and live.source)
+        read: Bindings = {}  # both decisions below judge the same bindings
+        found = _change_bindings(named, repo, change, claim, read=read)
+        owners = _source_owners(repo, change, live and live.source, read)
         found = _with_owners(found, owners)
         bind = governing(found)
         if bind.state == "unbound" and action in ("publishing", "landing"):

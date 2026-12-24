@@ -30,7 +30,7 @@ from ..trail import contains_holdout_reference, recall_decisions, record_transit
 from ..foundation.validators import make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
 from .integration import BuildBase, seed_bound_branch
-from .integration_change import admit_start, prepare_start, registration_held, unchanged_since
+from .integration_change import admit_start, prepare_start, registration_held, unchanged_since, unrecorded_undone
 from .plan_checkpoint import define_start_fields, direct_start_gate, refuse_direct_start
 from .run_documents import publish_direct_spec
 from .pause import board_errors, start_board_claim, start_bootstrap
@@ -350,9 +350,9 @@ def start_workstream(
     asked = prepare_start(repo, workstream, integration_branch)
     with board_errors(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), \
             direct_start_gate(repo, workstream, go_direct), registration_held(asked.head), open_board(board) as conn, \
-            start_bootstrap(conn, workstream):
+            start_bootstrap(conn, workstream), unrecorded_undone(repo) as row:
         # Run directories and the Card body come only after the state check: a refused start creates nothing.
-        bound = admit_start(conn, repo, workstream, asked, go_direct=go_direct)
+        bound = admit_start(conn, row, workstream, asked, go_direct=go_direct)
         base = bound.base
         plan = start_card_plan(repo, workstream, request, canon_mode, short_title=short_title, go_direct=go_direct,
                                read_only=read_only, escaped_from=escaped_from, issue_number=issue_number,
@@ -363,6 +363,7 @@ def start_workstream(
         branch_kwargs: dict[str, Any] = {}
         if base is not None and go_direct:
             branch_kwargs = {"branch_name": seed_bound_branch(repo, project_slug, base.branch)}
+            row.seeds.append(branch_kwargs["branch_name"])
         evidence = {"mode": canon_mode, "skill": plan["skill"], "issue_number": issue_number,
                     "skip_define": bool(go_direct), "read_only": read_only, "escaped_from": escaped_from,
                     "completion_contract": plan["contract"], "publish_policy": publish_policy,
@@ -393,7 +394,7 @@ def start_workstream(
                 completion_contract=plan["contract"],
                 **branch_kwargs,
             )
-            trail.log_decision_once("start_workstream", row_id=bound.row_id,
+            trail.log_decision_once("start_workstream", row_id=row.row_id,
                                     existing=unchanged_since(workstream, bound.decision, start_board_claim(conn, workstream)),
                                     workstream=workstream, repo_slug=slug, phase=phase, card_id=task_id,
                                     why=short_title, evidence=evidence, result="spawned")

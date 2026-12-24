@@ -8,8 +8,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import resource
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -411,6 +413,51 @@ def _unwritable_trail(fx: _Flow, fault: str) -> Iterator[None]:
         yield
     finally:
         store.chmod(0o644)
+
+
+@contextlib.contextmanager
+def _full_trail(fx: _Flow) -> Iterator[None]:
+    """`trail.db` takes no more data: a reader pins its write-ahead log, and no file can grow past that. The append itself
+    succeeds, and only its commit fails, with a real I/O error."""
+    from factonio.trail import log_decision
+
+    store = fx.home / "plugin-data" / "factonio" / "trail.db"
+    with contextlib.closing(sqlite3.connect(store, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM decisions").fetchone()
+        while store.with_name("trail.db-wal").stat().st_size < 1 << 17:  # above what the board's own files need
+            log_decision("note", why="written to the log that the reader pins")
+        limits, handler = resource.getrlimit(resource.RLIMIT_FSIZE), signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (store.with_name("trail.db-wal").stat().st_size, limits[1]))
+        try:
+            yield
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+            signal.signal(signal.SIGXFSZ, handler)
+
+
+@contextlib.contextmanager
+def _losing_row(fx: _Flow, surface: str) -> Iterator[None]:
+    """The Trail does not keep the row of the next request of ``surface``, whatever it did to the local branch before: an
+    owner's change fails at its commit, and another connection takes the write lock just before a start's append."""
+    from factonio import trail as trail_package
+    from factonio.orchestrator import start
+
+    waits = mock.patch.multiple(trail_package, _BUSY_TIMEOUT_MS=5, _DURABLE_DEADLINE_S=0.2)
+    if surface in ("dashboard", "owner"):
+        with _full_trail(fx), waits:
+            yield
+        return
+    with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db", isolation_level=None)) as writer:
+        admit = start.admit_start
+
+        def admitted(*args: Any, **kw: Any) -> Any:
+            done = admit(*args, **kw)
+            writer.execute("BEGIN IMMEDIATE")
+            return done
+
+        with waits, mock.patch.object(start, "admit_start", admitted):
+            yield
 
 
 class _SlowCheckout(_Stopped):
@@ -1612,6 +1659,101 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                                       fx.status(ws)["binding_revision"], fx.ref("integ")), (before, revision, ""))
                     tip = fx.advance("fork", "integ", "second")
                     self.assertEqual((self._request(fx, surface, ws), fx.ref("integ")), ((True, ""), tip))
+
+    def _refused_store(self, fx: _Flow, surface: str, ws: str) -> str:
+        """The error of binding ``integ`` on ``surface`` when the Trail cannot keep the row."""
+        if surface == "dashboard":
+            client, auth = _client()
+            res = client.patch(API.format(ws), headers=auth, json={
+                "confirmed": True, "integration_branch": "integ", "binding_revision": fx.status(ws)["binding_revision"]})
+            detail = res.json()["detail"]
+            self.assertEqual((res.status_code, detail["ok"], detail["code"]), (503, False, "store_unavailable"), res.text)
+            return str(detail["error"])
+        if surface == "owner":
+            code, out = _run("integration-branch", ws, "--set", "integ")
+            self.assertEqual((code, out["ok"]), (1, False), out)
+            return str(out["error"])
+        with self.assertRaises((StateUnknown, ValueError)) as caught:
+            fx.start(**({"mode": "quick"} if surface == "quick" else {}))
+        return str(caught.exception)
+
+    def _recorded(self, fx: _Flow, ws: str) -> list[Any]:
+        return [len(fx.cards()), len(_trail_rows("start_workstream")), len(_trail_rows("integration_binding")),
+                fx.status(ws)["binding_revision"], _git(fx.checkout, "for-each-ref"), _locks(fx)]
+
+    def test_a_row_the_trail_does_not_keep_takes_its_new_local_branch_back(self) -> None:
+        for surface in ("dashboard", "owner", "define", "quick"):
+            with self.subTest(surface), _flow() as fx:
+                ws, made = fx.start("Mine", integration_branch=None)["workstream"], list[str]()
+                first = fx.advance("fork", "integ", "first", start=fx.main)
+                before = self._recorded(fx, ws)
+                with _losing_row(fx, surface), _racing_move(fx, "after commit", lambda fx, made=made: made.append(fx.ref("integ"))):
+                    error = self._refused_store(fx, surface, ws)
+                self.assertEqual((made, self._recorded(fx, ws), "could not be safely" in error), ([first], before, False), error)
+                tip = fx.advance("fork", "integ", "second")
+                self.assertEqual((self._request(fx, surface, ws), fx.ref("integ")), ((True, ""), tip))
+                if surface == "quick":
+                    [card] = [c for c in fx.cards() if c.title.startswith("[build]")]
+                    self.assertEqual((card.completion_contract, fx.ref(card.branch_name)), ("local-only", tip))
+
+    def test_a_new_local_branch_somebody_else_took_over_is_left_and_reported(self) -> None:
+        from factonio.orchestrator import integration_change
+
+        def adopt(fx: _Flow) -> None:
+            _git(fx.checkout, "worktree", "add", "-q", str(fx.home / "late"), "integ")
+
+        def remake(fx: _Flow) -> None:
+            tip = fx.ref("integ")
+            _git(fx.checkout, "branch", "-q", "-D", "integ")
+            _git(fx.checkout, "branch", "integ", tip)
+
+        # what happens to the new branch, and when: before it is taken back, or before its deletion locks it
+        races: dict[str, tuple[Any, str]] = {
+            "adopted": (adopt, ""), "adopted during the deletion": (adopt, "before lock"), "made again": (remake, ""),
+            "moved": (lambda fx: _git(fx.checkout, "update-ref", "refs/heads/integ", fx.main), ""),
+            "Git at work": (lambda fx: (fx.checkout / ".git" / "index.lock").touch(), "")}
+        take_back = integration_change.withdraw_local_mirror
+        for name, (race, moment) in races.items():
+            for surface in ("dashboard", "define"):
+                with self.subTest(name, surface=surface), _flow() as fx:
+                    ws = fx.start("Mine", integration_branch=None)["workstream"]
+                    tip, before = fx.advance("fork", "integ", "first"), self._recorded(fx, ws)[:4]
+
+                    def raced(*args: Any, fx: _Flow = fx, race: Any = race, moment: str = moment) -> bool:
+                        if not moment:
+                            race(fx)
+                        with _racing_move(fx, moment, race) if moment else contextlib.nullcontext():
+                            return take_back(*args)
+
+                    with _losing_row(fx, surface), mock.patch.object(integration_change, "withdraw_local_mirror", raced):
+                        error = self._refused_store(fx, surface, ws)
+                    self.assertIn("local branch 'integ', created for it, could not be safely removed", error)
+                    self.assertNotIn(str(fx.home), error)
+                    self.assertEqual((fx.ref("integ"), self._recorded(fx, ws)[:4]), (fx.main if name == "moved" else tip, before))
+                    if race is adopt:
+                        self.assertEqual(_git(fx.home / "late", "status", "--porcelain"), "")
+
+    def test_only_a_branch_made_for_a_row_that_is_missing_is_taken_back(self) -> None:
+        for surface in ("owner", "define"):
+            with self.subTest("there before", surface=surface), _flow() as fx:
+                ws = fx.start("Mine", integration_branch=None)["workstream"]
+                _git(fx.checkout, "branch", "integ")
+                before = self._recorded(fx, ws)
+                with _losing_row(fx, surface):
+                    self._refused_store(fx, surface, ws)
+                self.assertEqual((self._recorded(fx, ws), fx.ref("integ")), (before, fx.main))
+            with self.subTest("stored, then failed", surface=surface), _flow() as fx:
+                ws = fx.start("Mine", integration_branch=None)["workstream"]
+                with mock.patch("factonio.trail.decisions._notify_written", side_effect=StateUnknown("later")):
+                    self._refused_store(fx, surface, ws)
+                self.assertEqual((fx.ref("integ"), len(_trail_rows("integration_binding")), len(_trail_rows("start_workstream"))),
+                                 (fx.main, int(surface == "owner"), 1 + (surface == "define")))
+            with self.subTest("unreadable afterwards", surface=surface), _flow() as fx:
+                ws = fx.start("Mine", integration_branch=None)["workstream"]
+                with _losing_row(fx, surface), mock.patch("factonio.orchestrator.integration_change.get_decision",
+                                                          side_effect=sqlite3.OperationalError("disk I/O error")):
+                    self.assertIn("Nothing was confirmed as recorded", self._refused_store(fx, surface, ws))
+                self.assertEqual(fx.ref("integ"), fx.main)
 
     def test_a_refused_local_branch_records_no_change(self) -> None:
         with _flow() as fx:

@@ -26,17 +26,21 @@ def binding_rows_on(conn: sqlite3.Connection, workstream: str) -> list[dict[str,
             for r in rows]
 
 
-def workstreams_naming_branch(repo_slug: str, branch: str) -> list[str]:
-    """Every Workstream of ``repo_slug`` that any row ever bound to ``branch``, sorted."""
+def workstreams_naming_branch(repo_slug: str, branch: str) -> dict[str, list[dict[str, Any]]]:
+    """Every Workstream of ``repo_slug`` that any row ever bound to ``branch``, sorted, with the evidence of those rows."""
     path = resolve_db_path(None)
     if not repo_slug or not trail_db_exists(path):
-        return []
+        return {}
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
         col = workstream_column(conn, "decisions")
         rows = conn.execute(f"SELECT {col} AS workstream, evidence_json FROM decisions WHERE repo_slug = ? AND decision "
                             f"IN ({_MARKS})", (repo_slug, *BINDING_DECISIONS)).fetchall()
-    return sorted({str(r["workstream"]) for r in rows if r["workstream"]
-                   and (evidence_object(r["evidence_json"]) or {}).get(BINDING_KEY) == branch})
+    found: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        evidence = evidence_object(row["evidence_json"]) or {}
+        if row["workstream"] and evidence.get(BINDING_KEY) == branch:
+            found.setdefault(str(row["workstream"]), []).append(evidence)
+    return dict(sorted(found.items()))
 
 
 def recorded_before(earlier: str, later: str) -> bool:

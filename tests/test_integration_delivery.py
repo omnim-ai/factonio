@@ -40,6 +40,21 @@ def _link(fx: _Flow, ws: str, by_hand: bool) -> None:
             "change_id": 21, "branch": "feat/a", "head_sha": fx.main, "repo": ask_suite.REPO, "published": True})
 
 
+@contextlib.contextmanager
+def _prompting() -> Iterator[Any]:
+    """An interactive owner under ``ask``: ``approve(tool, args)`` answers the prompt of exactly that call with "once"."""
+    from factonio.entrypoints import agent_tools
+
+    def approve(tool: str, args: dict[str, Any]) -> None:
+        out = agent_tools.make_pre_tool_call_hook(None)(tool_name=tool, args=args)
+        assert out is not None and out["action"] == "approve", out
+        agent_tools.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once")
+
+    with mock.patch.multiple(agent_tools, _AUTHORIZED_ESCALATIONS=[], _PENDING_ESCALATIONS={}, _approvals_off=lambda: False,
+                             _yolo_active=lambda: False, _interactive_human=lambda: True):
+        yield approve
+
+
 class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
     def _land(self, sha: str, *, read: Any = None, **asked: Any) -> dict[str, Any]:
         """`factonio_land_change` of Change 21, live at ``sha``; ``read`` runs while the forge reports it."""
@@ -160,14 +175,14 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                         self.assertTrue(self._land(rebased, **asked)["merged"])
 
     @contextlib.contextmanager
-    def _landing(self, config: dict[str, str]) -> Iterator[tuple[_Flow, str, list[Any], Any]]:
+    def _landing(self, config: dict[str, str], policy: str = "auto") -> Iterator[tuple[_Flow, str, list[Any], Any]]:
         """``(fx, Workstream, what runs in the merge call, land())`` of an unbound Workstream's Change, ready to land through
         ``gh`` or a Forge Adapter. ``land`` returns the result and how often a merge was sent."""
         from factonio.foundation.ports import LandResult
         from factonio.repos import land_change, publish_merge
         from factonio.verification.land_gate import GateDecision
 
-        with _flow(config) as fx:
+        with _flow(config, policy) as fx:
             ws, during, sent = fx.start("Mine", integration_branch=None)["workstream"], [], []
             gate = {"ok": True, "forge": "gitlab", "repo": "grp/sub/app", "change_id": 21, "head_sha": fx.main,
                     "base_branch": "main", "state": "OPEN"}
@@ -295,6 +310,8 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                             if stopped:
                                 self.assertEqual((res["check"], res["blocked_by"]), ("integration_unavailable",) * 2)
                 self.assertEqual(_run("integration-branch", bound, "--clear")[0], 0)
+                fx.config = {**config, "upstream": own}
+                _round(fx, bound, "integ", fx.main)  # nothing but the attach below stops it
                 fx.live, last = {"head_branch": "integ", "head_repository": fork}, publish_merge.land_store_refusal
 
                 def attach(*args: Any, bound: str = bound, last: Any = last) -> Any:
@@ -335,6 +352,96 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                     for card in newer:
                         _complete(card, "pass", head_sha=fx.main)
                     self.assertEqual((land(workstream=None)[1], land(workstream=owner)[1]), (1, 1))
+
+    def test_a_change_from_a_former_integration_branch_still_belongs_to_its_workstream(self) -> None:
+        """Only the binding ever linked Change 21, opened by hand from ``integ``, to its Workstream: no Build, Verify or publish
+        record names that branch."""
+        for config in (SAMPLE, GITLAB):
+            for change, check in (("--clear", "verification_outdated"), ("--set other", "integration_unavailable")):
+                with self.subTest(upstream=config["upstream"], change=change), self._landing(config) as (fx, another, _, land):
+                    fork, own = config["fork_repo"], "grp/sub/app" if config is GITLAB else ask_suite.REPO
+                    owner = fx.start("Owner")["workstream"]
+
+                    def landed(source: Optional[str] = fork, branch: str = "integ", fx: _Flow = fx, land: Any = land,
+                               named: tuple[Any, ...] = (None, another, owner)) -> list[Any]:
+                        fx.live = {"head_branch": branch, "head_repository": source}
+                        return [(res.get("check"), sent) for res, sent in (land(workstream=name) for name in named)]
+
+                    self.assertEqual(landed(), [("integration_unavailable", 0)] * 3)
+                    self.assertEqual(_run("integration-branch", owner, *change.split())[0], 0)
+                    for source in (fork, fork.upper(), own, None):
+                        self.assertEqual(landed(source), [(check, 0)] * 3, source)
+                    self.assertEqual(landed("someone/else", named=(None, another)), [(None, 1)] * 2)
+                    self.assertEqual(landed(branch="feat/unrelated", named=(None, another)), [(None, 1)] * 2)
+                    fx.config = {**config, "upstream": own}
+                    _round(fx, owner, "integ", fx.main)
+                    self.assertEqual(landed(), [(None, 1) if change == "--clear" else (check, 0)] * 3)
+
+    def test_a_former_integration_branch_is_known_in_the_fork_it_was_recorded_with(self) -> None:
+        from factonio.repos import update_repo
+
+        with self._landing(SAMPLE) as (fx, _, _, land):
+            owner = fx.start("Owner")["workstream"]
+            _git(fx.checkout, "remote", "add", "second", "https://github.com/me/second.git")
+            update_repo(fx.slug, actor="cli", integration_remote="second", integration_repo="me/second")
+            fx.bares["second"] = fx.bares["fork"]
+            fx.expected = fx.remotes()
+            with mock.patch.dict(fx.config, fork_repo="me/second"):
+                self.assertEqual(_run("integration-branch", owner, "--set", "other")[0], 0)
+                self.assertEqual(_run("integration-branch", owner, "--clear")[0], 0)
+            for source, check in (("me/sample", "verification_outdated"), ("someone/else", None)):
+                fx.live = {"head_branch": "integ", "head_repository": source}
+                self.assertEqual(land(workstream=None)[0].get("check"), check, source)
+
+    def test_one_decision_reads_each_owner_once_and_leaves_publishing_the_former_branch_alone(self) -> None:
+        from factonio.repos import pause_gate
+
+        with _flow(SAMPLE) as fx:
+            owner = fx.start("Owner")["workstream"]
+            fx.finish(fx.build(owner)["task_id"], repo=ask_suite.REPO, branch="feat/a", pr_number=21, head_sha=fx.main)
+            self.assertEqual(_run("integration-branch", owner, "--clear")[0], 0)
+            source = pause_gate.ChangeSource("integ", SAMPLE["fork_repo"])
+            with mock.patch.object(pause_gate, "workstream_binding", wraps=pause_gate.workstream_binding) as read:
+                bind = pause_gate.governing_binding(None, ask_suite.REPO, 21, source)
+            self.assertEqual((bind.workstream, read.call_count), (owner, 1))
+            self.assertIsNone(pause_gate.governing_binding(None, ask_suite.REPO, "integ").workstream)
+
+    def test_an_approval_of_a_former_integration_branch_never_survives_a_binding_change(self) -> None:
+        from types import SimpleNamespace
+
+        from factonio.repos import delivery_target
+
+        for config in (SAMPLE, GITLAB):
+            with self.subTest(upstream=config["upstream"]), self._landing(config, "ask") as (fx, _, sent, _), \
+                    _prompting() as approve:
+                own, merges = "grp/sub/app" if config is GITLAB else ask_suite.REPO, list[int]()
+                sent.append(lambda merges=merges: merges.append(1))
+                owner = fx.start("Owner")["workstream"]
+                fx.live = {"head_branch": "integ", "head_repository": config["fork_repo"]}
+                fx.config = {**config, "upstream": own}
+                state = SimpleNamespace(head_branch="integ", base_branch="main", source_repo=config["fork_repo"],
+                                        is_cross_repository=True)
+                call = ("factonio_land_change", {"repo": own, "change_id": 21, "expected_head_sha": fx.main,
+                                                 "delete_branch": False, "check_trunk_drift": False})
+
+                def land(call: Any = call, merges: list[int] = merges) -> tuple[bool, int, str]:
+                    merges.clear()
+                    res = ask_suite._tool(call[0])(call[1])
+                    return res["ok"], len(merges), str(res.get("error"))
+
+                with mock.patch.object(delivery_target, "inspect_forge_change", return_value=state):
+                    self.assertEqual(_run("integration-branch", owner, "--clear")[0], 0)
+                    _round(fx, owner, "integ", fx.main)
+                    approve(*call)
+                    _attach_and_clear(owner)
+                    self.assertEqual(land()[:2], (False, 0))
+                    _round(fx, owner, "integ", fx.main)
+                    ok, count, error = land()
+                    self.assertEqual((ok, count), (False, 0), "fresh proof is no consent")
+                    self.assertIn("no matching human approval", error)
+                    approve(*call)
+                    self.assertEqual(land()[:2], (True, 1))
+                    self.assertEqual(land()[:2], (False, 0), "one approval, one landing")
 
     def test_a_binding_change_waits_for_a_merge_in_flight(self) -> None:
         for config in (SAMPLE, GITLAB):
@@ -378,13 +485,9 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
         ``effects`` are functions to run inside the next push. ``by_hand``: only its source branch, which a Build recorded, links
         the Change to the Workstream, and no call names it."""
         from factonio import repos
-        from factonio.entrypoints import agent_tools
 
         sent, during = list[str](), list[Any]()
-        with _flow(SAMPLE, policy="ask") as fx, mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []), \
-                mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}), \
-                mock.patch.multiple(agent_tools, _approvals_off=lambda: False, _yolo_active=lambda: False,
-                                    _interactive_human=lambda: True):
+        with _flow(SAMPLE, policy="ask") as fx, _prompting() as prompted:
             ws = fx.start("Mine", integration_branch=None)["workstream"]
             _git(fx.checkout, "branch", "feat/a")
             _round(fx, ws, "feat/a", fx.main)
@@ -416,10 +519,7 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                                                         **({} if by_hand else {"workstream": ws})}
 
             def approve(operation: str) -> None:
-                tool, terms = args(operation)
-                out = agent_tools.make_pre_tool_call_hook(None)(tool_name=tool, args=terms)
-                assert out is not None and out["action"] == "approve", out
-                agent_tools.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice="once")
+                prompted(*args(operation))
 
             def call(operation: str) -> tuple[dict[str, Any], list[str]]:
                 sent.clear()
