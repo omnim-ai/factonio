@@ -14,7 +14,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 SURFACES: tuple[str, ...] = ("desktop", "dashboard", "cli", "mobile")
 HTTP_SURFACES: tuple[str, ...] = ("desktop", "dashboard")
@@ -59,8 +59,9 @@ PROBE_QUESTION = "Confirm this harmless decision-host probe?"
 # What an opening is for. A Desktop test is the one target a Desktop caller may answer before Desktop owner input is
 # demonstrated; its purpose and effect are part of the digested terms. A row naming any other purpose is `INVALID`.
 ORDINARY, DESKTOP_TEST, INVALID = "ordinary", "desktop_test", "invalid"
-DESKTOP_TEST_EFFECT = ("Record only Confirm or Decline for this Desktop test. No notification is sent and no work is "
-                       "authorized or resumed.")
+DESKTOP_TEST_EFFECT = ("Reserve this test\u2019s only attempt, then record Confirm or Decline. An interruption can leave this "
+                       "test read-only with no choice recorded. No notification is sent and no work is authorized or "
+                       "resumed.")
 
 
 @dataclass(frozen=True)
@@ -203,7 +204,8 @@ def desktop_test_verdict(caller: Caller, facts: HostFacts) -> Verdict:
     demonstration that the test itself exists to make possible. Never support for a real decision."""
     if caller.surface != "desktop":
         return Verdict(False, "unsupported_surface",
-                       "This Desktop test can only be answered in Hermes Desktop; nothing was recorded.")
+                       "A Desktop test can only be answered in Hermes Desktop, while it is open and unreserved; nothing was "
+                       "recorded.")
     missing = _prerequisites("desktop", "owner_input", facts)
     if missing:
         return Verdict(False, "owner_input_unavailable", "Missing " + "; ".join(missing) + ".")
@@ -224,6 +226,13 @@ def target_verdict(purpose: str, caller: Caller, facts: HostFacts) -> Verdict:
     if purpose == ORDINARY:
         return caller_verdict(caller, support_report(facts))
     return Verdict(False, "ineligible", "This probe cannot be answered; nothing was recorded.")
+
+
+def reservation_verdict(purpose: str, caller: Caller, facts: HostFacts) -> Verdict:
+    """Whether ``caller`` may reserve the one attempt on an opening of ``purpose``: only a Desktop test has one."""
+    if purpose == ORDINARY:
+        return Verdict(False, "ineligible", "Only a Desktop test takes a reservation; nothing was recorded.")
+    return target_verdict(purpose, caller, facts)
 
 
 def desktop_test_evidence(expires_at: str, generation: int = 1) -> dict[str, Any]:
@@ -275,6 +284,39 @@ def choice_evidence(terms: Terms) -> dict[str, Any]:
     """The binding a committed choice on ``terms`` stores."""
     return {"generation": terms.generation, "terms_digest": terms.terms_digest, "choice": terms.choice,
             "surface": terms.audience, "intent": intent_digest(terms)}
+
+
+def attempt_digest(attempt_id: str) -> str:
+    """The stored form of one click's attempt key: a stored reservation never shows the key itself."""
+    return hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()
+
+
+def reservation_evidence(generation: int, digest: str, attempt: str) -> dict[str, Any]:
+    """The choice-neutral binding a reservation stores: the reviewed terms and the `attempt_digest` of one click."""
+    return {"generation": generation, "terms_digest": digest, "surface": "desktop", "attempt": attempt}
+
+
+def attempt_consistent(reservations: Sequence[Mapping[str, Any]], choice: Optional[Mapping[str, Any]],
+                       bindings: Iterable[Terms]) -> bool:
+    """Whether the stored rows (``{id, evidence}``) of one Desktop test are its own: at most one reservation, on the
+    current terms, and a choice only as one of ``bindings`` made under that reservation."""
+    allowed = list(bindings)
+    for row in reservations:
+        attempt = row["evidence"].get("attempt")
+        if not isinstance(attempt, str) or not any(
+                row["evidence"] == {**reservation_evidence(t.generation, t.terms_digest, attempt), "probe_id": t.request_id}
+                for t in allowed):
+            return False
+    if choice is None:
+        return len(reservations) <= 1
+    return len(reservations) == 1 and any(
+        choice["evidence"] == {**reserved_choice_evidence(t, str(reservations[0]["id"])), "probe_id": t.request_id}
+        for t in allowed)
+
+
+def reserved_choice_evidence(terms: Terms, reservation_id: str) -> dict[str, Any]:
+    """`choice_evidence` of a Desktop test's choice, which also names the reservation it was made under."""
+    return {**choice_evidence(terms), "reservation_id": reservation_id}
 
 
 def terms_digest(fields: Mapping[str, Any]) -> str:

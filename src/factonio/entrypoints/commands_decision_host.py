@@ -49,6 +49,8 @@ def _print_probe(view: dict[str, Any], out: Optional[TextIO] = None) -> None:
     print(f"  Effect: {view['effect']}", file=out)
     print(f"  Terms: {view['terms_digest']}  expires {view['expires_at']}  continuation: {view['continuation']}",
           file=out)
+    if view.get("reserved") and not view["receipt"]:
+        print("  Attempt: reserved, no choice recorded. This test is read-only.", file=out)
     if view["receipt"]:
         print(f"  Receipt {view['receipt']['id']}: {view['receipt']['choice']} via {view['receipt']['surface']}",
               file=out)

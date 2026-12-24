@@ -766,10 +766,10 @@ def v2_insights_detail(request: Request):
     return _v2_public(model, payload)
 
 
-def _v2_openapi(model: Any) -> dict[int | str, dict[str, Any]]:
-    """OpenAPI ``responses`` of a `/v2` read: ``model`` on 200 and the `V2Error` envelope (documentation only: the
-    route still validates its own body through `_v2_public`)."""
-    return {200: {"model": model}, **{code: {"model": _schemas.V2Error} for code in (404, 422, 503)}}
+def _v2_openapi(model: Any, ok: int = 200, errors: tuple[int, ...] = (404, 422, 503)) -> dict[int | str, dict[str, Any]]:
+    """OpenAPI ``responses`` of a `/v2` read (or, ``ok`` 201, write): ``model`` and the `V2Error` envelope
+    (documentation only: the route still validates its own body through `_v2_public`)."""
+    return {ok: {"model": model}, **{code: {"model": _schemas.V2Error} for code in errors}}
 
 
 def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -923,9 +923,11 @@ def _refuse_rejection_caller(request: Request) -> None:
     _rejection_choice.refuse_caller(request, _v2_error)
 
 
-@router.post("/v2/inbox/{item_id}/rejection", status_code=201, responses={
-    201: {"model": _schemas.RejectionDecisionResponse}, **{code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}},
-    dependencies=[Depends(_refuse_rejection_caller)])  # 403 before the body or the item is read
+_DECISION_ERRORS = (403, 404, 409, 422, 503)
+
+
+@router.post("/v2/inbox/{item_id}/rejection", status_code=201, dependencies=[Depends(_refuse_rejection_caller)],  # 403 first
+             responses=_v2_openapi(_schemas.RejectionDecisionResponse, 201, _DECISION_ERRORS))
 def v2_inbox_rejection(item_id: str, request: Request, response: Response, payload: Any = Depends(_v2_json_body)):
     """The owner's Dashboard-only dismissal of one rejected round, or its undo (`rejection_choice`): ``201``, ``200`` replay."""
     _v2_query(request, ())
@@ -935,31 +937,30 @@ def v2_inbox_rejection(item_id: str, request: Request, response: Response, paylo
     return _v2_public(_schemas.RejectionDecisionResponse, body)
 
 
-@router.get("/v2/decision-host/probes/{probe_id}", responses={
-    200: {"model": _schemas.DecisionHostProbeResponse}, **{code: {"model": _schemas.V2Error} for code in (404, 503)}})
+@router.get("/v2/decision-host/probes/{probe_id}", responses=_v2_openapi(_schemas.DecisionHostProbeResponse))
 def v2_decision_host_probe(probe_id: str, request: Request):
-    """One disposable decision-host probe ``{request}`` for ``?surface=`` (default ``dashboard``): each open choice
-    carries its binding ``intent``. Read-only; ``404``, ``422``, ``503``."""
-    body = _decision_host.view(probe_id, request, _v2_query(request, ("surface",)), _v2_error)
-    return _v2_public(_schemas.DecisionHostProbeResponse, body, omit_unset=True)
+    """One disposable probe ``{request}`` for ``?surface=`` (default ``dashboard``), each open choice with its ``intent``."""
+    return _v2_public(_schemas.DecisionHostProbeResponse, _decision_host.view(
+        probe_id, request, _v2_query(request, ("surface",)), _v2_error), omit_unset=True)
 
 
-def _refuse_decision_caller(request: Request) -> None:
+def _refuse_decision_caller(request: Request) -> None:  # 403 before the body or the probe is read
     _decision_host.refuse_caller(request, _v2_query(request, ("surface",)), _v2_error)
 
 
-@router.post("/v2/decision-host/probes/{probe_id}/choices", status_code=201, responses={
-    201: {"model": _schemas.DecisionHostChoiceResponse},
-    **{code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}},
-    dependencies=[Depends(_refuse_decision_caller)])  # 403 before the body or the probe is read
-def v2_decision_host_choice(probe_id: str, request: Request, response: Response,
-                            payload: Any = Depends(_v2_json_body)):
-    """The owner's one choice on a probe: exactly ``{version, choice, inputs: {}, idempotency_key, intent}`` (the
-    served ``intent`` of that choice). ``201`` new, ``200`` replay of the same key (same receipt, no new effect);
-    ``403`` worker, agent or automation caller (before any read), ``404``, ``409`` ``stale_snapshot`` / ``conflict``,
-    ``422``, ``503``; refusals write nothing."""
-    status, body = _decision_host.choose(probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error)
-    response.status_code = status
+@router.post("/v2/decision-host/probes/{probe_id}/reservations", status_code=201, dependencies=[Depends(_refuse_decision_caller)],
+             responses=_v2_openapi(_schemas.DecisionHostReservationResponse, 201, _DECISION_ERRORS))
+def v2_decision_host_reservation(probe_id: str, request: Request, payload: Any = Depends(_v2_unique_json_body)):
+    """Reserve a Desktop test's one attempt, no choice: only its own commit is ``201``; refusals write nothing."""
+    return _v2_public(_schemas.DecisionHostReservationResponse, _decision_host.reserve(
+        probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error), omit_unset=True)
+
+
+@router.post("/v2/decision-host/probes/{probe_id}/choices", status_code=201, dependencies=[Depends(_refuse_decision_caller)],
+             responses=_v2_openapi(_schemas.DecisionHostChoiceResponse, 201, _DECISION_ERRORS))
+def v2_decision_host_choice(probe_id: str, request: Request, response: Response, payload: Any = Depends(_v2_json_body)):
+    """The owner's one choice (`_decision_host.choose`): ``201`` new, ``200`` same receipt; refusals write nothing."""
+    response.status_code, body = _decision_host.choose(probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error)
     return _v2_public(_schemas.DecisionHostChoiceResponse, body, omit_unset=True)
 
 

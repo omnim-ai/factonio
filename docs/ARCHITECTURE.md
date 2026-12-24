@@ -94,14 +94,18 @@ non-interactive caller before any target is read. It then requires an explicit c
 generation, terms digest, choice, inputs and surface. A self-declared actor, flag, prompt, link, typed value or agent
 approval mode grants nothing. [runtime/decision_host.py](../src/factonio/runtime/decision_host.py) gathers these facts
 and runs the disposable probe end to end. `hermes factonio decision-host` and `/v2/decision-host/probes/*` are thin
-adapters. The reserved `decision_host_probe`, `decision_host_choice` and `decision_host_continuation` rows
+adapters. The reserved `decision_host_probe`, `decision_host_reservation`, `decision_host_choice` and
+`decision_host_continuation` rows
 ([trail/decision_host.py](../src/factonio/trail/decision_host.py)) hold at most one choice per probe. A new choice
 makes one attempt to queue a fixed notice for the session key the owner named when opening the probe, through the
 host's keyed `inject_message`, never to another session. A classic CLI host routes to its own REPL, so it gets no
-attempt. A replay sends nothing. A Desktop test makes no notice attempt, and its
-opening is checked again inside the write transaction. Settings → Plugins → Factonio reviews it
-([desktopTest.ts](../src/desktop/api/desktopTest.ts)): one submission per test, sent only once its lock is
-saved on this Desktop, then readback only. HTTP owner input checks the process chain
+attempt. A replay sends nothing. A Desktop test makes no notice attempt.
+One click in Settings → Plugins → Factonio ([desktopTest.ts](../src/desktop/api/desktopTest.ts)) makes two writes.
+`POST …/reservations` commits the test's one choice-neutral reservation. The click may then send its choice once, but
+only if its own acknowledgement arrives while that view still waits. Each write checks the caller, the opening, the terms and
+the expiry again inside its transaction. A reservation is never released or acknowledged twice, so an interruption
+leaves the test read-only until it expires. The Trail holds that lock, not Desktop storage. An unreadable reservation is a
+`503`, never an unreserved test. HTTP owner input checks the process chain
 that started the server, not the gateway's own environment, which gains agent session keys as it runs turns. A
 committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).

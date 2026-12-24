@@ -21503,21 +21503,23 @@ function parseIntents(v) {
 var isDesktopTest = (v) => v["kind"] === "decision_host_probe" && v["desktop_test"] === true && v["driver"] === false && v["continuation"] === "not_requested";
 var isEmpty2 = (v) => Array.isArray(v) && v.length === 0;
 var isUndecided = (v) => v === "open" || v === "expired";
-function parseOpen(v) {
-  const intents = v["state"] === "open" && v["receipt"] === null ? parseIntents(v["choices"]) : null;
-  return intents && { state: "open", intents, receipt: null };
+function parseEligible(v) {
+  const intents = v["state"] === "open" && v["reserved"] === false && v["receipt"] === null ? parseIntents(v["choices"]) : null;
+  return intents && { state: "open", reserved: false, intents, receipt: null };
+}
+function parseReadOnly(v) {
+  const { state, reserved } = v;
+  if (typeof reserved !== "boolean" || !isEmpty2(v["choices"]))
+    return null;
+  if (isUndecided(state))
+    return v["receipt"] === null ? { state, reserved, intents: null, receipt: null } : null;
+  const receipt = state === "decided" && reserved ? parseReceipt(v["receipt"]) : null;
+  return receipt && { state: "decided", reserved, intents: null, receipt };
 }
 function parseState(v) {
-  const { state, can_submit, choices } = v;
-  if (can_submit === true)
-    return parseOpen(v);
-  if (can_submit !== false || !isEmpty2(choices))
+  if (v["can_submit"] !== false || typeof v["can_reserve"] !== "boolean")
     return null;
-  if (state === "decided") {
-    const receipt = parseReceipt(v["receipt"]);
-    return receipt && { state, intents: null, receipt };
-  }
-  return isUndecided(state) && v["receipt"] === null ? { state, intents: null, receipt: null } : null;
+  return v["can_reserve"] ? parseEligible(v) : parseReadOnly(v);
 }
 function parseReview(body) {
   const v = isRecord6(body) ? body["request"] : null;
@@ -21527,49 +21529,21 @@ function parseReview(body) {
   const state = parseState(v);
   return terms && state && { id: v["id"], ...terms, ...state };
 }
-var attemptKeys = (id) => [`desktop-test.attempt.${id}`, `desktop-test.attempt-copy.${id}`];
-var CHECK_KEY = "desktop-test.storage-check";
-var held = new WeakMap;
-function isAttempt(v) {
-  return isRecord6(v) && typeof v["scope"] === "string" && typeof v["id"] === "string" && isChoice(v["choice"]) && typeof v["refused"] === "boolean" && isRecord6(v["terms"]) && parseTerms(v["terms"]) !== null;
+var knownBy = new WeakMap;
+var knownOf = (ctx, id) => knownBy.get(ctx)?.get(id);
+function learn(ctx, scope, id, news) {
+  const tests = knownBy.get(ctx) ?? new Map;
+  knownBy.set(ctx, tests.set(id, { scope, attempt: null, pending: false, reserved: false, ...tests.get(id), ...news }));
 }
-function stored(ctx, key) {
-  try {
-    return ctx.storage.get(key, undefined);
-  } catch {
-    return null;
-  }
+function isHeld(ctx, id) {
+  const known = knownOf(ctx, id);
+  return known !== undefined && (known.pending || known.reserved);
 }
-function lockOf(ctx, id) {
-  const mine = held.get(ctx)?.get(id);
-  if (mine !== undefined)
-    return mine;
-  const copies = attemptKeys(id).map((key) => stored(ctx, key));
-  const intact = copies.find((v) => isAttempt(v) && v.id === id);
-  return intact ?? (copies.every((v) => v === undefined) ? null : "unreadable");
+function carried(ctx, scope, id) {
+  const known = knownOf(ctx, id);
+  return known?.scope === scope && isHeld(ctx, id) && known.attempt?.refused === false ? known.attempt : null;
 }
-function attemptOn(ctx, id) {
-  const lock = lockOf(ctx, id);
-  return lock === null || lock === "unreadable" ? undefined : lock;
-}
-function ownAttempt(ctx, scope, id) {
-  const attempt = attemptOn(ctx, id);
-  return attempt?.scope === scope ? attempt : undefined;
-}
-function saved(ctx, key, value) {
-  try {
-    ctx.storage.set(key, value);
-    return JSON.stringify(ctx.storage.get(key, null)) === JSON.stringify(value);
-  } catch {
-    return false;
-  }
-}
-var savedAttempt = (ctx, attempt) => attemptKeys(attempt.id).every((key) => saved(ctx, key, attempt));
-var isUnclaimed = (ctx, id) => saved(ctx, CHECK_KEY, newIdempotencyKey()) && lockOf(ctx, id) === null;
-function hold(ctx, attempt) {
-  held.set(ctx, new Map(held.get(ctx)).set(attempt.id, attempt));
-}
-var expectedOf = (id, shown, attempt) => ({ id, terms: shown ?? attempt?.terms ?? null, choice: attempt?.choice ?? null, receipt: shown?.receipt ?? null });
+var expectedOf = (id, shown, attempt) => ({ id, terms: shown, choice: attempt?.choice ?? null, receipt: shown?.receipt ?? null });
 var RECEIPT = [["id", "receipt ID"], ["choice", "choice"], ["surface", "audience"], ["recorded_at", "recorded time"]];
 function receiptDifference(expected, got) {
   const known = expected.receipt;
@@ -21587,33 +21561,30 @@ function termDifference({ id, terms }, got) {
   return terms === null ? null : TERMS.find(([key]) => terms[key] !== got[key])?.[1] ?? null;
 }
 var expiresInMs = (review) => Date.parse(review.expires_at) - Date.now();
-var UNRESOLVED = "A previous attempt is unresolved.";
-var ELSEWHERE = "A previous attempt on this test, from another profile or connection, is unresolved.";
-function openPhase(ctx, review) {
-  if (review.state === "expired" || expiresInMs(review) <= 0)
+var HELD = "This test's only attempt is already reserved, with no choice recorded. This view cannot tell which choice was selected or whether it was sent.";
+var heldReason2 = (ctx, id) => knownOf(ctx, id)?.reserved ? HELD : "An earlier attempt on this test, from another profile or connection, is unresolved.";
+var unresolved = (attempt, review, reason) => ({ phase: attempt.refused ? "refused" : "uncertain", review, attempt, reason: `${reason} ${attempt.sent ? "Your choice may still be recorded." : "No choice was sent from this view."}` });
+function openPhase(got) {
+  if (got.state === "expired" || expiresInMs(got) <= 0)
     return "expired";
-  if (review.intents === null)
-    return "closed";
-  return isUnclaimed(ctx, review.id) ? "ready" : "unlockable";
+  return got.intents === null ? "closed" : "ready";
 }
-function settled(ctx, scope, got) {
-  const attempt = attemptOn(ctx, got.id);
+function settled(ctx, got, attempt) {
   if (got.receipt !== null)
-    return { phase: "recorded", review: got, choice: null, reason: "" };
-  if (attempt === undefined)
-    return { phase: openPhase(ctx, got), review: got, choice: null, reason: "" };
-  if (attempt.scope !== scope)
-    return { phase: "uncertain", review: got, choice: null, reason: ELSEWHERE };
-  return unresolved(attempt, got, `The test still reads ${got.state}. Your choice may still be recorded.`);
+    return { phase: "recorded", review: got, attempt: null, reason: "" };
+  if (attempt !== null)
+    return unresolved(attempt, got, `The test reads ${got.state} and ${got.reserved ? "reserved" : "not reserved as of this check"}.`);
+  if (isHeld(ctx, got.id) && got.state === "open")
+    return { phase: "uncertain", review: got, attempt, reason: heldReason2(ctx, got.id) };
+  return { phase: openPhase(got), review: got, attempt, reason: got.reserved ? "Its only attempt was reserved, but no choice was recorded." : "" };
 }
-var unresolved = (attempt, review, reason) => ({ phase: attempt.refused ? "refused" : "uncertain", review, choice: attempt.choice, reason });
-function judge(ctx, scope, shown, expected, got) {
+function judge(ctx, shown, attempt, expected, got) {
   const term = termDifference(expected, got);
   const field = term ?? receiptDifference(expected, got.receipt);
   if (field === null)
-    return settled(ctx, scope, got);
+    return settled(ctx, got, attempt);
   const reason = field === "choice" && expected.choice !== null ? `The returned choice differs from ${expected.choice}.` : `The returned ${field} differs.`;
-  return { phase: term === null ? "mismatch" : "changed", review: shown, choice: expected.choice, reason };
+  return { phase: term === null ? "mismatch" : "changed", review: shown, attempt, reason };
 }
 async function fetchReview(ctx, id) {
   try {
@@ -21622,51 +21593,72 @@ async function fetchReview(ctx, id) {
     return null;
   }
 }
-async function readTest(ctx, scope, id, shown) {
-  const attempt = ownAttempt(ctx, scope, id);
+async function readTest(ctx, scope, id, shown, own) {
   const got = await fetchReview(ctx, id);
+  if (got?.reserved)
+    learn(ctx, scope, got.id, { reserved: true });
+  const attempt = own ?? carried(ctx, scope, id);
   if (got !== null)
-    return judge(ctx, scope, shown, expectedOf(id, shown, attempt), got);
-  if (attempt !== undefined && !shown?.receipt)
+    return judge(ctx, shown, attempt, expectedOf(id, shown, attempt), got);
+  if (attempt !== null && !shown?.receipt)
     return unresolved(attempt, shown, "The test could not be read.");
-  return { phase: shown === null ? "unavailable" : "stale", review: shown, choice: null, reason: "" };
+  return { phase: shown === null ? "unavailable" : "stale", review: shown, attempt, reason: "" };
+}
+function heldOutcome(ctx, scope, review) {
+  if (!isHeld(ctx, review.id))
+    return null;
+  const attempt = carried(ctx, scope, review.id);
+  return attempt === null ? { phase: "uncertain", review, attempt, reason: heldReason2(ctx, review.id) } : unresolved(attempt, review, "An earlier attempt is unresolved.");
 }
 var REFUSALS = new Set([401, 403, 404, 409, 422]);
-function claimChoice(ctx, scope, review, choice) {
-  if (!isUnclaimed(ctx, review.id))
-    return false;
-  const { version, question, effect, expires_at, terms_digest } = review;
-  const attempt = { scope, id: review.id, choice, terms: { version, question, effect, expires_at, terms_digest }, refused: false };
-  if (!savedAttempt(ctx, attempt))
-    return false;
-  hold(ctx, attempt);
-  return true;
-}
-var unclaimable = (ctx, review) => ({ phase: attemptOn(ctx, review.id) === undefined ? "unlockable" : "uncertain", review, choice: null, reason: UNRESOLVED });
-async function submitChoice(ctx, scope, review, choice) {
-  const lost = { phase: "uncertain", review, choice, reason: "No usable response received." };
-  let body;
+async function post(ctx, id, step, body) {
   try {
-    body = await ctx.rest(`/v2/decision-host/probes/${review.id}/choices?surface=desktop`, {
-      method: "POST",
-      body: { version: review.version, choice, inputs: {}, idempotency_key: newIdempotencyKey(), intent: review.intents?.[choice] }
-    });
+    return { body: await ctx.rest(`/v2/decision-host/probes/${id}/${step}?surface=desktop`, { method: "POST", body }) };
   } catch (err) {
-    if (!REFUSALS.has(parseV2Error(err).status))
-      return lost;
-    const attempt = ownAttempt(ctx, scope, review.id);
-    if (attempt !== undefined) {
-      const refused = { ...attempt, refused: true };
-      hold(ctx, refused);
-      savedAttempt(ctx, refused);
-    }
-    return { ...lost, phase: "refused", reason: "" };
+    return REFUSALS.has(parseV2Error(err).status) ? "refused" : "lost";
   }
+}
+function acknowledged(body, review, attemptId) {
+  const got = parseReview(body);
+  if (!isRecord6(body) || got === null || termDifference({ id: review.id, terms: review }, got) !== null)
+    return null;
+  const reference = body["reservation_id"];
+  const own = body["attempt_id"] === attemptId && got.state === "open" && got.reserved;
+  return own && typeof reference === "string" && isTestId(reference) ? reference : null;
+}
+function judgeReply(ctx, review, attempt, body) {
   const got = parseReview(body);
   const receipt = isRecord6(body) && typeof body["replayed"] === "boolean" ? parseReceipt(body["receipt"]) : null;
   if (got === null || got.receipt === null || receipt === null)
-    return lost;
-  return judge(ctx, scope, review, { id: review.id, terms: review, choice, receipt }, got);
+    return unresolved(attempt, review, "No usable response was received.");
+  return judge(ctx, review, attempt, { id: review.id, terms: review, choice: attempt.choice, receipt }, got);
+}
+async function submitChoice(ctx, scope, review, choice, live) {
+  let attempt = { choice, sent: false, refused: false };
+  const { id, version, terms_digest } = review;
+  const stop = (why, reason) => {
+    attempt = { ...attempt, refused: why === "refused" };
+    return unresolved(attempt, review, reason);
+  };
+  learn(ctx, scope, id, { scope, attempt, pending: true });
+  try {
+    const attemptId = newIdempotencyKey();
+    const reserved = await post(ctx, id, "reservations", { version, terms_digest, attempt_id: attemptId });
+    if (typeof reserved === "string")
+      return stop(reserved, "No usable reservation reply was received.");
+    const reservationId = acknowledged(reserved.body, review, attemptId);
+    if (reservationId === null)
+      return stop("lost", "No usable reservation reply was received.");
+    learn(ctx, scope, id, { reserved: true });
+    if (!live() || expiresInMs(review) <= 0)
+      return stop("lost", "The test was reserved, but this review ended first.");
+    attempt = { ...attempt, sent: true };
+    learn(ctx, scope, id, { attempt });
+    const sent = await post(ctx, id, "choices", { version, choice, inputs: {}, idempotency_key: attemptId, intent: review.intents?.[choice], reservation_id: reservationId });
+    return typeof sent === "string" ? stop(sent, "No usable response was received.") : judgeReply(ctx, review, attempt, sent.body);
+  } finally {
+    learn(ctx, scope, id, { attempt, pending: false });
+  }
 }
 
 // src/desktop/api/desktopTestSession.ts
@@ -21714,38 +21706,42 @@ class DesktopTestSession {
     this.show({ phase: "entry", notice: "Profile changed. Review a test in this profile." });
     return false;
   }
-  async follow(pending, request) {
+  async follow(pending, ask) {
     this.show(pending);
     const asked = this.turn;
-    const outcome = await request;
-    if (asked === this.turn && this.inScope())
+    const live = () => asked === this.turn && this.inScope();
+    const outcome = await ask(live);
+    if (live())
       this.show({ ...pending, ...outcome });
   }
   review(raw) {
     const id = raw.trim();
     const scope = requestScope();
-    const base = { id, scope, review: null, choice: null, reason: "" };
+    const base = { id, scope, review: null, attempt: null, reason: "" };
     if (scope === null || !isTestId(id))
       this.show({ ...base, phase: "unavailable" });
     else
-      this.follow({ ...base, phase: "loading" }, readTest(this.ctx, scope, id, null));
+      this.follow({ ...base, phase: "loading" }, () => readTest(this.ctx, scope, id, null, null));
   }
   check() {
     const at = this.view;
     if (!this.inScope() || at.phase === "entry" || at.scope === null)
       return;
-    this.follow({ ...at, phase: "checking" }, readTest(this.ctx, at.scope, at.id, at.review));
+    const { scope, id, review, attempt } = at;
+    this.follow({ ...at, phase: "checking" }, () => readTest(this.ctx, scope, id, review, attempt));
   }
   choose(choice) {
     const at = this.view;
     if (!this.inScope() || at.phase !== "ready" || at.review === null || at.scope === null)
       return;
-    if (expiresInMs(at.review) <= 0)
+    const { scope, review } = at;
+    const held = heldOutcome(this.ctx, scope, review);
+    if (expiresInMs(review) <= 0)
       this.show({ ...at, phase: "expired" });
-    else if (!claimChoice(this.ctx, at.scope, at.review, choice))
-      this.show({ ...at, ...unclaimable(this.ctx, at.review) });
+    else if (held !== null)
+      this.show({ ...at, ...held });
     else
-      this.follow({ ...at, phase: "sending", choice }, submitChoice(this.ctx, at.scope, at.review, choice));
+      this.follow({ ...at, phase: "sending", attempt: { choice, sent: false, refused: false } }, (live) => submitChoice(this.ctx, scope, review, choice, live));
   }
   changeId() {
     this.show(ENTRY);
@@ -21762,24 +21758,24 @@ var COPY2 = {
   checking: ["Checking this test…", ""],
   sending: ["Recording {choice}…", "Do not submit again."],
   ready: ["Ready to choose", "Compare these terms with your terminal. If anything differs, stop. Either choice records only this test."],
-  closed: ["Test unavailable", "This request cannot record a choice. Stop if access was refused."],
-  expired: ["Test expired", "This test is closed. No choice is available."],
+  closed: ["Test unavailable", "This request cannot reserve this test. Stop if access was refused."],
+  expired: ["Test expired", "This test is closed. No choice is available. {reason}"],
   recorded: ["Test choice recorded", "Compare the original terms and receipt in your terminal. Stop if anything differs. This receipt does not prove who sent the choice or which app they used."],
   uncertain: ["Outcome uncertain{choice}", `{reason} ${READ_ONLY2}`],
   refused: ["Submission refused", "Stop the trial. No further choice is available. Check again only reads this test."],
   changed: ["Test does not match", `{reason} Stop the trial. ${READ_ONLY2}`],
   mismatch: ["Receipt does not match", `{reason} Stop the trial. ${READ_ONLY2}`],
   stale: ["Cannot refresh", "These are the last terms shown. Do not choose from this copy."],
-  unavailable: ["Test unavailable", "Cannot read an eligible Desktop test. Check the ID, host and profile. Stop if access was refused."],
-  unlockable: ["Test unavailable", "This Desktop cannot save a submission lock, so no choice is offered. Nothing was sent from this review. An earlier attempt may still be recorded. Check again only reads this test."]
+  unavailable: ["Test unavailable", "Cannot read an eligible Desktop test. Check the ID, host and profile. Stop if access was refused."]
 };
-var WARN = new Set(["closed", "expired", "uncertain", "refused", "changed", "mismatch", "stale", "unavailable", "unlockable"]);
+var WARN = new Set(["closed", "expired", "uncertain", "refused", "changed", "mismatch", "stale", "unavailable"]);
 var NO_CHECK = new Set(["loading", "checking", "sending", "closed", "expired", "unavailable"]);
-var CHANGE_ID = new Set(["ready", "closed", "expired", "recorded", "stale", "unavailable", "unlockable"]);
+var CHANGE_ID = new Set(["ready", "closed", "expired", "recorded", "stale", "unavailable"]);
 function textOf(view) {
   const [title, copy] = COPY2[view.phase];
-  const choice = view.phase === "uncertain" && view.choice !== null ? ` · ${view.choice}` : view.choice ?? "";
-  return { title: title.replace("{choice}", choice), copy: copy.replace("{reason}", view.reason) };
+  const attempted = view.attempt?.choice ?? "";
+  const choice = view.phase === "uncertain" && attempted !== "" ? ` · ${attempted}` : attempted;
+  return { title: title.replace("{choice}", choice), copy: copy.replace("{reason}", view.reason).trim() };
 }
 function moveFocus(target) {
   const active = globalThis.document?.activeElement;

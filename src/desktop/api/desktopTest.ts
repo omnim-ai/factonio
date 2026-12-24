@@ -1,11 +1,11 @@
-// The harmless Desktop test (Settings, `hermes factonio decision-host open --desktop`): one read by exact ID, one
-// submission per test, then readback only. The server decides eligibility; this module checks that each answer is about
-// the reviewed test and keeps an unresolved submission locked across refreshes, remounts, restarts and profiles.
+// The harmless Desktop test (Settings, `hermes factonio decision-host open --desktop`): one read by exact ID, then one
+// click that reserves the test's only attempt and, on its own acknowledgement, sends the choice once. The server holds
+// the reservation; nothing saved here, no read and no repeated reply ever gives permission to send.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { newIdempotencyKey } from './actions'
 import { parseV2Error } from './v2'
 
-type Ctx = Pick<PluginContext, 'rest' | 'storage'>
+type Ctx = Pick<PluginContext, 'rest'>
 type Rec = Record<string, unknown>
 
 export const CHOICES = ['confirm', 'decline'] as const
@@ -17,19 +17,20 @@ interface Receipt { readonly id: string; readonly choice: Choice; readonly surfa
 const TERMS = [['version', 'version'], ['question', 'question'], ['effect', 'effect'], ['expires_at', 'expiry'], ['terms_digest', 'terms digest']] as const
 type Terms = { readonly [K in (typeof TERMS)[number][0]]: string }
 
-/** One served Desktop test. `intents` is null unless the server offers both choices to this request. */
+/** One served Desktop test. `intents` is null unless the server lets this request reserve it. */
 export interface Review extends Terms {
   readonly id: string
   readonly state: 'open' | 'decided' | 'expired'
+  readonly reserved: boolean
   readonly intents: Readonly<Record<Choice, string>> | null
   readonly receipt: Receipt | null
 }
 
-/** The one submission this Desktop made of a test, kept even once its receipt is seen: an open read may be older. */
-interface Attempt { readonly scope: string; readonly id: string; readonly choice: Choice; readonly terms: Terms; readonly refused: boolean }
+/** One click on a test. `sent` only once its choice was: a reservation request alone sends no choice. */
+export interface Attempt { readonly choice: Choice; readonly sent: boolean; readonly refused: boolean }
 
-export type Phase = 'ready' | 'closed' | 'expired' | 'recorded' | 'uncertain' | 'refused' | 'changed' | 'mismatch' | 'stale' | 'unavailable' | 'unlockable'
-export interface Outcome { readonly phase: Phase; readonly review: Review | null; readonly choice: Choice | null; readonly reason: string }
+export type Phase = 'ready' | 'closed' | 'expired' | 'recorded' | 'uncertain' | 'refused' | 'changed' | 'mismatch' | 'stale' | 'unavailable'
+export interface Outcome { readonly phase: Phase; readonly review: Review | null; readonly attempt: Attempt | null; readonly reason: string }
 
 // --- served shapes -------------------------------------------------------------------------------
 
@@ -73,23 +74,28 @@ const isDesktopTest = (v: Rec): boolean =>
 
 const isEmpty = (v: unknown): boolean => Array.isArray(v) && v.length === 0
 
+type Standing = Pick<Review, 'state' | 'reserved' | 'intents' | 'receipt'>
+
 const isUndecided = (v: unknown): v is 'open' | 'expired' => v === 'open' || v === 'expired'
 
-function parseOpen(v: Rec): Pick<Review, 'state' | 'intents' | 'receipt'> | null {
-  const intents = v['state'] === 'open' && v['receipt'] === null ? parseIntents(v['choices']) : null
-  return intents && { state: 'open', intents, receipt: null }
+function parseEligible(v: Rec): Standing | null {
+  const intents = v['state'] === 'open' && v['reserved'] === false && v['receipt'] === null ? parseIntents(v['choices']) : null
+  return intents && { state: 'open', reserved: false, intents, receipt: null }
 }
 
-/** The state with the receipt and choices it must carry; null when they disagree. */
-function parseState(v: Rec): Pick<Review, 'state' | 'intents' | 'receipt'> | null {
-  const { state, can_submit, choices } = v
-  if (can_submit === true) return parseOpen(v)
-  if (can_submit !== false || !isEmpty(choices)) return null
-  if (state === 'decided') {
-    const receipt = parseReceipt(v['receipt'])
-    return receipt && { state, intents: null, receipt }
-  }
-  return isUndecided(state) && v['receipt'] === null ? { state, intents: null, receipt: null } : null
+function parseReadOnly(v: Rec): Standing | null {
+  const { state, reserved } = v
+  if (typeof reserved !== 'boolean' || !isEmpty(v['choices'])) return null
+  if (isUndecided(state)) return v['receipt'] === null ? { state, reserved, intents: null, receipt: null } : null
+  const receipt = state === 'decided' && reserved ? parseReceipt(v['receipt']) : null
+  return receipt && { state: 'decided', reserved, intents: null, receipt }
+}
+
+/** The state with the reservation, receipt and choices it must carry; null when they disagree or when the backend has
+ * no reservations (it would take a choice directly). */
+function parseState(v: Rec): Standing | null {
+  if (v['can_submit'] !== false || typeof v['can_reserve'] !== 'boolean') return null
+  return v['can_reserve'] ? parseEligible(v) : parseReadOnly(v)
 }
 
 /** The served Desktop test; null for an ordinary probe, an older backend or a malformed answer. */
@@ -101,73 +107,38 @@ function parseReview(body: unknown): Review | null {
   return terms && state && { id: v['id'], ...terms, ...state }
 }
 
-// --- submissions ----------------------------------------------------------------------
+// --- what this window knows ----------------------------------------------------------------------
 
-/** Two copies per test under its own keys: the host reads a damaged value as an absent one, so a single copy could vanish
- * unnoticed, and saving one test never rewrites another's.
- * shortcut: losing both copies of one test looks like a fresh test; detecting that needs a host read that reports damage.
- * shortcut: attempts are never pruned (about 1 KB each); prune by age if owners ever run thousands of tests. */
-const attemptKeys = (id: string): readonly string[] => [`desktop-test.attempt.${id}`, `desktop-test.attempt-copy.${id}`]
-const CHECK_KEY = 'desktop-test.storage-check'
-/** This window's own attempts by test ID, which outlive a storage failure after they were saved. */
-const held = new WeakMap<object, Map<string, Attempt>>()
+/** This window's last click on a test, whether a request of it is unanswered, and whether the test was ever seen reserved.
+ * It only ever withholds a choice (an older read may still say open). Losing it is safe: the server holds the reservation. */
+interface Known { readonly scope: string; readonly attempt: Attempt | null; readonly pending: boolean; readonly reserved: boolean }
+const knownBy = new WeakMap<object, Map<string, Known>>()
 
-function isAttempt(v: unknown): v is Attempt {
-  return isRecord(v) && typeof v['scope'] === 'string' && typeof v['id'] === 'string' && isChoice(v['choice'])
-    && typeof v['refused'] === 'boolean' && isRecord(v['terms']) && parseTerms(v['terms']) !== null
+const knownOf = (ctx: Ctx, id: string): Known | undefined => knownBy.get(ctx)?.get(id)
+
+function learn(ctx: Ctx, scope: string, id: string, news: Partial<Known>): void {
+  const tests = knownBy.get(ctx) ?? new Map<string, Known>()
+  knownBy.set(ctx, tests.set(id, { scope, attempt: null, pending: false, reserved: false, ...tests.get(id), ...news }))
 }
 
-/** The value under `key`: undefined when the host reports none, null (never a stored attempt) when the read fails. */
-function stored(ctx: Ctx, key: string): unknown {
-  try { return ctx.storage.get<unknown>(key, undefined) } catch { return null }
+/** Whether test `id` may offer no choice in this window, whatever a read says. */
+function isHeld(ctx: Ctx, id: string): boolean {
+  const known = knownOf(ctx, id)
+  return known !== undefined && (known.pending || known.reserved)
 }
 
-/** The attempt on test `id` by any window, run or profile, from either copy; null when neither copy is stored,
- * 'unreadable' when that is unknown. */
-function lockOf(ctx: Ctx, id: string): Attempt | 'unreadable' | null {
-  const mine = held.get(ctx)?.get(id)
-  if (mine !== undefined) return mine
-  const copies = attemptKeys(id).map(key => stored(ctx, key))
-  const intact = copies.find((v): v is Attempt => isAttempt(v) && v.id === id)
-  return intact ?? (copies.every(v => v === undefined) ? null : 'unreadable')
-}
-
-function attemptOn(ctx: Ctx, id: string): Attempt | undefined {
-  const lock = lockOf(ctx, id)
-  return lock === null || lock === 'unreadable' ? undefined : lock
-}
-
-/** The attempt on test `id` made in `scope`; one made elsewhere stays locked but says nothing about these terms. */
-function ownAttempt(ctx: Ctx, scope: string, id: string): Attempt | undefined {
-  const attempt = attemptOn(ctx, id)
-  return attempt?.scope === scope ? attempt : undefined
-}
-
-/** Write `value` and read it back: the host reports neither a failed write nor a failed read. */
-function saved(ctx: Ctx, key: string, value: unknown): boolean {
-  try {
-    ctx.storage.set(key, value)
-    return JSON.stringify(ctx.storage.get<unknown>(key, null)) === JSON.stringify(value)
-  } catch { return false }
-}
-
-/** Save both copies of `attempt`; false as soon as one is not kept. */
-const savedAttempt = (ctx: Ctx, attempt: Attempt): boolean => attemptKeys(attempt.id).every(key => saved(ctx, key, attempt))
-
-/** Whether test `id` is known to have no attempt. A failed read looks like an absent key, so storage first has to return
- * a value it was just given. */
-const isUnclaimed = (ctx: Ctx, id: string): boolean => saved(ctx, CHECK_KEY, newIdempotencyKey()) && lockOf(ctx, id) === null
-
-function hold(ctx: Ctx, attempt: Attempt): void {
-  held.set(ctx, new Map(held.get(ctx)).set(attempt.id, attempt))
+/** The attempt a new review of test `id` still answers for: this window's own, from the same profile and not refused. */
+function carried(ctx: Ctx, scope: string, id: string): Attempt | null {
+  const known = knownOf(ctx, id)
+  return known?.scope === scope && isHeld(ctx, id) && known.attempt?.refused === false ? known.attempt : null
 }
 
 // --- judging one answer --------------------------------------------------------------------------
 
 interface Expected { readonly id: string; readonly terms: Terms | null; readonly choice: Choice | null; readonly receipt: Receipt | null }
 
-const expectedOf = (id: string, shown: Review | null, attempt: Attempt | undefined): Expected =>
-  ({ id, terms: shown ?? attempt?.terms ?? null, choice: attempt?.choice ?? null, receipt: shown?.receipt ?? null })
+const expectedOf = (id: string, shown: Review | null, attempt: Attempt | null): Expected =>
+  ({ id, terms: shown, choice: attempt?.choice ?? null, receipt: shown?.receipt ?? null })
 
 const RECEIPT = [['id', 'receipt ID'], ['choice', 'choice'], ['surface', 'audience'], ['recorded_at', 'recorded time']] as const
 
@@ -180,40 +151,38 @@ function receiptDifference(expected: Expected, got: Receipt | null): string | nu
 }
 
 /** The first term in which `got` is not the expected test, or null. */
-function termDifference({ id, terms }: Expected, got: Review): string | null {
+function termDifference({ id, terms }: Pick<Expected, 'id' | 'terms'>, got: Review): string | null {
   if (got.id !== id) return 'test ID'
   return terms === null ? null : TERMS.find(([key]) => terms[key] !== got[key])?.[1] ?? null
 }
 
 export const expiresInMs = (review: Terms): number => Date.parse(review.expires_at) - Date.now()
 
-const UNRESOLVED = 'A previous attempt is unresolved.'
-const ELSEWHERE = 'A previous attempt on this test, from another profile or connection, is unresolved.'
-
-function openPhase(ctx: Ctx, review: Review): Phase {
-  if (review.state === 'expired' || expiresInMs(review) <= 0) return 'expired'
-  if (review.intents === null) return 'closed'
-  return isUnclaimed(ctx, review.id) ? 'ready' : 'unlockable'
-}
-
-/** What an answer that matches the expected test means, given any submission of it. */
-function settled(ctx: Ctx, scope: string, got: Review): Outcome {
-  const attempt = attemptOn(ctx, got.id)
-  if (got.receipt !== null) return { phase: 'recorded', review: got, choice: null, reason: '' }
-  if (attempt === undefined) return { phase: openPhase(ctx, got), review: got, choice: null, reason: '' }
-  if (attempt.scope !== scope) return { phase: 'uncertain', review: got, choice: null, reason: ELSEWHERE }
-  return unresolved(attempt, got, `The test still reads ${got.state}. Your choice may still be recorded.`)
-}
+const HELD = "This test's only attempt is already reserved, with no choice recorded. This view cannot tell which choice was selected or whether it was sent."
+const heldReason = (ctx: Ctx, id: string): string => (knownOf(ctx, id)?.reserved ? HELD : 'An earlier attempt on this test, from another profile or connection, is unresolved.')
 
 const unresolved = (attempt: Attempt, review: Review | null, reason: string): Outcome =>
-  ({ phase: attempt.refused ? 'refused' : 'uncertain', review, choice: attempt.choice, reason })
+  ({ phase: attempt.refused ? 'refused' : 'uncertain', review, attempt, reason: `${reason} ${attempt.sent ? 'Your choice may still be recorded.' : 'No choice was sent from this view.'}` })
 
-function judge(ctx: Ctx, scope: string, shown: Review | null, expected: Expected, got: Review): Outcome {
+function openPhase(got: Review): Phase {
+  if (got.state === 'expired' || expiresInMs(got) <= 0) return 'expired'
+  return got.intents === null ? 'closed' : 'ready'
+}
+
+/** What an answer that matches the expected test means, given this view's `attempt` on it. */
+function settled(ctx: Ctx, got: Review, attempt: Attempt | null): Outcome {
+  if (got.receipt !== null) return { phase: 'recorded', review: got, attempt: null, reason: '' }
+  if (attempt !== null) return unresolved(attempt, got, `The test reads ${got.state} and ${got.reserved ? 'reserved' : 'not reserved as of this check'}.`)
+  if (isHeld(ctx, got.id) && got.state === 'open') return { phase: 'uncertain', review: got, attempt, reason: heldReason(ctx, got.id) }
+  return { phase: openPhase(got), review: got, attempt, reason: got.reserved ? 'Its only attempt was reserved, but no choice was recorded.' : '' }
+}
+
+function judge(ctx: Ctx, shown: Review | null, attempt: Attempt | null, expected: Expected, got: Review): Outcome {
   const term = termDifference(expected, got)
   const field = term ?? receiptDifference(expected, got.receipt)
-  if (field === null) return settled(ctx, scope, got)
+  if (field === null) return settled(ctx, got, attempt)
   const reason = field === 'choice' && expected.choice !== null ? `The returned choice differs from ${expected.choice}.` : `The returned ${field} differs.`
-  return { phase: term === null ? 'mismatch' : 'changed', review: shown, choice: expected.choice, reason }
+  return { phase: term === null ? 'mismatch' : 'changed', review: shown, attempt, reason }
 }
 
 // --- requests ------------------------------------------------------------------------------------
@@ -223,52 +192,76 @@ async function fetchReview(ctx: Ctx, id: string): Promise<Review | null> {
   try { return parseReview(await ctx.rest<unknown>(`/v2/decision-host/probes/${id}?surface=desktop`)) } catch { return null }
 }
 
-/** Read test `id` once and judge it against the terms (and any receipt) already `shown`. Never submits. */
-export async function readTest(ctx: Ctx, scope: string, id: string, shown: Review | null): Promise<Outcome> {
-  const attempt = ownAttempt(ctx, scope, id)
+/** Read test `id` once and judge it against the terms (and any receipt) already `shown` and this view's `attempt`. Never
+ * reserves or submits. */
+export async function readTest(ctx: Ctx, scope: string, id: string, shown: Review | null, own: Attempt | null): Promise<Outcome> {
   const got = await fetchReview(ctx, id)
-  if (got !== null) return judge(ctx, scope, shown, expectedOf(id, shown, attempt), got)
-  if (attempt !== undefined && !shown?.receipt) return unresolved(attempt, shown, 'The test could not be read.')
-  return { phase: shown === null ? 'unavailable' : 'stale', review: shown, choice: null, reason: '' }
+  if (got?.reserved) learn(ctx, scope, got.id, { reserved: true })
+  const attempt = own ?? carried(ctx, scope, id)
+  if (got !== null) return judge(ctx, shown, attempt, expectedOf(id, shown, attempt), got)
+  if (attempt !== null && !shown?.receipt) return unresolved(attempt, shown, 'The test could not be read.')
+  return { phase: shown === null ? 'unavailable' : 'stale', review: shown, attempt, reason: '' }
 }
 
-/** Statuses with which the host or Factonio explicitly turned a submission away. */
+/** The outcome of a click this window already has to refuse without a request, or null when it may reserve `review`. */
+export function heldOutcome(ctx: Ctx, scope: string, review: Review): Outcome | null {
+  if (!isHeld(ctx, review.id)) return null
+  const attempt = carried(ctx, scope, review.id)
+  return attempt === null ? { phase: 'uncertain', review, attempt, reason: heldReason(ctx, review.id) } : unresolved(attempt, review, 'An earlier attempt is unresolved.')
+}
+
+/** Statuses with which the host or Factonio explicitly turned a request away. */
 const REFUSALS: ReadonlySet<number | null> = new Set([401, 403, 404, 409, 422])
 
-/** Lock `review` for `choice`; false, and nothing may be sent, when this Desktop already submitted a choice of this test
- * or the lock could not be saved where a restart finds it. */
-export function claimChoice(ctx: Ctx, scope: string, review: Review, choice: Choice): boolean {
-  if (!isUnclaimed(ctx, review.id)) return false
-  const { version, question, effect, expires_at, terms_digest } = review
-  const attempt: Attempt = { scope, id: review.id, choice, terms: { version, question, effect, expires_at, terms_digest }, refused: false }
-  if (!savedAttempt(ctx, attempt)) return false
-  hold(ctx, attempt)
-  return true
+/** POST one step of a click, never retried: its body, or why there is none. */
+async function post(ctx: Ctx, id: string, step: 'reservations' | 'choices', body: Rec): Promise<{ readonly body: unknown } | 'refused' | 'lost'> {
+  try {
+    return { body: await ctx.rest<unknown>(`/v2/decision-host/probes/${id}/${step}?surface=desktop`, { method: 'POST', body }) }
+  } catch (err) {
+    return REFUSALS.has(parseV2Error(err).status) ? 'refused' : 'lost'
+  }
 }
 
-/** Why `claimChoice` refused `review`, without a request: another view's attempt, or no lock to rely on. */
-export const unclaimable = (ctx: Ctx, review: Review): Outcome =>
-  ({ phase: attemptOn(ctx, review.id) === undefined ? 'unlockable' : 'uncertain', review, choice: null, reason: UNRESOLVED })
+/** The reservation ID when `body` acknowledges exactly this click's reservation of exactly the reviewed test, else null. */
+function acknowledged(body: unknown, review: Review, attemptId: string): string | null {
+  const got = parseReview(body)
+  if (!isRecord(body) || got === null || termDifference({ id: review.id, terms: review }, got) !== null) return null
+  const reference = body['reservation_id']
+  const own = body['attempt_id'] === attemptId && got.state === 'open' && got.reserved
+  return own && typeof reference === 'string' && isTestId(reference) ? reference : null
+}
 
-/** Submit the claimed `choice` exactly once. No answer releases the lock. */
-export async function submitChoice(ctx: Ctx, scope: string, review: Review, choice: Choice): Promise<Outcome> {
-  const lost: Outcome = { phase: 'uncertain', review, choice, reason: 'No usable response received.' }
-  let body: unknown
-  try {
-    body = await ctx.rest<unknown>(`/v2/decision-host/probes/${review.id}/choices?surface=desktop`, { method: 'POST',
-      body: { version: review.version, choice, inputs: {}, idempotency_key: newIdempotencyKey(), intent: review.intents?.[choice] } })
-  } catch (err) {
-    if (!REFUSALS.has(parseV2Error(err).status)) return lost
-    const attempt = ownAttempt(ctx, scope, review.id)
-    if (attempt !== undefined) {
-      const refused = { ...attempt, refused: true }
-      hold(ctx, refused)
-      savedAttempt(ctx, refused) // when it is not, the attempt stays locked as uncertain
-    }
-    return { ...lost, phase: 'refused', reason: '' }
-  }
+/** What the reply to a sent choice shows: the matching receipt, a named difference, or nothing usable. */
+function judgeReply(ctx: Ctx, review: Review, attempt: Attempt, body: unknown): Outcome {
   const got = parseReview(body)
   const receipt = isRecord(body) && typeof body['replayed'] === 'boolean' ? parseReceipt(body['receipt']) : null
-  if (got === null || got.receipt === null || receipt === null) return lost
-  return judge(ctx, scope, review, { id: review.id, terms: review, choice, receipt }, got)
+  if (got === null || got.receipt === null || receipt === null) return unresolved(attempt, review, 'No usable response was received.')
+  return judge(ctx, review, attempt, { id: review.id, terms: review, choice: attempt.choice, receipt }, got)
+}
+
+/** One click: reserve the test's only attempt and, when its own acknowledgement arrives while `live()` still holds, send
+ * `choice` once. Every other answer leaves the test read-only. */
+export async function submitChoice(ctx: Ctx, scope: string, review: Review, choice: Choice, live: () => boolean): Promise<Outcome> {
+  let attempt: Attempt = { choice, sent: false, refused: false }
+  const { id, version, terms_digest } = review
+  const stop = (why: 'refused' | 'lost', reason: string): Outcome => {
+    attempt = { ...attempt, refused: why === 'refused' }
+    return unresolved(attempt, review, reason)
+  }
+  learn(ctx, scope, id, { scope, attempt, pending: true })
+  try {
+    const attemptId = newIdempotencyKey()
+    const reserved = await post(ctx, id, 'reservations', { version, terms_digest, attempt_id: attemptId })
+    if (typeof reserved === 'string') return stop(reserved, 'No usable reservation reply was received.')
+    const reservationId = acknowledged(reserved.body, review, attemptId)
+    if (reservationId === null) return stop('lost', 'No usable reservation reply was received.')
+    learn(ctx, scope, id, { reserved: true })
+    if (!live() || expiresInMs(review) <= 0) return stop('lost', 'The test was reserved, but this review ended first.')
+    attempt = { ...attempt, sent: true }
+    learn(ctx, scope, id, { attempt })
+    const sent = await post(ctx, id, 'choices', { version, choice, inputs: {}, idempotency_key: attemptId, intent: review.intents?.[choice], reservation_id: reservationId })
+    return typeof sent === 'string' ? stop(sent, 'No usable response was received.') : judgeReply(ctx, review, attempt, sent.body)
+  } finally {
+    learn(ctx, scope, id, { attempt, pending: false })
+  }
 }

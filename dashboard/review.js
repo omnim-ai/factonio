@@ -105,6 +105,7 @@
         unsure(`Last check: ${p.state}, no receipt yet.`);
       } else {
         say(p.state !== "open" ? `This probe is ${p.state}; nothing can be recorded.`
+          : p.reserved ? "This Desktop test's only attempt is reserved; no choice is recorded. This page only reads it."
           : p.desktop_test ? "Only Hermes Desktop can answer this test: Settings > Plugins > Factonio." : "Choose once.");
       }
     }

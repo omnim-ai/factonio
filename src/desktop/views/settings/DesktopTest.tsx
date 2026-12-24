@@ -13,14 +13,14 @@ const showCommand = (id: string): string => `hermes factonio decision-host show 
 
 const READ_ONLY = 'Do not submit again. Check again only reads this test.'
 
-/** Title and guidance per phase; `{choice}` and `{reason}` are the view's. */
+/** Title and guidance per phase; `{choice}` (the attempted one, when this window knows it) and `{reason}` are the view's. */
 const COPY: Readonly<Record<TestView['phase'], readonly [title: string, copy: string]>> = {
   loading: ['Loading test…', ''],
   checking: ['Checking this test…', ''],
   sending: ['Recording {choice}…', 'Do not submit again.'],
   ready: ['Ready to choose', 'Compare these terms with your terminal. If anything differs, stop. Either choice records only this test.'],
-  closed: ['Test unavailable', 'This request cannot record a choice. Stop if access was refused.'],
-  expired: ['Test expired', 'This test is closed. No choice is available.'],
+  closed: ['Test unavailable', 'This request cannot reserve this test. Stop if access was refused.'],
+  expired: ['Test expired', 'This test is closed. No choice is available. {reason}'],
   recorded: ['Test choice recorded', 'Compare the original terms and receipt in your terminal. Stop if anything differs. This receipt does not prove who sent the choice or which app they used.'],
   uncertain: ['Outcome uncertain{choice}', `{reason} ${READ_ONLY}`],
   refused: ['Submission refused', 'Stop the trial. No further choice is available. Check again only reads this test.'],
@@ -28,17 +28,17 @@ const COPY: Readonly<Record<TestView['phase'], readonly [title: string, copy: st
   mismatch: ['Receipt does not match', `{reason} Stop the trial. ${READ_ONLY}`],
   stale: ['Cannot refresh', 'These are the last terms shown. Do not choose from this copy.'],
   unavailable: ['Test unavailable', 'Cannot read an eligible Desktop test. Check the ID, host and profile. Stop if access was refused.'],
-  unlockable: ['Test unavailable', 'This Desktop cannot save a submission lock, so no choice is offered. Nothing was sent from this review. An earlier attempt may still be recorded. Check again only reads this test.'],
 }
-const WARN: ReadonlySet<string> = new Set<Phase>(['closed', 'expired', 'uncertain', 'refused', 'changed', 'mismatch', 'stale', 'unavailable', 'unlockable'])
+const WARN: ReadonlySet<string> = new Set<Phase>(['closed', 'expired', 'uncertain', 'refused', 'changed', 'mismatch', 'stale', 'unavailable'])
 /** Phases with nothing left to read back, and phases that may move on to another test. */
 const NO_CHECK: ReadonlySet<string> = new Set<View['phase']>(['loading', 'checking', 'sending', 'closed', 'expired', 'unavailable'])
-const CHANGE_ID: ReadonlySet<string> = new Set<Phase>(['ready', 'closed', 'expired', 'recorded', 'stale', 'unavailable', 'unlockable'])
+const CHANGE_ID: ReadonlySet<string> = new Set<Phase>(['ready', 'closed', 'expired', 'recorded', 'stale', 'unavailable'])
 
 function textOf(view: TestView): { title: string; copy: string } {
   const [title, copy] = COPY[view.phase]
-  const choice = view.phase === 'uncertain' && view.choice !== null ? ` · ${view.choice}` : view.choice ?? ''
-  return { title: title.replace('{choice}', choice), copy: copy.replace('{reason}', view.reason) }
+  const attempted = view.attempt?.choice ?? ''
+  const choice = view.phase === 'uncertain' && attempted !== '' ? ` · ${attempted}` : attempted
+  return { title: title.replace('{choice}', choice), copy: copy.replace('{reason}', view.reason).trim() }
 }
 
 /** Focus `target` after a view change, unless another setting holds the focus (a removed control leaves it on the body). */
@@ -85,7 +85,7 @@ function Lookup({ notice, fieldRef, onReview }: { notice: string; fieldRef: RefO
   </>
 }
 
-/** Settings: the owner's on-demand Desktop test. Opening it reads nothing; only Confirm or Decline submits, once. */
+/** Settings: the owner's on-demand Desktop test. Opening it reads nothing; only Confirm or Decline reserves it and submits, once. */
 export function DesktopTest({ ctx }: { ctx: PluginContext }) {
   const session = useMemo(() => new DesktopTestSession(ctx), [ctx])
   const [view, setView] = useState<View>(ENTRY)
