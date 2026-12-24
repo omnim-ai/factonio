@@ -470,13 +470,13 @@ describe('feed-aware queries', () => {
 // --- URL scheme -----------------------------------------------------------------------------------
 
 describe('/factonio URL scheme', () => {
-  const ALL = ['work', 'ledger', 'insights', 'settings'] as const
+  const ALL = ['work', 'ledger', 'insights', 'resources', 'settings'] as const
   const SHIPPED = ['ledger', 'insights', 'settings'] as const
 
   test('tabs, legacy aliases and ?workstream= resolve among the visible tabs', () => {
-    const cases: [string | null, string | null, readonly ('work' | 'ledger' | 'insights' | 'settings')[], string | null][] = [
+    const cases: [string | null, string | null, readonly ('work' | 'ledger' | 'insights' | 'resources' | 'settings')[], string | null][] = [
       ['work', null, ALL, 'work'], [null, null, ALL, 'work'], [null, null, SHIPPED, 'ledger'], ['overview', null, ALL, 'insights'],
-      ['decisions', 'w', ALL, 'ledger'], [' Repositories ', null, ALL, 'settings'], ['repos', 'w', ALL, 'settings'], ['Settings', null, ALL, 'settings'],
+      ['decisions', 'w', ALL, 'ledger'], [' Repositories ', null, ALL, 'settings'], ['repos', 'w', ALL, 'settings'], ['Settings', null, ALL, 'settings'], ['resources', 'w', ALL, 'resources'], ['resources', null, SHIPPED, 'ledger'],
       [null, 'acme-i42', ALL, 'ledger'], ['workstreams', 'w', ALL, 'work'],
       ['inbox', null, ALL, 'work'], [' Inbox ', 'w', ALL, 'work'], ['inbox', null, SHIPPED, 'ledger'], ['bogus', 'w', SHIPPED, 'ledger'], [null, '  ', SHIPPED, 'ledger'], [null, 'w', ['insights'], 'insights'], [null, null, [], null],
     ]

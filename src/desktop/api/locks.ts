@@ -1,7 +1,7 @@
 import { useEffect, useState } from './runtime'
 
 /** Listeners re-rendered on every change of a context-wide store. */
-class Emitter {
+export class Emitter {
   private readonly listeners = new Set<() => void>()
   /** Bumped on every change: a consumer that subscribes after rendering detects a change it missed. */
   private changes = 0
@@ -46,7 +46,7 @@ export function contextMapFor<T>(registry: WeakMap<object, Map<string, T>>, ctx:
 }
 
 /** One store per `register(ctx)` and kind, created on first use. */
-function storeFor<T>(registry: WeakMap<object, Map<string, T>>, ctx: object, kind: string, make: () => T): T {
+export function storeFor<T>(registry: WeakMap<object, Map<string, T>>, ctx: object, kind: string, make: () => T): T {
   const kinds = contextMapFor(registry, ctx)
   let store = kinds.get(kind)
   if (store === undefined) {
@@ -62,7 +62,7 @@ const registry = new WeakMap<object, Map<string, PendingLocks>>()
 export const pendingLocksFor = (ctx: object, kind: string): PendingLocks => storeFor(registry, ctx, kind, () => new PendingLocks())
 
 /** Re-render the caller on every change of `store`, including one made between its render and its subscription. */
-function useSubscribed<T extends Emitter>(store: T): T {
+export function useSubscribed<T extends Emitter>(store: T): T {
   const [, setVersion] = useState(0)
   const rendered = store.version
   useEffect(() => {

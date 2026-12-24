@@ -47,6 +47,7 @@ from capture_readme_media_dependencies import DEPENDENCIES_SCENES
 from capture_readme_media_insights import INSIGHTS_SCENES
 from capture_readme_media_interventions import INTERVENTION_SCENES, MISSING_ITEMS
 from capture_readme_media_mock import SHARED_MOCK_DATA_JS
+from capture_readme_media_resources import RESOURCES_SCENES
 from capture_readme_media_verify import VERIFY_SCENES
 from capture_readme_media_work_deps import WORK_DEPS_SCENES
 from capture_readme_media_scenes import (
@@ -666,7 +667,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--serve-only", action="store_true",
                         help="Serve the live HTML harness for browser inspection/capture. Insights states: dashboard.html?tab=insights&scene="
-                             f"insights-{{{','.join(INSIGHTS_SCENES)}}}; every page lists its mocked API requests in window.__harnessRequests.")
+                             f"insights-{{{','.join(INSIGHTS_SCENES)}}}; Shared resources: dashboard.html?tab=resources (or tab=settings&section=policy)&scene="
+                             f"resources-{{{','.join(RESOURCES_SCENES)}}}; every page lists its mocked API requests in window.__harnessRequests.")
     parser.add_argument("--port", type=int, default=18432, help="Loopback port (default: 18432).")
     parser.add_argument("--react", choices=("shim", "real"), default="shim",
                         help="--serve-only renderer: the zero-dependency shim (default) or the host's real React (bun install first).")

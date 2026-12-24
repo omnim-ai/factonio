@@ -1,4 +1,4 @@
-// Settings → Plugins → Factonio registration, the /factonio page shell (Work · Ledger · Insights · Settings, landing on
+// Settings → Plugins → Factonio registration, the /factonio page shell (Work · Ledger · Insights · Resources · Settings, landing on
 // Work), the status-bar Beacon and the `::your-turn` Mark Done flow.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
@@ -80,7 +80,7 @@ describe('plugin registration', () => {
 
 // --- /factonio page shell ---------------------------------------------------------------------
 
-const ORDER = [['work', 'Work'], ['ledger', 'Ledger'], ['insights', 'Insights'], ['settings', 'Settings']]
+const ORDER = [['work', 'Work'], ['ledger', 'Ledger'], ['insights', 'Insights'], ['resources', 'Resources'], ['settings', 'Settings']]
 
 describe('/factonio page shell', () => {
   test('APG tabs in order, landing on Work; only the active panel mounts or fetches', () => {
@@ -96,6 +96,7 @@ describe('/factonio page shell', () => {
       ['true', 0, 'fc2-panel-work', 'fc2-tab-work'],
       ['false', -1, 'fc2-panel-ledger', 'fc2-tab-ledger'],
       ['false', -1, 'fc2-panel-insights', 'fc2-tab-insights'],
+      ['false', -1, 'fc2-panel-resources', 'fc2-tab-resources'],
       ['false', -1, 'fc2-panel-settings', 'fc2-tab-settings'],
     ])
     expect(panelsOf(o)).toEqual([{ tab: 'work', id: 'fc2-panel-work', labelledBy: 'fc2-tab-work' }])
@@ -114,7 +115,7 @@ describe('/factonio page shell', () => {
   test('canonical, legacy and workstream deep links resolve; unknown tabs land on the first visible tab (Work)', () => {
     pageEnv()
     const cases: [string, string][] = [
-      ['#/factonio', 'work'], ['#/factonio?tab=insights', 'insights'], ['#/factonio?tab=ledger', 'ledger'], ['#/factonio?tab=settings', 'settings'],
+      ['#/factonio', 'work'], ['#/factonio?tab=insights', 'insights'], ['#/factonio?tab=resources', 'resources'], ['#/factonio?tab=ledger', 'ledger'], ['#/factonio?tab=settings', 'settings'],
       ['#/factonio?tab=repos', 'settings'], ['#/factonio?tab=repos&section=policy', 'settings'],
       ['#/factonio?tab=overview', 'insights'], ['#/factonio?tab=decisions', 'ledger'], ['#/factonio?tab=repositories', 'settings'],
       ['#/factonio?tab=%20Repositories%20', 'settings'], ['#/factonio?workstream=acme-api-i42', 'ledger'], ['#/factonio?tenant=acme-api-i42', 'ledger'],
@@ -144,7 +145,7 @@ describe('/factonio page shell', () => {
 
   test('keyboard: arrows wrap over visible tabs, Home/End jump, selection follows focus and writes the route', () => {
     pageEnv()
-    const m = mountPage('insights')
+    const m = mountPage('resources')
     let tree = m.render()
     m.focusLog.length = 0
     env.navigations.length = 0
