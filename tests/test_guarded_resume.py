@@ -1,7 +1,7 @@
 """The guarded release of one saved answer's exact worker wait, on disposable boards through the real Hermes.
 
-`-k control|identity|race|correction|landing|guard_fault|recovery|isolation` selects one contract. The verbose log names
-each board transition with its status and its event, comment and run deltas.
+`-k control|identity|race|correction|landing|guard_fault|trail_locked|recovery|isolation` selects one
+contract. The verbose log names each board transition with its status and its event, comment and run deltas.
 """
 
 from __future__ import annotations
@@ -808,6 +808,35 @@ class TestGuardedResume(unittest.TestCase):
         blocker.execute("ROLLBACK")
         self.assertEqual(_digest(self.board), before)
         self._releases(wait)
+
+    def test_trail_locked_before_or_during_the_attempt_is_named_and_a_fresh_attempt_releases(self):
+        from factonio import trail
+
+        for during in (False, True):
+            with self.subTest(during=during):
+                wait, before = self._wait(), (_digest(self.board), _digest(self.trail))
+                with contextlib.closing(sqlite3.connect(self.trail, isolation_level=None)) as blocker:
+                    def lock(_: Any = None, blocker: Any = blocker) -> None:  # keeps every reader out, unlike a WAL writer
+                        blocker.execute("PRAGMA locking_mode=EXCLUSIVE")
+                        blocker.execute("BEGIN EXCLUSIVE")
+
+                    if not during:
+                        lock()
+                    with trail.best_effort(0), self._host(before=lock if during else None) as calls:
+                        self._refuses(wait, "trail_locked")
+                self.assertEqual(calls, [wait.card_id] if during else [])  # one attempt, never retried
+                self.assertEqual((_digest(self.board), _digest(self.trail)), before)
+                with self._delta(f"fresh attempt after the lock, during={during}", wait.card_id, status="ready",
+                                 events=["unblocked"]):
+                    self._releases(wait)
+
+    def test_trail_locked_is_never_read_from_a_corrupt_trail_that_mentions_a_lock(self):
+        wait = self._wait()
+        with contextlib.closing(sqlite3.connect(self.trail)) as conn, conn:
+            conn.execute("PRAGMA writable_schema=ON")
+            conn.execute("INSERT INTO sqlite_master VALUES ('table', 'database is locked', 'database is locked', 0, 'CREATE x')")
+        self.assertIn("(database is locked)", str(shell.trail_health(self.trail, write_probe=False)))
+        self._refuses(wait, "trail_unsupported")
 
     def test_guard_fault_unsupported_storage_is_refused_untouched(self):
         faults = {

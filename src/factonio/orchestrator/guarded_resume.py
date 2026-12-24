@@ -77,6 +77,9 @@ QUALIFIED_HOSTS: tuple[dict[str, str], ...] = (
 QUALIFIED_SCHEMA = "42d29ec4609dcd3aa6fe8aa6198289e9a9d542350f1c996bba5b1356e48e50ee"
 
 _WAIT_MS = 5000  # one lock wait on the board or the Trail; Hermes retries its own ``BEGIN`` a fixed number of times
+# The whole `trail_health` verdict when another connection still kept readers out after its wait (SQLITE_BUSY). Matched
+# exactly: any other text, even one that mentions a lock, is not proof of one.
+_TRAIL_LOCKED = "unreadable (database is locked)"
 _GUARD = "factonio_exact_wait"
 _GUARD_ARGS = ("OLD.id", "NEW.id", "NEW.status", "NEW.current_run_id", "NEW.scheduled_until")
 _TRIGGER = (f"{_GUARD} BEFORE UPDATE ON main.tasks BEGIN SELECT RAISE(ABORT, 'factonio: not the saved wait') "
@@ -210,8 +213,9 @@ def _require_trail(conn: sqlite3.Connection, wait: SavedWait) -> None:
 
 def _trail_path() -> Path:
     path = resolve_db_path(None)
-    if trail_health(path, write_probe=False) is not None:
-        raise _Refused("trail_unsupported")
+    problem = trail_health(path, write_probe=False)
+    if problem is not None:
+        raise _Refused("trail_locked" if problem == _TRAIL_LOCKED else "trail_unsupported")
     return path
 
 
