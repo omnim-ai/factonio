@@ -72,6 +72,7 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("journey_contract_acceptance", "Journey loosening accepted", "human", "attention"),
     DecisionType("harness_approval", "Harness approval", "human", "key"),
     DecisionType("update_repo", "Repository settings updated", "human", "key"),
+    DecisionType("integration_binding", "Integration branch changed", "human", "key"),
     DecisionType("note", "Note", "human", "routine"),
     DecisionType("correction", "Correction", "human", "key"),
     DecisionType("accept_risk", "Risk accepted", "human", "attention"),

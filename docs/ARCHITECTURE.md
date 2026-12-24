@@ -106,6 +106,14 @@ retirement, whether a rejection is dismissed and which choice is open, for the `
 reserved row ([trail/rejection_dismissals.py](../src/factonio/trail/rejection_dismissals.py)). The rows move the owner's
 prompt only. No gate reads them.
 
+A Workstream may deliver through an integration branch on the owner's fork. Its newest governing Trail row
+([trail/integration.py](../src/factonio/trail/integration.py)) is the start entry or an owner's reserved
+`integration_binding` row, and [verification/delivery_target.py](../src/factonio/verification/delivery_target.py) (pure)
+decides what it means. [orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
+changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integration.py) gives a bound Build its local base.
+[`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) is the only mover of the local branch and
+never writes to a remote. A binding that cannot be established blocks Build and delivery.
+
 ### Storage write ownership
 
 | Store | Location | Writer | Readers |

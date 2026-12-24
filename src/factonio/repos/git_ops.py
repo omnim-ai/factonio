@@ -591,10 +591,11 @@ def seed_stacked_branch(
     branch_name: str,
     *,
     remote: str = "origin",
+    local_only: bool = False,
 ) -> dict[str, Any]:
     """Create local ``branch_name`` at the tip of ``base_branch`` without touching any checkout.
 
-    Resolves ``refs/heads/<base_branch>`` then ``refs/remotes/<remote>/<base_branch>``. Hermes's
+    Resolves ``refs/heads/<base_branch>`` then, unless ``local_only``, ``refs/remotes/<remote>/<base_branch>``. Hermes's
     worktree dispatcher checks out an existing branch as-is, so a seeded branch anchors a stacked
     card's worktree on its parent. Raises ``ValueError`` only for unsafe names; every git problem
     (not a repo, base ref missing) returns ``{"ok": False, "seeded": False, "reason": ...}``.
@@ -620,7 +621,7 @@ def seed_stacked_branch(
         if existing:
             return {**out, "ok": True, "already_exists": True, "base_commit": existing,
                     "base_ref": f"refs/heads/{branch}", "reason": "branch already exists"}
-        for ref in (f"refs/heads/{base}", f"refs/remotes/{remote}/{base}"):
+        for ref in (f"refs/heads/{base}", f"refs/remotes/{remote}/{base}")[:1 if local_only else 2]:
             sha = verify_commit(cwd, ref)
             if sha:
                 made = _facade._run_git(["branch", "--no-track", "--", branch, sha], cwd=cwd)

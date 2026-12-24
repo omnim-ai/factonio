@@ -41,9 +41,11 @@ from .common import (
     enqueue_unit_name,
     facade,
     forge_publication_section,
+    integration_delivery_section,
     local_only_delivery_section,
     optional_unit,
     phase_model_kwargs,
+    publish_line,
     require_supplied_unit_stamp,
     require_unit_stamp,
     strict_flag,
@@ -57,6 +59,9 @@ from ..verification.review_correction import (
 )
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .finding_retry import NO_ROUTE, OMITTED, SelectedRetry, replay_selection, resolve_selection
+from .integration import (
+    BuildBase, bound_build_base, require_replay_target, require_same_target, seed_bound_branch,
+)
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
 from .plan_checkpoint import (
     ApprovedPlan, admit_replay, approved_spec_path, create_admitted_task, pin_approved_spec,
@@ -128,18 +133,21 @@ def retry_continuation_section(seed_branch: str, target_base: str, repro_base: s
 
 def validate_seed_branch(
     repo: Mapping[str, Any], seed_branch: str, *, base_branch: Optional[str], stack_parent_pr: Optional[int],
+    integration: Optional[BuildBase] = None,
 ) -> str:
     """A ``seed_branch`` that may continue a Retry of ``repo``; ``ValueError`` before any side effect otherwise.
 
-    Only ``publish_policy: ask`` repos qualify, and the name must be a literal branch git accepts
+    Only local-only Builds qualify (``publish_policy: ask``, or a Workstream on an ``integration`` base), and the name
+    must be a literal branch git accepts
     (`validate_local_branch`): a revision expression such as ``main^0`` or ``feat/child~1`` would otherwise resolve
     past the target-base guard or drop the previous attempt's tip.
     """
-    if resolve_publish_policy(repo=repo) != "ask":
+    if integration is None and resolve_publish_policy(repo=repo) != "ask":
         raise ValueError("seed_branch is only supported for publish_policy 'ask' (local-only Retries)")
     name = validate_local_branch(seed_branch, "seed_branch", ref_check_cwd(repo))
     default_branch = str(repo.get("default_branch") or "main")
-    branch_plan(target_base=base_branch or default_branch, default_branch=default_branch,
+    target_base = integration.branch if integration else base_branch or default_branch
+    branch_plan(target_base=target_base, default_branch=default_branch,
                 stack_parent_pr=stack_parent_pr, seed_branch=name)
     return name
 
@@ -164,7 +172,7 @@ def seed_worktree_branch(
 
 def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                        allow_closed: bool, idempotency_key: Optional[str], *, finding_ids: Optional[list[str]] = None,
-                       asked: RetryRoute = NO_ROUTE
+                       asked: RetryRoute = NO_ROUTE, integration: Optional[BuildBase] = None
                        ) -> tuple[dict[str, Any], Optional[str], str, str, Optional[ApprovedPlan], Optional[SelectedRetry]]:
     """``(trail evidence, replayed card id, header stamp lines, generated sections, approved plan, selected Retry)``:
     closed-workstream, non-code-only (`guards.guard_non_code_only`), plan approval and its due Design
@@ -182,20 +190,31 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     ``finding_ids`` (a validated ``retry_finding_ids``) are resolved before the plan approval and limit guards, against
     the caller's ``asked`` route. They replace only the reason for the Retry that the non-code-only and advisory-only
     refusals look for; a replay must also name the Card created for that same selection.
+
+    ``integration`` (a bound Workstream's base) limits a Retry to work built for that same base, and a replay to a Card
+    created for the Workstream's current destination.
     """
     existing = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key)
     if existing is not None:
         admit_replay(repo, workstream, board, existing)
+        require_replay_target(board, existing, integration)
         return {}, existing, "", "", None, None if finding_ids is None else replay_selection(
             existing, workstream, board, repo, unit, finding_ids)
     closed_override, tasks, runs = guard_closed_workstream(workstream, board, allow_closed)
     selected = None if finding_ids is None else resolve_selection(workstream, board, repo, unit, finding_ids, asked,
-                                                                  tasks, runs)
+                                                                  tasks, runs, bound=integration is not None)
     if selected is None:
         guard_non_code_only(workstream, board, unit, tasks, runs)
     elif selected.route.seed_branch is not None:
         validate_seed_branch(repo, selected.route.seed_branch, base_branch=selected.route.base_branch,
-                             stack_parent_pr=selected.route.stack_parent_pr)
+                             stack_parent_pr=selected.route.stack_parent_pr, integration=integration)
+    if integration is not None:
+        route = asked if selected is None else selected.route
+        if selected is not None and (route.base_branch != integration.branch or route.stack_parent_pr is not None):
+            raise ValueError(f"The selected findings were reviewed against another base than the integration branch "
+                             f"{integration.branch!r}; spawn the Build without retry_finding_ids.")
+        if route.seed_branch is not None:
+            require_same_target(workstream, board, route.seed_branch, integration, runs, str(repo["repo"]))
     approved = admit_build(repo, workstream)
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None)
     ledger, sources = retry_findings_ledger(workstream, board, unit, tasks, runs,
@@ -261,6 +280,10 @@ def spawn_build_card(
     ``seed_branch`` that is not a literal branch name (e.g. ``main^0``), references holdout, is unresolvable or equals
     the target base, or any other publish policy, raises ``ValueError`` before any card, branch or trail row exists.
 
+    A Workstream bound to an integration branch (`integration.bound_build_base`) builds local-only on that local branch
+    under either publish policy: another ``base_branch`` or a stack parent is refused, and a Retry continues only work
+    built for the same branch.
+
     ``retry_finding_ids`` requests a Retry for named findings of the Unit's current Verify round (``t_<card>#<n>``):
     open ``code`` findings of either severity, or findings of any specialist's ``reject``. The Build continues the
     reviewed Change, or is seeded from the reviewed local branch. One ineligible id refuses the whole request; the
@@ -287,7 +310,9 @@ def spawn_build_card(
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     if seed_branch is not None:
-        seed_branch = validate_seed_branch(repo, seed_branch, base_branch=base_branch, stack_parent_pr=stack_parent_pr)
+        seed_branch = validate_seed_branch(
+            repo, seed_branch, base_branch=base_branch, stack_parent_pr=stack_parent_pr, integration=bound_build_base(
+                repo, workstream, base_branch=base_branch, stack_parent_pr=stack_parent_pr))
     with state_unknown_boundary(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), \
             plan_approval_lock():
         return spawn_build_locked(
@@ -321,9 +346,10 @@ def spawn_build_locked(
     from ..repos import ensure_worktrees_excluded
 
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before any guard or branch
+    integration = bound_build_base(repo, workstream, base_branch=base_branch, stack_parent_pr=stack_parent_pr)
     overrides, replay, decision_line, ledger_section, approved, selected = spawn_build_guards(
         workstream, board, repo, clean_unit, allow_closed, idempotency_key, finding_ids=finding_ids,
-        asked=RetryRoute(base_branch, seed_branch, stack_parent_pr))
+        asked=RetryRoute(base_branch, seed_branch, stack_parent_pr), integration=integration)
     if selected is not None:
         base_branch, seed_branch, stack_parent_pr = selected.route
     slug = str(repo["slug"])
@@ -334,14 +360,16 @@ def spawn_build_locked(
     design_dir = approved.design if approved else design_files(workstream, board)
     model_info = phase_model_kwargs("build", slug)
     publish_policy = resolve_publish_policy(repo=repo)
-    contract = completion_contract_for_repo(repo)
+    contract = "local-only" if integration else completion_contract_for_repo(repo)
     design_line = f"{DESIGN_LINE}{design_dir}` (treat `DESIGN.md` and previews as binding UI acceptance)\n" if design_dir else ""
     design_barrier_note = f" and `{design_dir}`" if design_dir else ""
     default_branch = str(repo.get("default_branch") or "main")
-    target_base = base_branch or default_branch
-    is_stacked, seed_source = branch_plan(target_base=target_base, default_branch=default_branch,
+    target_base = integration.branch if integration else base_branch or default_branch
+    is_stacked, seed_source = branch_plan(target_base=target_base,
+                                          default_branch=target_base if integration else default_branch,
                                           stack_parent_pr=stack_parent_pr, seed_branch=seed_branch)
-    repro_base = target_base if resolve_repo_forge_id(repo) == "local" else f"origin/{target_base}"
+    repro_base = f"refs/heads/{target_base}" if integration else \
+        target_base if resolve_repo_forge_id(repo) == "local" else f"origin/{target_base}"
     repro_block, repro_barrier_note, repro_dir = format_impl_repro_section(workstream, repro_test_path,
                                                                            base_ref=repro_base)
 
@@ -358,7 +386,9 @@ def spawn_build_locked(
         (f"- Seed branch: `{seed_branch}`\n", retry_continuation_section(seed_branch, target_base, repro_base))
         if seed_branch is not None else ("", "")
     )
-    if publish_policy == "ask":
+    if integration is not None:
+        local_section = "\n" + integration_delivery_section(target_base)
+    elif publish_policy == "ask":
         local_section = "\n" + local_only_delivery_section(target_base)
     else:
         local_section = "\n" + (publication or forge_publication_section(repo, target_base))
@@ -376,7 +406,7 @@ def spawn_build_locked(
         f"- Default branch: `{repo.get('default_branch', 'main')}`\n"
         f"{stack_lines}"
         f"{seed_line}"
-        f"- Publish policy: `{publish_policy}`\n"
+        f"{publish_line(publish_policy, integration)}"
         f"- Max retries: `{resolve_repo_max_retries(repo) or 3}`\n\n"
         f"## Unit\n{unit_body.strip()}\n"
         f"{stack_section}{retry_section}{local_section}\n"
@@ -394,7 +424,9 @@ def spawn_build_locked(
         pin_approved_spec(workstream, approved)
     seed: Optional[dict[str, Any]] = None
     branch_kwargs: dict[str, Any] = {}
-    if seed_source is not None and not replay:
+    if integration is not None and not replay:
+        branch_kwargs = {"branch_name": seed_bound_branch(repo, project_slug, seed_source or target_base)}
+    elif seed_source is not None and not replay:
         seed, branch_kwargs = seed_worktree_branch(repo_path, project_slug, seed_source, seed_branch)
     branch_seeded = bool(branch_kwargs)
     worktrees_excluded = False if replay else bool(ensure_worktrees_excluded(repo_path).get("excluded"))
@@ -451,6 +483,7 @@ def spawn_build_locked(
             "repro_linked": bool(repro_block),
             "worktrees_excluded": worktrees_excluded,
             **unit_field(clean_unit),
+            **(integration.fields if integration else {}),
             **overrides,
         },
         result="spawned",
@@ -481,4 +514,5 @@ def spawn_build_locked(
         "repro_dir": repro_dir,
         "worktrees_excluded": worktrees_excluded,
         **unit_field(clean_unit),
+        **(integration.fields if integration else {}),
     }

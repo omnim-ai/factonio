@@ -209,6 +209,31 @@ def local_only_delivery_section(base_branch: str) -> str:
     )
 
 
+def publish_line(publish_policy: str, integration: Any) -> str:
+    """The Build Card header line of the publish policy; a bound Workstream's Build (``integration``, its base) is
+    local-only under any policy, and stamps that base."""
+    return f"- Publish policy: `{publish_policy}`\n" if integration is None else \
+        f"{integration.stamp}- Publish policy: `local-only` (integration branch)\n"
+
+
+def integration_delivery_section(branch: str) -> str:
+    """Build-card section of a bound Workstream, under either ``publish_policy``: a local branch on the local integration
+    branch, nothing published."""
+    return (
+        "## Local-Only Delivery (integration branch)\n"
+        f"This Workstream collects its Units on the integration branch `{branch}`. Follow the skill's Local-Only "
+        "Delivery rules whatever the Repository's publish policy is, with these terms:\n"
+        f"1. This worktree starts at the tip of the local branch `refs/heads/{branch}`, the real base of this Unit. Diff "
+        f"and rebase against that local branch only: a remote branch named `{branch}` is not this Unit's base.\n"
+        "2. Commit on this worktree branch and publish nothing: no remote branch and no Change on any forge.\n"
+        "3. The repository's local build, lint and test commands (and the `.factonio/` harness when present) pass at "
+        "the committed head.\n"
+        f"4. Report in `kanban_complete` metadata: `branch` (this worktree branch), `base_branch` (`{branch}`), "
+        "`head_sha` (the full `git rev-parse HEAD`), `pr_title` and `pr_body` (a concise briefing), plus `repo` and "
+        "`checks_run`.\n"
+    )
+
+
 # Stands in for the worker's worktree branch (unknown until Hermes creates the card); '+' never occurs in a
 # repository path, and the shell-quoted placeholder is swapped for a `git branch --show-current` substitution.
 _CURRENT_BRANCH_PLACEHOLDER = "factonio+branch"

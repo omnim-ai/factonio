@@ -73,10 +73,13 @@ def _require_reviewed_tip(repo: Mapping[str, Any], target: ReviewTarget) -> None
 
 def resolve_selection(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       ids: list[str], asked: RetryRoute, tasks: list[dict[str, Any]],
-                      runs: Mapping[str, Any]) -> SelectedRetry:
-    """The selected Retry of ``ids``, or ``ValueError`` for the whole request. Must run under `kanban_spawn_lock`."""
+                      runs: Mapping[str, Any], *, bound: bool = False) -> SelectedRetry:
+    """The selected Retry of ``ids``, or ``ValueError`` for the whole request. Must run under `kanban_spawn_lock`. A
+    ``bound`` Workstream (on an integration branch) never updates a reviewed Change: that one was delivered directly."""
     full_repo = str(repo["repo"])
     target, build, findings = select_findings(_facts(workstream, board, repo, unit, tasks, runs), ids)
+    if bound and target.branch is None:
+        raise selection_refusal("the reviewed Change was not built for the Workstream's integration branch")
     route = continuation_route(target, build.get("body"), asked, default_branch=str(repo.get("default_branch") or "main"))
     if target.branch is not None:
         _require_reviewed_tip(repo, target)

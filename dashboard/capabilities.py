@@ -22,6 +22,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "trail_audit": ("GET", "/trail/audit"),
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_done": ("POST", "/workstreams/{workstream}/done"),
+    "workstream_integration": ("PATCH", "/workstreams/{workstream}/integration"),
     "workstream_pause": ("POST", "/workstreams/{workstream}/pause"),
     "workstream_resume": ("POST", "/workstreams/{workstream}/resume"),
     "workstream_report": ("GET", "/workstreams/{workstream}/report"),

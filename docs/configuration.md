@@ -141,6 +141,26 @@ hermes factonio update acme/app --clear-integration   # also --clear-integration
 - `local` Repositories cannot have these settings.
 - A change is saved only with its `update_repo` row in `trail.db`: if that row cannot be written, the change is rolled back (CLI exit `1`, HTTP `503`).
 
+### Integration branch of a Workstream
+
+A Workstream opts in by itself: start it with `--integration-branch` (or `integration_branch` in `factonio_start`), or
+let the owner attach one later. Everything else keeps delivering directly.
+
+```bash
+hermes factonio start acme/app "Rework billing" --integration-branch billing
+hermes factonio integration-branch <workstream> --set billing   # owner-only; --clear returns to direct delivery
+```
+
+- The branch must be a plain Git branch name, different from the default branch of both the upstream and the fork.
+- Nothing is pushed. The local branch is created or fast-forwarded from the fork's tip or, only when the fork is confirmed
+  not to have it, from the upstream default. Local commits or uncommitted work in the way refuse the change and stay as they are.
+- Every Build of the Workstream starts from that local branch and stays local under either `publish_policy`.
+  Another base branch or a stack parent is refused.
+- A repeated start keeps the branch. Every owner change is recorded and gets a new `binding_revision`, also when it returns
+  to an earlier branch: earlier approvals and Verification rounds stop counting.
+- Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
+  or clears it.
+
 ## Specialist reviewers
 
 A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. Only the owner [writes it](#writing-the-policy-owner-only). Only an owner [specialist countersign](#owner-countersign-of-failing-specialist-reviewers) accepts a failing required result. Verify rounds spawn one Card per reviewer, and required reviewers gate publication and landing (below). Two [example briefs](examples/specialist-reviewers/README.md) come with an offline walkthrough.

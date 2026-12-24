@@ -1,0 +1,557 @@
+"""Binding a Workstream to an integration branch on the owner's fork, and the local-only Builds it then gets.
+``-k IntegrationWorkflowFlow`` is normal use, ``-k IntegrationWorkflowGuard`` refusal and recovery.
+
+Real Git histories, offline: network remotes are served from local bare repositories, and any push fails the test."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import subprocess
+import threading
+import unittest
+from pathlib import Path
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests import test_cli_and_tools as cli_tests
+from tests import test_merge_method_and_ask_defaults as ask_suite
+from tests._env import WORKER_ORIGINS, isolated_hermes_home, worker_origin
+from tests._repo_fixtures import _commit, _git, _git_env, _trail_rows
+from tests.test_fork_registration import _client
+from tests.test_target_consent import GITLAB
+
+API = "/api/plugins/factonio/workstreams/{}/integration"
+GITHUB = {"upstream": "acme/app", "origin": "https://github.com/acme/app.git", "fork": "https://github.com/me/app.git",
+          "fork_repo": "me/app"}
+SECRET = "ghp_topsecret"
+OFFLINE = subprocess.CompletedProcess([], 128, "", f"fatal: https://me:{SECRET}@github.com unreachable")
+
+
+class _Flow:
+    """A registered upstream with a fork, each a bare repository whose default is ``main`` / ``trunk``."""
+
+    def __init__(self, home: Path, config: dict[str, str], policy: str) -> None:
+        from factonio.repos import add_repo, update_repo
+
+        self.home, self.config, self.git_calls = home, config, []
+        self.expected: list[str] = []
+        self.fork_default: Optional[str] = "trunk"
+        self.fork_url: Optional[str] = None
+        self.offline: set[str] = set()
+        self.bares = {name: home / f"{name}.git" for name in ("origin", "fork")}
+        self.seed, self.checkout = home / "seed", home / "dev" / "app"
+        for name, default in (("origin", "main"), ("fork", "trunk")):
+            _git(home, "init", "-q", "--bare", "-b", default, str(self.bares[name]))
+        _git(home, "init", "-q", "-b", "main", str(self.seed))
+        for name, bare in self.bares.items():
+            _git(self.seed, "remote", "add", name, str(bare))
+        self.main = self.advance("origin", "main", "init")
+        _git(self.seed, "push", "-q", "fork", "main:trunk")
+        self.expected = self.remotes()
+        self.checkout.parent.mkdir(parents=True)
+        _git(home, "clone", "-q", str(self.bares["origin"]), str(self.checkout))
+        _git(self.checkout, "remote", "set-url", "origin", config["origin"])
+        _git(self.checkout, "remote", "add", "fork", config["fork"])
+        self.slug = add_repo(config["upstream"], local_path=str(self.checkout), clone=False, inspect_remote=False,
+                             publish_policy=policy, merge_policy=policy)["repo"]["slug"]
+        update_repo(self.slug, actor="cli", integration_remote="fork", integration_repo=config["fork_repo"])
+
+    def advance(self, remote: str, branch: str, text: str, *, start: Optional[str] = None) -> str:
+        """One more commit on ``remote``'s ``branch``."""
+        if start is not None:
+            _git(self.seed, "checkout", "-q", "-B", branch, start)
+        sha = _commit(self.seed, {f"{text}.txt": text}, text)
+        _git(self.seed, "push", "-q", "-f", remote, f"HEAD:refs/heads/{branch}")
+        self.expected = self.remotes()
+        return sha
+
+    def ref(self, name: str, cwd: Optional[Path] = None) -> str:
+        return _git(cwd or self.checkout, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False)
+
+    def remotes(self) -> list[str]:
+        return [_git(bare, "for-each-ref") for bare in self.bares.values()]
+
+    def run_git(self, args: list[str], **kwargs: Any) -> Any:
+        from factonio.repos.git_ops import run_git_default
+
+        self.git_calls.append(args)
+        if "push" in args:
+            raise AssertionError(f"a push: {args}")
+        if args[0] in ("ls-remote", "fetch"):
+            name = args[args.index("--") + 1]
+            if name in self.offline:
+                return OFFLINE
+            args = [str(self.bares[a]) if a == name else a for a in args]
+        return run_git_default(args, **kwargs)
+
+    def forge(self, args: list[str], **_: Any) -> Any:
+        if args[:2] == ["repo", "view"]:
+            assert args[2] == self.config["fork_repo"], args
+            body: Any = {"defaultBranchRef": {"name": self.fork_default}, "url": self.fork_url, "visibility": "PUBLIC"}
+        elif args[0] == "api" and args[-1].startswith("projects/"):
+            body = {"default_branch": self.fork_default, "web_url": self.fork_url}
+        else:
+            body = [[]]
+        return OFFLINE if self.fork_default is None else subprocess.CompletedProcess(args, 0, json.dumps(body), "")
+
+    def start(self, title: str = "Collect", **kw: Any) -> dict[str, Any]:
+        from factonio.orchestrator import start_workstream
+
+        return start_workstream(self.slug, f"{title} the work", title=title, **{"integration_branch": "integ", **kw})
+
+    def build(self, ws: str, unit: str = "one", **kw: Any) -> dict[str, Any]:
+        from factonio.orchestrator import spawn_build_card
+
+        return spawn_build_card(self.slug, ws, f"Unit {unit}", "Do it.", unit=unit, **kw)
+
+    def status(self, ws: str) -> dict[str, Any]:
+        from factonio.orchestrator import workstream_status
+
+        return workstream_status(workstream=ws)
+
+    def finish(self, card: str, **handoff: Any) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            kb.complete_task(conn, card, result="ok", summary="done", force=True, metadata=handoff)
+
+    def cards(self) -> list[Any]:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            return kb.list_tasks(conn)
+
+    def card(self, card_id: str) -> Any:
+        return next(c for c in self.cards() if c.id == card_id)
+
+
+@contextlib.contextmanager
+def _flow(config: dict[str, str] = GITHUB, policy: str = "auto") -> Iterator[_Flow]:
+    with isolated_hermes_home(stores=True) as home, _git_env(), ask_suite._no_worker_env():
+        fx = _Flow(home, config, policy)
+        with mock.patch("factonio.repos._run_git", fx.run_git), \
+                mock.patch("factonio.adapters.forges.github.run_gh", fx.forge), \
+                mock.patch("factonio.adapters.forges.gitlab.run_glab", fx.forge):
+            yield fx
+            assert fx.remotes() == fx.expected, "a remote changed"
+
+
+def _run(*argv: str) -> tuple[int, Any]:
+    code, out, err = cli_tests.TestUpdateCli._cli()("--json", *argv)
+    return code, json.loads(out) if out.startswith("{") else out + err
+
+
+class TestIntegrationWorkflowFlow(unittest.TestCase):
+    def test_start_seeds_an_absent_fork_branch_from_the_upstream_default_locally_only(self) -> None:
+        for config in (GITHUB, GITLAB):
+            with self.subTest(upstream=config["upstream"]), _flow(config) as fx:
+                res = ask_suite._tool("factonio_start")({"repo": fx.slug, "request": "Collect", "integration_branch": "integ"})
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(fx.ref("integ"), fx.main)
+                [row] = _trail_rows("start_workstream")
+                self.assertEqual(row["evidence"]["integration_branch"], "integ")
+                self.assertEqual(row["evidence"]["integration_fork"]["repo"], config["fork_repo"])
+                self.assertEqual((res["integration_branch"], res["binding_revision"]), ("integ", row["id"]))
+                status = fx.status(res["workstream"])
+                self.assertEqual({k: status[k] for k in status if k.startswith(("integration_", "binding_"))}, {
+                    "integration_remote": "fork", "integration_repo": config["fork_repo"], "integration_branch": "integ",
+                    "integration_publish_policy": "ask", "integration_merge_policy": "ask",
+                    "binding_revision": row["id"], "integration_state": "bound"})
+
+    def test_cli_start_refreshes_the_local_branch_from_the_fork_tip(self) -> None:
+        with _flow() as fx:
+            _git(fx.checkout, "branch", "integ", "origin/main")
+            tip = fx.advance("fork", "integ", "unit")
+            code, res = _run("start", fx.slug, "Collect", "--integration-branch", "integ")
+            self.assertEqual((code, fx.ref("integ")), (0, tip), res)
+            self.assertEqual(_git(fx.checkout, "for-each-ref", "refs/remotes/fork"), "", "no tracking ref is written")
+            code, out, _ = cli_tests.TestUpdateCli._cli()("status", "--workstream", res["workstream"])
+            self.assertIn("Integration: integ | Fork: me/app (remote fork) | Publish: ask | Merge: ask", out)
+
+    def test_a_clean_worktree_on_the_branch_follows_the_fast_forward(self) -> None:
+        with _flow() as fx:
+            _git(fx.checkout, "checkout", "-q", "-b", "integ")
+            tip = fx.advance("fork", "integ", "unit")
+            fx.start()
+            self.assertEqual((fx.ref("integ"), _git(fx.checkout, "status", "--porcelain")), (tip, ""))
+            self.assertTrue((fx.checkout / "unit.txt").is_file())
+
+    def test_a_repeated_start_keeps_the_binding_and_its_revision(self) -> None:
+        with _flow() as fx:
+            first = fx.start(issue_number=7)
+            for kw in ({}, {"integration_branch": None}):
+                again = fx.start(issue_number=7, **kw)
+                self.assertEqual(again["workstream"], first["workstream"])
+                status = fx.status(first["workstream"])
+                self.assertEqual((status["integration_branch"], status["binding_revision"]),
+                                 ("integ", first["binding_revision"]))
+
+    def test_every_bound_build_is_local_only_on_the_local_tip_under_either_policy(self) -> None:
+        from factonio.repos.worktree_ownership import is_factonio_worker_branch
+
+        for policy in ("ask", "auto"):
+            with self.subTest(policy=policy), _flow(policy=policy) as fx:
+                fx.advance("origin", "integ", "decoy", start="main")  # a same-named upstream branch is never the base
+                tip = fx.advance("fork", "integ", "unit", start="main")
+                ws = fx.start()["workstream"]
+                _git(fx.checkout, "update-ref", "refs/remotes/origin/integ", fx.main)
+                direct = fx.start("Quick", mode="quick")
+                for res in (fx.build(ws), fx.build(ws, "two", base_branch="integ"), direct):
+                    card = fx.card(res["task_id"])
+                    self.assertEqual((res["base_branch"], res["completion_contract"], card.completion_contract),
+                                     ("integ", "local-only", "local-only"))
+                    self.assertEqual((card.branch_name, fx.ref(card.branch_name)), (res["branch_name"], tip))
+                    self.assertTrue(is_factonio_worker_branch(card.branch_name), "worktree cleanup owns the branch")
+                    self.assertIn("- Integration base branch: `integ` (local; fork `me/app`)", card.body)
+                    for never in ("git push", "gh pr create", "origin/integ", "Stacked", "Target base branch"):
+                        self.assertNotIn(never, card.body)
+                self.assertIs(fx.build(ws, "three")["is_stacked"], False)
+
+    def test_a_retry_keeps_work_built_for_the_same_branch(self) -> None:
+        for policy in ("ask", "auto"):
+            with self.subTest(policy=policy), _flow(policy=policy) as fx:
+                ws = fx.start()["workstream"]
+                first = fx.build(ws)
+                _git(fx.checkout, "checkout", "-q", first["branch_name"])
+                done = _commit(fx.checkout, {"work.txt": "w"}, "work")
+                _git(fx.checkout, "checkout", "-q", "main")
+                fx.finish(first["task_id"], repo="acme/app", branch=first["branch_name"], base_branch="integ", head_sha=done)
+                retry = fx.build(ws, seed_branch=first["branch_name"])
+                self.assertEqual((fx.ref(retry["branch_name"]), retry["base_branch"]), (done, "integ"))
+                self.assertIn("proves red against `refs/heads/integ`", fx.card(retry["task_id"]).body)
+
+    def test_a_retry_of_selected_findings_continues_the_reviewed_local_branch_only(self) -> None:
+        from factonio.verification.review_correction import ReviewTarget
+
+        finding = {"id": "t_a#1", "card_id": "t_a", "run_id": 1, "by": "Code Check", "evidence": {"rule": "r"}}
+        with _flow() as fx:
+            ws = fx.start()["workstream"]
+            first = fx.build(ws)
+            fx.finish(first["task_id"], repo="acme/app", branch=first["branch_name"], base_branch="integ", head_sha=fx.main)
+
+            def select(*target: Any) -> Any:
+                build = {"id": first["task_id"], "body": fx.card(first["task_id"]).body}
+                return mock.patch("factonio.orchestrator.finding_retry.select_findings",
+                                  return_value=(ReviewTarget(*target, fx.main), build, [finding]))
+
+            for target in ((9, None, "integ"), (None, first["branch_name"], "main")):
+                with self.subTest(target=target), select(*target), self.assertRaises(ValueError):
+                    fx.build(ws, retry_finding_ids=["t_a#1"])
+            with select(None, first["branch_name"], "integ"):
+                retry = fx.build(ws, retry_finding_ids=["t_a#1"])
+            body = fx.card(retry["task_id"]).body
+            self.assertEqual((retry["base_branch"], retry["seed_branch"]), ("integ", first["branch_name"]))
+            self.assertIn("Local-Only Delivery (integration branch)", body)
+            self.assertNotIn("Change Publication", body)
+
+    def test_the_owner_attaches_changes_and_clears_from_cli_and_dashboard(self) -> None:
+        with _flow() as fx:
+            ws = fx.start(integration_branch=None)["workstream"]
+            client, auth = _client()
+            status = fx.status(ws)
+            self.assertEqual((status["integration_state"], status["integration_branch"]), ("unbound", None))
+            seen = [status["binding_revision"]]
+            for branch in ("integ", "next", "integ", None):
+                res = client.patch(API.format(ws), headers=auth, json={
+                    "confirmed": True, "integration_branch": branch, "binding_revision": seen[-1]})
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(res.json(), {"ok": True, "workstream": ws, "integration_branch": branch,
+                                              "binding_revision": fx.status(ws)["binding_revision"]})
+                seen.append(res.json()["binding_revision"])
+            self.assertEqual(len(set(seen)), 5, "every change has a new revision, a return to an earlier branch too")
+            code, res = _run("integration-branch", ws, "--set", "integ")
+            self.assertEqual((code, res["integration_branch"], res["changed"]), (0, "integ", True), res)
+            code, again = _run("integration-branch", ws, "--set", "integ")
+            self.assertEqual((code, again["binding_revision"], again["changed"]), (0, res["binding_revision"], False))
+            self.assertEqual((_run("integration-branch", ws, "--clear")[0], fx.status(ws)["integration_state"]), (0, "unbound"))
+            rows = _trail_rows("integration_binding")
+            self.assertEqual([(r["actor"], r["evidence"]["integration_branch"]) for r in reversed(rows)], [
+                ("human", "integ"), ("human", "next"), ("human", "integ"), ("human", None), ("cli", "integ"), ("cli", None)])
+
+    def test_the_owner_restores_a_deleted_local_branch_without_a_new_revision(self) -> None:
+        with _flow() as fx:
+            res = fx.start()
+            _git(fx.checkout, "branch", "-D", "integ")
+            with self.assertRaisesRegex(ValueError, "local integration branch 'integ' is missing"):
+                fx.build(res["workstream"])
+            code, out = _run("integration-branch", res["workstream"], "--set", "integ")
+            self.assertEqual((code, out["binding_revision"], fx.ref("integ")), (0, res["binding_revision"], fx.main), out)
+            self.assertTrue(fx.build(res["workstream"])["ok"])
+
+
+class TestIntegrationWorkflowGuard(unittest.TestCase):
+    def _refused_start(self, fx: _Flow, message: str, **kw: Any) -> None:
+        before = (len(fx.cards()), len(_trail_rows("start_workstream")), _git(fx.checkout, "for-each-ref", "refs/heads"))
+        with self.assertRaisesRegex(ValueError, message) as caught:
+            fx.start(**kw)
+        self.assertNotIn(SECRET, str(caught.exception))
+        self.assertEqual((len(fx.cards()), len(_trail_rows("start_workstream")),
+                          _git(fx.checkout, "for-each-ref", "refs/heads")), before)
+
+    def test_only_an_exact_branch_apart_from_both_defaults_binds(self) -> None:
+        with _flow() as fx:
+            for bad in ("", " integ", "integ ", "a..b", "-x", "@{-1}", "HEAD", "main~1", "refs/heads/integ", "a\x00b", "in teg",
+                        "x.lock", "a:b", "holdout/x", 7, True):
+                with self.subTest(bad=bad):
+                    self._refused_start(fx, "", integration_branch=bad)
+            self.assertEqual([c for c in fx.git_calls if c[0] in ("ls-remote", "fetch")], [])
+            self._refused_start(fx, "upstream default branch", integration_branch="main")
+            self._refused_start(fx, "fork's default branch", integration_branch="trunk")
+
+    def test_an_unusable_or_unreadable_fork_admits_no_card(self) -> None:
+        from factonio.repos import update_repo
+
+        with _flow() as fx:
+            fx.fork_default = None
+            self._refused_start(fx, "default branch cannot be read")
+            fx.fork_default, fx.fork_url = "trunk", "https://github.com/me/renamed"
+            self._refused_start(fx, "under another name")
+            fx.fork_url = None
+            for remote in ("fork", "origin"):
+                fx.offline = {remote}
+                self._refused_start(fx, "cannot be read on remote")  # a failed lookup is never an absent branch
+            fx.offline = set()
+            _git(fx.checkout, "remote", "set-url", "fork", GITHUB["origin"])
+            self._refused_start(fx, "integration fork cannot be used")
+            update_repo(fx.slug, actor="cli", integration_remote=None)
+            self._refused_start(fx, "must be configured together")
+
+    def test_a_local_repository_has_no_integration_branch(self) -> None:
+        from factonio.orchestrator import start_workstream
+        from factonio.repos import add_repo
+
+        with _flow() as fx:
+            path = fx.home / "dev" / "solo"
+            _git(fx.home, "init", "-q", str(path))
+            slug = add_repo(None, local_path=str(path), local_only=True)["repo"]["slug"]
+            with self.assertRaisesRegex(ValueError, "integration fork cannot be used"):
+                start_workstream(slug, "x", integration_branch="integ")
+            self.assertEqual(fx.cards(), [])
+
+    def test_local_work_on_the_branch_is_never_moved(self) -> None:
+        def ahead(fx: _Flow) -> None:
+            _git(fx.checkout, "checkout", "-q", "integ")
+            _commit(fx.checkout, {"mine.txt": "m"}, "mine")
+            _git(fx.checkout, "checkout", "-q", "main")
+
+        def dirty(fx: _Flow) -> None:
+            _git(fx.checkout, "checkout", "-q", "integ")
+            (fx.checkout / "init.txt").write_text("edited", encoding="utf-8")
+
+        def rebasing(fx: _Flow) -> None:
+            _git(fx.checkout, "checkout", "-q", "integ")
+            state = fx.checkout / ".git" / "rebase-merge"
+            _git(fx.checkout, "checkout", "-q", "--detach")
+            state.mkdir()
+            (state / "head-name").write_text("refs/heads/integ\n", encoding="utf-8")
+
+        def missing_worktree(fx: _Flow) -> None:
+            _git(fx.checkout, "worktree", "add", "-q", str(fx.home / "gone"), "integ")
+            (fx.home / "gone").rename(fx.home / "moved")
+
+        for name, prepare, message in (
+            ("ahead", ahead, "commits its source lacks"), ("divergent", ahead, "commits its source lacks"), ("dirty", dirty, "uncommitted work"),
+            ("rebasing", rebasing, "could not read or update"), ("missing worktree", missing_worktree, "cannot be updated"),
+        ):
+            with self.subTest(name), _flow() as fx:
+                _git(fx.checkout, "branch", "integ")
+                if name != "ahead":
+                    fx.advance("fork", "integ", "unit")
+                prepare(fx)
+                files = sorted((p.name, p.read_bytes()) for p in fx.checkout.iterdir() if p.is_file())
+                self._refused_start(fx, message)
+                self.assertEqual(sorted((p.name, p.read_bytes()) for p in fx.checkout.iterdir() if p.is_file()), files)
+
+    def test_a_branch_that_moves_during_the_update_is_left_alone(self) -> None:
+        from factonio.repos.integration_mirror import refresh_local_mirror
+
+        with _flow() as fx:
+            _git(fx.checkout, "branch", "integ")
+            tip = fx.advance("origin", "topic", "next")
+            _git(fx.checkout, "fetch", "-q", str(fx.bares["origin"]), "topic")
+            mine = _git(fx.checkout, "commit-tree", "-p", fx.main, "-m", "mine", f"{fx.main}^{{tree}}")
+
+            def racing(args: list[str], **kw: Any) -> Any:
+                if "update-ref" in args:
+                    _git(fx.checkout, "update-ref", "refs/heads/integ", mine)
+                return fx.run_git(args, **kw)
+
+            with mock.patch("factonio.repos._run_git", racing):
+                done = refresh_local_mirror(fx.checkout, "integ", tip)
+            self.assertEqual((done.synced, fx.ref("integ")), (False, mine), done)
+
+    def test_a_start_never_attaches_or_replaces_a_binding(self) -> None:
+        with _flow() as fx:
+            fx.start(issue_number=7)
+            self._refused_start(fx, "Only the owner changes that", issue_number=7, integration_branch="other")
+            fx.start(issue_number=8, integration_branch=None)
+            self._refused_start(fx, "exists without an integration branch", issue_number=8)
+
+    def test_conflicting_build_terms_are_refused_before_any_card(self) -> None:
+        with _flow(policy="ask") as fx:
+            ws = fx.start()["workstream"]
+            count = len(fx.cards())
+            _git(fx.checkout, "branch", "feat/other")
+            for kw in ({"base_branch": "main"}, {"stack_parent_pr": 4}, {"base_branch": "integ", "stack_parent_pr": 4},
+                       {"seed_branch": "feat/other"}, {"seed_branch": "integ"}):
+                with self.subTest(kw=kw), self.assertRaises(ValueError):
+                    fx.build(ws, **kw)
+            self.assertEqual(len(fx.cards()), count)
+
+    def test_work_of_an_earlier_destination_is_neither_replayed_nor_continued(self) -> None:
+        with _flow(policy="ask") as fx:
+            ws = fx.start()["workstream"]
+            old = fx.build(ws, idempotency_key="k")
+            self.assertEqual(fx.build(ws, idempotency_key="k")["task_id"], old["task_id"])
+            fx.finish(old["task_id"], repo="acme/app", branch=old["branch_name"], base_branch="integ", head_sha=fx.main)
+            self.assertEqual(_run("integration-branch", ws, "--set", "next")[0], 0)
+            for kw, message in (({"idempotency_key": "k"}, "use a new key"),
+                                ({"seed_branch": old["branch_name"]}, "was not built for the current integration branch")):
+                with self.subTest(kw=kw), self.assertRaisesRegex(ValueError, message):
+                    fx.build(ws, **kw)
+            self.assertEqual(_run("integration-branch", ws, "--clear")[0], 0)
+            with self.assertRaisesRegex(ValueError, "use a new key"):
+                fx.build(ws, idempotency_key="k")
+
+    def test_a_changed_fork_is_unknown_until_the_owner_binds_again(self) -> None:
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.repos import update_repo
+
+        with _flow() as fx:
+            ws = fx.start()["workstream"]
+            _git(fx.checkout, "remote", "add", "second", "https://github.com/me/second.git")
+            stale = fx.status(ws)["binding_revision"]
+            update_repo(fx.slug, actor="cli", integration_remote="second", integration_repo="me/second")
+            status = fx.status(ws)
+            self.assertEqual((status["integration_state"], status["integration_repo"]), ("unknown", "me/second"))
+            self.assertIn("fork changed", status["integration_error"])
+            for call in (lambda: fx.build(ws), lambda: fx.start(mode="quick", integration_branch=None)):
+                with self.assertRaises(StateUnknown):
+                    call()
+            client, auth = _client()
+            body = {"confirmed": True, "integration_branch": None, "binding_revision": stale}
+            self.assertEqual(client.patch(API.format(ws), headers=auth, json=body).status_code, 409)
+            body["binding_revision"] = status["binding_revision"]
+            self.assertEqual(client.patch(API.format(ws), headers=auth, json=body).status_code, 200)
+            self.assertEqual(fx.status(ws)["integration_state"], "unbound")
+
+    def test_bound_work_never_reaches_a_direct_push_or_merge(self) -> None:
+        from factonio.repos import land_change, publish_pr
+
+        with _flow() as fx:
+            ws = fx.start()["workstream"]
+            unit = fx.build(ws)["branch_name"]
+            other = fx.start("Other", integration_branch=None)["workstream"]
+            for branch in (unit, "integ"):
+                for named in (ws, None, other):
+                    with self.subTest(branch=branch, named=named):
+                        res = publish_pr("acme/app", branch, expected_head_sha=fx.main, title="t", workstream=named)
+                        self.assertEqual((res["blocked_by"], res["pushed"]), ("integration_unavailable", False), res)
+            self.assertEqual(land_change("acme/app", 5, expected_head_sha=fx.main, workstream=ws)["check"],
+                             "integration_unavailable")
+
+    def test_a_round_from_before_the_change_never_counts_again(self) -> None:
+        from factonio.repos.pause_gate import forge_pause_refusal, governing_binding
+        from factonio.trail import log_decision
+
+        def verified(ws: str, **target: Any) -> None:
+            log_decision("spawn_verify", workstream=ws, repo_slug=fx.slug, phase="verify", evidence=target, result="spawned")
+
+        with _flow() as fx:
+            ws = fx.start(integration_branch=None)["workstream"]
+            verified(ws, branch="feat/a")
+            verified(ws, pr_number=9)
+            before = governing_binding(ws, "acme/app", "feat/a").revision
+            self.assertIsNone(forge_pause_refusal(ws, "acme/app", "feat/a", "publishing"))
+            for flag in (("--set", "integ"), ("--clear",)):
+                self.assertEqual(_run("integration-branch", ws, *flag)[0], 0)
+            self.assertNotEqual(governing_binding(ws, "acme/app", "feat/a").revision, before)
+            for change, action in (("feat/a", "publishing"), (9, "landing")):
+                self.assertEqual((forge_pause_refusal(ws, "acme/app", change, action) or {}).get("blocked_by"),
+                                 "verification_outdated")
+            self.assertIsNone(forge_pause_refusal(ws, "acme/app", "feat/new", "publishing"))
+            verified(ws, branch="feat/a")
+            self.assertIsNone(forge_pause_refusal(ws, "acme/app", "feat/a", "publishing"))
+
+    def test_the_dashboard_route_fails_closed_with_safe_details(self) -> None:
+        with _flow() as fx:
+            ws = fx.start()["workstream"]
+            client, auth = _client()
+            good = {"confirmed": True, "integration_branch": "next", "binding_revision": fx.status(ws)["binding_revision"]}
+            url, rows = API.format(ws), len(_trail_rows("integration_binding"))
+            missing = {k: v for k, v in good.items() if k != "integration_branch"}
+            for body, code in (({**good, "confirmed": "true"}, 422), (missing, 422), ({**good, "extra": 1}, 422), ([], 422),
+                               ({**good, "integration_branch": 7}, 422), ({**good, "integration_branch": "a..b"}, 422),
+                               ({**good, "integration_branch": "main"}, 422), ({**good, "binding_revision": None}, 422),
+                               ({**good, "binding_revision": "r_old"}, 409),
+                               ({**good, "integration_branch": "integ", "binding_revision": "r_old"}, 409)):
+                with self.subTest(body=body):
+                    self.assertEqual(client.patch(url, headers=auth, json=body).status_code, code)
+            self.assertEqual(client.patch(API.format("app-none"), headers=auth, json=good).status_code, 404)
+            self.assertIn(client.patch(url, json=good).status_code, (401, 403))
+            fx.offline = {"fork"}
+            res = client.patch(url, headers=auth, json=good)
+            self.assertEqual(res.status_code, 502, res.text)
+            fx.offline = set()
+            for leak in (SECRET, str(fx.home), "Traceback"):
+                self.assertNotIn(leak, res.text)
+            for origin in WORKER_ORIGINS:
+                with worker_origin(origin):
+                    self.assertEqual(client.patch(url, headers=auth, json=good).status_code, 403)
+            self.assertEqual((len(_trail_rows("integration_binding")), fx.ref("next")), (rows, ""))
+            trail = fx.home / "plugin-data" / "factonio" / "trail.db"
+            trail.rename(trail.with_suffix(".gone"))
+            res = client.patch(url, headers=auth, json=good)
+            self.assertEqual((res.status_code, str(fx.home) in res.text, trail.exists()), (503, False, False), res.text)
+
+    def test_a_worker_or_an_agent_tool_never_changes_a_binding(self) -> None:
+        from factonio.trail import log_decision
+
+        with _flow() as fx:
+            ws = fx.start()["workstream"]
+            for change in (("--set", "next"), ("--clear",)):
+                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_probe"}):
+                    code, res = _run("integration-branch", ws, *change)
+                self.assertEqual((code, res["ok"]), (1, False))
+                self.assertIn("owner-only", res["error"])
+            with self.assertRaisesRegex(ValueError, "reserved"):
+                log_decision(" Integration_Binding ", workstream=ws, evidence={"integration_branch": None}, reject_reserved=True)
+            self.assertEqual(ask_suite._tool("factonio_log_decision")(
+                {"decision": "integration_binding", "workstream": ws, "why": "x"})["ok"], False)
+            self.assertEqual(fx.status(ws)["integration_state"], "bound")
+
+    def test_concurrent_changes_from_one_revision_record_one(self) -> None:
+        from factonio.orchestrator.integration_change import IntegrationRefused, change_integration_branch
+
+        with _flow() as fx:
+            ws = fx.start()["workstream"]
+            revision, barrier, out = fx.status(ws)["binding_revision"], threading.Barrier(2), []
+
+            def change(branch: str) -> None:
+                barrier.wait()
+                try:
+                    out.append(change_integration_branch(ws, branch, actor="cli", binding_revision=revision)["changed"])
+                except IntegrationRefused as exc:
+                    out.append(exc.kind)
+
+            threads = [threading.Thread(target=change, args=(name,)) for name in ("left", "right")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(sorted(map(str, out)), ["True", "conflict"])
+            self.assertEqual(len(_trail_rows("integration_binding")), 1)
+
+    def test_an_unknown_workstream_status_is_not_reported_as_unbound(self) -> None:
+        with _flow() as fx:
+            status = fx.status("app-nobody")
+            self.assertEqual((status["integration_state"], status["integration_branch"]), ("unknown", None))
+            self.assertNotIn("integration_state", fx.status(""))
+
+
+if __name__ == "__main__":
+    unittest.main()

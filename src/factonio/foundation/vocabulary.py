@@ -85,6 +85,11 @@ WORKSTREAM_PAUSE_DECISIONS: tuple[str, ...] = (PAUSE_WORKSTREAM_DECISION, RESUME
 # (reserved); with ``start_workstream`` these are the origin rows naming the one board a Workstream lives on.
 WORKSTREAM_BOARD_DECISION = "workstream_board"
 ORIGIN_DECISIONS: tuple[str, ...] = ("start_workstream", WORKSTREAM_BOARD_DECISION)
+# `trail.db` decision name of an owner's change of a Workstream's integration branch (reserved). It and ``start_workstream``
+# are the only rows that bind one: the newest carrying `BINDING_KEY` governs, in append order, and ``null`` unbinds.
+INTEGRATION_BINDING_DECISION = "integration_binding"
+BINDING_DECISIONS: tuple[str, ...] = ("start_workstream", INTEGRATION_BINDING_DECISION)
+BINDING_KEY, BINDING_FORK_KEY = "integration_branch", "integration_fork"
 # The two owner choices on a Design Card, each keyed by every spelling that records it (the orchestrator's legacy
 # ``design_approved`` / ``design_revision_requested`` included): one source for `design_awaiting` and the once-only rule.
 DESIGN_DECISION_CHOICES: dict[str, str] = {

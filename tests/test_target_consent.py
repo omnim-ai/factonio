@@ -1,7 +1,7 @@
 """One delivery target per consent: which policy governs a publish or land call, what its prompt names, and that only
 the approved terms run. ``-k TargetConsentFlow`` is normal use, ``-k TargetConsentGuard`` refusal and replay.
 
-Bindings are fixture ``start_workstream`` rows (no released command writes one yet) on real checkouts, offline."""
+Bindings are fixture ``start_workstream`` rows on real checkouts, offline."""
 
 from __future__ import annotations
 
@@ -32,7 +32,10 @@ from factonio.verification.delivery_target import (
     DeliveryRegistration,
     DeliveryRequest,
     delivery_route,
+    integration_stamp,
     merge_restriction,
+    recorded_binding,
+    stamped_integration,
 )
 
 SHA, OTHER = "a" * 40, "b" * 40
@@ -837,6 +840,51 @@ class TestTargetConsentGuardCore(unittest.TestCase):
         with self.assertRaises(DeliveryRefused) as caught:
             delivery_route(reg, bind, req)
         return caught.exception.check
+
+    def test_the_newest_row_with_the_key_governs_against_the_fork_registered_now(self) -> None:
+        fork = {"remote": "fork", "repo": "me/app"}
+
+        def row(name: str, *branch: Any, slug: str = "acme-app", **evidence: Any) -> dict[str, Any]:
+            return {"id": name, "repo_slug": slug,
+                    "evidence": {**({"integration_branch": branch[0]} if branch else {}), **evidence}}
+
+        def read(*rows: dict[str, Any], fork: Any = fork) -> DeliveryBinding:
+            return recorded_binding(WS, rows, fork)
+
+        bound, cleared, plain = row("d_1", "integ", integration_fork=fork), row("d_2", None), row("d_3")
+        unread = {"id": "d_4", "repo_slug": "", "evidence": None}
+        self.assertEqual(read(bound, plain), DeliveryBinding("bound", WS, "integ", "d_1", "acme-app", None, "d_1", "me/app"))
+        self.assertEqual((read(row("d_1", "integ")).state, read(row("d_1", "integ")).fork_repo), ("bound", None))
+        self.assertEqual([(b.state, b.branch, b.decision) for b in (
+            read(), read(plain), read(bound, cleared, plain), read(cleared, bound), read(unread, bound))], [
+            ("unbound", None, None), ("unbound", None, None), ("unbound", None, "d_2"), ("bound", "integ", "d_1"),
+            ("bound", "integ", "d_1")])
+        for rows, branch, decision, revision, reason in (
+            ((bound, unread), None, None, False, "unreadable"), ((row("d_5", "a..b"),), None, "d_5", True, "not a branch name"),
+            ((row("d_6", "integ", integration_fork={"repo": "me/old"}),), "integ", "d_6", True, "fork changed"),
+        ):
+            found = read(*rows)
+            self.assertEqual((found.state, found.branch, found.decision, found.revision is not None),
+                             ("unknown", branch, decision, revision))
+            self.assertIn(reason, str(found.reason))
+        self.assertEqual(read(row("d_6", "integ", integration_fork={"repo": "me/old"})).fork_repo, "me/old")
+        self.assertEqual(read(row("d_7", "integ", integration_fork=None)).state, "unknown")
+        revisions = [read().revision, read(fork=None).revision, read(cleared).revision, read(row("d_8", None)).revision,
+                     recorded_binding(FREE, (), fork).revision]
+        self.assertEqual((len(set(revisions)), {len(str(r)) for r in revisions}), (5, {26}))
+        self.assertEqual(read().revision, read(plain).revision)
+
+    def test_a_direct_route_carries_the_revision_of_the_change_that_cleared_the_binding(self) -> None:
+        free = DeliveryRequest("publish", "feat/z", FREE)
+        for decision, want in ((None, None), ("d_2", "r_1")):
+            bind = DeliveryBinding("unbound", FREE, revision="r_1", decision=decision)
+            self.assertEqual(delivery_route(REG, bind, free).binding_revision, want)
+
+    def test_only_the_card_header_stamps_an_integration_base(self) -> None:
+        stamp = integration_stamp("integ", "me/app")
+        self.assertEqual(stamped_integration(f"## Factonio Build Card\n{stamp}\n## Unit\nx"), ("integ", "me/app"))
+        for body in (None, "", f"## Factonio Build Card\n- a\n\n## Unit\n{stamp}", f"## Factonio Build Card\n> {stamp}"):
+            self.assertIsNone(stamped_integration(body))
 
     def test_each_rule_refuses_on_its_own(self) -> None:
         unit, reg, bind = dataclasses.replace, REG, BOUND

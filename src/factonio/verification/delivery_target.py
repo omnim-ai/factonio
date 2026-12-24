@@ -18,10 +18,15 @@ release    fork binding -> upstream default        upstream publish / merge    c
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from dataclasses import asdict, dataclass, replace
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
-from ..foundation.vocabulary import DELIVERY_TARGETS
+from ..foundation.validators import validate_branch_field
+from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_KEY, DELIVERY_TARGETS
+from .panel_parts.stamps import card_header_block
 from .land_gate import needs_approval
 
 OPERATIONS = ("publish", "land", "inspect")  # `inspect` reads the Merge Gate: it routes like `land`, authorizes nothing
@@ -46,8 +51,10 @@ class DeliveryRegistration:
 
 @dataclass(frozen=True)
 class DeliveryBinding:
-    """The integration binding governing a request: ``state`` is ``bound``, ``unbound`` or ``unknown``. ``workstream`` is the bound one, ``revision`` names the decision
-    that recorded it, ``reason`` why the state is ``unknown``."""
+    """The integration binding governing a request: ``state`` is ``bound``, ``unbound`` or ``unknown``. ``workstream`` is
+    the bound one, ``reason`` why the state is ``unknown``. ``revision`` is opaque: the decision that recorded a binding,
+    else a digest of the governing decision and the current fork settings (``None``: the history is unreadable).
+    ``decision`` is that governing decision (``None``: never bound) and ``fork_repo`` the fork it recorded."""
 
     state: str
     workstream: Optional[str] = None
@@ -55,6 +62,8 @@ class DeliveryBinding:
     revision: Optional[str] = None
     repo_slug: Optional[str] = None
     reason: Optional[str] = None
+    decision: Optional[str] = None
+    fork_repo: Optional[str] = None
 
 
 UNBOUND = DeliveryBinding("unbound")
@@ -143,6 +152,58 @@ class DeliveryRefused(PermissionError):
         self.check = check
 
 
+def _state_revision(workstream: str, decision: Optional[str], fork: Optional[Mapping[str, Any]]) -> str:
+    text = json.dumps([workstream, decision, dict(fork) if fork else None], sort_keys=True)
+    return f"r_{hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()[:24]}"
+
+
+def recorded_binding(workstream: str, rows: Sequence[Mapping[str, Any]], fork: Optional[Mapping[str, Any]]
+                     ) -> DeliveryBinding:
+    """The binding ``rows`` (`trail.integration.binding_rows_on`, oldest first) record, checked against ``fork``, the fork
+    settings registered now. The newest row carrying the binding key governs: a later start without it never unbinds,
+    ``null`` does. A newer unreadable row, a stored value that is no branch, or a fork that changed since is ``unknown``."""
+    for row in reversed(rows):
+        evidence = row["evidence"]
+        if evidence is None:
+            return DeliveryBinding("unknown", workstream, reason="a start or binding record is unreadable")
+        if BINDING_KEY in evidence:
+            return _governing(workstream, str(row["id"]), str(row["repo_slug"]), evidence, fork)
+    return DeliveryBinding("unbound", workstream, revision=_state_revision(workstream, None, fork))
+
+
+def _governing(workstream: str, decision: str, slug: str, evidence: Mapping[str, Any],
+               fork: Optional[Mapping[str, Any]]) -> DeliveryBinding:
+    digest, branch = _state_revision(workstream, decision, fork), evidence[BINDING_KEY]
+    if branch is None:
+        return DeliveryBinding("unbound", workstream, revision=digest, repo_slug=slug, decision=decision)
+    try:
+        validate_branch_field(branch, BINDING_KEY)
+    except ValueError:
+        return DeliveryBinding("unknown", workstream, revision=digest, repo_slug=slug, decision=decision,
+                               reason="its recorded integration branch is not a branch name")
+    recorded = evidence.get(BINDING_FORK_KEY)
+    fork_repo = str(recorded.get("repo") or "") if isinstance(recorded, Mapping) else None
+    if BINDING_FORK_KEY in evidence and recorded != fork:
+        return DeliveryBinding("unknown", workstream, branch, digest, slug, decision=decision, fork_repo=fork_repo,
+                               reason="the registered integration fork changed since the branch was bound; the owner "
+                                      "must set the integration branch again")
+    return DeliveryBinding("bound", workstream, branch, decision, slug, decision=decision, fork_repo=fork_repo)
+
+
+# The header stamp of a bound Build Card: its real base, a local branch, and the fork it was created for.
+_INTEGRATION_STAMP_RE = re.compile(r"^- Integration base branch: `([^`\n]+)` \(local; fork `([^`\n]+)`\)[ \t]*$", re.MULTILINE)
+
+
+def integration_stamp(branch: str, fork_repo: str) -> str:
+    return f"- Integration base branch: `{branch}` (local; fork `{fork_repo}`)\n"
+
+
+def stamped_integration(body: Any) -> Optional[tuple[str, str]]:
+    """``(branch, fork)`` of the `integration_stamp` in a Card's trusted header, else ``None``."""
+    found = _INTEGRATION_STAMP_RE.search(card_header_block(body))
+    return (found.group(1), found.group(2)) if found else None
+
+
 def policy_field(operation: str, target: str) -> str:
     """The one registry field governing ``operation`` on ``target`` (reading a Merge Gate reports the merge one)."""
     field = "publish_policy" if operation == "publish" else "merge_policy"
@@ -177,7 +238,7 @@ def push_target(repo: str, remote: Any, push: Optional[tuple[str, str]]) -> Opti
                                     "upstream publish_policy does not cover")
 
 
-def _direct_route(reg: DeliveryRegistration, req: DeliveryRequest) -> DeliveryRoute:
+def _direct_route(reg: DeliveryRegistration, bind: DeliveryBinding, req: DeliveryRequest) -> DeliveryRoute:
     if req.target == "integration" or req.from_integration:
         raise DeliveryRefused("unbound", "this Workstream has no integration branch, so it can only deliver directly "
                                          "to the upstream Repository; omit target")
@@ -195,7 +256,7 @@ def _direct_route(reg: DeliveryRegistration, req: DeliveryRequest) -> DeliveryRo
         host=reg.host, slug=reg.slug, registered_repo=reg.repo, source_repo=reg.repo,
         source_branch=req.change if publish or reg.forge == "local" else None, target_repo=reg.repo,
         base_branch=base, remote=remote, push_repo=push_target(reg.repo, remote, req.push) if publish else None,
-        workstream=req.workstream)
+        workstream=req.workstream, binding_revision=bind.decision and bind.revision)
 
 
 def _check_bound(reg: DeliveryRegistration, bind: DeliveryBinding, req: DeliveryRequest) -> None:
@@ -267,7 +328,7 @@ def delivery_route(reg: DeliveryRegistration, bind: DeliveryBinding, req: Delive
     Workstream never falls back to the direct route."""
     _check_request(req)
     if bind.state == "unbound":
-        return _direct_route(reg, req)
+        return _direct_route(reg, bind, req)
     if bind.state != "bound":
         raise DeliveryRefused("state_unknown", "state_unknown: the Workstream's integration branch cannot be "
                                                f"established ({bind.reason or 'unreadable'})")
