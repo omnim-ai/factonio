@@ -29,11 +29,20 @@ PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 PLAN_CHOICES: tuple[str, ...] = ("approve", "hold", "request-changes")
 # The owner's choice on one exact reviewed plan (`verification.plan_review`): written only by `hermes factonio plan`.
 PLAN_DECISION = "plan_decision"
+# A further merge-only Build past the cap: the question, and the owner's one answer (`hermes factonio merge-only-limit`).
+MERGE_ONLY_REQUEST = "merge_only_request"
+MERGE_ONLY_CHOICE = "merge_only_choice"
+MERGE_ONLY_DECISIONS = (MERGE_ONLY_REQUEST, MERGE_ONLY_CHOICE)
+# Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the
+# Card run that decided it.
+DECIDING_RUNS = "_deciding_run_ids"
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 # `gh pr merge` strategy flags; `squash` is the global default.
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 # Every method a `land_change` row may record: a local checkout also lands a pure fast-forward.
 LAND_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
+# Where a Change is delivered: the owner's integration fork, or the registered Repository.
+DELIVERY_TARGETS: tuple[str, ...] = ("integration", "upstream")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Hermes's `none` + `VALID_REASONING_EFFORTS`; `none` is a real level (thinking off), never "unset".

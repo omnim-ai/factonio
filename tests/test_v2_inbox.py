@@ -20,6 +20,7 @@ from unittest import mock
 from tests import test_v2_workstreams as fx
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
 from tests._mechanical_verify import _register
+from tests._repo_fixtures import published_bases
 from tests.test_mechanical_verify_dashboard import GATE_HEAD, _gate_result
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -121,13 +122,51 @@ class TestWorkstreamItems(unittest.TestCase):
         approved = _view([fx._card("t_ds", "design", "done", T0)], meta={"governing_trail": [row]})
         self.assertEqual(self.assert_parity(approved), [])
 
-    def test_publish_change_for_a_verified_local_branch(self):
+    @staticmethod
+    def _local_unit(*, code_base: str = "main") -> list[dict[str, Any]]:
         local = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
-        cards = [fx._card("t_b1", "build", "done", T0, local_target=local),
-                 fx._card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="pass"),
-                 fx._card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
-                          verdict="pass")]
-        [item] = self.assert_parity(_view(cards))
+        return [fx._card("t_b1", "build", "done", T0, local_target=local),
+                fx._card("t_vc", "verify-code", "done", T0 + 1, local_target={**local, "base_branch": code_base},
+                         parents=["t_b1"], verdict="pass"),
+                fx._card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
+                         verdict="pass")]
+
+    def test_publish_is_offered_only_on_a_confirmed_remote_base(self):
+        line = "Verified locally · Base branch "
+        absent = "Base branch 'main' does not exist on acme/api"
+        cold = "Base branch 'main' has not yet been confirmed on acme/api."
+        cases = {
+            "present": ("main", {"publish_bases": published_bases()}, "Ready to publish", "warn", None, ""),
+            "missing": ("main", {"publish_bases": published_bases("missing")}, "Blocked", "warn", absent, "missing"),
+            "failed check": ("main", {"publish_bases": published_bases("unknown")}, "Checking", "info", cold,
+                             "not yet confirmed"),
+            "never checked": ("main", {}, "Checking", "info", cold, "not yet confirmed"),
+            "another base": ("main", {"publish_bases": published_bases(base="dev")}, "Checking", "info", cold,
+                             "not yet confirmed"),
+            "another repository": ("main", {"publish_bases": published_bases(repo="acme/web")}, "Checking", "info", cold,
+                                   "not yet confirmed"),
+            "conflicting bases": ("dev", {"publish_bases": published_bases()}, "Checking", "info",
+                                  "The verified base branch for acme/api has not yet been confirmed.", "not yet confirmed"),
+        }
+        reply = fx._card("t_q", "define", "blocked", T0 - 9, block_kind="needs_input", block_reason="Which queue?")
+        for name, (code_base, kw, badge, tone, reason, says) in cases.items():
+            with self.subTest(case=name):
+                view = _view([*self._local_unit(code_base=code_base), reply], **kw)
+                items = _kinds(self.assert_parity(view))
+                self.assertEqual(sorted(items), ["reply_blocked"] if reason else ["publish_change", "reply_blocked"])
+                self.assertEqual(view[0]["needs_you_count"], 1 if reason else 2)
+                served = ws.with_attention(view[0], inbox.workstream_refs(view)["units"])
+                fx._schemas().WorkstreamDetailResponse.model_validate(served)
+                [unit] = served["units"]
+                [action] = [a for a in unit["actions"] if a["kind"] == "publish_change"]
+                self.assertEqual((action["enabled"], action["disabled_reason"]), (reason is None, reason))
+                self.assertEqual(action["pins"].get("base_branch"), "main" if code_base == "main" else None)
+                self.assertEqual((unit["badge"], unit["tone"], unit["activity"], unit["status_line"]),
+                                 (badge, tone, "waiting", line + says) if reason else
+                                 (badge, tone, "needs_you", "Verified branch ready to publish"))
+
+    def test_publish_change_for_a_verified_local_branch(self):
+        [item] = self.assert_parity(_view(self._local_unit(), publish_bases=published_bases()))
         self.assertEqual((item["kind"], item["needs_you"], item["unit_key"], item["reason"]),
                          ("publish_change", True, "local:feat-x", "Verified branch ready to publish"))
         [publish] = item["actions"]

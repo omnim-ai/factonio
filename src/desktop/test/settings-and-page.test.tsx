@@ -1,6 +1,6 @@
-// Settings → Plugins → Factonio registration, the /factonio page shell (Work · Ledger · Insights · Settings, landing on
+// Settings → Plugins → Factonio registration, the /factonio page shell (Work · Ledger · Insights · Resources · Settings, landing on
 // Work), the status-bar Beacon and the `::your-turn` Mark Done flow.
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
 import { Hooks, atLocation, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, mountArea, mountPage, must, normText, patchHost, registerPlugin, setLocation, tick } from './harness'
@@ -80,7 +80,7 @@ describe('plugin registration', () => {
 
 // --- /factonio page shell ---------------------------------------------------------------------
 
-const ORDER = [['work', 'Work'], ['ledger', 'Ledger'], ['insights', 'Insights'], ['settings', 'Settings']]
+const ORDER = [['work', 'Work'], ['ledger', 'Ledger'], ['insights', 'Insights'], ['resources', 'Resources'], ['settings', 'Settings']]
 
 describe('/factonio page shell', () => {
   test('APG tabs in order, landing on Work; only the active panel mounts or fetches', () => {
@@ -96,6 +96,7 @@ describe('/factonio page shell', () => {
       ['true', 0, 'fc2-panel-work', 'fc2-tab-work'],
       ['false', -1, 'fc2-panel-ledger', 'fc2-tab-ledger'],
       ['false', -1, 'fc2-panel-insights', 'fc2-tab-insights'],
+      ['false', -1, 'fc2-panel-resources', 'fc2-tab-resources'],
       ['false', -1, 'fc2-panel-settings', 'fc2-tab-settings'],
     ])
     expect(panelsOf(o)).toEqual([{ tab: 'work', id: 'fc2-panel-work', labelledBy: 'fc2-tab-work' }])
@@ -114,7 +115,7 @@ describe('/factonio page shell', () => {
   test('canonical, legacy and workstream deep links resolve; unknown tabs land on the first visible tab (Work)', () => {
     pageEnv()
     const cases: [string, string][] = [
-      ['#/factonio', 'work'], ['#/factonio?tab=insights', 'insights'], ['#/factonio?tab=ledger', 'ledger'], ['#/factonio?tab=settings', 'settings'],
+      ['#/factonio', 'work'], ['#/factonio?tab=insights', 'insights'], ['#/factonio?tab=resources', 'resources'], ['#/factonio?tab=ledger', 'ledger'], ['#/factonio?tab=settings', 'settings'],
       ['#/factonio?tab=repos', 'settings'], ['#/factonio?tab=repos&section=policy', 'settings'],
       ['#/factonio?tab=overview', 'insights'], ['#/factonio?tab=decisions', 'ledger'], ['#/factonio?tab=repositories', 'settings'],
       ['#/factonio?tab=%20Repositories%20', 'settings'], ['#/factonio?workstream=acme-api-i42', 'ledger'], ['#/factonio?tenant=acme-api-i42', 'ledger'],
@@ -144,7 +145,7 @@ describe('/factonio page shell', () => {
 
   test('keyboard: arrows wrap over visible tabs, Home/End jump, selection follows focus and writes the route', () => {
     pageEnv()
-    const m = mountPage('insights')
+    const m = mountPage('resources')
     let tree = m.render()
     m.focusLog.length = 0
     env.navigations.length = 0
@@ -241,7 +242,27 @@ describe('status-bar Beacon', () => {
     expect([reveals, get(m.render(), hasCls('fc2-beacon')).props['aria-expanded']]).toEqual([[], 'true'])
   })
 
-  test('posts POST /v2/refresh {} once per session, only when v2_refresh is advertised', async () => {
+  test('keeps asking for the global refresh every 60 s while visible: a need can come back without a new visit', async () => {
+    const ticks: [() => void, number | undefined][] = []
+    const interval = spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void, ms?: number) => { ticks.push([fn, ms]); return 0 }) as unknown as typeof setInterval)
+    const clock = spyOn(Date, 'now').mockReturnValue(1_000_000)
+    try {
+      answerStatus(ok(statusOf(attention(0, 0))))
+      const m = mountArea('status-pill', { rest: () => ({ summaries_kicked: false, gate_refresh_kicked: false }) })
+      m.render()
+      const [tickOnce] = ticks.filter(([, ms]) => ms === 60_000).map(([fn]) => fn)
+      const counts = [1_000_000, 1_059_999, 1_060_000, 1_060_001].map(now => { clock.mockReturnValue(now); tickOnce?.(); return m.posts().length })
+      expect(counts).toEqual([1, 1, 2, 2])
+      answerStatus(ok(statusOf(attention(1, 0))))
+      m.render() // a status update keeps the running interval
+      expect(ticks.filter(([, ms]) => ms === 60_000)).toHaveLength(1)
+    } finally {
+      clock.mockRestore()
+      interval.mockRestore()
+    }
+  })
+
+  test('posts POST /v2/refresh {} once on open, only when v2_refresh is advertised', async () => {
     answerStatus(ok(statusOf(attention(0, 0), ['v2_inbox'])))
     const off = mountArea('status-pill', { rest: () => ({}) })
     off.render()

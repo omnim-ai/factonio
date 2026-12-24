@@ -28,7 +28,7 @@ import { SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, hasN
 import { LaneRow, aiLanes, cardLane, isBuild, newestCards } from './SpineLanes'
 import type { Tax } from './SpineLanes'
 import { AiHistory, BuildHistory, MechHistory } from './StageHistory'
-import { BuildRows, CheckRows, MechRows, Panel, WaitingLine, hasPanel, stateWord, undecided, waitingPhases } from './StageRows'
+import { BuildRows, CheckRows, MechRows, Panel, WaitingLine, hasPanel, keyedChecks, stateWord, undecided, waitingPhases } from './StageRows'
 
 export type StageCode = StageV2['stage']
 
@@ -57,7 +57,7 @@ function CheckList({ ctx, checks, last = null }: { ctx: PluginContext; checks: r
   if (checks.length === 0) return null
   const old = last?.historical === true
   return <ul className="fc2-ck-list">
-    {checks.map(c => <li key={`${c.group}/${c.name}`} className="fc2-ck" data-state={old ? 'pending' : c.state} data-name={c.name}>
+    {keyedChecks(checks).map(([key, c]) => <li key={key} className="fc2-ck" data-state={old ? 'pending' : c.state} data-name={c.name}>
       <StateGlyph key="g" state={old ? 'pending' : c.state} hint={old ? UNCONFIRMED : 'waiting'} label={`${c.name} ${old ? lastOf(last, stateWord(c.state)) : stageStateWord(c.state, 'waiting')}`} />
       <code key="n" className="fc2-mono">{c.name}</code>
       <span key="x" className="fc2-ck-x">
@@ -170,7 +170,7 @@ function MechDetail({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   return [
     current ? <MechRows key="r" unit={unit} /> : <More key="n">{stageIdle(unit, 'mechanical_verification')}</More>,
     <CheckList key="l" ctx={ctx} checks={open} />,
-    ...open.filter(c => c.repro_command).map(c => <CopyCommand key={`r/${c.name}`} ctx={ctx} command={c.repro_command ?? ''} what="repro command" />),
+    ...keyedChecks(open.filter(c => c.repro_command)).map(([key, c]) => <CopyCommand key={`r/${key}`} ctx={ctx} command={c.repro_command ?? ''} what="repro command" />),
     unit.fast_path ? <More key="f">{'Fast path earned: Code Check runs in fast-path mode.'}</More> : null,
     <MechHistory key="h" unit={unit} />,
   ]

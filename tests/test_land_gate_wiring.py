@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sqlite3
@@ -382,11 +383,14 @@ class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
     def test_consent_kwargs(self):
         from factonio.entrypoints.agent_tools_policy import consent_kwargs
 
-        self.assertEqual(consent_kwargs("factonio_land_change", None), {})
-        key = ("factonio_land_change", "acme-sample", "21", SHA)
-        self.assertEqual(consent_kwargs("factonio_land_change", key), {"merge_policy": "ask", "approved_head_sha": SHA})
-        self.assertEqual(consent_kwargs("factonio_publish_change", ("factonio_publish_change", "s", "b", OTHER)),
-                         {"publish_policy": "ask", "approved_head_sha": OTHER})
+        self.assertEqual(consent_kwargs(None), {})
+        land = self.gate._resolved("factonio_land_change", self.merge_args).decision
+        publish = self.gate._resolved("factonio_publish_change",
+                                      {**self.publish_args, "expected_head_sha": OTHER}).decision
+        self.assertEqual(consent_kwargs(land), {"merge_policy": "ask", "approved_head_sha": SHA})
+        self.assertEqual(consent_kwargs(publish), {"publish_policy": "ask", "approved_head_sha": OTHER})
+        auto = dataclasses.replace(land, route=dataclasses.replace(land.route, policy="auto"))
+        self.assertEqual(consent_kwargs(auto), {})
 
     def test_policy_gate_and_clearance_ask_land_gate_whether_approval_is_needed(self):
         from factonio.entrypoints import agent_tools_policy
@@ -399,7 +403,8 @@ class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
             self.assertEqual(decide(policy="ask", **base), "allow")
         with mock.patch.object(self.gate, "needs_approval", return_value=False), \
                 mock.patch.object(self.gate, "consume_authorized_escalation") as consume:
-            self.assertIsNone(self.gate.require_policy_clearance("factonio_land_change", self.merge_args))
+            cleared = self.gate.require_policy_clearance("factonio_land_change", self.merge_args)
+        self.assertEqual(cleared, self.gate._resolved("factonio_land_change", self.merge_args).decision)
         consume.assert_not_called()
 
     def test_an_approved_tool_call_lands_under_the_approved_exact_head(self):
@@ -798,7 +803,6 @@ class TestRepoRoundsIndex(unittest.TestCase):
             expected = [r["id"] for r in rows if r["decision"] == "spawn_verify"
                         and sg._round_matches(r["evidence"], target, links)]
             self.assertEqual([r["id"] for r, _ in index.rounds_of(target)], expected, target)
-            self.assertEqual([r["id"] for r in sg.target_rounds(rows, target)], expected, target)
             found[json.dumps(target)] = [by_id[i]["evidence"]["pr_number"] for i in expected]
         self.assertEqual(sorted(set(map(str, found['{"pr_number": 21}']))), ["21", "21.0", "None"])  # linked too
         self.assertEqual(set(map(str, found['{"branch": "feat/a"}'])), {"None"})
@@ -832,7 +836,7 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         with mock.patch("factonio.repos._run_gh", gh):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
         self.assertEqual((res["merged"], res["check"]), (False, "specialist_review"), res)  # a round without roster
-        cards = _round(POLICY, verify_code_task_id=code, verify_behavior_task_id=behavior)
+        cards = _round(POLICY, workstream="t-m", verify_code_task_id=code, verify_behavior_task_id=behavior)
         _finish(cards["sdk"], "pass", "sdk")
         with mock.patch("factonio.repos._run_gh", gh):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)
@@ -881,20 +885,20 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         _complete(code, "pass")
         _complete(behavior, "pass")
         _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA)
-        older = _trail_rows("spawn_verify")[0]  # round A: built-in checks pass, no roster
+        older = publish_verify.read_landing_round(REPO, {"pr_number": 21})  # round A: built-in checks pass, no roster
         code_b = _verify_card("code")
         _complete(code_b, "reject")
-        cards = _round(POLICY, verify_code_task_id=code_b)  # round B at the same head: specialist pass
+        cards = _round(POLICY, workstream="t-m", verify_code_task_id=code_b)  # round B at the same head: specialist pass
         _finish(cards["sdk"], "pass", "sdk")
         gh = FakeGh()
         with mock.patch("factonio.repos._run_gh", gh), \
-                mock.patch.object(publish_verify, "_latest_spawn_verify", return_value=(True, older)):
+                mock.patch.object(publish_verify, "read_landing_round", return_value=older):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)  # a round recorded between the two reads
         self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "specialist_review", []), res)
         self.assertIn("not the Verify round the built-in checks judged", res["error"])
 
     def test_local_landing_binds_the_round_of_its_built_in_cards(self):
-        from factonio.repos import add_repo, land_change
+        from factonio.repos import add_repo, land_change, publish_verify
 
         with isolated_hermes_home() as home, _git_env():
             repo = _local_git(home, branch="main")
@@ -906,9 +910,12 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
 
             _set_repo_field("local-app", specialist_reviewers=POLICY)
             code, behavior = seed_local_verification("local/app", "feat/y", sha, "main")
-            cards = _round(POLICY, pr=None, branch="feat/y", head=sha, repo="local/app", slug="local-app")
+            older = publish_verify.read_landing_round("local/app", {"branch": "feat/y"})  # no round recorded yet
+            cards = _round(POLICY, pr=None, branch="feat/y", head=sha, repo="local/app", slug="local-app",
+                           workstream="t-pub")
             _finish(cards["sdk"], "pass", "sdk", head=sha)
-            with mock.patch("factonio.repos._run_gh", _NoGh()):
+            with mock.patch("factonio.repos._run_gh", _NoGh()), \
+                    mock.patch.object(publish_verify, "read_landing_round", return_value=older):  # it lands in between
                 refused = land_change("local-app", "feat/y", expected_head_sha=sha, delete_branch=False,
                                       workstream="t-pub")
             self.assertEqual((refused["merged"], refused["check"]), (False, "specialist_review"), refused)

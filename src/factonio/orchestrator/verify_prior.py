@@ -9,7 +9,7 @@ import sqlite3
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-from ..trail import query_decisions_in_append_order
+from ..trail import merge_only_card_ids, query_decisions_in_append_order
 from ..verification.findings_ledger import (
     REPRO_CONTRACT_STAMP, VERIFICATION_FIX, VERIFY_LANES, build_card_count, build_findings_ledger,
     completed_verdict_lanes, non_code_recurrences, parse_prior_findings_stamp, parse_prior_sources_stamp,
@@ -17,6 +17,7 @@ from ..verification.findings_ledger import (
     requires_repro_detail, resolved_recurrences, review_reports, surface_rule_section, unit_builds,
     verdict_report_section,
 )
+from ..verification.merge_only import repair_cards
 from ..verification.review_correction import (
     REVIEW_CONTRACT_STAMP, build_corrections, render_review_history, requires_review_contract,
 )
@@ -29,7 +30,7 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
 
     A lane gets a list (possibly empty) only when the Unit already has a completed Verdict of that lane; ``None``
     means its Cards carry no Prior Findings. History comes from the same read: the lane's own completed Verdicts and,
-    for Code Check, the newest Build's corrections. An unreadable `kanban.db` or parent-link table refuses
+    for Code Check, the newest Build's corrections (never a merge-only Build's). An unreadable `kanban.db` or parent-link table refuses
     (``ValueError``) before any Verify Card or `spawn_verify` row exists.
     """
     status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
@@ -43,7 +44,7 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
         ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
         recorded = recorded_findings(cards, runs, unit=unit)
         out.update({lane: prior_findings(ledger, lane, recorded) for lane in lanes})
-        builds, reports = unit_builds(cards, unit), review_reports(cards, runs, unit=unit)
+        builds, reports = unit_builds(repair_cards(cards, merge_only_card_ids()), unit), review_reports(cards, runs, unit=unit)
         corrections = build_corrections(str(builds[-1]["id"]), runs.get(builds[-1]["id"])) if builds else None
         out["history"] = {lane: render_review_history(lane, ledger["entries"], reports, corrections, hidden)
                           for lane in lanes}

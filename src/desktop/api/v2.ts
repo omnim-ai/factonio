@@ -4,6 +4,7 @@
 import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-sdk'
 import type {
   EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsContributorResponse, InsightsDetailResponse, InsightsPerformanceResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoDetailV2, RepoHarnessV2, ReposResponse,
+  ResourceConfirmRequest, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse,
   StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkstreamDetailResponse, WorkstreamListResponse,
 } from '../types/api.generated'
 
@@ -182,6 +183,12 @@ export const getRepos = (ctx: Rest) => ctx.rest<ReposResponse>('/v2/repos')
 export const getRepo = (ctx: Rest, slug: string) => ctx.rest<RepoDetailV2>(`/v2/repos/${seg(slug)}`)
 export const getRepoHarness = (ctx: Rest, slug: string) => ctx.rest<RepoHarnessV2>(`/v2/repos/${seg(slug)}/harness`)
 export const getPolicy = (ctx: Rest) => ctx.rest<PolicyResponse>('/v2/policy')
+/** Both resource requests are bounded: a hung read never stops the refresh schedule, a hung write never locks the editor. */
+const RESOURCE_TIMEOUT_MS = 30_000
+export const getResources = (ctx: Rest) => ctx.rest<ResourcesResponse>('/v2/resources', { timeoutMs: RESOURCE_TIMEOUT_MS })
+/** The whole-list replacement: a preview (`confirmed: false`), or the save of exactly the previewed terms. */
+export const putResources = (ctx: Rest, body: ResourcePreviewRequest | ResourceConfirmRequest) =>
+  ctx.rest<ResourceReplacementResponse>('/v2/resources', { method: 'PUT', body, timeoutMs: RESOURCE_TIMEOUT_MS })
 export const getInsights = (ctx: Rest, query?: InsightsQuery) => ctx.rest<InsightsResponse | InsightsPerformanceResponse>(withQuery('/v2/insights', QUERY_PARAMS.insights, query))
 /** One bucket's comparison and contributor page (`cursor`), or with `key` that one contributor. */
 export const getInsightsDetail = (ctx: Rest, query: InsightsDetailQuery) =>
@@ -242,14 +249,14 @@ export function taxonomyLabel(taxonomy: TaxonomyResponse | null | undefined, gro
 
 export const REFRESH_WORKSTREAM_MS = 60_000
 
-interface RefreshState { opened: boolean; last: Map<string, number> }
+interface RefreshState { globalAt: number; last: Map<string, number> }
 
 const refreshes = new WeakMap<object, RefreshState>()
 
 function refreshState(ctx: Rest): RefreshState {
   let s = refreshes.get(ctx)
   if (s === undefined) {
-    s = { opened: false, last: new Map() }
+    s = { globalAt: 0, last: new Map() }
     refreshes.set(ctx, s)
   }
   return s
@@ -257,11 +264,11 @@ function refreshState(ctx: Rest): RefreshState {
 
 const quietly = (p: Promise<unknown>) => { p.catch(() => undefined) }
 
-/** `POST /v2/refresh {}` at most once per plugin session, only when `v2_refresh` is advertised. */
-export function refreshOnOpen(ctx: Rest, status: Pick<StatusResponse, 'capabilities'> | null | undefined): boolean {
+/** `POST /v2/refresh {}` at most once per 60 s, only when `v2_refresh` is advertised. */
+export function refreshAll(ctx: Rest, status: Pick<StatusResponse, 'capabilities'> | null | undefined, nowMs: number = Date.now()): boolean {
   const s = refreshState(ctx)
-  if (s.opened || !hasCapability(status, 'v2_refresh')) return false
-  s.opened = true
+  if (nowMs < s.globalAt + REFRESH_WORKSTREAM_MS || !hasCapability(status, 'v2_refresh')) return false
+  s.globalAt = nowMs
   quietly(postRefresh(ctx))
   return true
 }

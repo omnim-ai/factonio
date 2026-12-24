@@ -212,6 +212,8 @@ def _print_harness_run_mechanical_checks(res: dict[str, Any]) -> None:
         print(f"  {key}: {la.get(key)}")
     for err in res.get("errors") or []:
         print(f"  Error: {err}")
+    for warn in res.get("warnings") or []:
+        print(f"  Warning: {warn}")
 
 
 def _fmt_cmd(cmd: Any) -> str:

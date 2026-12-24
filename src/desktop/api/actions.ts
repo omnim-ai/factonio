@@ -4,7 +4,7 @@
 import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
 import type { ActionV2 } from '../types/api.generated'
 import { DESIGN_DECISION_ACTIONS, keepDesignOutcome } from './designOutcome'
-import { PendingLocks } from './locks'
+import { PendingLocks, refusalsFor, useRefusals } from './locks'
 import { host, useEffect, useState } from './runtime'
 import { V2_KEY, parseV2Error } from './v2'
 import type { V2ClientError } from './v2'
@@ -90,6 +90,10 @@ function announce(ctx: object, action: ActionV2, result: unknown): void {
   else host.notify({ kind: 'success', message: `${action.label} · done` })
 }
 
+/** The store kind of each action's last failed post, by `actionId` (its pins included). It outlives the control that
+ *  posted: a refresh may move or disable the action while its explanation still has to be read. */
+const FAILED_POST = 'action'
+
 export class ActionExecutor {
   private readonly inflight = new PendingLocks()
   /** The in-flight actions by `actionId`, for surfaces that show what is outstanding beside the control. */
@@ -124,10 +128,12 @@ export class ActionExecutor {
   async run(action: ActionV2, values: InputValues, client: Pick<QueryClient, 'invalidateQueries'> | null): Promise<ActionOutcome> {
     if (!action.enabled) return { ok: false, error: { status: null, code: 'disabled', message: action.disabled_reason ?? UNAVAILABLE } }
     if (!isSafeEndpoint(action.endpoint)) return { ok: false, error: { status: null, code: 'invalid_action', message: UNAVAILABLE } }
+    const id = actionId(action)
+    const failures = refusalsFor(this.ctx, FAILED_POST)
+    failures.set(id, null)
     const fields = inputErrors(action, values)
     const first = Object.values(fields)[0]
     if (first !== undefined) return { ok: false, error: { status: null, code: 'invalid_request', message: first }, fields }
-    const id = actionId(action)
     if (this.inflight.has(id)) return { ok: false, skipped: true }
     this.running.set(id, action)
     this.inflight.claim(id)
@@ -141,6 +147,7 @@ export class ActionExecutor {
       return { ok: true, result }
     } catch (err) {
       const error = parseV2Error(err)
+      failures.set(id, error.message)
       if (refreshesOnStale(action, error)) refreshStale(client, error.message)
       return { ok: false, error }
     } finally {
@@ -161,6 +168,9 @@ export function actionExecutorFor(ctx: Pick<PluginContext, 'rest'>): ActionExecu
   }
   return ex
 }
+
+/** Why each action's last post failed (by `actionId`), whichever surface sent it, until it is tried again. */
+export const useFailedPosts = (ctx: object) => useRefusals(ctx, FAILED_POST)
 
 /** This context's executor; the caller re-renders whenever any of its actions starts or settles. */
 export function useActionExecutor(ctx: Pick<PluginContext, 'rest'>): ActionExecutor {

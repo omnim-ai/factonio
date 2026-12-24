@@ -132,6 +132,9 @@ class StackGh:
         if args[:2] == ["pr", "view"]:
             return _proc(json.dumps(self.views[int(args[2])]))
         if args[:2] == ["pr", "edit"]:
+            number = int(args[2])
+            if number in self.views and not self.edit_rc:
+                self.views[number] = {**self.views[number], "baseRefName": args[args.index("--base") + 1]}
             return _proc("", rc=self.edit_rc, stderr="edit failed" if self.edit_rc else "")
         if args[:2] == ["pr", "list"]:
             return _proc(json.dumps(self.children))
@@ -433,7 +436,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
     def test_spawn_excludes_managed_worktrees_before_creating_the_card_and_replay_skips_it(self):
         from factonio import repos
         from factonio.foundation import store_kanban
-        from factonio.orchestrator import build, spawn_build_card
+        from factonio.orchestrator import plan_checkpoint, spawn_build_card
 
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = StackFixture(home)
@@ -451,7 +454,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
                 return real_create(*args, **kw)
 
             with mock.patch("factonio.repos.ensure_worktrees_excluded", ensure), \
-                    mock.patch.object(build, "create_workstream_task", create):
+                    mock.patch.object(plan_checkpoint, "create_workstream_task", create):
                 first = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A", "Do A", idempotency_key="k-a")
                 replay = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A", "Do A", idempotency_key="k-a")
             self.assertEqual(order[:2], [f"ensure:{fx.local}", "create"])
@@ -512,9 +515,11 @@ class TestTrueBaseGateMergeAndPatchId(unittest.TestCase):
             _git(fx.seed, "merge", "-q", "--ff-only", "origin/feat/child")
             _git(fx.seed, "push", "-q", "origin", "feat/parent")
             _git(fx.seed, "checkout", "-q", "main")
+            grandchild = _pr_node(8, "feat/grandchild", "e" * 40, "feat/child")
             gh = StackGh(
-                {7: _pr_node(7, "feat/child", fx.child_sha, "feat/parent")},
-                views={7: {"state": "MERGED", "mergedAt": "2026-11-25T00:00:00Z", "baseRefName": "feat/parent"}},
+                {7: {**_pr_node(7, "feat/child", fx.child_sha, "feat/parent"), "isCrossRepository": False}},
+                views={7: {"state": "MERGED", "mergedAt": "2026-11-25T00:00:00Z", "baseRefName": "feat/parent"},
+                       8: grandchild}, children=[grandchild],
             )
             with mock.patch("factonio.repos._run_gh", gh):
                 res = merge_pr(
@@ -524,6 +529,9 @@ class TestTrueBaseGateMergeAndPatchId(unittest.TestCase):
             self.assertEqual((res["base_branch"], res["is_stacked"], res["delete_branch"]), ("feat/parent", True, False))
             merge_call = next(c for c in gh.calls if c[:2] == ["pr", "merge"])
             self.assertNotIn("--delete-branch", merge_call)
+            self.assertEqual([(c["change_id"], c["outcome"], c["base_branch"]) for c in res["child_protection"]["children"]],
+                             [(8, "branch_kept", "feat/child")])
+            self.assertEqual(gh.edits(), [])
             self.assertTrue(res["local_synced"], res["local_sync_note"])
             self.assertIn("feat/parent", res["local_sync_note"])
             self.assertEqual(_git(fx.local, "rev-parse", "refs/heads/feat/parent"), fx.child_sha)
@@ -531,8 +539,14 @@ class TestTrueBaseGateMergeAndPatchId(unittest.TestCase):
 
             with mock.patch("factonio.repos._run_gh", gh):
                 default = merge_pr("acme/sample", 7, allow_stacked_merge=True)
-            self.assertIn("--delete-branch", [c for c in gh.calls if c[:2] == ["pr", "merge"]][-1])
             self.assertTrue(default["delete_branch"])
+            self.assertFalse(any("--delete-branch" in c for c in gh.calls))
+            protection = default["child_protection"]
+            self.assertEqual((protection["branch_action"], protection["discovery"]), ("kept", "complete"))
+            self.assertEqual([(c["change_id"], c["outcome"], c["base_branch"]) for c in protection["children"]],
+                             [(8, "retargeted", "feat/parent")])
+            self.assertEqual([c[2] for c in gh.edits()], ["8"])
+            self.assertEqual(gh.views[8]["state"], "OPEN")
 
     def test_merge_refuses_stacked_pr_by_default(self):
         from factonio.repos import merge_pr

@@ -1,5 +1,6 @@
 """The owner's plan checkpoint: reviewing the exact current Define result (`TestReview`), deciding on it before any
-Build (`TestCheckpoint`) and returning it to Define (`TestRevision`)."""
+Build (`TestCheckpoint`), returning it to Define (`TestRevision`) and the Design between plan and Build, which stays its
+own decision (`TestIndependentDesign`)."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
+from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import (
     TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows,
 )
@@ -50,6 +52,13 @@ def _board(sql: str, *params: Any) -> None:
         conn.execute(sql, params)
 
 
+# The request text `CHOICE_EFFECTS` was released with: requests recorded under it may still wait for delivery.
+RELEASED_REQUEST = {core.REQUEST_CHANGES: (
+    "This exact plan can no longer be approved. The whole plan goes back to Define in this Workstream as one new Define "
+    "Card with this feedback and the original request, and Build waits until you approve its replacement. No Build starts, "
+    "no Retry is spent and no other approval changes.")}
+
+
 class _Fixture:
     def __init__(self, home: Path) -> None:
         self.home, self.run = home, _cli()
@@ -72,19 +81,46 @@ class _Fixture:
         if acceptance is not None:
             (self.dir / "acceptance.md").write_text(acceptance, encoding="utf-8")
 
-    def complete(self, card: str) -> int:
+    def complete(self, card: str, **meta: Any) -> int:
         """Complete ``card``'s run as a worker's that began a minute ago; the second the board says it started."""
-        _complete(card, None)
+        _complete(card, None, **meta)
         _board("UPDATE task_runs SET started_at = started_at - 60 WHERE id = (SELECT max(id) FROM task_runs WHERE task_id = ?)",
                card)
         with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
             return int(conn.execute("SELECT started_at FROM task_runs WHERE task_id = ? ORDER BY id DESC", (card,)).fetchone()[0])
 
-    def defined(self) -> str:
+    def defined(self, **meta: Any) -> str:
         card = self.start()
         self.write()
-        self.complete(card)
+        self.complete(card, **meta)
         return card
+
+    def tool(self, name: str, **args: Any) -> dict[str, Any]:
+        return dict(json.loads(_tools()[name]["handler"]({"repo": "acme/svc", "workstream": WS, **args})))
+
+    def design(self, **args: Any) -> str:
+        """A new Design Card."""
+        result = self.tool("factonio_spawn_design", title="Ledger screen", **args)
+        assert result["ok"], result
+        return str(result["task_id"])
+
+    def designed(self, **args: Any) -> str:
+        """A completed Design Card that wrote its own `DESIGN.md`."""
+        card = self.design(**args)
+        self.finish_design(card)
+        return card
+
+    def finish_design(self, card: str) -> None:
+        """Write ``card``'s `DESIGN.md` where its own header says and complete it."""
+        [output] = re.findall(r"^- (?:Canonical d|D)esign output directory: `(.+)`$", _get_task(card).body, re.MULTILINE)
+        (Path(output) / "DESIGN.md").write_text(f"# Design of {card}\n", encoding="utf-8")
+        _complete(card, None)
+
+    def decide_design(self, card: Optional[str], decision: str = "design_approved", **args: Any) -> dict[str, Any]:
+        call = {"decision": decision, "phase": "design", "workstream": WS, "card_id": card, "why": "The owner said so", **args}
+        result = dict(json.loads(_tools()["factonio_log_decision"]["handler"](call)))
+        assert result["ok"], result
+        return result
 
     def arena(self) -> tuple[str, str]:
         """``(arena id, judge Card)`` of a Define Arena whose candidates are done."""
@@ -321,11 +357,17 @@ class TestPlanCore(unittest.TestCase):
         self.assertEqual(core.revision_decision(f"## Card\n{stamp}"), "d_0123456789ab")
         for header in ("", stamp.replace("- Rev", "> - Rev"), stamp.replace("d_0123456789ab", "d_x")):
             self.assertIsNone(core.revision_decision(header))
-        card = core.DefineFacts("t_2", "ready", core.DEFINE, None, (), "d_0123456789ab")
+        card = core.DefineFacts("t_2", "ready", core.DEFINE, None, (), decision_id="d_0123456789ab")
         for proven, revision in ((frozenset({("t_2", core.DEFINE)}), core.Revision("t_2", "d_0123456789ab")), (frozenset(), None)):
             result = core.current_producer([card], proven)
             assert isinstance(result, core.NotReady)
             self.assertEqual(result.revision, revision)
+            shown = {policy: core.plan_status(core.Plan(self.TARGET, result, checkpoint=core.Checkpoint(policy)))["next_step"]
+                     for policy in ("ask", "auto")}
+            self.assertEqual(shown["auto"], result.next_step)
+            self.assertNotIn("waits", shown["auto"])
+            wait = " New Design and Build work waits until the owner approves the revised plan." if revision else ""
+            self.assertEqual(shown["ask"], result.next_step + wait)
         self.assertEqual(core.proven_producers([{"decision": "spawn_revision", "result": "spawned", "repo_slug": "acme-svc",
                                                  "card_id": "t_2", "evidence": {}}], "acme-svc"), {("t_2", core.DEFINE)})
 
@@ -364,9 +406,10 @@ class TestPlanCore(unittest.TestCase):
                                                   checkpoint=core.Checkpoint(policy, period, rows)))["next_step"])
         for shown, start in ((step(policy="auto", period=None), "Build does not wait for the owner."),
                              (step("approve"), "The owner approved this exact plan."),
-                             (step(), "Build waits for the owner's approval. The owner reads"),
-                             (step("hold"), "The owner holds this plan, so Build waits."),
-                             (step(period=None), "Build waits for the owner's approval, but the setting was not turned on")):
+                             (step(), "New Design and Build work waits for the owner's approval. The owner reads"),
+                             (step("hold"), "The owner holds this plan, so new Design and Build work waits."),
+                             (step(period=None), "New Design and Build work waits for the owner's approval, but the setting "
+                                                 "was not turned on")):
             with self.subTest(start=start):
                 self.assertTrue(shown.startswith(start), shown)
         self.assertIn("No Define Card delivers the request yet.", step("request-changes"))
@@ -398,7 +441,13 @@ class TestPlanCore(unittest.TestCase):
             request = recorded(*earlier)
             self.assertEqual(core.request_due(plan(*earlier, request), "d_2"), request)
         request = recorded()
+        with mock.patch.object(core, "CHOICE_EFFECTS", RELEASED_REQUEST):
+            released = recorded()
+        self.assertEqual(core.request_due(plan(released), "d_2"), released, "recorded before an upgrade")
+        with mock.patch.object(core, "CHOICE_EFFECTS", {core.REQUEST_CHANGES: "Never released."}):
+            other_terms = recorded()
         refused: dict[str, core.Plan] = {
+            "other terms": plan(other_terms),
             "nothing requested": plan(), "only held": plan(held), "another choice followed": plan(request, held),
             "an unseen earlier choice": plan(held, request), "setting off": plan(request, policy="auto"),
             "new enabling period": plan(request, period="q"), "another Card": plan(recorded(card="t_9")),
@@ -440,6 +489,85 @@ class TestPlanCore(unittest.TestCase):
             "===== spec.md =====\n| One\n| <repository>/x\n===== end of spec.md =====\n"))
         self.assertTrue(core.render_review(plan, "hold").startswith(
             "Plan review: read this exact plan before you confirm 'hold'. Nothing is recorded until you do.\n"))
+
+    def test_when_a_design_is_due_and_which_one_counts(self) -> None:
+        def card(card_id: str = "t_1", status: str = "done", run: int = 1, outcome: Optional[str] = "completed", *,
+                 kind: str = core.DEFINE, version: Optional[str] = "v", follows: bool = True,
+                 key: Optional[str] = None) -> core.DesignFacts:
+            return core.DesignFacts(card_id, status, kind, None, ((run, outcome),), version, follows, key)
+
+        approve, revise = {"t_1": "approve_design"}, {"t_1": "request_design_revision"}
+        candidate = card("t_2", kind=core.CANDIDATE)
+        cases: tuple[tuple[str, list[core.DesignFacts], dict[str, str], dict[str, Any], Optional[str]], ...] = (
+            ("no ui", [], {}, {"ui": False}, None),
+            ("no signal", [], {}, {"ui": None}, None),
+            ("ui, provider off", [], {}, {"enabled": False}, None),
+            ("ui", [], {}, {}, "has none"),
+            ("undecided", [card()], {}, {}, "waits for the owner's Design decision"),
+            ("other Card", [card()], {"t_9": "approve_design"}, {}, "waits for the owner's Design decision"),
+            ("unknown policy", [card()], {}, {"approval": "maybe"}, "waits for the owner's Design decision"),
+            ("approved", [card()], approve, {}, "t_1"),
+            ("approved, archived", [card(status="archived")], approve, {}, "t_1"),
+            ("auto", [card()], {}, {"approval": "auto"}, "t_1"),
+            ("auto, revision", [card()], revise, {"approval": "auto"}, "revision of Design Card t_1"),
+            ("ask, revision", [card()], revise, {}, "revision of Design Card t_1"),
+            ("no stamp", [card(version=None)], approve, {}, "not made for this exact approved plan"),
+            ("other plan", [card(version="w")], approve, {}, "not made for this exact approved plan"),
+            ("blocked run", [card(outcome="blocked")], approve, {}, "has not completed"),
+            ("reopened", [card(status="ready")], approve, {}, "has not completed"),
+            ("commissioned, no ui", [card()], {}, {"ui": False}, "waits for the owner's Design decision"),
+            ("commissioned, off", [card()], {}, {"enabled": False}, "waits for the owner's Design decision"),
+            ("other plan, off", [card(version="w")], approve, {"enabled": False}, None),
+            ("other plan, off, no signal", [card(version="w")], approve, {"enabled": False, "ui": None}, None),
+            ("newer for another plan, off", [card(), card("t_2", version="w")], approve, {"enabled": False}, "t_1"),
+            ("withdrawn, no ui", [card(status="archived", outcome=None)], {}, {"ui": False}, None),
+            ("withdrawn, ui", [card(status="archived", outcome=None)], {}, {}, "has not completed"),
+            ("earlier Define's, no ui", [card(follows=False, version="w")], {}, {"ui": False}, None),
+            ("earlier Define's, no signal", [card(follows=False, version="w")], {}, {"ui": None}, "not made for"),
+            ("unfinished replacement", [card(), card("t_2", "running", 2, None)], approve, {}, "t_2 has not completed"),
+            ("withdrawn replacement", [card(), card("t_2", "archived", 2, None)], approve, {}, "t_2 has not completed"),
+            ("open earlier", [card("t_0", "running", 0, None), card()], approve, {}, "t_1"),
+            ("earlier ran again", [card("t_0", run=2), card()], approve, {}, "t_1"),
+            ("blocked earlier", [card("t_0", "blocked", 0, "blocked"), card()], approve, {}, "t_1"),
+            ("open Arena", [card(), candidate], approve, {}, "has not been judged"),
+            ("open Arena, no ui", [candidate], {}, {"ui": False}, "has not been judged"),
+            ("withdrawn Arena", [card("t_2", "archived", kind=core.CANDIDATE)], {}, {"ui": False}, None),
+            ("judged Arena", [candidate, card(kind=core.SYNTHESIS)], approve, {}, "t_1"),
+        )
+        for name, designs, choices, facts, expected in cases:
+            with self.subTest(name):
+                known = {"ui": True, "enabled": True, "approval": "ask", **facts}
+                try:
+                    found = core.due_design("v", designs, choices, **known)
+                    result = found and found.card_id
+                except core.PlanRefused as exc:
+                    self.assertNotIn(expected, (None, "t_1"), f"nothing refuses this: {exc}")
+                    self.assertIn(str(expected), str(exc))
+                    continue
+                self.assertEqual(result, expected)
+        key, other = "a" * 12, "b" * 12
+        mine, newer = card(key=key), card("t_2", key=other)
+        for name, linked, designs, choices, expected in (
+                ("its own", key, [mine, newer], approve, "t_1"), ("a rejected replacement", key, [mine, newer], {"t_2": revise["t_1"]}, "t_1"),
+                ("rejected since", key, [mine, newer], revise, None), ("undecided", other, [mine, newer], {}, "t_2"),
+                ("reopened", key, [card(status="running", key=key)], approve, None), ("unknown", "c" * 12, [mine], {}, None),
+                ("the shared directory", None, [card()], approve, None)):
+            with self.subTest(name):
+                found = core.linked_design(linked, designs, choices)
+                self.assertEqual(found and found.card_id, expected)
+        self.assertEqual(core.newest_completed([mine, newer, card("t_3", "running"), candidate]), newer)
+        self.assertIsNone(core.newest_completed([candidate]))
+        for line in ("- Design output directory: `/r/w/designs/%s`", "- Canonical design output directory: `/r/w/designs/%s`",
+                     "- Approved Design directory: `/r/w/designs/%s` (binding)"):
+            self.assertEqual(core.design_key("# h\n" + line % key), key)
+        for line in ("- Design output directory: `/r/w/design`", "- Spec: `/r/designs/%s`" % key,
+                     "text - Design output directory: `/r/designs/%s`" % key, "- Design output directory: `/r/designs/%s/x`" % key):
+            self.assertIsNone(core.design_key(line), line)
+        self.assertEqual([core.ui_signal(m) for m in ({}, {"has_ui": None}, {"has_ui": False}, {"has_ui": True},
+                                                      {"has_ui": "false"}, {"has_ui": 0})],
+                         [None, None, False, True, True, True])
+        self.assertEqual(core.stamped_version("# h\n" + core.plan_line("a" * 64, "d_1")), "a" * 64)
+        self.assertIsNone(core.stamped_version("text - Approved plan: version `" + "a" * 64 + "`"))
 
 
 class TestReview(unittest.TestCase):
@@ -747,7 +875,7 @@ class TestReview(unittest.TestCase):
             self.assertEqual(fx.status()["version"], version)
 
 
-class TestCheckpoint(unittest.TestCase):
+class _Refusals(unittest.TestCase):
     def _no_build(self, fx: _Fixture, needle: str, **args: Any) -> str:
         """A Build request is refused, says ``needle`` and how to review, and leaves nothing behind."""
         cards, spawned, files = _task_count(), len(_trail_rows("spawn_build")), set(_files(fx.home))
@@ -755,11 +883,14 @@ class TestCheckpoint(unittest.TestCase):
             result = fx.build(**args)
         self.assertEqual((result["ok"], set(result)), (False, {"ok", "error"}), result)
         self.assertIn(needle, result["error"])
-        self.assertIn(f"hermes factonio plan review acme/svc {WS}", result["error"])
+        if "its Design comes first" not in result["error"]:
+            self.assertIn(f"hermes factonio plan review acme/svc {WS}", result["error"])
         self.assertEqual((_task_count(), len(_trail_rows("spawn_build"))), (cards, spawned))
         self.assertEqual({f for f in set(_files(fx.home)) - files if "lock" not in f}, set())
         return str(result["error"])
 
+
+class TestCheckpoint(_Refusals):
     def test_a_build_waits_through_a_hold_and_starts_after_an_explicit_approval(self) -> None:
         with _owner() as fx:
             fx.policy("ask")
@@ -827,6 +958,39 @@ class TestCheckpoint(unittest.TestCase):
                 _board("UPDATE tasks SET status = 'archived' WHERE id = ?", first["task_id"])
             with mock.patch.object(build_module, "admit_replay", side_effect=archived_meanwhile):
                 self.assertIn("archived meanwhile", fx.build(unit="ledger-copy", idempotency_key="k1")["error"])
+            self.assertEqual(_task_count(), cards)
+
+    def test_a_selected_finding_retry_waits_for_the_approval_and_its_replay_names_the_same_selection(self) -> None:
+        with _owner() as fx, change_base_stub(), mock.patch("factonio.orchestrator.run_mechanical_verify",
+                                                            side_effect=skipped_mechanical_verify):
+            define, head = fx.defined(), "a" * 40
+            build = fx.build(unit="ledger-copy")["task_id"]
+            _complete(build, None, repo="acme/svc", pr_number=7, head_sha=head)
+            lanes = json.loads(_tools()["factonio_spawn_verify"]["handler"]({
+                "repo": "acme/svc", "workstream": WS, "unit": "ledger-copy", "change_id": 7, "head_sha": head,
+                "impl_card_id": build}))
+            defect = {"rule": "r", "kind": "code", "severity": "non-blocking", "location": "a.py:1", "issue": "no bound",
+                      "repro": "x", "attribution": "here", "fix": "y"}
+            _complete(lanes["verify_code_task_id"], "pass", head_sha=head, findings=[defect, defect])
+            _complete(lanes["verify_behavior_task_id"], "pass", head_sha=head, findings=[])
+            first, second = (f"{lanes['verify_code_task_id']}#{n}" for n in (1, 2))
+            asked = {"unit": "ledger-copy", "retry_finding_ids": [first], "idempotency_key": "retry"}
+            fx.policy("ask")
+            with mock.patch("factonio.orchestrator.build.guard_retry_limit", side_effect=AssertionError("spent")):
+                self._no_build(fx, "waits for the owner's approval", **asked)
+            approved = fx.choose("approve")
+            built = fx.build(**asked)
+            self.assertTrue(built["ok"], built)
+            body, evidence = _get_task(built["task_id"]).body, _trail_rows("spawn_build")[0]["evidence"]
+            self.assertIn(f"owner decision `{approved['decision_id']}`\n", body)
+            self.assertIn(f"- Selected findings: `{first}`\n", body)
+            self.assertEqual((evidence["plan_decision_id"], evidence["retry_finding_ids"]),
+                             (approved["decision_id"], [first]))
+            cards = _task_count()
+            self.assertEqual(fx.build(**asked)["task_id"], built["task_id"])
+            self.assertIn("use a new key", fx.build(**{**asked, "retry_finding_ids": [second]})["error"])
+            _board("UPDATE tasks SET idempotency_key = 'define' WHERE id = ?", define)
+            self.assertIn("is no Build of this Workstream", fx.build(**{**asked, "idempotency_key": "define"})["error"])
             self.assertEqual(_task_count(), cards)
 
     def test_direct_starts_are_refused_before_a_workstream_exists(self) -> None:
@@ -1250,6 +1414,9 @@ class TestRevision(unittest.TestCase):
             self.assertEqual((spawned["card_id"], spawned["evidence"]["plan_decision_id"]), (card, row["id"]))
             fx.not_ready(self, f"{card} revises this plan as the owner requested (decision {row['id']})")
             self._waits(fx, f"{card} revises this plan")
+            design = fx.tool("factonio_spawn_design")["error"]
+            self.assertIn(f"{card} revises this plan", design)
+            self.assertIn("New Design and Build work waits", design)
             again = fx.request(why, typed=self.AGAIN)
             self.assertEqual(again, sent)
             self.assertIn("not ready for review", fx.request("Something else.")["error"])
@@ -1270,6 +1437,15 @@ class TestRevision(unittest.TestCase):
             self.assertEqual(fx.choose("approve")["state"], "approved")
             self.assertTrue(fx.build()["ok"])
 
+    def test_an_unfinished_revision_waits_for_nobody_once_plan_approval_is_off(self) -> None:
+        with self._reviewable() as fx:
+            card = fx.request()["revision_card_id"]
+            self.assertIn("New Design and Build work waits", fx.status()["next_step"])
+            fx.policy("auto")
+            fx.not_ready(self, f"{card} revises this plan")
+            self.assertNotIn("waits", fx.status()["next_step"])
+            self.assertTrue(fx.build()["ok"])
+
     def test_the_feedback_and_effect_are_shown_and_only_a_confirmation_records_them(self) -> None:
         with self._reviewable() as fx:
             tasks = _task_count()
@@ -1282,6 +1458,7 @@ class TestRevision(unittest.TestCase):
                     self.assertIn("| Copy, then switch.", err)
                     self.assertIn("Choice: request-changes\nFeedback:\n| Add a rollback step.\n| Then test it.\nEffect: This "
                                   "exact plan can no longer be approved.", err)
+                    self.assertIn("New Design work waits with Build.\n", err)
             for argv in (("--choice", "request-changes"), ("--why", "Text."), ("--choice", "hold", "--why", "Text.")):
                 with self.subTest(argv=argv):
                     self.assertEqual(fx.owner("review", "acme/svc", WS, *argv, typed=self.AGAIN)[0], 1)
@@ -1317,7 +1494,7 @@ class TestRevision(unittest.TestCase):
             self.assertEqual(status["state"], "changes_requested")
             self.assertIn(f"decision {decision}", status["next_step"])
             self.assertIn("No Define Card delivers the request yet", status["next_step"])
-            self._waits(fx, "cannot be approved and Build waits")
+            self._waits(fx, "cannot be approved and new Design and Build work waits")
             for refused in (fx.choose("approve"), fx.choose("hold"), fx.request("Other feedback.")):
                 self.assertIn("already requested changes", refused["error"])
             self.assertEqual((fx.revisions(), len(fx.decisions())), ([], 1))
@@ -1398,7 +1575,8 @@ class TestRevision(unittest.TestCase):
             fx.defined()
             build = fx.build()["task_id"]
             fx.policy("ask")
-            self.assertIn(f"Card {build} of this Workstream is still open", fx.request()["error"])
+            with mock.patch.object(core, "CHOICE_EFFECTS", RELEASED_REQUEST):  # recorded before an upgrade
+                self.assertIn(f"Card {build} of this Workstream is still open", fx.request()["error"])
             self.assertEqual(fx.status()["state"], "changes_requested")
             _board("UPDATE tasks SET status = 'archived' WHERE id = ?", build)
             self.assertEqual(fx.run("pause", WS, "--json")[0], 0)
@@ -1515,6 +1693,306 @@ class TestRevision(unittest.TestCase):
             fx.write()
             fx.complete(sent["revision_card_id"])
             self.assertEqual(retries(), before)
+
+
+class TestIndependentDesign(_Refusals):
+    def _no_design(self, fx: _Fixture, needle: str, **args: Any) -> None:
+        """A Design and a Design Arena are refused with a refused Build's own wait and leave nothing behind."""
+        wait = self._no_build(fx, needle).removeprefix("No Build")
+        cards, files = _task_count(), set(_files(fx.home))
+        arena = {"request": "Design the screen.", "target": "design", "candidate_models": TWO_VENDORS}
+        for name, call in (("factonio_spawn_design", args), ("factonio_spawn_arena", {**arena, **args})):
+            with self.subTest(name=name, needle=needle):
+                result = fx.tool(name, **call)
+                self.assertEqual(result, {"ok": False, "error": f"No Design{wait}"})
+        self.assertEqual(_task_count(), cards)
+        self.assertEqual({f for f in set(_files(fx.home)) - files if "lock" not in f}, set())
+        self.assertEqual(_trail_rows("spawn_design") + _trail_rows("spawn_arena"), [])
+
+    def _design_wait(self, fx: _Fixture, needle: str) -> None:
+        self.assertIn("the plan is approved, but its Design comes first", self._no_build(fx, needle))
+
+    def _linked(self, fx: _Fixture, **args: Any) -> Optional[str]:
+        """The title of the `DESIGN.md` a new Build links."""
+        built = fx.build(**args)
+        self.assertTrue(built["ok"], built)
+        linked = re.findall(r"^- Approved Design directory: `(.+?)`", _get_task(built["task_id"]).body, re.MULTILINE)
+        self.assertEqual(_trail_rows("spawn_build")[0]["evidence"]["design_linked"], bool(linked))
+        return (Path(linked[0]) / "DESIGN.md").read_text(encoding="utf-8").strip("# \n") if linked else None
+
+    def test_no_design_starts_or_queues_before_the_plan_is_approved(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            define = fx.start()
+            self._no_design(fx, "has not completed", parents=[define])
+            fx.write()
+            fx.complete(define, has_ui=True)
+            self._no_design(fx, "waits for the owner's approval", parents=[define])
+            fx.choose("hold")
+            self._no_design(fx, "holds this plan")
+            _set_repo_field("acme-svc", plan_approval="maybe")
+            self._no_design(fx, "setting is invalid")
+            fx.policy("ask")
+            unnamed = json.loads(_tools()["factonio_spawn_arena"]["handler"](
+                {"repo": "acme/svc", "request": "Design it.", "target": "design", "candidate_models": TWO_VENDORS}))
+            self.assertIn("No Design was created", unnamed["error"])
+            self.assertEqual([p.name for p in fx.runs.iterdir()], [WS])
+
+    def test_both_approvals_run_plan_then_design_then_its_own_decision(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            define = fx.defined(has_ui=True)
+            plan = fx.choose("approve")
+            (fx.dir / "design").mkdir(exist_ok=True)
+            (fx.dir / "design" / "DESIGN.md").write_text("# Someone's files\n", encoding="utf-8")
+            self._design_wait(fx, "needs a Design before Build and has none")
+            card = fx.design(parents=[define])
+            body = _get_task(card).body
+            self.assertIn(f"- Approved plan: version `{plan['version']}`, owner decision `{plan['decision_id']}`\n", body)
+            pinned = fx.dir / "plan" / plan["version"] / "spec.md"
+            self.assertIn(f"- Specification: `{pinned}`", body)
+            self.assertNotIn(f"`{fx.dir / 'spec.md'}`", body)
+            self.assertEqual(_trail_rows("spawn_design")[0]["evidence"]["plan_version"], plan["version"])
+            self._design_wait(fx, f"{card} has not completed")
+            fx.finish_design(card)
+            waits = f"{card} waits for the owner's Design decision"
+            self._design_wait(fx, waits)
+            self.assertEqual(fx.choose("approve")["decision_id"], plan["decision_id"])
+            fx.decide_design(define)
+            fx.decide_design(None)
+            fx.decide_design(card, phase="build")
+            self._design_wait(fx, waits)
+            approval = fx.decide_design(card)["decision"]["id"]
+            self.assertEqual(self._linked(fx, unit="ledger-ui"), f"Design of {card}")
+            self.assertEqual((fx.status()["state"], len(fx.decisions())), ("approved", 1))
+            fx.decide_design(card, "note", supersedes_id=approval)
+            self._design_wait(fx, waits)
+
+    def test_a_design_decision_never_approves_the_plan(self) -> None:
+        with _owner() as fx:
+            define = fx.defined(has_ui=True)
+            card = fx.designed()
+            fx.policy("ask")
+            for target in (card, define):
+                fx.decide_design(target)
+            self.assertEqual(fx.status()["state"], "awaiting")
+            self._no_build(fx, "waits for the owner's approval")
+            fx.choose("approve")
+            self._design_wait(fx, f"{card} was not made for this exact approved plan")
+
+    def test_design_auto_needs_no_second_owner_stop_but_a_revision_request_still_stops(self) -> None:
+        with _owner() as fx:
+            _set_repo_field("acme-svc", design_approval="auto")
+            fx.policy("ask")
+            fx.defined(has_ui=True)
+            fx.choose("approve")
+            self._design_wait(fx, "has none")
+            card = fx.designed()
+            self.assertEqual(self._linked(fx, unit="ledger-ui"), f"Design of {card}")
+            fx.decide_design(card, "request_design_revision")
+            self._design_wait(fx, f"asked for a revision of Design Card {card}")
+            fx.decide_design(card, "design_approved", phase=None)
+            self._design_wait(fx, f"asked for a revision of Design Card {card}")
+
+    def test_only_the_newest_design_of_the_approved_plan_releases_build(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            fx.defined(has_ui=True)
+            fx.choose("approve")
+            first = fx.designed()
+            fx.decide_design(first)
+            second = fx.design()
+            self._design_wait(fx, f"{second} has not completed")
+            _complete(second, None)
+            self._design_wait(fx, f"{second} waits for the owner's Design decision")
+            fx.decide_design(second)
+            self._design_wait(fx, f"{second} completed without writing its own readable DESIGN.md")
+            third, last = fx.design(), fx.design()
+            fx.finish_design(last)
+            fx.decide_design(last)
+            self.assertEqual(self._linked(fx, unit="ledger-ui"), f"Design of {last}", "beside an open earlier Design")
+            fx.finish_design(third)
+            self.assertEqual(self._linked(fx, unit="ledger-nav"), f"Design of {last}", "after an earlier one finished last")
+            fx.write(spec=SPEC + "\nOne more screen.\n")
+            self._no_design_yet(fx)
+            fx.choose("approve")
+            self._design_wait(fx, f"{last} was not made for this exact approved plan")
+            _set_repo_field("acme-svc", design_provider="off")
+            self.assertIsNone(self._linked(fx, unit="ledger-copy"), "Design was turned off before this plan")
+            made = fx.design(provider="hermes")
+            self._design_wait(fx, f"{made} has not completed. Finish it or start a new Design. The design provider is off")
+
+    def _no_design_yet(self, fx: _Fixture) -> None:
+        self.assertIn("waits for the owner's approval", fx.tool("factonio_spawn_design")["error"])
+
+    def test_no_ui_or_no_provider_skips_the_design_but_never_the_plan(self) -> None:
+        for name, provider, meta in (("off", "off", {"has_ui": True}), ("no ui", None, {"has_ui": False}),
+                                     ("no signal", None, {})):
+            with self.subTest(name), _owner() as fx:
+                if provider:
+                    _set_repo_field("acme-svc", design_provider=provider)
+                fx.policy("ask")
+                fx.defined(**meta)
+                (fx.dir / "design").mkdir(exist_ok=True)
+                (fx.dir / "design" / "DESIGN.md").write_text("# Leftover\n", encoding="utf-8")
+                self._no_build(fx, "waits for the owner's approval")
+                if provider:
+                    self.assertEqual(fx.tool("factonio_spawn_design")["skipped"], True)
+                    self._no_build(fx, "waits for the owner's approval")
+                fx.choose("approve")
+                self.assertIsNone(self._linked(fx, unit="ledger-copy"), "files alone are no Design")
+
+    def test_a_commissioned_design_is_waited_for_until_it_is_withdrawn(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            fx.defined(has_ui=False)
+            fx.choose("approve")
+            card = fx.design()
+            self._design_wait(fx, f"{card} has not completed")
+            _board("UPDATE tasks SET status = 'archived' WHERE id = ?", card)
+            self.assertFalse(self._linked(fx, unit="ledger-copy"))
+
+    def test_plan_auto_keeps_the_flow_and_its_files_only_link(self) -> None:
+        with _owner() as fx:
+            define = fx.start()
+            card = fx.design(parents=[define])
+            self.assertNotIn("Approved plan", _get_task(card).body)
+            self.assertIn(f"- Specification: `{fx.dir / 'spec.md'}`", _get_task(card).body)
+            self.assertFalse(self._linked(fx, unit="ledger-copy"), "non-UI work runs beside the Design")
+            (fx.dir / "design" / "DESIGN.md").write_text("# Design\n", encoding="utf-8")
+            self.assertEqual(self._linked(fx, unit="ledger-ui"), "Design")
+            self.assertNotIn("plan_version", _trail_rows("spawn_design")[0]["evidence"])
+
+    def test_an_idempotent_design_request_returns_only_its_own_card(self) -> None:
+        with _owner() as fx:
+            define = fx.defined(has_ui=True)
+            card = fx.design(idempotency_key="k1")
+            fx.policy("ask")
+            self.assertEqual(fx.design(idempotency_key="k1"), card)
+            _board("UPDATE tasks SET idempotency_key = 'define' WHERE id = ?", define)
+            cards = _task_count()
+            self.assertIn("is no Design of this Workstream", fx.tool("factonio_spawn_design", idempotency_key="define")["error"])
+            _board("UPDATE tasks SET status = 'archived' WHERE id = ?", card)
+            self.assertIn("waits for the owner's approval", fx.tool("factonio_spawn_design", idempotency_key="k1")["error"])
+            self.assertEqual(_task_count(), cards)
+
+    def test_a_design_arena_and_its_judge_are_bound_to_the_approved_plan(self) -> None:
+        with _owner() as fx:
+            fx.policy("ask")
+            _, judge = fx.arena()
+            self.assertIn("`has_ui`", _get_task(judge).body)
+            fx.write(acceptance=None)
+            fx.complete(judge, has_ui=True)
+            self.assertEqual(fx.status()["state"], "awaiting", "a Define Arena still produces the plan")
+            self._arena_waits(fx)
+            version = fx.choose("approve")["version"]
+
+            def spawn() -> dict[str, Any]:
+                arena = fx.tool("factonio_spawn_arena", request="Design the screen.", target="design", auto_judge=False,
+                                candidate_models=TWO_VENDORS, judge_model="google/gemini-2.5-pro")
+                self.assertTrue(arena["ok"], arena)
+                return arena
+
+            def evaluate(arena: dict[str, Any], **args: Any) -> dict[str, Any]:
+                return dict(json.loads(_tools()["factonio_evaluate_arena"]["handler"]({"arena_id": arena["arena_id"], **args})))
+            arena = spawn()
+            pinned = f"`{fx.dir / 'plan' / version / 'spec.md'}`"
+            for cand in arena["candidates"]:
+                body = _get_task(cand["task_id"]).body
+                self.assertIn(f"- Approved plan: version `{version}`", body)
+                self.assertIn(f"- Spec: {pinned}", body)
+                (Path(cand["design_dir"]) / "DESIGN.md").write_text("# Candidate\n", encoding="utf-8")
+                _complete(cand["task_id"], None)
+            self._design_wait(fx, "A Design Arena has not been judged yet")
+            fx.write(spec=SPEC + "\nLater.\n", acceptance=None)
+            def stored() -> dict[str, Any]:  # without the sidecars any SQLite reader may leave
+                return {name: kept for name, kept in _files(fx.home).items() if not name.endswith(("-shm", "-wal"))}
+            before, cards = stored(), _task_count()
+            self.assertTrue(evaluate(arena)["ok"])
+            changed = {name for name, kept in stored().items() if before.get(name) != kept and (fx.home / name).is_file()}
+            self.assertEqual(changed, set(), "status has no effects")
+            self.assertIn("No Design was created", evaluate(arena, spawn_judge=True)["error"])
+            fx.choose("approve")
+            self.assertIn("were not made for the plan the owner approved", evaluate(arena, spawn_judge=True)["error"])
+            self.assertEqual(_task_count(), cards)
+            fx.write(acceptance=None)
+            fx.choose("approve")
+            spawned = evaluate(arena, spawn_judge=True)
+            self.assertTrue(spawned["spawned_judge"], spawned)
+            judge = spawned["judge"]["task_id"]
+            self.assertIn(f"- Approved plan: version `{version}`", _get_task(judge).body)
+            self.assertFalse(evaluate(arena, spawn_judge=True)["spawned_judge"])
+            fx.finish_design(judge)
+            self.assertEqual(evaluate(arena)["status"], "synthesized")
+            fx.decide_design(arena["candidates"][0]["task_id"])
+            self._design_wait(fx, f"{judge} waits for the owner's Design decision")
+            fx.decide_design(judge)
+            self.assertEqual(self._linked(fx, unit="ledger-ui"), f"Design of {judge}")
+
+    def _arena_waits(self, fx: _Fixture) -> None:
+        refused = fx.tool("factonio_spawn_arena", request="Design it.", target="design", candidate_models=TWO_VENDORS)
+        self.assertIn("waits for the owner's approval", refused["error"])
+
+    def test_verify_links_only_the_design_its_build_was_bound_to(self) -> None:
+        from factonio.orchestrator.plan_design import design_for_verify
+
+        with _owner() as fx:
+            fx.defined(has_ui=False)
+            (fx.dir / "design").mkdir(exist_ok=True)
+            (fx.dir / "design" / "DESIGN.md").write_text("# Rejected\n", encoding="utf-8")
+            def linked(*builds: Optional[str]) -> list[Optional[str]]:
+                found = [design_for_verify({"slug": "acme-svc", "repo": "acme/svc"}, WS, None, build) for build in builds]
+                return [path and (path / "DESIGN.md").read_text(encoding="utf-8").strip("# \n") for path in found]
+            old = fx.build(unit="old")["task_id"]
+            fx.policy("ask")
+            self.assertEqual(linked(old, None), [None, None], "files in the shared directory are no Card's")
+            fx.choose("approve")
+            plain = fx.build(unit="new")["task_id"]
+            self.assertEqual(linked(old, plain, None, "t_gone"), [None] * 4)
+            first = fx.designed()
+            self.assertEqual(linked(None), [None], "undecided")
+            fx.decide_design(first)
+            bound = fx.build(unit="ui")["task_id"]
+            self.assertEqual(linked(bound, None), [f"Design of {first}"] * 2)
+            second = fx.designed()
+            fx.decide_design(second, "request_design_revision")
+            self.assertEqual(linked(bound, plain, None), [f"Design of {first}", None, None])
+            fx.policy("auto")
+            self.assertEqual(linked(bound, plain), [f"Design of {first}", f"Design of {second}"])
+            fx.decide_design(first, "request_design_revision", supersedes_id=_trail_rows("design_approved")[0]["id"])
+            self.assertEqual(linked(bound), [None])
+
+    def test_unknown_design_state_refuses_the_build(self) -> None:
+        from factonio.orchestrator import plan_design
+
+        with _owner() as fx:
+            fx.policy("ask")
+            fx.defined(has_ui=True)
+            fx.choose("approve")
+            for name, value in (("governing_decisions_from_trail", {WS: None}),
+                                ("query_workstream_cards", ("unreadable", [], {}))):
+                with self.subTest(name), mock.patch.object(plan_design, name, return_value=value):
+                    self._design_wait(fx, "could not be read")
+            _set_repo_field("acme-svc", design_provider="unsupported")
+            self._design_wait(fx, "Design settings are invalid")
+
+    def test_the_effective_decision_of_each_design_card(self) -> None:
+        from factonio.metrics.design_decision import effective_choices
+
+        def row(decision: str, **other: Any) -> dict[str, Any]:
+            return {"decision": decision, "phase": "design", "card_id": "t_1", "is_superseded": False, **other}
+        approve, revise = "approve_design", "request_design_revision"
+        cases: tuple[tuple[list[dict[str, Any]], dict[str, str]], ...] = (
+            ([], {}), ([row(approve)], {"t_1": approve}), ([row(" Design_Approved ")], {"t_1": approve}),
+            ([row("design_revision_requested")], {"t_1": revise}), ([row(revise), row(approve)], {"t_1": revise}),
+            ([row(approve), row(revise)], {"t_1": revise}), ([row(approve), row(revise, is_superseded=True)], {"t_1": approve}),
+            ([row(approve, is_superseded=True)], {}), ([row(approve, card_id=None)], {}), ([row(approve, phase=None)], {}),
+            ([row(revise, phase=None)], {"t_1": revise}), ([row(revise, phase="build")], {}), ([row("plan_decision")], {}),
+            ([row(approve), row(revise, card_id="t_2")], {"t_1": approve, "t_2": revise}),
+        )
+        for rows, expected in cases:
+            with self.subTest(rows=rows):
+                self.assertEqual(effective_choices(rows), expected)
 
 
 if __name__ == "__main__":

@@ -69,9 +69,11 @@ _report = importlib.import_module(f"{_DASHBOARD}.dashboard.report")
 _control_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.control_actions")
 _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_actions")
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
+_resources = importlib.import_module(f"{_DASHBOARD}.dashboard.resources")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
+_rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
 # The Hermes core modules every sidebar read resolves lazily (`resolve_kanban_db_path`, the worker-profile check),
@@ -99,7 +101,7 @@ _PANEL_EVALUATE_FIELDS = _control_actions.PANEL_EVALUATE_FIELDS
 PANEL_ID_RE = _control_actions.PANEL_ID_RE
 _V2_DECISION_FIELDS = _v2_writes.V2_DECISION_FIELDS
 
-router = APIRouter()
+router = APIRouter(route_class=_v2_writes.DocumentedBodyRoute)
 Range = Literal["1d", "3d", "7d", "30d", "90d", "all"]
 
 
@@ -488,23 +490,6 @@ def _events_wait(raw: Optional[str]) -> int:
     return int(raw)
 
 
-# One list member: unquoted text and whole quoted strings, so a comma inside a quoted entity tag never splits it.
-_ETAG_MEMBER_RE = re.compile(r'(?:[^,"]|"[^"]*"?)+')
-
-
-def _if_none_match(request: Request) -> tuple[set[str], bool]:
-    """``(entity tags, wildcard)`` of ``If-None-Match``: tags (weak or strong) unquoted; ``wildcard`` iff a member is
-    the bare ``*`` (RFC 9110 13.1.2), never a quoted ``"*"``."""
-    tags, wildcard = set(), False
-    for raw in request.headers.getlist("if-none-match"):
-        for part in _ETAG_MEMBER_RE.findall(raw):
-            tag = part.strip()
-            wildcard |= tag == "*"
-            tag = tag.removeprefix("W/")
-            tags.add(tag[1:-1] if len(tag) >= 2 and tag[0] == tag[-1] == '"' else tag)
-    return tags, wildcard
-
-
 @router.get("/v2/events")
 def v2_events(request: Request):
     """Change feed ``{cursor, reset, events[]}`` after ``since``; ``wait=0..25`` long-polls (watermark re-read every
@@ -517,7 +502,7 @@ def v2_events(request: Request):
         except ValueError:
             raise _v2_error(422, "invalid_request", "since must be a cursor returned by GET /v2/events.") from None
     deadline = time.monotonic() + _events_wait(query.get("wait"))
-    tags, wildcard = _if_none_match(request)
+    tags, wildcard = _validation.if_none_match(request)
     while True:
         try:
             events, cursor, reset = _projection_events.changes_since(since)
@@ -631,30 +616,38 @@ def _as_v2_error() -> Iterator[None]:
         raise _v2_error(status, _V2_ERROR_CODES[status], str(exc.detail)) from None
 
 
-def _v2_reject_override_target(supersedes_id: str) -> None:
-    """``409 conflict`` when a correction targets an override row; ``404`` when it targets no row; ``503`` when
-    `trail.db` exists but is unreadable."""
-    try:
-        is_override = _projection_ledger.load_override_target(supersedes_id)
-    except _projection_watermark.StoreUnavailableError:
-        raise _v2_error(503, "store_unavailable", "trail.db is unreadable: the decision was not recorded.") from None
-    if is_override is None:
-        raise _v2_error(404, "not_found", "supersedes_id does not reference an existing decision.")
-    if is_override:
-        raise _v2_error(409, "conflict", "A correction may not supersede an override; record a new override instead.")
-
-
 async def _v2_json_body(request: Request) -> Any:
-    """The request body parsed inside the `/v2` error boundary: ``None`` when empty, the raw bytes when it is not
-    declared JSON (then rejected as not an object), else the JSON value; malformed JSON or invalid UTF-8 is a
-    ``422 invalid_request`` envelope (never FastAPI's list-shaped 422 or a 400)."""
-    raw = await request.body()
-    if not raw or not _v2_writes.is_json_media_type(request.headers.get("content-type")):
-        return raw or None
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError):
-        raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
+    return await _v2_writes.json_body(request, _v2_error)
+
+
+async def _v2_unique_json_body(request: Request) -> Any:
+    return await _v2_writes.json_body(request, _v2_error, _validators.no_duplicate_keys)
+
+
+@router.get("/v2/resources", responses={
+    200: {"model": _schemas.ResourcesResponse}, **{code: {"model": _schemas.V2Error} for code in (422, 503)}})
+def v2_resources(request: Request):
+    """Every shared host pool now (`resources.board`): active requests, waiters with their reason, and ``can_edit``."""
+    _v2_query(request, ())
+    return _v2_public(_schemas.ResourcesResponse, _resources.board(_v2_error))
+
+
+def _check_root_settings() -> None:
+    if _config.read_plugin_settings_strict() is None:
+        raise _projection_watermark.StoreUnavailableError(_projection_repos.SETTINGS_UNAVAILABLE)
+    _projection_repos.read_registry()
+
+
+@router.put("/v2/resources", responses={
+    200: {"model": _schemas.ResourceReplacementResponse}, **{code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}},
+    dependencies=[Depends(lambda: _resources.refuse_worker(_v2_error))])  # 403 before the query, body or pools are read
+@_v2_writes.documents_body(_schemas.ResourcePreviewRequest | _schemas.ResourceConfirmRequest)
+def v2_replace_resources(request: Request, payload: Any = Depends(_v2_unique_json_body)):
+    """Owner-only replacement of the whole pool list: ``confirmed: false`` previews, then the same terms with
+    ``confirmed: true`` and that ``preview`` save it (`resources.replace`); every refusal changes nothing."""
+    _v2_query(request, ())
+    return _v2_public(_schemas.ResourceReplacementResponse, _resources.replace(
+        payload, _check_root_settings, _projection_watermark.StoreUnavailableError, _v2_error))
 
 
 @router.post("/v2/trail/decisions", status_code=201)
@@ -670,7 +663,7 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
         decision, fields, key = _v2_writes.v2_decision_request(request, body)
     registered = _v2_registry()
     if decision == "correction":
-        _v2_reject_override_target(str(fields["supersedes_id"]))
+        _v2_writes.reject_override_target(str(fields["supersedes_id"]), _v2_error)
     row, replayed = _v2_writes.log_human_decision(decision, fields, key, _v2_error)
     item = _v2_writes.recorded_item(str(row["id"]), registered, _v2_error)
     response.status_code = 200 if replayed else 201
@@ -701,39 +694,28 @@ def v2_trail_evidence_draft(request: Request, payload: Any = Depends(_v2_json_bo
     return _v2_public(_schemas.EvidenceDraftResponse, body)
 
 
-_V2_REFRESH_FIELDS = ("workstream",)
-
-
-def _v2_refresh_workstream(payload: Any) -> Optional[str]:
-    """The optional ``workstream`` of a strictly validated `POST /v2/refresh` JSON object body (an empty body or
-    ``null`` is not one)."""
-    with _as_v2_error():
-        body = _validation.require_json_object(payload)
-        if any(k not in _V2_REFRESH_FIELDS for k in body):
-            raise _validation.unprocessable(f"Unknown field; allowed: {', '.join(_V2_REFRESH_FIELDS)}.")
-        return _validation.validate_workstream_slug(body["workstream"]) if "workstream" in body else None
-
-
 @router.post("/v2/refresh", status_code=202)
 def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
     """Kick the summary drainer and the TTL-throttled Merge Gate refresher: with ``workstream``, for its open,
     unmerged remote Changes (v1 `GET /cards?workstream=` semantics); without, for the countersign Changes whose
-    lifecycle is unknown or due (`inbox.countersign_refresh_targets`; skipped while a store is unreadable). Never waits
-    on the forge and never writes a store itself; ``404`` when the workstream has no live card, ``503`` when a store
-    is unreadable. ``202 {summaries_kicked, gate_refresh_kicked}``."""
+    lifecycle is unknown or due (`inbox.countersign_refresh_targets`; skipped while a store is unreadable); the due
+    remote bases of the publishable Units in scope too. Never waits on the forge and never writes a store itself;
+    ``404``: no live card, ``503``: unreadable store. ``202 {summaries_kicked, gate_refresh_kicked}``."""
     _v2_query(request, ())
-    workstream = _v2_refresh_workstream(payload)
+    with _as_v2_error():
+        workstream = _v2_writes.refresh_workstream(payload)
     if workstream is not None:
-        found = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
-        if not found:
+        views = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
+        if not views:
             raise _v2_error(404, "not_found", "No live workstream with that name.")
-        gate_kicked = _repos.kick_gate_refresh_if_due(found[0][1]["gate_targets"]) is not None
     else:
         try:
-            targets = _projection_inbox.countersign_refresh_targets(_projection_workstreams.load_views())
+            views = _projection_workstreams.load_views()
         except _projection_watermark.StoreUnavailableError:
-            targets = []
-        gate_kicked = bool(targets) and _repos.kick_gate_refresh_if_due(targets) is not None
+            views = []
+    targets = _projection_inbox.countersign_refresh_targets(views) if workstream is None else views[0][1]["gate_targets"]
+    gate_kicked = (workstream is not None or bool(targets)) and _repos.kick_gate_refresh_if_due(targets) is not None
+    _repos.kick_base_refresh([t for view in views for t in view[1]["publish_targets"]])
     return _v2_public(_schemas.V2RefreshResponse,
                       {"summaries_kicked": _kick_summary_drainer(), "gate_refresh_kicked": gate_kicked})
 
@@ -935,6 +917,22 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     except _control_actions.RecheckRefused as exc:
         raise _v2_error(exc.status, exc.code, exc.message) from None
     return _v2_public(_schemas.InterventionRecheckResponse, body)
+
+
+def _refuse_rejection_caller(request: Request) -> None:
+    _rejection_choice.refuse_caller(request, _v2_error)
+
+
+@router.post("/v2/inbox/{item_id}/rejection", status_code=201, responses={
+    201: {"model": _schemas.RejectionDecisionResponse}, **{code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}},
+    dependencies=[Depends(_refuse_rejection_caller)])  # 403 before the body or the item is read
+def v2_inbox_rejection(item_id: str, request: Request, response: Response, payload: Any = Depends(_v2_json_body)):
+    """The owner's Dashboard-only dismissal of one rejected round, or its undo (`rejection_choice`): ``201``, ``200`` replay."""
+    _v2_query(request, ())
+    with _as_v2_error():
+        response.status_code, body = _rejection_choice.choose(
+            item_id, payload, lambda: _projection_workstreams.load_scope(None).views, _projection_watermark.StoreUnavailableError, _v2_error)
+    return _v2_public(_schemas.RejectionDecisionResponse, body)
 
 
 @router.get("/v2/decision-host/probes/{probe_id}", responses={

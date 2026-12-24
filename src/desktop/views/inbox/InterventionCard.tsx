@@ -19,6 +19,7 @@ import { useTaxonomy } from '../workstreams/data'
 import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
 import { itemSig, useOpenDiscs, useSnapshot } from './snapshot'
 import type { CardSnapshot, DetailState, Open } from './snapshot'
+import { RejectionChoice, isDismissed, pairOf, rejectionChoice } from './RejectionChoice'
 import { FileName, Tone, createdAgo } from './text'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
@@ -259,6 +260,8 @@ interface CardProps {
   focus?: unknown
   /** The decision's own recommendation heading, outcome name and choices (`DecisionSlot`). */
   decision?: DecisionSlot
+  /** The item's row shows its actions and choice, so the card shows neither. */
+  actionsElsewhere?: boolean
 }
 
 /** The header: the headline in full (else the title; in the rail the row's head carries it), type · title ·
@@ -291,7 +294,7 @@ function Lead({ iv, detail, openComments }: { iv: InterventionV2 | null; detail:
 /** A quiet lane's reason (Maintenance: its served `lane_reason`; Being handled: its sentence). */
 function QuietReason({ item }: { item: InboxItemV2 }) {
   const lane = laneOf(item)
-  if (lane === 'needs_you') return null
+  if (lane === 'needs_you' || isDismissed(item)) return null  // a dismissal's stamp sits beside its undo
   return <p className="fc2-lane-reason">
     {lane === 'maintenance' ? <Tone key="g" tone="muted" kind="dash" label="Maintenance" /> : <Tone key="g" tone="muted" kind="ring" label="Being handled" />}
     <span key="t">{marked(item.lane_reason || item.sentence)}</span>
@@ -348,7 +351,20 @@ function Loaded({ item, detail, disc, label }: { item: InboxItemV2; detail: Read
 function emphasis(item: InboxItemV2, actions: readonly ActionV2[]) {
   const needs = laneOf(item) === 'needs_you'
   const cleared = ivOf(item)?.condition?.check === 'cleared'
-  return { cleared, acts: needs && !cleared, drafts: needs && (cleared || actions.length === 0) }
+  // A rejection's choice and its Countersign are equals: neither is filled.
+  return { cleared, acts: needs && !cleared && rejectionChoice(item) === null, drafts: needs && (cleared || actions.length === 0) }
+}
+
+/** Whether the served sentence is said here: a rejection with an open choice says that choice's effect instead. */
+const saysSentence = (item: InboxItemV2) => laneOf(item) === 'needs_you' && rejectionChoice(item) === null
+
+/** A gate's served context, a rejection's under its review and round. */
+function GateContext({ item }: { item: InboxItemV2 }) {
+  const review = rejectionChoice(item)?.review
+  return <>
+    {review === undefined ? null : <p key="r" className="fc2-item-context fc2-item-review" data-part="review">{marked(review)}</p>}
+    {item.context === null ? null : <p key="ctx" className="fc2-item-context">{marked(item.context)}</p>}
+  </>
 }
 
 /** What the card says before the decision: the missing-context notice, a quiet lane's reason, the served sentence (a
@@ -361,13 +377,13 @@ function Says({ item }: { item: InboxItemV2 }) {
   return <>
     {notice === null ? null : <p key="n" className="fc2-note" data-tone="muted" role="status" data-part="notice">{notice}</p>}
     <QuietReason key="q" item={item} />
-    {plain && laneOf(item) === 'needs_you' ? <p key="s" className="fc2-iv-text" data-part="sentence">{marked(item.sentence)}</p> : null}
-    {gateContext && item.context !== null ? <p key="ctx" className="fc2-item-context">{marked(item.context)}</p> : null}
+    {plain && saysSentence(item) ? <p key="s" className="fc2-iv-text" data-part="sentence">{marked(item.sentence)}</p> : null}
+    {gateContext ? <GateContext key="ctx" item={item} /> : null}
   </>
 }
 
 interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; compact: boolean; onDone: (r: unknown) => void; focus: unknown
-  slot: DecisionSlot | undefined }
+  slot: DecisionSlot | undefined; own: boolean }
 
 /** Whether the card offers draft buttons: never on a handled item; in the sidebar only on a needs-you item (a
  * maintenance item acts in `Work`). */
@@ -387,15 +403,18 @@ type RespondProps = Omit<BodyProps, 'detail' | 'slot'>
 
 /** The actions and draft buttons, in order (a cleared blocker's resume draft first); the sidebar has no filled button
  * and a reveal's `focus` goes to `revealControl`'s pick. */
-function Respond({ ctx, item, actions, compact, onDone, focus }: RespondProps) {
+function Respond({ ctx, item, actions, compact, onDone, focus, own }: RespondProps) {
   const fill = emphasis(item, actions)
   const takes = revealControl(item, actions, compact)
-  const acts = <ServedActions key="acts" ctx={ctx} actions={laneOf(item) === 'handled' ? [] : actions} fill={fill.acts && !compact} onDone={onDone} compact={compact}
+  const [pair, rest] = pairOf(item, laneOf(item) === 'handled' ? [] : actions)
+  const acts = <ServedActions key="acts" ctx={ctx} actions={pair} fill={fill.acts && !compact} onDone={onDone} compact={compact}
     target={item.title} focus={takes === 'action' ? focus : undefined} />
   const drafts = offersDrafts(item, compact)
     ? <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} focus={takes === 'draft' ? focus : undefined} />
     : null
-  return fill.cleared ? [drafts, acts] : [acts, drafts]
+  const choice = own ? <RejectionChoice key="acts" ctx={ctx} item={item} compact={compact}>{acts}</RejectionChoice> : acts
+  const others = <ServedActions key="rest" ctx={ctx} actions={rest} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
+  return fill.cleared ? [drafts, choice, others] : [choice, others, drafts]
 }
 
 /** The body under the header: what it says, the condition, the decision, the actions and drafts, the message start. */
@@ -424,7 +443,7 @@ const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
  * part renders from one snapshot (`useSnapshot`): the list's item, with the detail's supporting material only while
  * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
  */
-export function InterventionCard({ ctx, item: listed, variant = 'page', actions: actionsOf = servedActions, focus, decision }: CardProps) {
+export function InterventionCard({ ctx, item: listed, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
@@ -444,7 +463,7 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
     <StillUpdating key="upd" snap={snap} />
     {closed
       ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
-      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} compact={variant === 'rail'} onDone={onDone} focus={focus} slot={decision} />,
+      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} compact={variant === 'rail'} onDone={onDone} focus={focus} slot={decision} own={!actionsElsewhere} />,
         <More key="more" item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
   </div>
 }

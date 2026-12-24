@@ -9,6 +9,7 @@ from capture_readme_media_ci_freshness import CI_FRESHNESS_SCENE_JS
 from capture_readme_media_dependencies import DEPENDENCIES_SCENE_JS
 from capture_readme_media_insights import INSIGHTS_SCENES_JS
 from capture_readme_media_interventions import INTERVENTION_SCENES_JS
+from capture_readme_media_resources import RESOURCES_SCENES_JS
 from capture_readme_media_retry import RETRY_SCENES_JS
 from capture_readme_media_retry_limit import RETRY_LIMIT_SCENES_JS
 from capture_readme_media_verify import VERIFY_SCENES_JS
@@ -40,7 +41,7 @@ const LAND = v2Action({
 export const V2_CAPABILITIES = [
   'arena_evaluate', 'countersign', 'harness_approve', 'harness_audit', 'land_change', 'metrics_history', 'panel_evaluate', 'publish_change',
   'record_decision', 'refresh_gate', 'repo_settings', 'trail_audit', 'workstream_archive', 'workstream_report', 'v2_events', 'v2_inbox',
-  'v2_insights', 'v2_insights_detail', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_trail_decisions',
+  'v2_insights', 'v2_insights_detail', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_resources', 'v2_resources_write', 'v2_trail', 'v2_trail_decisions',
   'v2_workstreams',
 ];
 export const V2_ATTENTION = {
@@ -867,14 +868,14 @@ export const V2_SCHEMAS = {
   [`/v2/workstreams/${V2_WS_RATE}`]: 'WorkstreamDetailResponse',
   '/v2/trail': 'LedgerResponse', [`/v2/trail?limit=20&preset=human&workstream=${V2_WS}&unit=pr%3A352`]: 'LedgerResponse', '/v2/insights': 'InsightsResponse',
   '/v2/insights?range=30d&performance=1': 'InsightsPerformanceResponse', '/v2/insights?range=all&performance=1&phase=build&route=anthropic': 'InsightsPerformanceResponse',
-  '/v2/insights?range=24h&performance=1&day=2026-12-01': 'InsightsPerformanceResponse', '/v2/repos': 'ReposResponse', [`/v2/repos/${V2_REPO}`]: 'RepoV2', '/v2/policy': 'PolicyResponse',
+  '/v2/insights?range=24h&performance=1&day=2026-12-01': 'InsightsPerformanceResponse', '/v2/repos': 'ReposResponse', [`/v2/repos/${V2_REPO}`]: 'RepoV2', '/v2/policy': 'PolicyResponse', '/v2/resources': 'ResourcesResponse',
   ...V2_RAIL_SCHEMAS, ...V2_DRAFT_SCHEMAS,
 };
 const V2_ROUTES = {
   '/status': () => V2_STATUS, '/v2/meta/taxonomy': () => V2_TAXONOMY, '/v2/refresh': () => V2_REFRESH, '/v2/inbox': () => V2_INBOX,
   '/v2/workstreams': () => V2_WORKSTREAMS, [`/v2/workstreams/${V2_WS}`]: () => V2_WORKSTREAM_DETAIL,
   [`/v2/workstreams/${V2_WS_RATE}`]: () => V2_WORKSTREAM_DETAIL_RATE, '/v2/trail': () => V2_TRAIL,
-  '/v2/insights': v2Insights, '/v2/insights/detail': v2InsightsDetail, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
+  '/v2/insights': v2Insights, '/v2/insights/detail': v2InsightsDetail, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY, '/v2/resources': () => v2Resources(),
 };
 /** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store)
  * unless the scene answers it. */
@@ -977,4 +978,4 @@ export async function bootPlugin(restHandler, stored = {}) {
   plugin.register(ctx);
   return { regs, settingsPage, ctx };
 }
-""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS
+""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS + RESOURCES_SCENES_JS

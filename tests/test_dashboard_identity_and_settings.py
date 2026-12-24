@@ -581,6 +581,8 @@ class TestLandChangeRoute(unittest.TestCase):
             rows = [r for r in trail.query_decisions(limit=20) if r["decision"] == "land_change"]
             self.assertEqual(rows[0]["actor"], "human")
             self.assertEqual(rows[0]["evidence"]["expected_head_sha"], HEAD_SHA)
+            self.assertEqual(res.json()["child_protection"]["branch_action"], "kept")
+            self.assertEqual(rows[0]["evidence"]["child_protection"], res.json()["child_protection"])
 
     def test_local_forge_refusal_is_409_and_gh_failure_is_502(self):
         from fastapi import FastAPI
@@ -1077,9 +1079,9 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
 
     CAPABILITIES = ("arena_evaluate", "countersign", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
                     "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
-                    "repo_settings", "retry_decision", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
+                    "rejection_dismissal", "repo_settings", "retry_decision", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
-                    "v2_refresh", "v2_repos", "v2_trail", "v2_trail_decisions", "v2_workstreams",
+                    "v2_refresh", "v2_repos", "v2_resources", "v2_resources_write", "v2_trail", "v2_trail_decisions", "v2_workstreams",
                     "workstream_archive", "workstream_done", "workstream_pause", "workstream_report", "workstream_resume")
 
     def _client(self):
@@ -1277,13 +1279,15 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         self.assertEqual(fresh._schemas.MechanicalRoundV2.__module__, fresh._schemas.__name__)  # run in its namespace
         self.assertEqual(fresh._schemas.DependencyPlanV2.__module__, fresh._schemas.__name__)
         self.assertEqual(fresh._schemas.StatusResponse.__module__, fresh._schemas.__name__)
+        self.assertEqual(fresh._schemas.ResourcesResponse.__module__, fresh._schemas.__name__)
         self.assertTrue(fresh._schemas.__doc__.startswith("Pydantic wire schemas"))  # the sibling keeps its docstring
         for path, typing_only, allowed in (
-                (schemas_path, ["dashboard.schemas_status", "dashboard.schemas_history", "dashboard.schemas_dependencies"],
+                (schemas_path, ["dashboard.schemas_status", "dashboard.schemas_history", "dashboard.schemas_dependencies", "dashboard.schemas_resources"],
                  {"importlib", "pathlib", "sys"}),
                 (history_path, ["dashboard.schemas"], set()), (schemas_path.with_name("schemas_dependencies.py"), ["dashboard.schemas"], set()),
                 (schemas_path.with_name("schemas_insights.py"), [], set()),
-                (schemas_path.with_name("schemas_status.py"), ["dashboard.schemas"], set())):
+                (schemas_path.with_name("schemas_status.py"), ["dashboard.schemas"], set()),
+                (schemas_path.with_name("schemas_resources.py"), ["dashboard.schemas"], set())):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             guarded = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "TYPE_CHECKING"]
             self.assertEqual([(n.body[0].module, n.orelse) for n in guarded if isinstance(n.body[0], ast.ImportFrom)

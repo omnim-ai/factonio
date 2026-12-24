@@ -6,9 +6,13 @@ judge. Arena candidates and investigations never do. An unfinished, unproven or 
 ``not_ready``; an older result never stands in for it. ``plan_version`` binds the board, Repository, Workstream, producing
 Card and run and the SHA-256 (or explicit absence) of each document, so any other bytes or run is another version.
 
-The checkpoint: under plan approval ``ask`` a Build needs the owner's newest ``plan_decision`` on the Workstream to be
-``approve`` for exactly the current version and the current enabling period. Any newer owner choice, version or period
-makes the plan wait again; ``auto`` never waits. The setting and the rows are facts the caller read.
+The checkpoint: under plan approval ``ask`` a Design or Build needs the owner's newest ``plan_decision`` on the
+Workstream to be ``approve`` for exactly the current version and the current enabling period. Any newer owner choice,
+version or period makes the plan wait again; ``auto`` never waits. The setting and the rows are facts the caller read.
+
+Design stays its own decision (`due_design`): a Build of an approved plan whose Design is due also needs the newest
+Design Card, made for exactly this version, completed and, under Design approval ``ask``, approved on that Card. Its
+content is only what lies in that Card's own directory, named by a key in its header (`design_key`).
 
 A ``request-changes`` choice closes its version to approval for good. Its delivery is one Define Card stamped with the
 decision (`revision_stamp`), due while that choice stands and every recorded pin still matches (`request_due`).
@@ -21,10 +25,10 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Optional, Sequence, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, TypeVar, Union
 
 from ..foundation.vocabulary import (
-    INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, PLAN_DECISION, barrier_text, is_utf8_text,
+    DESIGN_DECISION_CHOICES, INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, PLAN_DECISION, barrier_text, is_utf8_text,
 )
 from .decision_host import ALLOWED, Terms, Verdict, intent_digest, terms_digest
 from .panel_parts.stamps import ARENA_TAG_RE
@@ -43,6 +47,11 @@ DEFINE, SYNTHESIS, CANDIDATE, INVESTIGATION = "define", "synthesis", "candidate"
 ORIGIN_KINDS: Mapping[str, str] = {"start_workstream": DEFINE, "spawn_amendment": DEFINE, "spawn_revision": DEFINE,
                                    "spawn_arena": SYNTHESIS, "spawn_arena_judge": SYNTHESIS}
 _SETTLED = ("done", "archived")
+DESIGNS_DIR = "designs"
+_DESIGN_KEY_RE = re.compile(
+    rf"^- (?:Design output|Canonical design output|Approved Design) directory: `[^`\n]*/{DESIGNS_DIR}/([0-9a-f]{{12}})`",
+    re.MULTILINE)
+_PLAN_LINE_RE = re.compile(r"^- Approved plan: version `([0-9a-f]{64})`", re.MULTILINE)
 
 
 class PlanRefused(Exception):
@@ -58,11 +67,27 @@ class DefineFacts:
     kind: str
     arena_id: Optional[str]
     runs: tuple[tuple[int, Optional[str]], ...]  # ``(run id, outcome)``
-    decision_id: Optional[str] = None  # the owner's request this Card delivers (`revision_decision`)
+    decision_id: Optional[str] = field(default=None, kw_only=True)  # the owner's request this Card delivers (`revision_decision`)
 
     @property
     def last_run(self) -> tuple[int, Optional[str]]:
         return max(self.runs, key=lambda run: run[0], default=(0, None))
+
+
+@dataclass(frozen=True)
+class DesignFacts(DefineFacts):
+    """One Design-phase Card of the Workstream; its ``kind`` is `CANDIDATE` for an Arena candidate."""
+
+    version: Optional[str]  # the approved plan its header names (`plan_line`)
+    follows_define: bool  # created after the Define Card that produced the current plan
+    key: Optional[str]  # its own directory (`design_key`); None: it was given the shared one
+
+    @property
+    def withdrawn(self) -> bool:
+        return self.status == "archived" and (self.kind == CANDIDATE or self.last_run[1] != "completed")
+
+
+AnyFacts = TypeVar("AnyFacts", bound=DefineFacts)
 
 
 @dataclass(frozen=True)
@@ -185,23 +210,33 @@ _REPORT_ONLY = "This Workstream is a report-only investigation; it has no Specif
 _ARENA_OPEN = "A Define Arena has not been judged yet; wait for its synthesis, then check the status again."
 
 
+def _results(cards: Sequence[AnyFacts]) -> tuple[list[AnyFacts], bool]:
+    """The Cards that deliver a result, oldest first, and whether a newer Arena still waits for its judge."""
+    made = [i for i, card in enumerate(cards) if card.kind in (DEFINE, SYNTHESIS)]
+    return [cards[i] for i in made], _unjudged_arena(cards[made[-1] + 1:] if made else cards)
+
+
+def _completed(card: DefineFacts) -> bool:
+    return card.status in _SETTLED and card.last_run[1] == "completed"
+
+
 def current_producer(cards: Sequence[DefineFacts], proven: frozenset[tuple[str, str]]) -> Union[Producer, NotReady]:
     """The one Card and run whose documents are the Workstream's current plan, from its Define ``cards`` (oldest
     first)."""
-    producers = [i for i, card in enumerate(cards) if card.kind in (DEFINE, SYNTHESIS)]
-    if _unjudged_arena(cards[producers[-1] + 1:] if producers else cards):
+    producers, unjudged = _results(cards)
+    if unjudged:
         return NotReady(_ARENA_OPEN)
     if not producers:
         return NotReady(_REPORT_ONLY if cards and cards[-1].kind == INVESTIGATION else _NO_PRODUCER)
-    newest = cards[producers[-1]]
-    run_id, outcome = newest.last_run
-    if newest.status not in _SETTLED or outcome != "completed":
+    newest = producers[-1]
+    run_id = newest.last_run[0]
+    if not _completed(newest):
         if newest.decision_id is not None and (newest.card_id, newest.kind) in proven:
             return NotReady(f"Define Card {newest.card_id} revises this plan as the owner requested (decision "
-                            f"{newest.decision_id}) and has not completed, so Build waits. {_REDEFINE}",
+                            f"{newest.decision_id}) and has not completed. {_REDEFINE}",
                             Revision(newest.card_id, newest.decision_id))
         return NotReady(f"The newest Define Card {newest.card_id} has not completed. {_REDEFINE}")
-    for older in (cards[i] for i in producers[:-1]):
+    for older in producers[:-1]:
         if older.status not in (*_SETTLED, "blocked") or older.last_run[0] > run_id:
             return NotReady(f"The earlier Define Card {older.card_id} is open or ran again after {newest.card_id}, so "
                             f"which result is current is ambiguous. {_REDEFINE}")
@@ -281,21 +316,26 @@ def plan_state(plan: Plan) -> str:
     return AWAITING if standing is None else CHOICE_STATES.get(standing.choice, AWAITING)
 
 
+_REVISION_WAITS = "New Design and Build work waits until the owner approves the revised plan."
+
+
 def _next_step(plan: Plan, state: str) -> str:
     review = review_command(plan.target.repository, plan.target.workstream)
     if isinstance(plan.result, NotReady):
-        return plan.result.next_step
+        revising = plan.result.revision is not None and plan.checkpoint.policy == ASK
+        return f"{plan.result.next_step} {_REVISION_WAITS}" if revising else plan.result.next_step
     if state == AUTO:
         return f"Build does not wait for the owner. The owner can read this exact plan in a terminal with `{review}`."
     if state == APPROVED:
         return ("The owner approved this exact plan. Continue the session that drives this Workstream; it can request "
-                "a Build now. Every other gate still applies.")
+                "its Design or a Build now. Every other gate still applies, Design approval included.")
     if plan.checkpoint.period is None:
-        return (f"Build waits for the owner's approval, but the setting was not turned on by the owner's command. The "
+        return (f"New Design and Build work waits for the owner's approval, but the setting was not turned on by the owner's command. The "
                 f"owner runs `{policy_command(plan.target.repository)} --set ask`, then `{review}`.")
     if state == CHANGES_REQUESTED:
         return _delivery_step(plan, f"{review} --choice {REQUEST_CHANGES} --why TEXT")
-    waits = "The owner holds this plan, so Build waits." if state == HELD else "Build waits for the owner's approval."
+    waits = "The owner holds this plan, so new Design and Build work waits." if state == HELD else \
+        "New Design and Build work waits for the owner's approval."
     return (f"{waits} The owner reads this exact plan in a terminal with `{review}` and decides with "
             f"`{review} --choice approve`, `--choice hold` or `--choice {REQUEST_CHANGES} --why TEXT`.")
 
@@ -304,7 +344,7 @@ def _delivery_step(plan: Plan, command: str) -> str:
     request = requested_changes(plan)
     assert request is not None
     closed = (f"The owner requested changes to this exact plan (decision {request.row_id}), so it cannot be approved and "
-              "Build waits.")
+              "new Design and Build work waits.")
     if standing_request(plan) is None:
         return (f"{closed} That request no longer applies: the setting was turned on again or another choice followed. "
                 f"The owner requests changes again in a terminal with `{command}`.")
@@ -327,9 +367,91 @@ def policy_command(repository: str) -> str:
 
 
 def build_refusal(plan: Plan) -> Optional[str]:
-    """Why no Build of ``plan`` may be created now, or ``None``."""
+    """Why no Design or Build of ``plan`` may be created now, or ``None``."""
     state = plan_state(plan)
     return None if state in (AUTO, APPROVED) else _next_step(plan, state)
+
+
+# --- the plan's Design -------------------------------------------------------------------------------------------------
+
+
+def plan_line(version: str, decision_id: str) -> str:
+    """The header line of a Card admitted under an approved plan."""
+    return f"- Approved plan: version `{version}`, owner decision `{decision_id}`\n"
+
+
+def stamped_version(header: str) -> Optional[str]:
+    match = _PLAN_LINE_RE.search(header)
+    return match.group(1) if match else None
+
+
+def design_key(header: str) -> Optional[str]:
+    """The key of the one Design Card's directory a Design Card's ``header`` writes to, or a Build Card's links."""
+    match = _DESIGN_KEY_RE.search(header)
+    return match.group(1) if match else None
+
+
+def ui_signal(metadata: Mapping[str, Any]) -> Optional[bool]:
+    """Define's ``has_ui`` from its completed run's ``metadata``: ``None`` when it reported none; only a literal
+    ``false`` reads as no UI."""
+    value = metadata.get("has_ui")
+    return None if value is None else value is not False
+
+
+def _decision_wait(card_id: str, choice: Optional[str], approval: str) -> Optional[str]:
+    if choice == DESIGN_DECISION_CHOICES["request_design_revision"]:
+        return (f"The owner asked for a revision of Design Card {card_id}, so that Design is not used. Start a revised "
+                "Design with that feedback.")
+    if approval != AUTO and choice != DESIGN_DECISION_CHOICES["approve_design"]:
+        return (f"Design Card {card_id} waits for the owner's Design decision. A plan approval does not decide it. The "
+                "owner approves that Card or requests a revision of it.")
+    return None
+
+
+def _newest_design(version: Optional[str], designs: Sequence[DesignFacts]) -> DesignFacts:
+    """The completed Design of plan ``version``: only the newest Design counts, never an older one behind it."""
+    made, unjudged = _results(designs)
+    if unjudged:
+        raise PlanRefused("A Design Arena has not been judged yet. Wait for its synthesis or start a new Design.")
+    if not made:
+        raise PlanRefused("This plan needs a Design before Build and has none. Start its Design first.")
+    newest = made[-1]
+    if newest.version != version:
+        raise PlanRefused(f"The newest Design Card {newest.card_id} was not made for this exact approved plan. Start a "
+                          "new Design.")
+    if not _completed(newest):
+        raise PlanRefused(f"The newest Design Card {newest.card_id} has not completed. Finish it or start a new Design.")
+    return newest
+
+
+def due_design(version: Optional[str], designs: Sequence[DesignFacts], choices: Mapping[str, str], *,
+               ui: Optional[bool], enabled: bool, approval: str) -> Optional[DesignFacts]:
+    """The completed Design a Build of plan ``version`` is bound to, or ``None`` when none is due; `PlanRefused` with
+    the reason while a due one is missing, unfinished or undecided.
+
+    It is due when Define signalled UI work (``ui``) and the provider is ``enabled``, or when one was commissioned and
+    not withdrawn: for the current Define result, or for any when Define left ``ui`` unknown. With the provider off, only
+    a Design of this exact plan counts. ``designs`` are oldest first; ``choices`` maps a Design Card to its effective
+    canonical decision."""
+    designs = [card for card in designs if enabled or card.version == version]
+    commissioned = any(not card.withdrawn and (card.follows_define or ui is None) for card in designs)
+    if not commissioned and not (ui and enabled):
+        return None
+    design = _newest_design(version, designs)
+    wait = _decision_wait(design.card_id, choices.get(design.card_id), approval)
+    if wait is not None:
+        raise PlanRefused(wait)
+    return design
+
+
+def linked_design(key: Optional[str], designs: Sequence[DesignFacts], choices: Mapping[str, str]) -> Optional[DesignFacts]:
+    """The completed Design whose directory ``key`` a Build links, ``None`` once the owner asked for its revision."""
+    return next((card for card in designs if key is not None and card.key == key and _completed(card)
+                 and _decision_wait(card.card_id, choices.get(card.card_id), AUTO) is None), None)
+
+
+def newest_completed(designs: Sequence[DesignFacts]) -> Optional[DesignFacts]:
+    return next((card for card in reversed(designs) if card.kind != CANDIDATE and _completed(card)), None)
 
 
 def _closed_verdict(plan: Plan, choice: str, why: Optional[str]) -> Verdict:
@@ -367,14 +489,17 @@ def choice_verdict(plan: Plan, choice: str, why: Optional[str] = None) -> Verdic
     return ALLOWED
 
 
+# Part of the terms a recorded request is matched against until it is delivered (`request_due`): a new REQUEST_CHANGES
+# text strands the requests recorded under this one. Explain more in `CHOICE_NOTES`, which binds nothing.
 CHOICE_EFFECTS: Mapping[str, str] = {
-    APPROVE: ("Every eligible Unit of this exact plan may be built while plan approval stays on. This approves no "
-              "Design, waives no other gate, and starts, publishes and lands nothing."),
-    HOLD: "This plan keeps waiting and no new Build of it is created. You can review it and choose again later.",
+    APPROVE: ("The Design of this exact plan may start and every eligible Unit of it may be built while plan approval "
+              "stays on. This approves no Design, waives no other gate, and starts, publishes and lands nothing."),
+    HOLD: "This plan keeps waiting and no new Design or Build of it is created. You can review it and choose again later.",
     REQUEST_CHANGES: ("This exact plan can no longer be approved. The whole plan goes back to Define in this Workstream as "
                       "one new Define Card with this feedback and the original request, and Build waits until you "
                       "approve its replacement. No Build starts, no Retry is spent and no other approval changes."),
 }
+CHOICE_NOTES: Mapping[str, str] = {REQUEST_CHANGES: " New Design work waits with Build."}
 
 
 def feedback_failure(why: Any) -> Optional[str]:
@@ -461,9 +586,9 @@ def revision_section(plan: Plan, request: OwnerChoice) -> str:
 
 
 POLICY_EFFECTS: Mapping[str, str] = {
-    ASK: ("Every new Build waits until the owner approves its exact plan; quick and skip-Define starts are refused. "
+    ASK: ("Every new Design and Build waits until the owner approves its exact plan; quick and skip-Define starts are refused. "
           "Approvals given before now do not count. Work already created keeps running."),
-    AUTO: "Builds no longer wait for a plan approval. No plan is approved by this, and no other gate changes.",
+    AUTO: "Designs and Builds no longer wait for a plan approval. No plan is approved by this, and no other gate changes.",
 }
 
 

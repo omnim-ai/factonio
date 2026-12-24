@@ -112,6 +112,7 @@
         "src/factonio/verification/deferred_criteria.py",
         "src/factonio/verification/findings_ledger.py",
         "src/factonio/verification/pause.py",
+        "src/factonio/verification/merge_only.py",
         "src/factonio/verification/plan_review.py",
         "src/factonio/verification/rounds.py",
         "src/factonio/verification/retry_assessment.py",
@@ -228,6 +229,7 @@
         "src/factonio/verification/formal.py",
         "src/factonio/verification/formal_parts/**",
         "src/factonio/verification/land_gate.py",
+        "src/factonio/verification/delivery_target.py",
         "tools/formal_trace_check.py"
       ],
       "commands": [
@@ -502,16 +504,16 @@
         "src/factonio/verification/panel.py",
         "src/factonio/verification/panel_parts/**"
       ],
-      "sync_commit": "6ae2ef30179d9fa468abc800d9988b7fa52bedc7",
+      "sync_commit": "fc2fb59476c3d9399c507ccf273c113aabf8bed7",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "6ae2ef30179d9fa468abc800d9988b7fa52bedc7",
-        "verified_at": "2026-12-23T22:02:00Z",
+        "verified_commit": "fc2fb59476c3d9399c507ccf273c113aabf8bed7",
+        "verified_at": "2026-12-24T14:19:55Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json",
-      "covered_sha256": "9e0bb58ddab65e59f35ea1f6c884b853e44d52f370278bbcd51fe1a986458350"
+      "covered_sha256": "c3edeb97382317d6cf3292f7d24e031e839a169d91cbddbb007849bb2db0282b"
     },
     {
       "name": "fast-path-formal",
@@ -751,6 +753,7 @@
       "GET /v2/repos",
       "GET /v2/repos/{slug}",
       "GET /v2/repos/{slug}/harness",
+      "GET /v2/resources",
       "GET /v2/trail",
       "GET /v2/workstreams",
       "GET /v2/workstreams/{workstream}",
@@ -769,13 +772,15 @@
       "POST /trail/decisions",
       "POST /v2/decision-host/probes/{probe_id}/choices",
       "POST /v2/inbox/{item_id}/recheck",
+      "POST /v2/inbox/{item_id}/rejection",
       "POST /v2/refresh",
       "POST /v2/trail/decisions",
       "POST /v2/trail/evidence-draft",
       "POST /workstreams/{workstream}/archive",
       "POST /workstreams/{workstream}/done",
       "POST /workstreams/{workstream}/pause",
-      "POST /workstreams/{workstream}/resume"
+      "POST /workstreams/{workstream}/resume",
+      "PUT /v2/resources"
     ],
     "cli_commands": [
       "add",
@@ -794,6 +799,7 @@
       "issues",
       "land-change",
       "list",
+      "merge-only-limit",
       "metrics",
       "models",
       "panel",

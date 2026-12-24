@@ -49,6 +49,8 @@ SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = frozenset({
     "FACTONIO_FORMAL_TRACE_JSONL", "FACTONIO_FAST_PATH_TRACE_JSONL", "FACTONIO_MAX_CLONE_PERCENT",
     "FACTONIO_MAX_CRAP", "FACTONIO_MAX_DIFF", "FACTONIO_MAX_MUTANTS", "FACTONIO_MIN_KILL_RATE",
     "FACTONIO_MUTATION_MANIFEST", "FACTONIO_PARALLEL_HOOKS",
+    # What the hook above this process holds (`host_lock`): a hook run below it, however started, must not wait for it
+    "FACTONIO_CALLING_HOOK", "FACTONIO_HOST_HOOK_LOCK",
 })
 
 
@@ -265,6 +267,20 @@ def run_git(
         ["git", *args], cwd=cwd, input_text=input_text, timeout=timeout, text=text,
         capture_errors=capture_errors, runner=runner, env=env,
     )
+
+
+def run_git_lookup(args: list[str], *, cwd: PathLike, timeout: float, env: Mapping[str, str]
+                   ) -> subprocess.CompletedProcess:
+    """A remote-reading Git command that can neither prompt nor outlive ``timeout``: it runs in its own session (no
+    terminal, no askpass program or SSH passphrase dialog), and a timeout kills the transport helper too, which would otherwise keep
+    waiting on a stalled remote."""
+    quiet = {**{k: v for k, v in env.items() if k != "SSH_ASKPASS"}, "GIT_TERMINAL_PROMPT": "0",
+             "GIT_ASKPASS": "",  # empty, not unset: also overrides `core.askPass`
+             "SSH_ASKPASS_REQUIRE": "never", "GCM_INTERACTIVE": "never"}
+    done = run_process_captured(["git", *args], cwd, timeout, quiet, max_output_chars=1 << 20)
+    if done["timed_out"]:
+        raise subprocess.TimeoutExpired(["git", *args], timeout)
+    return subprocess.CompletedProcess(["git", *args], done["exit_code"], done["stdout"], done["stderr"])
 
 
 def run_git_ro(

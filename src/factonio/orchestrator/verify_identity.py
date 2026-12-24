@@ -16,10 +16,11 @@ from ..foundation.vocabulary import SPECIALIST_PHASE, VERIFY_PHASES
 from ..metrics.kpi import card_expected_head
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base, repo_identity
 from ..repos.git_ops import is_local_only_repo
-from ..trail import query_decisions_in_append_order, scrub_public
+from ..repos.round_scope import ROUND_DECISIONS, round_records
+from ..trail import decision_seq, merge_only_rows, query_decisions_in_append_order, scrub_public
+from ..verification.merge_only import admissions, change_key, of_change
 from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag, parse_specialist_stamp
-from ..verification.pause import round_lane_ids
 from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
                                    RoundRecord, decide_round, review_key)
 from .common import effective_ui
@@ -146,14 +147,15 @@ def _verify_cards(conn: sqlite3.Connection, workstream: str) -> dict[str, RoundC
             if phase in VERIFY_PHASES or phase == SPECIALIST_PHASE}
 
 
-def _recorded_rounds(workstream: str) -> list[RoundRecord]:
+def _recorded_rounds(workstream: str, target: ReviewTarget) -> list[RoundRecord]:
+    """The Workstream's rounds in ``target``'s Repository, as the Merge Gate reads them (`round_scope.round_records`; a
+    publication link may be recorded outside the Workstream)."""
     try:
-        rows = query_decisions_in_append_order(("spawn_verify",), workstream=workstream)
+        rows = query_decisions_in_append_order(ROUND_DECISIONS, workstream=None)
     except (sqlite3.Error, OSError) as exc:
         raise CardStateUnknown(f"the Decision Trail trail.db is {sqlite_problem(exc)} ({exc})", workstream) from None
-    evidence = [row["evidence"] if isinstance(row["evidence"], Mapping) else {} for row in rows]
-    return [RoundRecord(str(row["id"]), str(row["repo_slug"]), row["is_superseded"], ev, tuple(round_lane_ids(ev)))
-            for row, ev in zip(rows, evidence, strict=True)]
+    records = round_records(rows, target.repository.path, target.repository.slug, target.change)
+    return [r for r in records if r.workstream == workstream]
 
 
 def active_round(ctx: Mapping[str, Any], conn: Any, policy: ReviewPolicy,
@@ -168,7 +170,24 @@ def active_round(ctx: Mapping[str, Any], conn: Any, policy: ReviewPolicy,
     workstream = ctx["workstream"]
     check_card_creation(conn, workstream)
     decision = decide_round(ctx["review_target"], policy, None if plan is None else plan["policy_revision"],
-                            _recorded_rounds(workstream), _verify_cards(conn, workstream))
+                            _recorded_rounds(workstream, ctx["review_target"]), _verify_cards(conn, workstream))
     if decision.refusal is not None:
         raise CardStateUnknown(f"no Verify Card was created: {decision.refusal}", workstream)
-    return None if decision.reuse is None else decision.reuse.evidence
+    if decision.reuse is None:
+        return None
+    _require_fresh(ctx["review_target"], decision.reuse, workstream)
+    return decision.reuse.evidence
+
+
+def _require_fresh(target: ReviewTarget, found: RoundRecord, workstream: str) -> None:
+    """Refuse to reuse a round from before the Change's newest merge-only Build: the Merge Gate would not accept it."""
+    if target.change is None:
+        return
+    try:
+        merged = of_change(admissions(merge_only_rows()), change_key(target.repository, target.change))
+        stale = bool(merged) and (decision_seq(found.decision_id) or 0) < merged[-1].seq
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise CardStateUnknown(f"the merge-only Build records cannot be read ({exc})", workstream) from None
+    if stale:
+        raise ValueError(f"Verify created no Cards: active round {found.decision_id} started before this Change's "
+                         "merge-only Build and cannot count for its merged head. Verify that Build's new head.")

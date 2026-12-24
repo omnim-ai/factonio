@@ -106,7 +106,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 - Each update appends an immutable `update_repo` row to `trail.db` with the changed fields and the actor (`human` Dashboard, `cli`, `orchestrator` agent tool).
 - **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check`, `flag_audit`, the `integration_*` [fork settings](#integration-fork-owner-only) and `specialist_reviewers` ([written separately](#writing-the-policy-owner-only)). Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not. `plan_approval` (`auto` default, or `ask`) is set only with `hermes factonio plan policy <repo> --set ask|auto` ([pipeline](pipeline.md#the-four-phases)).
 - **Retry limits:** only `--max-retries N` / `max_retries` (an integer `>= 1`) on `add`, `update` / `edit`, `factonio_add_repo`, `factonio_update_repo` and `PATCH /repos/{slug}`, persisted as `max_retries` in `repos.json`.
-- The default is the global `default_max_retries` (3) Retries (repeat Build Cards) per Unit (scoped task). The first Build Card is free, and so is one that follows a passing Verify with no recorded rejection. Any other costs one Retry, which a later pass never refunds. Restarts, crashes, timeouts and handoffs of the same Card cost nothing.
+- The default is the global `default_max_retries` (3) Retries (repeat Build Cards) per Unit (scoped task). The first Build Card is free, and so is one that follows a passing Verify with no recorded rejection, unless it was requested for named findings (`retry_finding_ids`). Any other costs one Retry, which a later pass never refunds. Restarts, crashes, timeouts and handoffs of the same Card cost nothing.
 - The retired `--max-fix-rounds` / `max_fix_rounds` input and invalid values fail closed with no write (CLI exit `2` / `1`, tool `ok: false`, HTTP `422`).
 - **`overlap_rebase_policy`** (`strict` / `conflicts_only` / `inherit`): the Repository override, else the global default, else `strict`. `conflicts_only` reports trunk overlap as `overlap_allowed` only when GitHub reports the Change `MERGEABLE`.
 - Conflicts, workflow rebases and unknown mergeability stay blockers, and invalid config fails closed to `strict`.
@@ -118,7 +118,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 ## Integration fork (owner-only)
 
-Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. These settings only record the destination and its policies: no publish or land command uses them yet.
+Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. These settings only record the destination and its policies: fork delivery is not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
 
 ```bash
 git -C ~/dev/app remote add fork git@github.com:me/app.git   # the remote must exist first
@@ -195,7 +195,7 @@ hermes factonio specialists remove <repo> <id> [--expected-policy-digest D] --co
 
 ### Required specialist review at publication and landing
 
-One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) gates `publish-change` of a verified local branch and every landing path (`land-change`, `factonio_land_change` and the dashboard), and `hermes factonio specialists status` reports it. It reads only the stored policy and the target's **newest** `spawn_verify` round. An older passing round never counts.
+One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) gates `publish-change` of a verified local branch and every landing path (`land-change`, `factonio_land_change` and the dashboard), and `hermes factonio specialists status` reports it. It reads only the stored policy and the target's **newest** `spawn_verify` round. An older passing round never counts. A landing reads only the rounds of the Unit it lands (see [choosing the Unit](cli-and-tools.md#which-verify-round-decides-a-landing)).
 
 - `state` is `not_applicable` (no required reviewer now and none on that round), `pass` (every required reviewer passed), `countersigned` (an owner countersign covers exactly the failing required reviewers, [below](#owner-countersign-of-failing-specialist-reviewers)) or `blocked`. Only `blocked` refuses, with `check: specialist_review` and a reason naming each blocking reviewer and its next action. Advisory reviewers never delay a gate.
 - The round must match the current `required_policy_revision`, the live head and the target base exactly. A round recorded with a `null` base never matches. Any change to the required set, including removing the last required reviewer, needs a fresh full Verify.
@@ -214,7 +214,8 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - Owner-only: a worker context is refused before anything is read or written.
 - `change_id` is a Change number for an open Change, or a branch name for an unlanded branch (any forge, read from the registered checkout against `--base-branch` or the default branch). On a `local` forge every Change is a branch, so a digits-only name such as `123` is a branch. On GitHub or GitLab the CLI reads digits as a Change number. Over HTTP there a JSON integer is a Change and a string a branch, and a digits-only string is refused.
 - A refusal exits `1` (HTTP `409`) and names the `expected` `specialist_reviewer_ids`, `policy_revision`, `head_sha` and `base_branch`.
-- It is refused unless the target's newest round is fresh at the live head and base and every required reviewer completed. At least one must be `reject` or `inconclusive`, and the named ids must equal that failing set exactly. `--policy-revision` must equal the current `required_policy_revision`.
+- With several Units on one target, it covers the one Unit whose governing round has that failing set. It is refused when more than one does.
+- It is refused unless that round is fresh at the live head and base and every required reviewer completed. At least one must be `reject` or `inconclusive`, and the named ids must equal that failing set exactly. `--policy-revision` must equal the current `required_policy_revision`.
 - A merged Change, a landed branch, a pending, missing, stale, crashed or malformed required reviewer and an unreadable store are refused too.
 - Evidence: `schema_version`, `repo`, `forge`, `change_id` (an integer Change or a string branch), `base_branch`, `head_sha`, `policy_revision`, `round_id` and `reviewers[]` of `{id, card_id, verdict, brief_sha256}` sorted by `id`.
 - It covers a review only while every one of those fields equals the target's current facts (the failing set compared as a set). A fresh Verify round, a moved head or base, a new required revision, another Card or Verdict, a revoked or superseded row each cover nothing.
@@ -856,20 +857,67 @@ A hook that cannot share the machine runs alone first ([Manual](https://factonio
 - The schedule names every hook of an explicit `hooks` array exactly once, optional hooks included, so adding a hook means adding it to a batch. An unknown, repeated, omitted or padded name, an empty batch, `null` or another schema version is a manifest error, and nothing runs.
 - A batch starts only when every hook of the previous one has finished. Inside a batch, hooks keep `hooks` order. With parallel hooks its exclusive hooks run alone first and the others share the pool.
 - A required hook that fails for any reason (exit code, timeout, report or flaky outcome) lets its own batch finish, then no later batch starts and the run fails. A failed optional hook is a warning and stops nothing.
-- `harness check` and Mechanical Verification name the failed hooks and, separately, the hooks not run. In JSON, `hook_results.skipped` lists the latter (`[]` without a stop, absent without `hook_batches`). A hook that did not run has no result and never counts as a pass.
+- `harness check` and Mechanical Verification name the failed hooks and, separately, the hooks not run. In JSON, `hook_results.skipped` lists the latter (`[]` without a stop, absent without `hook_batches`). A hook that did not run has no result and never counts as a pass. Mechanical Verification still counts it as required, and a `formal_spec` hook that did not run reads `skipped`, even while its model is in sync.
 - The owner approval covers the schedule and each name's command and `optional` flag: regrouping or reordering needs `hermes factonio harness approve <repo>` again. It is not gate loosening, because every hook is still required as before.
 - `harness init --force` keeps the schedule, and refuses to write when it no longer matches the hooks. Without `hook_batches`, every hook runs even after a required failure.
 - Upgrade Factonio everywhere the Harness runs before adding the field: earlier versions reject it.
 
 ### Hook resource requests
 
-A hook can declare that it needs slots of one named host resource.
+A hook can declare that it needs slots of one named host resource. The project says what a suite needs. The host owner says how many slots the machine has. Runs that share one root `HERMES_HOME` (every profile, Repository, Worktree and Workstream) then take turns.
 
-- `"resource": {"name": "browser", "slots": 2}` on schema-v3+ hooks. Both fields are required and no other is allowed. `name` matches `[a-z][a-z0-9_]{0,47}` and `slots` is an integer from 1 to 4096. v2 and verify.md hooks may not declare it.
-- The request never sets capacity: that belongs to the host owner. `harness check` validates a request without reading this host's capacity.
-- Declaring, editing, moving or dropping a request changes the owner approval digest (`hook_resources`), and a run cannot drop it from an approved hook. Host capacity is not part of the digest.
-- **Not executable yet:** this version cannot reserve slots, so a hook with a request is refused even when approved (`hook did not run: this Factonio version cannot reserve host resource <name>`). A required one fails the run.
-- A hook scheduled in `hook_batches` may declare a request: while requests are refused, a required one stops every later batch.
+**1. The host owner defines the pools** in `<root HERMES_HOME>/plugin-data/factonio/resources.json`. It must be a regular file you own, with one link, that group and others cannot write (`chmod 600`):
+
+```json
+{"browser": 2, "fixed_port": 1}
+```
+
+**2. The project declares the need** on schema-v3+ hooks:
+
+```json
+{"name": "e2e", "kind": "custom", "command": "make e2e", "timeout": 900, "resource": {"name": "browser", "slots": 1}}
+```
+
+- Both fields are required and no other is allowed. `name` matches `[a-z][a-z0-9_]{0,47}` and `slots` is an integer from 1 to 4096. v2 and verify.md hooks may not declare it.
+- The request never sets capacity. `harness check` validates a request without reading this host's capacity.
+- Declaring, editing, moving or dropping a request changes the owner approval digest (`hook_resources`), so the owner approves again. A run cannot drop it from an approved hook. Host capacity is not part of the digest.
+
+**3. The suite uses its slot numbers.** Its command, and only that of a hook with a request, receives:
+
+- `FACTONIO_RESOURCE_NAME`, e.g. `browser`.
+- `FACTONIO_RESOURCE_SLOTS`, the granted numbers, ascending and comma-separated, e.g. `0` or `0,1`. Numbers start at 0, stay below the capacity and are never shared by two running jobs. The lowest free ones are granted first.
+
+Factonio hands out numbers, not ports or browsers. The project maps them:
+
+```sh
+# Two browser slots: each suite gets its own debugging port and profile.
+chromium --remote-debugging-port=$((9222 + FACTONIO_RESOURCE_SLOTS)) --user-data-dir="/tmp/e2e-$FACTONIO_RESOURCE_SLOTS"
+```
+
+```json
+{"name": "api", "kind": "custom", "command": "make api-test PORT=8080", "resource": {"name": "fixed_port", "slots": 1}}
+```
+
+The second suite always uses port 8080, so its pool has one slot on every machine, however large.
+
+**Waiting.** Each pool is first come, first served: a request that does not fit holds back later ones for the same pool, and nothing else.
+
+- `hermes factonio resources` (`--json`) shows slots in use and every waiting request, from any terminal, also while a verification runs in the background.
+- A waiting hook is pending. Its wait counts toward neither `timeout_s` nor `duration_s`, and no receipt is written until every hook has finished. It keeps its slots for all `flake_runs` attempts and the report check.
+- It takes its slots first and the host lock of [exclusive hooks](#exclusive-hooks) second. A Repository listed in `unscheduled-hooks` still waits for its slots.
+- If a worker dies, its slots return once every process of its job has ended.
+
+**Refusals.** The command does not start, and the result reads `hook did not run: cannot reserve <n> slot(s) of host resource <name>: <reason>`. A required hook fails the run. An optional one is a warning, also on the Verify result (a reused receipt included) and in the Verify Cards. Reasons:
+
+- The host has no policy file or no such pool, the request is larger than the pool, or the policy or queue is invalid, unsafe or unreadable.
+- The run is not on the `host` runtime (`mise`, `devcontainer`) or not on Linux.
+- The run was started by another hook's command and no slot is free at once. Waiting could block both forever.
+
+**What uses the queue.** Declared hooks of `harness check --run-hooks`, Mechanical Verification, `run-mechanical-checks` and `harness init --prove`. Build Cards of a project with such a hook name `hermes factonio harness check . --run-hooks --json` as the one way to run its hooks.
+
+**What bypasses it.** Hooks without a request, setup, Doctor, probes, `mutation_proof` commands, CI jobs outside these commands, and anything run directly: `make e2e` in a terminal starts at once, even with every slot taken, and has no slot number.
+
+**Changing capacity.** Raising a pool is safe at any time. Before lowering or removing one, stop starting runs and wait until `hermes factonio resources` shows it unused. If live jobs no longer fit the file, requests are refused until they end or you restore the old value. Never delete `resource-queue/` while jobs run.
 
 ### Changed-files hand-off
 

@@ -1,7 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useStatusQuery } from '../../api/live'
 import { useEffect, useRef, useState } from '../../api/runtime'
-import { hasCapability, parseV2Error, refreshOnOpen } from '../../api/v2'
+import { visible } from '../../api/ciRefresh'
+import { REFRESH_WORKSTREAM_MS, hasCapability, parseV2Error, refreshAll } from '../../api/v2'
 import { Glyph } from '../../components/Glyph'
 import type { AttentionSummaryV2 } from '../../types/api.generated'
 import { BeaconPopover } from './BeaconPopover'
@@ -26,7 +27,16 @@ interface BeaconView { state: string; text: string; title: string; attention: At
 function useBeaconView(ctx: PluginContext): BeaconView {
   const { status } = useStatusQuery(ctx)
   const data = status.data
-  useEffect(() => { refreshOnOpen(ctx, data) }, [ctx, data])
+  const refreshable = hasCapability(data, 'v2_refresh')
+  // The served evidence behind every need (a remote base, a Change's lifecycle) expires: keep asking while visible.
+  // Keyed on the capability, not the status: a status update must not restart the 60 s.
+  useEffect(() => {
+    if (!refreshable) return undefined
+    const ask = () => refreshAll(ctx, { capabilities: ['v2_refresh'] })
+    ask()
+    const timer = setInterval(() => { if (visible()) ask() }, REFRESH_WORKSTREAM_MS)
+    return () => clearInterval(timer)
+  }, [ctx, refreshable])
   const attention = data?.attention ?? null
   if (data === undefined) {
     if (!status.isError) return { state: 'loading', text: 'Factonio', title: 'Loading Factonio status…', attention: null }

@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Collection, Mapping, Optional
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
@@ -47,7 +47,7 @@ from .panel_parts.stamps import (
     panel_roster as panel_roster, panel_shortfall as _panel_shortfall, PanelRoster as PanelRoster,
     recorded_lane_ids as recorded_lane_ids,
     parse_panel_tag, parse_specialist_stamp as _parse_specialist_stamp, phase_passed as _phase_passed,
-    REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE,
+    REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE, selected_finding_ids as _selected_finding_ids,
     status_result as _status_result, UNIT_BARE_RE as _UNIT_BARE_RE, UNIT_STAMP_RE as _UNIT_STAMP_RE,
 )
 from .panel_parts.consensus import (
@@ -618,11 +618,12 @@ def local_branch_verification_status(
     head_sha: str,
     workstream: Optional[str] = None,
     trail_db: Optional[Path] = None,
+    exclude: Collection[str] = (),
 ) -> dict[str, Any]:
     """Has the exact unpublished ``(repo, branch, head_sha)`` passed local verification? Read-only.
 
     Only Verification cards carrying the orchestrator-written ``Local branch target:`` stamp for that
-    branch and full SHA (and ``- Repository:`` line for ``repo``) count. When a high-rigor panel exists
+    branch and full SHA (and ``- Repository:`` line for ``repo``) count, less the ``exclude`` ids (another Unit's). When a high-rigor panel exists
     its newest round decides: ``summarize_panel`` with the lane roster from ``spawn_verify`` must reach
     ``consensus: pass`` with ``merge_allowed`` and no missing lane (an unknown roster fails closed).
     Otherwise the standard pair needs a ``done`` ``verify-code`` and a ``done`` ``verify-behavior``
@@ -645,6 +646,7 @@ def local_branch_verification_status(
     if state != "ok":
         return _status_result(reason=_KANBAN_UNAVAILABLE[state])
 
+    tasks = [t for t in tasks if str(t["id"]) not in exclude]
     matched = _match_local_verify_cards(tasks, runs_by_task, branch=branch, sha=sha, repo_key=repo_key)
     if not matched:
         return _status_result(reason=f"No local verification cards found for {branch} at {sha}.")
@@ -743,7 +745,8 @@ def summarize_unit_retries(
     Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one Unit per
     ``(workstream, unit)``. The first is free; each later one is charged once unless the Unit's Verify Cards between
     the Build Card before it and itself passed (`_round_passed`), so a caller supplying Build Cards alone shows no
-    pass. A later pass never refunds a charge. ``executions = retries + 1``, budgeted against a positive-int
+    pass. A Retry requested for named findings (`selected_finding_ids`) is charged once whatever that round's Verdict.
+    A later pass never refunds a charge. ``executions = retries + 1``, budgeted against a positive-int
     ``max_retries`` (else ``None``); ``run_count`` stays raw. ``by_unit`` is keyed by slug when every Unit shares one
     workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own charge: 1 for a charged Build Card, else 0.
     Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order. ``implicit_unit``
@@ -769,7 +772,8 @@ def summarize_unit_retries(
             groups[key][-1].append(task)
     for rounds in groups.values():
         for (_, *checks), (build, *_) in zip(rounds, rounds[1:], strict=False):
-            by_card[str(build["id"])] = int(not _round_passed(checks, runs, build.get("created_at")))
+            by_card[str(build["id"])] = int(
+                bool(_selected_finding_ids(build.get("body"))) or not _round_passed(checks, runs, build.get("created_at")))
     single_workstream = len({workstream for workstream, _ in groups}) <= 1
     by_unit: dict[Any, dict[str, Any]] = {
         (unit if single_workstream else (workstream, unit)): _retry_entry(

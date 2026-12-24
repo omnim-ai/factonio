@@ -14,7 +14,7 @@ from pathlib import Path
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Iterator, Optional
 
-from ..config.config import WORKSTREAM_MODES
+from ..config.config import WORKSTREAM_MODES, resolve_repo_slug
 from ..foundation.validators import (
     decision_request_fingerprint,
     is_full_sha,
@@ -27,7 +27,7 @@ from ..foundation.vocabulary import (
     HOLDOUT_REDACTED,
     JOURNEY_ACCEPTANCE_DECISION,
     MECHANICAL_VERIFY_DECISIONS,
-    PLAN_DECISION,
+    MERGE_ONLY_DECISIONS, PLAN_DECISION,
     TRAIL_SIGNALS,
     WORKSTREAM_BOARD_DECISION,
     WORKSTREAM_PAUSE_DECISIONS,
@@ -43,7 +43,6 @@ from .audit import (
     audit_trail_evidence,
     audit_trail_on_conn,
     extract_merged_pr,
-    find_active_spawn_verify as find_active_spawn_verify,
     find_mechanical_verify_receipt as find_mechanical_verify_receipt,
     merged_prs_from_trail as merged_prs_from_trail,
     published_changes_from_trail as published_changes_from_trail,
@@ -62,7 +61,6 @@ from .store import (
     read_trail_snapshot,
     require_board_history,
     resolve_db_path,
-    resolve_repo_slug,
     trail_db_exists,
     row_to_dict,
     row_workstream,
@@ -87,7 +85,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "harness_migrate",
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
-    "countersign_rejection", "countersign_specialist",
+    "countersign_rejection", "countersign_specialist", "dismiss_rejection", "undo_rejection_dismissal",
     # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
     # `retry-decision` CLI (also `--approve-promise`) / approval-gated `factonio_record_retry_decision`; Card spawns.
     "update_specialist_policy", "retry_limit_decision", "promise_approval", "spawn_assessment", "spawn_amendment", "spawn_revision",
@@ -102,8 +100,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     *WORKSTREAM_PAUSE_DECISIONS,
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
-    # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`); the owner's plan choice.
-    "decision_host_probe", "decision_host_choice", "decision_host_continuation", PLAN_DECISION,
+    # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`); the owner's plan choice; merge-only cap questions and answers.
+    "decision_host_probe", "decision_host_choice", "decision_host_continuation", PLAN_DECISION, *MERGE_ONLY_DECISIONS,
 })
 
 
@@ -454,8 +452,9 @@ def _where(
     conn: sqlite3.Connection, f: Mapping[str, Any], ids: Optional[tuple[list[str], list[str]]], alias: str = ""
 ) -> tuple[str, list[Any]]:
     return filter_sql(
-        workstream=f.get("workstream"), repo=f.get("repo"), phase=f.get("phase"), card_id=f.get("card_id"),
-        since=f.get("since"), alias=alias, actor=f.get("actor"), q=f.get("q"), signal=f.get("signal"),
+        workstream=f.get("workstream"), repo=f.get("repo"), repo_slug=resolve_repo_slug(f.get("repo")),
+        phase=f.get("phase"), card_id=f.get("card_id"), since=f.get("since"), alias=alias,
+        actor=f.get("actor"), q=f.get("q"), signal=f.get("signal"),
         include_superseded=f.get("include_superseded"), attention_ids=ids,
         workstream_col=workstream_column(conn, "decisions"),
     )
@@ -600,7 +599,7 @@ def query_decisions_by_name(
         return []
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
         where_sql, params = filter_sql(
-            workstream=workstream, repo=None, phase=phase, card_id=None, since=since,
+            workstream=workstream, repo=None, repo_slug=None, phase=phase, card_id=None, since=since,
             include_superseded=include_superseded, workstream_col=workstream_column(conn, "decisions"),
         )
         clause = f"{where_sql} AND decision = ?" if where_sql else " WHERE decision = ?"
@@ -630,9 +629,9 @@ def query_decisions_by_name_safe(
         return None
 
 
-def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: str,
+def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: Optional[str],
                                     db_path: Optional[Path] = None) -> list[dict[str, Any]]:
-    """Every ``workstream`` row named in ``decisions`` (superseded too, never windowed) in Decision Trail append order
+    """Every ``workstream`` row (``None``: of all) named in ``decisions`` (superseded too, never windowed) in append order
     (``rowid``, oldest first, whatever its ``ts``), read-only like `query_decisions_by_name`; ``ValueError`` for an
     empty ``decisions`` or a blank / non-string name."""
     if not decisions or not all(isinstance(d, str) and d.strip() for d in decisions):
@@ -642,8 +641,8 @@ def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: s
         return []
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
         where_sql, params = filter_sql(
-            workstream=workstream, repo=None, phase=None, card_id=None, since=None, include_superseded=True,
-            workstream_col=workstream_column(conn, "decisions"),
+            workstream=workstream, repo=None, repo_slug=None, phase=None, card_id=None, since=None,
+            include_superseded=True, workstream_col=workstream_column(conn, "decisions"),
         )
         names = f"decision IN ({','.join('?' for _ in decisions)})"
         clause = f"{where_sql} AND {names}" if where_sql else f" WHERE {names}"

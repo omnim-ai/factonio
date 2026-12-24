@@ -9,11 +9,11 @@ from ..config.config import (
     WORKER_PROFILE,
     design_dir_path,
     kanban_spawn_lock,
+    plan_approval_lock,
     resolve_design_provider,
     spec_file_path,
 )
 from ..foundation.store_kanban import (
-    create_workstream_task,
     find_idempotent_task,
     open_board,
     preflight_card_creation,
@@ -26,6 +26,8 @@ from ..trail import record_transition
 from ..foundation.validators import validate_workstream_slug
 from .common import facade, phase_model_kwargs, strict_flag
 from .guards import guard_closed_workstream
+from .plan_checkpoint import admit_design, admit_replay, create_admitted_task
+from .plan_design import replayed_design_dir
 
 
 def _provider_instruction(provider: str, design_dir: Any) -> str:
@@ -54,13 +56,15 @@ def spawn_design_card(
     A closed workstream (`workstream_closure_status`) is refused before any card or directory exists unless
     ``allow_closed_workstream=True`` (recorded as ``closed_workstream_override`` in trail.db). The guard and card
     creation run under `kanban_spawn_lock`; replaying an existing non-archived ``idempotency_key`` returns that card.
+    While plan approval is required, a Design whose plan the owner has not approved is refused, ``parents`` or not
+    (`plan_checkpoint.admit_design`); an ``off`` provider still skips.
     """
     validate_workstream_slug(workstream)
     allow_closed = strict_flag(allow_closed_workstream, "allow_closed_workstream")
     repo = facade().get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
-    with state_unknown_boundary(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)):
+    with state_unknown_boundary(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock():
         return spawn_design_locked(repo, workstream, title=title, brief=brief, provider=provider, parents=parents,
                                    session_id=session_id, board=board, idempotency_key=idempotency_key,
                                    allow_closed=allow_closed)
@@ -69,16 +73,15 @@ def spawn_design_card(
 def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optional[str], brief: Optional[str],
                         provider: Optional[str], parents: Optional[list[str]], session_id: Optional[str],
                         board: Optional[str], idempotency_key: Optional[str], allow_closed: bool) -> dict[str, Any]:
-    """`spawn_design_card` under `kanban_spawn_lock`: an idempotent replay skips the closed-workstream refusal."""
+    """`spawn_design_card` under `kanban_spawn_lock` and `plan_approval_lock`: an idempotent replay skips the
+    closed-workstream refusal and the plan approval."""
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before skip_design is recorded
-    replay = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None
+    replay = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key)
     closed_override = False if replay else guard_closed_workstream(workstream, board, allow_closed)[0]
 
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
     repo_path = str(repo["path"])
-    spec_path = spec_file_path(workstream)
-    design_dir = design_dir_path(workstream)
     design_info = resolve_design_provider(repo_slug=slug, override=provider)
 
     if design_info["effective"] == "off":
@@ -101,11 +104,24 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
             "reason": design_info["reason"],
         }
 
+    admitted = None
+    if replay is None:
+        admitted = admit_design(repo, workstream)
+    else:
+        admit_replay(repo, workstream, board, replay, "Design")
     if design_info["configured"] == "claude-design" and not design_info["claude_available"]:
         raise ValueError(
             f"{design_info['reason']} Install `claude` on PATH, or set `design_provider` to `hermes`."
         )
 
+    spec_path = admitted.spec_path if admitted else spec_file_path(workstream)
+    if replay is not None:
+        design_dir = replayed_design_dir(workstream, board, replay)
+    elif admitted is not None:
+        design_dir = admitted.design_dir
+        design_dir.mkdir(parents=True)
+    else:
+        design_dir = design_dir_path(workstream)
     model_info = phase_model_kwargs("design", slug)
     short_title = (title or f"UI/UX design for {workstream}").strip()[:108]
     brief_block = f"\n## Design Brief\n{brief.strip()}\n" if (brief and brief.strip()) else ""
@@ -118,6 +134,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
         f"- Design output directory: `{design_dir}`\n"
         f"- Design provider: `{design_info['effective']}` (configured: `{design_info['configured']}`)\n"
         f"- Approval policy: `{design_info['approval']}`\n"
+        f"{admitted.card_line if admitted else ''}"
         f"{brief_block}\n"
         f"## Information Barrier\n"
         f"Read only the repository and `{spec_path}`. Do not search for or read any `holdout/` files.\n\n"
@@ -138,8 +155,10 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
     card_title = f"[design] {short_title}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
     with open_board(board) as conn:
-        task_id = create_workstream_task(
+        task_id = create_admitted_task(
             conn,
+            replay,
+            "Design",
             title=card_title,
             body=body,
             assignee=WORKER_PROFILE,
@@ -173,6 +192,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
             "approval": design_info["approval"],
             "parents": list(parents or []),
             **({"closed_workstream_override": True} if closed_override else {}),
+            **(admitted.evidence if admitted else {}),
         },
         result="spawned",
     )

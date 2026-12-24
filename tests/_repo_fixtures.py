@@ -234,7 +234,8 @@ class PublishGh:
             self.body_text = Path(self.body_path).read_text(encoding="utf-8")
             self.draft = "--draft" in args
             if self.create_rc:
-                return _proc("", rc=self.create_rc, stderr="a pull request already exists")
+                return _proc("", rc=self.create_rc, stderr=f"pull request create failed: GraphQL: No commits between "
+                             f"{self.base} and feat/x (createPullRequest)\n")
             return _proc(f"https://github.com/acme/sample/pull/{self.number}\n")
         if args[:2] == ["pr", "view"]:
             if self.view_rc:
@@ -450,6 +451,15 @@ def seed_local_verification(repo: str, branch: str, sha: str, base: str = "main"
     for task_id in ids:
         _complete(task_id, verdict)
     return ids
+
+
+def published_bases(state: str = "present", *, repo: str = "acme/api", base: str = "main") -> Any:
+    """The `PublishBases` of one read in which ``base`` of the registered GitHub ``repo`` reads as ``state``."""
+    from factonio.projections.workstream_units import PublishBases
+    from factonio.trail import base_key
+
+    remote = {"forge": "github", "host": None, "repo": repo, "checkout": "/src/api", "remote": "origin", "base": ""}
+    return PublishBases({repo: remote}, {base_key({**remote, "base": base}): state})
 
 
 def _task_count() -> int:

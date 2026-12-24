@@ -1,4 +1,4 @@
-// The `/factonio` URL scheme (spec "URL scheme"): `?tab=work|ledger|insights|settings` plus each tab's
+// The `/factonio` URL scheme (spec "URL scheme"): `?tab=work|ledger|insights|resources|settings` plus each tab's
 // documented parameters. Read through `useRoute` (the reactive `ROUTE` atom), written through `navigatePage`.
 import type { InboxItemV2 } from '../types/api.generated'
 import { ROUTE_PATH } from '../pure/constants'
@@ -7,7 +7,7 @@ import { laneOf } from './lanes'
 import type { LaneItem } from './lanes'
 import { host, useValue } from './runtime'
 
-export const PAGE_TABS = ['work', 'ledger', 'insights', 'settings'] as const
+export const PAGE_TABS = ['work', 'ledger', 'insights', 'resources', 'settings'] as const
 export type PageTab = (typeof PAGE_TABS)[number]
 
 /** Historical `?tab=` values keep opening their successor tab (every other parameter keeps its meaning). */

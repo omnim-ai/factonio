@@ -5,12 +5,13 @@ import type { PageTab } from '../../api/routes'
 import { useRef } from '../../api/runtime'
 import { INSIGHTS_TAB } from './InsightsTab'
 import { LEDGER_TAB } from './LedgerTab'
+import { RESOURCES_TAB } from './ResourcesTab'
 import { SETTINGS_TAB } from './SettingsTab'
 import type { PageTabSpec } from './tabSpec'
 import { WORK_TAB } from './WorkTab'
 
-/** Tab order Work · Ledger · Insights · Settings; unshipped tabs are hidden. */
-export const TABS: readonly PageTabSpec[] = [WORK_TAB, LEDGER_TAB, INSIGHTS_TAB, SETTINGS_TAB]
+/** Tab order Work · Ledger · Insights · Resources · Settings; unshipped tabs are hidden. */
+export const TABS: readonly PageTabSpec[] = [WORK_TAB, LEDGER_TAB, INSIGHTS_TAB, RESOURCES_TAB, SETTINGS_TAB]
 const VISIBLE: readonly PageTabSpec[] = TABS.filter(t => t.shipped)
 const VISIBLE_IDS: readonly PageTab[] = VISIBLE.map(t => t.id)
 

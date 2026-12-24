@@ -23,7 +23,7 @@ const { PAUSED_NOTE, ScreenState } = await import('../components/ScreenState')
 const { BACKOFF_CAP_MS, EVENTS_TIMEOUT_MS, FALLBACK_REFETCH_MS, IDLE_MIN_CYCLE_MS, LiveFeed, backoffMs, invalidationKeys, isEventsResponse } = await import('../api/live')
 const {
   REFRESH_WORKSTREAM_MS, getEvents, getInbox, getInboxItem, getInsights, getPolicy, getRepo, getRepoHarness, getRepos, getStatus, getTaxonomy, getTrail,
-  getWorkstream, getWorkstreams, hasCapability, missingCapabilities, parseV2Error, postRefresh, postTrailDecision, refreshOnOpen,
+  getWorkstream, getWorkstreams, hasCapability, missingCapabilities, parseV2Error, postRefresh, postTrailDecision, refreshAll,
   refreshWorkstream, taxonomyLabel, taxonomyOnce, withQuery,
 } = await import('../api/v2')
 
@@ -241,11 +241,13 @@ describe('taxonomy cache', () => {
 describe('throttled POST /v2/refresh', () => {
   const caps = status(['v2_refresh'])
 
-  test('{} once per session on open, only when v2_refresh is advertised', () => {
+  test('{} at most once per 60 s, only when v2_refresh is advertised', () => {
     const { ctx, calls } = fakeCtx()
-    expect([refreshOnOpen(ctx, status(['v2_events'])), refreshOnOpen(ctx, undefined)]).toEqual([false, false])
-    expect([refreshOnOpen(ctx, caps), refreshOnOpen(ctx, caps)]).toEqual([true, false])
-    expect(calls).toEqual([{ path: '/v2/refresh', opts: { method: 'POST', body: {} } }])
+    const t0 = 1_000_000
+    expect([refreshAll(ctx, status(['v2_events'])), refreshAll(ctx, undefined)]).toEqual([false, false])
+    expect([0, 1, REFRESH_WORKSTREAM_MS - 1, REFRESH_WORKSTREAM_MS].map(ms => refreshAll(ctx, caps, t0 + ms))).toEqual([true, false, false, true])
+    const post = { path: '/v2/refresh', opts: { method: 'POST', body: {} } }
+    expect<unknown[]>(calls).toEqual([post, post])
   })
 
   test('{workstream} at most once per 60 s per workstream; a failed post is swallowed', async () => {
@@ -468,13 +470,13 @@ describe('feed-aware queries', () => {
 // --- URL scheme -----------------------------------------------------------------------------------
 
 describe('/factonio URL scheme', () => {
-  const ALL = ['work', 'ledger', 'insights', 'settings'] as const
+  const ALL = ['work', 'ledger', 'insights', 'resources', 'settings'] as const
   const SHIPPED = ['ledger', 'insights', 'settings'] as const
 
   test('tabs, legacy aliases and ?workstream= resolve among the visible tabs', () => {
-    const cases: [string | null, string | null, readonly ('work' | 'ledger' | 'insights' | 'settings')[], string | null][] = [
+    const cases: [string | null, string | null, readonly ('work' | 'ledger' | 'insights' | 'resources' | 'settings')[], string | null][] = [
       ['work', null, ALL, 'work'], [null, null, ALL, 'work'], [null, null, SHIPPED, 'ledger'], ['overview', null, ALL, 'insights'],
-      ['decisions', 'w', ALL, 'ledger'], [' Repositories ', null, ALL, 'settings'], ['repos', 'w', ALL, 'settings'], ['Settings', null, ALL, 'settings'],
+      ['decisions', 'w', ALL, 'ledger'], [' Repositories ', null, ALL, 'settings'], ['repos', 'w', ALL, 'settings'], ['Settings', null, ALL, 'settings'], ['resources', 'w', ALL, 'resources'], ['resources', null, SHIPPED, 'ledger'],
       [null, 'acme-i42', ALL, 'ledger'], ['workstreams', 'w', ALL, 'work'],
       ['inbox', null, ALL, 'work'], [' Inbox ', 'w', ALL, 'work'], ['inbox', null, SHIPPED, 'ledger'], ['bogus', 'w', SHIPPED, 'ledger'], [null, '  ', SHIPPED, 'ledger'], [null, 'w', ['insights'], 'insights'], [null, null, [], null],
     ]

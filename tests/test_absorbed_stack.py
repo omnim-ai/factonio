@@ -49,7 +49,7 @@ def _cards(parent: str, child: str) -> None:
         _complete(check, "pass", head_sha=parent)
         checks[f"verify_{kind}_task_id"] = check
     trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="spawned",
-                       evidence={"pr_number": 5, "head_sha": parent, **checks}, result="spawned")
+                       evidence={"pr_number": 5, "unit": "parent", "head_sha": parent, **checks}, result="spawned")
 
 
 class TestAbsorbedStack(unittest.TestCase):
@@ -189,7 +189,7 @@ def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any
             checks[f"verify_{kind}_task_id"] = check
         if verify in (True, "unpinned round"):
             trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="spawned",
-                               evidence={"pr_number": 5, **({"head_sha": parent} if pin else {}), **checks},
+                               evidence={"pr_number": 5, "unit": "parent", **({"head_sha": parent} if pin else {}), **checks},
                                result="spawned")
     return ids
 
@@ -802,6 +802,8 @@ def land_gitlab(test: Any, home: Path, child: dict[str, Any], *, parent: Optiona
                        url=f"https://gitlab.com/{REPO}/-/merge_requests/5")
 
     def api(adapter: Any, repo: Any, path: str, *fields: str, method: str = "GET", **kw: Any) -> Any:
+        if path.startswith("/merge_requests?"):  # the parent's open children: none
+            return _proc("[]")
         test.assertEqual((path, method), ("/merge_requests/5/merge", "PUT"))
         stack.fx.squash_merge_parent()
         merged = {"merged_at": PARENT_AT, "squash_commit_sha": _git(stack.fx.seed, "rev-parse", "main~1"), **(parent or {})}
@@ -810,6 +812,7 @@ def land_gitlab(test: Any, home: Path, child: dict[str, Any], *, parent: Optiona
 
     with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
             mock.patch.object(GitLabForgeAdapter, "_api", api), \
+            mock.patch.object(GitLabForgeAdapter, "source_branch_exists", return_value=True), \
             mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid: mrs[iid]):
         rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
                               "--workstream", WS, "--json")

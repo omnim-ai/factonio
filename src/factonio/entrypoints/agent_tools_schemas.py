@@ -4,8 +4,18 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..foundation.vocabulary import HOOK_KINDS, LAND_METHODS, TRIAGE_ACTIONS
+from ..foundation.validators import FULL_SHA_RE, IDEMPOTENCY_KEY_MAX_LEN, WORKSTREAM_RE
+from ..foundation.vocabulary import DELIVERY_TARGETS, HOOK_KINDS, LAND_METHODS, TRIAGE_ACTIONS
 from .agent_tools_common import ALLOW_CLOSED_SCHEMA, CHANGE_ID_SCHEMA, UNIT_SCHEMA
+
+
+_TARGET_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "enum": list(DELIVERY_TARGETS),
+    "description": "Omit for direct delivery to the registered Repository. A Workstream with an integration branch must "
+    "name 'integration' (the configured fork, under the integration_* policies) or 'upstream' (under the Repository's "
+    "own policies); those deliveries are refused until they are available.",
+}
 
 
 SPAWN_BUILD_DESCRIPTION = (
@@ -40,6 +50,16 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
             "description": "Local-only Retry: seed the worktree branch at this previous attempt's branch tip "
             "(publish_policy ask only; never changes the target base or Stacking).",
         },
+        "retry_finding_ids": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^t_[A-Za-z0-9_]+#[1-9][0-9]*$"},
+            "minItems": 1,
+            "uniqueItems": True,
+            "description": "Request one Retry for these findings of the Unit's current Verify round, as "
+            "`<reporting Card id>#<finding number from 1>`: open `code` findings (blocking or not) or findings of a "
+            "specialist `reject`, required or advisory. The Build continues the reviewed Change or local branch. Any "
+            "ineligible id refuses the whole request; the Retry limit applies.",
+        },
         "repro_test_path": {
             "type": "string",
             "description": "Optional absolute path of the `bug` regression test from define (metadata.repro_test_path); "
@@ -55,13 +75,58 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
 }
 
 
+# Its own tool: Hermes and provider APIs drop or reject top-level `oneOf` / `anyOf` / `allOf` in a tool schema, so one
+# schema cannot require different fields for an ordinary and a merge-only Build.
+SPAWN_MERGE_ONLY_BUILD_DESCRIPTION = (
+    "Orchestrator only. Create one Build Card that only integrates the moved default base into a published Change that "
+    "`rebase_only` cannot update. It continues the Unit of `card_id`, which also gives its title and brief. No Retry is "
+    "spent, at most 2 per Change without an owner grant, and the merged head needs a fresh Verify. At the cap the refusal "
+    "carries `request_id` and the owner's `review_command`; after a grant, resubmit the unchanged request."
+)
+
+
+_FULL_SHA_PATTERN = f"^({FULL_SHA_RE.pattern})$"
+
+
+SPAWN_MERGE_ONLY_BUILD_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "repo": {"type": "string", "pattern": "^[!-~]+$", "description": "Registered Repository slug or 'owner/repo'."},
+        "workstream": {"type": "string", "pattern": f"^{WORKSTREAM_RE.pattern}$", "description": "Workstream slug."},
+        "idempotency_key": {"type": "string", "pattern": f"^[^\\s]{{1,{IDEMPOTENCY_KEY_MAX_LEN}}}$",
+                            "description": "Retry-safe key bound to this exact request."},
+        "merge_only": {
+            "type": "object",
+            "description": "The integration to run.",
+            "properties": {
+                "change_id": {"type": "integer", "minimum": 1, "description": "The published PR / MR number."},
+                "card_id": {"type": "string", "pattern": "^[!-~]+$", "description": "The Unit's newest completed Build Card."},
+                "expected_head_sha": {"type": "string", "pattern": _FULL_SHA_PATTERN,
+                                      "description": "The Change's recorded live head (full SHA)."},
+                "expected_base_sha": {"type": "string", "pattern": _FULL_SHA_PATTERN,
+                                      "description": "The default branch's live head (full SHA)."},
+                "reason": {"type": "string",
+                           "enum": ["semantic_conflict", "generated_rebuild", "formal_reproof", "replay_refused"],
+                           "description": "Why `rebase_only` cannot do it. `replay_refused`: it does not support this "
+                                          "integration, never a missing permission, transport error or unconfirmed push."},
+            },
+            "required": ["change_id", "card_id", "expected_head_sha", "expected_base_sha", "reason"],
+            "additionalProperties": False,
+        },
+    },
+    "required": ["repo", "workstream", "idempotency_key", "merge_only"],
+    "additionalProperties": False,
+}
+
+
 CHANGE_GATE_DESCRIPTION = (
     "Check a Change's (GitHub PR, GitLab MR or local branch) live HEAD SHA, draft/mergeable status, review "
     "threads and CI checks through its forge. Always run before reporting a Change ready or landing it. Reports "
     "`blocker_category` (priority order `conflicts`, `review_threads`, `ci_failed`, `human_approval`, "
     "`ci_pending`), `human_approval` `approval_gates`, `review_automation_running`, `had_previous_passing_ci` "
     "(flake signal), tiered `trunk_drift` and `patch_continuity`; pass `stack_change_ids` to gate a whole "
-    "GitHub stack bottom-to-top in blocker-category order."
+    "GitHub stack bottom-to-top in blocker-category order. `merge_restriction` names the policy that still governs "
+    "landing; reading the gate never authorizes it."
 )
 
 
@@ -85,6 +150,7 @@ CHANGE_GATE_PARAMETERS: dict[str, Any] = {
             "default": False,
             "description": "Fetch the base branch and PR head into the registered checkout before drift checks.",
         },
+        "target": _TARGET_SCHEMA,
         "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
     },
@@ -95,7 +161,7 @@ CHANGE_GATE_PARAMETERS: dict[str, Any] = {
 LAND_CHANGE_DESCRIPTION = (
     "Verify the Change's Merge Gate and exact HEAD commit SHA, then land the verified Change on its forge (GitHub "
     "PR, GitLab MR, or a local branch onto the default branch) with the Repository's merge_method (default "
-    "squash) and delete its branch."
+    "squash). `child_protection` reports its branch and the open Changes stacked on it."
 )
 
 
@@ -116,7 +182,10 @@ LAND_CHANGE_PARAMETERS: dict[str, Any] = {
         "delete_branch": {
             "type": "boolean",
             "default": True,
-            "description": "Delete the head branch after landing (keep it while child Changes still target it).",
+            "description": (
+                "Move open child Changes to the landed base (GitHub) and release the local branch; the remote branch is "
+                "always kept."
+            ),
         },
         "allow_stacked_merge": {
             "type": "boolean",
@@ -136,8 +205,11 @@ LAND_CHANGE_PARAMETERS: dict[str, Any] = {
             "default": False,
             "description": "Fetch base/head into the registered checkout before drift and continuity checks.",
         },
-        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
-        "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
+        "target": _TARGET_SCHEMA,
+        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream); when "
+                       "several reviewed this Change, also the one whose Verify round must pass."},
+        "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card); when several "
+                    "Units of the Workstream reviewed this Change, pass one of the Unit's own Verify Cards to choose that Unit."},
     },
     "required": ["repo", "change_id"],
 }
@@ -164,6 +236,12 @@ PUBLISH_CHANGE_PARAMETERS: dict[str, Any] = {
         "base_branch": {"type": "string", "description": "Change base branch (defaults to the Repository default branch)."},
         "draft": {"type": "boolean", "default": False, "description": "Open the Change as a draft."},
         "remote": {"type": "string", "default": "origin", "description": "Git remote to push to."},
+        "target": _TARGET_SCHEMA,
+        "from_integration": {
+            "type": "boolean",
+            "default": False,
+            "description": "With target=upstream: publish the combined integration branch.",
+        },
         "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
     },

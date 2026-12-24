@@ -38,7 +38,7 @@ LEGACY_PUBLIC = (
 # Public names added after the package split.
 ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechanical_verify_from_trail",
                 "find_mechanical_verify_receipt", "LiveCheckTracker", "merge_live_gates", "read_live_check_progress",
-                "RESERVED_SYSTEM_DECISIONS", "validate_user_decision", "find_active_spawn_verify", "workstream_column",
+                "RESERVED_SYSTEM_DECISIONS", "validate_user_decision", "workstream_column",
                 "governing_decisions_from_trail", "query_decisions_by_name", "DecisionNotFoundError",
                 "IdempotencyConflictError", "log_decision_idempotent", "trail_writable", "MAX_GATE_CHECKS",
                 "PENDING_TTL_S", "TERMINAL_TTL_S", "capture_gate_snapshot", "is_gate_snapshot_due",
@@ -46,7 +46,7 @@ ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechani
                 "published_changes_from_trail", "log_decision_once", "gate_snapshots_dir",
                 "read_trail_snapshot", "gate_snapshot_tokens", "journey_acceptances", "workstream_closure_marks_from_trail",
                 "new_decision_id", "receipt_history_from_trail", "retry_decided_id", "retry_decided_locked",
-                "design_decided")
+                "design_decided", "decision_seq", "merge_only_card_ids", "merge_only_rows", "merge_only_rows_on")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
     "Any", "Callable", "ContextVar", "Counter", "Iterable", "Iterator", "Mapping", "Optional", "Path", "TypeVar",
@@ -212,16 +212,17 @@ class TestSeamsResolveThroughFacade(unittest.TestCase):
                 self.assertEqual(trail.query_decisions(signal="attention", db_path=db), [])
             audit.assert_called_once()
 
-    def test_find_active_spawn_verify_fails_closed_on_a_non_regular_trail_db(self):
+    def test_the_recorded_rounds_fail_closed_on_a_non_regular_trail_db(self):
         from factonio import trail
 
         with isolated_hermes_home() as home:
-            self.assertIsNone(trail.find_active_spawn_verify("acme/sample", 21, db_path=home / "absent.db"))
+            rounds = trail.query_decisions_in_append_order
+            self.assertEqual(rounds(("spawn_verify",), workstream=None, db_path=home / "absent.db"), [])
             (home / "dir.db").mkdir()
             (home / "dangling.db").symlink_to(home / "missing-target.db")
             for name in ("dir.db", "dangling.db"):
                 with self.subTest(name=name), self.assertRaises(OSError):
-                    trail.find_active_spawn_verify("acme/sample", 21, db_path=home / name)
+                    rounds(("spawn_verify",), workstream=None, db_path=home / name)
 
 
 def _imports(path: Path) -> set[str]:
@@ -240,12 +241,15 @@ def _imports(path: Path) -> set[str]:
 
 class TestPackageLayering(unittest.TestCase):
     def test_submodules_import_only_layer0_config_and_lower_trail_modules(self):
-        allowed_external = {"config.config", "foundation.vocabulary", "foundation.validators"}
+        above_config = {"config.config", "foundation.hook_accounting", "foundation.vocabulary", "foundation.validators"}
+        # The store sits below config: it takes the SQLite helpers from their own module and never reads the registry.
+        store_only = {"foundation.store_kanban", "foundation.vocabulary", "foundation.validators"}
         order = ["trail.store", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render",
                  "trail.countersign", "trail.loosening_acceptance", "trail.pause"]
         for name in SUBMODULES:
             deps = _imports(PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py")
             internal = {d for d in deps if d.startswith("trail")}
+            allowed_external = store_only if name == "store" else above_config
             self.assertEqual(deps - internal - allowed_external, set(), name)
             self.assertNotIn("trail", deps, f"{name} must not import the facade package")
             mine = order.index(f"trail.{name}")

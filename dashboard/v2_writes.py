@@ -1,13 +1,15 @@
-"""Strict `POST /v2/trail/decisions` and `POST /retry-decision` body validation (v1 `HTTPException`s; the routes map
+"""The `/v2` JSON body reader, strict `POST /v2/trail/decisions` and `POST /retry-decision` body validation (v1 `HTTPException`s; the routes map
 them to the `/v2` envelope) and the owner's Retry-limit decision write (`record_retry_decision`)."""
 
 from __future__ import annotations
 
 import importlib
+import json
 import sqlite3
-from typing import Any, Callable, Optional
+from typing import Annotated, Any, Callable, Coroutine, Optional
 
-from fastapi import Request
+from fastapi import Body, Request, Response
+from fastapi.routing import APIRoute
 
 from . import bootstrap, validation
 
@@ -86,6 +88,68 @@ def evidence_draft_decision_id(body: dict[str, Any]) -> str:
     if any(k not in EVIDENCE_DRAFT_FIELDS for k in body):
         raise validation.unprocessable(f"Unknown field; allowed: {', '.join(EVIDENCE_DRAFT_FIELDS)}.")
     return str(validation.require_clean_str(body, "decision_id", required=True))
+
+
+def reject_override_target(supersedes_id: str, error: Callable[[int, str, str], Exception]) -> None:
+    """``409 conflict`` when a correction targets an override row; ``404`` when it targets no row; ``503`` when
+    `trail.db` exists but is unreadable."""
+    try:
+        is_override = _projection_ledger.load_override_target(supersedes_id)
+    except _watermark.StoreUnavailableError:
+        raise error(503, "store_unavailable", "trail.db is unreadable: the decision was not recorded.") from None
+    if is_override is None:
+        raise error(404, "not_found", "supersedes_id does not reference an existing decision.")
+    if is_override:
+        raise error(409, "conflict", "A correction may not supersede an override; record a new override instead.")
+
+
+REFRESH_FIELDS = ("workstream",)
+
+
+def refresh_workstream(payload: Any) -> Optional[str]:
+    """The optional ``workstream`` of a strictly validated `POST /v2/refresh` JSON object body (an empty body or
+    ``null`` is not one)."""
+    body = validation.require_json_object(payload)
+    if any(k not in REFRESH_FIELDS for k in body):
+        raise validation.unprocessable(f"Unknown field; allowed: {', '.join(REFRESH_FIELDS)}.")
+    return validation.validate_workstream_slug(body["workstream"]) if "workstream" in body else None
+
+
+async def json_body(request: Request, error: Callable[[int, str, str], Exception],
+                    pairs_hook: Optional[Callable[[list[tuple[str, Any]]], Any]] = None) -> Any:
+    """The request body parsed inside the `/v2` error boundary: ``None`` when empty, the raw bytes when it is not
+    declared JSON (then rejected as not an object), else the JSON value; malformed JSON, invalid UTF-8 or a
+    ``ValueError`` of ``pairs_hook`` is a ``422 invalid_request`` envelope (never FastAPI's list-shaped 422 or a 400)."""
+    raw = await request.body()
+    if not raw or not is_json_media_type(request.headers.get("content-type")):
+        return raw or None
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs_hook)
+    except (ValueError, RecursionError):
+        unique = " with unique keys" if pairs_hook else ""
+        raise error(422, "invalid_request", f"Request body must be valid UTF-8 JSON{unique}.") from None
+
+
+def documents_body(model: Any) -> Callable[[Any], Any]:
+    """Publish ``model`` as the required JSON request body of an endpoint that reads its body through `json_body`."""
+    def mark(endpoint: Any) -> Any:
+        endpoint.documented_body = model
+        return endpoint
+    return mark
+
+
+class DocumentedBodyRoute(APIRoute):
+    """A route whose `documents_body` model is in the OpenAPI only. The handler is built before ``body_field`` is set:
+    a declared body would make FastAPI parse it ahead of every dependency, so ahead of a route's ``403``."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+        model = getattr(self.endpoint, "documented_body", None)
+        if model is not None:
+            def documented(payload: Any) -> None: ...  # annotated below: ``model`` is a value
+            documented.__annotations__ = {"payload": Annotated[model, Body()]}
+            self.body_field = APIRoute("/", documented).body_field
+        return handler
 
 
 def is_json_media_type(content_type: Optional[str]) -> bool:

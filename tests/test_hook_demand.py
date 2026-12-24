@@ -1,4 +1,5 @@
-"""Hook ``resource`` requests: schema validation, approval binding and the refusal to run them without a queue."""
+"""Hook ``resource`` requests: schema validation, approval binding and the refusal to run them on a host that
+defines no pool."""
 
 from __future__ import annotations
 
@@ -168,13 +169,13 @@ class TestDemandExecution(unittest.TestCase):
                 res = run_harness_hooks(repo, parallel_hooks=parallel, progress_cb=events.append)
                 self.assertEqual([p.name for p in marks.iterdir()], ["plain"])
                 self.assertEqual((res["ok"], res["failed_required"]), (False, ["suite"]))
-                self.assertEqual(len(res["warnings"]), 1)
-                self.assertIn("'extra'", res["warnings"][0])
+                why = "cannot reserve 2 slot(s) of host resource browser: this host has no resource policy"
+                self.assertEqual(res["warnings"], [f"Required hook 'suite' (custom) failed: did not run: {why}",
+                                                   f"Optional hook 'extra' (custom) failed: did not run: {why}"])
                 for entry in res["results"][:2]:
                     self.assertEqual((entry["ok"], entry["exit_code"], entry["timed_out"], entry["duration_s"]),
                                      (False, None, False, 0.0))
-                    self.assertEqual(entry["stderr"], "hook did not run: this Factonio version cannot reserve host "
-                                                      "resource browser")
+                    self.assertEqual(entry["stderr"], f"hook did not run: {why}")
                 self.assertEqual([e["name"] for e in events if e["event"] == "hook_started"], ["plain"])
                 self.assertEqual({e["name"] for e in events if e["event"] == "hook_finished"},
                                  {"suite", "extra", "plain"})

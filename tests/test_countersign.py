@@ -1252,7 +1252,7 @@ class TestSpecialistCountersignFlow(_SpecialistFixture):
         code, behavior = _verify_card("code"), _verify_card("behavior")
         _complete(code, "pass")
         _complete(behavior, "pass")
-        self._rejected(verify_code_task_id=code, verify_behavior_task_id=behavior)
+        self._rejected(workstream="t-m", verify_code_task_id=code, verify_behavior_task_id=behavior)
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             refused = merge_pr(_PR_REPO, _PR, expected_head_sha=_HEAD)
         self.assertEqual((refused["merged"], refused["check"]), (False, "specialist_review"), refused)

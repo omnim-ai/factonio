@@ -12,9 +12,10 @@ from its own evidence, so a new Build, a policy change or a later review never r
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
+from ..foundation.hook_accounting import FORMAL_KIND
 from ..foundation.vocabulary import duration_or_none
 from ..metrics.workstream_summary import norm_phase, ts_seconds, verdict_tone
 from ..metrics.workstream_summary.core import Panels
@@ -27,7 +28,9 @@ from ..metrics.workstream_summary.units import (
     verify_panel_hold,
 )
 from ..repos.specialist_gate import SIGNED_ROUNDS, UNSHOWN_HISTORY
+from ..trail.live_progress import REQUIRED_HARNESS_KEY
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
+from ..verification.merge_only import repair_cards
 from ..verification.panel import summarize_unit_retries
 from .workstream_units import CHECK_STAGE, QUEUED, WorkstreamFacts, ai_status, card_stage, run_seconds, unit_plan
 
@@ -106,15 +109,25 @@ def without_answered_block(card: Mapping[str, Any], events: Sequence[tuple[str, 
     return {**card, "block_kind": None} if stale else dict(card)
 
 
+def _required_harness(receipt: Mapping[str, Any]) -> tuple[int, int]:
+    """``(passed, total)`` required hooks except Formal: the receipt's own accounting (`REQUIRED_HARNESS_KEY`, withheld
+    and unstarted hooks included), else its rows."""
+    if REQUIRED_HARNESS_KEY in receipt:
+        passed, total = receipt[REQUIRED_HARNESS_KEY]
+        return passed, total
+    hooks = receipt.get("hooks")
+    rows = [h for h in (hooks if isinstance(hooks, (list, tuple)) else ())
+            if isinstance(h, Mapping) and h.get("optional") is not True and h.get("kind") != FORMAL_KIND]
+    return sum(1 for h in rows if h.get("status") == "pass"), len(rows)
+
+
 def mechanical_run(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """One `MechanicalRunV2`: the receipt's state (`holds.receipt_status`), its required Harness hooks (never Formal
     or CI), its Formal outcome (``None``: not run) and recorded wall time (``None`` while live or unknown)."""
-    hooks = receipt.get("hooks")
-    harness = [h for h in (hooks if isinstance(hooks, (list, tuple)) else ())
-               if isinstance(h, Mapping) and h.get("optional") is not True and h.get("kind") != "formal_spec"]
+    passed, total = _required_harness(receipt)
     formal = receipt.get("formal_spec")
     return {"state": CHECK_STAGE.get(receipt_status(receipt), "pending"),
-            "harness_passed": sum(1 for h in harness if h.get("status") == "pass"), "harness_total": len(harness),
+            "harness_passed": passed, "harness_total": total,
             "formal": formal if formal in _FORMAL else None,
             "duration_seconds": None if receipt.get("live") is True else duration_or_none(receipt.get("duration_s"))}
 
@@ -288,10 +301,11 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
 
 
 def retry_used(plan: Sequence[RoundPlan], runs: Mapping[str, Sequence[Run]],
-               budgets: Mapping[str, Mapping[str, Any]]) -> int:
+               budgets: Mapping[str, Mapping[str, Any]], merge_only: Collection[str] = ()) -> int:
     """Build retries the Unit consumed: the stamped `summarize_unit_retries` entry (archived executions included) of
-    its newest Build counted in one, else the implicit Unit of its own Builds; ``0`` without a Build."""
-    builds = [rnd.build for rnd in plan if rnd.build is not None]
+    its newest Build counted in one, else the implicit Unit of its own Builds; ``0`` without a Build. ``merge_only``
+    Builds are no Retry."""
+    builds = repair_cards([rnd.build for rnd in plan if rnd.build is not None], merge_only)
     entry = next((budgets[i] for i in (str(b.get("id")) for b in reversed(builds)) if i in budgets), None)
     if entry is None and builds:
         ids = {str(b.get("id")) for b in builds}
@@ -357,7 +371,7 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     mechanical = [round_mechanical(f) for f in found]
     reruns = (sum(len(row[0]["earlier_runs"]) for rnd, row in zip(plan, cards, strict=True) if rnd.build is not None)
               + sum(len(f.earlier) for f in found if f.governing is not None) + sum(len(r.superseded) for r in plan))
-    used = retry_used(plan, facts.runs, facts.budgets)
+    used = retry_used(plan, facts.runs, facts.budgets, facts.merge_only)
     if used == 0 and reruns == 0:
         return UnitHistory(cards, mechanical, None)
     max_retries = facts.meta.get("max_retries")

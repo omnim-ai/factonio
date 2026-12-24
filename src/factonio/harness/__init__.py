@@ -176,6 +176,7 @@ if TYPE_CHECKING:
     from .arch_starter import (
         ARCH_STARTER_STACKS as ARCH_STARTER_STACKS,
     )
+    from .runtime_parts.hook_slots import admit_hook as admit_hook
     from .dep_snapshot import (
         setup_with_dep_cache as setup_with_dep_cache,
     )
@@ -283,6 +284,7 @@ else:
         "FORMAL_STARTER_STACKS render_formal_starter",
         ".o11y_starter": "O11Y_STARTER_STACKS",
         ".arch_starter": "ARCH_STARTER_STACKS",
+        ".runtime_parts.hook_slots": "admit_hook",
         ".dep_snapshot": "setup_with_dep_cache",
     })
 

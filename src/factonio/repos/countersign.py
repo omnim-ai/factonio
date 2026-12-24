@@ -50,9 +50,10 @@ from ..trail.countersign import (
 )
 from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
+from .round_scope import landing_claim
 from .publish_merge import VerifyOutcome, local_verify_outcome, record_land, verify_state_outcome
 from .registry import RepoNotFoundError
-from .specialist_gate import SpecialistStoreUnavailableError, countersign_expectation, specialist_review
+from .specialist_gate import SpecialistStoreUnavailableError, countersign_expectation, rostered_claims, specialist_review
 
 _T = TypeVar("_T")
 _REVISION_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -172,12 +173,13 @@ def _live_state(state: Any, sha: str, forge: str, expected: dict[str, Any]) -> s
 
 
 def _outcome(entry: Mapping[str, Any], forge: str, cid: Any, sha: str, state: Any,
-             workstream: Optional[str]) -> VerifyOutcome:
-    full_repo = str(entry["repo"])
+             workstream: Optional[str], cards: Sequence[str], panel: Optional[str]) -> VerifyOutcome:
+    """The round of the Unit whose failing Cards or Panel the request names, as a landing of that Unit reads it."""
+    full_repo, claim = str(entry["repo"]), landing_claim(None, cards[0] if cards else None, None if cards else panel)
     if forge == "local":
-        return local_verify_outcome(full_repo, str(cid), sha, getattr(state, "base_branch", None), workstream)
+        return local_verify_outcome(full_repo, str(cid), sha, getattr(state, "base_branch", None), workstream, claim)
     return verify_state_outcome(full_repo, int(cid), head_sha=sha, cwd=entry_checkout(entry),
-                                base_branch=getattr(state, "base_branch", None))
+                                base_branch=getattr(state, "base_branch", None), claim=claim)
 
 
 def _workstream(requested: Optional[str], outcome: VerifyOutcome) -> str:
@@ -300,7 +302,7 @@ def countersign_change(
 
     _require_trail_storage()
     state = _live_change(entry, cid)
-    outcome = _outcome(entry, forge, cid, sha, state, requested_ws)
+    outcome = _outcome(entry, forge, cid, sha, state, requested_ws, cards, panel)
     _failing_set_conflict(outcome, cards, panel, sha)
     live = _live_state(state, sha, forge, _expected(outcome))
     ws = _workstream(requested_ws, outcome)
@@ -433,16 +435,24 @@ def _specialist_conflict(review: Mapping[str, Any], ids: list[str], revision: st
                                        f"{sorted(review['failing_reviewer_ids'])}", expected)
 
 
+def _countersigned_unit(reviews: list[dict[str, Any]], ids: list[str], revision: str) -> list[dict[str, Any]]:
+    """The reviews of the Units whose failing set is exactly the request; without one, the review that says why not."""
+    exact = [r for r in reviews if r["countersignable"] and r["policy_revision"] == revision
+             and sorted(r["failing_reviewer_ids"]) == ids]
+    return exact or [next((r for r in reviews if r["countersignable"]), reviews[0])]
+
+
 def countersign_specialists(
     repo: Any, change_id: Any, *, expected_head_sha: Any, specialist_reviewer_ids: Any, policy_revision: Any,
     why: Any, actor: Any, base_branch: Any = None, idempotency_key: Any = None,
 ) -> dict[str, Any]:
     """Record one owner ``countersign_specialist`` for exactly the failing required specialist reviewers of the
-    newest Verify round of an open Change or an unlanded branch at ``expected_head_sha``.
+    governing Verify round of one Unit of an open Change or an unlanded branch at ``expected_head_sha``: the only Unit
+    whose failing set the request names (several are a conflict).
 
     Guards in order: owner-only (`CountersignOwnerOnlyError`, before any read), a registered repo
     (`RepoNotFoundError`), strict inputs (``ValueError``), the live Change or branch (open, at that head, on
-    ``base_branch`` when given; `CountersignForgeError` when unreadable), then the one specialist review
+    ``base_branch`` when given; `CountersignForgeError` when unreadable), then each Unit's specialist review
     (`specialist_gate.specialist_review`; `CountersignUnavailableError` when one of its stores is unreadable, before
     any conflict): every required reviewer completed, at least one ``reject`` /
     ``inconclusive``, the same required revision and exactly that failing set (`CountersignConflictError` naming the
@@ -466,13 +476,18 @@ def countersign_specialists(
     state = _live_change(entry, cid) if "pr_number" in target else _live_branch(entry, str(cid), base)
     live_head, live_base = str(getattr(state, "head_sha", "") or "").lower(), getattr(state, "base_branch", None)
     try:
-        review = specialist_review(full_repo, target, live_head=live_head, target_base=live_base,
-                                   raise_unavailable=True)
+        reviews = [specialist_review(full_repo, target, live_head=live_head, target_base=live_base,
+                                     raise_unavailable=True, claim=claim) for claim in rostered_claims(full_repo, target)]
     except SpecialistStoreUnavailableError as exc:
         raise CountersignUnavailableError(str(exc)) from exc
+    review, *others = _countersigned_unit(reviews, ids, revision)
     expected = {"specialist_reviewer_ids": list(review["failing_reviewer_ids"]),
                 "policy_revision": review["policy_revision"], "head_sha": live_head or None, "base_branch": live_base}
     _specialist_live(state, sha, base, expected)
+    if others:
+        rounds = ", ".join(f"{r['round']['workstream'] or '(no Workstream)'} round {r['round']['id']}" for r in (review, *others))
+        raise CountersignConflictError(f"Several Units have exactly this failing set ({rounds}), so the one to countersign "
+                                       "is unknown; resolve one Unit's findings and run Verify again for it", expected)
     _specialist_conflict(review, ids, revision, expected)
     evidence = countersign_expectation(entry, target, review, live_head=sha, target_base=live_base)
     if evidence is None:

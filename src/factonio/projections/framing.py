@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from typing import Any, Container, Mapping, Optional, Sequence
 
-from ..metrics.workstream_summary import block_display, chrono_key, design_awaiting, norm_phase
+from ..metrics.workstream_summary import block_display, design_awaiting
+from ..metrics.workstream_summary.core import chrono_key, norm_phase
 from .workstream_units import Attempt, Card, WorkstreamFacts, attempts_span, card_view
 
 FRAMING_PHASES: tuple[tuple[str, str], ...] = (("define", "Define"), ("design", "Design"))

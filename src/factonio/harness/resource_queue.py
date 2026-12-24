@@ -38,14 +38,15 @@ class Waiter:
 
 @dataclass(frozen=True)
 class PoolState:
-    """One pool now: slots in use, waiters in FIFO order and the slot numbers the first waiter would be granted
-    (empty when it does not fit or nobody waits)."""
+    """One pool now: slots in use, waiters in FIFO order, the slot numbers the first waiter would be granted (empty
+    when it does not fit or nobody waits) and the slot count of each admitted request in admission order."""
 
     name: str
     capacity: int
     in_use: int
     waiting: tuple[Waiter, ...]
     head_grant: tuple[int, ...]
+    holders: tuple[int, ...]
 
 
 def _load_object(raw: bytes, what: str) -> dict[str, Any]:
@@ -123,7 +124,8 @@ def pool_state(name: str, capacity: int, tickets: Sequence[Ticket]) -> PoolState
     fits = bool(pending) and pending[0].slots <= len(free)
     head = WAIT_READY if fits else WAIT_CAPACITY
     waiting = tuple(Waiter(t.seq, t.slots, WAIT_FIFO if i else head) for i, t in enumerate(pending))
-    return PoolState(name, capacity, len(used), waiting, tuple(free[:pending[0].slots]) if fits else ())
+    return PoolState(name, capacity, len(used), waiting, tuple(free[:pending[0].slots]) if fits else (),
+                     tuple(t.slots for t in granted))
 
 
 def pool_states(policy: Optional[Mapping[str, int]], tickets: Mapping[str, Sequence[Ticket]]) -> tuple[PoolState, ...]:
