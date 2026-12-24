@@ -47,7 +47,7 @@ from .git_ops import (
 )
 from .absorbed_stack import settle_absorbed_children
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
-from .pause_gate import forge_pause_refusal, live_head_refusal
+from .pause_gate import forge_pause_refusal, landing_held, live_head_refusal
 from .pr_gate import (
     enqueue_gate_hold,
     inspect_forge_gate,
@@ -104,7 +104,6 @@ LiveRefusal = Callable[[dict[str, Any]], Optional[dict[str, Any]]]
 # Former private names of this module, still imported by callers and tests.
 _card_header = card_header
 _read_confined_body_file = read_confined_body_file
-
 
 
 def _resolve_merge_method_or_refuse(repo_spec: str, method: Any) -> str | dict[str, Any]:
@@ -435,24 +434,14 @@ def _readback_merge_state(
     live, readback = _read_live_merge_state(gate, pr_number, host)
     if not isinstance(live, dict):
         detail = (readback.stderr or readback.stdout or "").strip() if readback.returncode != 0 else "invalid JSON"
-        return {
-            "ok": False,
-            "merged": False,
-            "queued": False,
-            "error": f"gh pr merge exited 0 but live PR state readback failed: {detail}",
-            "gate": gate,
-        }
+        return {"ok": False, "merged": False, "queued": False, "gate": gate,
+                "error": f"gh pr merge exited 0 but live PR state readback failed: {detail}"}
     live_state = str(live.get("state") or "").upper()
     if live_state == "MERGED" and live.get("mergedAt"):
         return _merge_confirmed(repo_spec, gate, live, base_result, workstream=workstream)
     if live_state == "CLOSED":
-        return {
-            "ok": False,
-            "merged": False,
-            "queued": False,
-            "error": "PR is CLOSED without merging after gh pr merge",
-            "gate": gate,
-        }
+        return {"ok": False, "merged": False, "queued": False, "gate": gate,
+                "error": "PR is CLOSED without merging after gh pr merge"}
     return {
         "ok": True,
         "merged": False,
@@ -492,8 +481,7 @@ def _report_retarget(res: dict[str, Any], base_branch: Optional[str]) -> None:
         res.update(ok=False, error=f"{res['error']}; {error}" if res.get("error") else error)
 
 
-def _live_refusal(gate: dict[str, Any], refuse_live: Optional[LiveRefusal]) -> Optional[dict[str, Any]]:
-    stale = None if refuse_live is None else refuse_live(gate)
+def _stale_result(gate: dict[str, Any], stale: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     return stale and {"ok": False, "merged": False, "queued": False, "refused": True, "gate": gate, **stale}
 
 
@@ -562,7 +550,7 @@ def _merge_pr(
     moved = _pin_refusal(gate, expected_base_branch, expected_source_branch)
     if moved is not None:
         return {"ok": False, "merged": False, "queued": False, "refused": True, "error": moved, "gate": gate}
-    held = stacked_refusal(gate, pr_number, allow_stacked_merge) or _live_refusal(gate, refuse_live)
+    held = stacked_refusal(gate, pr_number, allow_stacked_merge) or _stale_result(gate, refuse_live and refuse_live(gate))
     if held:
         return held
     facts = {**pr_gate_facts(gate, expected_head_sha=expected_head_sha, allow_patch_continuity=allow_patch_continuity),
@@ -598,7 +586,7 @@ def _merge_pr(
     return _with_review(_run_merge_and_readback(repo_spec, gate, pr_number, resolved, delete_branch=delete_branch,
                                                 expected_head_sha=expected_head_sha, countersign_id=countersign_id,
                                                 workstream=workstream, verified_head_sha=verified_head,
-                                                expected_base_branch=expected_base_branch), review)
+                                                expected_base_branch=expected_base_branch, refuse_live=refuse_live), review)
 
 
 def _specialist_reason(review: Optional[dict[str, Any]]) -> Optional[str]:
@@ -614,21 +602,21 @@ def _run_merge_and_readback(
     repo_spec: str, gate: dict[str, Any], pr_number: int, resolved: str, *, delete_branch: bool,
     expected_head_sha: Optional[str], countersign_id: Optional[str], workstream: Optional[str],
     verified_head_sha: Optional[str] = None, expected_base_branch: Optional[str] = None,
+    refuse_live: Optional[LiveRefusal] = None,
 ) -> dict[str, Any]:
-    """An authorized `gh pr merge`, its live readback and (confirmed, branch-deleting merges only) the landing cleanup."""
+    """An authorized `gh pr merge` (unless ``refuse_live`` refuses it at the last moment: `landing_held`), its live
+    readback and (confirmed, branch-deleting merges only) the landing cleanup."""
     host = repo_host(get_repo(str(gate["repo"])))
     try:
-        proc = _run_gh_merge(gate, pr_number, resolved, delete_branch, host)
+        with landing_held(refuse_live, gate) as stale:
+            if refused := _stale_result(gate, stale):
+                return refused
+            proc = _run_gh_merge(gate, pr_number, resolved, delete_branch, host)
     except ValueError as exc:
         return {"ok": False, "merged": False, "queued": False, "refused": True, "error": str(exc), "gate": gate}
     if proc.returncode != 0:
-        return {
-            "ok": False,
-            "merged": False,
-            "queued": False,
-            "error": (proc.stderr or proc.stdout or f"gh merge exit {proc.returncode}").strip(),
-            "gate": gate,
-        }
+        return {"ok": False, "merged": False, "queued": False, "gate": gate,
+                "error": (proc.stderr or proc.stdout or f"gh merge exit {proc.returncode}").strip()}
     base_result = {**_merge_base_result(gate, resolved, delete_branch, expected_head_sha),
                    "verified_head_sha": verified_head_sha}
     if countersign_id:
@@ -768,18 +756,24 @@ def _bind_local_workstream(res: dict[str, Any], entry: dict[str, Any], gate: dic
 
 
 def _land_with_adapter(
-    res: dict[str, Any], entry: dict[str, Any], cid: Any, sha: str, method: str, base_branch: Any,
-    delete_branch: bool, local: bool,
+    res: dict[str, Any], entry: dict[str, Any], cid: Any, sha: str, method: str, gate: dict[str, Any],
+    delete_branch: bool, refuse_live: LiveRefusal,
 ) -> bool:
-    """Land through the forge adapter into ``res``; ``False`` when the adapter raised (``res`` is then a refusal).
+    """Land through the forge adapter into ``res``; ``False`` when ``refuse_live`` refuses at the last moment
+    (`landing_held`) or the adapter raised (``res`` is then a refusal).
     A local landing commits under the Build card's pr_title and defers branch deletion to `release_local_branch`."""
+    local = res["forge"] == "local"
     title = query_local_build_title(resolve_kanban_db_path(), repo=str(entry["repo"]), branch=str(cid)) if local else None
     try:
-        landed = repo_forge(entry).land_change(LandReq(
-            repo=repo_identity(entry), change_id=cid, expected_head_sha=sha, method=method,
-            base_branch=base_branch, delete_branch=delete_branch and not local,
-            commit_title=title, checkout=entry_checkout(entry),
-        ))
+        with landing_held(refuse_live, gate) as stale:
+            if stale is not None:
+                _refusal(res, "").update(stale)
+                return False
+            landed = repo_forge(entry).land_change(LandReq(
+                repo=repo_identity(entry), change_id=cid, expected_head_sha=sha, method=method,
+                base_branch=gate.get("base_branch"), delete_branch=delete_branch and not local,
+                commit_title=title, checkout=entry_checkout(entry),
+            ))
     except FORGE_ERRORS as exc:
         _refusal(res, f"land failed: {exc}", refused=False)
         return False
@@ -845,7 +839,7 @@ def _land_via_forge(
         return _refusal(res, refusal)
     if landed_before:
         res.update(ok=True, merged=True, refused=False)
-    elif not _land_with_adapter(res, entry, cid, sha, resolved, gate.get("base_branch"), delete_branch, local):
+    elif not _land_with_adapter(res, entry, cid, sha, resolved, gate, delete_branch, refuse_live):
         return res
     _report_retarget(res, expected_base_branch)
     if res["merged"] and delete_branch:

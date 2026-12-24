@@ -30,10 +30,16 @@ def identity(path: Path) -> Optional[Identity]:
 
 class FileSwap:
     """Changes below ``root``, each with its undo. ``aside``, a new directory on the same file system, holds the originals
-    until the caller deletes it."""
+    until the caller deletes it; ``OSError``, with nothing changed, when it cannot take hard links."""
 
     def __init__(self, root: Path, aside: Path) -> None:
         aside.mkdir()
+        # Both the swap and its undo need hard links: a file system without them fails here, before any original moves.
+        probe, linked = aside / "probe", aside / "probe-link"
+        probe.touch()
+        os.link(probe, linked, follow_symlinks=False)
+        linked.unlink()
+        probe.unlink()
         self._root, self._names = root, (aside / str(n) for n in count())
         self._originals: list[tuple[Path, Identity]] = []
         self._undo: list[Callable[[], None]] = []

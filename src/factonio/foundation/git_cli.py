@@ -12,11 +12,13 @@ import contextlib
 import contextvars
 import hashlib
 import os
+import queue
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Union
+from typing import IO, Any, Callable, Iterator, Mapping, Optional, Union
 
 Runner = Callable[..., Any]
 PathLike = Union[str, Path]
@@ -339,25 +341,68 @@ def run_glab(
                        capture_errors=capture_errors)
 
 
+UPDATE_REF_TIMEOUT_S = 30.0  # each answer of `git update-ref --stdin`, and its exit
+_STOP_GRACE_S = 5.0
+
+
+def _finish(proc: subprocess.Popen[Any], timeout: float) -> None:
+    """Wait for ``proc``; past ``timeout`` terminate it (Git then removes its locks), and kill it if that does not help."""
+    for limit, stop in ((timeout, proc.terminate), (_STOP_GRACE_S, proc.kill), (_STOP_GRACE_S, None)):
+        try:
+            proc.wait(timeout=limit)
+            return
+        except subprocess.TimeoutExpired:
+            if stop is not None:
+                stop()
+
+
+def _forward_lines(pipe: IO[str], lines: queue.SimpleQueue[str]) -> None:
+    with pipe:
+        for line in pipe:
+            lines.put(line)
+    lines.put("")
+
+
+def _ref_is(cwd: PathLike, ref: str, sha: str) -> bool:
+    """Whether ``ref`` is at ``sha`` now (all zeros: it does not exist)."""
+    found = run_git_ro(["rev-parse", "--verify", "--quiet", ref], cwd=cwd, env=clean_git_env())
+    return found.returncode == 1 if set(sha) == {"0"} else found.returncode == 0 and found.stdout.strip() == sha
+
+
 @contextlib.contextmanager
 def held_ref_update(cwd: PathLike, ref: str, new: str, old: str, *, message: str
                     ) -> Iterator[Optional[Callable[[], bool]]]:
     """Hold Git's own locks for moving ``ref`` from exactly ``old`` to ``new`` while the caller works: ``ref``, and also
     ``HEAD`` of the worktree ``cwd`` when it is on ``ref``, so no switch there can finish. Yields the commit call (whether
-    ``ref`` moved), or ``None`` when Git refused. Leaving without it, or dying, changes nothing: Git drops the locks."""
+    ``ref`` moved), or ``None`` when Git refused. Leaving without it, or dying, changes nothing: Git drops the locks.
+    A Git that does not answer within `UPDATE_REF_TIMEOUT_S` is stopped; the caller's own work has no limit."""
     argv = ["git", "-c", f"core.hooksPath={os.devnull}", "update-ref", "--no-deref", "-m", message, "--stdin"]
-    with subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          text=True, env=clean_git_env()) as proc:
-        assert proc.stdin is not None and proc.stdout is not None
-        told, answers = proc.stdin, proc.stdout
+    proc = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, env=clean_git_env())
+    assert proc.stdin is not None and proc.stdout is not None
+    told, answers = proc.stdin, queue.SimpleQueue[str]()
+    # A thread reads the answers: a read from a stalled Git cannot be given up.
+    threading.Thread(target=_forward_lines, args=(proc.stdout, answers), daemon=True).start()
 
-        def step(verb: str, before: str = "") -> bool:
+    def step(verb: str, before: str = "") -> bool:
+        try:
             told.write(f"{before}{verb}\n")
             told.flush()
-            return answers.readline() == f"{verb}: ok\n"
+            return answers.get(timeout=UPDATE_REF_TIMEOUT_S) == f"{verb}: ok\n"
+        except (OSError, queue.Empty):
+            proc.terminate()
+            _finish(proc, _STOP_GRACE_S)
+            return False
 
-        held = step("start") and step("prepare", f"update {ref} {new} {old}\n")
-        yield (lambda: step("commit")) if held else None
+    def commit() -> bool:
+        return step("commit") or _ref_is(cwd, ref, new)  # without an answer it may have moved all the same
+
+    try:
+        yield commit if step("start") and step("prepare", f"update {ref} {new} {old}\n") else None
+    finally:
+        with contextlib.suppress(OSError):
+            told.close()
+        _finish(proc, UPDATE_REF_TIMEOUT_S)
 
 
 def is_git_repo(path: PathLike, *, runner: Optional[Runner] = None) -> bool:

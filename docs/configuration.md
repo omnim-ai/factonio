@@ -166,7 +166,9 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
   blocked from pushing or opening a Change too.
 - A repeated start keeps the branch. Every owner change is recorded and gets a new `binding_revision`, also when it returns
   to an earlier branch: earlier approvals and Verification stop counting. A Change then lands only after a newer round
-  passes for its live commit.
+  passes for exactly its live commit: a rebased one needs its own round, even with `allow_patch_continuity`.
+- A landing and an owner change wait for each other. The branch is read once more right before the merge, so one attached
+  while the landing was being checked stops it.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
   or clears it.
 

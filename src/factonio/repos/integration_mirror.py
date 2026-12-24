@@ -75,6 +75,8 @@ def validate_integration_branch(value: Any, cwd: Path) -> str:
         validate_git_ref_name(cwd, name, "integration_branch", run_git=run_git)
     except ValueError as exc:
         raise IntegrationRefused("invalid", str(exc)) from None
+    except (OSError, subprocess.SubprocessError):
+        raise IntegrationRefused("conflict", "Git could not check the name of the integration branch; try again") from None
     return name
 
 
@@ -269,6 +271,15 @@ def _storage(worktree: Path, git_dir: Path) -> Iterator[tuple[Path, Path, list[P
             shutil.rmtree(folder, ignore_errors=True)
 
 
+def _through_link(root: Path, path: str) -> bool:
+    """Whether a directory of ``path`` below ``root`` is a symlink, so that ``path`` itself is not there."""
+    return any((root / folder).is_symlink() for folder in PurePosixPath(path).parents[:-1])
+
+
+def _present(root: Path, path: str) -> bool:
+    return os.path.lexists(root / path) and not _through_link(root, path)
+
+
 class _Update(NamedTuple):
     """The fast-forward of one checked-out branch, with its private directories."""
 
@@ -303,10 +314,10 @@ class _Update(NamedTuple):
         """Move each changed file of the worktree to its state in ``tree``: every removal first, as a new file may need the
         place of a removed one."""
         for path, original in originals.items():
-            if not os.path.lexists(tree / path):
+            if not _present(tree, path):
                 swap.remove(self.worktree / path, original)
         for path, original in originals.items():
-            if os.path.lexists(tree / path):
+            if _present(tree, path):
                 swap.replace(self.worktree / path, original, tree / path)
 
     def install(self, swap: FileSwap, commit: Callable[[], bool]) -> Optional[str]:
@@ -322,7 +333,7 @@ class _Update(NamedTuple):
         if not self.git("after", "read-tree", "-m", "-u", self.old, self.new, tree=tree):
             return "Git could not prepare its files (a filter may have failed)"
         paths = sorted(_paths(self.worktree, "diff-tree", "-r", "-z", "--no-renames", "--name-only", self.old, self.new))
-        originals = {path: identity(self.worktree / path) for path in paths}
+        originals = {path: None if _through_link(self.worktree, path) else identity(self.worktree / path) for path in paths}
         refused = self.blocked()  # after the identities: an edit from here on no longer matches them
         if refused is not None:
             return refused
@@ -338,7 +349,7 @@ def _fast_forward_worktree(worktree: Path, git_dir: Path, ref: str, new: str, ol
     worktree's index; Git's own locks keep it on ``ref``."""
     with held_ref_update(worktree, ref, new, old, message=_REFLOG) as commit:
         if commit is None or not _on_ref(worktree, git_dir, ref):
-            return "its worktree is being changed or no longer has it checked out"
+            return "its worktree is being changed or no longer has it checked out, or Git did not answer in time"
         failure: Optional[str] = "its worktree could not be updated"
         with _storage(worktree, git_dir) as (indexes, files, temporary):
             swap = FileSwap(worktree, files / "originals")
@@ -400,7 +411,7 @@ def _create(cwd: Path, ref: str, new: str, seen: _Worktrees) -> Optional[str]:
     common = seen.git_dirs[0]
     with held_ref_update(cwd, ref, new, "0" * len(new), message=_REFLOG) as commit:
         if commit is None:
-            return "it moved meanwhile, or its name conflicts with another branch"
+            return "it moved meanwhile, its name conflicts with another branch, or Git did not answer in time"
         if not (_unchanged(cwd, ref, new, None, seen, None) and _git_dirs(common) == seen.git_dirs and commit()):
             return _CHANGED
         added = set(_git_dirs(common)).difference(seen.git_dirs)

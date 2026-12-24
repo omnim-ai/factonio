@@ -10,6 +10,7 @@ Nothing here writes to a remote.
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
@@ -182,8 +183,12 @@ def _settled(now: _Current, branch: Optional[str]) -> bool:
     bind = now.binding
     if branch is None:
         return bind.state == "unbound"
-    return bind.state == "bound" and bind.branch == branch and \
-        verify_commit(checkout_path(now.repo), f"refs/heads/{branch}") is not None
+    if bind.state != "bound" or bind.branch != branch:
+        return False
+    try:
+        return verify_commit(checkout_path(now.repo), f"refs/heads/{branch}") is not None
+    except (OSError, subprocess.SubprocessError):
+        return False  # `resolve_integration_head` then says why the checkout cannot be read
 
 
 def _changed(workstream: str, branch: Optional[str], revision: Optional[str], now: _Current, *, changed: bool

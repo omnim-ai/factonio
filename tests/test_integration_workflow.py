@@ -10,8 +10,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -59,6 +61,7 @@ class _Flow:
         _git(home, "clone", "-q", str(self.bares["origin"]), str(self.checkout))
         _git(self.checkout, "remote", "set-url", "origin", config["origin"])
         _git(self.checkout, "remote", "add", "fork", config["fork"])
+        _git(self.checkout, "config", "maintenance.auto", "false")  # its background run takes a lock of its own
         self.slug = add_repo(config["upstream"], local_path=str(self.checkout), clone=False, inspect_remote=False,
                              publish_policy=policy, merge_policy=policy)["repo"]["slug"]
         update_repo(self.slug, actor="cli", integration_remote="fork", integration_repo=config["fork_repo"])
@@ -294,6 +297,61 @@ HOOK(open64)
 """
 
 
+# In front of Git on the PATH: ``git update-ref --stdin`` stops answering at one verb, ``before`` or ``after`` it took
+# effect, or does not exit (``exit``); ``deaf`` ignores a request to terminate.
+STALLING_GIT = """#!{python} -IS
+import os, signal, subprocess, sys, time
+if "--stdin" not in sys.argv:
+    os.execv({git!r}, [{git!r}, *sys.argv[1:]])
+git = subprocess.Popen([{git!r}, *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def stop(*_):
+    git.stdin.close()
+    git.wait()
+    os._exit(1)
+signal.signal(signal.SIGTERM, signal.SIG_IGN if {deaf} else stop)
+for line in sys.stdin:
+    verb = line.strip()
+    if (verb, "before") == ({verb!r}, {when!r}):
+        time.sleep(600)
+    git.stdin.write(line)
+    git.stdin.flush()
+    if verb in ("start", "prepare", "commit"):
+        answer = git.stdout.readline()
+        if verb == {verb!r}:
+            time.sleep(600)
+        print(answer, end="", flush=True)
+git.stdin.close()
+git.wait()
+time.sleep(600 if {verb!r} == "exit" else 0)
+"""
+
+
+@contextlib.contextmanager
+def _stalling_git(fx: _Flow, verb: str, when: str = "", deaf: bool = False) -> Iterator[None]:
+    from factonio.foundation import git_cli
+
+    real, folder = shutil.which("git"), fx.home / f"bin-{uuid.uuid4().hex[:6]}"
+    folder.mkdir()
+    (folder / "git").write_text(STALLING_GIT.format(python=sys.executable, git=real, verb=verb, when=when, deaf=deaf),
+                                encoding="utf-8")
+    (folder / "git").chmod(0o755)
+    with mock.patch.dict(os.environ, {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}), \
+            mock.patch.object(git_cli, "UPDATE_REF_TIMEOUT_S", 2.0), mock.patch.object(git_cli, "_STOP_GRACE_S", 2.0):
+        yield
+
+
+@contextlib.contextmanager
+def _unopenable(lock: Path) -> Iterator[None]:
+    """``lock`` cannot be opened for writing, by root either."""
+    aside = lock.rename(lock.with_suffix(".aside"))
+    lock.mkdir()
+    try:
+        yield
+    finally:
+        lock.rmdir()
+        aside.rename(lock)
+
+
 class _SwitchBeforeLock(_Stopped):
     """A real ``git switch integ`` that has read the branch's tip and stopped before it takes ``index.lock``."""
 
@@ -336,21 +394,24 @@ class _Checkout(_SlowCheckout):
 
 
 # What a fast-forward can do to a worktree: change, add, delete, swap a file and a directory, link, mode.
-OLD_FILES = {"a.txt": "old", "gone/deep/x.txt": "x", "file": "f", "folder/in.txt": "in", "run.sh": "#!/bin/sh\n", "z.txt": "old"}
+# `docs` becomes a link to a directory, `alias` a directory instead of one.
+OLD_FILES = {"docs/x": "d", "real/keep": "k", "a.txt": "old", "gone/deep/x.txt": "x", "file": "f", "folder/in.txt": "in", "run.sh": "#!/bin/sh\n", "z.txt": "old"}
 
 
 def _fork_update(fx: _Flow, smudge: str) -> str:
     """``integ`` checked out with `OLD_FILES`, and one fork commit ahead whose last file needs the filter ``smudge``."""
     _git(fx.seed, "checkout", "-q", "-B", "integ", "main")
+    (fx.seed / "alias").symlink_to("real")
     _commit(fx.seed, OLD_FILES, "old")
     _git(fx.seed, "push", "-q", "fork", "integ")
     _git(fx.checkout, "fetch", "-q", str(fx.bares["fork"]), "integ:integ")
     _git(fx.checkout, "checkout", "-q", "integ")
-    _git(fx.seed, "rm", "-q", "-r", "gone", "file", "folder")
+    _git(fx.seed, "rm", "-q", "-r", "gone", "file", "folder", "docs", "alias")
+    (fx.seed / "docs").symlink_to("real")
     (fx.seed / "link").symlink_to("a.txt")
     (fx.seed / "run.sh").chmod(0o755)
     tip = _commit(fx.seed, {".gitattributes": "z.txt filter=f\n", "a.txt": "new", "file/in.txt": "in", "folder": "f",
-                            "new/deep/y.txt": "y", "z.txt": "new"}, "new")
+                            "new/deep/y.txt": "y", "z.txt": "new", "real/x": "moved", "alias/keep": "own"}, "new")
     _git(fx.seed, "push", "-q", "fork", "integ")
     fx.expected = fx.remotes()
     for key, value in (("smudge", smudge), ("clean", "tr A-Z a-z"), ("required", "true")):
@@ -509,7 +570,9 @@ class TestIntegrationWorkflowFlow(_RequestCase):
                          if p.is_file() and ".git" not in p.relative_to(fx.checkout).parts}
                 self.assertEqual(files, {".gitattributes": "z.txt filter=f\n", "a.txt": "new", "file/in.txt": "in",
                                          "folder": "f", "init.txt": "init", "link": "new", "new/deep/y.txt": "y",
-                                         "run.sh": "#!/bin/sh\n", "z.txt": text})
+                                         "run.sh": "#!/bin/sh\n", "z.txt": text, "real/keep": "k", "real/x": "moved",
+                                         "alias/keep": "own"})
+                self.assertEqual((os.readlink(fx.checkout / "docs"), (fx.checkout / "alias").is_symlink()), ("real", False))
                 self.assertTrue((fx.checkout / "link").is_symlink() and os.access(fx.checkout / "run.sh", os.X_OK))
                 self.assertFalse((fx.checkout / "gone").exists())
                 self.assertEqual([p.name for p in (fx.checkout / ".git").glob(".factonio*")], [])
@@ -992,8 +1055,9 @@ class TestIntegrationWorkflowGuard(_RequestCase):
 
         cases: dict[str, tuple[str, Any]] = {
             "late required filter": ("false", contextlib.nullcontext()),
-            "first file": ("cat", mock.patch("os.link", full(link, 1))),
-            "mid-install": ("cat", mock.patch("os.link", full(link, 4))),
+            "no hard links at all": ("cat", mock.patch("os.link", side_effect=OSError(1, "Operation not permitted"))),
+            "first file": ("cat", mock.patch("os.link", full(link, 2))),
+            "mid-install": ("cat", mock.patch("os.link", full(link, 5))),
             "index": ("cat", mock.patch("os.replace", full(replace, 1))),
             "ref": ("cat", mock.patch.object(integration_mirror, "held_ref_update", uncommitted)),
         }
@@ -1009,12 +1073,86 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                 self.assertTrue(fx.start()["ok"])
                 self.assertEqual((fx.ref("integ"), _git(fx.checkout, "status", "--porcelain")), (tip, ""))
 
+    def test_a_git_that_stops_answering_is_given_up_and_leaves_no_lock(self) -> None:
+        from factonio.foundation.git_cli import held_ref_update
+
+        # where Git stalls, whether the lock was held, whether the branch moved
+        cases: dict[str, tuple[tuple[Any, ...], bool, bool]] = {
+            "never, slow caller": (("",), True, True), "prepare": (("prepare", "before"), False, False),
+            "commit, not done": (("commit", "before"), True, False), "commit, done": (("commit", "after"), True, True),
+            "commit, deaf": (("commit", "before", True), True, False), "exit": (("exit",), True, True)}
+        for name, (stall, locked, moved) in cases.items():
+            with self.subTest(name), _flow() as fx:
+                new = _git(fx.checkout, "commit-tree", "-p", fx.main, "-m", "new", f"{fx.main}^{{tree}}")
+                _git(fx.checkout, "branch", "integ")
+                began = time.monotonic()
+                with _stalling_git(fx, *stall), held_ref_update(
+                        fx.checkout, "refs/heads/integ", new, fx.main, message="m") as commit:
+                    self.assertEqual(commit is not None, locked)
+                    if name == "never, slow caller":
+                        time.sleep(2.5)  # longer than Git may take for an answer
+                    if commit is not None:
+                        self.assertIs(commit(), moved)
+                self.assertLess(time.monotonic() - began, 30)
+                self.assertEqual(fx.ref("integ"), new if moved else fx.main)
+                while _locks(fx) and time.monotonic() - began < 30:  # after a kill, Git itself still has to notice
+                    time.sleep(0.05)
+                self.assertEqual(_locks(fx), [])
+
+    def test_a_branch_that_moved_without_an_answer_keeps_its_updated_files(self) -> None:
+        with _flow() as fx:
+            tip = _fork_update(fx, "cat")
+            with _stalling_git(fx, "commit", "after"):
+                self.assertTrue(fx.start()["ok"])
+            self.assertEqual((fx.ref("integ"), _git(fx.checkout, "status", "--porcelain")), (tip, ""))
+
+    def test_a_checkout_git_cannot_read_is_a_conflict_not_a_server_error(self) -> None:
+        from factonio.repos import integration_mirror
+
+        def stuck(command: str, fx: _Flow, target: str) -> Any:
+            def run(args: list[str], **kw: Any) -> Any:
+                if args[0] == command:
+                    raise subprocess.TimeoutExpired(["git", *args], 30)
+                return fx.run_git(args, **kw)
+            return mock.patch(target, run) if target else mock.patch.object(integration_mirror, "run_git", run)
+
+        @contextlib.contextmanager
+        def missing(fx: _Flow) -> Iterator[None]:
+            aside = fx.checkout.rename(fx.home / "aside")
+            try:
+                yield
+            finally:
+                aside.rename(fx.checkout)
+
+        cases: dict[str, tuple[Any, str, tuple[int, str]]] = {
+            "checkout missing": (missing, "the registered checkout is missing", (409, "conflict")),
+            "branch read timed out": (lambda fx: stuck("rev-parse", fx, "factonio.repos._run_git"), "could not be fetched",
+                                      (502, "forge_unavailable")),
+            "name check timed out": (lambda fx: stuck("check-ref-format", fx, ""), "could not check the name",
+                                    (409, "conflict")),
+        }
+        for name, (broken, message, answer) in cases.items():
+            with self.subTest(name), _flow() as fx:
+                ws, (client, auth) = fx.start()["workstream"], _client()
+                body = {"confirmed": True, "integration_branch": "integ", "binding_revision": fx.status(ws)["binding_revision"]}
+                with broken(fx):
+                    res = client.patch(API.format(ws), headers=auth, json=body)
+                    code, out = _run("integration-branch", ws, "--set", "integ")
+                self.assertEqual(code, 1, out)
+                self.assertIn(message, str(out))
+                self.assertIn(message, res.text)
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), answer)
+                self.assertNotIn(str(fx.home), res.text)
+                res = client.patch(API.format(ws), headers=auth, json=body)
+                self.assertEqual((res.status_code, res.json()["binding_revision"]), (200, body["binding_revision"]))
+                self.assertEqual(_trail_rows("integration_binding"), [])
+
     def test_originals_that_cannot_go_back_are_kept_and_named(self) -> None:
         link, broken = os.link, []
 
         def breaking(source: Any, name: Any, **kw: Any) -> None:
             broken.append(name)
-            if len(broken) > 2:
+            if len(broken) > 3:  # the first is only the check that links work
                 raise OSError(5, "Input/output error")
             link(source, name, **kw)
 
@@ -1022,8 +1160,9 @@ class TestIntegrationWorkflowGuard(_RequestCase):
             _fork_update(fx, "cat")
             with mock.patch("os.link", breaking):
                 self._refused_start(fx, "could not be put back completely; the originals are in .factonio-mirror-")
-            kept = [p.read_text(encoding="utf-8") for p in (fx.checkout / ".git").glob(".factonio-mirror-*/originals/*")]
-            self.assertLessEqual({"old", "x", "f", "in"}, set(kept))
+            kept = [p.read_text(encoding="utf-8") for p in (fx.checkout / ".git").glob(".factonio-mirror-*/originals/*")
+                    if not p.is_symlink()]
+            self.assertLessEqual({"old", "x", "d", "in"}, set(kept))
             self.assertEqual((fx.ref("integ") == _git(fx.checkout, "rev-parse", "HEAD"), _locks(fx)), (True, []))
 
     def test_an_edit_during_the_update_survives_its_undo(self) -> None:
@@ -1459,6 +1598,149 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                 res = land_change(fx.slug, 5, expected_head_sha=fx.main, workstream=ws)
             self.assertEqual((res.get("check"), res["refused"], land.called), ("integration_unavailable", True, False), res)
 
+    def _numbered(self, fx: _Flow, ws: str, sha: str, recorded: bool, at: int) -> None:
+        """Passing Check Cards of Change 21 at ``sha``, made ``at`` seconds from now (Card times are whole seconds), named by a
+        round only when ``recorded``."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        body = f"- Pull Request: `{ask_suite.REPO}#21`\n- Expected HEAD SHA: `{sha}`\n"
+        with connect_closing() as conn:
+            code, behavior = (kb.create_task(conn, title=f"[verify:{kind}] {ask_suite.REPO}#21", body=body, assignee="factonio",
+                                             tenant=ws, skills=[f"factonio:verify-{kind}"]) for kind in ("code", "behavior"))
+            conn.execute("UPDATE tasks SET created_at = created_at + ? WHERE id IN (?, ?)",
+                         (at, code, behavior))
+            conn.commit()
+        for card in (code, behavior):
+            _complete(card, "pass", head_sha=sha)
+        if recorded:
+            _verified(fx, ws, pr_number=21, head_sha=sha, rigor="standard", verify_code_task_id=code,
+                      verify_behavior_task_id=behavior)
+
+    def test_a_rebased_change_needs_its_own_pass_only_after_a_binding_change(self) -> None:
+        for recorded in (True, False):
+            for changed in (False, True):
+                with self.subTest(recorded=recorded, changed=changed), _flow(SAMPLE) as fx:
+                    ws = fx.start("Mine", integration_branch=None)["workstream"]
+                    fx.finish(fx.build(ws)["task_id"], repo=ask_suite.REPO, branch="feat/a", pr_number=21, head_sha=fx.main)
+                    first = _commit(fx.checkout, {"a.txt": "1"}, "one")
+                    _git(fx.checkout, "checkout", "-q", "--detach", fx.main)
+                    base = _commit(fx.checkout, {"b.txt": "2"}, "base")
+                    _git(fx.checkout, "update-ref", "refs/remotes/origin/main", base)
+                    _git(fx.checkout, "cherry-pick", first)
+                    rebased = _git(fx.checkout, "rev-parse", "HEAD")
+                    self._numbered(fx, ws, first, recorded, -10)
+                    if changed:
+                        _attach_and_clear(ws)
+                        self.assertEqual(self._land(first).get("check"), "verification_outdated", "no pass since the change")
+                        self._numbered(fx, ws, first, recorded, 10)
+                    asked = {"expected_head_sha": first, "allow_patch_continuity": True}
+                    res = self._land(rebased, **asked)
+                    self.assertEqual((res["merged"], res.get("check")),
+                                     (False, "verification_outdated") if changed else (True, None), res)
+                    self.assertTrue(self._land(first, **asked)["merged"], "the verified commit itself")
+                    if changed:
+                        self._numbered(fx, ws, rebased, recorded, 20)
+                        self.assertTrue(self._land(rebased, **asked)["merged"])
+
+    @contextlib.contextmanager
+    def _landing(self, config: dict[str, str]) -> Iterator[tuple[_Flow, str, list[Any], Any]]:
+        """``(fx, Workstream, what runs in the merge call, land())`` of an unbound Workstream's Change, ready to land through
+        ``gh`` or a Forge Adapter. ``land`` returns the result and how often a merge was sent."""
+        from factonio.foundation.ports import LandResult
+        from factonio.repos import land_change, publish_merge
+        from factonio.verification.land_gate import GateDecision
+
+        with _flow(config) as fx:
+            ws, during, sent = fx.start("Mine", integration_branch=None)["workstream"], [], []
+            gate = {"ok": True, "forge": "gitlab", "repo": config["upstream"], "change_id": 21, "head_sha": fx.main,
+                    "base_branch": "main", "state": "OPEN"}
+
+            def merge() -> None:
+                sent.append(1)
+                for run in during:
+                    run()
+
+            class Gh(ask_suite.FakeGh):
+                def __call__(self, args: list[str], **kw: Any) -> Any:
+                    if args[:2] == ["pr", "merge"]:
+                        merge()
+                    out = super().__call__(args, **kw)
+                    return subprocess.CompletedProcess(out.args, 0, out.stdout.replace(ask_suite.SHA, fx.main), "")
+
+            class Adapter:
+                def land_change(self, req: Any) -> Any:
+                    merge()
+                    return LandResult(ok=True, change_id=21, method="squash", merged=True)
+
+            def land() -> tuple[dict[str, Any], int]:
+                sent.clear()
+                res = land_change(fx.slug, 21, expected_head_sha=fx.main, workstream=ws, check_trunk_drift=False,
+                                  delete_branch=False)
+                return res, len(sent)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("factonio.repos._run_gh", Gh()))
+                if config is GITLAB:
+                    for name, value in (("inspect_forge_gate", lambda *a, **kw: dict(gate)), ("gate_refusal", lambda *a, **kw: None),
+                                        ("land_authorization", lambda **kw: GateDecision(True, "ok", "")),
+                                        ("deferral_gate", lambda facts, gate, *a, **kw: (gate, None)),
+                                        ("forge_gate_facts", lambda *a, **kw: {}), ("repo_forge", lambda entry: Adapter())):
+                        stack.enter_context(mock.patch.object(publish_merge, name, value))
+                yield fx, ws, during, land
+
+    def test_a_binding_attached_right_before_the_merge_stops_the_landing(self) -> None:
+        from factonio.repos import publish_merge
+
+        for config in (SAMPLE, GITLAB):
+            with self.subTest(upstream=config["upstream"]), self._landing(config) as (_, ws, _, land):
+                last = publish_merge.land_store_refusal
+
+                def attach(*args: Any, ws: str = ws, last: Any = last) -> Any:  # after every other check of the landing
+                    self.assertEqual(_run("integration-branch", ws, "--set", "integ")[0], 0)
+                    return last(*args)
+
+                with mock.patch.object(publish_merge, "land_store_refusal", attach):
+                    res, sent = land()
+                self.assertEqual((res["ok"], res["merged"], res["refused"], sent), (False, False, True, 0), res)
+                self.assertEqual((res["check"], res["blocked_by"]), ("integration_unavailable",) * 2)
+                self.assertIn("integration branch 'integ'", res["error"])
+
+    def test_a_binding_change_waits_for_a_merge_in_flight(self) -> None:
+        for config in (SAMPLE, GITLAB):
+            with self.subTest(upstream=config["upstream"]), self._landing(config) as (_, ws, during, land):
+                from factonio.orchestrator.integration_change import change_integration_branch
+
+                seen: list[int] = []
+                owner = threading.Thread(target=change_integration_branch, args=(ws, "integ"), kwargs={"actor": "cli"})
+
+                def attach(owner: threading.Thread = owner, seen: list[int] = seen) -> None:
+                    owner.start()
+                    owner.join(timeout=1)
+                    seen.append(len(_trail_rows("integration_binding")))
+
+                during.append(attach)
+                res, sent = land()
+                owner.join(timeout=30)
+                self.assertEqual((res["merged"], sent, seen, len(_trail_rows("integration_binding"))), (True, 1, [0], 1), res)
+
+    def test_a_landing_that_cannot_hold_the_binding_still_is_refused(self) -> None:
+        from factonio.config.config import kanban_spawn_lock, repos_store_lock_path
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        for config in (SAMPLE, GITLAB):
+            with self.subTest(upstream=config["upstream"]), self._landing(config) as (_, _, _, land):
+                board = resolve_kanban_db_path()
+                with kanban_spawn_lock(board):
+                    pass
+                for lock in (repos_store_lock_path(), board.with_name(f"{board.name}.factonio-spawn.lock")):
+                    with _unopenable(lock):
+                        res, sent = land()
+                    self.assertEqual((res["merged"], res["refused"], res["check"], res["blocked_by"], sent),
+                                     (False, True, "state_unknown", "state_unknown", 0), res)
+                res, sent = land()
+                self.assertEqual((res["merged"], sent), (True, 1), res)
+
     def test_a_branch_known_only_from_its_verification_is_still_judged(self) -> None:
         from factonio.repos import publish_pr
 
@@ -1585,15 +1867,10 @@ class TestIntegrationWorkflowGuard(_RequestCase):
         with _flow() as fx:
             ws = fx.start("Mine", integration_branch=None)["workstream"]
             client, auth = _client()
-            revision, lock = fx.status(ws)["binding_revision"], repos_store_lock_path()
+            revision = fx.status(ws)["binding_revision"]
             body = {"confirmed": True, "integration_branch": "integ", "binding_revision": revision}
-            aside = lock.rename(lock.with_suffix(".aside"))
-            lock.mkdir()  # cannot be opened for writing, by root either
-            try:
+            with _unopenable(repos_store_lock_path()):
                 res = client.patch(API.format(ws), headers=auth, json=body)
-            finally:
-                lock.rmdir()
-                aside.rename(lock)
             message = "the repository registry cannot be locked"
             self.assertEqual((res.status_code, res.json()), (503, {"detail": {
                 "ok": False, "code": "store_unavailable", "error": message, "message": message}}))
