@@ -701,16 +701,20 @@ def local_verify_outcome(
 
 def _local_round_problem(found: LandingRound, sha: str, target_base: Optional[str]) -> Optional[str]:
     """Why a local branch's governing round proves nothing at ``sha`` against ``target_base``: it is unknown, incomplete
-    or for another head or base. ``None`` also for a completed rejection, which the branch's own status decides."""
+    or for another head or base, whatever its verdict. ``None`` also for a completed rejection at ``sha``, which the
+    branch's own status decides."""
     problem = _round_problem(found)
     if problem is not None or found.row is None:
         return problem or (_RETIRED if found.retired else None)
     base = found.row["evidence"].get("base_branch")
     if base not in (None, target_base):
         return f"the Verify round {found.row['id']} reviewed base {base!r}, not {target_base!r}"
-    outcome = _active_round_outcome(found.row, found.cards, head_binding(
-        sha, allow_patch_continuity=False, cwd=None, base_branch=target_base, pinned=found.needs_head))
-    return None if outcome.countersignable else outcome.refusal
+    bind = head_binding(sha, allow_patch_continuity=False, cwd=None, base_branch=target_base, pinned=found.needs_head)
+    outcome = _active_round_outcome(found.row, found.cards, bind)
+    if not outcome.countersignable:
+        return outcome.refusal
+    head = bind(found.row["evidence"].get("head_sha"))  # that status reads only Cards at ``sha``, so it would miss this
+    return f"Verification round: {head}" if head is not None else None
 
 
 def _local_status_outcome(

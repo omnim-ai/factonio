@@ -208,6 +208,86 @@ class TestIsolation(_Landing):
             self.assertEqual(res["check"], check, res)
         self.assertIn("not the Verify round the built-in checks judged", res["error"])
 
+    def _specialist_round(self, unit: str, verdict: str, workstream: str = "ws-a") -> tuple[list[str], str]:
+        """A round of the Unit whose built-in checks passed and whose required specialist said ``verdict``."""
+        cards = _pair(workstream, unit)
+        roster = _round(POLICY, workstream=workstream, unit=unit, verify_code_task_id=cards[0], verify_behavior_task_id=cards[1])
+        _finish(roster["sdk"], verdict, "sdk")
+        return cards, str(_rows()[-1]["id"])
+
+    def test_isolation_a_round_recorded_after_the_specialist_read_refuses_until_it_is_judged(self):
+        from factonio.repos import specialist_gate
+        from tests._repo_fixtures import _set_repo_field
+
+        real = specialist_gate._gather
+        for late, during in ((None, "merge_policy"), ("foreign", "merge_policy"), ("one", "specialist_review")):
+            with self.subTest(late=late):
+                self.setUp()
+                _set_repo_field("acme-sample", specialist_reviewers=POLICY)
+                ours, old = self._specialist_round("one", "pass")
+                self._specialist_round("foreign", "reject")
+
+                def gather(*args: Any, late: Optional[str] = late) -> Any:
+                    read = real(*args)
+                    if late is not None:
+                        self._specialist_round(late, "reject")
+                    return read
+
+                with mock.patch.object(specialist_gate, "_gather", gather):
+                    res = self._land("ws-a", ours[0])
+                self.assertEqual(res["check"], during, res)
+                newest = str(_rows()[-1]["id"])
+                if late == "one":
+                    self.assertIn(f"Verify round {newest} was recorded while the review was read", res["error"])
+                    self.assertIsNone(res["specialist_review"]["round"])
+                else:
+                    self.assertEqual(res["specialist_review"]["round"]["id"], old)
+                res = self._land("ws-a", ours[0])
+                self.assertEqual((res["check"], res["specialist_review"]["round"]["id"]), (during, newest if late == "one" else old), res)
+
+    def _sign_specialist(self) -> dict[str, Any]:
+        from factonio.foundation.ports import ChangeState
+        from factonio.repos import countersign
+        from tests.test_land_gate_wiring import _revision
+
+        live = ChangeState(forge="github", change_id=21, state="open", head_sha=SHA, head_branch="feat/a", base_branch="main")
+        with mock.patch.object(countersign, "_live_change", return_value=live):
+            return countersign.countersign_specialists(REPO, 21, expected_head_sha=SHA, specialist_reviewer_ids=["sdk"],
+                                                       policy_revision=_revision(POLICY), why="ok", actor="cli")
+
+    def test_isolation_a_specialist_countersign_covers_the_one_unit_that_failed(self):
+        from factonio.repos.countersign import CountersignConflictError
+        from tests._repo_fixtures import _set_repo_field
+
+        for workstream, unit in (("ws-b", "one"), ("ws-a", "two")):
+            with self.subTest(other=(workstream, unit)):
+                self.setUp()
+                _set_repo_field("acme-sample", specialist_reviewers=POLICY)
+                ours, rejected = self._specialist_round("one", "reject")
+                theirs, passed = self._specialist_round(unit, "pass", workstream)
+                self.assertTrue(self._land("ws-a", ours[0])["specialist_review"]["countersignable"])
+                row = self._sign_specialist()["countersign"]
+                self.assertEqual((row["workstream"], row["evidence"]["round_id"]), ("ws-a", rejected))
+                self._ready("ws-a", ours[0])
+                self._ready(workstream, theirs[0])
+                self.assertTrue(self._sign_specialist()["already_countersigned"])
+                self._specialist_round("one", "pass")  # the rejection no longer governs its Unit
+                with self.assertRaisesRegex(CountersignConflictError, "there is no failing reviewer"):
+                    self._sign_specialist()
+
+    def test_unresolved_a_specialist_countersign_that_several_units_match(self):
+        from factonio.repos.countersign import CountersignConflictError
+        from factonio.trail import query_decisions_in_append_order
+        from tests._repo_fixtures import _set_repo_field
+
+        _set_repo_field("acme-sample", specialist_reviewers=POLICY)
+        rounds = [self._specialist_round(unit, "reject")[1] for unit in ("one", "two")]
+        with self.assertRaisesRegex(CountersignConflictError, f"Several Units.*{rounds[1]}.*{rounds[0]}"):
+            self._sign_specialist()
+        self.assertEqual(query_decisions_in_append_order(("countersign_specialist",), workstream=None), [])
+        self._specialist_round("two", "pass")
+        self.assertEqual(self._sign_specialist()["countersign"]["evidence"]["round_id"], rounds[0])
+
     def test_isolation_a_countersign_covers_the_unit_whose_cards_it_names(self):
         from factonio.repos import countersign
         from factonio.foundation.ports import ChangeState
@@ -377,16 +457,24 @@ class TestLocalAndGitLab(unittest.TestCase):
             add_repo("local/app", local_path=str(repo))
             base = _git(repo, "rev-parse", "main").strip()
 
-            def review(unit: str, verdict: Optional[str], head: str = sha, workstream: str = "ws-a") -> list[str]:
-                body = f"- Repository: `local/app`\n- Unit: `{unit}`\n- Local branch target: `feat/x` (base=`main`, head=`{head}`)\n"
-                with mock.patch("tests.test_merge_method_and_ask_defaults.REPO", "local/app"):
-                    cards = [_verify_card(kind, workstream, body.split("\n", 1)[1]) for kind in ("code", "behavior")]
-                _complete(cards[0], "pass")
-                if verdict is not None:
-                    _complete(cards[1], verdict)
+            def review(unit: str, verdict: Optional[str], head: str = sha, workstream: str = "ws-a",
+                       vendors: tuple[str, ...] = ()) -> list[str]:
+                """A round of the Unit, a standard pair or a Panel of ``vendors``; its first Code and Behavior Check."""
+                lanes = []
+                for vendor in vendors or ("",):
+                    body = f"- Unit: `{unit}`\n- Local branch target: `feat/x` (base=`main`, head=`{head}`)\n" + (
+                        f"- Verification panel: `vp_0123456789` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n" if vendor else "")
+                    with mock.patch("tests.test_merge_method_and_ask_defaults.REPO", "local/app"):
+                        cards = [_verify_card(kind, workstream, body) for kind in ("code", "behavior")]
+                    _complete(cards[0], "pass")
+                    if verdict is not None:
+                        _complete(cards[1], verdict)
+                    lanes.append({"verify_code_task_id": cards[0], "verify_behavior_task_id": cards[1]})
+                roster = {"rigor": "high", "panel_id": "vp_0123456789",
+                          "panel_lanes": [{**lane, "vendor": v} for lane, v in zip(lanes, vendors, strict=True)]} if vendors else lanes[0]
                 _spawn_row(workstream, "local-app", pr_number=None, branch="feat/x", base_branch="main", unit=unit,
-                           head_sha=head, verify_code_task_id=cards[0], verify_behavior_task_id=cards[1])
-                return cards
+                           head_sha=head, **roster)
+                return list(lanes[0].values())
 
             def land(workstream: Optional[str], card: Optional[str], **kw: Any) -> dict[str, Any]:
                 res = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False,
@@ -427,6 +515,57 @@ class TestLocalAndGitLab(unittest.TestCase):
             self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
             _supersede(str(_rows()[0]["id"]))
             self.assertIn("is superseded", land("ws-a", None)["error"])
+
+    def test_unresolved_local_newer_rejection_at_another_head_never_yields_to_an_older_pass(self):
+        panel = ("openai", "anthropic")
+        for verdict, vendors in (("reject", ()), ("inconclusive", ()), ("reject", panel), ("inconclusive", panel), ("pass", panel)):
+            for foreign in (False, True):
+                with self.subTest(verdict=verdict, vendors=vendors, foreign=foreign), self._local() as (review, land):
+                    cards = review("one", "pass")
+                    if foreign:
+                        review("two", "reject")
+                    review("one", verdict, HEAD_B, vendors=vendors)
+                    newer = str(_rows()[-1]["id"])
+                    claims = [("ws-a", cards[0])] + ([] if foreign else [("ws-a", None), (None, None)])
+                    for claim in claims:
+                        for policy in ("auto", "ask"):
+                            self.assertIn(f"recorded for head {HEAD_B}", land(*claim, merge_policy=policy)["error"])
+                    _supersede(newer)
+                    self.assertIn("requires an explicit human approval", land(*claims[0], merge_policy="ask")["error"])
+
+    def test_unresolved_local_countersign_of_an_older_rejection_never_covers_a_newer_one(self):
+        from factonio.repos import countersign
+
+        def sign(card: str) -> dict[str, Any]:
+            head = str(_rows()[0]["evidence"]["head_sha"])
+            return countersign.countersign_change("local-app", "feat/x", expected_head_sha=head, verify_card_ids=[card],
+                                                  why="ok", actor="cli")
+
+        for signed_first in (False, True):
+            with self.subTest(signed_first=signed_first), self._local() as (review, land):
+                old = review("one", "reject")
+                if signed_first:
+                    sign(old[1])
+                    self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
+                review("one", "reject", HEAD_B)
+                with self.assertRaisesRegex(countersign.CountersignConflictError, f"recorded for head {HEAD_B}"):
+                    sign(old[1])
+                self.assertIn(f"recorded for head {HEAD_B}", land("ws-a", old[0])["error"])
+
+    def test_isolation_local_rejection_at_the_live_head_is_still_countersigned_and_landed(self):
+        from factonio.repos import countersign
+
+        with self._local() as (review, land):
+            review("one", "reject", HEAD_B)
+            rejected = review("one", "reject")
+            self.assertIn(rejected[1], land("ws-a", None)["error"])
+            countersign.countersign_change("local-app", "feat/x", expected_head_sha=str(_rows()[-1]["evidence"]["head_sha"]),
+                                           verify_card_ids=[rejected[1]], why="ok", actor="cli")
+            self.assertTrue(land("ws-a", None)["merged"])
+        with self._local() as (review, land):  # a pass here after a rejection elsewhere
+            review("one", "reject", HEAD_B)
+            review("one", "pass")
+            self.assertTrue(land("ws-a", None)["merged"])
 
     def test_isolation_gitlab_units_of_one_merge_request(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter

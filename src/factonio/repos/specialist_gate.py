@@ -395,12 +395,18 @@ def _round_drift(target: Target, newest: Optional[tuple[dict[str, Any], Any]], v
 
 def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: SubjectClaim) -> Gathered:
     """``gathered`` narrowed to the rounds of the Unit a landing's ``claim`` names, its governing round first: another
-    Unit's round neither clears nor blocks it, and an unknown Unit or round is an evidence error."""
+    Unit's round neither clears nor blocks it, and an unknown Unit or round is an evidence error. So is a round of the
+    Unit recorded after ``gathered`` was read: no older round is judged in its place."""
     found = read_landing_round(repo, target, claim)
+    if not found.readable:
+        return "trail.db or kanban.db could not be read", True, [], {}, []
     by_id = {str(row["id"]): (row, roster) for row, roster in gathered[2]}
-    rounds = [by_id[i] for i in found.round_ids if i in by_id]
-    error = found.refusal or found.problem or (_MALFORMED_ROSTER if rounds and rounds[0][1] is None else None)
-    return (error if found.readable else _TRAIL_UNREADABLE), gathered[1], rounds, gathered[3], gathered[4]
+    late = next((i for i in found.round_ids if i not in by_id), None)
+    rounds = [] if late is not None else [by_id[i] for i in found.round_ids]
+    error = found.refusal or found.problem or (
+        f"Verify round {late} was recorded while the review was read; retry once the rounds settle" if late is not None
+        else _MALFORMED_ROSTER if rounds and rounds[0][1] is None else None)
+    return error, False, rounds, gathered[3], gathered[4]
 
 
 def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_base: Any,
@@ -425,6 +431,17 @@ def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_
         raise SpecialistStoreUnavailableError(f"specialist review evidence is unavailable: {gathered[0]}")
     return _assemble(entry or {"repo": repo_spec}, target, reviewers, revision, gathered, live_head=live_head,
                      target_base=target_base, verify_round_id=verify_round_id)
+
+
+def rostered_claims(repo_spec: str, target: Target) -> list[Optional[SubjectClaim]]:
+    """The `specialist_review` claim of each Unit with a rostered round on ``target``, the most recently reviewed Unit
+    first; ``[None]`` when no round rosters a Card or the evidence is unusable, which the review then reports."""
+    entry, error, _, _ = _repo_policy(repo_spec)
+    named: dict[tuple[str, str], str] = {}  # (Workstream, Unit) -> a Card its round rosters, which names that Unit
+    for row, roster in _gather(entry, target)[2] if entry is not None and error is None else []:
+        for card_id in _card_ids([(row, roster)])[:1]:
+            named.setdefault((str(row.get("workstream") or ""), repr(row["evidence"].get("unit"))), card_id)
+    return [SubjectClaim(card_id=card_id) for card_id in named.values()] or [None]
 
 
 def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapping[str, Any], *, trail_conn: Any,
@@ -809,7 +826,6 @@ def specialist_summary(review: Mapping[str, Any]) -> dict[str, Any]:
             "round_id": (review.get("round") or {}).get("id"),
             "reviewers": [{"id": r["id"], "role": r["role"], "state": r["state"], "card_id": r["card_id"]}
                           for r in review["reviewers"]]}
-
 
 
 # --- Store loss and deferred Merge Gate criteria of a landing target (`verification.deferred_criteria`) ------------
