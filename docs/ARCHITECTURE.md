@@ -99,6 +99,13 @@ that started the server, not the gateway's own environment, which gains agent se
 committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
 
+The same Dashboard page and caller rules record the owner's dismissal of one rejected round and its undo.
+[projections/rejection_dismissal.py](../src/factonio/projections/rejection_dismissal.py) (pure) decides, after every
+retirement, whether a rejection is dismissed and which choice is open, for the `/v2` reads and for
+`POST /v2/inbox/{item_id}/rejection` alike. That write re-reads the Inbox under the Trail write lock and appends one
+reserved row ([trail/rejection_dismissals.py](../src/factonio/trail/rejection_dismissals.py)). The rows move the owner's
+prompt only. No gate reads them.
+
 ### Merge-only builds
 
 `factonio_spawn_merge_only_build` integrates a moved base into a published Change on its existing Unit. It is a separate tool
@@ -113,13 +120,6 @@ Retry accounting reads Cards through `merge_only.repair_cards`, which drops only
 [merge_freshness.py](../src/factonio/repos/merge_freshness.py) gives the Verify gate the facts to refuse a round from
 before the admission. It judges the round that `round_scope` selected and never selects one itself. Verify reuse
 ([verify_identity.py](../src/factonio/orchestrator/verify_identity.py)) refuses such a round too.
-
-The same Dashboard page and caller rules record the owner's dismissal of one rejected round and its undo.
-[projections/rejection_dismissal.py](../src/factonio/projections/rejection_dismissal.py) (pure) decides, after every
-retirement, whether a rejection is dismissed and which choice is open, for the `/v2` reads and for
-`POST /v2/inbox/{item_id}/rejection` alike. That write re-reads the Inbox under the Trail write lock and appends one
-reserved row ([trail/rejection_dismissals.py](../src/factonio/trail/rejection_dismissals.py)). The rows move the owner's
-prompt only. No gate reads them.
 
 ### Storage write ownership
 
