@@ -1405,7 +1405,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "owner_release_workflows", "verify_fixture", "bench_scope", "sdk_advisory"),
     **_domain("repos", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
               "fork_registration", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
-              "land_gate_wiring", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
+              "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
               "rebase_only", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
               "specialist_examples"),
     **_domain("setup", "profile_and_models", "specialist_reviewers"),

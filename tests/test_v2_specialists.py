@@ -804,7 +804,7 @@ class TestLandedReview(_Home):
         from tests._repo_fixtures import _complete
         from tests.test_merge_method_and_ask_defaults import _verify_card
 
-        code, behavior = _verify_card("code"), _verify_card("behavior")
+        code, behavior = _verify_card("code", WS), _verify_card("behavior", WS)
         _complete(code, "pass")
         _complete(behavior, "pass")
         return lg._round(POLICY, verify_code_task_id=code, verify_behavior_task_id=behavior)

@@ -610,7 +610,7 @@ class TestMergePrHardening(unittest.TestCase):
             make()
             with self.subTest(kind="dir" if db.is_dir() else "dangling"):
                 with self.assertRaises(OSError):
-                    trail.find_active_spawn_verify(REPO, 21)
+                    trail.query_decisions_in_append_order(("spawn_verify",), workstream=None)
                 res, gh = self._merge(workstream="t-m")
                 self._refused(res, gh, "trail.db is unreadable or corrupt")
                 self.assertEqual(res["check"], "verify_state")
@@ -814,14 +814,14 @@ class TestMergePrHardening(unittest.TestCase):
                 self.assertEqual(publish_merge._card_header(body), verification._card_header_block(body))
 
     def test_a_legacy_head_is_read_only_from_the_run_that_supplied_the_verdict(self):
-        from factonio.repos import publish_verify
+        from factonio.repos import round_scope
         from tests._repo_fixtures import _complete
 
         old_head = "b" * 40
         code = _verify_card("code")
         _complete(code, "reject", head_sha=old_head)
         _complete(_verify_card("behavior"), "pass")
-        real_read = publish_verify._read_verify_cards
+        real_read = round_scope.read_verify_cards
 
         def rerun(meta: dict[str, Any]) -> Any:
             def read() -> Any:
@@ -830,7 +830,7 @@ class TestMergePrHardening(unittest.TestCase):
                     if task["id"] == code:
                         runs.append({"metadata": json.dumps(meta), "outcome": "completed"})
                 return cards
-            return mock.patch.object(publish_verify, "_read_verify_cards", side_effect=read)
+            return mock.patch.object(round_scope, "read_verify_cards", side_effect=read)
 
         with rerun({"verdict": "pass"}):  # run #2 passes without a head: run #1's old head never binds it
             self.assertTrue(self._merge(workstream="t-m")[0]["merged"])

@@ -1046,7 +1046,8 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_deferred_criteria"] if p.endswith("verification/deferred_criteria.py") else
                           ["tests.test_build_progress.TestBuildProgressCore"] if p.endswith("metrics/build_progress.py") else
                           ["tests.test_findings_ledger"] if p.endswith("/findings_ledger.py") else
-                          ["tests.test_verify_reuse.TestDecideRound", "tests.test_verify_identity.TestReviewKeyCore",
+                          ["tests.test_verify_reuse.TestDecideRound", "tests.test_governing_round.TestSubjectSelection",
+                           "tests.test_verify_identity.TestReviewKeyCore",
                            "tests.test_findings_ledger"]
                           if p.endswith("/rounds.py") else
                           ["tests.review_correction_cases", "tests.test_findings_ledger"]

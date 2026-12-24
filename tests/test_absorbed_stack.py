@@ -49,7 +49,7 @@ def _cards(parent: str, child: str) -> None:
         _complete(check, "pass", head_sha=parent)
         checks[f"verify_{kind}_task_id"] = check
     trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="spawned",
-                       evidence={"pr_number": 5, "head_sha": parent, **checks}, result="spawned")
+                       evidence={"pr_number": 5, "unit": "parent", "head_sha": parent, **checks}, result="spawned")
 
 
 class TestAbsorbedStack(unittest.TestCase):
@@ -189,7 +189,7 @@ def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any
             checks[f"verify_{kind}_task_id"] = check
         if verify in (True, "unpinned round"):
             trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="spawned",
-                               evidence={"pr_number": 5, **({"head_sha": parent} if pin else {}), **checks},
+                               evidence={"pr_number": 5, "unit": "parent", **({"head_sha": parent} if pin else {}), **checks},
                                result="spawned")
     return ids
 

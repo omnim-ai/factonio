@@ -161,8 +161,10 @@ LAND_CHANGE_PARAMETERS: dict[str, Any] = {
             "description": "Fetch base/head into the registered checkout before drift and continuity checks.",
         },
         "target": _TARGET_SCHEMA,
-        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
-        "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
+        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream); when "
+                       "several reviewed this Change, also the one whose Verify round must pass."},
+        "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card); when several "
+                    "Units of the Workstream reviewed this Change, pass one of the Unit's own Verify Cards to choose that Unit."},
     },
     "required": ["repo", "change_id"],
 }

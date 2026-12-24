@@ -83,7 +83,6 @@ if TYPE_CHECKING:
         RESERVED_SYSTEM_DECISIONS as RESERVED_SYSTEM_DECISIONS,
         add_written_listener as add_written_listener,
         mechanical_verify_from_trail as mechanical_verify_from_trail,
-        find_active_spawn_verify as find_active_spawn_verify,
         find_mechanical_verify_receipt as find_mechanical_verify_receipt,
         get_decision as get_decision,
         governing_decisions_from_trail as governing_decisions_from_trail,
@@ -209,7 +208,7 @@ else:
         "_recall_has_holdout=has_holdout_reference _recall_redact_text=redact_holdout_text",
         ".audit": "audit_trail_evidence",
         ".decisions": "MAX_QUERY_CHARS DecisionNotFoundError IdempotencyConflictError RESERVED_SYSTEM_DECISIONS "
-        "add_written_listener mechanical_verify_from_trail find_active_spawn_verify find_mechanical_verify_receipt "
+        "add_written_listener mechanical_verify_from_trail find_mechanical_verify_receipt "
         "get_decision governing_decisions_from_trail log_decision log_decision_idempotent log_decision_once logger "
         "merged_prs_from_trail new_decision_id published_changes_from_trail query_decisions query_decisions_by_name "
         "query_decisions_by_name_safe query_decisions_in_append_order query_decisions_safe receipt_history_from_trail "
@@ -275,7 +274,6 @@ __all__ = [
     "best_effort",
     "contains_holdout_reference",
     "mechanical_verify_from_trail",
-    "find_active_spawn_verify",
     "find_mechanical_verify_receipt",
     "journey_acceptances",
     "flatten_metrics",
