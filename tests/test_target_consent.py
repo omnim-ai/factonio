@@ -873,6 +873,8 @@ class TestTargetConsentGuardCore(unittest.TestCase):
             self.assertIn(reason, str(found.reason))
         self.assertEqual(read(row("d_6", "integ", integration_fork={"repo": "me/old"})).fork_repo, "me/old")
         self.assertEqual(read(row("d_7", "integ", integration_fork=None)).state, "unknown")
+        self.assertEqual([read(*rows).fork_repo for rows in ((unread, bound, cleared), (cleared,), (bound, row("d_5", None, integration_fork=None)))],
+                         ["me/app", None, "me/app"], "a cleared binding still names the last fork it had")
         revisions = [read().revision, read(fork=None).revision, read(cleared).revision, read(row("d_8", None)).revision,
                      recorded_binding(FREE, (), fork).revision]
         self.assertEqual((len(set(revisions)), {len(str(r)) for r in revisions}), (5, {26}))
