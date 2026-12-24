@@ -3280,7 +3280,7 @@ def _base_is_host_path_value(value: Any) -> bool:
         return False
     text = value.strip()
     return bool(vocabulary._HOST_PATH_START_RE.match(text) or vocabulary._HOST_PATH_MARKER_RE.search(text)
-                or vocabulary._HOST_PATH_TOKEN_RE.search(text))
+                or vocabulary._FILE_URI_RE.search(text) or vocabulary._HOST_PATH_TOKEN_RE.search(text))
 
 
 def _base_clip_line(value: Any, limit: int) -> Optional[str]:

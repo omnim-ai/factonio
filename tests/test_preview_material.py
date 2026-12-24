@@ -18,8 +18,9 @@ from factonio.projections.preview_served import OMITTED, serve_artifact, serve_d
 from factonio.repos import preview_files
 from factonio.repos.build_records import recorded_preview_hint
 from factonio.repos.preview_files import accept_artifact, read_artifact, read_result
+from factonio.verification.preview import Artifact
 from factonio.verification.preview_material import (
-    DIAGNOSTIC_MAX_BYTES, DOWNLOAD, FILE_MAX_BYTES, IMAGE, RESULT_MAX_BYTES, TEXT, TEXT_MAX_BYTES, VALUE_MAX_CHARS,
+    DIAGNOSTIC_MAX_BYTES, DOWNLOAD, FILE_MAX_BYTES, IMAGE, PATH_MAX_CHARS, RESULT_MAX_BYTES, TEXT, TEXT_MAX_BYTES, VALUE_MAX_CHARS,
     MaterialRefused, artifact_path, check_payload, classify, download_name, live_url, parse_result, preview_hint,
     private_markers, size_limit,
 )
@@ -28,6 +29,8 @@ PORT = 43127
 HEAD, OTHER_HEAD, BRANCH = "a" * 40, "b" * 40, "feat/items"
 ROOT = "/srv/Private Host/repo"
 MARKERS = private_markers([ROOT])
+# Ordinary words that would spell a hidden-scenario name if the line break between them were dropped.
+TWO_LINES = ("We raised the threshold\noutput stayed the same.", "-threshold\n-output = 3", "on hold\r\nout of stock")
 PNG, JPEG, WEBP = b"\x89PNG\r\n\x1a\n\0\0", b"\xff\xd8\xff\xe0\0\0", b"RIFF\x04\0\0\0WEBPVP8 "
 
 
@@ -138,6 +141,41 @@ class TestMaterialRules(_Case):
                     "https://a.example/<b>", 'https://a.example/"', "https://a.example/" + "x" * (VALUE_MAX_CHARS - 17)):
             self.refused(lambda url=url: self.url(url))
 
+    def test_brackets_hold_only_an_ipv6_literal(self):
+        for url in ("https://[1.2.3.4]/", "https://[10.0.0.5]:8443/x", "https://[a.example]/", "https://2001:db8::7/"):
+            self.refused(lambda url=url: self.url(url))
+        for url in ("https://[2001:db8::7]/", "https://1.2.3.4/", "https://10.0.0.5:8443/x"):
+            self.assertEqual(self.url(url), url)
+
+    def test_a_file_uri_in_a_live_url_is_refused_in_any_escaping(self):
+        for uri in ("file:///home/alice/x", "file://localhost/home/alice/x", "FILE:/opt/x", "file:///data/x",
+                    "sqlite:///home/alice/x.db", "file%3A%2F%2F%2Fhome%2Falice%2Fx", "%2566ile%253A///srv/x"):
+            for rest in (f"/open?f={uri}", f"/open#{uri}", f"/open/{uri}"):
+                self.assertIn("private", self.refused(lambda rest=rest: self.url(f"https://a.example{rest}"), "alice"))
+        for url in ("https://a.example/open?f=https://b.example/home/x", "https://review.example/home/items",
+                    "https://a.example/profile:/x", "https://a.example/file/home"):
+            self.assertEqual(self.url(url), url)
+
+    def test_a_root_is_matched_on_path_boundaries_and_never_in_the_authority(self):
+        markers = private_markers(["/app"])
+        for url in ("https://app.example/", "https://app/", "https://app:8443/items", "https://a.example/app.html",
+                    "https://a.example/app-old/x", "https://a.example/apps"):
+            self.assertEqual(live_url(url, port=PORT, markers=markers), url)
+        for url in ("https://a.example/app", "https://a.example/app/x", "https://a.example/?f=%2Fapp%2Fx",
+                    "https://a.example/x?f=/app&y=1", "https://app/app/x"):
+            self.refused(lambda url=url: live_url(url, port=PORT, markers=markers))
+        for path in ("dist/app.html", "dist/app-1/x", "app/x"):
+            self.assertEqual(artifact_path(path, markers=markers), path)
+        self.refused(lambda: artifact_path("dist/app/x", markers=markers))
+        for text in ("<a href='dist/app.html'>", "/apple", "x/app_old"):
+            check_payload(text.encode(), DOWNLOAD, "", markers=markers)
+            check_payload(text.encode("utf-16"), DOWNLOAD, "", markers=markers)
+        for text in ("/app/x", "cwd=/app\nnext", "cwd=/app", "in /app.", "/a\npp\nnext"):
+            self.refused(lambda text=text: check_payload(text.encode(), DOWNLOAD, "", markers=markers))
+            self.refused(lambda text=text: check_payload(text.encode("utf-16"), DOWNLOAD, "", markers=markers))
+        self.refused(lambda: check_payload(b"/x/plugin-data/fact\nonio-2", DOWNLOAD, "", markers=markers))
+        self.refused(lambda: check_payload(b"\x7fELF\xff\0/app\0GLIBC", DOWNLOAD, "", markers=markers))
+
     def test_loopback_needs_its_exact_spelling_and_the_assigned_port(self):
         for host in ("localhost", "127.0.0.1", "[::1]"):
             for scheme in ("http", "https"):
@@ -164,6 +202,15 @@ class TestMaterialRules(_Case):
                      "a\nb", "a\u202eb", "a\ud800", "x" * (VALUE_MAX_CHARS + 1), None, 3, "~/x", "C:/x", "holdout/a.md",
                      "ho\u3000ldout", ".hermes/x", "srv/x/srv/private host/repo/a"):
             self.refused(lambda path=path: artifact_path(path, markers=MARKERS))
+
+    def test_an_accepted_path_fits_the_stored_artifact(self):
+        for path in ("x" * PATH_MAX_CHARS, "a/ b /c"):
+            self.assertEqual(artifact_path(path, markers=MARKERS), path)
+            Artifact(path, TEXT, 1, "0" * 64, 1, 1)
+        for path in ("x" * (PATH_MAX_CHARS + 1), " a.md", "a.md "):
+            self.refused(lambda path=path: artifact_path(path, markers=MARKERS))
+            with self.assertRaises(ValueError):
+                Artifact(path, TEXT, 1, "0" * 64, 1, 1)
 
     def test_the_file_name_alone_decides_the_display(self):
         for display, names in ((TEXT, ("a.txt", "a.md", "a.markdown", "a.json", "a.diff", "a.PATCH")),
@@ -204,6 +251,12 @@ class TestMaterialRules(_Case):
                                ("a.png", PNG + text.encode())):
                 self.refused(lambda name=name, data=data: self.check(name, data), text)
         self.refused(lambda: self.check("a.html", "see hold\u200bout/case-1".encode()))
+
+    def test_words_on_two_lines_are_not_joined_into_a_private_name(self):
+        for text in TWO_LINES:
+            for name in ("a.html", "a.svg"):
+                self.check(name, f"<p>{text}</p>".encode())
+                self.check(name, f"<p>{text}</p>".encode("utf-16"))
 
 
 class _Files(_Case):
@@ -383,6 +436,20 @@ class TestServed(_Files):
         self.assertEqual((served.data, served.redacted, served.truncated), (None, True, False))
         plain = self.serve("a.diff", b"--- a\n+++ b\n")
         self.assertEqual((plain.text, plain.redacted, plain.truncated), ("--- a\n+++ b\n", False, False))
+
+    def test_words_on_two_lines_are_served_verbatim(self):
+        for text in TWO_LINES:
+            for rel in ("a.md", "a.diff"):
+                served = self.serve(rel, text.encode())
+                self.assertEqual((served.text, served.redacted), (text, False))
+            self.assertEqual(serve_diagnostic(text, roots=[ROOT]), (text, False, False))
+        self.assertEqual(serve_diagnostic("a\nsee holdout/case-1\nb", roots=[]).text, "a\n[redacted]\nb")
+
+    def test_a_file_uri_line_is_withheld(self):
+        text = "Error\n    at file:///home/alice/.nvm/x.js:3\n-file://localhost/opt/x\nsee https://b.example/home/x"
+        kept = "Error\n[redacted]\n[redacted]\nsee https://b.example/home/x"
+        self.assertEqual(serve_diagnostic(text, roots=[]), (kept, True, False))
+        self.assertEqual(self.serve("a.md", text.encode()).text, kept)
 
     def test_an_escaped_marker_withholds_the_whole_text(self):
         served = self.serve("a.json", ('{\n"p": "' + ROOT.replace("/", "\\/") + '"\n}').encode())

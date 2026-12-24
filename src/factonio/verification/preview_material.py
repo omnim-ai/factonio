@@ -21,7 +21,8 @@ RESULT_MAX_BYTES = 16 * 1024
 TEXT_MAX_BYTES = 256 * 1024
 FILE_MAX_BYTES = 8 * 1024 * 1024
 DIAGNOSTIC_MAX_BYTES = 4 * 1024
-VALUE_MAX_CHARS = 2048  # a hint, URL or artifact path longer than this is refused whole
+VALUE_MAX_CHARS = 2048  # a hint or URL longer than this is refused whole
+PATH_MAX_CHARS = 1024  # an artifact path; `preview.Artifact` stores no longer one and none with edge spaces
 
 RESULT_FIELDS: Mapping[str, str] = {"live": "url", "artifact": "artifact"}  # recipe kind -> the manifest's only key
 TEXT, IMAGE, DOWNLOAD = "text", "image", "download"
@@ -51,7 +52,8 @@ _AUTHORITY_RE = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::([1-9][0-9]{
 _HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _NUMERIC_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*")  # a browser reads a host ending in one as an IPv4 address
 _UNSAFE_CHAR_RE = re.compile("[\x00-\x1f\x7f-\x9f\ufffd]")  # controls, or what an undecodable escape becomes
-_DROP_CONTROLS = dict.fromkeys((*range(0x20), *range(0x7F, 0xA0)))
+# As `fold_text` treats them: deleted, but the words around a tab or line break stay apart.
+_DROP_CONTROLS = {**dict.fromkeys((*range(0x20), *range(0x7F, 0xA0))), **dict.fromkeys(map(ord, "\t\n\r"), " ")}
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 _PLUGIN_MARKERS = ("plugin-data/factonio", "/.hermes/")
 
@@ -88,8 +90,11 @@ def private_markers(roots: Iterable[str]) -> tuple[str, ...]:
 
 
 def _names_marker(text: str, markers: Sequence[str]) -> bool:
+    """Whether ``text`` names a marker, also one split by line breaks or controls (a NUL ends it, as in a binary's
+    string table). A host root counts only as a whole path or the start of one: ``/app/x``, not ``/app.html``."""
     folded = _fold(text)
-    return any(m in folded for m in markers)
+    return any(re.search(r"[\x01-\x1f\x7f-\x9f]*".join(map(re.escape, m))
+                         + ("" if m in _PLUGIN_MARKERS else r"(?![.-]?\w)"), folded) for m in markers)
 
 
 def private_text(text: str, markers: Sequence[str]) -> bool:
@@ -98,12 +103,13 @@ def private_text(text: str, markers: Sequence[str]) -> bool:
 
 
 def private_payload(data: bytes, markers: Sequence[str]) -> bool:
-    """`private_text` for a whole file. Controls are dropped, so UTF-16 text is read too; compressed or encoded
-    content is not: this finds known markers, it is not general secret detection. A file that is not UTF-8 skips the
-    Unicode folding, which would take seconds on a large image."""
-    text = data.decode("utf-8", "replace").translate(_DROP_CONTROLS)
+    """`private_text` for a whole file. Text is also read without its NULs, so UTF-16 is covered; compressed or
+    encoded content is not: this finds known markers, it is not general secret detection. A file that is not UTF-8
+    skips the Unicode folding, which would take seconds on a large image."""
+    raw = data.decode("utf-8", "replace")
+    text = raw.translate(_DROP_CONTROLS)
     hidden = HOLDOUT_RE.search(text) is not None if "\ufffd" in text else contains_holdout_reference(text)
-    return hidden or _names_marker(text, markers)
+    return hidden or any(_names_marker(t, markers) for t in {raw, raw.replace("\0", "")})
 
 
 # --- routing hint --------------------------------------------------------------------------------
@@ -163,11 +169,13 @@ def _public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 def _public_host(host: str) -> bool:
     """Whether ``host`` (lowercase) is a valid host name or address that does not spell loopback."""
     labels = host.split(".")
-    if host.startswith("[") or _NUMERIC_LABEL_RE.fullmatch(labels[-1]):
-        try:
-            return _public_ip(ipaddress.ip_address(host.strip("[]")))
-        except ValueError:
-            return False
+    try:
+        if host.startswith("["):  # brackets hold an IPv6 literal only
+            return _public_ip(ipaddress.IPv6Address(host[1:-1]))
+        if _NUMERIC_LABEL_RE.fullmatch(labels[-1]):
+            return _public_ip(ipaddress.IPv4Address(host))
+    except ValueError:
+        return False
     return len(host) <= 253 and all(_HOST_LABEL_RE.fullmatch(label) for label in labels) \
         and labels[-1] != "localhost" and host != "localhost.localdomain"
 
@@ -202,7 +210,9 @@ def live_url(value: str, *, port: int, markers: Sequence[str]) -> str:
     if any(_UNSAFE_CHAR_RE.search(t) for t in target):
         raise MaterialRefused(BAD_URL)
     # A URL path always starts like a host path, so only an embedded one (`?file=/home/...`) counts beside the markers.
-    if private_text(value, markers) or any(private_text(t, markers) or is_host_path_value(f"-{t}") for t in target):
+    # The host roots are matched against the target alone: `https://app/` does not name the root `/app`.
+    if private_text(value, _PLUGIN_MARKERS) \
+            or any(private_text(t, markers) or is_host_path_value(f"-{t}") for t in target):
         raise MaterialRefused(PRIVATE)
     return value
 
@@ -211,10 +221,11 @@ def live_url(value: str, *, port: int, markers: Sequence[str]) -> str:
 
 
 def artifact_path(value: Any, *, markers: Sequence[str]) -> str:
-    """``value`` when it is a relative ``/``-separated path without empty, ``.`` or ``..`` components, backslashes or
-    unprintable characters that names nothing private."""
-    if not isinstance(value, str) or not is_utf8_text(value) or len(value) > VALUE_MAX_CHARS \
-            or not value.isprintable() or "\\" in value or {"", ".", ".."} & set(value.split("/")):
+    """``value`` when it is a relative ``/``-separated path without empty, ``.`` or ``..`` components, backslashes,
+    unprintable characters or edge spaces that names nothing private."""
+    if not isinstance(value, str) or not is_utf8_text(value) or len(value) > PATH_MAX_CHARS \
+            or not value.isprintable() or value != value.strip() or "\\" in value \
+            or {"", ".", ".."} & set(value.split("/")):
         raise MaterialRefused(BAD_PATH)
     if private_text(value, markers) or is_host_path_value(value):
         raise MaterialRefused(PRIVATE)

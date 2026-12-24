@@ -744,14 +744,19 @@ HOST_PATH_RE = re.compile(
 # Narrower than `HOST_PATH_RE` for free-text evidence: ``...`` ellipses, ``a..b`` ranges and ``GET /cards`` survive.
 _HOST_PATH_START_RE = re.compile(r"(?:/|~/|~\\|[A-Za-z]:[\\/])")
 _HOST_PATH_MARKER_RE = re.compile(r"\.hermes|hermes_home|hermes-home|plugin-data", re.IGNORECASE)
+# The path of a URI without an authority (``sqlite:///home/...``) counts; ``https://b.example/home/x`` does not.
 _HOST_PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s\"'=(\[:,`])(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
+    r"(?:^|[\s\"'=(\[:,`]|:/{2,})(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
 )
+# A ``file:`` URI that names something, with or without a host; the bare scheme in prose does not count.
+_FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:[\\/]+[\w.~%$@+\[-]", re.IGNORECASE)
 
 
-# `_HOST_PATH_START_RE` (anchored), `_HOST_PATH_MARKER_RE` (case-insensitive) or `_HOST_PATH_TOKEN_RE`, in one scan.
+# `_HOST_PATH_START_RE` (anchored), `_HOST_PATH_MARKER_RE` and `_FILE_URI_RE` (case-insensitive) or
+# `_HOST_PATH_TOKEN_RE`, in one scan.
 _HOST_PATH_ANY_RE = re.compile(
-    rf"\A(?:{_HOST_PATH_START_RE.pattern})|(?i:{_HOST_PATH_MARKER_RE.pattern})|(?:{_HOST_PATH_TOKEN_RE.pattern})"
+    rf"\A(?:{_HOST_PATH_START_RE.pattern})|(?i:{_HOST_PATH_MARKER_RE.pattern}|{_FILE_URI_RE.pattern})"
+    rf"|(?:{_HOST_PATH_TOKEN_RE.pattern})"
 )
 
 
