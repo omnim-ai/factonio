@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
-from ..foundation.git_cli import dirty_status_entries, run_git
+from ..foundation.git_cli import dirty_status_entries, parse_worktrees_z, run_git
 from ..foundation.validators import validate_branch_field, validate_git_ref_name
 from ..foundation.vocabulary import contains_holdout_reference
 from . import publish_rules as core
@@ -156,14 +156,12 @@ def _holds_in_progress(worktree: Path, ref: str) -> bool:
 
 def _occupant(cwd: Path, ref: str) -> Optional[Path]:
     """The worktree that has ``ref`` checked out; ``OSError`` while one holds it in an unfinished rebase or bisect."""
-    worktree, occupant = cwd, None
-    for line in _git_output(cwd, "worktree", "list", "--porcelain", "-z").split("\0"):
-        key, _, value = line.partition(" ")
-        if key == "worktree":
-            worktree = Path(value)
-            if worktree.is_dir() and _holds_in_progress(worktree, ref):
-                raise OSError("a worktree has an unfinished rebase or bisect of the branch")
-        elif key == "branch" and value == ref:
+    occupant = None
+    for path, checked_out in parse_worktrees_z(_git_output(cwd, "worktree", "list", "--porcelain", "-z")):
+        worktree = Path(path)
+        if worktree.is_dir() and _holds_in_progress(worktree, ref):
+            raise OSError("a worktree has an unfinished rebase or bisect of the branch")
+        if checked_out == ref:
             occupant = worktree
     return occupant
 

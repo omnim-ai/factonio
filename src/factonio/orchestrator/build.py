@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import shlex
-import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -60,7 +59,7 @@ from ..verification.review_correction import (
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .finding_retry import NO_ROUTE, OMITTED, SelectedRetry, replay_selection, resolve_selection
 from .integration import (
-    BuildBase, bound_build_base, require_replay_target, require_same_target, seed_bound_branch,
+    BuildBase, bound_build_base, require_replay_target, require_same_target, seed_bound_branch, seed_card_branch,
 )
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
 from .plan_checkpoint import (
@@ -160,13 +159,9 @@ def seed_worktree_branch(
     A requested ``seed_branch`` that does not seed a new branch raises ``ValueError`` (no card is created); a
     plain stacked spawn soft-fails to an unpinned branch.
     """
-    from ..repos import seed_stacked_branch
-
-    kind = "retry" if seed_branch is not None else "stack"
-    candidate = f"{project_slug}/{kind}-{uuid.uuid4().hex[:8]}"
-    seed = seed_stacked_branch(repo_path, seed_source, candidate)
-    if seed_branch is not None and not seed.get("seeded"):
-        raise ValueError(f"seed_branch {seed_branch!r} could not seed a Retry branch: {seed.get('reason')}")
+    refusal = None if seed_branch is None else f"seed_branch {seed_branch!r} could not seed a Retry branch"
+    candidate, seed = seed_card_branch(repo_path, project_slug, "stack" if seed_branch is None else "retry", seed_source,
+                                       refusal=refusal)
     return seed, ({"branch_name": candidate} if seed.get("ok") else {})
 
 

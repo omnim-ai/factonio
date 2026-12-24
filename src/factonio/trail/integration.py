@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 from typing import Any
 
 from ..foundation.vocabulary import BINDING_DECISIONS, BINDING_KEY
@@ -43,3 +44,12 @@ def recorded_before(earlier: str, later: str) -> bool:
     with closing(query_trail_ro(resolve_db_path(None))) as conn:
         return conn.execute("SELECT 1 FROM decisions a JOIN decisions b ON a.rowid < b.rowid WHERE a.id = ? AND b.id = ?",
                             (earlier, later)).fetchone() is not None
+
+
+def recorded_at(decision: str) -> float:
+    """The Unix time decision ``decision`` was recorded; ``ValueError`` when its row or ``ts`` is unusable."""
+    with closing(query_trail_ro(resolve_db_path(None))) as conn:
+        row = conn.execute("SELECT ts FROM decisions WHERE id = ?", (decision,)).fetchone()
+    if row is None:
+        raise ValueError("an integration branch decision is missing")
+    return datetime.fromisoformat(str(row["ts"])).timestamp()

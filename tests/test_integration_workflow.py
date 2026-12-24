@@ -20,7 +20,7 @@ from unittest import mock
 from tests import test_cli_and_tools as cli_tests
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._env import WORKER_ORIGINS, isolated_hermes_home, worker_origin
-from tests._repo_fixtures import _commit, _git, _git_env, _trail_rows
+from tests._repo_fixtures import _commit, _complete, _git, _git_env, _trail_rows, seed_local_verification
 from tests.test_fork_registration import _client
 from tests.test_target_consent import GITLAB
 
@@ -157,6 +157,27 @@ def _bind_raw(fx: _Flow, ws: str, stored: str) -> None:
         row.update(id=f"d_{uuid.uuid4().hex[:12]}", evidence_json=stored)
         assert ws in row.values(), row
         conn.execute(f"INSERT INTO decisions ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+
+
+def _attach(fx: _Flow, ws: str, surface: str) -> None:
+    """The owner attaches ``integ`` through the CLI or the Dashboard."""
+    if surface == "cli":
+        assert _run("integration-branch", ws, "--set", "integ")[0] == 0
+        return
+    client, auth = _client()
+    body = {"confirmed": True, "integration_branch": "integ", "binding_revision": fx.status(ws)["binding_revision"]}
+    res = client.patch(API.format(ws), headers=auth, json=body)
+    assert res.status_code == 200, res.text
+
+
+def _worker_calls(card: str, ws: str, *commands: str) -> list[Optional[str]]:
+    """What the worker's `pre_tool_call` hook answers to each shell command: its block message, or ``None``."""
+    from factonio.entrypoints.agent_tools import make_pre_tool_call_hook
+
+    hook = make_pre_tool_call_hook(None)
+    with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card, "HERMES_TENANT": ws}):
+        found = [hook(tool_name="terminal", args={"command": command}) for command in commands]
+    return [None if out is None else out["message"] for out in found]
 
 
 def _run(*argv: str) -> tuple[int, Any]:
@@ -612,6 +633,75 @@ class TestIntegrationWorkflowGuard(unittest.TestCase):
             self.assertIsNone(forge_pause_refusal(ws, "acme/app", "feat/new", "publishing"))
             _verified(fx, ws, branch="feat/a")
             self.assertIsNone(forge_pause_refusal(ws, "acme/app", "feat/a", "publishing"))
+
+    def test_a_build_queued_before_the_attach_can_no_longer_push(self) -> None:
+        from factonio.config.config import list_repos, write_repos_store
+
+        writes = ("git push -u origin HEAD", "gh pr create --base main --fill", "glab mr create --fill")
+        for surface, policy in (("cli", "auto"), ("dashboard", "auto"), ("cli", "ask"), ("dashboard", "ask")):
+            with self.subTest(surface=surface, policy=policy), _flow(policy=policy) as fx:
+                store = list_repos()
+                store[fx.slug]["has_required_checks"] = True
+                write_repos_store(store)
+                ws, other = (fx.start(title, integration_branch=None)["workstream"] for title in ("Mine", "Other"))
+                old, free = fx.build(ws)["task_id"], fx.build(other)["task_id"]
+                self.assertEqual("gh pr create" in fx.card(old).body, policy == "auto")
+                self.assertEqual(_worker_calls(old, ws, *writes), [None] * 3)
+                _attach(fx, ws, surface)
+                for message in _worker_calls(old, ws, *writes):
+                    self.assertIn("bound to integration branch 'integ'", message or "")
+                    self.assertIn("stay local-only", message or "")
+                    self.assertIn('reason "integration_branch: <branch>@<sha>"', message or "")
+                self.assertEqual(_worker_calls(old, ws, "git commit -qm x && git log -1", "gh pr view 7"), [None, None])
+                self.assertEqual(_worker_calls(free, other, *writes), [None] * 3, "a never-bound Workstream delivers directly")
+                new = fx.card(fx.build(ws, "two")["task_id"])
+                self.assertEqual((new.completion_contract, "gh pr create" in new.body), ("local-only", False))
+                _bind_raw(fx, ws, '{"integration_branch": 7}')
+                for message in _worker_calls(old, ws, *writes):
+                    self.assertIn("state_unknown", message or "")
+                _bind_raw(fx, ws, '{"integration_branch": null}')
+                self.assertEqual(_worker_calls(old, ws, *writes), [None] * 3, "a cleared Workstream delivers directly again")
+
+    def test_verification_cards_without_a_recorded_round_do_not_outlive_a_change(self) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.repos import publish_pr
+        from factonio.repos.pause_gate import forge_pause_refusal
+        from factonio.repos.publish_verify import local_verification_refusal, verify_state_outcome
+
+        def blocked(named: Optional[str], change: Any) -> Any:
+            action = "publishing" if isinstance(change, str) else "landing"
+            return (forge_pause_refusal(named, "acme/app", change, action) or {}).get("blocked_by")
+
+        with _flow() as fx:
+            other, ws = (fx.start(title, integration_branch=None)["workstream"] for title in ("Other", "Mine"))
+            fx.finish(fx.build(ws)["task_id"], repo="acme/app", branch="feat/a", pr_number=9, head_sha=fx.main)
+            for branch in ("feat/a", "feat/new"):
+                _git(fx.checkout, "branch", branch)
+            seed_local_verification("acme/app", "feat/a", fx.main, workstream=ws)
+            with connect_closing() as conn:
+                numbered = [kb.create_task(conn, title=f"[verify:{kind}] acme/app#9", body="- Pull Request: `acme/app#9`\n",
+                                           assignee="factonio", tenant=ws, skills=[f"factonio:verify-{kind}"])
+                            for kind in ("code", "behavior")]
+            for card in numbered:
+                _complete(card, "pass")
+            for named in (ws, None):
+                self.assertEqual((blocked(named, "feat/a"), blocked(named, 9)), (None, None))
+            for flag in (("--set", "integ"), ("--clear",)):
+                self.assertEqual(_run("integration-branch", ws, *flag)[0], 0)
+            self.assertIsNone(local_verification_refusal("acme/app", "feat/a", fx.main, "main", ws)[0], "the gate still accepts them")
+            outcome = verify_state_outcome("acme/app", 9, head_sha=fx.main)
+            self.assertEqual((outcome.refusal, outcome.untracked), (None, False))
+            _verified(fx, other, branch="feat/a", head_sha=fx.main)  # another Workstream's round names none of these Cards
+            for named in (ws, None):
+                self.assertEqual((blocked(named, "feat/a"), blocked(named, 9)), ("verification_outdated",) * 2)
+                res = publish_pr("acme/app", "feat/a", expected_head_sha=fx.main, title="t", workstream=named)
+                self.assertEqual((res["blocked_by"], res["pushed"]), ("verification_outdated", False), res)
+            self.assertIsNone(blocked(ws, "feat/new"), "never verified: the delivery gate itself decides")
+            code, behavior = seed_local_verification("acme/app", "feat/a", fx.main, workstream=ws)
+            _verified(fx, ws, branch="feat/a", head_sha=fx.main, verify_code_task_id=code, verify_behavior_task_id=behavior)
+            self.assertIsNone(blocked(ws, "feat/a"), "a fresh round counts")
 
     def test_the_dashboard_route_fails_closed_with_safe_details(self) -> None:
         with _flow() as fx:

@@ -461,6 +461,13 @@ def parse_status_z(text: str) -> list[tuple[str, str]]:
     return out
 
 
+def parse_worktrees_z(listing: str) -> list[tuple[str, Optional[str]]]:
+    """``(path, checked-out ref or None)`` of each record of ``git worktree list --porcelain -z`` output. A path may
+    hold newlines."""
+    records = [dict(field.partition(" ")[::2] for field in record.split("\0")) for record in listing.split("\0\0")]
+    return [(r["worktree"], r.get("branch")) for r in records if "worktree" in r]
+
+
 MANAGED_WORKTREES_DIR = ".worktrees"
 
 
