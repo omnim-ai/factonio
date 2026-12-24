@@ -9,7 +9,7 @@ directory, symlinks, malformed or barrier-tainted JSON, a dead writer PID or a s
 
 Pure core: `normalize_live_snapshot`, `apply_progress_event`, `max_stale_s`, `is_stale_snapshot`, `live_gate_entry`
 and `merge_live_gates`. Shell: `LiveCheckTracker`, `write_live_check_progress`, `clear_live_check_progress` and
-`read_live_check_progress`. Snapshots hold only public hook names, hook kinds, statuses, ISO timestamps, positive
+`read_live_check_progress`. Snapshots hold only public hook labels (``null``: withheld), kinds, statuses, ISO timestamps, positive
 integer timeouts and finite non-negative durations: never commands, paths, output or scenario names.
 
 The trail-side twin of `live_gate_entry` lives here too: `public_gate` summarizes one recorded `mechanical_verify`
@@ -30,12 +30,16 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Iterable, Mapping
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..foundation.hook_accounting import (
+    FORMAL_KIND, HookTally, formal_outcome, hook_kind, hook_label, recorded_formal, tally_hooks,
+)
 from ..foundation.validators import SLUG_RE, is_full_sha
 from ..foundation.vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
+    HOLDOUT_REDACTED,
     HOOK_KINDS,
     MECHANICAL_CHECK_GROUPS,
     MECHANICAL_CHECK_STATES,
@@ -64,6 +68,9 @@ _MAX_SNAPSHOT_BYTES = 1 << 20
 _SNAPSHOT_NAME_RE = re.compile(r"[0-9a-f]{64}\.json")
 _TARGET_MODES = ("pr", "local")
 _TERMINAL_HOOK = ("pass", "fail")
+# Private gate entry key: ``[passed, total]`` required hooks except Formal, for `projections.unit_history` (`GET
+# /cards` drops it).
+REQUIRED_HARNESS_KEY = "_required_harness"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -135,14 +142,15 @@ def _norm_check_group(raw: Any) -> Optional[dict[str, Any]]:
 def _norm_hook(raw: Any) -> Optional[dict[str, Any]]:
     if not isinstance(raw, Mapping) or raw.get("status") not in MECHANICAL_HOOK_STATUSES:
         return None
-    if not (_clean_str(raw.get("name")) and is_public_hook_name(raw["name"])):
+    name = raw.get("name", "")  # ``None``: a withheld path-like name
+    if name is not None and not (_clean_str(name) and is_public_hook_name(name)):
         return None
     kind, optional = raw.get("kind"), raw.get("optional")
     if (kind is not None and kind not in HOOK_KINDS) or not isinstance(optional, bool):
         return None
     if not (_opt_iso(raw.get("started_at")) and _opt_duration(raw.get("duration_s")) and _opt_timeout(raw.get("timeout_s"))):
         return None
-    return {"name": raw["name"], "kind": kind, "optional": optional, "status": raw["status"],
+    return {"name": name, "kind": kind, "optional": optional, "status": raw["status"],
             "started_at": raw.get("started_at"), "duration_s": duration_or_none(raw.get("duration_s")),
             "timeout_s": timeout_or_none(raw.get("timeout_s"))}
 
@@ -181,8 +189,18 @@ def _norm_flags(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         return None
     if not _opt_timeout(raw.get("active_timeout_s")):
         return None
+    in_sync = raw.get("formal_in_sync")
+    if not (in_sync is None or isinstance(in_sync, bool)):
+        return None
     return {"ci_policy": policy, "ci_required": raw["ci_required"], "harness_present": raw["harness_present"],
-            "active_timeout_s": raw.get("active_timeout_s")}
+            "active_timeout_s": raw.get("active_timeout_s"), "formal_in_sync": in_sync}
+
+
+def _norm_unlisted(raw: Any) -> Optional[list[dict[str, Any]]]:
+    """The required hooks beyond `MAX_LIVE_HOOKS`: counted like the listed ones, never named or shown."""
+    hooks = [_norm_hook(h) for h in raw] if isinstance(raw, list) else [None]
+    clean = [h for h in hooks if h is not None and h["name"] is None and not h["optional"]]
+    return clean if len(clean) == len(hooks) else None
 
 
 def _norm_parts(raw: Mapping[str, Any]) -> Optional[tuple[dict[str, Any], list[dict[str, Any]]]]:
@@ -193,7 +211,7 @@ def _norm_parts(raw: Mapping[str, Any]) -> Optional[tuple[dict[str, Any], list[d
     hooks = [_norm_hook(h) for h in hooks_raw]
     if any(v is None for v in check_groups.values()) or any(h is None for h in hooks):
         return None
-    names = [h["name"] for h in hooks if h is not None]
+    names = [h["name"] for h in hooks if h is not None and h["name"] not in (None, HOLDOUT_REDACTED)]
     if len(set(names)) != len(names):
         return None
     return {p: v for p, v in check_groups.items() if v is not None}, [h for h in hooks if h is not None]
@@ -206,10 +224,11 @@ def normalize_live_snapshot(raw: Any) -> Optional[dict[str, Any]]:
     if raw["schema_version"] != LIVE_SNAPSHOT_SCHEMA_VERSION:
         return None
     identity, target, flags, parts = _norm_identity(raw), _norm_target(raw), _norm_flags(raw), _norm_parts(raw)
-    if identity is None or target is None or flags is None or parts is None:
+    unlisted = _norm_unlisted(raw.get("unlisted_required", []))
+    if identity is None or target is None or flags is None or parts is None or unlisted is None:
         return None
     return {"schema_version": LIVE_SNAPSHOT_SCHEMA_VERSION, **identity, **target, **flags,
-            "check_groups": parts[0], "hooks": parts[1]}
+            "check_groups": parts[0], "hooks": parts[1], "unlisted_required": unlisted}
 
 
 def snapshot_target(snapshot: Mapping[str, Any]) -> Any:
@@ -224,7 +243,8 @@ def snapshot_key(snapshot: Mapping[str, Any]) -> str:
 def max_stale_s(snapshot: Mapping[str, Any]) -> int:
     """``min(1800, max(180, active_timeout_s + 60))``: the longest silence a live writer can legitimately have."""
     timeouts = [timeout_or_none(snapshot.get("active_timeout_s")) or 0]
-    timeouts += [timeout_or_none(h.get("timeout_s")) or 0 for h in snapshot.get("hooks") or [] if h.get("status") == "running"]
+    hooks = [*(snapshot.get("hooks") or []), *(snapshot.get("unlisted_required") or [])]
+    timeouts += [timeout_or_none(h.get("timeout_s")) or 0 for h in hooks if h.get("status") == "running"]
     return min(MAX_STALE_S, max(MIN_STALE_S, max(timeouts) + STALE_GRACE_S))
 
 
@@ -236,38 +256,59 @@ def is_stale_snapshot(snapshot: Mapping[str, Any], now: datetime, *, writer_aliv
     return (now - updated).total_seconds() > max_stale_s(snapshot)
 
 
-def _hook_index(hooks: list[dict[str, Any]], name: Any) -> Optional[int]:
-    return next((i for i, h in enumerate(hooks) if h["name"] == name), None)
+def _hook_index(hooks: list[dict[str, Any]], name: Any, planned: Sequence[str]) -> Optional[int]:
+    """The one hook an event names: by its raw ``planned`` name, else (none given) by an unshared public one."""
+    names = list(planned) or [h["name"] for h in hooks]
+    return names.index(name) if isinstance(name, str) and names.count(name) == 1 else None
 
 
-def _planned_hooks(event: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _planned_hooks(event: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The listed planned hooks, each shown under its `hook_label`, and the unlisted required ones, nameless, both by
+    raw name (unique in a manifest): at most `MAX_LIVE_HOOKS` are listed, in plan order, optional ones giving way
+    first."""
     raw = event.get("hooks")
-    planned = [_norm_hook({**h, "status": "pending", "started_at": None, "duration_s": None})
-               for h in (raw if isinstance(raw, list) else [])[:MAX_LIVE_HOOKS] if isinstance(h, Mapping)]
-    out: list[dict[str, Any]] = []
-    for hook in planned:
-        if hook is not None and _hook_index(out, hook["name"]) is None:
-            out.append(hook)
-    return out
+    out: dict[str, dict[str, Any]] = {}
+    for h in raw if isinstance(raw, list) else []:
+        name = h.get("name") if isinstance(h, Mapping) else None
+        if not isinstance(name, str):
+            continue
+        hook = _norm_hook({**h, "name": hook_label(name), "status": "pending", "started_at": None, "duration_s": None})
+        if hook is not None:
+            out.setdefault(name, hook)
+    listed = set(sorted(out, key=lambda name: out[name]["optional"])[:MAX_LIVE_HOOKS])  # stable: plan order
+    return ({name: hook for name, hook in out.items() if name in listed},
+            {name: {**hook, "name": None} for name, hook in out.items() if name not in listed and not hook["optional"]})
+
+
+def planned_names(event: Any) -> Optional[list[str]]:
+    """The raw hook names of a ``hooks_planned`` event, aligned with the ``hooks`` then the ``unlisted_required``
+    `apply_progress_event` makes of it (``None`` for any other event). Private: they stay with the writer, never in a
+    snapshot."""
+    is_plan = isinstance(event, Mapping) and event.get("event") == "hooks_planned"
+    return [name for hooks in _planned_hooks(event) for name in hooks] if is_plan else None
 
 
 def _formal_rollup(snap: dict[str, Any], now_iso: str) -> None:
-    """The ``formal`` check_group follows the `formal_spec` hooks: running from the first start, final once all ended."""
-    formal = [h for h in snap["hooks"] if h["kind"] == "formal_spec"]
+    """The ``formal`` check_group follows the `formal_spec` hooks: running from the first start, failed as soon as the
+    specs are known out of sync or a required one failed, else final (`formal_outcome`) once every required one ended
+    (every one, when none is required)."""
+    formal = [h for h in (*snap["hooks"], *snap["unlisted_required"]) if h["kind"] == FORMAL_KIND]
+    states = [(h["optional"], h["status"]) for h in formal]
+    deciding = [status for optional, status in states if not optional] or [status for _, status in states]
+    outcome = "fail" if snap["formal_in_sync"] is False else formal_outcome(states)
     check_group = dict(snap["check_groups"]["formal"])
-    if not formal:
-        check_group.update(state="skipped")
-    elif all(h["status"] in _TERMINAL_HOOK for h in formal):
-        check_group.update(state="pass" if all(h["status"] == "pass" for h in formal) else "fail",
-                      duration_s=round(sum(h["duration_s"] or 0.0 for h in formal), 3))
+    if outcome == "fail" or all(status in _TERMINAL_HOOK for status in deciding):
+        times = [h["duration_s"] for h in formal if h["duration_s"] is not None]
+        check_group.update(state=outcome, duration_s=round(sum(times), 3) if times else None)
     elif any(h["status"] != "pending" for h in formal):
         check_group.update(state="running", started_at=check_group["started_at"] or now_iso)
     snap["check_groups"] = {**snap["check_groups"], "formal": check_group}
 
 
-def _on_hook_event(snap: dict[str, Any], event: Mapping[str, Any], now_iso: str) -> None:
-    hooks = [dict(h) for h in snap["hooks"]]
-    idx = _hook_index(hooks, event.get("name"))
+def _on_hook_event(snap: dict[str, Any], event: Mapping[str, Any], now_iso: str, planned: Sequence[str]) -> None:
+    listed = len(snap["hooks"])
+    hooks = [dict(h) for h in (*snap["hooks"], *snap["unlisted_required"])]
+    idx = _hook_index(hooks, event.get("name"), planned)
     if idx is None:
         return
     if event.get("event") == "hook_started":
@@ -277,19 +318,24 @@ def _on_hook_event(snap: dict[str, Any], event: Mapping[str, Any], now_iso: str)
         hooks[idx].update(status="pass" if event.get("ok") is True else "fail",
                           duration_s=duration_or_none(event.get("duration_s")))
         snap["active_timeout_s"] = None
-    snap["hooks"] = hooks
+    snap.update(hooks=hooks[:listed], unlisted_required=hooks[listed:])
     _formal_rollup(snap, now_iso)
 
 
-def apply_progress_event(snapshot: Mapping[str, Any], event: Any, now_iso: str) -> dict[str, Any]:
-    """The snapshot after one harness progress event (unknown or malformed events change only ``updated_at``)."""
+def apply_progress_event(snapshot: Mapping[str, Any], event: Any, now_iso: str,
+                         planned: Sequence[str] = ()) -> dict[str, Any]:
+    """The snapshot after one harness progress event (unknown or malformed events change only ``updated_at``).
+    ``planned``: this run's `planned_names`, which tell hooks sharing a public label apart."""
     snap = {**snapshot, "updated_at": now_iso}
     kind = event.get("event") if isinstance(event, Mapping) else None
     if kind == "hooks_planned":
-        snap.update(hooks=_planned_hooks(event), harness_present=True)
+        hooks, unlisted = _planned_hooks(event)
+        in_sync = event.get("formal_in_sync")
+        snap.update(hooks=list(hooks.values()), unlisted_required=list(unlisted.values()), harness_present=True,
+                    formal_in_sync=in_sync if isinstance(in_sync, bool) else None)
         _formal_rollup(snap, now_iso)
     elif kind in ("hook_started", "hook_finished"):
-        _on_hook_event(snap, event, now_iso)
+        _on_hook_event(snap, event, now_iso, planned)
     return snap
 
 
@@ -317,21 +363,25 @@ def new_live_snapshot(*, workstream: str, repo: str, repo_slug: str, target_mode
         "pr_number": pr_number if target_mode == "pr" else None, "branch": branch, "base_branch": base_branch,
         "head_sha": head_sha, "started_at": now_iso, "updated_at": now_iso, "ci_policy": ci_policy,
         "ci_required": ci_required is True, "harness_present": False, "active_timeout_s": None,
+        "formal_in_sync": None,
         "check_groups": {p: {"state": "queued", "started_at": None, "duration_s": None} for p in MECHANICAL_CHECK_GROUPS},
-        "hooks": [],
+        "hooks": [], "unlisted_required": [],
     }
 
 
 def _live_counts(hooks: list[dict[str, Any]]) -> dict[str, int]:
     required = [h for h in hooks if not h["optional"]]
-    return {"harness_passed": sum(1 for h in required if h["status"] == "pass"), "harness_total": len(required),
-            "formal_hooks": sum(1 for h in hooks if h["kind"] == "formal_spec"), "formal_stale": 0,
+    return {"harness_passed": sum(1 for h in required if h["status"] == "pass"),
+            "harness_total": len(required),
+            "formal_hooks": sum(1 for h in hooks if h["kind"] == FORMAL_KIND), "formal_stale": 0,
             "ci_passed": 0, "ci_failed": 0, "ci_pending": 0, "gate_loosening_findings": 0}
 
 
 def live_gate_entry(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """The `GET /cards` ``mechanical_verifications`` entry of a normalized live snapshot (``live: true``)."""
     check_groups = {p: dict(snapshot["check_groups"][p]) for p in MECHANICAL_CHECK_GROUPS}
+    hooks = [*snapshot["hooks"], *snapshot["unlisted_required"]]
+    harness = _live_counts([h for h in hooks if h["kind"] != FORMAL_KIND])
     return {
         "decision_id": None, "live": True, "ts": snapshot["started_at"], "started_at": snapshot["started_at"],
         "updated_at": snapshot["updated_at"], "repo": snapshot["repo"], "repo_slug": snapshot["repo_slug"],
@@ -341,11 +391,13 @@ def live_gate_entry(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "formal_spec": check_groups["formal"]["state"],
         "ci_gate": {"policy": snapshot["ci_policy"], "required": snapshot["ci_required"],
                     "status": check_groups["ci"]["state"]},
-        "gate_loosening": False, "formal_in_sync": check_groups["formal"]["state"] == "pass",
-        "counts": _live_counts(list(snapshot["hooks"])), "blackbox_mode": None, "scenario_count": 0,
-        "public_error_count": 0, "scenario_symptom_error_count": 0, "duration_s": None, "check_groups": check_groups,
+        "gate_loosening": False, "formal_in_sync": snapshot["formal_in_sync"] is True,
+        "counts": _live_counts(hooks),
+        "blackbox_mode": None, "scenario_count": 0, "public_error_count": 0, "scenario_symptom_error_count": 0,
+        "duration_s": None, "check_groups": check_groups,
         "check_group_durations": {p: check_groups[p]["duration_s"] for p in MECHANICAL_CHECK_GROUPS},
-        "hooks": [dict(h) for h in snapshot["hooks"]],
+        "hooks": [dict(h) for h in snapshot["hooks"] if h["name"] is not None],
+        REQUIRED_HARNESS_KEY: [harness["harness_passed"], harness["harness_total"]],
     }
 
 
@@ -526,6 +578,7 @@ class LiveCheckTracker:
         self._clock = clock
         self._marks: dict[str, float] = {}
         self._published: Optional[dict[str, Any]] = None
+        self._planned: list[str] = []
 
     @classmethod
     def start(cls, **target: Any) -> "LiveCheckTracker":
@@ -573,11 +626,13 @@ class LiveCheckTracker:
     def progress(self, event: dict[str, Any]) -> None:
         """`harness` ``progress_cb``: apply one public progress event and publish."""
         try:
-            candidate = apply_progress_event(self.snapshot, event, _now_iso())
+            planned = planned_names(event)
+            candidate = apply_progress_event(self.snapshot, event, _now_iso(), self._planned)
         except (KeyError, TypeError, ValueError) as exc:
             logger.debug("factonio live progress: event ignored: %s", exc)
             return
         if self._accept(candidate):
+            self._planned = self._planned if planned is None else planned
             self.publish()
 
     def clear(self) -> None:
@@ -689,15 +744,13 @@ def _script_counts(ev: Mapping[str, Any]) -> dict[str, int]:
     return {"scripts_passed": min(_int_count(local.get("scripts_passed")), run), "scripts_run": run} if run else {}
 
 
-def _gate_counts(ev: Mapping[str, Any]) -> dict[str, int]:
-    """Bare counts for the Desktop Mechanical Verification view: Harness hooks, Formal Check hooks, GitHub CI checks and,
-    when any ran, verification scripts."""
-    hooks = ev.get("hook_results")
-    entries = hooks if isinstance(hooks, list) else []
+def _gate_counts(ev: Mapping[str, Any], tally: HookTally) -> dict[str, int]:
+    """Bare counts for the Desktop Mechanical Verification view: required hooks, Formal Check hooks, GitHub CI checks
+    and, when any ran, verification scripts."""
     formal, ci, gate = (_as_mapping(ev.get(k)) for k in ("formal_spec", "ci_gate", "gate_loosening"))
     return {
-        "harness_passed": sum(1 for h in entries if isinstance(h, Mapping) and h.get("ok") is True),
-        "harness_total": len(entries),
+        "harness_passed": tally.passed,
+        "harness_total": tally.total,
         "formal_hooks": _int_count(formal.get("hook_count")),
         "formal_stale": _int_count(formal.get("stale_count")),
         "ci_passed": _int_count(ci.get("checks_passed")),
@@ -728,30 +781,33 @@ def repo_key(raw: Any) -> str:
     return canonical_repo_key(raw)
 
 
-def _public_hook(res: Any, required: Mapping[str, Any], *, optional: bool) -> Optional[dict[str, Any]]:
-    if not isinstance(res, Mapping) or not is_public_hook_name(res.get("name")):
+def _public_hook(res: Any, kind: Optional[str], optional: bool, required: bool = False) -> Optional[dict[str, Any]]:
+    """The row of one recorded result, ``None`` when its name has no `hook_label`; a certainly ``required`` hook's own
+    name is then only hidden (`HOLDOUT_REDACTED`)."""
+    name = res.get("name") if isinstance(res, Mapping) else None
+    label = hook_label(name)
+    if label is None and required and isinstance(name, str) and name.strip():
+        label = HOLDOUT_REDACTED
+    if label is None:
         return None
-    req = required.get(res["name"], {})
-    kind = next((k for k in (res.get("kind"), req.get("kind")) if isinstance(k, str) and k in HOOK_KINDS), None)
-    return {"name": res["name"], "kind": kind, "optional": optional or req.get("optional") is True,
-            "status": "pass" if res.get("ok") is True else "fail",
+    return {"name": label, "kind": kind, "optional": optional, "status": "pass" if res.get("ok") is True else "fail",
             "duration_s": duration_or_none(res.get("duration_s")), "timeout_s": timeout_or_none(res.get("timeout_s"))}
 
 
-def _public_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Per-hook ``{name, kind, optional, status, duration_s, timeout_s}`` of a receipt's ``hook_results`` then its
-    executed ``optional_hook_results`` (``optional: true``; a name already listed is not repeated); ``kind`` and
-    ``optional`` fall back to the matching ``required_hooks`` entry. Strictly typed: no commands, output or errors."""
-    required_raw = ev.get("required_hooks")
-    required = {h["name"]: h for h in (required_raw if isinstance(required_raw, list) else [])
-                if isinstance(h, Mapping) and is_public_hook_name(h.get("name"))}
-    out: list[dict[str, Any]] = []
-    for key, optional in (("hook_results", False), ("optional_hook_results", True)):
-        results = ev.get(key)
-        for res in results if isinstance(results, list) else []:
-            hook = _public_hook(res, required, optional=optional)
-            if hook is not None and all(h["name"] != hook["name"] for h in out):
-                out.append(hook)
+def _public_hooks(ev: Mapping[str, Any], tally: HookTally) -> list[dict[str, Any]]:
+    """Per-hook ``{name, kind, optional, status, duration_s, timeout_s}`` of a receipt's ``hook_results`` (typed by
+    `tally_hooks`; a repeat of a public name beyond its declared hooks is dropped) then its executed
+    ``optional_hook_results`` (``optional: true``; a public name already listed is not repeated). Hooks sharing the
+    redacted label stay separate rows, as does a declared required hook whose path-like name is hidden; any other
+    path-like name has none. Strictly typed: no commands, output or errors."""
+    required, extra = ev.get("hook_results"), ev.get("optional_hook_results")
+    rows = [(_public_hook(res, row.kind, row.optional, row.required), row.repeated) for res, row in
+            zip(required if isinstance(required, (list, tuple)) else [], tally.rows, strict=True)]
+    out = [hook for hook, repeated in rows if hook is not None and (hook["name"] == HOLDOUT_REDACTED or not repeated)]
+    for res in extra if isinstance(extra, list) else []:
+        hook = _public_hook(res, hook_kind(res) if isinstance(res, Mapping) else None, True)
+        if hook is not None and (hook["name"] == HOLDOUT_REDACTED or all(h["name"] != hook["name"] for h in out)):
+            out.append(hook)
     return out
 
 
@@ -779,6 +835,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
     ci: Mapping[str, Any] = raw_ci if isinstance(raw_ci, Mapping) else {}
     policy = ci.get("policy")
     gate = ev.get("gate_loosening")
+    tally = tally_hooks(ev.get("required_hooks"), ev.get("hook_results"))
     return {
         "decision_id": str(row["id"]),
         "ts": str(row["ts"]),
@@ -794,7 +851,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "harness_present": ev.get("harness_present") is True,
         "mechanical_checks": mechanical_checks,
         "mechanical_checks_failed": _mechanical_checks_failed(ev),
-        "formal_spec": _status_of(ev.get("formal_spec")),
+        "formal_spec": recorded_formal(_status_of(ev.get("formal_spec")), tally),
         "ci_gate": {
             "policy": policy if isinstance(policy, str) and policy in GATE_VERIFY_ON_CI_POLICIES else None,
             "required": ci.get("required") is True,
@@ -802,7 +859,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         },
         "gate_loosening": not isinstance(gate, Mapping) or gate.get("loosened") is not False,
         "formal_in_sync": _as_mapping(ev.get("formal_spec")).get("in_sync") is True,
-        "counts": _gate_counts(ev),
+        "counts": _gate_counts(ev, tally),
         "blackbox_mode": None,
         "scenario_count": _list_len(ev.get("scenarios")),
         "public_error_count": _list_len(ev.get("public_errors")),
@@ -810,7 +867,8 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "live": False,
         "duration_s": duration_or_none(ev.get("duration_s")),
         "check_group_durations": _check_group_durations(ev),
-        "hooks": _public_hooks(ev),
+        "hooks": _public_hooks(ev, tally),
+        REQUIRED_HARNESS_KEY: [tally.harness_passed, tally.harness_total],
     }
 
 

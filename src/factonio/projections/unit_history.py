@@ -15,6 +15,7 @@ from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
+from ..foundation.hook_accounting import FORMAL_KIND
 from ..foundation.vocabulary import duration_or_none
 from ..metrics.workstream_summary import norm_phase, ts_seconds, verdict_tone
 from ..metrics.workstream_summary.core import Panels
@@ -27,6 +28,7 @@ from ..metrics.workstream_summary.units import (
     verify_panel_hold,
 )
 from ..repos.specialist_gate import SIGNED_ROUNDS, UNSHOWN_HISTORY
+from ..trail.live_progress import REQUIRED_HARNESS_KEY
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.panel import summarize_unit_retries
 from .workstream_units import CHECK_STAGE, QUEUED, WorkstreamFacts, ai_status, card_stage, run_seconds, unit_plan
@@ -106,15 +108,25 @@ def without_answered_block(card: Mapping[str, Any], events: Sequence[tuple[str, 
     return {**card, "block_kind": None} if stale else dict(card)
 
 
+def _required_harness(receipt: Mapping[str, Any]) -> tuple[int, int]:
+    """``(passed, total)`` required hooks except Formal: the receipt's own accounting (`REQUIRED_HARNESS_KEY`, withheld
+    and unstarted hooks included), else its rows."""
+    if REQUIRED_HARNESS_KEY in receipt:
+        passed, total = receipt[REQUIRED_HARNESS_KEY]
+        return passed, total
+    hooks = receipt.get("hooks")
+    rows = [h for h in (hooks if isinstance(hooks, (list, tuple)) else ())
+            if isinstance(h, Mapping) and h.get("optional") is not True and h.get("kind") != FORMAL_KIND]
+    return sum(1 for h in rows if h.get("status") == "pass"), len(rows)
+
+
 def mechanical_run(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """One `MechanicalRunV2`: the receipt's state (`holds.receipt_status`), its required Harness hooks (never Formal
     or CI), its Formal outcome (``None``: not run) and recorded wall time (``None`` while live or unknown)."""
-    hooks = receipt.get("hooks")
-    harness = [h for h in (hooks if isinstance(hooks, (list, tuple)) else ())
-               if isinstance(h, Mapping) and h.get("optional") is not True and h.get("kind") != "formal_spec"]
+    passed, total = _required_harness(receipt)
     formal = receipt.get("formal_spec")
     return {"state": CHECK_STAGE.get(receipt_status(receipt), "pending"),
-            "harness_passed": sum(1 for h in harness if h.get("status") == "pass"), "harness_total": len(harness),
+            "harness_passed": passed, "harness_total": total,
             "formal": formal if formal in _FORMAL else None,
             "duration_seconds": None if receipt.get("live") is True else duration_or_none(receipt.get("duration_s"))}
 

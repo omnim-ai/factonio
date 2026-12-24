@@ -56,6 +56,16 @@ export const harnessRunState = (m: MechanicalRunV2): State => {
   return 'pass'
 }
 const checksOf = (u: UnitDetailV2, group: string) => u.checks.filter(c => c.group === group)
+/** Each check with its React key. Checks can share a name (`[redacted]`), so the key counts repeats of a group and name. */
+export function keyedChecks(checks: readonly CheckV2[]): [string, CheckV2][] {
+  const seen = new Map<string, number>()
+  return checks.map(c => {
+    const id = `${c.group}/${c.name}`
+    const n = (seen.get(id) ?? 0) + 1
+    seen.set(id, n)
+    return [`${n}/${id}`, c]
+  })
+}
 const HARNESS_ORDER: readonly State[] = ['fail', 'running', 'warn', 'pending']
 /** One glyph for the harness commands: fail, else running, else warn, else waiting, else passed. */
 export const harnessState = (checks: readonly CheckV2[]): State => HARNESS_ORDER.find(s => checks.some(c => c.state === s)) ?? 'pass'

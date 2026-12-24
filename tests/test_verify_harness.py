@@ -1947,7 +1947,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 
 SUBMODULES = ("schema", "markdown", "runtime", "detect", "read_only_probes", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
               "audit", "approval", "reports", "work_root", "dep_policy", "dep_snapshot", "storage", "journey_receipt", "journey_acceptance",
-              "stateful_core", "formal_starter", "gaps", "flags", "o11y_starter", "arch_starter", "structure_starter", "journey_eval", "failure_log", "checked_directory", "resource_queue", "resource_policy")
+              "stateful_core", "formal_starter", "gaps", "flags", "o11y_starter", "arch_starter", "structure_starter", "journey_eval", "failure_log", "checked_directory", "resource_queue", "public_evidence", "resource_policy")
 
 
 PUBLIC = (
