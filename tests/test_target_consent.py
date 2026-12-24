@@ -32,6 +32,7 @@ from factonio.verification.delivery_target import (
     DeliveryRegistration,
     DeliveryRequest,
     delivery_route,
+    governing,
     integration_stamp,
     merge_restriction,
     recorded_binding,
@@ -304,6 +305,7 @@ class TestTargetConsentFlow(unittest.TestCase):
                 self.assertIn(("source_repo", named), fx.gate._AUTHORIZED_ESCALATIONS[0][0])
                 res, merges = fx.land(fx.args)
                 self.assertEqual((res["merged"], merges), (True, 1), res)
+                self.assertEqual(res["head_repository"], None if named.startswith("an ") else named)
 
     def test_a_remote_that_only_fetches_elsewhere_is_a_direct_publish(self) -> None:
         upstream = "https://github.com/acme/app.git"
@@ -879,6 +881,19 @@ class TestTargetConsentGuardCore(unittest.TestCase):
         for decision, want in ((None, None), ("d_2", "r_1")):
             bind = DeliveryBinding("unbound", FREE, revision="r_1", decision=decision)
             self.assertEqual(delivery_route(REG, bind, free).binding_revision, want)
+
+    def test_a_change_of_any_workstream_a_change_belongs_to_makes_another_revision(self) -> None:
+        def cleared(name: str, revision: str, decision: Optional[str] = "d_1") -> DeliveryBinding:
+            return DeliveryBinding("unbound", name, revision=revision, decision=decision)
+
+        a, b, plain = cleared("a", "r_1"), cleared("b", "r_2"), cleared("c", "r_3", None)
+        bound, lost = DeliveryBinding("bound", "d", "integ", "d_2", decision="d_2"), DeliveryBinding("unknown", "e")
+        self.assertEqual((governing([]), governing([plain]), governing([plain, b])), (UNBOUND, UNBOUND, b))
+        self.assertEqual((governing([a, bound, b]), governing([a, bound, lost])), (bound, lost))
+        self.assertEqual((plain.consent_revision, b.consent_revision, bound.consent_revision), (None, "r_2", "d_2"))
+        joint = [governing(found).revision for found in ([a, b], [cleared("a", "r_9"), b], [a, cleared("b", "r_9")])]
+        self.assertEqual((len({*joint, "r_1", "r_2"}), {len(str(r)) for r in joint}), (5, {26}))
+        self.assertEqual(governing([b, plain, a]), governing([a, b]))
 
     def test_only_the_card_header_stamps_an_integration_base(self) -> None:
         stamp = integration_stamp("integ", "me/app")

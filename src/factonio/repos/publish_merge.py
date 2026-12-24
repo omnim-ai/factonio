@@ -47,7 +47,7 @@ from .git_ops import (
 )
 from .absorbed_stack import settle_absorbed_children
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
-from .pause_gate import forge_pause_refusal, landing_held, live_head_refusal
+from .pause_gate import delivery_held, forge_pause_refusal, live_head_refusal
 from .pr_gate import (
     enqueue_gate_hold,
     inspect_forge_gate,
@@ -604,11 +604,11 @@ def _run_merge_and_readback(
     verified_head_sha: Optional[str] = None, expected_base_branch: Optional[str] = None,
     refuse_live: Optional[LiveRefusal] = None,
 ) -> dict[str, Any]:
-    """An authorized `gh pr merge` (unless ``refuse_live`` refuses it at the last moment: `landing_held`), its live
+    """An authorized `gh pr merge` (unless ``refuse_live`` refuses it at the last moment: `delivery_held`), its live
     readback and (confirmed, branch-deleting merges only) the landing cleanup."""
     host = repo_host(get_repo(str(gate["repo"])))
     try:
-        with landing_held(refuse_live, gate) as stale:
+        with delivery_held(refuse_live and partial(refuse_live, gate)) as stale:
             if refused := _stale_result(gate, stale):
                 return refused
             proc = _run_gh_merge(gate, pr_number, resolved, delete_branch, host)
@@ -760,12 +760,12 @@ def _land_with_adapter(
     delete_branch: bool, refuse_live: LiveRefusal,
 ) -> bool:
     """Land through the forge adapter into ``res``; ``False`` when ``refuse_live`` refuses at the last moment
-    (`landing_held`) or the adapter raised (``res`` is then a refusal).
+    (`delivery_held`) or the adapter raised (``res`` is then a refusal).
     A local landing commits under the Build card's pr_title and defers branch deletion to `release_local_branch`."""
     local = res["forge"] == "local"
     title = query_local_build_title(resolve_kanban_db_path(), repo=str(entry["repo"]), branch=str(cid)) if local else None
     try:
-        with landing_held(refuse_live, gate) as stale:
+        with delivery_held(partial(refuse_live, gate)) as stale:
             if stale is not None:
                 _refusal(res, "").update(stale)
                 return False
@@ -906,6 +906,7 @@ def land_change(
     expected_source_branch: Optional[str] = None,
     merge_policy: str = "auto",
     approved_head_sha: Optional[str] = None,
+    approved_binding: Optional[str] = None,
 ) -> dict[str, Any]:
     """Land one verified Change at its exact HEAD on the repository's forge and record one ``land_change`` row.
 
@@ -924,19 +925,21 @@ def land_change(
     ``merge_policy`` / ``approved_head_sha``: the consent facts of `merge_pr`, on every forge. While the Workstream
     (``workstream``, else each one that recorded or published the Change: `recording_workstreams`) is paused, or its
     state is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``), and the
-    same check runs again at the live head the merge is pinned to (`live_head_refusal`)."""
+    same check runs again at the live head the merge is pinned to (`live_head_refusal`), with ``approved_binding``, the
+    integration binding revision the human approval names (`consent_refusal`)."""
     entry = get_repo(repo_spec)
     forge = repo_forge_id(entry)
     cid = validate_change_id(change_id, forge=forge)
     # A lost store refuses below as unknown state (`store_loss_refusal`); otherwise the pause is checked first.
     lost_store = any(land_store_health().values())
-    delivered = None if allow_patch_continuity else expected_head_sha  # a proven rebase lands another head than the pin
+    pin = _validate_expected_head_or_refuse(expected_head_sha)  # an invalid one is refused below
+    delivered = pin if isinstance(pin, str) and not allow_patch_continuity else None  # a proven rebase lands another head
     paused = None if lost_store else forge_pause_refusal(
         workstream, (entry or {}).get("repo") or _canonical_repo(repo_spec), cid, "landing", head=delivered)
     if paused is not None:
         return _paused_land(repo_spec, cid, paused, forge=forge, entry=entry, delete_branch=bool(delete_branch),
                             record_trail=record_trail, card_id=card_id, actor=actor)
-    refuse_live = partial(live_head_refusal, workstream, cid, delivered)
+    refuse_live = partial(live_head_refusal, workstream, cid, delivered, approved_binding, verify_state_refusal)
     if forge == "github":
         return {**merge_pr(
             repo_spec, int(cid), expected_head_sha=expected_head_sha, method=method,

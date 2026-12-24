@@ -111,11 +111,10 @@ A Workstream may deliver through an integration branch on the owner's fork. Its 
 `integration_binding` row, and [verification/delivery_target.py](../src/factonio/verification/delivery_target.py) (pure)
 decides what it means. [orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
 changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integration.py) gives a bound Build its local base.
-[`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) is the only mover of the local branch,
-under Git's own locks, and never writes to a remote. [`repos/file_swap.py`](../src/factonio/repos/file_swap.py) lets it take
-back an update of a checked-out worktree. A binding that cannot be established blocks Build and delivery. A landing
-judges it again under the locks a change takes, board then registry, and holds them through its merge call
-([`repos/pause_gate.py`](../src/factonio/repos/pause_gate.py)).
+[`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) only ever creates the local branch, under
+Git's own locks: it never moves an existing one and never writes to a remote. A binding that cannot be established blocks
+Build and delivery. A landing, and a publish through the agent tool, judges the binding again under the locks a change
+takes, board then registry, and holds them through its forge calls ([`repos/pause_gate.py`](../src/factonio/repos/pause_gate.py)).
 
 ### Storage write ownership
 

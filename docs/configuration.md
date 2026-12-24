@@ -154,21 +154,25 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
 - The branch must be a plain Git branch name, different from the default branch of both the upstream and the fork.
 - Nothing is pushed. A missing local branch is created from the fork's tip or, only when the fork is confirmed not to have
   it, from the upstream default. One already at that commit is used as it is.
-- A local branch that is behind and that no worktree has checked out is never moved, because a `git switch` just starting
-  would end on the old files. The request is refused (`409` on the Dashboard). While no other Git command runs in the
-  checkout or its worktrees, fast-forward the branch with the `git fetch` command the refusal names, then try again.
-- Local commits or uncommitted work in the way refuse the change and stay as they are. So does another Git command at work in
-  any worktree, such as a slow checkout (or an `index.lock` it left behind): run the command again once it has finished. So
-  do a worktree added, and fork settings or a default branch changed, meanwhile.
-  A clean worktree on the branch is fast-forwarded with it, or keeps its files if a filter or the disk fails.
+- A local branch that is behind is never moved, checked out or not, because a `git switch` just starting would end on the
+  old files. The request is refused (`409` on the Dashboard) and names the Git command that fast-forwards the branch:
+  `git merge --ff-only` in the worktree that has it checked out, or `git fetch` in the registered checkout. Run it while
+  the checkout and all its worktrees are idle, then try again.
+- Local commits, or uncommitted work or an unfinished operation in a worktree on the branch, refuse the change and stay as
+  they are. So does another Git command at work, such as a slow checkout (or an `index.lock` it left behind): run the
+  command again once it has finished. So do a worktree added, and fork settings or a default branch changed, meanwhile.
 - Every Build of the Workstream starts from that local branch and stays local under either `publish_policy`.
   Another base branch or a stack parent is refused. The worker of a Build created before the branch was attached is
   blocked from pushing or opening a Change too.
 - A repeated start keeps the branch. Every owner change is recorded and gets a new `binding_revision`, also when it returns
   to an earlier branch: earlier approvals and Verification stop counting. A Change then lands only after a newer round
-  passes for exactly its live commit: a rebased one needs its own round, even with `allow_patch_continuity`.
-- A landing and an owner change wait for each other. The branch is read once more right before the merge, so one attached
-  while the landing was being checked stops it.
+  passes for exactly its live commit: a rebased one needs its own round, even with `allow_patch_continuity`, and a
+  countersigned rejection is not a pass.
+- An approval under `ask` names the binding it was given for. After any change it authorizes nothing: approve again.
+- A Change that comes from the integration branch or a Build branch of a bound Workstream, in the fork or the upstream,
+  never lands directly, even when it was opened by hand.
+- A landing and an owner change wait for each other, and so do an agent's publish and an owner change. The branch is read
+  once more right before the merge, so one attached while the landing was being checked stops it.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
   or clears it.
 

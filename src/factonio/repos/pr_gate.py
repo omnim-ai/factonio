@@ -530,7 +530,7 @@ def _inspect_forge_gate(
         "ok": True, "forge": forge, "repo": full_repo, "change_id": state.change_id,
         "pr_number": state.change_id if isinstance(state.change_id, int) else None, "url": state.url, "title": None,
         "state": state_u, "is_draft": state.draft, "head_branch": state.head_branch, "head_sha": state.head_sha,
-        **head_repository(full_repo, state.is_cross_repository),
+        **head_repository(full_repo, state.is_cross_repository, state.source_repo and {"nameWithOwner": state.source_repo}),
         "base_branch": state.base_branch, "mergeable": _FORGE_MERGEABLE[state.mergeable], "merge_state_status": None,
         "checks": {"passed": [c.name for c in state.checks if c.status in ("pass", "skipped")],
                    "failed": [c.name for c in state.checks if c.status == "fail"],

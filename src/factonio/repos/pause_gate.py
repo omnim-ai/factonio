@@ -30,7 +30,7 @@ from ..trail.integration import binding_rows_on, recorded_at, recorded_before, w
 from ..trail.store import (
     query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
 )
-from ..verification.delivery_target import UNBOUND, DeliveryBinding, recorded_binding
+from ..verification.delivery_target import DeliveryBinding, governing, recorded_binding
 from ..verification.findings_ledger import card_target_head
 from ..verification.panel import card_targets, local_branch_verification_status, parse_json_dict, verdict_bucket
 from ..verification.pause import card_phase, round_lane_ids
@@ -170,14 +170,9 @@ def governing_binding(named: Optional[str], repo: Optional[str], change: Any) ->
     recorded for the Change or bound to that very branch, so naming another Workstream (or none) never hides a binding.
     ``unknown`` wins over ``bound``, which wins over ``unbound``. A missing ``change`` checks only ``named``."""
     try:
-        return _governing(_change_bindings(named, repo, change))
+        return governing(_change_bindings(named, repo, change))
     except _READ_ERRORS as exc:
         return _unreadable(named, exc)
-
-
-def _governing(found: list[DeliveryBinding]) -> DeliveryBinding:
-    unbound = next((b for b in found if b.decision), UNBOUND)
-    return next((b for state in ("unknown", "bound") for b in found if b.state == state), unbound)
 
 
 def _unreadable(named: Optional[str], exc: Exception) -> DeliveryBinding:
@@ -194,6 +189,26 @@ def _change_bindings(named: Optional[str], repo: Optional[str], change: Any) -> 
             verified = _proof(repo, change).workstreams()
     return [*(workstream_binding(name) for name in dict.fromkeys(names)),
             *(recorded_workstream(name)[0] for name in sorted(verified.difference(names)))]
+
+
+class LiveChange(NamedTuple):
+    """A Change about to land: the ``branch`` and ``source`` repository it comes from, as its Merge Gate read them
+    (``None``: the forge does not say), and why its own Verification does not pass at a head
+    (`publish_verify.verify_state_refusal`)."""
+
+    branch: Any
+    source: Any
+    unverified: Callable[..., Optional[str]]
+
+
+def _source_owners(repo: Optional[str], live: Optional[LiveChange]) -> list[DeliveryBinding]:
+    """The bindings, bound or unknown, whose work the ``live`` branch is: their integration branch or a Build's branch, in
+    the fork or in ``repo`` itself. The same name in any other repository is somebody else's."""
+    if live is None or not repo or not isinstance(live.branch, str) or not live.branch:
+        return []
+    names = dict.fromkeys([*recording_workstreams(repo, live.branch), *branch_owners(repo, live.branch)])
+    return [b for b in map(workstream_binding, names) if b.state != "unbound" and (
+        not live.source or not b.fork_repo or str(live.source).lower() in (repo.lower(), b.fork_repo.lower()))]
 
 
 class _Proof(NamedTuple):
@@ -282,7 +297,7 @@ def _cards_outdated(proof: _Proof, head: Optional[str], decision: str) -> bool:
 def _outdated(proof: _Proof, named: Optional[str], repo: str, change: Any, head: Optional[str], decision: str) -> bool:
     """Whether nothing in ``proof`` that passes for the delivered commit was made after ``decision``. A Change's own
     round or Cards must be newer and, once ``head`` is known, name exactly it (a patch-equivalent rebase needs its own
-    round); the delivery gate judges their outcome. A Change without them is judged once ``head`` is known, and a branch
+    round); `_stale_proof` judges their outcome. A Change without them is judged once ``head`` is known, and a branch
     that was never verified is left to the delivery gate."""
     if not proof.branches and proof.rounds:
         newest = proof.rounds[0]
@@ -301,24 +316,27 @@ def _outdated(proof: _Proof, named: Optional[str], repo: str, change: Any, head:
 
 
 def _stale_proof(found: list[DeliveryBinding], named: Optional[str], repo: Optional[str], change: Any,
-                 head: Optional[str]) -> Optional[str]:
+                 head: Optional[str], live: Optional[LiveChange]) -> Optional[str]:
     """The Workstream of ``found`` whose newest integration branch change left ``change`` without current proof: what
-    passed before it was for another destination."""
+    passed before it was for another destination. A ``live`` numbered Change's own newer round must pass by now: one that is
+    pending or rejected never lends its age to an earlier pass."""
     changed = [(str(b.workstream), b.decision) for b in found if b.decision]
     if not changed or not repo or not change:
         return None
     proof = _proof(repo, change)
+    if live is not None and isinstance(change, int) and live.unverified(repo, change, head_sha=head) is not None:
+        return changed[0][0]
     return next((ws for ws, decision in changed if _outdated(proof, named, repo, change, head, decision)), None)
 
 
-def _binding_refusal(named: Optional[str], repo: Optional[str], change: Any, action: str, head: Optional[str]
-                     ) -> Optional[dict[str, Any]]:
+def _binding_refusal(named: Optional[str], repo: Optional[str], change: Any, action: str, head: Optional[str],
+                     live: Optional[LiveChange]) -> Optional[dict[str, Any]]:
     stale = None
     try:
         found = _change_bindings(named, repo, change)  # read once: both decisions below judge the same bindings
-        bind = _governing(found)
+        bind = governing([*found, *_source_owners(repo, live)])
         if bind.state == "unbound" and action in ("publishing", "landing"):
-            stale = _stale_proof(found, named, repo, change, head)
+            stale = _stale_proof(found, named, repo, change, head, live)
     except _READ_ERRORS as exc:
         bind = _unreadable(named, exc)
     if bind.state == "unbound":
@@ -335,12 +353,13 @@ def _binding_refusal(named: Optional[str], repo: Optional[str], change: Any, act
 
 
 def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: Any, action: str, *,
-                        head: Optional[str] = None) -> Optional[dict[str, Any]]:
+                        head: Optional[str] = None, live: Optional[LiveChange] = None) -> Optional[dict[str, Any]]:
     """``{workstream, error}`` when ``action`` on ``change`` of ``repo`` is refused because its Workstream is paused,
     plus ``blocked_by`` when its state cannot be established (``state_unknown``), it is bound to an integration
     branch (``integration_unavailable``) or that branch changed since the delivered commit passed Verification
     (``verification_outdated``); else ``None``. ``head``: the commit a numbered Change is landed at, without which its
-    branch's proof is not judged yet (`live_head_refusal`); a branch is judged at its current commit."""
+    branch's proof is not judged yet (`live_head_refusal`); a branch is judged at its current commit. ``live``: the
+    Change about to land, whose branch's integration owners count as its own, recorded or not."""
     named = workstream.strip() if isinstance(workstream, str) and workstream.strip() else None
     try:
         for name in [named] if named else recording_workstreams(repo, change):
@@ -349,26 +368,40 @@ def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: 
                 return {"workstream": name, "error": refusal}
     except StateUnknown as exc:
         return {"workstream": exc.workstream or named, "error": str(exc), "blocked_by": exc.blocked_by}
-    return _binding_refusal(named, repo, change, action, head)
+    return _binding_refusal(named, repo, change, action, head, live)
 
 
-def live_head_refusal(workstream: Optional[str], change: Any, pinned: Optional[str], gate: Mapping[str, Any]
-                      ) -> Optional[dict[str, Any]]:
-    """`forge_pause_refusal` of landing ``change`` at the live head its Merge Gate ``gate`` read, the commit the merge is
-    pinned to, as refusal fields. A head other than ``pinned`` is left to the gate's own mismatch refusal."""
-    head = gate.get("head_sha")
-    if isinstance(pinned, str) and head != pinned.lower():
+def consent_refusal(workstream: Optional[str], repo: Optional[str], change: Any, approved: Optional[str], check: str
+                    ) -> Optional[dict[str, Any]]:
+    """Why the human approval of this delivery no longer counts, as refusal fields naming the policy ``check``: the
+    integration branch governing it changed since. ``approved`` is the revision the approval names (``""``: never bound;
+    ``None``: nothing was approved here, so nothing is compared)."""
+    if approved is None or (governing_binding(workstream or None, repo, change).consent_revision or "") == approved:
         return None
-    refusal = forge_pause_refusal(workstream, gate.get("repo"), change, "landing", head=head)
-    return refusal and {**refusal, "check": refusal.get("blocked_by") or "workstream_paused"}
+    return {"check": check, "error": "the integration branch of its Workstream changed after the human approval; "
+                                     "request a new approval"}
+
+
+def live_head_refusal(workstream: Optional[str], change: Any, pinned: Optional[str], approved: Optional[str],
+                      unverified: Callable[..., Optional[str]], gate: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """`forge_pause_refusal` of landing ``change`` at the live head and from the live branch its Merge Gate ``gate`` read,
+    the commit the merge is pinned to, then `consent_refusal`, as refusal fields. A head other than ``pinned`` is left to
+    the gate's own mismatch refusal."""
+    head, repo = gate.get("head_sha"), gate.get("repo")
+    if pinned is not None and head != pinned:
+        return None
+    refusal = forge_pause_refusal(workstream, repo, change, "landing", head=head,
+                                  live=LiveChange(gate.get("head_branch"), gate.get("head_repository"), unverified))
+    if refusal is None:
+        return consent_refusal(workstream, repo, change, approved, "merge_policy")
+    return {**refusal, "check": refusal.get("blocked_by") or "workstream_paused"}
 
 
 @contextmanager
-def landing_held(refuse: Optional[Callable[[dict[str, Any]], Optional[dict[str, Any]]]], gate: dict[str, Any]
-                 ) -> Iterator[Optional[dict[str, Any]]]:
-    """Judge ``refuse(gate)`` again, last, and yield its refusal fields (``None``: land now) while no integration branch can
+def delivery_held(refuse: Optional[Callable[[], Optional[dict[str, Any]]]]) -> Iterator[Optional[dict[str, Any]]]:
+    """Judge ``refuse()`` again, last, and yield its refusal fields (``None``: deliver now) while no integration branch can
     be bound, changed or cleared: the locks those changes take, in their order (board, then registry), are held until the
-    caller's merge call returns. A lock that cannot be taken refuses as ``state_unknown``."""
+    caller's forge calls return. A lock that cannot be taken refuses as ``state_unknown``."""
     with ExitStack() as held:
         try:
             held.enter_context(kanban_spawn_lock(resolve_kanban_db_path()))
@@ -376,7 +409,7 @@ def landing_held(refuse: Optional[Callable[[dict[str, Any]], Optional[dict[str, 
         except (StateUnknown, OSError) as exc:
             why = exc if isinstance(exc, StateUnknown) else "the repository registry cannot be locked"
             stale: Optional[dict[str, Any]] = {"check": "state_unknown", "blocked_by": "state_unknown", "error":
-                                               f"state_unknown: the integration branch cannot be held for the landing ({why})"}
+                                               f"state_unknown: the integration branch cannot be held for the delivery ({why})"}
         else:
-            stale = None if refuse is None else refuse(gate)
+            stale = None if refuse is None else refuse()
         yield stale

@@ -2,9 +2,9 @@
 
 Workstream start may record a new Workstream's binding in its own ``start_workstream`` entry; afterwards only the owner
 changes it (`change_integration_branch`, one ``integration_binding`` row each). Both read remotes and fetch before the
-board lock, then decide again under it and the registry's lock (`registration_held`), move the local mirror
-(`repos.integration_mirror`) and append their row only while the governing decision is still the one they decided on.
-Nothing here writes to a remote.
+board lock, then decide again under it and the registry's lock (`registration_held`), create the local mirror
+when it is missing (`repos.integration_mirror`) and append their row only while the governing decision is still the one
+they decided on. Nothing here writes to a remote.
 """
 
 from __future__ import annotations
@@ -108,8 +108,8 @@ class AdmittedStart(NamedTuple):
 
 def admit_start(conn: sqlite3.Connection, repo: Mapping[str, Any], workstream: str, asked: StartBinding, *,
                 go_direct: bool) -> AdmittedStart:
-    """Under the board lock and `registration_held`, before the Card: decide the binding again on fresh state and move
-    the local mirror. `IntegrationRefused` / ``ValueError`` / `CardStateUnknown` admit no Card."""
+    """Under the board lock and `registration_held`, before the Card: decide the binding again on fresh state and make
+    sure of the local mirror. `IntegrationRefused` / ``ValueError`` / `CardStateUnknown` admit no Card."""
     bind, slug = recorded_workstream(workstream)
     known = bool(slug) or conn.execute(
         f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT 1", (workstream,)).fetchone() is not None

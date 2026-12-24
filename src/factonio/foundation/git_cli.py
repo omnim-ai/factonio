@@ -363,18 +363,23 @@ def _forward_lines(pipe: IO[str], lines: queue.SimpleQueue[str]) -> None:
     lines.put("")
 
 
-def _ref_is(cwd: PathLike, ref: str, sha: str) -> bool:
-    """Whether ``ref`` is at ``sha`` now (all zeros: it does not exist)."""
-    found = run_git_ro(["rev-parse", "--verify", "--quiet", ref], cwd=cwd, env=clean_git_env())
-    return found.returncode == 1 if set(sha) == {"0"} else found.returncode == 0 and found.stdout.strip() == sha
+def read_ref(cwd: PathLike, ref: str) -> Optional[str]:
+    """The object ``ref`` (a full name) names now: ``""`` when it does not exist, ``None`` when Git cannot tell."""
+    found = run_git_ro(["rev-parse", "--verify", "--quiet", ref], cwd=cwd, env=clean_git_env(), capture_errors=True)
+    if found.returncode != 1:
+        return found.stdout.strip() or None
+    # 1 also stands for a ref that cannot be read; 2 is only "does not exist", and 129 a Git older than 2.43.
+    exists = run_git_ro(["show-ref", "--exists", ref], cwd=cwd, env=clean_git_env(), capture_errors=True)
+    return "" if exists.returncode in (2, 129) else None
 
 
 @contextlib.contextmanager
 def held_ref_update(cwd: PathLike, ref: str, new: str, old: str, *, message: str
-                    ) -> Iterator[Optional[Callable[[], bool]]]:
-    """Hold Git's own locks for moving ``ref`` from exactly ``old`` to ``new`` while the caller works: ``ref``, and also
-    ``HEAD`` of the worktree ``cwd`` when it is on ``ref``, so no switch there can finish. Yields the commit call (whether
-    ``ref`` moved), or ``None`` when Git refused. Leaving without it, or dying, changes nothing: Git drops the locks.
+                    ) -> Iterator[Optional[Callable[[], Optional[bool]]]]:
+    """Hold Git's own locks for moving ``ref`` from exactly ``old`` to ``new`` (all zeros: absent) while the caller works.
+    Yields the commit call, or ``None`` when Git refused. The call answers ``True`` once ``ref`` is at ``new``, ``False``
+    when it is still at ``old``, and ``None`` when neither is certain, which must never be read as unmoved. Leaving
+    without it, or dying, changes nothing: Git drops the locks.
     A Git that does not answer within `UPDATE_REF_TIMEOUT_S` is stopped; the caller's own work has no limit."""
     argv = ["git", "-c", f"core.hooksPath={os.devnull}", "update-ref", "--no-deref", "-m", message, "--stdin"]
     proc = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -394,8 +399,12 @@ def held_ref_update(cwd: PathLike, ref: str, new: str, old: str, *, message: str
             _finish(proc, _STOP_GRACE_S)
             return False
 
-    def commit() -> bool:
-        return step("commit") or _ref_is(cwd, ref, new)  # without an answer it may have moved all the same
+    def commit() -> Optional[bool]:
+        if step("commit"):
+            return True
+        _finish(proc, _STOP_GRACE_S)  # without an answer it may have moved all the same, or still move until Git exits
+        now = None if proc.poll() is None else read_ref(cwd, ref)
+        return None if now is None else {new.strip("0") and new: True, old.strip("0") and old: False}.get(now)
 
     try:
         yield commit if step("start") and step("prepare", f"update {ref} {new} {old}\n") else None

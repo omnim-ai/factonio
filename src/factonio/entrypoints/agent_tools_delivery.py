@@ -66,6 +66,11 @@ def promptable(decision: DeliveryDecision) -> DeliveryDecision:
         else decision
 
 
+def _approved_binding(route: Optional[DeliveryRoute]) -> Optional[str]:
+    """The integration binding revision a consumed approval names (``""``: never bound); ``None`` without an approval."""
+    return None if route is None or not needs_approval(route.policy) else route.binding_revision or ""
+
+
 def _land(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], facts: dict[str, Any]) -> dict[str, Any]:
     from ..repos import land_change
 
@@ -77,16 +82,23 @@ def _land(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], fa
         raise ValueError("change_id is required")
     return land_change(str(repo), change_id, expected_head_sha=call.get("expected_head_sha"), method=call.get("method"),
                        expected_base_branch=route.base_branch if route is not None else None,
-                       expected_source_branch=route.source_branch if route is not None else None, **flags, **facts)
+                       expected_source_branch=route.source_branch if route is not None else None,
+                       approved_binding=_approved_binding(route), **flags, **facts)
 
 
-def _publish(repo: Any, call: Mapping[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
+def _publish(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], facts: dict[str, Any]) -> dict[str, Any]:
+    """`publish_pr` while no integration branch can change, so what it and `consent_refusal` judge holds until the push."""
     from ..repos import publish_pr
+    from ..repos.pause_gate import consent_refusal, delivery_held
 
     raw: Callable[[str], Any] = call.get
-    return publish_pr(repo, raw("branch"), expected_head_sha=raw("expected_head_sha"), title=raw("title"),
-                      body=raw("body"), base_branch=raw("base_branch"), draft=call.get("draft", False),
-                      remote=call.get("remote", "origin"), **facts)
+    with delivery_held(lambda: consent_refusal(facts["workstream"], route.registered_repo if route else None, raw("branch"),
+                                               _approved_binding(route), "publish_policy")) as stale:
+        if stale is not None:
+            return {"ok": False, "refused": True, "published": False, "pushed": False, **stale}
+        return publish_pr(repo, raw("branch"), expected_head_sha=raw("expected_head_sha"), title=raw("title"),
+                          body=raw("body"), base_branch=raw("base_branch"), draft=call.get("draft", False),
+                          remote=call.get("remote", "origin"), **facts)
 
 
 def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[DeliveryDecision],
@@ -105,7 +117,7 @@ def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[Del
         require_push_target(route)
         repo, call, consent = route.slug, {**args, **dict(decision.terms)}, consent_kwargs(decision)
     facts = {**trail, **consent}
-    return _land(repo, call, route, facts) if OPERATION[tool] == "land" else _publish(repo, call, facts)
+    return _land(repo, call, route, facts) if OPERATION[tool] == "land" else _publish(repo, call, route, facts)
 
 
 def inspected_restriction(args: Mapping[str, Any], workstream: Any, policy_of: PolicyOf) -> dict[str, Any]:

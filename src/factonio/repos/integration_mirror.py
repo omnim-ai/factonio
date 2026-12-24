@@ -1,26 +1,24 @@
 """The local mirror of a fork's integration branch: which commit it should hold (read from the fork, else the upstream
-default) and the one safe way to bring ``refs/heads/<branch>`` there. It only ever reads remotes, and never resets or
-switches a branch or worktree: a mirror it cannot create or fast-forward safely is left as it is and reported."""
+default) and the one safe way to create ``refs/heads/<branch>`` there. It only ever reads remotes, and never moves an
+existing branch, index or file: a branch that is behind is the owner's to fast-forward with Git."""
 
 from __future__ import annotations
 
 import os
 import re
 import shlex
-import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 from contextlib import contextmanager, suppress
-from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
+from pathlib import Path
+from typing import Any, Iterator, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.git_cli import dirty_status_entries, held_ref_update, parse_worktrees_z, run_git
+from ..foundation.git_cli import dirty_status_entries, held_ref_update, parse_worktrees_z, read_ref, run_git
 from ..foundation.ports import RepoIdentity
 from ..foundation.validators import validate_branch_field, validate_git_ref_name
 from ..foundation.vocabulary import contains_holdout_reference
 from . import publish_rules as core
-from .file_swap import FileSwap, Identity, identity
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge
 from .git_ops import repo_host, verify_commit
 from .integration_fork import resolve_integration_fork
@@ -30,14 +28,14 @@ from .repo_origin import forge_remote_path
 _facade = sys.modules[__package__]
 LOOKUP_TIMEOUT_S = 30
 _GIT_ERRORS = (OSError, subprocess.SubprocessError, ValueError)
-_NO_HOOKS = ("-c", f"core.hooksPath={os.devnull}")
 _FETCH = ("fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=")
 _REFLOG = "factonio: integration mirror"
 _UNFINISHED = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")
 _CHANGED = "it or a worktree changed meanwhile; try again"
-# What a refusal says when the branch is not where it was.
-_MOVED = ("moved, but a worktree was added meanwhile; check it and try again",
-          "was moved by another Git command meanwhile; try again")
+# What a refusal says when the branch is, or may be, not where it was.
+_ADDED = "was created, but a worktree was added meanwhile; check it and try again"
+_OVERTAKEN = "was moved by another Git command meanwhile; try again"
+_UNKNOWN = "may have been created: Git could not confirm it; check it and try again"
 _IN_PROGRESS = ("rebase-merge/head-name", "rebase-merge/update-refs", "rebase-apply/head-name", "BISECT_START")
 
 
@@ -169,6 +167,20 @@ def _git_path(cwd: Path, *query: str) -> Path:
     return Path(re.sub(r"\r?\n\Z", "", _git_output(cwd, "rev-parse", *query)))
 
 
+Identity = tuple[int, ...]
+
+
+def _identity(path: Path) -> Optional[Identity]:
+    """What tells one state of a file from any later one; ``None`` without a file."""
+    try:
+        found = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISDIR(found.st_mode):
+        return None
+    return found.st_dev, found.st_ino, found.st_mode, found.st_size, found.st_mtime_ns
+
+
 class _Worktrees(NamedTuple):
     """The main and linked worktrees at one moment. Two equal readings mean that none was added, removed, switched or
     committed in between, and that no index was written."""
@@ -189,7 +201,7 @@ def _worktrees(cwd: Path) -> _Worktrees:
     """Every worktree of ``cwd``'s repository; ``OSError`` when Git cannot read one of them. The indexes are read before
     the HEADs: a switch writes them in that order."""
     git_dirs = _git_dirs(_git_path(cwd, "--path-format=absolute", "--git-common-dir"))
-    indexes = tuple(identity(d / "index") for d in git_dirs)
+    indexes = tuple(_identity(d / "index") for d in git_dirs)
     listing = _git_output(cwd, "worktree", "list", "--porcelain", "-z")
     if len(parse_worktrees_z(listing)) != len(git_dirs):
         raise OSError("a worktree cannot be read")
@@ -209,27 +221,25 @@ def _occupant(worktrees: _Worktrees, ref: str) -> Optional[Path]:
     return occupants[0] if occupants else None
 
 
-def _paths(cwd: Path, *args: str) -> set[str]:
-    """The paths one NUL-separated Git listing prints; ``OSError`` when it fails."""
-    proc = _facade._run_git_ro(list(args), cwd=cwd)
-    if proc.returncode != 0:
-        raise OSError(f"git {args[0]} failed")
-    return set(filter(None, str(proc.stdout).split("\0")))
+def _unsettled(worktree: Path) -> Optional[str]:
+    """Why the state of ``worktree``, which has the branch checked out, forbids using the branch; reads only.
+    ``FileExistsError`` while another Git command works in it."""
+    if not worktree.is_dir():
+        return "a worktree that cannot be read has it checked out"
+    git_dir = _git_path(worktree, "--absolute-git-dir")
+    _refuse_locks(git_dir / "index.lock", git_dir / "HEAD.lock")
+    if any((git_dir / name).exists() for name in _UNFINISHED):
+        return "the worktree that has it checked out has an unfinished operation"
+    status = _facade._run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=worktree)
+    if status.returncode != 0:
+        raise OSError("git status failed")
+    return "the worktree that has it checked out holds uncommitted work" if dirty_status_entries(status.stdout) else None
 
 
-def _on_ref(worktree: Path, git_dir: Path, ref: str) -> bool:
-    """Whether the update held in ``worktree`` also holds its HEAD, on ``ref``."""
-    head = _facade._run_git_ro(["symbolic-ref", "--quiet", "HEAD"], cwd=worktree)
-    return (git_dir / "HEAD.lock").exists() and head.returncode == 0 and head.stdout.strip() == ref
-
-
-def _ignored_in_the_way(worktree: Path, old: str, new: str) -> bool:
-    """Whether a file ``new`` adds would replace an ignored one, which `git read-tree -u` overwrites."""
-    ignored = {PurePosixPath(p) for p in _paths(worktree, "ls-files", "-z", "--others", "--ignored", "--exclude-standard")}
-    taken = ignored.union(*(p.parents for p in ignored))
-    added = [PurePosixPath(p) for p in _paths(worktree, "diff-tree", "-r", "-z", "--no-renames", "--name-only",
-                                              "--diff-filter=A", old, new)]
-    return any(p in taken or not ignored.isdisjoint(p.parents) for p in added)
+def _refuse_locks(*locks: Path) -> None:
+    for lock in locks:
+        if os.path.lexists(lock):
+            raise FileExistsError(str(lock))
 
 
 @contextmanager
@@ -241,137 +251,28 @@ def _held_indexes(git_dirs: Sequence[Path]) -> Iterator[None]:
     try:
         for lock in (d / "index.lock" for d in git_dirs):
             os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            held.append((lock, identity(lock)))
-        for lock in (d / "HEAD.lock" for d in git_dirs):
-            if os.path.lexists(lock):
-                raise FileExistsError(str(lock))
+            held.append((lock, _identity(lock)))
+        _refuse_locks(*(d / "HEAD.lock" for d in git_dirs))
         yield
     finally:
         for lock, mine in held:
             with suppress(OSError):
-                if identity(lock) == mine:
+                if _identity(lock) == mine:
                     lock.unlink()
 
 
-@contextmanager
-def _storage(worktree: Path, git_dir: Path) -> Iterator[tuple[Path, Path, list[Path]]]:
-    """Private directories for the index, in ``git_dir``, and for the files, on the worktree's own file system so that a
-    file moves whole (``OSError`` without one); and the ones to delete afterwards."""
-    device = worktree.stat().st_dev
-    parent = next((d for d in (git_dir, worktree.parent) if d.stat().st_dev == device), None)
-    if parent is None:
-        raise OSError("no private storage on the worktree's file system")
-    made: list[Path] = []
-    try:
-        for place in (git_dir, parent):
-            made.append(Path(tempfile.mkdtemp(prefix=".factonio-mirror-", dir=place)))
-        yield made[0], made[1], made
-    finally:
-        for folder in made:
-            shutil.rmtree(folder, ignore_errors=True)
-
-
-def _through_link(root: Path, path: str) -> bool:
-    """Whether a directory of ``path`` below ``root`` is a symlink, so that ``path`` itself is not there."""
-    return any((root / folder).is_symlink() for folder in PurePosixPath(path).parents[:-1])
-
-
-def _present(root: Path, path: str) -> bool:
-    return os.path.lexists(root / path) and not _through_link(root, path)
-
-
-class _Update(NamedTuple):
-    """The fast-forward of one checked-out branch, with its private directories."""
-
-    worktree: Path
-    git_dir: Path
-    indexes: Path
-    files: Path
-    old: str
-    new: str
-
-    def git(self, index: str, *args: str, tree: Optional[Path] = None) -> bool:
-        """Run Git on the private ``index``, for the files of the worktree or of the private ``tree``."""
-        top = tree or self.worktree
-        env = {"GIT_DIR": str(self.git_dir), "GIT_WORK_TREE": str(top), "GIT_INDEX_FILE": str(self.indexes / index)}
-        return _facade._run_git([*_NO_HOOKS, "-c", "core.fsmonitor=false", *args], cwd=top, timeout=60,
-                                env=env).returncode == 0
-
-    def blocked(self) -> Optional[str]:
-        """Why the worktree cannot take the update as it is now; reads only."""
-        if any((self.git_dir / name).exists() for name in _UNFINISHED):
-            return "the worktree that has it checked out has an unfinished operation"
-        status = _facade._run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=self.worktree)
-        if status.returncode != 0 or dirty_status_entries(status.stdout or ""):
-            return "the worktree that has it checked out holds uncommitted work"
-        if _ignored_in_the_way(self.worktree, self.old, self.new) or not (
-                self.git("before", "update-index", "-q", "--refresh")
-                and self.git("before", "read-tree", "-n", "-m", "-u", self.old, self.new)):
-            return "a file in its worktree is in the way"
-        return None
-
-    def _swap_files(self, swap: FileSwap, tree: Path, originals: Mapping[str, Optional[Identity]]) -> None:
-        """Move each changed file of the worktree to its state in ``tree``: every removal first, as a new file may need the
-        place of a removed one."""
-        for path, original in originals.items():
-            if not _present(tree, path):
-                swap.remove(self.worktree / path, original)
-        for path, original in originals.items():
-            if _present(tree, path):
-                swap.replace(self.worktree / path, original, tree / path)
-
-    def install(self, swap: FileSwap, commit: Callable[[], bool]) -> Optional[str]:
-        """Prepare the changed files apart, then move files, index and branch; why not, with ``swap`` to undo."""
-        tree, index = self.files / "tree", self.git_dir / "index"
-        tree.mkdir()
-        for name in ("before", "after"):
-            shutil.copy2(index, self.indexes / name)
-        refused = self.blocked()
-        if refused is not None:
-            return refused
-        # In the empty tree Git writes exactly the files it would change, through their attributes and filters.
-        if not self.git("after", "read-tree", "-m", "-u", self.old, self.new, tree=tree):
-            return "Git could not prepare its files (a filter may have failed)"
-        paths = sorted(_paths(self.worktree, "diff-tree", "-r", "-z", "--no-renames", "--name-only", self.old, self.new))
-        originals = {path: None if _through_link(self.worktree, path) else identity(self.worktree / path) for path in paths}
-        refused = self.blocked()  # after the identities: an edit from here on no longer matches them
-        if refused is not None:
-            return refused
-        self._swap_files(swap, tree, originals)
-        if not (self.git("after", "update-index", "--ignore-submodules", "--refresh") and swap.originals_unchanged()):
-            return "a file in its worktree changed meanwhile, or would read as modified afterwards"
-        swap.exchange(index, self.indexes / "after", self.indexes / "original")
-        return None if commit() else "it could not be fast-forwarded"
-
-
-def _fast_forward_worktree(worktree: Path, git_dir: Path, ref: str, new: str, old: str) -> Optional[str]:
-    """Fast-forward ``ref`` and the clean ``worktree`` on it together, or leave both as they were. The caller holds the
-    worktree's index; Git's own locks keep it on ``ref``."""
-    with held_ref_update(worktree, ref, new, old, message=_REFLOG) as commit:
-        if commit is None or not _on_ref(worktree, git_dir, ref):
-            return "its worktree is being changed or no longer has it checked out, or Git did not answer in time"
-        failure: Optional[str] = "its worktree could not be updated"
-        with _storage(worktree, git_dir) as (indexes, files, temporary):
-            swap = FileSwap(worktree, files / "originals")
-            try:
-                with suppress(*_GIT_ERRORS):
-                    failure = _Update(worktree, git_dir, indexes, files, old, new).install(swap, commit)
-            finally:
-                if failure is not None and not swap.undo():
-                    temporary.clear()
-                    failure = (f"its worktree could not be put back completely; the originals are in {files.name}, in its "
-                               "Git directory or next to it")
-        return failure
-
-
 def _standing(cwd: Path, ref: str, sha: str) -> tuple[Optional[str], Optional[str]]:
-    """``(the commit ref is at, why it cannot be moved forward to sha)``."""
+    """``(the commit ref is at or None without one, why sha is not ahead of it)``; ``OSError`` when Git cannot tell."""
     if _facade._run_git_ro(["symbolic-ref", "--quiet", ref], cwd=cwd).returncode == 0:
         return None, "is a symbolic ref"
-    current = verify_commit(cwd, ref)
-    if current is not None and _facade._run_git_ro(["merge-base", "--is-ancestor", current, sha], cwd=cwd).returncode != 0:
-        return current, "has commits its source lacks; they were left as they are"
-    return current, None
+    current = read_ref(cwd, ref)
+    if current == "":
+        return None, None
+    ancestor = 128 if current is None else \
+        _facade._run_git_ro(["merge-base", "--is-ancestor", current, sha], cwd=cwd).returncode
+    if ancestor not in (0, 1):
+        raise OSError("the branch cannot be compared")
+    return current, "has commits its source lacks; they were left as they are" if ancestor else None
 
 
 def _uses(cwd: Path, git_dir: Path, ref: str) -> bool:
@@ -387,80 +288,79 @@ def _take_back(cwd: Path, ref: str, new: str, added: set[Path]) -> None:
             commit()
 
 
-def _unchanged(cwd: Path, ref: str, new: str, old: Optional[str], seen: _Worktrees, worktree: Optional[Path]) -> bool:
-    """Whether ``ref`` still may move from ``old`` to ``new`` and, read last, the worktrees and its occupant are the same."""
-    if _standing(cwd, ref, new) != (old, None):
+def _still_absent(cwd: Path, ref: str, new: str, seen: _Worktrees) -> bool:
+    """Whether ``ref`` still does not exist and, read last, the worktrees are the same and none is on it."""
+    if _standing(cwd, ref, new) != (None, None):
         return False
     now = _worktrees(cwd)
-    return now == seen and _occupant(now, ref) == worktree
+    return now == seen and _occupant(now, ref) is None and _git_dirs(seen.git_dirs[0]) == seen.git_dirs
 
 
 def _settle(cwd: Path, ref: str, new: str, added: set[Path]) -> Optional[str]:
     """Why the creation of ``ref`` just made does not count, ``None`` when it does."""
     if added:
         _take_back(cwd, ref, new, added)
-    now = verify_commit(cwd, ref)
+    now = read_ref(cwd, ref)
     if now == new:
-        return _MOVED[0] if added else None
-    return _CHANGED if now is None else _MOVED[1]
+        return _ADDED if added else None
+    return {None: _UNKNOWN, "": f"was not updated: {_CHANGED}"}.get(now, _OVERTAKEN)
 
 
 def _create(cwd: Path, ref: str, new: str, seen: _Worktrees) -> Optional[str]:
-    """Create ``ref``; why it did not, else ``None``. The caller holds every index in ``seen``. The branch is locked before
+    """Create ``ref``; why that does not count, else ``None``. Every index in ``seen`` is held. The branch is locked before
     the last look at the worktrees, and the look after the commit finds one added around the commit itself."""
-    common = seen.git_dirs[0]
-    with held_ref_update(cwd, ref, new, "0" * len(new), message=_REFLOG) as commit:
-        if commit is None:
-            return "it moved meanwhile, its name conflicts with another branch, or Git did not answer in time"
-        if not (_unchanged(cwd, ref, new, None, seen, None) and _git_dirs(common) == seen.git_dirs and commit()):
-            return _CHANGED
-        added = set(_git_dirs(common)).difference(seen.git_dirs)
-    return _settle(cwd, ref, new, added)
+    with _held_indexes(seen.git_dirs):
+        with held_ref_update(cwd, ref, new, "0" * len(new), message=_REFLOG) as commit:
+            if commit is None:
+                return "was not updated: it appeared meanwhile, its name conflicts with another branch, or Git did not " \
+                       "answer in time"
+            created = commit() if _still_absent(cwd, ref, new, seen) else False
+            if not created:
+                return _UNKNOWN if created is None else f"was not updated: {_CHANGED}"
+        try:
+            return _settle(cwd, ref, new, set(_git_dirs(seen.git_dirs[0])).difference(seen.git_dirs))
+        except _GIT_ERRORS:  # it was created, whatever cannot be read now
+            return _UNKNOWN
 
 
-def _move(cwd: Path, ref: str, sha: str, current: Optional[str], seen: _Worktrees) -> Optional[str]:
-    """Create ``ref``, or fast-forward it from ``current`` with the worktree on it; why it did not, else ``None``.
-    An existing branch that no worktree has checked out is never moved: a `git switch` that already read ``current`` but
-    has no lock yet cannot be seen, and would end on the old files."""
+def _behind(ref: str, sha: str, checked_out: bool) -> str:
+    """The owner's way out for a branch that is behind. Factonio never moves one: a `git switch` that already read the old
+    commit but holds no lock yet cannot be seen, and would end on the old files."""
+    state, command, place = ("a worktree has it checked out", f"git merge --ff-only {sha}", "that worktree") if checked_out \
+        else ("no worktree has it checked out", f"git fetch . {shlex.quote(f'{sha}:{ref}')}", "the registered checkout")
+    return (f"was not updated: it is behind, and {state}. While the registered checkout and all its worktrees are idle "
+            f"(no other Git command runs), run `{command}` in {place}, then try again")
+
+
+def _refusal(cwd: Path, ref: str, sha: str) -> tuple[Optional[str], bool]:
+    """``(why ref cannot serve as the mirror at sha, whether it was created just now)``."""
+    seen = _worktrees(cwd)
+    current, unfit = _standing(cwd, ref, sha)
+    if unfit is not None:
+        return unfit, False
     worktree = _occupant(seen, ref)
-    if worktree is None and current is not None:
-        return ("it is behind, and no worktree has it checked out. While no other Git command runs in the registered "
-                f"checkout or its worktrees, fast-forward it there with `git fetch . {shlex.quote(f'{sha}:{ref}')}`, "
-                "then try again")
-    if worktree is None:
-        with _held_indexes(seen.git_dirs):
-            return _create(cwd, ref, sha, seen)
-    if current is None or not worktree.is_dir():
-        return "a worktree that cannot be updated has it checked out"
-    git_dir = _git_path(worktree, "--absolute-git-dir")
-    with _held_indexes((git_dir,)):
-        if not _unchanged(cwd, ref, sha, current, seen, worktree):
-            return _CHANGED
-        return _fast_forward_worktree(worktree, git_dir, ref, sha, current)
+    unsettled = None if worktree is None else _unsettled(worktree)
+    if unsettled is not None:
+        return f"was not updated: {unsettled}", False
+    if current is not None:
+        return None if current == sha else _behind(ref, sha, worktree is not None), False
+    if worktree is not None:
+        return "was not updated: a worktree has it checked out without a commit", False
+    return _create(cwd, ref, sha, seen), True
 
 
 def refresh_local_mirror(cwd: Path, branch: str, sha: str) -> MirrorResult:
-    """Create the local ``branch`` at ``sha``, a commit already in the object store, or fast-forward it with the clean
-    worktree that has it checked out. A branch that is behind and checked out nowhere, local commits the target lacks,
-    uncommitted work in a worktree that has the branch checked out, another Git command at work in a
-    worktree and concurrent movement leave everything as it is and return ``synced=False`` with the reason; so does a
-    worktree added meanwhile, except that a branch it already uses at ``sha`` stays there. Never waits for another
-    command, and never raises for a Git failure."""
-    ref = f"refs/heads/{branch}"
+    """Make sure that the local ``branch`` is at ``sha``, a commit already in the object store: use it when it is there, or
+    create it when it does not exist. An existing branch is never moved. One that is behind (checked out or not) or has
+    commits of its own, uncommitted work or an unfinished operation in the worktree that has it checked out, another Git
+    command at work and concurrent movement return ``synced=False`` with the reason and leave everything as it is, except
+    that a branch just created stays when a worktree added meanwhile uses it. Never waits for another command, and never
+    raises for a Git failure."""
+    created = False
     try:
-        seen = _worktrees(cwd)
-        current, unfit = _standing(cwd, ref, sha)
-        if unfit is not None:
-            return MirrorResult(False, f"local branch {branch!r} {unfit}")
-        if current == sha:
-            return MirrorResult(True, f"local branch {branch!r} is current")
-        failure = _move(cwd, ref, sha, current, seen)
+        failure, created = _refusal(cwd, f"refs/heads/{branch}", sha)
     except FileExistsError:
-        failure = "another Git command is at work in a worktree, or left its index.lock or HEAD.lock behind"
+        failure = "was not updated: another Git command is at work in a worktree, or left its index.lock or HEAD.lock behind"
     except _GIT_ERRORS:
-        failure = "Git could not read or update it"
-    if failure in _MOVED:
-        return MirrorResult(False, f"local branch {branch!r} {failure}")
-    if failure is not None:
-        return MirrorResult(False, f"local branch {branch!r} was not updated: {failure}")
-    return MirrorResult(True, f"local branch {branch!r} {'was created' if current is None else 'was fast-forwarded'}")
+        failure = "was not updated: Git could not read or update it"
+    return MirrorResult(failure is None, f"local branch {branch!r} {failure or ('was created' if created else 'is current')}")

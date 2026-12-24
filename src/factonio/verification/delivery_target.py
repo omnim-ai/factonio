@@ -65,8 +65,27 @@ class DeliveryBinding:
     decision: Optional[str] = None
     fork_repo: Optional[str] = None
 
+    @property
+    def consent_revision(self) -> Optional[str]:
+        """The revision an approval names: every binding change makes another one, a clear too. ``None``: never bound."""
+        return self.decision and self.revision
+
 
 UNBOUND = DeliveryBinding("unbound")
+
+
+def governing(found: Sequence[DeliveryBinding]) -> DeliveryBinding:
+    """The one of ``found``, the bindings of every Workstream a Change belongs to, that governs its delivery: ``unknown``
+    wins over ``bound``, which wins over ``unbound``. Among unbound ones a change of any counts in the revision."""
+    for state in ("unknown", "bound"):
+        for bind in found:
+            if bind.state == state:
+                return bind
+    changed = sorted((b for b in found if b.decision), key=lambda b: str(b.workstream))
+    if len(changed) < 2:
+        return changed[0] if changed else UNBOUND
+    joint = hashlib.sha256(json.dumps([b.revision for b in changed]).encode()).hexdigest()
+    return replace(changed[0], revision=f"r_{joint[:24]}")
 
 
 @dataclass(frozen=True)
@@ -256,7 +275,7 @@ def _direct_route(reg: DeliveryRegistration, bind: DeliveryBinding, req: Deliver
         host=reg.host, slug=reg.slug, registered_repo=reg.repo, source_repo=reg.repo,
         source_branch=req.change if publish or reg.forge == "local" else None, target_repo=reg.repo,
         base_branch=base, remote=remote, push_repo=push_target(reg.repo, remote, req.push) if publish else None,
-        workstream=req.workstream, binding_revision=bind.decision and bind.revision)
+        workstream=req.workstream, binding_revision=bind.consent_revision)
 
 
 def _check_bound(reg: DeliveryRegistration, bind: DeliveryBinding, req: DeliveryRequest) -> None:
