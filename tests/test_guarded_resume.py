@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -992,6 +993,37 @@ class TestGuardedResume(unittest.TestCase):
             with self._host(before=work):
                 self._releases(wait)
             self.assertIsNotNone(kanban_db.claim_task(client, wait.card_id))
+
+
+class TestCorrectionEnvironment(unittest.TestCase):
+    def test_correction_slow_worker_environment_restore(self):
+        target = ("tests.test_guarded_resume.TestGuardedResume."
+                  "test_correction_already_appending_holds_the_resume_until_it_is_visible")
+        suite = unittest.defaultTestLoader.loadTestsFromName(target)
+        clear, home = os.environ.clear, Path.home
+
+        with tempfile.TemporaryDirectory() as fallback:
+            def safe_home():
+                # Never consult the machine's real default home during a gap.
+                if "HOME" not in os.environ:
+                    return Path(fallback)
+                return home()
+
+            def slow_clear():
+                worker = "HERMES_KANBAN_TASK" in os.environ and "HERMES_KANBAN_RUN_ID" in os.environ
+                clear()  # only when the fixture itself clears the process environment
+                if worker:
+                    time.sleep(0.1)  # injected delay, not synchronization or an assertion
+
+            result = unittest.TestResult()
+            with mock.patch.object(Path, "home", safe_home), mock.patch.object(os.environ, "clear", slow_clear):
+                suite.run(result)
+
+        self.assertEqual(result.testsRun, 1)
+        self.assertFalse(result.skipped)
+        for _, trace in result.errors + result.failures:
+            self.fail(trace)
+        self.assertTrue(result.wasSuccessful())
 
 
 if __name__ == "__main__":
