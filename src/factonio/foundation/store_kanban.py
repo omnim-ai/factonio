@@ -14,7 +14,7 @@ import re
 import sqlite3
 import stat
 import threading
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
@@ -269,10 +269,8 @@ def require_reasoning_effort_support(efforts: Iterable[Any]) -> None:
     from hermes_cli import kanban_db as kb
 
     if not _accepts_kwarg(kb.create_task, "reasoning_effort"):
-        raise ValueError(
-            "the installed Hermes kanban_db.create_task does not accept reasoning_effort; "
-            "upgrade Hermes or unset reasoning_effort"
-        )
+        raise ValueError("the installed Hermes kanban_db.create_task does not accept reasoning_effort; "
+                         "upgrade Hermes or unset reasoning_effort")
 
 
 class CardCreationRefused(ValueError):
@@ -519,6 +517,13 @@ def open_board(board: Optional[str] = None) -> Iterator[Any]:
             _thread_list(_OPEN_BOARDS).remove(conn)
 
 
+def board_txn(conn: Any, *, allow_nested: bool = False) -> AbstractContextManager[Any]:
+    """Hermes's write transaction on ``conn``; inside an open one it raises, or joins it with ``allow_nested``."""
+    from hermes_cli.kanban_db_connect import write_txn
+
+    return write_txn(conn, allow_nested=allow_nested)
+
+
 @contextmanager
 def open_board_ro(board: Optional[str] = None) -> Iterator[sqlite3.Connection]:
     """A read-only ``sqlite3.Row`` connection to an existing board that passes `board_health` (the same check as a
@@ -624,8 +629,7 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
 
 
 def check_card_creation(conn: Any, workstream: str) -> None:
-    """`create_workstream_task`'s checks without creating a Card (raises `CardCreationRefused` or
-    `CardStateUnknown`)."""
+    """`create_workstream_task`'s checks without creating a Card (`CardCreationRefused` or `CardStateUnknown`)."""
     _require_card_creation(conn, workstream)
 
 
@@ -636,10 +640,8 @@ def preflight_card_creation(workstream: str, board: Optional[str] = None) -> Non
         check_card_creation(conn, workstream)
 
 
-def create_workstream_task(
-    conn: Any, *, workstream: str, reasoning_effort: Optional[str] = None, resume_of: Optional[str] = None,
-    pause_hold: bool = False, **kwargs: Any
-) -> str:
+def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Optional[str] = None,
+                           resume_of: Optional[str] = None, pause_hold: bool = False, **kwargs: Any) -> str:
     """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``): the only Card
     creation point in Factonio. `_require_card_creation` runs first, so a Card exists only under `kanban_spawn_lock`
     and never for a paused Workstream or one whose state is unknown. Exemptions: ``pause_hold=True`` (an unassigned,
@@ -661,11 +663,9 @@ def create_workstream_task(
     if pause_hold or resume_of is not None or not _CARD_ORIGIN:  # both exemptions act on a recorded pause's board
         task_id = kb.create_task(conn, tenant=workstream, **kwargs)
     else:
-        from hermes_cli.kanban_db_connect import write_txn
-
         # The board is recorded before the Card commits: a failed record rolls the Card back (Workstream start's
         # order), so no Card of a Workstream is ever visible without the board it lives on.
-        with write_txn(conn, allow_nested=True):
+        with board_txn(conn, allow_nested=True):
             task_id = kb.create_task(conn, tenant=workstream, **kwargs)
             _CARD_ORIGIN[0](conn, workstream)
     _thread_list(_CREATED).append(str(task_id))

@@ -19,8 +19,8 @@ from ..config.config import (
     resolve_rigor, spec_file_path,
 )
 from ..foundation.store_kanban import (
-    CardStateUnknown, create_workstream_task, find_idempotent_task, open_board, preflight_card_creation, read_task_row,
-    resolve_calling_session_id, resolve_kanban_db_path, state_unknown_boundary,
+    CardStateUnknown, board_txn, create_workstream_task, find_idempotent_task, open_board, preflight_card_creation,
+    read_task_row, resolve_calling_session_id, resolve_kanban_db_path, state_unknown_boundary,
 )
 from ..foundation.vocabulary import (
     INACTIVE_CARD_STATUSES, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, StateUnknown, contains_holdout_reference,
@@ -284,8 +284,6 @@ def _recorded(row_id: str) -> bool:
 def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], session_id: Optional[str],
             grant: tuple[Optional[str], Optional[str]]) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
     """``(Card id, decision id, evidence, more result fields)``: the Card and its admission, or neither."""
-    from hermes_cli.kanban_db_connect import write_txn
-
     from ..repos import ensure_worktrees_excluded
 
     repo, unit = found.repo, found.target.source.unit
@@ -306,7 +304,7 @@ def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], sessi
     try:
         ensure_worktrees_excluded(str(repo["path"]))
         with open_board(board) as conn:
-            with write_txn(conn):
+            with board_txn(conn):
                 card_id = create_workstream_task(
                     conn, title=f"[build] Merge {found.target.base_branch} into #{req.change_id}"[:120], body=body,
                     assignee=WORKER_PROFILE, created_by=PLUGIN_ID, workspace_kind="worktree",
