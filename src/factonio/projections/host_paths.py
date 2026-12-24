@@ -14,7 +14,7 @@ from ..foundation.vocabulary import is_host_path_value
 
 REDACTED_PATH = "<path>"
 _TOKEN_RE = re.compile(r"\S+")
-# A `file:` URI, or any URI whose path starts at a home / host directory (`vocabulary` misses ``file:///home/...``).
+# A `file:` URI, or any URI whose path starts at a home / host directory (`vocabulary` misses ``ssh:/~/x``).
 _URI_HOST_PATH_RE = re.compile(
     r"(?:^|[^\w+.-])(?:file:/|[A-Za-z][\w+.-]*:/*(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/))",
     re.IGNORECASE,

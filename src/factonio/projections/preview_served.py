@@ -1,0 +1,66 @@
+"""The served form of preview material (#473): an accepted artifact read again and redacted, and the bounded diagnosis of
+a failed recipe command. Read-only; `repos` cannot import `served`, so redaction happens here.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import NamedTuple, Optional, Sequence
+
+from ..foundation.vocabulary import HOLDOUT_REDACTED
+from ..repos.preview_files import read_artifact
+from ..verification.preview_material import (
+    DIAGNOSTIC_MAX_BYTES, TEXT, TEXT_MAX_BYTES, ArtifactRef, private_markers, private_payload,
+)
+from .served import ServedLines, served_lines
+
+OMITTED = "[output omitted]\n"
+
+
+class ServedArtifact(NamedTuple):
+    """``text`` for a text artifact, else the verified ``data`` of an image or download; never both."""
+
+    ref: ArtifactRef
+    text: Optional[str]
+    data: Optional[bytes]
+    redacted: bool
+    truncated: bool
+
+
+class Diagnostic(NamedTuple):
+    text: str
+    redacted: bool
+    omitted: bool
+
+
+def _redact(value: str | bytes, roots: Sequence[str], *, max_bytes: int, complete: bool = True) -> ServedLines:
+    """`served_lines` with host paths and ``roots`` withheld; the whole text when a private marker still survives in
+    a spelling the line policy does not read (escaped slashes, a path split over lines)."""
+    markers = private_markers(roots)
+    served = served_lines(value, markers, max_bytes=max_bytes, host_paths=True, complete=complete)
+    if private_payload(served.text.encode("utf-8"), markers):
+        return ServedLines(HOLDOUT_REDACTED, served.truncated, served.text.count("\n") + 1)
+    return served
+
+
+def serve_artifact(data_dir: Path, ref: ArtifactRef, *, roots: Sequence[str]) -> ServedArtifact:
+    """What a reader of the accepted artifact gets; `MaterialRefused` once it no longer is the accepted file."""
+    data = read_artifact(data_dir, ref, roots=roots)
+    if ref.display != TEXT:
+        return ServedArtifact(ref, None, data, False, False)
+    served = _redact(data, (*roots, str(data_dir), str(data_dir.resolve())), max_bytes=TEXT_MAX_BYTES)
+    return ServedArtifact(ref, served.text, None, served.withheld_lines > 0, served.truncated)
+
+
+def serve_diagnostic(output: str | bytes, *, roots: Sequence[str], complete: bool = True) -> Diagnostic:
+    """The end of a failed command's output in at most `DIAGNOSTIC_MAX_BYTES`, `OMITTED` first when any was left out.
+    Redacted before the cut. ``complete=False`` says ``output`` is a bounded prefix: its last line is withheld."""
+    raw = output.encode("utf-8", "replace") if isinstance(output, str) else output
+    served = _redact(raw, roots, max_bytes=(len(raw) + 1) * len(HOLDOUT_REDACTED) * 2, complete=complete)
+    text = served.text.rstrip("\n")
+    tail = text.encode("utf-8")
+    if len(tail) <= DIAGNOSTIC_MAX_BYTES - len(OMITTED) or (complete and len(tail) <= DIAGNOSTIC_MAX_BYTES):
+        return Diagnostic(text if complete else OMITTED + text, served.withheld_lines > 0, not complete)
+    cut = tail[-(DIAGNOSTIC_MAX_BYTES - len(OMITTED)):].decode("utf-8", "ignore")
+    _partial, newline, whole = cut.partition("\n")
+    return Diagnostic(OMITTED + (whole if newline else cut), served.withheld_lines > 0, True)

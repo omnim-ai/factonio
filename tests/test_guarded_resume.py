@@ -1,7 +1,7 @@
 """The guarded release of one saved answer's exact worker wait, on disposable boards through the real Hermes.
 
-`-k control|identity|race|correction|landing|guard_fault|recovery|isolation` selects one contract. The verbose log names
-each board transition with its status and its event, comment and run deltas.
+`-k control|identity|race|correction|landing|guard_fault|trail_locked|recovery|isolation` selects one
+contract. The verbose log names each board transition with its status and its event, comment and run deltas.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -298,8 +299,19 @@ class TestGuardedResume(unittest.TestCase):
         """One registered `factonio_request_intervention` call of the worker run."""
         from tools.registry import registry
 
-        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)}):
+        # `mock.patch.dict` would restore by clearing os.environ for an instant, and a resume waiting on another thread
+        # would then look for the Trail in another home (#790): touch only these two keys.
+        worker = {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)}
+        saved = {key: os.environ.get(key) for key in worker}
+        os.environ.update(worker)
+        try:
             out = registry.dispatch("factonio_request_intervention", {**REQUEST, **changes}, scope=self.mgr.scope_key)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
         return dict(json.loads(out))
 
     def _card(self) -> str:
@@ -797,6 +809,35 @@ class TestGuardedResume(unittest.TestCase):
         self.assertEqual(_digest(self.board), before)
         self._releases(wait)
 
+    def test_trail_locked_before_or_during_the_attempt_is_named_and_a_fresh_attempt_releases(self):
+        from factonio import trail
+
+        for during in (False, True):
+            with self.subTest(during=during):
+                wait, before = self._wait(), (_digest(self.board), _digest(self.trail))
+                with contextlib.closing(sqlite3.connect(self.trail, isolation_level=None)) as blocker:
+                    def lock(_: Any = None, blocker: Any = blocker) -> None:  # keeps every reader out, unlike a WAL writer
+                        blocker.execute("PRAGMA locking_mode=EXCLUSIVE")
+                        blocker.execute("BEGIN EXCLUSIVE")
+
+                    if not during:
+                        lock()
+                    with trail.best_effort(0), self._host(before=lock if during else None) as calls:
+                        self._refuses(wait, "trail_locked")
+                self.assertEqual(calls, [wait.card_id] if during else [])  # one attempt, never retried
+                self.assertEqual((_digest(self.board), _digest(self.trail)), before)
+                with self._delta(f"fresh attempt after the lock, during={during}", wait.card_id, status="ready",
+                                 events=["unblocked"]):
+                    self._releases(wait)
+
+    def test_trail_locked_is_never_read_from_a_corrupt_trail_that_mentions_a_lock(self):
+        wait = self._wait()
+        with contextlib.closing(sqlite3.connect(self.trail)) as conn, conn:
+            conn.execute("PRAGMA writable_schema=ON")
+            conn.execute("INSERT INTO sqlite_master VALUES ('table', 'database is locked', 'database is locked', 0, 'CREATE x')")
+        self.assertIn("(database is locked)", str(shell.trail_health(self.trail, write_probe=False)))
+        self._refuses(wait, "trail_unsupported")
+
     def test_guard_fault_unsupported_storage_is_refused_untouched(self):
         faults = {
             "missing index": "DROP INDEX idx_events_run", "extra column": "ALTER TABLE tasks ADD COLUMN extra TEXT",
@@ -992,6 +1033,37 @@ class TestGuardedResume(unittest.TestCase):
             with self._host(before=work):
                 self._releases(wait)
             self.assertIsNotNone(kanban_db.claim_task(client, wait.card_id))
+
+
+class TestCorrectionEnvironment(unittest.TestCase):
+    def test_correction_slow_worker_environment_restore(self):
+        target = ("tests.test_guarded_resume.TestGuardedResume."
+                  "test_correction_already_appending_holds_the_resume_until_it_is_visible")
+        suite = unittest.defaultTestLoader.loadTestsFromName(target)
+        clear, home = os.environ.clear, Path.home
+
+        with tempfile.TemporaryDirectory() as fallback:
+            def safe_home():
+                # Never consult the machine's real default home during a gap.
+                if "HOME" not in os.environ:
+                    return Path(fallback)
+                return home()
+
+            def slow_clear():
+                worker = "HERMES_KANBAN_TASK" in os.environ and "HERMES_KANBAN_RUN_ID" in os.environ
+                clear()  # only when the fixture itself clears the process environment
+                if worker:
+                    time.sleep(0.1)  # injected delay, not synchronization or an assertion
+
+            result = unittest.TestResult()
+            with mock.patch.object(Path, "home", safe_home), mock.patch.object(os.environ, "clear", slow_clear):
+                suite.run(result)
+
+        self.assertEqual(result.testsRun, 1)
+        self.assertFalse(result.skipped)
+        for _, trace in result.errors + result.failures:
+            self.fail(trace)
+        self.assertTrue(result.wasSuccessful())
 
 
 if __name__ == "__main__":
