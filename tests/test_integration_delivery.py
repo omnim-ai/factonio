@@ -249,6 +249,22 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                         self._numbered(fx, ws, fx.main, True, 20)
                     self.assertEqual((land()[0]["merged"], land(workstream=None)[1]), (True, 1))
 
+    def test_a_round_of_another_unit_never_makes_the_landed_units_proof_fresh(self) -> None:
+        """Two Workstreams reviewed Change 21 (#764): only the landed one's own newer round replaces its outdated proof."""
+        for config in (SAMPLE, GITLAB):
+            with self.subTest(upstream=config["upstream"]), self._landing(config) as (fx, ws, _, land):
+                other = fx.start("Other", integration_branch=None)["workstream"]
+                old = self._numbered(fx, ws, fx.main, True, -10)
+                _attach_and_clear(ws)
+                foreign = self._numbered(fx, other, fx.main, True, 10)
+                for named in ({}, {"card_id": old[0]}, {"workstream": None, "card_id": old[0]}):
+                    res, sent = land(**named)
+                    self.assertEqual((res["merged"], res["check"], sent), (False, "verification_outdated", 0), (named, res))
+                self.assertEqual(land(workstream=other)[1], 1, "its binding never changed")
+                self.assertEqual(land(workstream=None, card_id=foreign[0])[1], 1)
+                self._numbered(fx, ws, fx.main, True, 20)
+                self.assertEqual((land()[1], land(workstream=None, card_id=old[0])[1]), (1, 1))
+
     def test_a_pin_in_upper_case_accepts_the_same_fresh_proof(self) -> None:
         for config in (SAMPLE, GITLAB):
             with self.subTest(upstream=config["upstream"]), self._landing(config) as (fx, ws, _, land):

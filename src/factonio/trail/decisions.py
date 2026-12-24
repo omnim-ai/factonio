@@ -43,7 +43,6 @@ from .audit import (
     audit_trail_evidence,
     audit_trail_on_conn,
     extract_merged_pr,
-    find_active_spawn_verify as find_active_spawn_verify,
     find_mechanical_verify_receipt as find_mechanical_verify_receipt,
     merged_prs_from_trail as merged_prs_from_trail,
     published_changes_from_trail as published_changes_from_trail,
@@ -186,10 +185,8 @@ def log_decision_once(
     and the key, if any, is bound to it; else the row is appended (``"written"``) with the ``repo_slug`` and
     ``evidence`` an optional ``late()`` returns then (what ``existing`` observed), else the given ones. The key's
     request fingerprint covers ``request_evidence`` (default: the evidence), so mutable observations can stay out of
-    it. An exception from ``existing`` or ``late`` writes nothing.
-    ``before_commit()`` runs once the row is in the transaction, right before its commit: a store that cannot be written
-    never reaches it, and its exception writes nothing. A retried append may run it again.
-    ``row_id`` (a fresh `new_decision_id`) is the id a written row gets.
+    it. ``before_commit()`` runs once a row is written, right before its commit (again on a retry): a store that cannot
+    be written never reaches it. An exception from ``existing``, ``late`` or ``before_commit`` writes nothing. ``row_id`` (a fresh `new_decision_id`) is the id a written row gets.
     """
     return _append_decision(decision, existing=existing, request_evidence=request_evidence, **kwargs)
 
@@ -285,8 +282,7 @@ def _append_decision(
                 row = enrich(conn, [stored])[0]
                 if before_commit is not None and status == "written":
                     before_commit()
-                # A replay wrote nothing: release the write lock without a commit.
-                if status == "replayed":
+                if status == "replayed":  # it wrote nothing: release the write lock without a commit
                     conn.rollback()
                 else:
                     conn.commit()
@@ -634,9 +630,9 @@ def query_decisions_by_name_safe(
         return None
 
 
-def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: str,
+def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: Optional[str],
                                     db_path: Optional[Path] = None) -> list[dict[str, Any]]:
-    """Every ``workstream`` row named in ``decisions`` (superseded too, never windowed) in Decision Trail append order
+    """Every ``workstream`` row (``None``: of all) named in ``decisions`` (superseded too, never windowed) in append order
     (``rowid``, oldest first, whatever its ``ts``), read-only like `query_decisions_by_name`; ``ValueError`` for an
     empty ``decisions`` or a blank / non-string name."""
     if not decisions or not all(isinstance(d, str) and d.strip() for d in decisions):

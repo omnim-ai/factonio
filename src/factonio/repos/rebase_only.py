@@ -24,6 +24,7 @@ from .git_ops import compute_patch_id, fetch_branch, remote_branch_commit, verif
 from .pause_gate import forge_pause_refusal
 from .pr_gate import inspect_pr_gate
 from .publish_verify import verify_state_outcome
+from .round_scope import landing_claim
 from .rebase_core import (
     COUNTED_PATH, RebaseRefused, RebaseRequest, carries_verdicts, parse_request, require_all_used, require_target,
 )
@@ -84,9 +85,10 @@ def _patch_id(cwd: Path, head: str, base: str) -> Optional[str]:
 
 
 def _verified(req: RebaseRequest, target: _Target) -> bool:
-    """Whether the newest Verification of the Change passed, with no countersign, at a head with this same patch."""
+    """Whether the round governing the request's Unit passed, with no countersign, at a head with this same patch."""
     outcomes = (verify_state_outcome(str(target.entry["repo"]), req.change_id, head_sha=head,
-                                     base_branch=target.base_branch, pinned=True)
+                                     base_branch=target.base_branch, pinned=True,
+                                     claim=landing_claim(req.workstream, req.card_id))
                 for head in target.source.verified_heads)
     return any(o.refusal is None and not o.untracked for o in outcomes)
 

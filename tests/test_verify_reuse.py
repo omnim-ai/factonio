@@ -50,7 +50,9 @@ def _decide(rounds: list[r.RoundRecord], *cards: r.RoundCard, target: r.ReviewTa
 
 def _round(decision_id: str = "d_1", evidence: Any = PAIR, ids: tuple[str, ...] = ("c", "b", "s"),
            superseded: bool = False, slug: str = "acme-svc") -> r.RoundRecord:
-    return r.RoundRecord(decision_id, slug, superseded, evidence, ids)
+    if {"verify_code_task_id", "panel_lanes"} & evidence.keys():
+        evidence = {"pr_number": TARGET.change, "branch": None, **evidence}  # a round of this request records its target
+    return r.RoundRecord(decision_id, slug, superseded, evidence, ids, TARGET.workstream)
 
 
 class TestDecideRound(unittest.TestCase):

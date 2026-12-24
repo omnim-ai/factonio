@@ -25,19 +25,24 @@ from ..foundation.validators import DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST
 from ..foundation.vocabulary import (
     VERIFY_PHASES, StateUnknown,
 )
-from ..trail.audit import ACTIVE_DV_SQL, find_active_spawn_verify
+from ..trail import read_trail_snapshot
+from ..trail.audit import ACTIVE_DV_SQL
 from ..trail.decisions import workstream_repos_on_conn
 from ..trail.integration import binding_rows_on, recorded_at, recorded_before, workstreams_naming_branch
 from ..trail.store import (
-    query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
+    query_trail_ro, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
 )
 from ..verification.delivery_target import DeliveryBinding, DeliveryDecision, governing, recorded_binding
 from ..verification.findings_ledger import card_target_head
-from ..verification.panel import card_targets, local_branch_verification_status, parse_json_dict, verdict_bucket
+from ..verification.panel import (
+    card_targets, local_branch_verification_status, parse_json_dict, parse_unit_slug, verdict_bucket,
+)
 from ..verification.pause import card_phase, round_lane_ids
+from ..verification.rounds import RoundSubject, SubjectClaim
 from .build_records import board_builds, board_checks, recorded_target
 from .git_ops import repo_host, verify_commit
 from .mechanical_checks import mechanical_checks_stand_in
+from .round_scope import read_landing_round
 
 UNIDENTIFIED_REPO = "an unidentified repository"  # the source of a Change whose forge does not name it
 _READ_ERRORS = (StateUnknown, sqlite3.Error, OSError, ValueError, subprocess.SubprocessError)
@@ -183,14 +188,15 @@ def _unreadable(named: Optional[str], exc: Exception) -> DeliveryBinding:
     return DeliveryBinding("unknown", getattr(exc, "workstream", None) or named, reason=str(exc))
 
 
-def _change_bindings(named: Optional[str], repo: Optional[str], change: Any) -> list[DeliveryBinding]:
+def _change_bindings(named: Optional[str], repo: Optional[str], change: Any,
+                     claim: Optional[SubjectClaim] = None) -> list[DeliveryBinding]:
     """The bindings of ``named``, of every Workstream recorded for ``change`` or bound to it, and of those that only
     verified it (what they recorded alone counts; a named branch delivery reads the named one's Cards only)."""
     names, verified = [named] if named else [], set[str]()
     if change:
         names += [*recording_workstreams(repo, change), *branch_owners(repo, change)]
         if repo and not (named and isinstance(change, str)):
-            verified = _proof(repo, change).workstreams()
+            verified = _proof(repo, change, claim).workstreams()
     return [*(workstream_binding(name) for name in dict.fromkeys(names)),
             *(recorded_workstream(name)[0] for name in sorted(verified.difference(names)))]
 
@@ -229,13 +235,15 @@ def _with_owners(found: list[DeliveryBinding], owners: list[DeliveryBinding]) ->
 
 class _Proof(NamedTuple):
     """The Verification records that may vouch for a Change: its own newest round, else its own Check Cards; for a branch,
-    or a Change without either, those of ``branches`` (published as it, or its live source), by any commit. ``runs`` are
-    those of every Check Card."""
+    or a Change without either, those of ``branches`` (published as it, or its live source), by any commit. All of the one
+    Unit the caller's claim names or the records prove (`round_scope`), when there is one; ``foreign`` are the Check Cards
+    of others there. ``runs`` are those of every Check Card."""
 
     rounds: list[dict[str, Any]]
     cards: list[dict[str, Any]]
     branches: set[str]
     runs: Mapping[str, list[dict[str, Any]]]
+    foreign: frozenset[str] = frozenset()
 
     def workstreams(self) -> set[str]:
         return {str(r["workstream"]) for r in self.rounds if r["workstream"]} | {task_workstream(c) for c in self.cards} - {""}
@@ -251,20 +259,32 @@ def _check_target(card: Mapping[str, Any], runs: list[dict[str, Any]]) -> tuple[
     return str(target.get("repo") or "").lower(), target.get("branch", target.get("number"))
 
 
-def _proof(repo: str, change: Any, source: Optional[str] = None) -> _Proof:
+def _other_unit(subject: Optional[RoundSubject], workstream: str, unit: Any) -> bool:
+    return subject is not None and (workstream not in ("", subject.workstream) or unit not in (None, subject.unit))
+
+
+def _proof(repo: str, change: Any, claim: Optional[SubjectClaim] = None, source: Optional[str] = None) -> _Proof:
     full = str((get_repo(repo) or {}).get("repo") or repo).lower()
+    named = isinstance(change, str)
+    found = read_landing_round(repo, {"branch" if named else "pr_number": change}, claim)
+    if not found.readable:
+        raise CardStateUnknown("the Verification records are unreadable")
+    subject = found.subject if found.refusal is None else None
     cards, runs = board_checks()
     targets = [(card, _check_target(card, list(runs.get(card["id"]) or []))) for card in cards]
+    foreign = frozenset(str(c["id"]) for c in cards if _other_unit(subject, task_workstream(c), parse_unit_slug(c["body"])))
+    rounds = [r for r in (_active_rows(repo, "spawn_verify") if trail_db_exists(resolve_db_path(None)) else [])
+              if isinstance(r["evidence"], dict) and not _other_unit(subject, str(r["workstream"] or ""), r["evidence"].get("unit"))]
     branches = {change}
-    if not isinstance(change, str):
-        newest = find_active_spawn_verify(repo, change)
-        own = [] if newest is not None else [card for card, target in targets if target == (full, change)]
-        if newest is not None or own:
-            return _Proof([newest] if newest is not None else [], own, set(), runs)
+    if not named:
+        own = [] if found.linked else [r for r in rounds if r["evidence"].get("pr_number") == change][:1]
+        checks = [] if own or found.linked else [c for c, target in targets if target == (full, change) and c["id"] not in foreign]
+        if own or checks:
+            return _Proof(own, checks, set(), runs, foreign)
         branches = _published(repo, change)[1] | ({source} if source else set())
-    rounds = _active_rows(repo, "spawn_verify") if trail_db_exists(resolve_db_path(None)) else []
-    return _Proof([r for r in rounds if isinstance(r["evidence"], dict) and r["evidence"].get("branch") in branches],
-                  [card for card, (where, name) in targets if where == full and name in branches], branches, runs)
+    return _Proof([r for r in rounds if r["evidence"].get("branch") in branches],
+                  [c for c, (where, name) in targets if where == full and name in branches and c["id"] not in foreign],
+                  branches, runs, foreign)
 
 
 def _passed_since(proof: _Proof, full: str, branch: str, sha: str, workstream: Optional[str], decision: str) -> bool:
@@ -272,7 +292,7 @@ def _passed_since(proof: _Proof, full: str, branch: str, sha: str, workstream: O
     alone: named only by rounds recorded after it, or by none and created after it (Card times are whole seconds, so one
     of the very second of the decision counts as earlier). An older Card never fills in for an archived newer one."""
     status = local_branch_verification_status(resolve_kanban_db_path(), repo=full, branch=branch, head_sha=sha,
-                                              workstream=workstream)
+                                              workstream=workstream, exclude=proof.foreign)
     if status["verified"] is not True:
         return False
     since, before = recorded_at(decision), [r for r in proof.rounds if recorded_before(str(r["id"]), decision)]
@@ -333,7 +353,8 @@ def _outdated(proof: _Proof, named: Optional[str], repo: str, change: Any, head:
 
 
 def _stale_proof(found: list[DeliveryBinding], named: Optional[str], repo: Optional[str], change: Any,
-                 head: Optional[str], live: Optional[LiveChange], source: Optional[str]) -> Optional[str]:
+                 head: Optional[str], live: Optional[LiveChange], source: Optional[str],
+                 claim: Optional[SubjectClaim]) -> Optional[str]:
     """The Workstream of ``found`` whose newest integration branch change left ``change`` without current proof: what
     passed before it was for another destination. A ``live`` numbered Change's own newer round must pass by now: one that is
     pending or rejected never lends its age to an earlier pass. ``source``: its live branch,
@@ -342,24 +363,25 @@ def _stale_proof(found: list[DeliveryBinding], named: Optional[str], repo: Optio
     changed = [(str(b.workstream), b.decision) for b in found if b.decision]
     if not changed or not repo or not change:
         return None
-    proof = _proof(repo, change, source)
+    proof = _proof(repo, change, claim, source)
     if live is None and not (proof.rounds or proof.cards or proof.branches):
         return None
-    if live is not None and isinstance(change, int) and live.unverified(repo, change, head_sha=head) is not None:
+    if live is not None and isinstance(change, int) and live.unverified(repo, change, head_sha=head, claim=claim) is not None:
         return changed[0][0]
     return next((ws for ws, decision in changed if _outdated(proof, named, repo, change, head, decision)), None)
 
 
 def _binding_refusal(named: Optional[str], repo: Optional[str], change: Any, action: str, head: Optional[str],
-                     live: Optional[LiveChange]) -> Optional[dict[str, Any]]:
+                     live: Optional[LiveChange], claim: Optional[SubjectClaim]) -> Optional[dict[str, Any]]:
     stale = None
     try:
-        found = _change_bindings(named, repo, change)  # read once: both decisions below judge the same bindings
+        found = _change_bindings(named, repo, change, claim)  # read once: both decisions below judge the same bindings
         owners = _source_owners(repo, change, live and live.source)
         found = _with_owners(found, owners)
         bind = governing(found)
         if bind.state == "unbound" and action in ("publishing", "landing"):
-            stale = _stale_proof(found, named, repo, change, head, live, live.source.branch if live and owners else None)
+            stale = _stale_proof(found, named, repo, change, head, live, live.source.branch if live and owners else None,
+                                 claim)
     except _READ_ERRORS as exc:
         bind = _unreadable(named, exc)
     if bind.state == "unbound":
@@ -376,13 +398,14 @@ def _binding_refusal(named: Optional[str], repo: Optional[str], change: Any, act
 
 
 def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: Any, action: str, *,
-                        head: Optional[str] = None, live: Optional[LiveChange] = None) -> Optional[dict[str, Any]]:
+                        head: Optional[str] = None, live: Optional[LiveChange] = None,
+                        claim: Optional[SubjectClaim] = None) -> Optional[dict[str, Any]]:
     """``{workstream, error}`` when ``action`` on ``change`` of ``repo`` is refused because its Workstream is paused,
     plus ``blocked_by`` when its state cannot be established (``state_unknown``), it is bound to an integration
     branch (``integration_unavailable``) or that branch changed since the delivered commit passed Verification
     (``verification_outdated``); else ``None``. ``head``: the commit a numbered Change is landed at, without which its
     branch's proof is not judged yet (`live_head_refusal`); a branch is judged at its current commit. ``live``: the
-    Change about to land, whose branch's integration owners count as its own, recorded or not."""
+    Change about to land, whose branch's integration owners count as its own, recorded or not. ``claim``: the Unit it is for."""
     named = workstream.strip() if isinstance(workstream, str) and workstream.strip() else None
     try:
         for name in [named] if named else recording_workstreams(repo, change):
@@ -391,7 +414,7 @@ def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: 
                 return {"workstream": name, "error": refusal}
     except StateUnknown as exc:
         return {"workstream": exc.workstream or named, "error": str(exc), "blocked_by": exc.blocked_by}
-    return _binding_refusal(named, repo, change, action, head, live)
+    return _binding_refusal(named, repo, change, action, head, live, claim or SubjectClaim(named))
 
 
 def consent_refusal(workstream: Optional[str], repo: Optional[str], change: Any, approved: Optional[str], check: str,
@@ -414,7 +437,7 @@ def bind_source_owners(decision: DeliveryDecision) -> DeliveryDecision:
     return replace(decision, route=replace(route, binding_revision=bind.consent_revision))
 
 
-def live_head_refusal(workstream: Optional[str], change: Any, pinned: Optional[str], approved: Optional[str],
+def live_head_refusal(claim: SubjectClaim, change: Any, pinned: Optional[str], approved: Optional[str],
                       unverified: Callable[..., Optional[str]], gate: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """`forge_pause_refusal` of landing ``change`` at the live head and from the live branch its Merge Gate ``gate`` read,
     the commit the merge is pinned to, then `consent_refusal`, as refusal fields. A head other than ``pinned`` is left to
@@ -423,9 +446,10 @@ def live_head_refusal(workstream: Optional[str], change: Any, pinned: Optional[s
     if pinned is not None and head != pinned:
         return None
     source = ChangeSource(gate.get("head_branch"), gate.get("head_repository"))
-    refusal = forge_pause_refusal(workstream, repo, change, "landing", head=head, live=LiveChange(source, unverified))
+    refusal = forge_pause_refusal(claim.workstream, repo, change, "landing", head=head,
+                                  live=LiveChange(source, unverified), claim=claim)
     if refusal is None:
-        return consent_refusal(workstream, repo, change, approved, "merge_policy", source)
+        return consent_refusal(claim.workstream, repo, change, approved, "merge_policy", source)
     return {**refusal, "check": refusal.get("blocked_by") or "workstream_paused"}
 
 

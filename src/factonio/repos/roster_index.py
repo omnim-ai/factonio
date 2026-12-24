@@ -19,7 +19,7 @@ def repo_spellings(entry: Mapping[str, Any]) -> tuple[str, str, str]:
 class RosterIndex:
     """Every target a ``spawn_verify`` row of any Workstream recorded a specialist roster for (``(repo_slug,
     ("pr", n) | ("branch", b))``) and every ``published`` ``publish_change`` link (``(repo_slug, n, branch)``), from
-    `specialist_gate.roster_index`. A superset of the targets `specialist_gate.target_rounds` can find a roster for
+    `specialist_gate.roster_index`. A superset of the targets `specialist_gate.RepoRounds` can find a roster for
     (superseded rows and any head or base count), so a target outside it has none."""
 
     rostered: frozenset[tuple[str, tuple[str, Any]]] = frozenset()

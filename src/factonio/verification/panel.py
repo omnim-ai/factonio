@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Collection, Mapping, Optional
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
@@ -618,11 +618,12 @@ def local_branch_verification_status(
     head_sha: str,
     workstream: Optional[str] = None,
     trail_db: Optional[Path] = None,
+    exclude: Collection[str] = (),
 ) -> dict[str, Any]:
     """Has the exact unpublished ``(repo, branch, head_sha)`` passed local verification? Read-only.
 
     Only Verification cards carrying the orchestrator-written ``Local branch target:`` stamp for that
-    branch and full SHA (and ``- Repository:`` line for ``repo``) count. When a high-rigor panel exists
+    branch and full SHA (and ``- Repository:`` line for ``repo``) count, less the ``exclude`` ids (another Unit's). When a high-rigor panel exists
     its newest round decides: ``summarize_panel`` with the lane roster from ``spawn_verify`` must reach
     ``consensus: pass`` with ``merge_allowed`` and no missing lane (an unknown roster fails closed).
     Otherwise the standard pair needs a ``done`` ``verify-code`` and a ``done`` ``verify-behavior``
@@ -645,6 +646,7 @@ def local_branch_verification_status(
     if state != "ok":
         return _status_result(reason=_KANBAN_UNAVAILABLE[state])
 
+    tasks = [t for t in tasks if str(t["id"]) not in exclude]
     matched = _match_local_verify_cards(tasks, runs_by_task, branch=branch, sha=sha, repo_key=repo_key)
     if not matched:
         return _status_result(reason=f"No local verification cards found for {branch} at {sha}.")

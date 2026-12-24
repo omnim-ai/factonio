@@ -49,6 +49,16 @@ Every subcommand also accepts `--json` for machine-readable output. The [Manual]
 | `hermes factonio metrics [--range 1d\|3d\|7d\|30d\|90d\|all] [--workstream W] [--repo R] [--history] [--snapshot] [--source S] [--since S] [--limit N] [--json]` | Show factory KPIs; `--snapshot` appends a factory-wide snapshot to `trail.db`; `--history` lists long-term snapshots oldest -> newest as `{snapshots, summary, filters}` |
 | `hermes factonio telemetry [--export off\|file\|http\|both] [--endpoint URL \| --clear-endpoint] [--file-path PATH \| --clear-file-path] [--json]` | Show the resolved OTLP trace export settings from the root `config.yaml` (mode and source, endpoint and its `/v1/traces` URL, file sink, active sinks, the count of auth headers from `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS` (never a name or value), compression, warnings); `--json` prints `{ok, updated, otlp_export: {value, effective, source}, otlp_endpoint: {value, traces_url, source}, otlp_file: {path, source}, sinks: {file, http}, auth_header_env, auth_headers_configured, compression, warnings, otlp_spec_version}`; read-only without flags. Any write flag is owner-only (exit 1 `owner-only` in worker context, checked before any value is validated) and an invalid value exits 1 with nothing written (an invalid endpoint is never echoed); `--clear-endpoint` unsets the endpoint and `--clear-file-path` restores the default `traces/factory-traces.jsonl` |
 
+### Which Verify round decides a landing
+
+`land-change`, `factonio_land_change` and `POST /land-change` land one Unit's work, and that Unit's last recorded Verify round decides. Another Unit's or Workstream's round of the same Change neither clears nor blocks it, and an older round never stands in for the last one. A repeated Verify request reads the same round.
+
+- One Unit reviewed the Change: nothing more to pass.
+- Several Workstreams reviewed it: pass `--workstream` (`workstream`).
+- Several Units of one Workstream reviewed it: pass `--card-id` (`card_id`) with any Verify Card of the Unit to land. The Card names the Unit, never an older round.
+
+When these do not prove one Unit, the landing is refused with the reason: exit `1`, or HTTP `409`. CI, reviews, Mechanical Verification, deferred criteria, pauses and the owner's approval still apply to the whole Change.
+
 ## Agent tools (toolset `factonio`)
 
 Owner and Orchestrator sessions register all 21 tools below. A `factonio` worker profile or Kanban worker run registers only the worker-safe set (`agent_tools.WORKER_SAFE_TOOLS`: `factonio_change_gate`, `factonio_log_decision`, `factonio_request_intervention`). The [Manual](https://factonio.omnim.ai/docs/reference/agent-tools/#agent-tools) lists them.
