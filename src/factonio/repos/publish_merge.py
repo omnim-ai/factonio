@@ -89,10 +89,10 @@ from .publish_verify import (
     card_header,
     countersign_acceptance as countersign_acceptance,
     exact_head_proof,
-    head_binding,
     infer_merge_trail_context as infer_merge_trail_context,
-    journey_receipt_refusal,
+    local_gate_refusal,
     local_verification_refusal as local_verification_refusal,
+    local_verify_gate,
     local_verify_outcome as local_verify_outcome,
     verify_gate,
     verify_state_outcome as verify_state_outcome,
@@ -701,26 +701,6 @@ def _refusal(res: dict[str, Any], error: str, *, refused: bool = True) -> dict[s
     return res
 
 
-def _local_gate(full_repo: str, branch: str, sha: str, base: Optional[str], workstream: Optional[str],
-                card_id: Optional[str] = None) -> tuple[Optional[str], VerifyOutcome]:
-    """``(countersign id, outcome)`` of a local branch's verification at exactly ``sha`` against ``base``, refused
-    first (no countersign covers it) by a stale journey receipt at ``sha`` (`journey_receipt_refusal`)."""
-    journey = journey_receipt_refusal(full_repo, branch, [sha], base, entry_checkout(get_repo(full_repo)))
-    if journey is not None:
-        return None, VerifyOutcome(journey)
-    outcome = local_verify_outcome(full_repo, branch, sha, base, workstream, landing_claim(workstream, card_id))
-    if outcome.refusal is None:
-        return None, outcome
-    bind = head_binding(sha, allow_patch_continuity=False, cwd=None, base_branch=base)
-    return countersign_acceptance(outcome, full_repo=full_repo, change_id=branch, live_head=sha, bind=bind), outcome
-
-
-def _local_refusal(full_repo: str, branch: str, sha: str, base: Optional[str], workstream: Optional[str],
-                   card_id: Optional[str]) -> Optional[str]:
-    accepted, outcome = _local_gate(full_repo, branch, sha, base, workstream, card_id)
-    return None if accepted else held_refusal(outcome)
-
-
 def _verify_outcome(
     entry: dict[str, Any], gate: dict[str, Any], sha: str, workstream: Optional[str], card_id: Optional[str] = None,
 ) -> tuple[Optional[str], VerifyOutcome]:
@@ -728,7 +708,7 @@ def _verify_outcome(
     against its base; a merge request's Verify / Panel state, as for a GitHub PR."""
     full_repo, base = str(entry["repo"]), gate.get("base_branch")
     if gate.get("forge") == "local":
-        return _local_gate(full_repo, str(gate["change_id"]), sha, base, workstream, card_id)
+        return local_verify_gate(full_repo, str(gate["change_id"]), sha, base, workstream, card_id)
     return verify_gate(full_repo, int(gate["change_id"]), live_head=sha, allow_patch_continuity=False,
                        cwd=entry_checkout(entry), base_branch=base, claim=landing_claim(workstream, card_id))
 
@@ -769,7 +749,7 @@ def _bind_local_workstream(res: dict[str, Any], entry: dict[str, Any], gate: dic
     full_repo, branch, base = str(entry["repo"]), str(gate["change_id"]), gate.get("base_branch")
     _, tasks, _ = query_local_verify_cards(resolve_kanban_db_path(), branch=branch)
     candidates = sorted({task_workstream(t) for t in tasks} - {""})
-    verified = [ws for ws in candidates if _local_refusal(full_repo, branch, sha, base, ws, card_id) is None]
+    verified = [ws for ws in candidates if local_gate_refusal(full_repo, branch, sha, base, ws, card_id) is None]
     if len(verified) > 1:
         return (f"{branch!r} at {sha} is verified in several workstreams ({', '.join(verified)}); "
                 "pass workstream explicitly to choose the delivery unit this landing settles")
@@ -777,7 +757,7 @@ def _bind_local_workstream(res: dict[str, Any], entry: dict[str, Any], gate: dic
         res["workstream"] = verified[0]
         return None
     if candidates:
-        lone = _local_refusal(full_repo, branch, sha, base, None, card_id) if card_id or len(candidates) == 1 else None
+        lone = local_gate_refusal(full_repo, branch, sha, base, None, card_id) if card_id or len(candidates) == 1 else None
         return lone or (
             f"{branch!r} at {sha} is not verified within any single workstream; pass workstream explicitly")
     return None

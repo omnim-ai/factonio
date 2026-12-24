@@ -11,6 +11,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
+from ..config.config import get_repo
 from ..metrics import card_targets, classify_phase
 from ..foundation.store_kanban import (
     query_local_verify_cards,
@@ -27,6 +28,7 @@ from ..trail.countersign import (
 )
 from ..foundation.validators import is_full_sha
 from .absorption import exact_verified_head
+from .forge import entry_checkout
 from .round_scope import CardRuns as CardRuns
 from .round_scope import LandingRound, landing_claim, read_landing_round
 from ..verification.panel import (
@@ -53,7 +55,7 @@ from ..foundation.vocabulary import (
 )
 from .git_ops import remote_branch_commit, verify_commit, verify_patch_continuity
 from ..verification.deferred_criteria import LAND_STORES, store_loss_refusal
-from ..verification.land_gate import VerifyOutcome
+from ..verification.land_gate import VerifyOutcome, held_refusal
 from ..verification.rounds import SubjectClaim
 
 
@@ -699,6 +701,26 @@ def local_verify_outcome(
     problem = _local_round_problem(found, sha, target_base, outcome) if refusal is None or outcome.countersignable else None
     return outcome if problem is None else VerifyOutcome(f"Not locally verified at {sha}: {problem}",
                                                          round_id=outcome.round_id)
+
+
+def local_verify_gate(full_repo: str, branch: str, sha: str, base: Optional[str], workstream: Optional[str],
+                      card_id: Optional[str] = None) -> tuple[Optional[str], VerifyOutcome]:
+    """``(countersign id, outcome)`` of a local branch's verification at exactly ``sha`` against ``base``, refused
+    first (no countersign covers it) by a stale journey receipt at ``sha`` (`journey_receipt_refusal`)."""
+    journey = journey_receipt_refusal(full_repo, branch, [sha], base, entry_checkout(get_repo(full_repo)))
+    if journey is not None:
+        return None, VerifyOutcome(journey)
+    outcome = local_verify_outcome(full_repo, branch, sha, base, workstream, landing_claim(workstream, card_id))
+    if outcome.refusal is None:
+        return None, outcome
+    bind = head_binding(sha, allow_patch_continuity=False, cwd=None, base_branch=base)
+    return countersign_acceptance(outcome, full_repo=full_repo, change_id=branch, live_head=sha, bind=bind), outcome
+
+
+def local_gate_refusal(full_repo: str, branch: str, sha: str, base: Optional[str], workstream: Optional[str],
+                       card_id: Optional[str]) -> Optional[str]:
+    accepted, outcome = local_verify_gate(full_repo, branch, sha, base, workstream, card_id)
+    return None if accepted else held_refusal(outcome)
 
 
 def _local_round_problem(found: LandingRound, sha: str, target_base: Optional[str],
