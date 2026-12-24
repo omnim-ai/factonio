@@ -863,13 +863,60 @@ A hook that cannot share the machine runs alone first ([Manual](https://factonio
 
 ### Hook resource requests
 
-A hook can declare that it needs slots of one named host resource.
+A hook can declare that it needs slots of one named host resource. The project says what a suite needs. The host owner says how many slots the machine has. Runs that share one root `HERMES_HOME` (every profile, Repository, Worktree and Workstream) then take turns.
 
-- `"resource": {"name": "browser", "slots": 2}` on schema-v3+ hooks. Both fields are required and no other is allowed. `name` matches `[a-z][a-z0-9_]{0,47}` and `slots` is an integer from 1 to 4096. v2 and verify.md hooks may not declare it.
-- The request never sets capacity: that belongs to the host owner. `harness check` validates a request without reading this host's capacity.
-- Declaring, editing, moving or dropping a request changes the owner approval digest (`hook_resources`), and a run cannot drop it from an approved hook. Host capacity is not part of the digest.
-- **Not executable yet:** this version cannot reserve slots, so a hook with a request is refused even when approved (`hook did not run: this Factonio version cannot reserve host resource <name>`). A required one fails the run.
-- A hook scheduled in `hook_batches` may declare a request: while requests are refused, a required one stops every later batch.
+**1. The host owner defines the pools** in `<root HERMES_HOME>/plugin-data/factonio/resources.json`. It must be a regular file you own, with one link, that group and others cannot write (`chmod 600`):
+
+```json
+{"browser": 2, "fixed_port": 1}
+```
+
+**2. The project declares the need** on schema-v3+ hooks:
+
+```json
+{"name": "e2e", "kind": "custom", "command": "make e2e", "timeout": 900, "resource": {"name": "browser", "slots": 1}}
+```
+
+- Both fields are required and no other is allowed. `name` matches `[a-z][a-z0-9_]{0,47}` and `slots` is an integer from 1 to 4096. v2 and verify.md hooks may not declare it.
+- The request never sets capacity. `harness check` validates a request without reading this host's capacity.
+- Declaring, editing, moving or dropping a request changes the owner approval digest (`hook_resources`), so the owner approves again. A run cannot drop it from an approved hook. Host capacity is not part of the digest.
+
+**3. The suite uses its slot numbers.** Its command, and only that of a hook with a request, receives:
+
+- `FACTONIO_RESOURCE_NAME`, e.g. `browser`.
+- `FACTONIO_RESOURCE_SLOTS`, the granted numbers, ascending and comma-separated, e.g. `0` or `0,1`. Numbers start at 0, stay below the capacity and are never shared by two running jobs. The lowest free ones are granted first.
+
+Factonio hands out numbers, not ports or browsers. The project maps them:
+
+```sh
+# Two browser slots: each suite gets its own debugging port and profile.
+chromium --remote-debugging-port=$((9222 + FACTONIO_RESOURCE_SLOTS)) --user-data-dir="/tmp/e2e-$FACTONIO_RESOURCE_SLOTS"
+```
+
+```json
+{"name": "api", "kind": "custom", "command": "make api-test PORT=8080", "resource": {"name": "fixed_port", "slots": 1}}
+```
+
+The second suite always uses port 8080, so its pool has one slot on every machine, however large.
+
+**Waiting.** Each pool is first come, first served: a request that does not fit holds back later ones for the same pool, and nothing else.
+
+- `hermes factonio resources` (`--json`) shows slots in use and every waiting request, from any terminal, also while a verification runs in the background.
+- A waiting hook is pending. Its wait counts toward neither `timeout_s` nor `duration_s`, and no receipt is written until every hook has finished. It keeps its slots for all `flake_runs` attempts and the report check.
+- It takes its slots first and the host lock of [exclusive hooks](#exclusive-hooks) second. A Repository listed in `unscheduled-hooks` still waits for its slots.
+- If a worker dies, its slots return once every process of its job has ended.
+
+**Refusals.** The command does not start, and the result reads `hook did not run: cannot reserve <n> slot(s) of host resource <name>: <reason>`. A required hook fails the run. An optional one is a warning, also on the Verify result (a reused receipt included) and in the Verify Cards. Reasons:
+
+- The host has no policy file or no such pool, the request is larger than the pool, or the policy or queue is invalid, unsafe or unreadable.
+- The run is not on the `host` runtime (`mise`, `devcontainer`) or not on Linux.
+- The run was started by another hook's command and no slot is free at once. Waiting could block both forever.
+
+**What uses the queue.** Declared hooks of `harness check --run-hooks`, Mechanical Verification, `run-mechanical-checks` and `harness init --prove`. Build Cards of a project with such a hook name `hermes factonio harness check . --run-hooks --json` as the one way to run its hooks.
+
+**What bypasses it.** Hooks without a request, setup, Doctor, probes, `mutation_proof` commands, CI jobs outside these commands, and anything run directly: `make e2e` in a terminal starts at once, even with every slot taken, and has no slot number.
+
+**Changing capacity.** Raising a pool is safe at any time. Before lowering or removing one, stop starting runs and wait until `hermes factonio resources` shows it unused. If live jobs no longer fit the file, requests are refused until they end or you restore the old value. Never delete `resource-queue/` while jobs run.
 
 ### Changed-files hand-off
 

@@ -18,7 +18,7 @@ from .check import check_harness, formal_in_sync
 from .failure_log import collect_hook_runs, failed_hook_runs, with_full_streams
 from .journey_acceptance import ACCEPTED_KEY, valid_acceptance
 from .public_evidence import (
-    declared_names, public_check_errors, public_error, required_inventory, shown_name, withheld_names,
+    declared_names, not_run_reason, public_check_errors, public_error, required_inventory, shown_name, withheld_names,
 )
 from .runtime_parts.fs_primitives import facade, make_tree_writable
 from .runtime_parts.git_repo import resolve_repo
@@ -294,20 +294,24 @@ def host_suffix(host: Any) -> str:
             f"{cpus if type(cpus) is int else '?'} CPUs, {lock} lock after {_one_decimal(host.get('lock_wait_s'))} s wait")
 
 
-def failing_hook_error(entry: Mapping[str, Any]) -> Optional[str]:
+def failing_hook_error(entry: Mapping[str, Any], role: str = "Required") -> Optional[str]:
     """The public error line of one failing ``hook_results`` entry (with its `failing_hook_diagnostics`), ``None``
-    for a passing one: ``Required hook '<name>' exited <code>: <excerpt>`` (or ``timed out after <n>s``), then
+    for a passing one: ``Required hook '<name>' exited <code>: <excerpt>`` (or ``timed out after <n>s``, or
+    ``did not run: <reason>``), then
     ``; report: <first violation or error_code>`` when the hook has a failing report, ending with its `host_suffix`."""
     if entry.get("ok") is not False:
         return None
+    excerpt = entry.get("output_excerpt")
+    reason = not_run_reason(excerpt)
     if entry.get("timed_out") is True:
         why = f"timed out after {entry.get('timeout_s')}s"
+    elif entry.get("exit_code") is None and reason is not None:
+        why, excerpt = "did not run", reason
     elif entry.get("exit_code") is None:
         why = "failed without an exit code"
     else:
         why = f"exited {entry['exit_code']}"
-    excerpt = entry.get("output_excerpt")
-    line = f"Required hook '{shown_name(entry['name'])}' {why}" + (f": {excerpt}" if excerpt else "")
+    line = f"{role} hook '{shown_name(entry['name'])}' {why}" + (f": {excerpt}" if excerpt else "")
     report = next(iter(entry.get("report_violations") or []), None) or entry.get("report_error_code")
     return line + (f"; report: {report}" if report else "") + host_suffix(entry.get("host"))
 
@@ -323,6 +327,17 @@ def optional_hook_evidence(chk: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"name": r["name"], "ok": bool(r.get("ok")), **_hook_timing(r)}
             for r in ((chk.get("hook_results") or {}).get("results") or [])
             if isinstance(r, dict) and r.get("optional") is True and r.get("name")]
+
+
+def optional_not_run(chk: Mapping[str, Any], worktree_paths: Sequence[str], hidden: Sequence[str]) -> list[str]:
+    """One public warning per optional hook that did not run, e.g. because its host resource was denied."""
+    names = withheld_names(declared_names(chk.get("hooks")))
+    lines = [failing_hook_error({"name": r["name"], "ok": False,
+                                 **failing_hook_diagnostics(r, worktree_paths, hidden, names)}, "Optional")
+             for r in ((chk.get("hook_results") or {}).get("results") or [])
+             if isinstance(r, dict) and r.get("optional") is True and r.get("name") and r.get("exit_code") is None
+             and not_run_reason(r.get("stderr")) is not None]
+    return [line for line in lines if line]
 
 
 def _path_spellings(path: Path) -> tuple[str, ...]:
@@ -397,6 +412,7 @@ def run_mechanical_checks(
     required_hooks, hook_results = hook_evidence(with_full_streams(chk, failed_hook_runs(runs, chk)),
                                                  worktree_paths=_path_spellings(target["path"]), hidden=hidden)
     gate = public_gate(chk.get("gate_loosening") or {}, (), hidden)
+    warnings = optional_not_run(chk, _path_spellings(target["path"]), hidden)
     return {
         "ok": ok,
         "ran": True,
@@ -407,6 +423,7 @@ def run_mechanical_checks(
         "mechanical_checks_result": {"ran": True, "ok": ok, **flags},
         "holdout_scenarios": scenarios,
         "errors": public_check_errors(chk, hidden),
+        **({"warnings": warnings} if warnings else {}),
         **({} if clean_unit is None else {"unit": clean_unit}),
         **({"gate_loosening": gate} if "loosened_journeys" in gate else {}),
     }
