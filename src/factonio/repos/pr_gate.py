@@ -11,9 +11,10 @@ from typing import Any, Mapping, Optional
 from ..config.config import get_repo, resolve_overlap_rebase_policy
 from ..harness import check_formal_specs_at_commit
 from ..summaries import enqueue_best_effort
-from ..foundation.validators import normalize_repo, validate_default_branch
+from ..foundation.validators import normalize_repo, validate_branch_field, validate_default_branch
 from ..foundation.vocabulary import scrub_loosening_hints
 from ..verification.deferred_criteria import CHECK_CONCLUSIONS
+from ..verification.land_gate import base_refusal
 from .git_ops import (
     assess_trunk_drift,
     fetch_branch,
@@ -831,3 +832,31 @@ def _inspect_stack_gate(
         "ready_to_merge": len(run) == len(prs) and not cycle,
         "gates": {str(n): gates[n] for n in order},
     }
+
+
+def pin_refusal(gate: dict[str, Any], base_branch: Optional[str], source_branch: Optional[str]) -> Optional[str]:
+    """Why the inspected Change is no longer the approved landing: its live base or source branch differs from the
+    pinned one (``None``: it is, nothing is pinned, or the inspection failed, which its own refusal reports)."""
+    if not gate.get("ok"):
+        return None
+    refusal = base_refusal(gate, base_branch)
+    if refusal is None and source_branch is not None and gate.get("head_branch") != source_branch:
+        refusal = (f"Source mismatch: landing was approved from {source_branch!r}, but the change now comes from "
+                   f"{gate.get('head_branch')!r}; request a new approval")
+    return refusal
+
+
+def validate_pins(base_branch: Optional[str], source_branch: Optional[str]) -> None:
+    """``ValueError`` unless each pinned branch is a plain branch name (``None``: not pinned)."""
+    for value, field in ((base_branch, "expected_base_branch"), (source_branch, "expected_source_branch")):
+        if value is not None:
+            validate_branch_field(value, field)
+
+
+def report_retarget(res: dict[str, Any], base_branch: Optional[str]) -> None:
+    """A confirmed merge whose forge readback names another base than the pinned one stays ``merged`` but not ``ok``."""
+    merged_base = res.get("merged_base_branch")
+    if res.get("merged") and base_branch is not None and merged_base and merged_base != base_branch:
+        error = (f"merged onto {merged_base!r}, not the approved base {base_branch!r}: the change was retargeted "
+                 "just before the merge; do not land it again")
+        res.update(ok=False, error=f"{res['error']}; {error}" if res.get("error") else error)

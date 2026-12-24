@@ -340,6 +340,28 @@ class TestGitHubAdapter(unittest.TestCase):
         self.assertEqual([c.change_id for c in listed], [2])
         argv = script.calls[0][0]
         self.assertEqual((argv[argv.index("--limit") + 1], argv[-2:]), ("1001", ["--base", "a"]))
+        with self.assertRaisesRegex(ForgeError, "without its base branch"):
+            Script((["gh", "pr", "list"], [{**rows[1], "baseRefName": None}])).run(
+                self.gh.list_open_changes, self.repo, base_branch="a")
+        for pull, exists in (({"headRef": None}, False), ({"headRef": {"name": "a"}}, True), ({}, None)):
+            script = Script((["gh", "api", "graphql"], {"data": {"repository": {"pullRequest": pull}}}))
+            self.assertIs(script.run(self.gh.source_branch_exists, self.repo, 7), exists)
+        plain = {"branchProtectionRule": None, "refUpdateRule": None, "rules": {"totalCount": 0}}
+        for ref, protected in (
+            (plain, False), ({**plain, "branchProtectionRule": {"id": "x"}}, True),
+            ({**plain, "refUpdateRule": {"pattern": "release"}}, True), ({**plain, "rules": {"totalCount": 1}}, True),
+            ({**plain, "rules": None}, None), ({**plain, "rules": {"totalCount": True}}, None),
+            ({"rules": {"totalCount": 0}}, None), (None, None), ("release", None),
+        ):
+            with self.subTest(ref=ref):
+                script = Script((["gh", "api", "graphql"], {"data": {"repository": {"pullRequest": {"headRef": ref}}}}))
+                self.assertIs(script.run(self.gh.source_branch_protected, self.repo, 7), protected)
+        for pull in ({}, None):
+            script = Script((["gh", "api", "graphql"], {"data": {"repository": {"pullRequest": pull}}}))
+            self.assertIsNone(script.run(self.gh.source_branch_protected, self.repo, 7))
+        with self.assertRaises(ForgeError):
+            Script((["gh", "api", "graphql"], {"errors": [{"type": "FORBIDDEN"}], "data": {"repository": {
+                "pullRequest": {"headRef": plain}}}})).run(self.gh.source_branch_protected, self.repo, 7)
         with self.assertRaisesRegex(ForgeError, "more than 1000 open pull requests"):
             Script((["gh", "pr", "list"], rows * 501)).run(self.gh.list_open_changes, self.repo)
         every = [{**rows[0], "state": "MERGED", "isCrossRepository": False},
@@ -711,6 +733,13 @@ class TestGitLabAdapter(unittest.TestCase):
                (GLAB_API, _mr(target_branch="dev"))).run(self.gl.retarget_change, self.repo, 7, "dev")
         with self.assertRaises(ForgeError):
             Script((["glab", "api"], {}), (GLAB_API, _mr())).run(self.gl.retarget_change, self.repo, 7, "dev")
+        for answer, exists in (({}, True), ((1, "HTTP 404"), False), ((1, "HTTP 500"), None)):
+            script = Script((GLAB_API, _mr()), (["glab", "api", "--method", "GET"], answer))
+            self.assertIs(script.run(self.gl.source_branch_exists, self.repo, 7), exists)
+            self.assertIn("/repository/branches/", script.calls[1][0][4])
+        for answer, protected in (({"protected": True}, True), ({"protected": False}, False), ({}, None)):
+            script = Script((GLAB_API, _mr()), (["glab", "api", "--method", "GET"], answer))
+            self.assertIs(script.run(self.gl.source_branch_protected, self.repo, 7), protected)
         meta = Script((GLAB_API + ["projects/grp%2Fsub%2Fsvc"], {
             "default_branch": "main", "visibility": "internal", "only_allow_merge_if_pipeline_succeeds": True,
             "merge_method": "rebase_merge"})).run(self.gl.inspect_repo, self.repo)
@@ -1445,6 +1474,9 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertIn("timed out after 30 seconds", res.error)
         self.assertEqual(_git(self.cwd, "rev-parse", "feat/y"), self.head)
         self.assertIsNone(self.local.retarget_change(self.repo, "feat/x", "main"))
+        self.assertEqual([self.local.source_branch_exists(self.repo, b, checkout=self.cwd) for b in ("main", "gone")],
+                         [True, False])
+        self.assertIsNone(self.local.source_branch_protected(self.repo, "main"))
         with self.assertRaises(ValueError):
             self.local.retarget_change(self.repo, "feat/x", "-x")
 

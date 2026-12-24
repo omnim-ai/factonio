@@ -418,6 +418,8 @@ class _Landing:
         landed = LandResult(ok=True, change_id=21, method="squash", merged=True, landed_sha=OTHER,
                             merged_base_branch=merged_base or base)
         with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=state), \
+                mock.patch.multiple(GitLabForgeAdapter, list_open_changes=lambda *_a, **_k: (),
+                                    source_branch_exists=lambda *_a, **_k: True), \
                 mock.patch.object(GitLabForgeAdapter, "land_change", return_value=landed) as land:
             yield lambda: land.call_count
 

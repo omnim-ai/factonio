@@ -28,6 +28,10 @@ SETTLE_S = 1.0
 CANCEL_S = 5.0
 
 
+class JobLost(ResourceError):
+    """The command may have run, but its supervisor was lost before it reported an outcome."""
+
+
 def _settle(guardian: subprocess.Popen[bytes], timeout: float) -> None:
     """Reap the guardian, in the background when the job outlives ``timeout``."""
     try:
@@ -43,7 +47,7 @@ def _supervised(request: bytes, lease_fd: int) -> bytes:
             [sys.executable, "-I", "-S", str(GUARDIAN)], cwd="/", env=minimal_subprocess_env(), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lease_fd,))
     except OSError as exc:
-        raise ResourceError(f"the command did not run: its supervisor could not start: {exc.strerror}") from exc
+        raise ResourceError(f"its supervisor could not start: {exc.strerror}") from exc
     assert guardian.stdin is not None and guardian.stdout is not None
     try:
         with guardian.stdout:
@@ -56,21 +60,21 @@ def _supervised(request: bytes, lease_fd: int) -> bytes:
         raise
     _settle(guardian, SETTLE_S)
     if guardian.returncode is not None and guardian.returncode > 0:  # it fails only before the command starts
-        raise ResourceError("the command did not run: this host cannot supervise its processes")
+        raise ResourceError("this host cannot supervise its processes")
     return reply
 
 
 def run_managed_command(command: Any, cwd: Union[str, Path], timeout: Union[int, float],
-                        env: Optional[Mapping[str, str]], lease: ResourceLease, *,
+                        env: Optional[Mapping[str, str]], lease: Optional[ResourceLease], *,
                         max_output_chars: int = MAX_OUTPUT_CHARS) -> dict[str, Any]:
     """`git_cli.run_process_captured` for a command that uses ``lease``'s granted slots, which it finds in
-    `RESOURCE_NAME_ENV` and `RESOURCE_SLOTS_ENV` (ascending, comma-separated). `ResourceError` when it cannot be
-    supervised or its outcome was lost. The caller still closes ``lease``; that frees the slots only once the job is
+    `RESOURCE_NAME_ENV` and `RESOURCE_SLOTS_ENV` (ascending, comma-separated). `ResourceError` when it did not
+    run because it holds no slots or cannot be supervised, `JobLost` when its outcome was lost. The caller still closes ``lease``; that frees the slots only once the job is
     gone. A descendant that outlives a command that finished keeps them until it exits."""
-    if lease.fd is None or not lease.granted:
-        raise ResourceError("the command did not run: it holds no granted resource slots")
+    if lease is None or lease.fd is None or not lease.granted:
+        raise ResourceError("it holds no granted resource slots")
     if sys.platform != "linux":
-        raise ResourceError("the command did not run: resource slots need Linux process supervision")
+        raise ResourceError("resource slots need Linux process supervision")
     child_env = {**(minimal_subprocess_env() if env is None else env), RESOURCE_NAME_ENV: lease.request.name,
                  RESOURCE_SLOTS_ENV: ",".join(map(str, sorted(lease.granted)))}
     request = {"command": command, "cwd": os.path.abspath(cwd), "timeout": timeout, "env": child_env,
@@ -79,7 +83,7 @@ def run_managed_command(command: Any, cwd: Union[str, Path], timeout: Union[int,
     try:
         result, streams = json.loads(reply)
     except (ValueError, RecursionError):
-        raise ResourceError("the command's supervisor was lost before it reported an outcome") from None
+        raise JobLost("the command's supervisor was lost before it reported an outcome") from None
     for out, err in streams:
         publish_full_streams(out, err)
     return result

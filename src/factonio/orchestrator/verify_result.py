@@ -85,6 +85,7 @@ def round_result(ctx: Mapping[str, Any], conn: Any, evidence: Mapping[str, Any],
         "mechanical_verify_status": receipt["status"],
         "mechanical_verify_decision_id": receipt["decision_id"],
         "mechanical_verify": receipt,
+        **({"warnings": list(receipt["warnings"])} if receipt.get("warnings") else {}),
         "spawned_cards": cards,
         **({"round_reused": True} if reused else {}),
     }

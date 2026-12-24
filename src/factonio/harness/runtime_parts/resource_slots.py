@@ -276,11 +276,13 @@ def enqueue(request: ResourceRequest) -> ResourceLease:
 
 
 @contextlib.contextmanager
-def resource_slots(request: ResourceRequest) -> Iterator[ResourceLease]:
-    """Wait for ``request`` to be admitted and hold its slots for the body; an exception while waiting withdraws it."""
+def resource_slots(request: ResourceRequest, on_wait: Callable[[], None] = lambda: None) -> Iterator[ResourceLease]:
+    """Wait for ``request`` to be admitted and hold its slots for the body; an exception while waiting withdraws it.
+    ``on_wait`` runs before every pause of the wait and may raise to give up."""
     lease = enqueue(request)
     try:
         while not lease.poll():
+            on_wait()
             time.sleep(POLL_SECONDS)
         yield lease
     finally:

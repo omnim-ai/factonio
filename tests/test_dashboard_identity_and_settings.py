@@ -581,6 +581,8 @@ class TestLandChangeRoute(unittest.TestCase):
             rows = [r for r in trail.query_decisions(limit=20) if r["decision"] == "land_change"]
             self.assertEqual(rows[0]["actor"], "human")
             self.assertEqual(rows[0]["evidence"]["expected_head_sha"], HEAD_SHA)
+            self.assertEqual(res.json()["child_protection"]["branch_action"], "kept")
+            self.assertEqual(rows[0]["evidence"]["child_protection"], res.json()["child_protection"])
 
     def test_local_forge_refusal_is_409_and_gh_failure_is_502(self):
         from fastapi import FastAPI
