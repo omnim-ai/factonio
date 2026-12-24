@@ -101,7 +101,7 @@ _PANEL_EVALUATE_FIELDS = _control_actions.PANEL_EVALUATE_FIELDS
 PANEL_ID_RE = _control_actions.PANEL_ID_RE
 _V2_DECISION_FIELDS = _v2_writes.V2_DECISION_FIELDS
 
-router = APIRouter()
+router = APIRouter(route_class=_v2_writes.DocumentedBodyRoute)
 Range = Literal["1d", "3d", "7d", "30d", "90d", "all"]
 
 
@@ -640,6 +640,7 @@ def _check_root_settings() -> None:
 @router.put("/v2/resources", responses={
     200: {"model": _schemas.ResourceReplacementResponse}, **{code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}},
     dependencies=[Depends(lambda: _resources.refuse_worker(_v2_error))])  # 403 before the query, body or pools are read
+@_v2_writes.documents_body(_schemas.ResourcePreviewRequest | _schemas.ResourceConfirmRequest)
 def v2_replace_resources(request: Request, payload: Any = Depends(_v2_unique_json_body)):
     """Owner-only replacement of the whole pool list: ``confirmed: false`` previews, then the same terms with
     ``confirmed: true`` and that ``preview`` save it (`resources.replace`); every refusal changes nothing."""

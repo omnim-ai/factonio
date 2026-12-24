@@ -151,6 +151,30 @@ class TestBoard(_Resources):
         self.assertEqual(self.board()["resources"][0]["name"], "browser")
 
 
+class TestOpenApi(_Resources):
+    def test_the_replacement_documents_both_steps_as_its_required_json_body(self) -> None:
+        spec = self.client.get("/openapi.json").json()
+        operation, schemas = spec["paths"][URL]["put"], spec["components"]["schemas"]
+        body = operation.get("requestBody", {})
+        self.assertIs(body.get("required"), True)
+        self.assertEqual(set(body["content"]), {"application/json"})
+        self.assertEqual(body["content"]["application/json"]["schema"]["anyOf"],
+                         [{"$ref": f"#/components/schemas/{name}"}
+                          for name in ("ResourcePreviewRequest", "ResourceConfirmRequest")])
+        shared = {"revision", "resources", "confirmed"}
+        for name, fields, confirmed in (("ResourcePreviewRequest", shared, False),
+                                        ("ResourceConfirmRequest", shared | {"preview"}, True)):
+            model = schemas[name]
+            self.assertEqual((set(model["properties"]), set(model["required"])), (fields, fields))
+            self.assertIs(model["additionalProperties"], False)
+            self.assertIs(model["properties"]["confirmed"]["const"], confirmed)
+            self.assertEqual(model["properties"]["resources"]["items"], {"$ref": "#/components/schemas/ResourceLimitV2"})
+        self.assertEqual(set(schemas["ResourceLimitV2"]["properties"]), {"name", "capacity"})
+        self.assertNotIn("parameters", operation)
+        self.assertEqual(set(operation["responses"]), {"200", "403", "409", "422", "503"})
+        self.assertNotIn("requestBody", spec["paths"][URL]["get"])
+
+
 class TestWorkerRefusal(_Resources):
     def test_a_worker_reads_but_every_replacement_is_refused_before_anything_is_parsed(self) -> None:
         self.policy(browser=2)

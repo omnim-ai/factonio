@@ -6,9 +6,10 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
-from typing import Any, Callable, Optional
+from typing import Annotated, Any, Callable, Coroutine, Optional
 
-from fastapi import Request
+from fastapi import Body, Request, Response
+from fastapi.routing import APIRoute
 
 from . import bootstrap, validation
 
@@ -127,6 +128,28 @@ async def json_body(request: Request, error: Callable[[int, str, str], Exception
     except (ValueError, RecursionError):
         unique = " with unique keys" if pairs_hook else ""
         raise error(422, "invalid_request", f"Request body must be valid UTF-8 JSON{unique}.") from None
+
+
+def documents_body(model: Any) -> Callable[[Any], Any]:
+    """Publish ``model`` as the required JSON request body of an endpoint that reads its body through `json_body`."""
+    def mark(endpoint: Any) -> Any:
+        endpoint.documented_body = model
+        return endpoint
+    return mark
+
+
+class DocumentedBodyRoute(APIRoute):
+    """A route whose `documents_body` model is in the OpenAPI only. The handler is built before ``body_field`` is set:
+    a declared body would make FastAPI parse it ahead of every dependency, so ahead of a route's ``403``."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+        model = getattr(self.endpoint, "documented_body", None)
+        if model is not None:
+            def documented(payload: Any) -> None: ...  # annotated below: ``model`` is a value
+            documented.__annotations__ = {"payload": Annotated[model, Body()]}
+            self.body_field = APIRoute("/", documented).body_field
+        return handler
 
 
 def is_json_media_type(content_type: Optional[str]) -> bool:
