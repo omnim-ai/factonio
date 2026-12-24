@@ -52,6 +52,7 @@ class ResultRow(NamedTuple):
     kind: Optional[str]  # its own or the only one its label can have, else ``None``
     optional: bool  # every declared hook it can be is optional
     repeated: bool  # beyond the declared hooks of its label
+    required: bool  # certainly one of the declared required hooks: within their number, its kind not contradicted
 
 
 class HookTally(NamedTuple):
@@ -97,6 +98,16 @@ def _one_hook(outcomes: Sequence[Outcome]) -> Outcome:
     return next(iter(kinds)) if len(kinds) == 1 else None, all(ok for _, ok in outcomes)
 
 
+def _declared_once(declared: Counter[Slot], outcomes: Sequence[Outcome]) -> Sequence[Outcome]:
+    """``outcomes`` as distinct hooks: every result of a public name declared once is that hook's (`_one_hook`), of
+    the declared kind unless all of them contradict it."""
+    if len(outcomes) < 2 or sum(declared.values()) != 1:
+        return outcomes
+    (declared_kind, _), = +declared
+    kind = next((k for k, _ in outcomes if k in (None, declared_kind)), outcomes[0][0])
+    return [(kind, _one_hook(outcomes)[1])]
+
+
 class _Group:
     """The declared hooks and the results sharing one label: typed results settle their kind first, the rest are
     credited against the slots still open."""
@@ -104,6 +115,7 @@ class _Group:
     def __init__(self, declared: Counter[Slot], outcomes: Sequence[Outcome], distinct: bool) -> None:
         """``distinct``: every result is another hook, so those beyond ``declared`` were omitted (`_omitted`)."""
         self.declared = sum(declared.values())
+        outcomes = outcomes if distinct else _declared_once(declared, outcomes)
         self.omitted: Counter[Slot] = _omitted(declared, outcomes) if distinct else Counter()
         self.slots = slots = declared + self.omitted
         self.required = sum(n for (_, optional), n in slots.items() if not optional)
@@ -143,12 +155,14 @@ class _Group:
         self.formal_possible += min(formal, passes)
 
     def row(self, kind: Optional[str], position: int) -> ResultRow:
+        optional = {slot[1] for slot in self.slots if kind is None or slot[0] in (None, kind)}
+        required = position < self.declared and optional == {False}
         open_kinds = {k for (k, _), n in self.open.items() if n > 0}
         if kind is None and len(open_kinds) == 1:
             kind = next(iter(open_kinds))
         same = [slot for slot in self.slots if slot[0] == kind] or list(self.slots)
         return ResultRow(kind, bool(same) and all(optional for _, optional in same),
-                         position >= max(1, self.declared))
+                         position >= max(1, self.declared), required)
 
 
 def _overlap(nameless: Counter[Slot], omitted: Counter[Slot]) -> tuple[int, int, int]:

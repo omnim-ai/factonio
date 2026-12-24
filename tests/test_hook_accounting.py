@@ -6,7 +6,10 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import shutil
 import unittest
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
@@ -82,6 +85,10 @@ class TestTally(unittest.TestCase):
             with self.subTest(results=results):
                 self.assertEqual(ha.tally_hooks([lint], results)[:2], (passed, 1))
         self.assertEqual(ha.tally_hooks([_need(CUSTOM), _need(CUSTOM, optional=True)], [_done(True, CUSTOM)])[:2], (0, 1))
+        for results, counts in (([_done(True, FORMAL, "m")] * 2, (1, 1, 0, 0)),
+                                ([_done(True, FORMAL, "m"), _done(False, FORMAL, "m")], (0, 1, 0, 0)),
+                                ([_done(True, CUSTOM, "m")] * 2, (0, 1, 0, 0))):
+            self.assertEqual(ha.tally_hooks([_need(FORMAL, "m")], results)[:4], counts)
 
     def test_a_recorded_result_the_inventory_omits_is_one_more_requirement(self) -> None:
         lint, model, hidden = _need(CUSTOM, "lint"), _need(FORMAL), _need(CUSTOM, None)
@@ -208,9 +215,15 @@ class TestTally(unittest.TestCase):
             ("fail", [model], [_done(True, FORMAL, "m")], "fail"), (None, [model], [_done(False, FORMAL, "m")], None),
             ("pass", [_need(FORMAL), _need(CUSTOM)], [_done(True)], "pass"),
             ("pass", [_need(FORMAL), _need(CUSTOM)], [_done(False)], None),
+            # Every result of a public name is one hook's, which passed only when none failed.
+            ("pass", [model], [_done(False, FORMAL, "m"), _done(True, FORMAL, "m")], "fail"),
+            ("pass", [model], [_done(True, FORMAL, "m"), _done(False, None, "m")], "fail"),
+            ("pass", [model], [_done(True, FORMAL, "m")] * 2, "pass"),
+            ("pass", [_need(FORMAL)], [_done(False, FORMAL), _done(True, FORMAL)], "fail"),
         ):
             with self.subTest(status=status, hooks=hooks, results=results):
-                self.assertEqual(ha.recorded_formal(status, ha.tally_hooks(hooks, results)), served)
+                for order in itertools.permutations(results):
+                    self.assertEqual(ha.recorded_formal(status, ha.tally_hooks(hooks, list(order))), served)
 
 
 class TestLiveSnapshot(unittest.TestCase):
@@ -309,8 +322,36 @@ class TestLiveClaims(unittest.TestCase):
         many = [(f"h{i}", CUSTOM, False, 60) for i in range(MAX_LIVE_HOOKS)]
         entry = self._live(_planned(*many, ("late", CUSTOM, False, 60), ("model", FORMAL, False, 60)),
                            *((name, True) for name, *_ in many), ("late", True), ("model", True))
-        self.assertEqual(counts(entry), (MAX_LIVE_HOOKS, MAX_LIVE_HOOKS + 2, MAX_LIVE_HOOKS, MAX_LIVE_HOOKS + 1))
-        self.assertNotIn(entry["formal_spec"], ("pass", "skipped"))
+        self.assertEqual(counts(entry), (MAX_LIVE_HOOKS + 2, MAX_LIVE_HOOKS + 2, MAX_LIVE_HOOKS + 1, MAX_LIVE_HOOKS + 1))
+        self.assertEqual((entry["formal_spec"], len(entry["hooks"])), ("pass", MAX_LIVE_HOOKS))
+
+    def test_a_required_hook_beyond_the_listed_ones_is_credited_only_with_what_it_did(self) -> None:
+        from factonio.projections.unit_history import mechanical_run
+        from factonio.trail.live_progress import MAX_LIVE_HOOKS
+
+        many = [(f"h{i}", CUSTOM, False, 60) for i in range(MAX_LIVE_HOOKS)]
+        plan = _planned(*many, ("extra", CUSTOM, True, 60), ("private/late", CUSTOM, False, 60), ("model", FORMAL, False, 60))
+        for finished, passed, formal in (
+            ((), 0, "queued"), ((("private/late", True),), 1, "queued"), ((("private/late", True),) * 2, 1, "queued"),
+            ((("private/late", False), ("model", True)), 0, "pass"), ((("private/late", True), ("model", False)), 1, "fail"),
+            ((("extra", True), ("unknown", True)), 0, "queued"),
+        ):
+            with self.subTest(finished=finished):
+                entry = self._live(plan, *finished)
+                run = mechanical_run(entry)
+                self.assertEqual((run["harness_passed"], run["harness_total"], entry["formal_spec"]),
+                                 (passed, MAX_LIVE_HOOKS + 1, formal))
+                self.assertEqual((entry["counts"]["harness_total"], len(entry["hooks"])), (MAX_LIVE_HOOKS + 2, MAX_LIVE_HOOKS))
+                self.assertNotIn("late", json.dumps(entry))
+
+    def test_a_running_unlisted_hook_keeps_the_snapshot_fresh_for_its_own_timeout(self) -> None:
+        from factonio.trail.live_progress import MAX_LIVE_HOOKS, STALE_GRACE_S, apply_progress_event, max_stale_s, planned_names
+
+        plan = _planned(*((f"h{i}", CUSTOM, False, 60) for i in range(MAX_LIVE_HOOKS)), ("late", CUSTOM, False, 900))
+        snap, names = apply_progress_event(_snap(), plan, _iso(NOW)), planned_names(plan) or []
+        for event in ({"event": "hook_started", "name": "late"}, {"event": "hook_finished", "name": "h0", "ok": True}):
+            snap = apply_progress_event(snap, event, _iso(NOW), names)
+        self.assertEqual(max_stale_s(snap), 900 + STALE_GRACE_S)
 
     def test_malformed_live_facts_fail_closed(self) -> None:
         from factonio.trail.live_progress import normalize_live_snapshot
@@ -319,7 +360,10 @@ class TestLiveClaims(unittest.TestCase):
         older = {k: v for k, v in good.items() if k not in ("formal_in_sync", "unlisted_required")}
         self.assertEqual(normalize_live_snapshot(older), good)
         for bad in ({"formal_in_sync": 1}, {"unlisted_required": None}, {"unlisted_required": {"harness": 1}},
-                    {"unlisted_required": {"harness": -1, "formal": 0}}, {"unlisted_required": {"harness": True, "formal": 0}}):
+                    {"unlisted_required": {"harness": -1, "formal": 0}}, {"unlisted_required": {"harness": True, "formal": 0}},
+                    {"unlisted_required": [None]}, {"unlisted_required": [{**_need(CUSTOM, None), "status": "done"}]},
+                    {"unlisted_required": [{**_need(CUSTOM, "lint"), "status": "pass"}]},
+                    {"unlisted_required": [{**_need(CUSTOM, None, optional=True), "status": "pass"}]}):
             self.assertIsNone(normalize_live_snapshot({**good, **bad}), bad)
 
 
@@ -345,6 +389,20 @@ def _dying(name: str) -> Any:
     return mock.patch.object(hr, "_execute_hook", execute)
 
 
+def failing_teardown(then: Callable[[Path], object] = lambda _work: None) -> Any:
+    """Every runner session runs ``then`` on its checkout and fails once its checks are done."""
+    real = mv.open_runner_session
+
+    @contextlib.contextmanager
+    def leaking(work: Path, *args: Any, **kwargs: Any) -> Iterator[Any]:
+        with real(work, *args, **kwargs) as session:
+            yield session
+        then(work)
+        raise EnvRunnerError("container still running")
+
+    return mock.patch.object(mv, "open_runner_session", leaking)
+
+
 class TestReceiptEvidence(unittest.TestCase):
     def test_a_runner_failure_keeps_finished_results_failures_and_timings(self) -> None:
         with _batched() as repo, _dying("late"):
@@ -364,20 +422,26 @@ class TestReceiptEvidence(unittest.TestCase):
             self.assertEqual((res["formal_spec"]["status"], res["mechanical_checks"]["status"]), ("pending", "fail"))
 
     def test_a_failed_teardown_fails_the_run_and_keeps_every_outcome(self) -> None:
-        real = mv.open_runner_session
-
-        @contextlib.contextmanager
-        def leaking(*args: Any, **kwargs: Any) -> Iterator[Any]:
-            with real(*args, **kwargs) as session:
-                yield session
-            raise EnvRunnerError("container still running")
-
-        with _batched() as repo, mock.patch.object(mv, "open_runner_session", leaking):
+        with _batched() as repo, failing_teardown():
             res = _run(repo, [_model(repo), repo.hook("lint")])
             self.assertEqual((res["formal_spec"]["status"], [h["ok"] for h in res["hook_results"]]), ("pass", [True, True]))
             self.assertEqual((res["mechanical_checks"]["status"], res["mechanical_checks"]["ok"]), ("fail", False))
             self.assertEqual(res["public_errors"],
                              ["Harness runtime session failed (container still running) after the checks ran"])
+            self.assertEqual(res["gate_loosening"], {"checked": True, "loosened": False, "findings": []})
+
+    def test_what_a_failed_teardown_loosened_is_reported_beside_the_finished_checks(self) -> None:
+        removed = "Gate loosening: .factonio/harness.json committed at the base was removed"
+        for then, finding in ((lambda work: (work / ".factonio/harness.json").unlink(), removed),
+                              (lambda work: shutil.rmtree(work / ".git"), "after the runtime session closed")):
+            with self.subTest(finding=finding), _batched() as repo, failing_teardown(then):
+                res = _run(repo, [_model(repo), repo.hook("lint")])
+                self.assertEqual((res["formal_spec"]["status"], [h["ok"] for h in res["hook_results"]]), ("pass", [True, True]))
+                gate = res["gate_loosening"]
+                self.assertEqual((gate["loosened"], res["mechanical_checks"]["status"]), (True, "fail"))
+                self.assertIn(finding, "\n".join(gate["findings"]))
+                self.assertLessEqual(set(gate["findings"]), set(res["public_errors"]))
+                self.assertEqual(len(gate["findings"]), len(set(gate["findings"])))
 
     def test_a_failed_doctor_leaves_every_required_hook_counted_and_no_model_passed(self) -> None:
         with _batched() as repo:
@@ -540,6 +604,81 @@ class TestRecordedReads(unittest.TestCase):
                     self.assertEqual((gate["counts"]["harness_passed"], gate["counts"]["harness_total"]), cards)
                     self.assertEqual((run["harness_passed"], run["harness_total"]), harness)
                     self.assertEqual((gate["formal_spec"], run["formal"]), (formal, formal))
+
+    def _served(self, required: list[Any], results: list[Any], formal: str) -> tuple[Any, ...]:
+        """The rows and figures both Dashboard reads serve for one older receipt, which they leave as stored."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dashboard import plugin_api
+        from factonio import trail
+        from tests._env import isolated_hermes_home
+        from tests.test_merged_pr_unit_settlement import _insert_cards
+
+        app = FastAPI()
+        app.include_router(plugin_api.router)
+        client, sha = TestClient(app), "b" * 40
+        evidence = {
+            "schema_version": 1, "repo": "acme/demo", "head_sha": sha, "target_mode": "pr", "pr_number": 8,
+            "base_branch": "main", "status": "fail", "ok": False, "harness_present": True,
+            "mechanical_checks": {"status": "fail", "ran": True, "ok": False, "hooks_ok": False},
+            "formal_spec": {"status": formal, "in_sync": True, "duration_s": 2.0},
+            "required_hooks": required, "hook_results": results}
+        with isolated_hermes_home(stores=True) as home:
+            _insert_cards(home / "kanban.db", "case", [{
+                "id": "t_build", "title": "[build] Fixture", "status": "done", "skill": "factonio:build", "offset": 1,
+                "body": "- Repository: `acme/demo`", "meta": {"repo": "acme/demo", "pr_number": 8, "head_sha": sha}}])
+            row = trail.log_decision("mechanical_verify", workstream="case", repo_slug="acme-demo", phase="verify",
+                                     why="x", evidence=evidence, result="fail")
+            stored = trail.query_decisions(workstream="case")
+            self.assertEqual([d["id"] for d in stored], [row["id"]])
+            cards, detail = client.get("/cards?workstream=case"), client.get("/v2/workstreams/case")
+            self.assertEqual((cards.status_code, detail.status_code), (200, 200))
+            self.assertNotIn("private", cards.text + detail.text)
+            self.assertEqual(trail.query_decisions(workstream="case"), stored)
+        gate, = cards.json()["workstreams"]["case"]["mechanical_verifications"]
+        unit, = detail.json()["units"]
+        run = unit["rounds"][0]["mechanical"]
+        return ([(h["name"], h["kind"], h["optional"], h["status"], h["duration_s"]) for h in gate["hooks"]],
+                (gate["counts"]["harness_passed"], gate["counts"]["harness_total"], gate["formal_spec"]),
+                [(c["group"], c["name"], c["state"], c["duration_seconds"]) for c in unit["checks"]],
+                (run["harness_passed"], run["harness_total"], run["formal"]))
+
+    def test_a_required_check_with_a_path_like_name_keeps_its_row_on_both_reads(self) -> None:
+        for second, harness, formal in ((CUSTOM, (1, 3), "skipped"), (FORMAL, (1, 2), "fail")):
+            checks = [("/private/check-one", CUSTOM, True, 1.0), ("/private/check-two", second, False, 2.0),
+                      ("docs", CUSTOM, False, 3.0)]
+            for order, reverse_plan in itertools.product((checks, checks[::-1]), (False, True)):
+                with self.subTest(second=second, order=order, reverse_plan=reverse_plan):
+                    plan = [_need(kind, name) for name, kind, *_ in checks][::-1 if reverse_plan else 1]
+                    results = [{**_done(ok, kind, name), "duration_s": s} for name, kind, ok, s in order]
+                    served = self._served(plan, results, formal)
+                    hidden = [[{**h, "name": h["name"] if h["name"] == "docs" else R} for h in hooks] for hooks in (plan, results)]
+                    self.assertEqual(served, self._served(hidden[0], hidden[1], formal))
+                    rows, cards, v2, run = served
+                    shown = [(R if "/" in name else name, kind, "pass" if ok else "fail", s) for name, kind, ok, s in order]
+                    self.assertEqual(rows, [(name, kind, False, state, s) for name, kind, state, s in shown])
+                    self.assertEqual([c[1:] for c in v2 if c[0] == "harness"], [(name, state, s) for name, _, state, s in shown])
+                    self.assertEqual([c[1:] for c in v2 if c[0] == "formal"], [("Formal", formal, 2.0)])
+                    self.assertEqual((cards, run), ((1, 3, formal), (*harness, formal)))
+
+    def test_only_a_declared_required_result_gets_a_row_for_a_hidden_name(self) -> None:
+        path, lint = "/private/x", _need(CUSTOM, "lint")
+        for required, results, shown in (
+            ([_need(CUSTOM, path)], [_done(True, CUSTOM, path), _done(False, CUSTOM, path)], [(R, CUSTOM, "pass")]),
+            ([_need(CUSTOM, path)], [_done(False, None, path)], [(R, CUSTOM, "fail")]),
+            ([_need(CUSTOM, path), _need(FORMAL, path)], [_done(True, None, path)], [(R, None, "pass")]),
+            ([_need(CUSTOM, path), lint], [], []), ([lint], [_done(True, CUSTOM, path)], []),
+            ([_need(CUSTOM, path)], [_done(True, FORMAL, path)], []),
+            ([_need(CUSTOM, path, optional=True), lint], [_done(True, CUSTOM, path)], []),
+            ([_need(CUSTOM, None)], [_done(True, CUSTOM, None)], []), ([_need(CUSTOM, "")], [_done(True, CUSTOM, "")], []),
+            ([], [_done(True, CUSTOM, path)], [(R, CUSTOM, "pass")]),
+        ):
+            with self.subTest(required=required, results=results):
+                gate = self._gate(required_hooks=required, hook_results=results,
+                                  optional_hook_results=[_done(True, CUSTOM, "/private/optional")])
+                self.assertEqual([(h["name"], h["kind"], h["status"]) for h in gate["hooks"]], shown)
+                self.assertNotIn("private", json.dumps(gate))
 
     def test_v2_checks_keep_each_redacted_hook_with_its_outcome_and_timing(self) -> None:
         from factonio.projections.workstream_units import checks_view

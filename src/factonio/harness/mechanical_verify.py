@@ -15,7 +15,7 @@ from ..foundation.git_cli import clean_git_env
 from ..foundation.ports import EnvRunnerError, EnvSession
 from ..foundation.validators import validate_full_sha
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
-from .journey_acceptance import accept_journey_loosening, accepted_digests
+from .journey_acceptance import ACCEPTED_KEY, accept_journey_loosening, accepted_digests
 from .journey_receipt import journey_receipt_fields
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .failure_log import collect_hook_runs, failed_hook_runs, failure_log_fields, with_full_streams
@@ -677,10 +677,10 @@ def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...],
     return _gate(accept_journey_loosening(loosening, accepted, head_sha=head), _removed_harness_files(work, ref), hidden)
 
 
-def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> dict[str, Any]:
+def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...], **how: Any) -> dict[str, Any]:
     """Strictly read-only gate loosening of the setup-tampered ``work`` against each of ``refs`` (the base, and the
     target commit so setup-only removals of gates the target added are named too), merged without duplicates."""
-    gates = [_ref_tamper_gate(work, ref, hidden) for ref in dict.fromkeys(refs)]
+    gates = [_ref_tamper_gate(work, ref, hidden, **how) for ref in dict.fromkeys(refs)]
     merged = {"checked": any(g["checked"] for g in gates), "loosened": any(g["loosened"] for g in gates),
               "findings": list(dict.fromkeys(f for g in gates for f in g["findings"]))}
     journeys = {json.dumps(j, sort_keys=True): j for g in gates for j in g.get("loosened_journeys") or []}
@@ -750,6 +750,18 @@ _RUNTIME_FAILED = "Harness runtime session failed ({}); " + _FAILED_CLOSED
 _TEARDOWN_FAILED = "Harness runtime session failed ({}) after the checks ran"
 
 
+def _teardown_failed(result: dict[str, Any], why: str, gate: dict[str, Any]) -> None:
+    """Fail a finished run whose runner teardown failed: every check keeps its outcome, and what the teardown loosened
+    (``gate``, read after it) joins the recorded gate, ending any owner acceptance there."""
+    result["public_errors"].append(why)
+    if gate["loosened"]:
+        old = {k: v for k, v in result["gate_loosening"].items() if k != ACCEPTED_KEY}
+        merged = {k: [*old.get(k, []), *(e for e in gate[k] if e not in old.get(k, []))]
+                  for k in ("findings", "loosened_journeys") if k in gate}
+        result["gate_loosening"] = {**old, **merged, "loosened": True}
+        result["public_errors"] = list(dict.fromkeys([*result["public_errors"], *merged["findings"]]))
+
+
 def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
                    progress: _Progress, session: Optional[EnvSession] = None,
                    cache_root: Optional[str] = None) -> dict[str, bool]:
@@ -804,8 +816,9 @@ def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Op
             result["warnings"].extend(cache_warnings)
             flags = _checks_in_session(work, sha, refs, plan, result, public, progress, session, cache_root)
     except EnvRunnerError as exc:
-        if flags is not None:  # only the teardown failed: every check keeps its outcome, the run still fails
-            result["public_errors"].append(public_error(_TEARDOWN_FAILED.format(exc), public[1]))
+        if flags is not None:
+            _teardown_failed(result, public_error(_TEARDOWN_FAILED.format(exc), public[1]), _tamper_gate(
+                work, (refs[2], sha), public[1], stage="after the runtime session closed", accepted=progress[2]))
             return flags
         gate = _tamper_gate(work, (refs[2], sha), public[1])
         _setup_failed(result, _RUNTIME_FAILED.format(exc), public[1], gate)
