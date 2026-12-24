@@ -172,6 +172,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-item-act { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 400px; padding: 6px 8px; }
 .fc2-item-body { display: flex; flex-direction: column; gap: 12px; margin: 4px 4px 0; padding: 12px 8px 8px 33px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); }
 .fc2-item-context { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; }
+/* A rejection's review and round, over what failed. */
+.fc2-item-review { display: block; color: var(--fc2-fg-1); font-weight: 600; overflow-wrap: anywhere; }
 .fc2-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 /* The one filled action of a page detail: the first served action of the selected needs-you item. */
 :is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"] > .fc2-act:first-child:not(.fc2-confirm) .fc2-btn:is([data-action="run"], [data-action="hold"], [data-action="open-confirm"]) { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }
@@ -785,6 +787,21 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-item[data-variant="rail"] .fc2-iv-resp { gap: 6px; }
 /* An opened rail item's actions sit in its card, after the brief, aligned with it. */
 .fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }
+/* A rejected round's owner choice: the effect, the equal outline pair (dismiss or undo, then Countersign), the handoff. */
+.fc2-rej { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
+.fc2-rej > p { margin: 0; overflow-wrap: anywhere; }
+.fc2-rej-status:empty { position: absolute; }  /* no gap, yet still a live region */
+.fc2-rej-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; min-width: 0; max-width: 100%; }
+.fc2-rej-row .fc2-btn { max-width: 100%; white-space: normal; text-align: left; }
+.fc2-rej .fc2-rej-row > :is(.fc2-item-act, .fc2-acts) { min-width: 0; max-width: 100%; margin: 0; padding: 0; }
+.fc2-rej-na { margin: 0; }
+.fc2-rej-hand { display: flex; flex-direction: column; align-items: stretch; gap: 8px; align-self: stretch; min-width: 0; margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--fc2-line); }
+.fc2-rej-hand > p { margin: 0; }
+.fc2-rej-h { margin: 0; font-size: inherit; font-weight: 600; }
+.fc2-rej-terms { margin: 0; padding-left: 12px; border-left: 2px solid var(--fc2-line-2); color: var(--fc2-fg-1); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fc2-rej-path { display: flex; flex-direction: column; gap: 4px; }
+.fc2-rej-path textarea.fc2-in { width: 100%; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); overflow-wrap: anywhere; resize: vertical; }
+.fc2-item[data-variant="rail"] .fc2-item-main > :is(.fc2-rej, .fc2-rej-na) { padding: 2px 8px 6px 27px; }
 /* An open item reads as one block, as an open unit does: the same tint, nothing else. */
 .fc2-item[data-variant="rail"][data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
 .fc2-item[data-variant="rail"] .fc2-iv-more .fc2-disc-body:not([hidden]) { padding: 2px 0 8px; }

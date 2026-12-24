@@ -38,6 +38,7 @@ __all__ = [
     "InterventionCommentV2", "InterventionClosedV2", "InterventionPriorDecisionV2", "InterventionPriorV2",
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
+    "RejectionChoiceV2", "RejectionDecisionResponse",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse",
 ]
@@ -487,7 +488,8 @@ _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_ga
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 if TYPE_CHECKING:
-    from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2,
+    from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, MechanicalRoundV2, MechanicalRunV2, RejectionChoiceV2,
+                                           RejectionDecisionResponse, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2,
                                            RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
@@ -931,6 +933,7 @@ class InboxItemV2(_Wire):
     in_session: Optional[bool]  # with `focus_session` only: the item is in that chat session's inbox
     intervention: Optional[InterventionV2] = None  # absent from an older backend
     reason: Optional[str] = None  # needs-you lane only: one line (<= 80 chars) from structured facts, never worker text
+    rejection_choice: Optional[RejectionChoiceV2] = None  # a current rejection's open owner choice, confirmed on the Dashboard
 
     _text = field_validator("id", "title", "sentence")(staticmethod(_non_blank_text))
     _relative_link = field_validator("deep_link")(staticmethod(_check_endpoint))

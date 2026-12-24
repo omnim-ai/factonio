@@ -60,6 +60,9 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
 - It feeds the inbox `need_you_count` and preview, `/status.attention`, each Workstream's `needs_you_count`, `needs` and status, and each Unit's `need`.
 - Others keep their actions, in `handled` (a Build Retry runs) or `maintenance` (`maintenance_count`, with a `lane_reason`).
 - A rejected Change needs a countersign only while its stored gate snapshot says `open` (an unlanded local branch counts) and no Build Retry runs.
+- **Not accepting a round:** beside Countersign, `Don't accept this round` leads to that exact review on the signed-in Hermes Dashboard (`/factonio?rejection=<item_id>&version=<version>`, a path to copy). Only `Confirm dismissal` there records it (`dismiss_rejection`). The item moves to `Being handled` with its evidence and `Undo dismissal` (`undo_rejection_dismissal`), which takes the same route.
+  - A dismissal removes the prompt and nothing else. The round stays rejected, landing stays blocked and no Retry starts. It never expires.
+  - It holds for that round only. A new round or a rerun asks again, even at the same head. A queued or running Build Retry takes precedence over both choices.
 - A failed forge read keeps the stored state. A merged, closed or unread Change is `maintenance`.
 - `POST /v2/refresh {}` re-checks, in the background, each countersign Change whose snapshot is missing or due.
 - An unapproved Harness needs you only while an active Workstream (a running, ready, todo, blocked or triage Card) uses it.

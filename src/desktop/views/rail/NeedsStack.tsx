@@ -11,6 +11,7 @@ import { Disclosure } from '../../components/Disclosure'
 import type { InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
 import { InboxItem } from '../inbox/InboxItem'
 import type { ShowUnit } from '../inbox/InboxItem'
+import { HANDLED_ID } from '../inbox/RejectionChoice'
 
 /** Items shown per group before `N more` folds the rest. */
 export const NEEDS_FOLD = 3
@@ -151,7 +152,7 @@ export function NeedsStack({ items, scope, outside, onOtherChats, absent, onReve
     return others === 0 ? null : <p className="fc2-rail-calm" data-note="needs"><OtherChats text={`${others} need you in other chats`} onOtherChats={onOtherChats} /></p>
   }
   return <section ref={pin} className="fc2-needs" aria-labelledby="fc2-needs-h" data-note="needs" onFocus={keepFocusedInView}>
-    <h3 key="h" id="fc2-needs-h" className="fc2-needs-h">{'Needs you'}</h3>
+    <h3 key="h" id="fc2-needs-h" className="fc2-needs-h" tabIndex={-1}>{'Needs you'}</h3>
     <ul key="l" className="fc2-items">
       {groupsOf(items, scope === 'global' && isMarked(items)).map(g => <GroupRows key={g.key} {...rest} revealRefs={revealRefs} group={g} />)}
     </ul>
@@ -169,7 +170,8 @@ interface QuietProps {
   lanes: OpenItems
 }
 
-/** `Being handled · N`: closed by default; each row its served sentence and no action (`Show unit` opens its unit). */
+/** `Being handled · N`: closed by default; each row its served sentence and no action (`Show unit` opens its unit), except a
+ * dismissed rejection's undo. */
 export function BeingHandled(p: QuietProps) {
   return <QuietLane {...p} lane="handled" label="Being handled" />
 }
@@ -180,7 +182,7 @@ export function Maintenance(p: QuietProps) {
   return <QuietLane {...p} lane="maintenance" label="Maintenance" />
 }
 
-const QUIET_ID = { handled: 'fc2-handled-list', maintenance: 'fc2-maintenance-list' } as const
+const QUIET_ID = { handled: HANDLED_ID, maintenance: 'fc2-maintenance-list' } as const
 
 /** One closed lane disclosure; absent when its served lane is empty. */
 function QuietLane({ ctx, items, taxonomy, onShowUnit, open, lanes, lane, label }: QuietProps & { lane: keyof typeof QUIET_ID; label: string }) {

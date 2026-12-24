@@ -17,6 +17,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from ..config.config import resolve_repo_slug
 from ..foundation.validators import (
     is_full_sha,
     require_clean_str,
@@ -27,7 +28,7 @@ from ..foundation.validators import (
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, contains_holdout_reference
 from .audit import evidence_object, evidence_rowids
-from .store import enrich, query_trail_ro, read_trail_snapshot, resolve_db_path, resolve_repo_slug, trail_db_exists
+from .store import enrich, query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 
 COUNTERSIGN_DECISION = "countersign_rejection"
 COUNTERSIGN_ACTORS = ("cli", "human")

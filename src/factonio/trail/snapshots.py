@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..config.config import resolve_repo_slug
 from ..foundation.vocabulary import canonical_or_legacy
 from .store import (
     DEFAULT_LIMIT,
@@ -28,7 +29,6 @@ from .store import (
     query_trail_ro,
     read_trail_snapshot,
     resolve_db_path,
-    resolve_repo_slug,
     trail_db_exists,
     with_retry,
     workstream_column,

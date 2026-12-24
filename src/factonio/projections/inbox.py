@@ -19,7 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..metrics.workstream_summary.core import dissent_lead, verdict_tone
-from . import actions, interventions, retry_limit, taxonomy
+from . import actions, interventions, rejection_dismissal, retry_limit, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
 KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
@@ -152,6 +152,13 @@ def rejection_reason(unit: Mapping[str, Any]) -> str:
     return line if len(line) <= REASON_MAX and served_text(line, REASON_MAX) == line else head
 
 
+def specialist_reason(review: Mapping[str, Any], failing: Collection[str]) -> str:
+    """The one-line ``specialist_rejection`` reason: the ``failing`` required reviewers by their served names."""
+    rows = [r for r in review.get("reviewers") or () if r["id"] in failing]
+    word = "rejected" if any(r["state"] == "reject" for r in rows) else "inconclusive"
+    return f"Specialist review {word}: {', '.join(r['name'] for r in rows)}"
+
+
 def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
@@ -181,12 +188,37 @@ def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], comm
     return [{**item, "intervention": brief}]
 
 
+def _rejection_item(kind: str, ident: Sequence[Any], unit: Mapping[str, Any], sign: Mapping[str, Any],
+                    held: Optional[Mapping[str, Any]], kw: Mapping[str, Any]) -> Item:
+    """One rejection item in its `rejection_lane`; while a Retry runs its disabled reason is the sentence. ``held`` is
+    its `rejection_dismissal.resolve` decision: a dismissed rejection that would need you is ``handled`` with the
+    dismissal as its reason, a current choice is served as ``rejection_choice``, and unless a Retry runs the context
+    names what failed."""
+    dismissed = held is not None and held["dismissed"]
+    retry = None if sign["enabled"] or dismissed else sign["disabled_reason"]
+    lane, why = rejection_lane(unit.get("change"), retry)
+    if held is not None and dismissed and lane == "needs_you":
+        lane, why = "handled", f"{held['notice']}."
+    context = kw["context"] if held is None or retry else held["failing"]
+    item = make_item(kind, ident, **{**kw, "context": context}, lane=lane, lane_reason=why)
+    if retry or lane == "handled":
+        item["sentence"] = f"{retry.rstrip('.')}." if retry else rejection_dismissal.NOT_ACCEPTED
+    choice = rejection_dismissal.served_choice(item["id"], held) if held is not None else None
+    if choice is None:
+        return item
+    # Countersigning is no longer the only way to act, and not the way once dismissed.
+    who = {**item["intervention"], "who_can_act": interventions.OWNER}
+    return {**item, "intervention": who, "rejection_choice": choice}
+
+
 def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],
-               roots: Sequence[str] = (), retry: Optional[Mapping[str, Any]] = None) -> list[Item]:
+               roots: Sequence[str] = (), retry: Optional[Mapping[str, Any]] = None,
+               rejections: Optional[Mapping[str, Mapping[str, Any]]] = None) -> list[Item]:
     """``publish_change`` (an enabled publish action), ``land_change`` (an enabled land action: verified, Merge Gate green at
     head, policy ``ask``), ``review_rejection`` (a countersign action, in its `rejection_lane`: while a Build retry
     runs, its disabled reason is the retry context and sentence) and ``specialist_rejection`` (the served
-    ``countersign_specialists`` action of its ``specialist_review``, in the same lanes; pending reviews have none)."""
+    ``countersign_specialists`` action of its ``specialist_review``, in the same lanes; pending reviews have none).
+    ``rejections``: the unit's `rejection_dismissal.resolve` decisions by rejection kind."""
     ident = (detail["workstream"], unit["key"])
     common: dict[str, Any] = {**base, "unit_key": unit["key"], "created_ms": _unit_ms(unit), "title": unit["title"], "roots": roots}
     out = retry_item(unit, retry, common)
@@ -199,22 +231,17 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
         number = (unit.get("change") or {}).get("change_id")
         out.append(make_item("land_change", ident, context=detail["title"], actions_=land, **common,
                              reason=f"Merge Gate ready: land #{number}" if type(number) is int else "Merge Gate ready"))
-    sign = _of_kind(unit, "countersign")
+    sign, held = _of_kind(unit, "countersign"), rejections or {}
     if sign:
-        reason = sign[0]["disabled_reason"]
-        lane, why = rejection_lane(unit.get("change"), None if sign[0]["enabled"] else reason)
-        item = make_item("review_rejection", ident, lane=lane, lane_reason=why, context=reason or unit["badge"],
-                         reason=rejection_reason(unit), actions_=[*sign, *_of_kind(unit, "revoke_countersign")],
-                         **common)
-        out.append({**item, "sentence": f"{reason.rstrip('.')}."} if reason else item)
+        out.append(_rejection_item("review_rejection", ident, unit, sign[0], held.get("review_rejection"), {
+            **common, "context": sign[0]["disabled_reason"] or unit["badge"], "reason": rejection_reason(unit),
+            "actions_": [*sign, *_of_kind(unit, "revoke_countersign")]}))
     review = unit.get("specialist_review") or {}
     sign = [a for a in review.get("actions", ()) if a["kind"] == "countersign_specialists"]
     if sign:
-        reason = sign[0]["disabled_reason"]
-        lane, why = rejection_lane(unit.get("change"), None if sign[0]["enabled"] else reason)
-        item = make_item("specialist_rejection", ident, lane=lane, lane_reason=why, context=review["reason"],
-                         actions_=sign, **common)
-        out.append({**item, "sentence": f"{reason.rstrip('.')}."} if reason else item)
+        out.append(_rejection_item("specialist_rejection", ident, unit, sign[0], held.get("specialist_rejection"),
+                                   {**common, "context": review["reason"], "actions_": sign,
+                                    "reason": specialist_reason(review, sign[0]["pins"]["specialist_reviewer_ids"])}))
     return out
 
 
@@ -258,7 +285,8 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
                              unit_key=card["unit_key"], card_id=card["card_id"], created_ms=card["created_ms"],
                              roots=roots, **base))
     for unit in detail["units"]:
-        out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]))
+        out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]),
+                          (facts.get("rejections") or {}).get(unit["key"]))
     if facts.get("closed") is True:
         return [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                 for i in out]
@@ -399,3 +427,14 @@ def countersign_refresh_targets(views: Iterable[WorkstreamView]) -> list[Mapping
                 if a["kind"] in ("countersign", "countersign_specialists")}
         out += [t for t in view[1]["gate_targets"] if (_lower(t["repo_slug"]), t["change_id"]) in pins]
     return out
+
+
+def rejection_of(views: Iterable[WorkstreamView], wanted: str) -> Optional[Mapping[str, Any]]:
+    """The `rejection_dismissal.resolve` decision behind the served inbox item ``wanted`` (``{}`` for an item without
+    one), else ``None`` when no Workstream serves that item now."""
+    for view in views:
+        for item in workstream_items(view):
+            if item["id"] == wanted:
+                held = (view[1].get("rejections") or {}).get(item["unit_key"]) or {}
+                return held.get(item["kind"]) or {}
+    return None
