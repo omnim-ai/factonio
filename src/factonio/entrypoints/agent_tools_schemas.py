@@ -116,7 +116,7 @@ CHANGE_GATE_PARAMETERS: dict[str, Any] = {
 LAND_CHANGE_DESCRIPTION = (
     "Verify the Change's Merge Gate and exact HEAD commit SHA, then land the verified Change on its forge (GitHub "
     "PR, GitLab MR, or a local branch onto the default branch) with the Repository's merge_method (default "
-    "squash) and delete its branch."
+    "squash). `child_protection` reports its branch and the open Changes stacked on it."
 )
 
 
@@ -137,7 +137,10 @@ LAND_CHANGE_PARAMETERS: dict[str, Any] = {
         "delete_branch": {
             "type": "boolean",
             "default": True,
-            "description": "Delete the head branch after landing (keep it while child Changes still target it).",
+            "description": (
+                "Move open child Changes to the landed base (GitHub) and release the local branch; the remote branch is "
+                "always kept."
+            ),
         },
         "allow_stacked_merge": {
             "type": "boolean",
