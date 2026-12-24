@@ -57,8 +57,9 @@ from ..trail.store import (
 from ..verification.panel_parts.stamps import parse_json_list
 
 # SHA-256 of every Hermes source that opens the board or runs `unblock_task`, as exercised by
-# `tests.test_guarded_resume`. A changed source is unsupported until that suite passes on it and its digest is added.
-QUALIFIED_HOST: dict[str, str] = {
+# `tests.test_guarded_resume`. Each entry is one complete reviewed host, never mixed with another. A changed source is
+# unsupported until its difference is reviewed, that suite passes on it and its whole host is added.
+_HERMES_050B618B: dict[str, str] = {
     "hermes_cli.kanban_db": "9ae254f82e7953b733b3cb02e80737276c4106fd28f9b8737b0a77449a1e2ea2",
     "hermes_cli.kanban_db_connect": "cf9dbcb4e928b704ec9b93f02a2989578f11003857a81991e1942755c20b9e70",
     "hermes_cli.sqlite_util": "803ad632ef26c311b1ceabd18b6b32195f9618ab5a19d46cebe89a6934a2d694",
@@ -66,6 +67,12 @@ QUALIFIED_HOST: dict[str, str] = {
     "sqlite_support": "756ba10bc0b084b7b33bb0c5b47f5f65b1ca8630d073c2fe0492edf5a60d6ae2",
     "agent.delegation_context": "91a4457268f157ec106a4888ca2c2b8b2fd339c72b6d35529a86108861846ba3",
 }
+QUALIFIED_HOSTS: tuple[dict[str, str], ...] = (
+    _HERMES_050B618B,
+    # 1.1.0 (064c0c9d): only `kanban_db.build_worker_context` differs, which no resume runs.
+    {**_HERMES_050B618B,
+     "hermes_cli.kanban_db": "fdce2eee58186f015e4b0aa8b765183dfb66ccde78ad830022c3ad15645c7dec"},
+)
 # `_schema_shape` of a board those sources initialize.
 QUALIFIED_SCHEMA = "42d29ec4609dcd3aa6fe8aa6198289e9a9d542350f1c996bba5b1356e48e50ee"
 
@@ -106,11 +113,14 @@ def _runs_source(module: ModuleType, source: bytes) -> bool:
 
 
 def _qualified_host() -> tuple[Callable[..., Any], Unblock]:
-    """Hermes's public ``(connect_closing, unblock_task)``, only from exactly the pinned sources."""
-    for name, digest in QUALIFIED_HOST.items():
+    """Hermes's public ``(connect_closing, unblock_task)``, only from exactly the sources of one qualified host."""
+    hosts = QUALIFIED_HOSTS
+    for name in _HERMES_050B618B:
         module = importlib.import_module(name)
         source = Path(str(module.__file__)).read_bytes()
-        if hashlib.sha256(source).hexdigest() != digest or not _runs_source(module, source):
+        digest = hashlib.sha256(source).hexdigest()
+        hosts = tuple(host for host in hosts if host[name] == digest)
+        if not hosts or not _runs_source(module, source):
             raise _Refused("host_unsupported")
     from hermes_cli.kanban_db import unblock_task
     from hermes_cli.kanban_db_connect import connect_closing
