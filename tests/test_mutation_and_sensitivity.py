@@ -73,8 +73,8 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
-    "harness/flags.py", "harness/resource_queue.py", "harness/o11y_starter.py", "harness/arch_starter.py",
-    "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py", "verification/delivery_target.py",
+    "harness/flags.py", "harness/resource_queue.py", "harness/resource_policy.py", "harness/o11y_starter.py",
+    "harness/arch_starter.py", "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py", "verification/delivery_target.py",
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
     "verification/rounds.py", "verification/retry_assessment.py", "verification/review_correction.py",
     "verification/retry_wake_notice.py", "verification/plan_review.py", "projections/guarded_resume.py")]
@@ -1034,6 +1034,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_harness_batches.TestBatchSchedule"] if p.endswith("/hook_batches.py") else
                           ["tests.test_resource_queue.TestQueueCore"] if p.endswith((
                               "/resource_queue.py", "/resource_request.py")) else
+                          ["tests.test_resource_queue.TestReplacementCore"] if p.endswith("/resource_policy.py") else
                           ["tests.test_feature_flags"] if p.endswith("harness/flags.py") else
                           ["tests.test_o11y_starters"] if p.endswith("harness/o11y_starter.py") else
                           ["tests.test_python_architecture_rules"] if p.endswith("harness/arch_starter.py") else

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import random
@@ -17,6 +18,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
+from factonio.harness import resource_policy as rp
 from factonio.harness import resource_queue as rq
 from factonio.harness.resource_queue import ResourceError, ResourceRequest, Ticket, Waiter
 from factonio.harness.runtime_parts import resource_slots as rs
@@ -63,6 +65,11 @@ class TestQueueCore(unittest.TestCase):
         state = rq.pool_state("browser", 4, [Ticket(1, 2, (0, 1)), Ticket(4, 3), Ticket(5, 1)])
         self.assertEqual((state.in_use, state.head_grant), (2, ()))
         self.assertEqual(state.waiting, (Waiter(4, 3, "capacity"), Waiter(5, 1, "fifo")))
+
+    def test_every_admitted_request_is_listed_with_its_slots_in_admission_order(self) -> None:
+        tickets = [Ticket(1, 1, (4,)), Ticket(2, 2, (0, 1)), Ticket(6, 1, (2,)), Ticket(7, 2)]
+        self.assertEqual(rq.pool_state("browser", 5, tickets).holders, (1, 2, 1))
+        self.assertEqual(rq.pool_state("browser", 5, tickets[3:]).holders, ())
 
     def test_fifo_head_takes_the_lowest_free_slots(self) -> None:
         state = rq.pool_state("browser", 5, [Ticket(1, 1, (1,)), Ticket(2, 1, (3,)), Ticket(3, 2), Ticket(4, 1)])
@@ -125,6 +132,101 @@ class TestQueueCore(unittest.TestCase):
                 if state.waiting:
                     self.assertGreater(state.waiting[0].slots, capacity - state.in_use)
             self.assertEqual(admitted, sorted(admitted))
+
+
+class TestReplacementCore(unittest.TestCase):
+    """Pure decisions on replacing the pools; the `mutation-core` hook reruns this class once per mutant."""
+
+    KEY = b"k" * 32
+    POOLS = {"browser": 4, "gpu": 1}
+
+    def body(self, *rows: Any, **fields: Any) -> dict[str, Any]:
+        return {"revision": "r", "resources": list(rows), "confirmed": False, **fields}
+
+    def request(self, pools: dict[str, int], preview: Any = None, revision: Any = None) -> rp.Replacement:
+        return rp.Replacement(revision or rp.revision_of(self.POOLS), pools, preview)
+
+    def check(self, request: rp.Replacement, tickets: Any = None, current: Any = POOLS, key: bytes = KEY) -> None:
+        rp.check_replacement(request, current, tickets or {}, key)
+
+    def test_the_revision_names_the_configured_list_only(self) -> None:
+        self.assertEqual(rp.revision_of({"a": 1, "b": 2}), rp.revision_of({"b": 2, "a": 1}))
+        self.assertEqual(rp.revision_of(None), rp.revision_of({}))
+        self.assertEqual(len({rp.revision_of(p) for p in ({}, {"a": 1}, {"a": 2}, {"b": 1}, {"a": 1, "b": 1})}), 5)
+        self.assertEqual(rp.encode_policy({"b": 2, "a": 1}), b'{"a":1,"b":2}')
+
+    def test_both_steps_parse_to_the_exact_pools(self) -> None:
+        rows = ({"name": "gpu", "capacity": 4096}, {"capacity": 1, "name": "a" * 48})
+        self.assertEqual(rp.parse_replacement(self.body(*rows), 1000), rp.Replacement("r", {"gpu": 4096, "a" * 48: 1}, None))
+        self.assertEqual(rp.parse_replacement(self.body(confirmed=True, preview="p"), 2), rp.Replacement("r", {}, "p"))
+
+    def test_malformed_requests_name_the_row_and_field_and_never_the_value(self) -> None:
+        ok = {"name": "gpu", "capacity": 1}
+        whole = [None, [], "x", b"{}", {}, self.body(confirmed=1), self.body(confirmed="false"), self.body(confirmed=None)]
+        exact = [self.body(extra=1), self.body(preview="p"), self.body(preview=None), self.body(confirmed=True),
+                 {"resources": [], "confirmed": False}, {"revision": "r", "confirmed": False}]
+        cases: list[tuple[str, Any]] = [
+            *(("whose confirmed is true or false", b) for b in whole), *(("send exactly revision", b) for b in exact),
+            *(("^revision must be", self.body(revision=v)) for v in ("", " ", None, 1)),
+            *(("^preview must be", self.body(confirmed=True, preview=v)) for v in ("", " ", None, True)),
+            *(("^resources must be a list", self.body(resources=v)) for v in (None, {}, "s3cret")),
+            *((r"^resources\[1\] must have exactly name and capacity", self.body(ok, v))
+              for v in (None, [], {"name": "s3cret"}, {**ok, "s3cret": 1})),
+            *((r"^resources\[1\]\.name is invalid", self.body(ok, {"name": v, "capacity": 1}))
+              for v in ("", "S3cret", "s3cret ", "s3cret\n", "s3cret\0", "s3cret-x", "a" * 49, "é", None, 1, ["a"])),
+            *((r"^resources\[1\]\.capacity is invalid", self.body(ok, {"name": "a", "capacity": v}))
+              for v in (0, -1, 4097, True, 1.0, "1", None, float("nan"), float("inf"), 10**400)),
+            (r"^resources\[1\]\.name repeats", self.body(ok, ok)),
+            (r"^resources\[1\]\.name uses a reserved word", self.body(ok, {"name": "holdout_x", "capacity": 1})),
+        ]
+        for message, body in cases:
+            with self.subTest(message, body=repr(body)[:60]), self.assertRaisesRegex(rp.InvalidReplacement, message) as caught:
+                rp.parse_replacement(body, 1000)
+            self.assertNotIn("s3cret", str(caught.exception))
+
+    def test_a_list_the_reader_could_not_load_is_refused_at_its_exact_stored_size(self) -> None:
+        body, size = self.body({"name": "a", "capacity": 1}), len(b'{"a":1}')
+        self.assertEqual(rp.parse_replacement(body, size).pools, {"a": 1})
+        with self.assertRaisesRegex(rp.InvalidReplacement, "too large"):
+            rp.parse_replacement(body, size - 1)
+
+    def test_only_the_proof_of_these_pools_over_this_revision_confirms(self) -> None:
+        proposed = {"browser": 2}
+        proof = rp.preview_proof(self.KEY, self.request(proposed))
+        self.check(self.request(proposed))
+        self.check(self.request(proposed, proof))
+        for label, request in {
+                "other pools": self.request({"browser": 3}, proof), "invented": self.request(proposed, "0" * 64),
+                "not ascii": self.request(proposed, "\ud800é"),
+                "other base": self.request(proposed, rp.preview_proof(self.KEY, self.request(proposed, revision="r")))}.items():
+            with self.subTest(label), self.assertRaisesRegex(rp.ReplacementConflict, "preview does not match"):
+                self.check(request)
+        with self.assertRaisesRegex(rp.ReplacementConflict, "preview does not match"):
+            self.check(self.request(proposed, proof), key=b"other")
+
+    def test_a_stale_revision_conflicts_at_both_steps(self) -> None:
+        stale = self.request({}, revision=rp.revision_of({"browser": 4}))
+        proven = rp.Replacement(stale.revision, {}, rp.preview_proof(self.KEY, stale))
+        for request in (stale, proven, self.request({}, revision="\ud800")):
+            with self.assertRaisesRegex(rp.ReplacementConflict, "changed since"):
+                self.check(request)
+        self.check(self.request({"a": 1}, revision=rp.revision_of({})), current=None)
+
+    def test_a_pool_with_live_requests_is_never_lowered_or_removed(self) -> None:
+        for ticket in (Ticket(1, 1, (0,)), Ticket(1, 1)):
+            live = {"browser": [ticket], "gpu": []}
+            for pools in ({"gpu": 1}, {"browser": 3, "gpu": 1}):
+                with self.subTest(ticket=ticket, pools=pools), self.assertRaisesRegex(
+                        rp.ReplacementConflict, "Pool browser has active or waiting"):
+                    self.check(self.request(pools), live)
+            for allowed in ({"browser": 4}, {"browser": 5, "gpu": 2}, {"browser": 4, "new": 1}):
+                self.check(self.request(allowed), live)
+
+    def test_unusable_state_is_not_a_conflict(self) -> None:
+        with self.assertRaisesRegex(ResourceError, "no longer defines"):
+            self.check(self.request({}), {"lost": [Ticket(1, 1)]})
+        with self.assertRaisesRegex(ResourceError, "reserved word"):
+            self.check(self.request({}), current={"a": 1, "holdout": 1})
 
 
 CLIENT = """import sys
@@ -302,6 +404,52 @@ class TestHostSlots(unittest.TestCase):
             self.enqueue(1)
         self.assertEqual(rs.read_pools(), ())
         self.assertFalse((self.data / "resource-queue").exists())
+
+    def test_policy_replaced_while_a_request_waits_for_the_lock_queues_nothing(self) -> None:
+        self.enqueue(1).close()
+        queue, reached, outcome = self.data / "resource-queue", threading.Event(), []
+        locked = rs._queue
+
+        def announced(data: int, *, write: bool) -> Any:
+            reached.set()
+            return locked(data, write=write)
+
+        def enter(slots: int) -> None:
+            try:
+                outcome.append(rs.enqueue(ResourceRequest("browser", slots)))
+            except ResourceError as exc:
+                outcome.append(str(exc))
+
+        for pools, needle in (({"fixed_port": 1}, "not defined"), ({"browser": 1}, "2 slots requested")):
+            self.policy(browser=2)
+            reached.clear()
+            fd = os.open(queue, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with self.subTest(needle), mock.patch.object(rs, "_queue", announced):
+                thread = threading.Thread(target=enter, args=(2,))
+                thread.start()
+                self.assertTrue(reached.wait(30))
+                self.policy(**pools)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                thread.join(30)
+                self.assertIn(needle, str(outcome.pop()))
+                self.assertEqual([p.name for p in queue.iterdir() if p.name != "browser.1"], [])
+                self.assertEqual([s.waiting for s in rs.read_pools()], [()])
+
+    def test_reading_while_the_first_request_arrives_never_mixes_two_instants(self) -> None:
+        read, leases = rs._read_policy, []
+
+        def arrives(data: int) -> Any:
+            if not leases:
+                leases.append(None)  # the nested reads below are the request's own
+                leases.append(self.enqueue(1))
+                self.policy(browser=3)
+            return read(data)
+
+        with mock.patch.object(rs, "_read_policy", arrives):
+            pools = rs.read_pools()
+        self.assertEqual([(s.capacity, len(s.waiting)) for s in pools], [(3, 1)])
 
     def test_policy_file_must_be_private_to_the_owner(self) -> None:
         path = self.data / "resources.json"

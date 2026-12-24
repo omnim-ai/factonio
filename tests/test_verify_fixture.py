@@ -137,13 +137,14 @@ class TestAdmissionPolicy(unittest.TestCase):
         p = vf.API_PREFIX
         for method, path in (("GET", "/status"), ("GET", "/cards"), ("GET", "/trail"), ("GET", "/v2/workstreams"),
                              ("GET", "/v2/workstreams/w"), ("GET", "/v2/inbox"), ("GET", "/v2/inbox/x-0"),
-                             ("POST", "/workstreams/w/pause"),
+                             ("GET", "/v2/resources"), ("PUT", "/v2/resources"), ("POST", "/workstreams/w/pause"),
                              ("POST", "/workstreams/w/resume")):
             self.assertTrue(vf.route_allowed(method, p + path), path)
         for method, path in (("POST", p + "/status"), ("GET", p + "/doctor"), ("POST", p + "/workstreams/w/done"),
                              ("POST", p + "/trail/decisions"), ("GET", p + "/v2/workstreams/w/x"), ("GET", "/docs"),
                              ("GET", p + "/workstreams/w/pause"), ("GET", p), ("POST", p + "/v2/inbox"),
-                             ("POST", p + "/v2/inbox/x-0/recheck"), ("GET", p + "/v2/inbox/x-0/recheck")):
+                             ("POST", p + "/v2/inbox/x-0/recheck"), ("GET", p + "/v2/inbox/x-0/recheck"),
+                             ("POST", p + "/v2/resources"), ("PUT", p + "/v2/resources/x"), ("PUT", p + "/status")):
             self.assertFalse(vf.route_allowed(method, path), path)
 
     def test_default_parent_is_the_user_cache_else_the_user_home(self):
@@ -279,6 +280,15 @@ def _call(ready: dict[str, Any], path: str, header: Optional[str] = "own", body:
     return vf.fetch(ready["base_url"], path, chosen, None if body is None else json.dumps(body).encode())
 
 
+def _put_resources(ready: dict[str, Any], body: bytes) -> tuple[int, str]:
+    name, _, value = _header(ready).partition(":")
+    host, _, prefix = ready["base_url"].removeprefix("http://").partition("/")
+    with contextlib.closing(http.client.HTTPConnection(host, timeout=60)) as conn:
+        conn.request("PUT", f"/{prefix}/v2/resources", body, {name: value.strip(), "Content-Type": "application/json"})
+        res = conn.getresponse()
+        return res.status, json.loads(res.read())["detail"]["code"]
+
+
 def _snapshot(ready: dict[str, Any], ws: str) -> tuple[Any, ...]:
     cards = _call(ready, f"/cards?workstream={ws}")[1]["cards"]
     decisions = _call(ready, f"/trail?workstream={ws}")[1]["decisions"]
@@ -379,7 +389,13 @@ class _SessionChecks:
             status, body = _call(ready, f"/workstreams/{ws}/{action}", body={"confirmed": True})
             self.assertEqual(status, 403, body)
             self.assertIn("owner-only", body["detail"])
-        self.assertEqual(_snapshot(ready, ws), before)
+        pools = _call(ready, "/v2/resources")
+        self.assertEqual((pools[0], pools[1]["can_edit"], pools[1]["resources"]), (200, False, []), pools)
+        for body in (b"{", json.dumps({"revision": pools[1]["revision"], "resources": [{"name": "browser", "capacity": 2}],
+                                       "confirmed": False}).encode()):
+            self.assertEqual(_put_resources(ready, body), (403, "forbidden"))
+        self.assertEqual(_call(ready, "/v2/resources", header=None)[0], 401)
+        self.assertEqual((_snapshot(ready, ws), _call(ready, "/v2/resources")), (before, pools))
 
     def _assert_inbox_reads(self, ready: dict[str, Any], ws: str) -> None:
         """Block the seeded Card inside this session's own home (the in-process environment is the session's), then

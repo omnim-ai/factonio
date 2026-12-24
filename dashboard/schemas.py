@@ -40,7 +40,8 @@ __all__ = [
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
     "RejectionChoiceV2", "RejectionDecisionResponse",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
-    "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse",
+    "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
+    "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -460,16 +461,13 @@ def _load_part(stem: str) -> Any:
 
 
 _insights = _load_part("schemas_insights")
-InsightsPassTally, InsightsEscapes, InsightsRetries = (
-    _insights.InsightsPassTally, _insights.InsightsEscapes, _insights.InsightsRetries)
-InsightsBucket, InsightsTile, InsightsPhaseDuration = (
-    _insights.InsightsBucket, _insights.InsightsTile, _insights.InsightsPhaseDuration)
+InsightsPassTally, InsightsEscapes, InsightsRetries = _insights.InsightsPassTally, _insights.InsightsEscapes, _insights.InsightsRetries
+InsightsBucket, InsightsTile, InsightsPhaseDuration = _insights.InsightsBucket, _insights.InsightsTile, _insights.InsightsPhaseDuration
 InsightsResponse, InsightsPerformancePoint = _insights.InsightsResponse, _insights.InsightsPerformancePoint
 InsightsPerformanceSeries, InsightsPerformance = _insights.InsightsPerformanceSeries, _insights.InsightsPerformance
 InsightsPerformanceResponse, InsightsDetailGroup = _insights.InsightsPerformanceResponse, _insights.InsightsDetailGroup
 InsightsDetailContributor, InsightsDetailResponse = _insights.InsightsDetailContributor, _insights.InsightsDetailResponse
-InsightsCallDistribution, InsightsHookTiming = _insights.InsightsCallDistribution, _insights.InsightsHookTiming
-InsightsContributorResponse = _insights.InsightsContributorResponse
+InsightsCallDistribution, InsightsHookTiming, InsightsContributorResponse = _insights.InsightsCallDistribution, _insights.InsightsHookTiming, _insights.InsightsContributorResponse
 
 
 # --- /v2 workstreams ------------------------------------------------------------------------------------------
@@ -495,6 +493,9 @@ with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="
 if TYPE_CHECKING:
     from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueParentV2 as QueueParentV2, QueueReasonV2, _check_dependencies
 with open(__file__.removesuffix("schemas.py") + "schemas_dependencies.py", encoding="utf-8") as _deps: exec(compile(_deps.read(), _deps.name, "exec"))  # the same way
+if TYPE_CHECKING:
+    from dashboard.schemas_resources import ResourceConfirmRequest, ResourceHolderV2, ResourceLimitV2, ResourcePoolV2, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse, ResourceWaiterV2
+with open(__file__.removesuffix("schemas.py") + "schemas_resources.py", encoding="utf-8") as _resources: exec(compile(_resources.read(), _resources.name, "exec"))  # the same way
 
 
 def _non_negative(value: Optional[int], field: str) -> None:

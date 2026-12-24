@@ -5,8 +5,8 @@ Run from the checkout under review. Each run creates a private Hermes home under
 its `kanban.db` and `trail.db`, records a `start_workstream` decision and one ready Build Card per Workstream through
 Factonio's own Card creation gate, and serves this checkout's Dashboard API router on IPv4 loopback behind a fresh
 per-run bearer header. The worker identity, ancestry checks and delegation fence stay in force: reads (status, Cards,
-trail, Workstreams, the Inbox and its items) succeed, Inbox actions are not served (404), and owner-only actions
-(pause, resume) return the Dashboard's own 403. With `--seed` the run starts instead from one validated declarative
+trail, Workstreams, the Inbox and its items, host resource pools) succeed, Inbox actions are not served (404), and
+owner-only actions (pause, resume, replacing the pools) return the Dashboard's own 403. With `--seed` the run starts instead from one validated declarative
 seed (Repositories and specialist policies, Workstreams, Cards, Verify rounds and Trail), written once into this run's
 own fresh stores before serving, never with owner authority. Nothing is copied from, or written to, a real Hermes
 home; Ctrl-C or SIGTERM stops the listener and removes this run's files.
@@ -58,6 +58,8 @@ ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"/trail")),
     ("GET", re.compile(r"/v2/workstreams(?:/[^/]+)?")),
     ("GET", re.compile(r"/v2/inbox(?:/[^/]+)?")),
+    ("GET", re.compile(r"/v2/resources")),
+    ("PUT", re.compile(r"/v2/resources")),
     ("POST", re.compile(r"/workstreams/[^/]+/(?:pause|resume)")),
 )
 
@@ -78,6 +80,8 @@ example (two terminals; `--json` needs curl >= 7.82):
   curl -q --noproxy '*' -si -H "@$H" "$B/v2/inbox/<item id>"      # 200 for an open item's "id" (404 once closed)
   curl -q --noproxy '*' -si -H "@$H" --json '{"confirmed":true}' "$B/workstreams/$W/pause"   # 403, owner-only
   (the same POST to .../resume is 403 too; repeat the reads: nothing changed)
+  curl -q --noproxy '*' -si -H "@$H" "$B/v2/resources"            # 200, "can_edit": false, "resources": [] (this home's)
+  curl -q --noproxy '*' -si -H "@$H" -X PUT --json '{}' "$B/v2/resources"   # 403, owner-only: refused before the body
   Ctrl-C (or kill -TERM <pid>) stops the session: the listener closes and the home and header file are removed.
 
 seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once and never with --workstream):
