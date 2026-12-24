@@ -189,6 +189,10 @@ def _occupy(fx: _Flow) -> None:
 @contextlib.contextmanager
 def _racing(fx: _Flow, command: str, race: Any) -> Iterator[list[Any]]:
     """Run ``race`` once, right before the first Git call with ``command`` among its arguments."""
+    if command == "update-ref":
+        with _racing_move(fx, "before lock", race):
+            yield []
+        return
     raced: list[Any] = []
 
     def run(args: list[str], **kw: Any) -> Any:
@@ -200,6 +204,36 @@ def _racing(fx: _Flow, command: str, race: Any) -> Iterator[list[Any]]:
     with mock.patch("factonio.repos._run_git", run):
         yield raced
     assert raced, f"no {command}"
+
+
+@contextlib.contextmanager
+def _racing_move(fx: _Flow, moment: str, race: Any) -> Iterator[None]:
+    """Run ``race`` once in the first move of the local branch: ``before lock`` (of the branch), ``before commit`` (after
+    the last check) or ``after commit``."""
+    from factonio.repos import integration_mirror
+
+    held, raced = integration_mirror.held_ref_update, []
+
+    def at(now: str) -> None:
+        if now == moment and not raced:
+            raced.append(now)
+            race(fx)
+
+    @contextlib.contextmanager
+    def racing(*args: Any, **kw: Any) -> Iterator[Any]:
+        at("before lock")
+        with held(*args, **kw) as commit:
+            def run() -> bool:
+                at("before commit")
+                done = commit()
+                at("after commit")
+                return done
+
+            yield commit and run
+
+    with mock.patch.object(integration_mirror, "held_ref_update", racing):
+        yield
+    assert raced, f"never {moment}"
 
 
 def _locks(fx: _Flow) -> list[str]:
@@ -215,32 +249,45 @@ def _state(fx: _Flow, worktree: Path) -> tuple[Any, ...]:
     return fx.ref("integ"), (git_dir / "index").read_bytes(), files, sorted(p.name for p in git_dir.iterdir())
 
 
-class _Checkout:
-    """A real ``git switch`` / ``git checkout`` of ``integ``, one commit behind the fork, that stops inside its smudge
-    filter until `finish`: it then holds ``index.lock`` while its HEAD still names the branch it leaves."""
+class _SlowCheckout:
+    """``integ`` one commit behind the fork, whose real checkouts stop inside their smudge filter until `finish`."""
 
-    def __init__(self, fx: _Flow, command: str, linked: bool) -> None:
+    process: subprocess.Popen[bytes]
+
+    def __init__(self, fx: _Flow) -> None:
         self.old = _commit(fx.seed, {".gitattributes": "slow.txt filter=slow\n", "slow.txt": "slow\n"}, "slow")
         _git(fx.seed, "push", "-q", "fork", "HEAD:refs/heads/integ")
         _git(fx.checkout, "fetch", "-q", str(fx.bares["fork"]), "integ:integ")
         self.tip = fx.advance("fork", "integ", "unit")
-        self.worktree = fx.home / "linked" if linked else fx.checkout
-        if linked:
-            _git(fx.checkout, "worktree", "add", "-q", "-b", "personal", str(self.worktree))
-        self.lock = Path(_git(self.worktree, "rev-parse", "--absolute-git-dir")) / "index.lock"
-        begun, self.release = fx.home / "begun", fx.home / "release"
-        wait = f"touch '{begun}'; while [ ! -e '{self.release}' ]; do sleep 0.01; done; cat"
+        self.begun, self.release = fx.home / "begun", fx.home / "release"
+        wait = f"touch '{self.begun}'; while [ ! -e '{self.release}' ]; do sleep 0.01; done; cat"
         for key, value in (("smudge", wait), ("clean", "cat"), ("required", "true")):
             _git(fx.checkout, "config", f"filter.slow.{key}", value)
-        self.process = subprocess.Popen(["git", command, "-q", "integ"], cwd=self.worktree)
+
+    def run(self, cwd: Path, *args: str) -> None:
+        self.process = subprocess.Popen(["git", *args], cwd=cwd)
         deadline = time.monotonic() + 30
-        while not begun.exists():
+        while not self.begun.exists():
             assert time.monotonic() < deadline and self.process.poll() is None, "the checkout never reached its filter"
             time.sleep(0.01)
 
     def finish(self, _: Any = None) -> None:
         self.release.touch()
         assert self.process.wait(timeout=30) == 0
+
+
+class _Checkout(_SlowCheckout):
+    """A real ``git switch`` / ``git checkout`` of ``integ`` that has stopped: it then holds ``index.lock`` while its HEAD
+    still names the branch it leaves."""
+
+    def __init__(self, fx: _Flow, command: str, linked: bool) -> None:
+        super().__init__(fx)
+        self.worktree = fx.home / "linked" if linked else fx.checkout
+        self.lock = self.worktree / ".git" / "index.lock"
+        if linked:
+            _git(fx.checkout, "worktree", "add", "-q", "-b", "personal", str(self.worktree))
+            self.lock = Path(_git(self.worktree, "rev-parse", "--absolute-git-dir")) / "index.lock"
+        self.run(self.worktree, command, "-q", "integ")
 
 
 # What a fast-forward can do to a worktree: change, add, delete, swap a file and a directory, link, mode.
@@ -576,12 +623,7 @@ class TestIntegrationWorkflowGuard(unittest.TestCase):
             _git(fx.checkout, "fetch", "-q", str(fx.bares["origin"]), "topic")
             mine = _git(fx.checkout, "commit-tree", "-p", fx.main, "-m", "mine", f"{fx.main}^{{tree}}")
 
-            def racing(args: list[str], **kw: Any) -> Any:
-                if "update-ref" in args:
-                    _git(fx.checkout, "update-ref", "refs/heads/integ", mine)
-                return fx.run_git(args, **kw)
-
-            with mock.patch("factonio.repos._run_git", racing):
+            with _racing(fx, "update-ref", lambda fx: _git(fx.checkout, "update-ref", "refs/heads/integ", mine)):
                 done = refresh_local_mirror(fx.checkout, "integ", tip)
             self.assertEqual((done.synced, fx.ref("integ")), (False, mine), done)
 
@@ -643,6 +685,158 @@ class TestIntegrationWorkflowGuard(unittest.TestCase):
                 else:
                     self.assertEqual(_run("integration-branch", ws, "--set", "integ")[0], 0)
                 self.assertEqual((fx.ref("integ"), _git(running.worktree, "status", "--porcelain")), (running.tip, ""))
+
+    def _request(self, fx: _Flow, surface: str, ws: str) -> tuple[bool, str]:
+        """``(whether it was admitted, its refusal)`` of binding ``integ``: a start (``define`` or ``quick``) or the owner's
+        ``--set`` on ``ws``. A refusal leaves no Card, start row or binding row."""
+        def recorded() -> list[int]:
+            return [len(fx.cards()), len(_trail_rows("start_workstream")), len(_trail_rows("integration_binding"))]
+
+        before, error = recorded(), ""
+        if surface == "owner":
+            code, res = _run("integration-branch", ws, "--set", "integ")
+            ok, error = code == 0, str(res)
+        else:
+            try:
+                ok = fx.start(**({"mode": "quick"} if surface == "quick" else {}))["ok"]
+            except ValueError as exc:
+                ok, error = False, str(exc)
+        added = ([0, 0, 1] if surface == "owner" else [1, 1, 0]) if ok else [0, 0, 0]
+        self.assertEqual([now - then for now, then in zip(recorded(), before, strict=True)], added, error)
+        return ok, error
+
+    def test_a_worktree_added_during_the_update_is_never_left_stale(self) -> None:
+        cases: dict[str, tuple[Optional[str], bool, bool, str]] = {
+            # when `git worktree add` runs, whether it still runs at the answer, whether the branch is at the new tip then,
+            # what the answer says
+            "no race": (None, False, True, ""),
+            "before the request": ("", True, False, "was not updated"),
+            "before the branch is locked": ("before lock", False, False, "was not updated"),
+            "after the last check": ("before commit", True, False, "was not updated"),
+            "after the move, unfinished": ("after commit", True, False, "was not updated"),
+            "after the move, finished": ("after commit", False, True, "moved, but a worktree was added"),
+        }
+        for surface in ("define", "owner"):
+            for name, (moment, stalled, moved, message) in cases.items():
+                with self.subTest(name, surface=surface), _flow() as fx:
+                    ws = fx.start("Mine", integration_branch=None)["workstream"]
+                    slow, late = _SlowCheckout(fx), fx.home / "late"
+
+                    def add(fx: _Flow, slow: _SlowCheckout = slow, late: Path = late, stalled: bool = stalled) -> None:
+                        slow.run(fx.checkout, "worktree", "add", "-q", str(late), "integ")
+                        if not stalled:
+                            slow.finish()
+
+                    if not stalled:
+                        slow.release.touch()
+                    if moment == "":
+                        add(fx)
+                    with _racing_move(fx, moment, add) if moment else contextlib.nullcontext():
+                        ok, error = self._request(fx, surface, ws)
+                    self.assertEqual((ok, fx.ref("integ")), (moment is None, slow.tip if moved else slow.old), error)
+                    self.assertIn(message, error)
+                    if moment is None:
+                        continue
+                    if stalled:
+                        slow.finish()
+                    self.assertEqual((_git(late, "status", "--porcelain"), _locks(fx)), ("", []))
+                    self.assertEqual((late / "unit.txt").exists(), fx.ref("integ") == slow.tip)
+                    self.assertTrue(self._request(fx, surface, ws)[0], "a repeated request succeeds")
+                    self.assertEqual((fx.ref("integ"), _git(late, "status", "--porcelain")), (slow.tip, ""))
+
+    def test_a_worktree_added_apart_from_the_branch_refuses_and_takes_the_move_back(self) -> None:
+        for name, exists, args, kept in (("other branch", True, ("other",), False), ("detached", True, ("--detach",), False),
+                                         ("detached, branch absent", False, ("--detach",), False),
+                                         ("branch just created", False, ("integ",), True)):
+            with self.subTest(name), _flow() as fx:
+                _git(fx.checkout, "branch", "other")
+                if exists:
+                    _git(fx.checkout, "branch", "integ")
+                before, tip = fx.ref("integ"), fx.advance("fork", "integ", "unit")
+                late = fx.home / "late"
+
+                def add(fx: _Flow, late: Path = late, args: tuple[str, ...] = args) -> None:
+                    _git(fx.checkout, "worktree", "add", "-q", *args[:-1], str(late), *(a for a in args if a != "--detach"))
+
+                with _racing_move(fx, "after commit", add):
+                    self.assertFalse(self._request(fx, "define", "")[0])
+                self.assertEqual((fx.ref("integ"), _git(late, "status", "--porcelain")), (tip if kept else before, ""))
+                self.assertTrue(self._request(fx, "define", "")[0])
+                self.assertEqual((fx.ref("integ"), _git(late, "status", "--porcelain")), (tip, ""))
+
+    def test_a_branch_moved_again_right_after_the_update_is_not_reported_as_synchronized(self) -> None:
+        with _flow() as fx:
+            _git(fx.checkout, "branch", "integ")
+            fx.advance("fork", "integ", "unit")
+            mine = _git(fx.checkout, "commit-tree", "-p", fx.main, "-m", "mine", f"{fx.main}^{{tree}}")
+            for target, message in ((mine, "moved by another Git command"), (fx.main, "was not updated")):
+                _git(fx.checkout, "update-ref", "refs/heads/integ", fx.main)
+                with self.subTest(message), _racing_move(
+                        fx, "after commit", lambda fx, to=target: _git(fx.checkout, "update-ref", "refs/heads/integ", to)):
+                    ok, error = self._request(fx, "define", "")
+                self.assertEqual((ok, fx.ref("integ")), (False, target))
+                self.assertIn(message, error)
+
+    def test_a_registration_changed_after_the_remote_reads_admits_nothing(self) -> None:
+        from factonio.orchestrator import integration_change
+        from factonio.repos import update_repo
+
+        def remote(fx: _Flow) -> None:
+            _git(fx.checkout, "remote", "set-url", "fork", "https://github.com/me/second.git")
+
+        def fork(fx: _Flow) -> None:
+            remote(fx)
+            update_repo(fx.slug, actor="cli", integration_remote="fork", integration_repo="me/second")
+
+        resolve = integration_change.resolve_integration_head
+        changes: dict[str, Any] = {
+            "unchanged": None, "fork replaced": fork, "remote replaced": remote,
+            "fork cleared": lambda fx: update_repo(fx.slug, actor="cli", integration_remote=None),
+            "branch became the default": lambda fx: update_repo(fx.slug, actor="cli", default_branch="integ"),
+            "unrelated setting": lambda fx: update_repo(fx.slug, actor="cli", max_retries=7),
+        }
+        for surface in ("define", "quick", "owner"):
+            for name, change in changes.items():
+                with self.subTest(name, surface=surface), _flow() as fx:
+                    ws = fx.start("Mine", integration_branch=None)["workstream"]
+                    tip = fx.advance("fork", "integ", "unit", start="main")
+
+                    def changed(entry: Any, branch: Any, fx: _Flow = fx, change: Any = change) -> Any:
+                        head = resolve(entry, branch)
+                        if change is not None:
+                            change(fx)
+                        return head
+
+                    with mock.patch.object(integration_change, "resolve_integration_head", changed):
+                        ok, error = self._request(fx, surface, ws)
+                    admitted = name in ("unchanged", "unrelated setting")
+                    self.assertEqual((ok, fx.ref("integ")), (admitted, tip if admitted else ""), error)
+                    if not admitted:
+                        self.assertRegex(error, "changed (meanwhile|since it was read)|integration fork cannot be used")
+
+    def test_the_registration_cannot_change_while_a_binding_is_recorded(self) -> None:
+        from factonio.repos import update_repo
+
+        for surface in ("define", "owner"):
+            with self.subTest(surface=surface), _flow() as fx:
+                ws, rows = fx.start("Mine", integration_branch=None)["workstream"], []
+                decision = "integration_binding" if surface == "owner" else "start_workstream"
+                before = len(_trail_rows(decision))
+
+                def update(fx: _Flow = fx, rows: list[int] = rows, decision: str = decision) -> None:
+                    update_repo(fx.slug, actor="cli", default_branch="integ")
+                    rows.append(len(_trail_rows(decision)))
+
+                writer = threading.Thread(target=update)
+
+                def begin(_: _Flow, writer: threading.Thread = writer) -> None:
+                    writer.start()
+                    writer.join(timeout=0.5)
+
+                with _racing_move(fx, "before commit", begin):
+                    self.assertTrue(self._request(fx, surface, ws)[0])
+                writer.join(timeout=30)
+                self.assertEqual(rows, [before + 1], "the update waited for the row")
 
     def test_a_lock_in_any_worktree_refuses_and_releases_only_our_own(self) -> None:
         for foreign in ("index.lock", "HEAD.lock", "worktrees/one/HEAD.lock", "worktrees/two/index.lock"):

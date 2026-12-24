@@ -2,17 +2,19 @@
 
 Workstream start may record a new Workstream's binding in its own ``start_workstream`` entry; afterwards only the owner
 changes it (`change_integration_branch`, one ``integration_binding`` row each). Both read remotes and fetch before the
-board lock, then decide again under it, move the local mirror (`repos.integration_mirror`) and append their row only while
-the governing decision is still the one they decided on. Nothing here writes to a remote.
+board lock, then decide again under it and the registry's lock (`registration_held`), move the local mirror
+(`repos.integration_mirror`) and append their row only while the governing decision is still the one they decided on.
+Nothing here writes to a remote.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple, Optional
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
-from ..config.config import in_worker_context, kanban_spawn_lock
+from ..config.config import in_worker_context, kanban_spawn_lock, repos_store_lock
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, open_board_ro, resolve_kanban_db_path,
 )
@@ -20,7 +22,8 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_KEY, INTEGRATION_BINDING_DECISION
 from ..repos.git_ops import verify_commit
 from ..repos.integration_mirror import (
-    IntegrationHead, IntegrationRefused, refresh_local_mirror, resolve_integration_head, validate_integration_branch,
+    IntegrationHead, IntegrationRefused, refresh_local_mirror, resolve_integration_head, usable_fork,
+    validate_integration_branch,
 )
 from ..repos.pause_gate import fork_context, recorded_workstream, workstream_binding
 from ..trail import log_decision_once, new_decision_id
@@ -31,6 +34,34 @@ from .common import facade
 from .integration import BuildBase, bound_base, bound_build_base, checkout_path
 from .pause_owner import OWNER_ONLY
 from .verify_cards import ref_check_cwd
+
+# --- the registration both decide on ------------------------------------------------------------------------------------
+
+
+@contextmanager
+def registration_held(head: Optional[IntegrationHead]) -> Iterator[None]:
+    """Keep the Repository registration as it is from the check of what ``head`` was read from until the binding is
+    recorded; nothing without a ``head``. Taken after the board and plan approval locks."""
+    with ExitStack() as stack:
+        if head is not None:
+            try:
+                stack.enter_context(repos_store_lock())
+            except OSError:
+                raise IntegrationRefused("unavailable", "the repository registry cannot be locked") from None
+        yield
+
+
+def _registration(repo: Mapping[str, Any]) -> tuple[Any, ...]:
+    return fork_context(repo), repo.get("path"), str(repo.get("default_branch") or "main")
+
+
+def _require_registration(read: Mapping[str, Any], live: Optional[Mapping[str, Any]]) -> None:
+    """Refuse unless ``live`` still names the fork, checkout and default branch that the remote reads used (``read``), and
+    the fork's Git remote still reaches it. The branch then still differs from both defaults."""
+    if live is None or _registration(live) != _registration(read):
+        raise IntegrationRefused("conflict", f"the registration of Repository {read['slug']!r} changed meanwhile; try again")
+    usable_fork(live)
+
 
 # --- Workstream start --------------------------------------------------------------------------------------------------
 
@@ -76,8 +107,8 @@ class AdmittedStart(NamedTuple):
 
 def admit_start(conn: sqlite3.Connection, repo: Mapping[str, Any], workstream: str, asked: StartBinding, *,
                 go_direct: bool) -> AdmittedStart:
-    """Under the board lock, before the Card: decide the binding again on fresh state and move the local mirror.
-    `IntegrationRefused` / ``ValueError`` / `CardStateUnknown` admit no Card."""
+    """Under the board lock and `registration_held`, before the Card: decide the binding again on fresh state and move
+    the local mirror. `IntegrationRefused` / ``ValueError`` / `CardStateUnknown` admit no Card."""
     bind, slug = recorded_workstream(workstream)
     known = bool(slug) or conn.execute(
         f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT 1", (workstream,)).fetchone() is not None
@@ -85,6 +116,7 @@ def admit_start(conn: sqlite3.Connection, repo: Mapping[str, Any], workstream: s
     _refuse_start(workstream, bind, None if head is None else head.branch, known)
     if head is None:
         return AdmittedStart(row_id, {}, bound_build_base(repo, workstream) if go_direct else None, bind.decision)
+    _require_registration(repo, facade().get_repo(str(repo["slug"])))
     _mirror(repo, head)
     if bind.state == "bound":
         return AdmittedStart(row_id, {}, bound_base(repo, bind), bind.decision)
@@ -180,11 +212,12 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
         return _changed(workstream, name, first.binding.revision, first, changed=False)
     head = None if name is None else resolve_integration_head(first.repo, name)
     path = resolve_kanban_db_path(None)
-    with kanban_spawn_lock(path):
+    with kanban_spawn_lock(path), registration_held(head):
         now = _current(workstream)
         if now.binding.revision != first.binding.revision:
             raise _stale(workstream)
         if head is not None:
+            _require_registration(first.repo, now.repo)
             _mirror(now.repo, head)
         if now.binding.branch == name and now.binding.state == "bound":  # only the local mirror needed repair
             return _changed(workstream, name, now.binding.revision, now, changed=False)
