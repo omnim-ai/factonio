@@ -1,11 +1,11 @@
-"""Merge-only Builds (`factonio_spawn_build` with ``merge_only``): the registered tool over a disposable board and Trail,
-real Git with a bare origin and a simulated forge. Filters: ``-k admission | accounting | limit | limit_grant |
-freshness``."""
+"""Merge-only Builds (`factonio_spawn_merge_only_build`): the registered tool over a disposable board and Trail, real Git
+with a bare origin and a simulated forge. Filters: ``-k admission | accounting | limit | limit_grant | freshness``."""
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
+import itertools
 import json
 import re
 import shutil
@@ -32,6 +32,7 @@ CONFLICT = {"a.txt": edit(LINES, l10="change 10")}
 TRUNK = {"a.txt": edit(LINES, l10="trunk 10")}
 OWNER = Caller("cli", worker=False, automation=(), interactive=True)
 SUPPORT = {"cli": {"owner_input": True}}
+MERGE_ONLY, ORDINARY = "factonio_spawn_merge_only_build", "factonio_spawn_build"
 CHANGE = f"- Change: `{REPO}#{PR}`\n"
 FINDING = {"kind": "code", "severity": "blocking", "rule": "keeps totals", "file": "b.txt", "line": 1, "detail": "wrong total",
            "input": "x", "observed": "y", "expected": "z"}
@@ -50,9 +51,9 @@ def ask(fx: Any, key: str = "mo-1", **over: Any) -> dict[str, Any]:
     return raw(fx, {"repo": REPO, "workstream": WS, "idempotency_key": key, "merge_only": body})
 
 
-def raw(fx: Any, args: dict[str, Any]) -> dict[str, Any]:
+def raw(fx: Any, args: dict[str, Any], tool: str = MERGE_ONLY) -> dict[str, Any]:
     with mock.patch("factonio.repos._run_gh", fx.forge):
-        return json.loads(_tools()["factonio_spawn_build"]["handler"](args))
+        return json.loads(_tools()[tool]["handler"](args))
 
 
 def sql(statement: str, *params: Any) -> list[Any]:
@@ -289,14 +290,56 @@ class TestMergeOnlyAdmission(_Case):
                 ("title", "t"), ("body", "b"), ("unit", "u1"), ("retry_finding_ids", ["t_c#1"]), ("base_branch", "x"),
                 ("allow_closed_workstream", True))]
             requests += [{"repo": REPO, "workstream": WS, "merge_only": good}, {**top, "idempotency_key": "a b", "merge_only": good}]
-            for args in requests:
-                with self.subTest(args=args):
-                    self.assert_nothing(fx, raw(fx, args), "merge_only|idempotency_key")
+            for tool, args in itertools.product((MERGE_ONLY, ORDINARY), requests):
+                with self.subTest(tool, args=args):
+                    self.assert_nothing(fx, raw(fx, args, tool), "merge_only|idempotency_key")
             self.assertEqual((cards(), fx.forge.calls), (["t_b1"], 0))
 
     def test_admission_without_merge_only_still_needs_title_and_body(self):
         with fixture() as fx:
-            self.assert_nothing(fx, raw(fx, {"repo": REPO, "workstream": WS, "title": "t"}), "body required")
+            self.assert_nothing(fx, raw(fx, {"repo": REPO, "workstream": WS, "title": "t"}, ORDINARY), "body required")
+
+    def test_admission_schemas_advertise_only_what_the_handlers_accept(self):
+        from jsonschema import Draft202012Validator
+        from tools.schema_sanitizer import sanitize_tool_schemas
+
+        with fixture(CONFLICT) as fx:
+            fx.move_base(TRUNK)
+            body = {"change_id": PR, "card_id": "t_b1", "expected_head_sha": fx.head, "expected_base_sha": fx.ref("main"),
+                    "reason": "semantic_conflict"}
+            merge = {"repo": REPO, "workstream": WS, "idempotency_key": "mo-1", "merge_only": body}
+            ordinary = {"repo": REPO, "workstream": WS, "title": "t", "body": "b", "unit": "u2"}
+            refused = [(ORDINARY, {k: v for k, v in ordinary.items() if k not in drop}) for drop in (
+                ("title", "body"), ("title",), ("body",))]
+            refused += [(ORDINARY, merge), (MERGE_ONLY, ordinary), (MERGE_ONLY, {**merge, "retry_finding_ids": ["t_c#1"]}),
+                        (MERGE_ONLY, {**merge, "title": "t", "body": "b"}), (MERGE_ONLY, {**merge, "merge_only": None})]
+            refused += [(MERGE_ONLY, {k: v for k, v in merge.items() if k != name}) for name in merge]
+            refused += [(MERGE_ONLY, {**merge, key: bad}) for key, bad in (
+                ("repo", ""), ("workstream", "a b"), ("idempotency_key", ""), ("idempotency_key", "a b"),
+                ("idempotency_key", "k" * 129))]
+            refused += [(MERGE_ONLY, {**merge, "merge_only": {k: v for k, v in body.items() if k != name}}) for name in body]
+            refused += [(MERGE_ONLY, {**merge, "merge_only": {**body, **bad}}) for bad in (
+                {"extra": 1}, {"change_id": 0}, {"change_id": True}, {"change_id": "7"}, {"card_id": ""}, {"card_id": " t_b1"},
+                {"expected_head_sha": fx.head[:12]}, {"expected_base_sha": "main"}, {"reason": "ci_failed"})]
+            for name in (ORDINARY, MERGE_ONLY):
+                schema = _tools()[name]["schema"]
+                # What Hermes serves every provider: it drops the top-level alternatives their tool APIs reject.
+                [served] = sanitize_tool_schemas([{"type": "function", "function": schema}])
+                for form, parameters in (("registered", schema["parameters"]), ("served", served["function"]["parameters"])):
+                    valid = Draft202012Validator(parameters).is_valid
+                    with self.subTest(form, tool=name):
+                        self.assertTrue(valid(ordinary if name == ORDINARY else merge))
+                    for args in (args for tool, args in refused if tool == name):
+                        with self.subTest(form, tool=name, args=args):
+                            self.assertFalse(valid(args))
+            for name, args in refused:
+                with self.subTest("handler", tool=name, args=args):
+                    self.assert_nothing(fx, raw(fx, args, name), "required|merge_only|idempotency_key|repo|workstream")
+            self.assertEqual(cards(), ["t_b1"])
+            self.assertEqual(raw(fx, merge)["count_used"], 1)
+            built = raw(fx, ordinary, ORDINARY)
+            self.assertTrue(built["ok"], built)
+            self.assertNotIn("merge_only", built)
 
     def test_admission_refuses_when_nothing_needs_integration(self):
         with fixture(CONFLICT) as fx:
@@ -545,7 +588,7 @@ class TestMergeOnlyLimit(_Case):
             fx.move_base({"second.txt": "2\n"})
             results: list[dict[str, Any]] = []
             with mock.patch("factonio.repos._run_gh", fx.forge):
-                handler = _tools()["factonio_spawn_build"]["handler"]
+                handler = _tools()[MERGE_ONLY]["handler"]
                 body = {"change_id": PR, "card_id": source, "expected_head_sha": fx.ref(BRANCH),
                         "expected_base_sha": fx.ref("main"), "reason": "semantic_conflict"}
                 threads = [threading.Thread(target=lambda k=key: results.append(json.loads(handler(

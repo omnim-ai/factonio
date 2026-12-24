@@ -481,17 +481,16 @@ def _collect_drift_inputs(
         proc = _facade._run_git(["fetch", "--", remote, branch], cwd=cwd, timeout=120)
         if proc.returncode != 0:
             raise RuntimeError(git_err(proc, "fetch"))
-    proc = _facade._run_git(["merge-base", trunk_ref, head_ref], cwd=cwd)
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise RuntimeError(git_err(proc, "merge-base"))
-    merge_base = proc.stdout.strip()
-    proc = _facade._run_git(["rev-list", "--count", f"{merge_base}..{trunk_ref}"], cwd=cwd)
+    ancestor = merge_base(cwd, trunk_ref, head_ref)
+    if ancestor is None:
+        raise RuntimeError("git merge-base failed: no common ancestor")
+    proc = _facade._run_git(["rev-list", "--count", f"{ancestor}..{trunk_ref}"], cwd=cwd)
     if proc.returncode != 0:
         raise RuntimeError(git_err(proc, "rev-list"))
     ahead = int(proc.stdout.strip() or 0)
-    trunk_raw = diff_name_bytes(cwd, f"{merge_base}..{trunk_ref}")
-    pr_raw = diff_name_bytes(cwd, f"{merge_base}..{head_ref}")
-    return merge_base, ahead, trunk_raw, pr_raw
+    trunk_raw = diff_name_bytes(cwd, f"{ancestor}..{trunk_ref}")
+    pr_raw = diff_name_bytes(cwd, f"{ancestor}..{head_ref}")
+    return ancestor, ahead, trunk_raw, pr_raw
 
 
 def assess_trunk_drift(
@@ -589,7 +588,7 @@ def merge_base(cwd: Path, left: str, right: str) -> Optional[str]:
     """The best common ancestor of two commits, ``None`` when they share no history; ``RuntimeError`` when unreadable."""
     proc = _facade._run_git(["merge-base", left, right], cwd=cwd)
     if proc.returncode not in (0, 1):
-        raise RuntimeError(f"git merge-base failed (exit {proc.returncode})")
+        raise RuntimeError(git_err(proc, "merge-base"))
     return proc.stdout.strip() or None
 
 

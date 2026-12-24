@@ -596,6 +596,12 @@ class TestPatchIdAndTrunkDrift(unittest.TestCase):
                 )
                 self.assertTrue(bad["error"])
             self.assertFalse(assess_trunk_drift(local, "--evil")["ok"])
+            for head, error in (("unrelated", "no common ancestor"), ("missing", "git merge-base failed: fatal: .*missing")):
+                if head == "unrelated":
+                    _git(local, "branch", head, _git(local, "commit-tree", "-m", "root", "feature^{tree}").strip())
+                bad = assess_trunk_drift(local, head)
+                self.assertFalse(bad["ok"])
+                self.assertRegex(bad["error"], error)
 
 
 # ---------------------------------------------------------------------------

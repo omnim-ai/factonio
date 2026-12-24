@@ -101,7 +101,8 @@ recorded as accepted, never as proof that the session acted. Scope and limits: [
 
 ### Merge-only builds
 
-`factonio_spawn_build` with `merge_only` integrates a moved base into a published Change on its existing Unit.
+`factonio_spawn_merge_only_build` integrates a moved base into a published Change on its existing Unit. It is a separate tool
+because Hermes and provider APIs drop or reject top-level schema alternatives, so each tool's schema states its own required fields.
 [verification/merge_only.py](../src/factonio/verification/merge_only.py) (Pure Core) owns the closed request, the cap of 2 per
 Change, the owner grant, the Retry exemption and the fresh-Verify rule.
 [orchestrator/merge_only.py](../src/factonio/orchestrator/merge_only.py) admits one: the Card and its reserved `spawn_build` row
