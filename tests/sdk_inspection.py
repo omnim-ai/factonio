@@ -56,7 +56,6 @@ class TestInspectionFault(unittest.TestCase):
         code, report = self._report(name)
         self.assertEqual((report["candidate"]["revision"], report["hermes"]["revision"]),
                          (revision, pinned.REVIEWED["hermes_revision"]))
-        self.assertEqual(report["sections"]["ordinary validation"]["state"], "pass")
         sdk = report["sections"]["SDK validation"]
         # Past `--buffer`, so the advisory's raw output keeps it.
         print(f"inspection_fault {name}: advisory exit {code}, {report['verdict']}, validator exits {report['exits']}, "
@@ -66,6 +65,7 @@ class TestInspectionFault(unittest.TestCase):
     def test_inspection_fault_is_explained_beside_a_healthy_control(self) -> None:
         code, report, text = self._examined("healthy")
         sdk = report["sections"]["SDK validation"]
+        self.assertEqual(report["sections"]["ordinary validation"]["state"], "pass")
         self.assertEqual((code, report["verdict"], sdk["known"], sdk["uninspected"]), (0, "known", sorted(FINDINGS), []))
         self.assertNotIn("could not inspect", text)
         for name, files, shown in (
@@ -73,12 +73,19 @@ class TestInspectionFault(unittest.TestCase):
                 ("duplicates", {"nested/case.py": "A = = 1\n", "other/case.py": "B = = 1\n"},
                  ["one of nested/case.py, other/case.py (Hermes does not say which), line 1: invalid syntax",
                   "nested/case.py: invalid syntax", "other/case.py: invalid syntax"]),
-                ("unaudited", {"nested/case.py": "VALUE = 1\n", "other/case.py": "", "docs/case.py": "f'{x!SECRET}'\n"},
+                ("spaces", {"nested/case.py": "VALUE = 1\n", "other/case.py": "", "nested/broken  case.py": "A = = 1\n",
+                            "nested/broken case.py": "VALUE = 1\n"},
+                 [r"nested/broken \u0020case.py, line 1: invalid syntax"]),
+                ("parentheses", {"nested/broken  case.py": "", "nested/a (b, line 9).py": "A = = 1\n",
+                                 "nested/a.py": "VALUE = 1\n"},
+                 [r"nested/a \u0028b\u002c line 9\u0029.py, line 1: invalid syntax"]),
+                ("unaudited", {"nested/case.py": "VALUE = 1\n", "nested/a (b, line 9).py": "", "docs/case.py": "f'{x!SECRET}'\n"},
                  ["docs/case.py, line 1: f-string: invalid conversion character [omitted]: "
                   "expected [omitted], [omitted], or [omitted]"])):
             with self.subTest(name):
                 code, report, text = self._examined(name, **files)
                 sdk = report["sections"]["SDK validation"]
+                self.assertEqual(report["sections"]["ordinary validation"]["state"], "pass")
                 self.assertEqual((code, report["verdict"], sdk["state"], sdk["uninspected"]),
                                  (1, "no_evidence", "no_evidence", shown))
                 self.assertEqual((sdk["new"], sdk["known"], sdk["gone"]), ([], [], []))
@@ -89,6 +96,24 @@ class TestInspectionFault(unittest.TestCase):
                 self.assertNotIn("SECRET", text + json.dumps(report))
                 raw = (self.root / name / "sdk-validation.stdout").read_text(encoding="utf-8")
                 self.assertIn(f"{advisory.UNINSPECTED}: ", raw)
+
+    def test_inspection_fault_without_a_json_result_points_to_the_saved_error(self) -> None:
+        self.package.mkdir()
+        link = self.package / "nested" / "gone.py"
+        link.parent.mkdir()
+        link.symlink_to("nowhere.py")
+        code, report, text = self._examined("crash")
+        sdk = report["sections"]["SDK validation"]
+        self.assertEqual((code, report["verdict"], report["exits"]["SDK validation"]), (1, "no_evidence", 1))
+        self.assertEqual((sdk["state"], sdk["detail"]),
+                         ("no_evidence", "no JSON result (exit 1); see sdk-validation.stderr"))
+        self.assertEqual([sdk[key] for key in ("uninspected", "failures", "new", "known", "gone")], [[]] * 5)
+        self.assertIn(sdk["detail"], text)
+        self.assertNotIn("gone.py", text + json.dumps(report))
+        self.assertIn("gone.py", (self.root / "crash" / "sdk-validation.stderr").read_text(encoding="utf-8"))
+        link.unlink()
+        code, report, _ = self._examined("restored")
+        self.assertEqual((code, report["verdict"]), (0, "known"))
 
 
 if __name__ == "__main__":

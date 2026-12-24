@@ -112,6 +112,56 @@ class TestInspectionSafe(unittest.TestCase):
         line, = self._shown(_uninspected(f"invalid syntax ({name}, line 1)", _note(f"d/{name}")), {f"d/{name}": set()})
         self.assertEqual(line, r"d/a\u0060\u007c\u000a\u0023 \u003cb\u003e\u202e\u005c.py, line 1: invalid syntax")
 
+    def test_inspection_safe_shows_different_names_differently_once_rendered(self) -> None:
+        names = ("b/a c.py", "b/a  c.py", "b/a   c.py", " b/a c.py", "b/ a c.py", "b/a\tc.py", "b/a\\u0020c.py",
+                 "b/a \\u0020c.py", "b/\u1f600.py", "b/\U0001f600.py")
+        shown = {}
+        for name in names:
+            reason = f"invalid syntax ({name.rpartition('/')[2]}, line 1)"
+            report, text = _report(_uninspected(reason), {**dict.fromkeys(names, set()), name: {reason}})
+            line, = report["sections"]["SDK validation"]["uninspected"]
+            self.assertIn(f"- `{line}`\n", text)
+            self.assertTrue(line.endswith(".py, line 1: invalid syntax"), line)
+            shown[" ".join(line.split())] = name  # as a browser shows it
+        self.assertEqual(len(shown), len(names), shown)
+        self.assertIn("b/a c.py, line 1: invalid syntax", shown, "a plain space stays readable")
+
+    def test_inspection_safe_takes_nothing_from_a_file_name_for_the_reason_or_line(self) -> None:
+        name, other = "a (b, line 9).py", "b, line 9).py"  # one ends in the other
+        a, b = f"n/{name}", f"n/{other}"
+        reason = f"invalid syntax ({name}, line 1)"
+        at = r"a \u0028b\u002c line 9\u0029.py, line 1: invalid syntax"
+        quote = "invalid character '\u201c' (U+201C)"
+        for case, given, notes, export, shown in (
+                ("this file", reason, [_note(a)], {a: {reason}, b: set()}, [f"n/{at}"]),
+                ("only a note", reason, [_note(a)], {a: set(), b: set()}, [f"n/{at}"]),
+                ("no evidence for it", reason, [], {a: set(), b: set()}, [f"unknown file named {at}"]),
+                ("not in the commit", reason, [], {"ok.py": set()}, ["unknown file, line 1: invalid syntax"]),
+                ("no line", f"too deep ({name})", [_note(a, "too deep")], {a: {f"too deep ({name})"}},
+                 [r"n/a \u0028b\u002c line 9\u0029.py: too deep"]),
+                ("a reason with parentheses", f"{quote} (x.py, line 2)", [_note("x.py", quote)],
+                 {"x.py": {f"{quote} (x.py, line 2)"}, "U+201C) (x.py": set()},
+                 ["x.py, line 2: invalid character [omitted] (U+201C)"]),
+                ("another failure of this file", reason, [_note(a, "too deep")], {a: {reason}},
+                 [f"n/{at}", r"n/a \u0028b\u002c line 9\u0029.py: too deep"])):
+            with self.subTest(case):
+                self.assertEqual(self._shown(_uninspected(given, *notes), export), shown)
+
+    def test_inspection_safe_points_to_the_saved_stderr_without_a_json_result(self) -> None:
+        crash = advisory.Run(1, "", 'File "/home/me/x.py", line 4\nOSError: SECRET')
+        silent, valid = advisory.Run(-9, "", "\n"), pinned._strict(*pinned.KNOWN)
+        for case, ordinary, strict, expected in (
+                ("strict", pinned._run(*pinned.ORDINARY), crash, "no JSON result (exit 1); see sdk-validation.stderr"),
+                ("ordinary", crash, valid, "no JSON result (exit 1); see ordinary-validation.stderr"),
+                ("nothing saved", pinned._run(*pinned.ORDINARY), silent, "no JSON result (exit -9)")):
+            with self.subTest(case):
+                found = advisory.section(advisory.sdk_section, strict, ordinary, pinned.BASELINE, pinned.PACKAGE)
+                self.assertEqual((found.state, found.detail, found.failures), ("no_evidence", expected, ()))
+        self.assertEqual(self._shown(crash, {}), [])
+        self.assertNotIn("SECRET", json.dumps(_report(crash, {})))
+        found = advisory.section(advisory.ordinary_section, crash, pinned.BASELINE)
+        self.assertEqual(found.detail, "no JSON result (exit 1); see ordinary-validation.stderr")
+
     def test_inspection_safe_keeps_findings_beside_it_as_uncompared_failures(self) -> None:
         reviewed = f"src/b.py:1 hermes_cli.y{pinned.ONLY}"
         run = _uninspected(SYNTAX, others=(reviewed, f"Stale `x` in {pinned.PACKAGE}/plugin.yaml"))

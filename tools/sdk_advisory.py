@@ -17,7 +17,8 @@ The headline is the worst result: ``no_evidence`` if a revision is not identifie
 evidence.
 
 When Hermes cannot read or parse a Python file it stops there, so its SDK findings are incomplete and are not compared.
-The report then names each such file, reason and line that Hermes gives, checked against the exported commit.
+The report then names each such file, reason and line that Hermes gives, checked against the exported commit. In those
+names ``\\uXXXX`` stands for a character that Markdown could change or hide, such as the second of two spaces.
 
 ``sdk_advisory_baseline.json`` holds the reviewed findings without line numbers, with their counts. It is edited by hand
 after review; this tool never writes it.
@@ -66,7 +67,8 @@ VERDICTS = {  # worst first
     "pass": "COMPLIANT",
 }
 UNPARSED_NOTE = re.compile(r"(.+\.py): not parseable \((.*)\); not audited", re.DOTALL)
-LOCATED = re.compile(r"(.*) \((.+), line ([0-9]+)\)", re.DOTALL)  # how Python words a SyntaxError
+# How Python words a SyntaxError. For a file nobody knows: the name may take a part of the message, never the reverse.
+LOCATED = re.compile(r"(.*?) \((.+), line ([0-9]+)\)", re.DOTALL)
 UNNAMED = "<unknown>"  # the file name in it when Hermes gave the parser none
 OMITTED = "[omitted]"
 # A parser quotes what it repeats from the source. Only keywords, operators and plain words are shown from a reason.
@@ -106,12 +108,18 @@ def _well_formed(row: Any) -> bool:
             and isinstance(row.get("detail"), str))
 
 
-def checks_of(run: Run) -> list[dict[str, Any]]:
+def _saved_as(name: str, stream: str) -> str:
+    """The file in the output directory that keeps this stream of the named command."""
+    return f"{name.replace(' ', '-').lower()}.{stream}"
+
+
+def checks_of(run: Run, name: str) -> list[dict[str, Any]]:
     """The checks of one validator run whose payload is complete and agrees with itself and the exit code."""
     try:
         payload = json.loads(run.stdout)
     except ValueError as exc:
-        raise EvidenceError(f"no JSON result (exit {run.exit})") from exc
+        saved = f"; see {_saved_as(name, 'stderr')}" if run.stderr.strip() else ""
+        raise EvidenceError(f"no JSON result (exit {run.exit}){saved}") from exc
     rows = payload.get("checks") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or not rows or not all(map(_well_formed, rows)):
         raise EvidenceError(f"the JSON result has no complete list of checks (exit {run.exit})")
@@ -139,7 +147,7 @@ def _failed(rows: list[dict[str, Any]]) -> tuple[str, ...]:
 
 def ordinary_section(run: Run, baseline: dict[str, Any]) -> Section:
     """A failure stays one when it kept later checks from running; those are named beside it."""
-    rows = checks_of(run)
+    rows = checks_of(run, "ordinary validation")
     failures, not_run = _failed(rows), _not_run(rows, baseline["checks"])
     if any(not row["ok"] and not row["detail"].startswith(NO_OUTCOME) for row in rows):
         detail = f"{len(failures)} of {len(rows)} checks failed"
@@ -172,7 +180,9 @@ def _inert(reason: str) -> str:
 
 
 def _shown_path(path: str) -> str:
-    return re.sub(r"[^\w./ -]", lambda m: f"\\u{ord(m[0]):04x}", path, flags=re.ASCII)
+    """One text per path, also once Markdown is rendered, where a leading or repeated space would disappear."""
+    return re.sub(r"[^\w./ -]|(?<![^ ]) ", lambda m: f"\\u{ord(m[0]):04x}" if m[0] < "\U00010000" else f"\\U{ord(m[0]):08x}",
+                  path, flags=re.ASCII)
 
 
 def _noted(payload: dict[str, Any]) -> list[tuple[str, str]]:
@@ -191,16 +201,30 @@ def _where(paths: list[str], name: str, export: dict[str, set[str]]) -> str:
     return f"unknown file named {_shown_path(name)}" if name in {PurePosixPath(p).name for p in export} else "unknown file"
 
 
+def _split(reason: str, names: list[str]) -> tuple[str, str, str]:
+    """The message, file name and line in a reason, cut at the first of these names (or none given) that it ends with."""
+    for name in (*names, UNNAMED):
+        if match := re.fullmatch(rf"(.*) \({re.escape(name)}(?:, line ([0-9]+))?\)", reason, re.DOTALL):
+            return match[1], name, match[2] or ""
+    match = LOCATED.fullmatch(reason)
+    return (match[1], match[2], match[3]) if match else (reason, UNNAMED, "")
+
+
 def _located(reason: str, noted: list[tuple[str, str]], export: dict[str, set[str]]) -> tuple[tuple[str, str], str]:
     """The file and message Hermes stopped at (no file unless exactly one fits), and how to show them.
 
     Hermes gives at most the file's base name. A path fits if that exported file fails in exactly these words or, when
     none does, if Hermes's audit notes the same message for a file of that name."""
-    match = LOCATED.fullmatch(reason)
-    message, name, line = match.groups() if match else (reason, UNNAMED, "")
+    def noted_as(path: str, noted_message: str) -> bool:
+        base = PurePosixPath(path).name
+        message, name, _ = _split(reason, [base])
+        return message == noted_message and name in (base, UNNAMED)
+
     paths = [path for path, words in export.items() if reason in words] or [
-        path for path, noted_message in noted
-        if path in export and noted_message == message and name in (PurePosixPath(path).name, UNNAMED)]
+        path for path, noted_message in noted if path in export and noted_as(path, noted_message)]
+    # The longest name first: one can end in another.
+    names = sorted({PurePosixPath(path).name for path in paths or export}, key=len, reverse=True)
+    message, name, line = _split(reason, names)
     shown = f"{_where(paths, name, export)}{line and f', line {line}'}: {_inert(message)}"
     return (paths[0] if len(paths) == 1 else "", message), shown
 
@@ -208,7 +232,7 @@ def _located(reason: str, noted: list[tuple[str, str]], export: dict[str, set[st
 def uninspected(run: Run, export: dict[str, set[str]]) -> tuple[str, ...]:
     """Every file, reason and line Hermes gives for not inspecting the package, safe to show."""
     try:
-        rows = checks_of(run)
+        rows = checks_of(run, "SDK validation")
     except EvidenceError:
         return ()
     reasons = [row["detail"].removeprefix(UNINSPECTED).removeprefix(": ") for row in rows if _is_uninspected(row)]
@@ -241,9 +265,9 @@ def compare(found: Counter[str], reviewed: Counter[str]) -> Section:
 
 
 def sdk_section(run: Run, ordinary: Run, baseline: dict[str, Any], package: str) -> Section:
-    rows = checks_of(run)
+    rows = checks_of(run, "SDK validation")
     failures = _failed([row for row in rows if row["name"] != SDK_CHECK])
-    if _outcomes(rows) != _outcomes(checks_of(ordinary)):
+    if _outcomes(rows) != _outcomes(checks_of(ordinary, "ordinary validation")):
         raise EvidenceError("inconsistent result: the ordinary checks differ between the two validations", *failures)
     if not_run := _not_run(rows, baseline["checks"]):
         raise EvidenceError(not_run, *failures)
@@ -422,9 +446,8 @@ def assess(facts: dict[str, Any], runs: dict[str, Run], baseline: dict[str, Any]
 
 def write(out: Path, report: dict[str, Any], runs: dict[str, Run]) -> None:
     for name, run in runs.items():
-        stem = name.replace(" ", "-").lower()
-        (out / f"{stem}.stdout").write_text(run.stdout, encoding="utf-8")
-        (out / f"{stem}.stderr").write_text(run.stderr, encoding="utf-8")
+        (out / _saved_as(name, "stdout")).write_text(run.stdout, encoding="utf-8")
+        (out / _saved_as(name, "stderr")).write_text(run.stderr, encoding="utf-8")
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (out / "report.md").write_text(render(report), encoding="utf-8")
 
