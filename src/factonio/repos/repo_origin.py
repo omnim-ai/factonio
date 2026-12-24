@@ -149,9 +149,9 @@ def _config_absent(checkout: Path, key: str) -> bool:
     return proc.returncode == 1 and not proc.stdout
 
 
-def _effective_urls(checkout: Path, remote: str) -> Optional[set[str]]:
-    """Every effective fetch and push URL of ``remote`` (after ``insteadOf`` / ``pushInsteadOf``); ``None`` when it is
-    missing or git would not use those URLs."""
+def _effective_urls(checkout: Path, remote: str, *, push_only: bool = False) -> Optional[set[str]]:
+    """Every effective push URL of ``remote`` (after ``insteadOf`` / ``pushInsteadOf``), and every fetch URL unless
+    ``push_only``; ``None`` when it is missing or git would not use those URLs."""
     if remote not in (_git_lines(checkout, "remote") or []):
         return None
     # Whatever the remote's URLs say, git fetches and pushes a name through its `remotes.<name>` group first, and a
@@ -159,7 +159,7 @@ def _effective_urls(checkout: Path, remote: str) -> Optional[set[str]]:
     if not all(_config_absent(checkout, key) for key in (f"remotes.{remote}", f"remote.{remote}.vcs")):
         return None
     found: set[str] = set()
-    for direction in ([], ["--push"]):
+    for direction in (["--push"],) if push_only else ([], ["--push"]):
         urls = _git_lines(checkout, "remote", "get-url", *direction, "--all", remote)
         if urls is None:
             return None
@@ -174,15 +174,16 @@ def remote_repo_path(checkout: Path, remote: str, *, forge: str, host: Optional[
     return paths.pop() if len(paths) == 1 else None
 
 
-def remote_reaches_repo(checkout: Path, remote: str, ident: RepoIdentity) -> bool:
-    """Whether every effective fetch and push URL of ``remote`` is the registered Repository (`remote_names_repo`)."""
-    urls = _effective_urls(checkout, remote)
+def remote_pushes_to_repo(checkout: Path, remote: str, ident: RepoIdentity) -> bool:
+    """Whether every effective push URL of ``remote`` is the registered Repository (`remote_names_repo`). A publish never
+    uses the fetch URL, which may be a local mirror."""
+    urls = _effective_urls(checkout, remote, push_only=True)
     return bool(urls) and all(remote_names_repo(url, ident) for url in urls or ())
 
 
-def remote_filesystem_path(checkout: Path, remote: str) -> Optional[str]:
-    """The one filesystem location every effective URL of ``remote`` names, else ``None``."""
-    urls = _effective_urls(checkout, remote) or set()
+def remote_push_path(checkout: Path, remote: str) -> Optional[str]:
+    """The one filesystem location every effective push URL of ``remote`` names, else ``None``."""
+    urls = _effective_urls(checkout, remote, push_only=True) or set()
     url = urls.pop() if len(urls) == 1 else ""
     return url if url and url.isprintable() and not is_network_remote_url(url) else None
 

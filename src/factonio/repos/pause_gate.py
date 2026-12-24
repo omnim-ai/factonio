@@ -19,9 +19,10 @@ from ..config.config import get_repo
 from ..foundation.store_kanban import CardStateUnknown, forge_gate_refusal, task_workstream
 from ..foundation.validators import validate_branch_field
 from ..foundation.vocabulary import StateUnknown
-from ..trail import query_decisions_in_append_order
-from ..trail.audit import ACTIVE_DV_SQL
-from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_health
+from ..trail.audit import ACTIVE_DV_SQL, evidence_object
+from ..trail.store import (
+    query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists, trail_health, workstream_column,
+)
 from ..verification.delivery_target import UNBOUND, DeliveryBinding
 from .build_records import board_builds, recorded_target
 
@@ -93,6 +94,20 @@ def recording_workstreams(repo: Optional[str], change: Any) -> list[str]:
 BINDING_KEY = "integration_branch"
 
 
+def _start_rows(workstream: str) -> list[dict[str, Any]]:
+    """Every ``start_workstream`` row of ``workstream`` in append order; ``ValueError`` when the stored evidence of one
+    is not a JSON object, which the public row shape would show as evidence without a binding."""
+    path = resolve_db_path(None)
+    if not trail_db_exists(path):
+        return []
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        stored = conn.execute(f"SELECT * FROM decisions WHERE {workstream_column(conn, 'decisions')} = ? "
+                              "AND decision = 'start_workstream' ORDER BY rowid", (workstream,)).fetchall()
+        if any(evidence_object(row["evidence_json"]) is None for row in stored):
+            raise ValueError("a start record is unreadable")
+        return [row_to_dict(row) for row in stored]
+
+
 def _row_binding(workstream: str, row: Mapping[str, Any]) -> DeliveryBinding:
     branch = row["evidence"][BINDING_KEY]
     if branch is None:
@@ -108,11 +123,9 @@ def workstream_binding(workstream: str) -> DeliveryBinding:
     """The recorded binding of ``workstream``; ``unknown`` when its board or Trail state cannot be established."""
     try:
         forge_gate_refusal(workstream, "delivering")  # raises on a lost or unproven history; a pause is refused later
-        rows = query_decisions_in_append_order(("start_workstream",), workstream=workstream)
+        rows = _start_rows(workstream)
     except (StateUnknown, sqlite3.Error, OSError, ValueError) as exc:
         return DeliveryBinding("unknown", workstream, reason=str(exc))
-    if any(not isinstance(r["evidence"], Mapping) for r in rows):
-        return DeliveryBinding("unknown", workstream, reason="a start record is unreadable")
     governing = [r for r in rows if BINDING_KEY in r["evidence"]]
     return _row_binding(workstream, governing[-1]) if governing else DeliveryBinding("unbound", workstream)
 

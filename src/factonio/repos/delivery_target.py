@@ -31,7 +31,7 @@ from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .integration_fork import integration_policy, resolve_integration_fork
 from .pause_gate import governing_binding
 from .pr_gate import head_repository
-from .repo_origin import remote_filesystem_path, remote_reaches_repo, stored_host
+from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
 
 _LIVE_ERRORS: tuple[type[BaseException], ...] = (GateQueryError, *FORGE_ERRORS)
 _DEFAULT_HOSTS = {"github": DEFAULT_GITHUB_HOST, "gitlab": DEFAULT_GITLAB_HOST}
@@ -97,9 +97,14 @@ def _push(entry: Mapping[str, Any], remote: Any) -> Optional[tuple[str, str]]:
     if checkout is None:
         return None
     ident = repo_identity(entry)
-    if remote_reaches_repo(checkout, remote, ident):
+    if remote_pushes_to_repo(checkout, remote, ident):
         return "repo", ident.path
-    local = remote_filesystem_path(checkout, remote) if stored_host(entry) is None else None
+    local = remote_push_path(checkout, remote)
+    if local is not None and ident.forge == "github" and ident.host is not None:
+        try:
+            assert_origin_on_host(checkout, ident.host)  # registration's rule: GitHub Enterprise takes no path `origin`
+        except ValueError:
+            local = None
     return ("path", local) if local is not None else ("unknown", "")
 
 
@@ -124,7 +129,8 @@ def bind_live_branches(entry: Mapping[str, Any], decision: DeliveryDecision) -> 
         else:
             state = inspect_forge_change(entry, change)
             source, base = state.head_branch, state.base_branch
-            cross = head_repository(repo, state.is_cross_repository)
+            attested = {"nameWithOwner": state.source_repo} if state.source_repo else None
+            cross = head_repository(repo, state.is_cross_repository, attested)
         return decision.landing(source_repo=cross["head_repository"] or "an unidentified repository",
                                 source_branch=validate_branch_field(source, "source branch"),
                                 base_branch=validate_branch_field(base, "base branch"))

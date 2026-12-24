@@ -9,6 +9,7 @@ import contextlib
 import dataclasses
 import json
 import os
+import sqlite3
 import subprocess
 import unittest
 from pathlib import Path
@@ -152,6 +153,8 @@ GITLAB = {"upstream": "https://gitlab.com/grp/sub/app", "origin": "https://gitla
 
 SELF_HOSTED = {"upstream": "https://gitlab.internal:8443/group/repo", "origin": "https://gitlab.internal:8443/group/repo.git",
                "fork": "https://gitlab.internal:8443/me/repo.git", "fork_repo": "me/repo", "forge": "gitlab"}
+GHES = {"upstream": "https://ghe.internal/acme/app", "origin": "https://ghe.internal/acme/app.git",
+        "fork": "https://ghe.internal/me/app.git", "forge": "github"}
 SSH_ORIGINS = ((SELF_HOSTED, "git@gitlab.internal:group/repo.git", "group/repo"),
                ({}, "ssh://git@ssh.github.com:443/acme/app.git", "acme/app"))
 
@@ -289,6 +292,40 @@ class TestTargetConsentFlow(unittest.TestCase):
                     self.assertEqual((res["ok"], res["merged"], res["base_branch"], merges), (True, True, base, 1), res)
                     self.assertEqual(fx.land(args, base=base)[1], 0, "one-shot")
 
+    def test_a_gitlab_landing_names_and_binds_the_source_repository_its_forge_attests(self) -> None:
+        for cross, attested, named in ((True, "me/team/sample", "me/team/sample"), (False, "grp/sample", "grp/sample"),
+                                       (False, None, "grp/sample"), (True, None, "an unidentified repository")):
+            with self.subTest(cross=cross, attested=attested), _landing("gitlab") as fx:
+                fx.source = {"is_cross_repository": cross, "source_repo": attested}
+                self.assertIn(f"from {named} branch feat/a", fx.approve(fx.args))
+                self.assertIn(("source_repo", named), fx.gate._AUTHORIZED_ESCALATIONS[0][0])
+                res, merges = fx.land(fx.args)
+                self.assertEqual((res["merged"], merges), (True, 1), res)
+
+    def test_a_remote_that_only_fetches_elsewhere_is_a_direct_publish(self) -> None:
+        upstream = "https://github.com/acme/app.git"
+        for policy in ("ask", "auto"):
+            for fetch in ("mirror.git", "https://github.com/me/app.git"):
+                with self.subTest(policy=policy, fetch=fetch), _publishing(policy) as (fx, args, pushes):
+                    fx.fork.git("remote", "set-url", "origin", fetch if "://" in fetch else str(fx.fork.home / fetch))
+                    fx.fork.git("remote", "set-url", "--push", "origin", upstream)
+                    if policy == "ask":
+                        self.assertIn("to remote origin (acme/app)", fx.approve(PUBLISH, args))
+                    fx.handlers[PUBLISH](args)
+                    self.assertEqual(pushes, [upstream])
+
+    def test_a_filesystem_origin_is_a_direct_publish_wherever_registration_accepts_it(self) -> None:
+        for config in ({}, GITLAB, SELF_HOSTED):
+            for policy in ("ask", "auto"):
+                with self.subTest(upstream=config.get("upstream"), policy=policy), \
+                        _delivery(publish_policy=policy, **config) as fx:
+                    path = str(fx.fork.home / "mirror.git")
+                    fx.fork.git("remote", "set-url", "origin", path)
+                    fx.fork.readd()  # registration accepts it
+                    if policy == "ask":
+                        self.assertIn(f"to remote origin (local path {path})", fx.approve(PUBLISH, DIRECT))
+                    self.assertEqual((fx.run(PUBLISH, DIRECT), len(fx.calls)), ({"ok": True}, 1))
+
     def test_an_auto_landing_may_still_omit_the_head_it_pins(self) -> None:
         with _landing("github") as fx:
             fx.update(merge_policy="auto")
@@ -350,6 +387,7 @@ class _Landing:
         from factonio.entrypoints import agent_tools
 
         self.forge, self.repo, self.gate = forge, repo, agent_tools
+        self.source: dict[str, Any] = {"is_cross_repository": False}  # what GitLab attests of the MR's source project
         self.args = {"repo": repo, "change_id": 21, "expected_head_sha": SHA}
 
     def update(self, **fields: Any) -> None:
@@ -370,8 +408,8 @@ class _Landing:
                 yield lambda: len(gh.merge_flags())
             return
         state = ChangeState(forge="gitlab", change_id=21, state="open", head_sha=SHA, head_branch=source,
-                            base_branch=base, mergeable=True, approved=True, is_cross_repository=False,
-                            checks=(ChangeCheck("ci", "pass"),))
+                            base_branch=base, mergeable=True, approved=True, target_repo=self.repo,
+                            **self.source, checks=(ChangeCheck("ci", "pass"),))
         landed = LandResult(ok=True, change_id=21, method="squash", merged=True, landed_sha=OTHER,
                             merged_base_branch=merged_base or base)
         with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=state), \
@@ -458,6 +496,48 @@ class TestTargetConsentGuard(unittest.TestCase):
             with self.subTest(change=change.__name__), _publishing("auto") as (fx, args, pushes):
                 change(fx)
                 refused(fx, args, pushes, "origin")
+
+    def test_a_mirror_fetch_never_excuses_a_push_elsewhere(self) -> None:
+        for policy in ("auto", "ask"):
+            for push in ("https://github.com/me/app.git", "https://github.com/acme/other.git"):
+                with self.subTest(policy=policy, push=push), _publishing(policy) as (fx, args, pushes):
+                    fx.fork.git("remote", "set-url", "origin", str(fx.fork.home / "mirror.git"))
+                    fx.fork.git("remote", "set-url", "--push", "origin", push)
+                    self.assertEqual((fx.ask(PUBLISH, args) or {}).get("action"), "block")
+                    self.assertIn("remote", fx.handlers[PUBLISH](args)["error"])
+                    self.assertEqual(pushes, [])
+
+    def test_a_filesystem_remote_registration_refuses_is_never_a_direct_publish(self) -> None:
+        for config, remote in ((GHES, "origin"), (GHES, "mirror"), (SELF_HOSTED, "mirror"), (GITLAB, "mirror")):
+            for policy in ("auto", "ask"):
+                with self.subTest(upstream=config["upstream"], remote=remote, policy=policy), \
+                        _delivery(publish_policy=policy, **config) as fx:
+                    path = str(fx.fork.home / "mirror.git")
+                    fx.fork.git("remote", *(("set-url",) if remote == "origin" else ("add",)), remote, path)
+                    if remote == "origin":
+                        with self.assertRaisesRegex(ValueError, "origin remote that is not a repository"):
+                            fx.fork.readd()
+                    call = {**DIRECT, "remote": remote}
+                    self.assertEqual((fx.ask(PUBLISH, call) or {}).get("action"), "block")
+                    self._refused(fx, PUBLISH, call, "remote")
+
+    def test_a_start_record_with_unreadable_evidence_is_never_unbound(self) -> None:
+        from factonio.repos.pause_gate import workstream_binding
+
+        for raw in ("{broken", "", "null", "[]", '"integ"'):
+            with self.subTest(raw=raw), _delivery(publish_policy="auto") as fx:
+                self.assertEqual([workstream_binding(ws).state for ws in (WS, FREE)], ["bound", "unbound"])
+                with contextlib.closing(sqlite3.connect(fx.fork.home / "plugin-data/factonio/trail.db")) as conn, conn:
+                    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' "
+                                                "AND tbl_name = 'decisions'").fetchall():
+                        conn.execute(f'DROP TRIGGER "{name}"')
+                    conn.execute("UPDATE decisions SET evidence_json = ? WHERE id = ?", (raw, fx.revision))
+                self.assertEqual([workstream_binding(ws).state for ws in (WS, FREE)], ["unknown", "unbound"])
+                call = fx.args({**DIRECT, "workstream": WS})
+                self.assertIn("state_unknown", (fx.ask(PUBLISH, call) or {})["message"])
+                res = fx.handlers[PUBLISH](call)
+                self.assertEqual((res["ok"], res["refused"], res["pushed"], res["blocked_by"]),
+                                 (False, True, False, "state_unknown"), res)
 
     def test_an_ssh_remote_of_another_repository_is_never_a_direct_publish(self) -> None:
         for (config, own, _), others in zip(SSH_ORIGINS, (
