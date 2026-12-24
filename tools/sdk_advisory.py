@@ -53,7 +53,8 @@ UNINSPECTED = "cannot inspect Python SDK declaration"  # Hermes reports its own 
 NO_OUTCOME = ("capability probe timed out", "capability probe produced no result")  # failed checks that decided nothing
 TEST_FILTERS = ("session", "selector", "malformed", "worker", "advisory", "pin_panel", "pin_arena", "inspection_fault",
                 "inspection_safe", "coverage_evidence", "panel_read", "arena_read", "read_refusal", "read_worker",
-                "manifest_drift", "schema_drift")  # each needs a passing `test_<filter>...` case of its own
+                "manifest_drift", "schema_drift", "observer_identity", "observer_lineage", "observer_usage",
+                "observer_failure", "reasoning_discovery")  # each needs a passing `test_<filter>...` case of its own
 ADVISORY_TESTS = "tests.test_sdk_advisory."  # the "advisory" cases are named by their module
 # `--buffer` keeps what a test prints out of the results.
 SUITE = [sys.executable, "-B", "-m", "unittest", "discover", "-v", "--buffer", "-s", "tests", "-t", ".", "-p", "sdk_*.py"]

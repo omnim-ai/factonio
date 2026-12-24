@@ -176,8 +176,11 @@ production component, and an unmapped component fails closed.
 
 [agent_tools_sdk.py](../src/factonio/entrypoints/agent_tools_sdk.py) declares `factonio_status`, alone and beside
 `factonio_evaluate_panel` and `factonio_evaluate_arena`, through the public Hermes Python SDK. They reuse the native
-handlers and evaluators but can only read: no recording, no judge, no Arena notification. Only the offline suites
-`tests/sdk_*.py` load it. Native `register(ctx)` stays the one live registration.
+handlers and evaluators but can only read: no recording, no judge, no Arena notification.
+[agent_tools_sdk_observers.py](../src/factonio/entrypoints/agent_tools_sdk_observers.py) adds passive turn, compaction and
+completed-request hooks that feed corroborated events to the native observation rules, and informational reasoning
+discovery. Only the offline suites `tests/sdk_*.py` load these two modules. Native `register(ctx)` stays the one live
+registration.
 
 Forge adapters ([adapters/](../src/factonio/adapters/__init__.py)) are registered explicitly in code, before the
 first access to any adapter registry (`registries.defer_adapters`).

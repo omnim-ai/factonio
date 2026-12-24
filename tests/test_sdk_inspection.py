@@ -237,8 +237,9 @@ class TestCoverageEvidence(unittest.TestCase):
                 self.assertEqual(_suite(*rest, line, ran=ran, last=end, exit_code=exit_code).state, state)
 
 
-    def test_coverage_evidence_of_every_read_and_drift_group_must_be_complete(self) -> None:
-        groups = ("panel_read", "arena_read", "read_refusal", "read_worker", "manifest_drift", "schema_drift")
+    def test_coverage_evidence_of_every_comparison_group_must_be_complete(self) -> None:
+        groups = ("panel_read", "arena_read", "read_refusal", "read_worker", "manifest_drift", "schema_drift",
+                  "observer_identity", "observer_lineage", "observer_usage", "observer_failure", "reasoning_discovery")
         self.assertLessEqual(set(groups), set(advisory.TEST_FILTERS))
         ran = len(self.LINES) + 1
         for word in groups:

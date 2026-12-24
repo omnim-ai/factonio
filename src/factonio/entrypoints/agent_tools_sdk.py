@@ -2,9 +2,9 @@
 
 ``plugin`` declares `factonio_status` alone, ``reads`` that and `factonio_evaluate_panel` and `factonio_evaluate_arena`.
 Unlike native, these two can only read: ``record`` must be false, a judge cannot be requested and no Arena listener is
-notified.
+notified. `trial` puts passive worker observers beside those three tools.
 
-Nothing loads this module: `register(ctx)` stays the only live registration, and hosts without `hermes_sdk` cannot
+Nothing live loads this module: `register(ctx)` stays the only live registration, and hosts without `hermes_sdk` cannot
 import it. ``tests/sdk_status.py``, ``tests/sdk_reads.py`` and ``tests/sdk_contract.py`` run it on the SDK's ``TestHost``.
 """
 
@@ -19,6 +19,7 @@ from pydantic import AfterValidator, BeforeValidator, Field
 from ..foundation.vocabulary import PLUGIN_ID
 from .agent_tools import register_tools
 from .agent_tools_common import json_err, json_ok, ToolSpec
+from .agent_tools_sdk_observers import Observer, Report, add_observers
 from .agent_tools_workflow import EVALUATE_ARENA_TOOL, EVALUATE_PANEL_TOOL, STATUS_TOOL
 
 
@@ -159,3 +160,12 @@ reads = Plugin()
 reads.tool(factonio_status, available=_offered(STATUS_TOOL.name), toolset=PLUGIN_ID)
 reads.tool(factonio_evaluate_panel, available=_offered(EVALUATE_PANEL_TOOL.name), toolset=PLUGIN_ID)
 reads.tool(factonio_evaluate_arena, available=_offered(EVALUATE_ARENA_TOOL.name), toolset=PLUGIN_ID)
+
+
+def trial(observer: Observer, report: Report) -> Plugin:
+    """The three tools beside the passive observers of `agent_tools_sdk_observers`, which use only this ``observer``."""
+    declared = Plugin()
+    for tool in reads.tools:
+        declared.tool(tool.function, available=tool.available, toolset=tool.toolset)
+    add_observers(declared, observer, report)
+    return declared
