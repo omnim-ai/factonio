@@ -468,7 +468,7 @@ class TestMergeOnlyAccounting(_Case):
             fx.move_base(TRUNK)
             ask(fx)
             self.assertEqual(len(trail.merge_only_card_ids()), 1)
-            with mock.patch("factonio.trail.merge_only.query_trail_ro", side_effect=sqlite3.OperationalError("gone")):
+            with mock.patch("factonio.trail.reserved_rows.query_trail_ro", side_effect=sqlite3.OperationalError("gone")):
                 self.assertEqual(trail.merge_only_card_ids(), frozenset())
 
     def test_accounting_keeps_the_last_repairs_corrections_for_the_next_review(self):
