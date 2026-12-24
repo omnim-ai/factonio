@@ -100,6 +100,78 @@ class TestSdkFindings(unittest.TestCase):
                 self.assertEqual(_sdk(run, ordinary).state, "no_evidence")
 
 
+REVIEWED = json.loads((advisory.bench_discovery.ROOT / advisory.BASELINE).read_text(encoding="utf-8"))
+DECLARED = ("declared tools", "declared hooks", "declared middleware")
+REGISTER = "register() raised: register is broken"
+PARSE = ('plugin.yaml failed to parse: while parsing a flow sequence\n  in "<unicode string>", line 166, column 6:\n'
+         "    bad: [unclosed\n         ^ (line: 166)")
+
+
+def _probe_failed(detail: str) -> tuple[dict[str, Any], ...]:
+    """What Hermes 064c0c9d returns when the capability probe fails: the declared-* checks are left out."""
+    return tuple(_row(name, name != "capability probe", detail if name == "capability probe" else "")
+                 for name in REVIEWED["checks"] if name not in DECLARED)
+
+
+class TestFailuresThatStopLaterChecks(unittest.TestCase):
+    """Whole reports over the result shapes of the reviewed Hermes, with the tracked baseline."""
+
+    def _report(self, *ordinary: dict[str, Any], strict: advisory.Run | None = None,
+                problem: str = "") -> tuple[dict[str, Any], str]:
+        facts = {"candidate": {"revision": "c" * 40, "problem": problem}, "package": PACKAGE,
+                 "hermes": {"revision": REVIEWED["hermes_revision"], "problem": ""}}
+        known = [_row("Python SDK", False, finding) for finding in Counter(REVIEWED["sdk_findings"]).elements()]
+        report = advisory.assess(facts, {
+            "ordinary validation": _run(*ordinary), "SDK validation": strict or _run(*ordinary, *known),
+            "offline tests": advisory.Run(0, "", f"{SUITE}\nRan 5 tests in 0.1s\n\nOK\n")}, REVIEWED)
+        return report, advisory.render(report)
+
+    def test_the_failure_and_its_reason_are_reported_not_missing_evidence(self) -> None:
+        whole = tuple(_row(name, name != "requires_hermes", "spec '>=banana' does not parse")
+                      for name in REVIEWED["checks"])
+        parse = _row("manifest", False, PARSE)
+        for case, rows, strict, reason, sdk in (
+                ("register() raises", _probe_failed(REGISTER), None, f"capability probe: {REGISTER}", "no_evidence"),
+                ("plugin.yaml does not parse", (parse,), _run(parse), f"manifest: {PARSE}", "no_evidence"),
+                ("requires_hermes is invalid", whole, None, "requires_hermes: spec '>=banana' does not parse", "known"),
+                ("beside a probe without an outcome", (_row("requires_hermes", False, "bad"),
+                 *(r for r in _probe_failed("capability probe timed out after 30s") if r["name"] != "requires_hermes")),
+                 None, "requires_hermes: bad", "no_evidence")):
+            with self.subTest(case):
+                report, text = self._report(*rows, strict=strict)
+                section = report["sections"]["ordinary validation"]
+                self.assertEqual((report["verdict"], section["state"]), ("fail", "fail"))
+                self.assertIn(reason, section["failures"])
+                self.assertIn("FAILED", text.splitlines()[0])
+                self.assertIn(f"- `{' '.join(reason.split())}`", text)
+                self.assertEqual(report["sections"]["SDK validation"]["state"], sdk)
+
+    def test_a_probe_without_an_outcome_is_missing_evidence_with_its_detail(self) -> None:
+        for detail in ("capability probe timed out after 30s", "capability probe produced no result (exit -9)"):
+            with self.subTest(detail):
+                report, text = self._report(*_probe_failed(detail))
+                self.assertEqual((report["verdict"], report["sections"]["ordinary validation"]["state"]),
+                                 ("no_evidence", "no_evidence"))
+                self.assertIn(f"- `capability probe: {detail}`", text)
+
+    def test_checks_missing_without_a_failure_are_missing_evidence(self) -> None:
+        report, text = self._report(*(row for row in _probe_failed("") if row["name"] != "capability probe"))
+        self.assertEqual((report["verdict"], report["sections"]["ordinary validation"]["state"]),
+                         ("no_evidence", "no_evidence"))
+        self.assertIn("checks did not run: capability probe, declared hooks", text)
+
+    def test_validations_that_disagree_are_missing_evidence_with_the_reason(self) -> None:
+        clean = tuple(_row(name) for name in REVIEWED["checks"])
+        report, text = self._report(*clean, strict=_run(*_probe_failed(REGISTER)))
+        self.assertEqual(report["verdict"], "no_evidence")
+        self.assertIn(REGISTER, text)
+
+    def test_a_failure_of_an_unidentified_revision_is_no_evidence(self) -> None:
+        report, text = self._report(*_probe_failed(REGISTER), problem="there are uncommitted changes")
+        self.assertEqual(report["verdict"], "no_evidence")
+        self.assertIn(REGISTER, text)
+
+
 class TestOtherEvidence(unittest.TestCase):
     def test_ordinary_failures_are_never_known(self) -> None:
         failed = advisory.section(advisory.ordinary_section, _run(ORDINARY[0], _row("capability probe", False, "boom")),
@@ -124,13 +196,20 @@ class TestOtherEvidence(unittest.TestCase):
 
     def test_the_verdict_is_the_worst_section_and_a_pass_needs_all(self) -> None:
         for states, worst in ((("pass", "pass"), "pass"), (("pass", "known"), "known"), (("known", "new"), "new"),
-                              (("new", "fail"), "fail"), (("fail", "no_evidence", "known"), "no_evidence")):
+                              (("new", "fail"), "fail"), (("fail", "no_evidence", "known"), "fail"),
+                              (("no_evidence", "new"), "no_evidence")):
             with self.subTest(states=states):
                 sections = {str(i): advisory.Section(state, "") for i, state in enumerate(states)}
-                self.assertEqual(advisory.verdict(sections), worst)
+                self.assertEqual(advisory.verdict({"revisions": advisory.Section("pass", ""), **sections}), worst)
+                self.assertEqual(advisory.verdict({"revisions": advisory.Section("no_evidence", ""), **sections}),
+                                 "no_evidence")
 
 
-HOST_MAIN = """import json, pathlib, sys
+# Runs `during.sh`, if the test wrote one, inside the first validation: after the export, before the report.
+HOST_MAIN = """import json, pathlib, subprocess, sys
+during = pathlib.Path(__file__).parents[2] / "during.sh"
+if during.exists():
+    subprocess.run(["sh", "-e", during.rename(during.with_suffix(".done"))], cwd=during.parent, check=True)
 rows = [{"name": "manifest", "ok": True, "detail": ""}, {"name": "capability probe", "ok": True, "detail": ""}]
 if "--require-sdk" in sys.argv:
     rows += [{"name": "Python SDK", "ok": False, "detail": line}
@@ -161,11 +240,9 @@ class TestAdvisoryCommand(unittest.TestCase):
                                             "hermes_cli/main.py": HOST_MAIN, "hermes_sdk/__init__.py": "API_VERSION = 'b'\n"})
         tests = "".join(f"    def test_{word}(self): pass\n" for word in advisory.TEST_FILTERS)
         self.candidate = _commit(self.package, {
+            str(advisory.BASELINE): json.dumps({**BASELINE, "hermes_revision": self.revision}),
             "findings.txt": "\n".join(KNOWN), "tests/__init__.py": "",
             "tests/sdk_status.py": f"import unittest\nclass T(unittest.TestCase):\n{tests}"})
-        baseline = self.root / "baseline.json"
-        baseline.write_text(json.dumps({**BASELINE, "hermes_revision": self.revision}), encoding="utf-8")
-        self.enterContext(mock.patch.object(advisory, "BASELINE", baseline))
         self.enterContext(mock.patch.object(advisory.bench_discovery, "ROOT", self.package))
 
     def _report(self, name: str = "out") -> tuple[int, dict[str, Any]]:
@@ -196,6 +273,40 @@ class TestAdvisoryCommand(unittest.TestCase):
         code, report = self._report()
         self.assertEqual((code, report["verdict"], report["sections"]["SDK validation"]["state"]), (1, "fail", "known"))
 
+    def _during(self, script: str) -> None:
+        commit = "git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -qam later"
+        (self.root / "during.sh").write_text(script.replace("COMMIT", commit), encoding="utf-8")
+
+    def test_a_commit_during_the_run_never_gets_the_results_of_the_examined_one(self) -> None:
+        self._during(f"cd package\necho 'src/c.py:1 gateway.run{ONLY}' > findings.txt\n"
+                     f"sed -i 's/hermes_cli.x/gateway.other/' {advisory.BASELINE}\nCOMMIT\n")
+        code, report = self._report()
+        later = advisory.checkout(self.package)["revision"]
+        self.assertNotEqual(later, self.candidate, "the commit was made")
+        self.assertEqual((code, report["verdict"], report["candidate"]["revision"]), (0, "known", self.candidate))
+        code, report = self._report("later")
+        self.assertEqual((code, report["verdict"], report["candidate"]["revision"]), (1, "new", later))
+
+    def test_a_host_that_changes_during_the_run_is_no_evidence(self) -> None:
+        for name, script, problem in (
+                ("untracked", "echo > host/extra.py", "there are uncommitted changes"),
+                ("edited", "echo >> host/hermes_sdk/__init__.py", "there are uncommitted changes"),
+                ("committed", "echo >> host/hermes_sdk/__init__.py; cd host; COMMIT", "now at ")):
+            with self.subTest(name):
+                for clean in (["checkout", "-q", "."], ["clean", "-fdq"]):
+                    subprocess.run(["git", "-C", str(self.host), *clean], check=True)
+                self._during(script)
+                code, report = self._report(name)
+                self.assertEqual((code, report["verdict"], report["hermes"]["revision"]),
+                                 (1, "no_evidence", self.revision))
+                self.assertIn(f"Hermes: changed during the run: {problem}",
+                              report["sections"]["revisions"]["failures"][0])
+
+    def test_a_checkout_git_cannot_read_is_not_taken_for_a_clean_one(self) -> None:
+        (self.host / ".git" / "index").write_bytes(b"broken")
+        self.assertEqual(advisory.checkout(self.host),
+                         {"revision": None, "problem": "Git could not read the checkout"})
+
     def test_another_host_an_edited_one_or_one_without_the_sdk_is_no_evidence(self) -> None:
         (self.host / "hermes_cli" / "main.py").write_text(HOST_MAIN + "\n", encoding="utf-8")
         code, report = self._report("edited")
@@ -223,7 +334,7 @@ class TestAdvisoryCommand(unittest.TestCase):
 
 class TestReviewedBaseline(unittest.TestCase):
     def test_the_tracked_baseline_names_one_host_and_counts_every_finding(self) -> None:
-        baseline = json.loads(advisory.BASELINE.read_text(encoding="utf-8"))
+        baseline = REVIEWED
         found = Counter(baseline["sdk_findings"])
         self.assertRegex(baseline["hermes_revision"], r"\A[0-9a-f]{40}\Z")
         self.assertTrue(baseline["checks"] and all(type(n) is int and n > 0 for n in found.values()))

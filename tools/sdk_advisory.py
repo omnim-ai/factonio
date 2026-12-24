@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Advisory report on Factonio's readiness for the Hermes Python SDK, against one reviewed Hermes revision.
 
-Runs, on the committed package (``git archive HEAD``) with disposable storage: Hermes's ordinary plugin validation, the
-same with ``--require-sdk``, and the offline ``tests.sdk_status`` suite. Each result is reported on its own:
+Runs, on an export of the commit checked out at the start and with disposable storage: Hermes's ordinary plugin
+validation, the same with ``--require-sdk``, and the offline ``tests.sdk_status`` suite. The report names that commit
+and uses its baseline, whatever is committed meanwhile. Hermes runs from its own checkout, so that one must be clean and
+at the same commit before and after the runs (a change undone in between is not seen). Each result is reported on its
+own:
 
 - ``pass``: a complete, consistent, clean result;
 - ``known``: SDK findings that are all in the reviewed baseline, so still noncompliant;
 - ``new``: at least one SDK finding, or one more occurrence of a known one, that is not in it;
-- ``fail``: an ordinary check or a test failed;
+- ``fail``: an ordinary check or a test failed, even if that kept other checks from running;
 - ``no_evidence``: the check was unavailable, broke, or gave an incomplete or inconsistent result.
+
+The headline is the worst result: ``no_evidence`` if a revision is not identified, else a failure before missing
+evidence.
 
 ``sdk_advisory_baseline.json`` holds the reviewed findings without line numbers, with their counts. It is edited by hand
 after review; this tool never writes it.
@@ -34,16 +40,17 @@ from typing import Any, Callable, Optional
 
 import bench_discovery
 
-BASELINE = Path(__file__).with_name("sdk_advisory_baseline.json")
+BASELINE = Path("tools", "sdk_advisory_baseline.json")  # in the examined commit
 SDK_CHECK = "Python SDK"
 UNINSPECTED = "cannot inspect Python SDK declaration"  # Hermes reports its own failure to read the source as a finding
+NO_OUTCOME = ("capability probe timed out", "capability probe produced no result")  # failed checks that decided nothing
 TEST_FILTERS = ("session", "selector", "malformed", "worker", "advisory")
 TIMEOUT_S = 600.0
 PROBE = ("import json, hermes_cli, hermes_sdk; print(json.dumps({'sdk_version': hermes_sdk.API_VERSION, "
          "'origins': [hermes_cli.__file__, hermes_sdk.__file__]}))")
 VERDICTS = {  # worst first
-    "no_evidence": "NO RESULT (evidence is missing, broken or inconsistent)",
     "fail": "FAILED (an ordinary check or a test failed)",
+    "no_evidence": "NO RESULT (evidence is missing, broken or inconsistent)",
     "new": "NOT COMPLIANT (new findings)",
     "known": "NOT COMPLIANT (known findings only)",
     "pass": "COMPLIANT",
@@ -51,7 +58,7 @@ VERDICTS = {  # worst first
 
 
 class EvidenceError(Exception):
-    """A check gave no result that can be classified."""
+    """A check gave no result that can be classified: why, then any failed checks it did report."""
 
 
 @dataclass(frozen=True)
@@ -95,20 +102,30 @@ def checks_of(run: Run) -> list[dict[str, Any]]:
     return rows
 
 
-def ordinary_checks(rows: list[dict[str, Any]], reviewed: list[str]) -> list[tuple[str, bool]]:
-    """``(name, ok)`` of every check that is not an SDK finding; none the reviewed host runs may be missing."""
-    found = [(row["name"], row["ok"]) for row in rows if row["name"] != SDK_CHECK]
-    if missing := Counter(reviewed) - Counter(name for name, _ in found):
-        raise EvidenceError(f"checks did not run: {', '.join(sorted(missing.elements()))}")
-    return found
+def _outcomes(rows: list[dict[str, Any]]) -> list[tuple[str, bool]]:
+    """``(name, ok)`` of every check that is not an SDK finding."""
+    return [(row["name"], row["ok"]) for row in rows if row["name"] != SDK_CHECK]
+
+
+def _not_run(rows: list[dict[str, Any]], reviewed: list[str]) -> str:
+    """The checks the reviewed host runs that are missing here."""
+    missing = Counter(reviewed) - Counter(name for name, _ in _outcomes(rows))
+    return f"checks did not run: {', '.join(sorted(missing.elements()))}" if missing else ""
+
+
+def _failed(rows: list[dict[str, Any]]) -> tuple[str, ...]:
+    return tuple(f"{row['name']}: {row['detail']}" for row in rows if not row["ok"])
 
 
 def ordinary_section(run: Run, baseline: dict[str, Any]) -> Section:
+    """A failure stays one when it kept later checks from running; those are named beside it."""
     rows = checks_of(run)
-    ordinary_checks(rows, baseline["checks"])
-    failures = tuple(f"{row['name']}: {row['detail']}" for row in rows if not row["ok"])
-    if failures:
-        return Section("fail", f"{len(failures)} of {len(rows)} checks failed", failures=failures)
+    failures, not_run = _failed(rows), _not_run(rows, baseline["checks"])
+    if any(not row["ok"] and not row["detail"].startswith(NO_OUTCOME) for row in rows):
+        detail = f"{len(failures)} of {len(rows)} checks failed"
+        return Section("fail", f"{detail}; {not_run}" if not_run else detail, failures=failures)
+    if failures or not_run:
+        raise EvidenceError(not_run or "a check had no outcome", *failures)
     return Section("pass", f"{len(rows)} checks passed")
 
 
@@ -141,8 +158,11 @@ def compare(found: Counter[str], reviewed: Counter[str]) -> Section:
 
 def sdk_section(run: Run, ordinary: Run, baseline: dict[str, Any], package: str) -> Section:
     rows = checks_of(run)
-    if ordinary_checks(rows, baseline["checks"]) != ordinary_checks(checks_of(ordinary), baseline["checks"]):
-        raise EvidenceError("inconsistent result: the ordinary checks differ between the two validations")
+    failures = _failed([row for row in rows if row["name"] != SDK_CHECK])
+    if _outcomes(rows) != _outcomes(checks_of(ordinary)):
+        raise EvidenceError("inconsistent result: the ordinary checks differ between the two validations", *failures)
+    if not_run := _not_run(rows, baseline["checks"]):
+        raise EvidenceError(not_run, *failures)
     found = _inspected(rows)
     if found[0]["ok"]:
         return Section("pass", "no findings")
@@ -177,10 +197,12 @@ def section(decide: Callable[..., Section], *args: Any) -> Section:
     try:
         return decide(*args)
     except EvidenceError as exc:
-        return Section("no_evidence", str(exc))
+        return Section("no_evidence", exc.args[0], failures=exc.args[1:])
 
 
 def verdict(sections: dict[str, Section]) -> str:
+    if sections["revisions"].state != "pass":
+        return "no_evidence"  # the other results belong to no identified revision
     states = {s.state for s in sections.values()}
     return next(state for state in VERDICTS if state in states)
 
@@ -196,7 +218,8 @@ def render(report: dict[str, Any]) -> str:
                            ("known findings no longer reported (review the baseline)", "gone")):
             if s[key]:
                 lines += ["", f"## {name}: {title} ({len(s[key])})", ""]
-                lines += [f"- `{item}`" + (f" x{n}" if n > 1 else "") for item, n in Counter(s[key]).items()]
+                lines += [f"- `{' '.join(item.split())}`" + (f" x{n}" if n > 1 else "")
+                          for item, n in Counter(s[key]).items()]
     return "\n".join(lines) + "\n"
 
 
@@ -212,20 +235,23 @@ def execute(command: list[str], cwd: Path, env: dict[str, str]) -> Run:
     return Run(done.returncode, done.stdout, done.stderr)
 
 
-def checkout(root: Path) -> dict[str, Any]:
+def checkout(root: Path, untracked: str = "no") -> dict[str, Any]:
     """The commit of a Git checkout rooted exactly at ``root``, and why it does not identify the code there."""
-    def git(*args: str) -> str:
-        return execute(["git", "-C", str(root), *args], Path.cwd(), dict(os.environ)).stdout.strip()
+    def git(*args: str) -> Optional[str]:
+        run = execute(["git", "-C", str(root), *args], Path.cwd(), dict(os.environ))
+        return run.stdout.strip() if run.exit == 0 else None
 
     if git("rev-parse", "--show-toplevel") != str(root):
         return {"revision": None, "problem": "not the root of a Git checkout"}
-    dirty = git("status", "--porcelain", "--untracked-files=no")
-    return {"revision": git("rev-parse", "HEAD"), "problem": "tracked files have uncommitted changes" if dirty else ""}
+    revision, changes = git("rev-parse", "HEAD"), git("status", "--porcelain", f"--untracked-files={untracked}")
+    if revision is None or changes is None:
+        return {"revision": None, "problem": "Git could not read the checkout"}
+    return {"revision": revision, "problem": "there are uncommitted changes" if changes else ""}
 
 
 def inspect_host(root: Path, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
     """`checkout` plus the SDK the interpreter really imports; its code must come from ``root``."""
-    host = checkout(root)
+    host = checkout(root, untracked="normal")  # an untracked module could be imported
     probe = execute([sys.executable, "-B", "-c", PROBE], cwd, env)
     if probe.exit != 0:
         return {**host, "problem": f"hermes_sdk is unavailable: {(probe.stderr.splitlines() or ['no output'])[-1]}"}
@@ -246,18 +272,23 @@ def isolated_env(scratch: Path, paths: list[Path]) -> dict[str, str]:
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": os.pathsep.join(map(str, paths))}
 
 
-def gather(hermes: Path, scratch: Path) -> tuple[dict[str, Any], dict[str, Run]]:
+def gather(hermes: Path, scratch: Path) -> tuple[dict[str, Any], dict[str, Run], dict[str, Any]]:
+    """The examined revisions, the result of every command, and the baseline of the examined commit."""
     package = scratch / "factonio"
-    bench_discovery.export_revision("HEAD", package)
+    candidate = checkout(bench_discovery.ROOT)
+    bench_discovery.export_revision(candidate["revision"] or "HEAD", package)
+    baseline = json.loads((package / BASELINE).read_text(encoding="utf-8"))
     env = isolated_env(scratch, [hermes])
+    host = inspect_host(hermes, scratch, env)
     validate = [sys.executable, "-B", "-m", "hermes_cli.main", "plugins", "validate", str(package), "--json"]
     runs = {"ordinary validation": execute(validate, scratch, env),
             "SDK validation": execute([*validate, "--require-sdk"], scratch, env),
             "offline tests": execute([sys.executable, "-B", "-m", "unittest", "-v", "tests.sdk_status"], package,
                                      isolated_env(scratch, [package / "src", hermes]))}
-    facts = {"candidate": checkout(bench_discovery.ROOT), "hermes": inspect_host(hermes, scratch, env),
-             "package": str(package)}
-    return facts, runs
+    after = checkout(hermes, untracked="normal")
+    if not host["problem"] and after != {"revision": host["revision"], "problem": ""}:
+        host["problem"] = f"changed during the run: {after['problem'] or 'now at ' + after['revision']}"
+    return {"candidate": candidate, "hermes": host, "package": str(package)}, runs, baseline
 
 
 def assess(facts: dict[str, Any], runs: dict[str, Run], baseline: dict[str, Any]) -> dict[str, Any]:
@@ -287,10 +318,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     args.out.mkdir(parents=True)  # never an existing one: earlier evidence must not pass for this run's
     scratch = bench_discovery.disposable_root()
     try:
-        facts, runs = gather(args.hermes.resolve(), scratch)
+        facts, runs, baseline = gather(args.hermes.resolve(), scratch)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    report = assess(facts, runs, json.loads(BASELINE.read_text(encoding="utf-8")))
+    report = assess(facts, runs, baseline)
     write(args.out, report, runs)
     print(render(report), end="")
     return int(report["verdict"] not in ("pass", "known"))
