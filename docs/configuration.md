@@ -118,7 +118,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 ## Integration fork (owner-only)
 
-Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. These settings only record the destination and its policies: no publish or land command uses them yet.
+Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. These settings only record the destination and its policies: fork delivery is not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
 
 ```bash
 git -C ~/dev/app remote add fork git@github.com:me/app.git   # the remote must exist first

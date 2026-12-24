@@ -37,6 +37,8 @@ MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 # Every method a `land_change` row may record: a local checkout also lands a pure fast-forward.
 LAND_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
+# Where a Change is delivered: the owner's integration fork, or the registered Repository.
+DELIVERY_TARGETS: tuple[str, ...] = ("integration", "upstream")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Hermes's `none` + `VALID_REASONING_EFFORTS`; `none` is a real level (thinking off), never "unset".

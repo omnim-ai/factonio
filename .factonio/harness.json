@@ -228,6 +228,7 @@
         "src/factonio/verification/formal.py",
         "src/factonio/verification/formal_parts/**",
         "src/factonio/verification/land_gate.py",
+        "src/factonio/verification/delivery_target.py",
         "tools/formal_trace_check.py"
       ],
       "commands": [
