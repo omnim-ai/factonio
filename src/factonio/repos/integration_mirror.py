@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
-from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional
+import time
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
-from ..foundation.git_cli import dirty_status_entries, parse_worktrees_z, run_git
+from ..foundation.git_cli import dirty_status_entries, held_ref_update, parse_worktrees_z, run_git
 from ..foundation.validators import validate_branch_field, validate_git_ref_name
 from ..foundation.vocabulary import contains_holdout_reference
 from . import publish_rules as core
@@ -25,6 +28,10 @@ _facade = sys.modules[__package__]
 LOOKUP_TIMEOUT_S = 30
 _GIT_ERRORS = (OSError, subprocess.SubprocessError, ValueError)
 _NO_HOOKS = ("-c", f"core.hooksPath={os.devnull}")
+_FETCH = ("fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=")
+_REFLOG = "factonio: integration mirror"
+_SETTLE_S = 0.5  # far longer than a `git switch` needs between writing the index and HEAD
+_UNFINISHED = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")
 _IN_PROGRESS = ("rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START")
 
 
@@ -104,8 +111,7 @@ def _fetch_commit(cwd: Path, remote: str, branch: str, sha: str) -> None:
     """Bring exactly ``sha`` into the object store. No ref, tag or ``FETCH_HEAD`` is written."""
     try:
         if verify_commit(cwd, sha) != sha:
-            _facade._run_git(["fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules",
-                              "--refmap=", "--", remote, f"refs/heads/{branch}"], cwd=cwd, timeout=120)
+            _facade._run_git([*_FETCH, "--", remote, f"refs/heads/{branch}"], cwd=cwd, timeout=120)
         found = verify_commit(cwd, sha)
     except _GIT_ERRORS:
         found = None
@@ -146,41 +152,150 @@ def _git_output(cwd: Path, *args: str) -> str:
     return str(proc.stdout)
 
 
+def _git_dir(worktree: Path) -> Path:
+    return Path(re.sub(r"\r?\n\Z", "", _git_output(worktree, "rev-parse", "--absolute-git-dir")))
+
+
 def _holds_in_progress(worktree: Path, ref: str) -> bool:
     """Whether a rebase or bisect started from ``ref`` is unfinished in ``worktree`` (its HEAD then reads detached)."""
-    git_dir = Path(re.sub(r"\r?\n\Z", "", _git_output(worktree, "rev-parse", "--absolute-git-dir")))
+    git_dir = _git_dir(worktree)
     held = [(git_dir / name).read_text(encoding="utf-8", errors="replace").strip()
             for name in _IN_PROGRESS if (git_dir / name).is_file()]
     return any(name in (ref, ref.removeprefix("refs/heads/")) for name in held)
 
 
 def _occupant(cwd: Path, ref: str) -> Optional[Path]:
-    """The worktree that has ``ref`` checked out; ``OSError`` while one holds it in an unfinished rebase or bisect."""
-    occupant = None
+    """The one worktree that has ``ref`` checked out; ``OSError`` when several do, or while one holds it in an unfinished
+    rebase or bisect."""
+    occupants = []
     for path, checked_out in parse_worktrees_z(_git_output(cwd, "worktree", "list", "--porcelain", "-z")):
         worktree = Path(path)
         if worktree.is_dir() and _holds_in_progress(worktree, ref):
             raise OSError("a worktree has an unfinished rebase or bisect of the branch")
         if checked_out == ref:
-            occupant = worktree
-    return occupant
+            occupants.append(worktree)
+    if len(occupants) > 1:
+        raise OSError("several worktrees have the branch checked out")
+    return occupants[0] if occupants else None
+
+
+def _paths(cwd: Path, *args: str) -> set[str]:
+    """The paths one NUL-separated Git listing prints; ``OSError`` when it fails."""
+    proc = _facade._run_git_ro(list(args), cwd=cwd)
+    if proc.returncode != 0:
+        raise OSError(f"git {args[0]} failed")
+    return set(filter(None, str(proc.stdout).split("\0")))
+
+
+def _on_ref(worktree: Path, git_dir: Path, ref: str) -> bool:
+    """Whether the update held in ``worktree`` also holds its HEAD, on ``ref``."""
+    head = _facade._run_git_ro(["symbolic-ref", "--quiet", "HEAD"], cwd=worktree)
+    return (git_dir / "HEAD.lock").exists() and head.returncode == 0 and head.stdout.strip() == ref
+
+
+def _ignored_in_the_way(worktree: Path, old: str, new: str) -> bool:
+    """Whether a file ``new`` adds would replace an ignored one, which `git read-tree -u` overwrites."""
+    ignored = {PurePosixPath(p) for p in _paths(worktree, "ls-files", "-z", "--others", "--ignored", "--exclude-standard")}
+    taken = ignored.union(*(p.parents for p in ignored))
+    added = [PurePosixPath(p) for p in _paths(worktree, "diff-tree", "-r", "-z", "--no-renames", "--name-only",
+                                              "--diff-filter=A", old, new)]
+    return any(p in taken or not ignored.isdisjoint(p.parents) for p in added)
+
+
+def _unsettled_for(index: Path) -> float:
+    """How long until ``index`` has been unchanged for `_SETTLE_S`."""
+    return min(_SETTLE_S, max(0.0, index.stat().st_mtime + _SETTLE_S - time.time()))
+
+
+@contextmanager
+def _held_index(git_dir: Path) -> Iterator[Callable[[], None]]:
+    """Hold the worktree's ``index.lock``, a copy of its index, so no other Git command can start changing the worktree;
+    yields the call that puts the copy in place. A switch writes the index just before HEAD, so one that has just written
+    it gets the time to finish."""
+    index, lock = git_dir / "index", git_dir / "index.lock"
+    lock.open("xb").close()
+    held = [lock]
+
+    def publish() -> None:
+        lock.replace(index)
+        held.clear()  # the name is free again: another command may own the next lock
+
+    try:
+        shutil.copy2(index, lock)
+        time.sleep(_unsettled_for(index))
+        yield publish
+    finally:
+        for left in held:
+            left.unlink(missing_ok=True)
+
+
+def _fast_forward_worktree(worktree: Path, ref: str, new: str, old: str) -> Optional[str]:
+    """Fast-forward ``ref`` and the clean ``worktree`` on it together, while Git's own locks keep it on ``ref``."""
+    git_dir = _git_dir(worktree)
+
+    def tree(*args: str) -> bool:
+        return _facade._run_git([*_NO_HOOKS, *args], cwd=worktree, timeout=60,
+                                env={"GIT_INDEX_FILE": str(git_dir / "index.lock")}).returncode == 0
+
+    with _held_index(git_dir) as publish, held_ref_update(worktree, ref, new, old, message=_REFLOG) as commit:
+        if commit is None or not _on_ref(worktree, git_dir, ref):
+            return "its worktree is being changed or no longer has it checked out"
+        if any((git_dir / name).exists() for name in _UNFINISHED):
+            return "the worktree that has it checked out has an unfinished operation"
+        status = _facade._run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=worktree)
+        if status.returncode != 0 or dirty_status_entries(status.stdout or ""):
+            return "the worktree that has it checked out holds uncommitted work"
+        if _ignored_in_the_way(worktree, old, new) or not (
+                tree("update-index", "-q", "--refresh") and tree("read-tree", "-m", "-u", old, new)):
+            return "its worktree could not be fast-forwarded"
+        if not commit():
+            tree("read-tree", "-m", "-u", new, old)
+            return "it could not be fast-forwarded"
+        publish()
+    return None
+
+
+def _await_switches(cwd: Path) -> None:
+    """Give a `git switch` that read a branch just before it moved the time to finish: until its end it holds
+    ``index.lock``, then writes the index and HEAD.
+    shortcut: waits at most two seconds, so a longer checkout can still end on files of the old commit; upgrade when Git
+    offers a lock for checking a branch out."""
+    common = Path(re.sub(r"\r?\n\Z", "", _git_output(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")))
+    git_dirs, deadline = [common, *common.glob("worktrees/*")], time.monotonic() + 4 * _SETTLE_S
+    while time.monotonic() < deadline and any(
+            (d / "index.lock").exists() or ((d / "index").exists() and _unsettled_for(d / "index")) for d in git_dirs):
+        time.sleep(0.02)
+
+
+def _undo_if_outrun(cwd: Path, ref: str, new: str, old: str) -> Optional[str]:
+    """After ``ref`` moved while no worktree was seen on it: one that checked it out just before the move still holds the
+    files of ``old``, so put ``ref`` back under it."""
+    _await_switches(cwd)
+    names = ("--name-only", "-z", "--no-renames")
+    changed = _paths(cwd, "diff-tree", "-r", *names, old, new)
+    for _ in range(5):
+        worktree = _occupant(cwd, ref)
+        if worktree is None or not changed or not changed <= _paths(worktree, "diff-index", "--cached", *names, new):
+            return None
+        with held_ref_update(worktree, ref, old, new, message=_REFLOG) as commit:
+            if commit is not None and _on_ref(worktree, _git_dir(worktree), ref) and commit():
+                return "a worktree checked it out meanwhile"
+        time.sleep(0.1)  # another Git command holds that worktree
+    raise OSError("the branch could not be put back")
 
 
 def _move(cwd: Path, ref: str, sha: str, current: Optional[str]) -> Optional[str]:
-    """Create or fast-forward ``ref`` from exactly ``current``; why it did not, else ``None``."""
+    """Create or fast-forward ``ref`` from ``current``; why it did not, else ``None``."""
     worktree = _occupant(cwd, ref)
-    if worktree is None:
-        proc = _facade._run_git([*_NO_HOOKS, "update-ref", "--no-deref", "-m", "factonio: integration mirror", ref, sha,
-                                 current or "0" * len(sha)], cwd=cwd)
-        return None if proc.returncode == 0 else "it moved meanwhile or its name conflicts with another branch"
-    if current is None or not worktree.is_dir():
-        return "a worktree that cannot be updated has it checked out"
-    status = _facade._run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=worktree)
-    if status.returncode != 0 or dirty_status_entries(status.stdout or ""):
-        return "the worktree that has it checked out holds uncommitted work"
-    proc = _facade._run_git([*_NO_HOOKS, "merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", sha],
-                            cwd=worktree, timeout=60)
-    return None if proc.returncode == 0 and verify_commit(cwd, ref) == sha else "its worktree could not be fast-forwarded"
+    if worktree is not None:
+        if current is None or not worktree.is_dir():
+            return "a worktree that cannot be updated has it checked out"
+        return _fast_forward_worktree(worktree, ref, sha, current)
+    # A fetch, unlike `update-ref`, refuses a branch any worktree has checked out and anything but a fast-forward.
+    proc = _facade._run_git([*_NO_HOOKS, *_FETCH, "--", ".", f"{sha}:{ref}"], cwd=cwd)
+    if proc.returncode != 0 or verify_commit(cwd, ref) != sha:
+        return "it moved or was checked out meanwhile, or its name conflicts with another branch"
+    return None if current is None else _undo_if_outrun(cwd, ref, sha, current)
 
 
 def refresh_local_mirror(cwd: Path, branch: str, sha: str) -> MirrorResult:

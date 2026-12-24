@@ -914,7 +914,7 @@ def land_change(
     # A lost store refuses below as unknown state (`store_loss_refusal`); otherwise the pause is checked first.
     lost_store = any(land_store_health().values())
     paused = None if lost_store else forge_pause_refusal(
-        workstream, (entry or {}).get("repo") or _canonical_repo(repo_spec), cid, "landing")
+        workstream, (entry or {}).get("repo") or _canonical_repo(repo_spec), cid, "landing", head=expected_head_sha)
     if paused is not None:
         return _paused_land(repo_spec, cid, paused, forge=forge, entry=entry, delete_branch=bool(delete_branch),
                             record_trail=record_trail, card_id=card_id, actor=actor)

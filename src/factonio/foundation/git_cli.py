@@ -339,6 +339,27 @@ def run_glab(
                        capture_errors=capture_errors)
 
 
+@contextlib.contextmanager
+def held_ref_update(cwd: PathLike, ref: str, new: str, old: str, *, message: str
+                    ) -> Iterator[Optional[Callable[[], bool]]]:
+    """Hold Git's own locks for moving ``ref`` from exactly ``old`` to ``new`` while the caller works: ``ref``, and also
+    ``HEAD`` of the worktree ``cwd`` when it is on ``ref``, so no switch there can finish. Yields the commit call (whether
+    ``ref`` moved), or ``None`` when Git refused. Leaving without it, or dying, changes nothing: Git drops the locks."""
+    argv = ["git", "-c", f"core.hooksPath={os.devnull}", "update-ref", "--no-deref", "-m", message, "--stdin"]
+    with subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, env=clean_git_env()) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
+        told, answers = proc.stdin, proc.stdout
+
+        def step(verb: str, before: str = "") -> bool:
+            told.write(f"{before}{verb}\n")
+            told.flush()
+            return answers.readline() == f"{verb}: ok\n"
+
+        held = step("start") and step("prepare", f"update {ref} {new} {old}\n")
+        yield (lambda: step("commit")) if held else None
+
+
 def is_git_repo(path: PathLike, *, runner: Optional[Runner] = None) -> bool:
     proc = run_git_ro(["rev-parse", "--is-inside-work-tree"], cwd=path, capture_errors=True, runner=runner)
     return proc.returncode == 0 and proc.stdout.strip() == "true"
