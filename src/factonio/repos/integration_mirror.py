@@ -228,7 +228,7 @@ def _held_indexes(git_dirs: Sequence[Path]) -> Iterator[None]:
     held: list[tuple[Path, Optional[Identity]]] = []
     try:
         for lock in (d / "index.lock" for d in git_dirs):
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
             held.append((lock, identity(lock)))
         for lock in (d / "HEAD.lock" for d in git_dirs):
             if os.path.lexists(lock):
