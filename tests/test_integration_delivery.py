@@ -13,7 +13,7 @@ from unittest import mock
 
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._repo_fixtures import PublishGh, _commit, _complete, _git, _trail_rows
-from tests.test_integration_workflow import SAMPLE, _attach_and_clear, _flow, _Flow, _round, _run, _unopenable, _verified
+from tests.test_integration_workflow import SAMPLE, _attach_and_clear, _bind_raw, _flow, _Flow, _round, _run, _unopenable, _verified
 from tests.test_target_consent import GITLAB
 
 
@@ -392,6 +392,16 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
             for source, check in (("me/sample", "verification_outdated"), ("someone/else", None)):
                 fx.live = {"head_branch": "integ", "head_repository": source}
                 self.assertEqual(land(workstream=None)[0].get("check"), check, source)
+
+    def test_a_binding_of_another_board_counts_only_while_it_names_the_branch(self) -> None:
+        with self._landing(SAMPLE) as (fx, _, _, land):
+            owner = fx.start("Owner", integration_branch=None)["workstream"]
+            self.assertEqual(_run("integration-branch", owner, "--set", "other")[0], 0)
+            fx.live = {"head_branch": "integ", "head_repository": SAMPLE["fork_repo"]}
+            for board, cleared in (("/elsewhere/kanban.db", None), (None, "verification_outdated")):
+                for branch, check in (("integ", "integration_unavailable"), (None, cleared)):
+                    _bind_raw(fx, owner, json.dumps({"integration_branch": branch, "board": board}))
+                    self.assertEqual(land(workstream=None)[0].get("check"), check, (board, branch))
 
     def test_one_decision_reads_each_owner_once_and_leaves_publishing_the_former_branch_alone(self) -> None:
         from factonio.repos import pause_gate
