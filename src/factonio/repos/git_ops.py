@@ -25,11 +25,13 @@ from ..foundation.validators import (
     DEFAULT_GITHUB_HOST,
     DEFAULT_GITLAB_HOST,
     FULL_SHA_RE,
+    PRESENT,
+    UNKNOWN,
     is_local_only_entry,
+    lookup_state,
     validate_default_branch,
     validate_forge_host,
 )
-from .publish_rules import PRESENT, UNKNOWN, lookup_state
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -564,7 +566,7 @@ def verify_commit(cwd: Path, rev: str) -> Optional[str]:
 
 def lookup_remote_branch(cwd: Path, destination: str, branch: str, timeout: float) -> tuple[str, Optional[str]]:
     """``(state, commit)`` of ``branch`` on ``destination`` (a remote or URL) right now (`git ls-remote`, read-only: no ref
-    is updated): `publish_rules.lookup_state`'s answer, ``unknown`` too when Git cannot run; the commit only if present."""
+    is updated): `lookup_state`'s answer, ``unknown`` too when Git cannot run; the commit only if present."""
     ref = f"refs/heads/{branch}"
     try:
         proc = _facade._run_git(["ls-remote", "--exit-code", "--", destination, ref], cwd=cwd, timeout=timeout)

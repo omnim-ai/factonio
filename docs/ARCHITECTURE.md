@@ -112,7 +112,7 @@ A Workstream may deliver through an integration branch on the owner's fork. Its 
 decides what it means. [orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
 changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integration.py) gives a bound Build its local base.
 [`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) only ever creates the local branch, under
-Git's own locks, and takes back only one it just created whose Trail row was not committed: it never moves an existing one
+Git's own locks. It takes back one it just created when the Trail row was not committed. It never moves an existing branch
 and never writes to a remote. A binding that cannot be established blocks
 Build and delivery. A landing, and a publish through the agent tool, judges the binding again under the locks a change
 takes, board then registry, and holds them through its forge calls ([`repos/pause_gate.py`](../src/factonio/repos/pause_gate.py)).

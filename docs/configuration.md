@@ -153,9 +153,9 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
 
 - The branch must be a plain Git branch name, different from the default branch of both the upstream and the fork.
 - Nothing is pushed. A missing local branch is created from the fork's tip or, only when the fork is confirmed not to have
-  it, from the upstream default. One already at that commit is used as it is. When the request is then not recorded, such as
-  on a full disk, the branch it created is removed again, unless a worktree or another Git command took it over: the
-  refusal then says that it is still there.
+  it, from the upstream default. One already at that commit is used as it is. If the request then cannot be recorded, for
+  example on a full disk, the branch it created is removed again. When a worktree or another Git command took that branch
+  over, it stays and the refusal says so.
 - A local branch that is behind is never moved, checked out or not, because a `git switch` just starting would end on the
   old files. The request is refused (`409` on the Dashboard) and names the Git command that fast-forwards the branch:
   `git merge --ff-only` in the worktree that has it checked out, or `git fetch` in the registered checkout. Run it while

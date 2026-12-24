@@ -431,10 +431,9 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
 
                 with mock.patch.object(delivery_target, "inspect_forge_change", return_value=state):
                     self.assertEqual(_run("integration-branch", owner, "--clear")[0], 0)
-                    _round(fx, owner, "integ", fx.main)
                     approve(*call)
                     _attach_and_clear(owner)
-                    self.assertEqual(land()[:2], (False, 0))
+                    self.assertEqual(land()[:2], (False, 0), "nothing but the binding links the Change to it")
                     _round(fx, owner, "integ", fx.main)
                     ok, count, error = land()
                     self.assertEqual((ok, count), (False, 0), "fresh proof is no consent")
