@@ -22,7 +22,9 @@ from ..foundation.store_kanban import (
     CardStateUnknown, create_workstream_task, find_idempotent_task, open_board, preflight_card_creation, read_task_row,
     resolve_calling_session_id, resolve_kanban_db_path, state_unknown_boundary,
 )
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, StateUnknown
+from ..foundation.vocabulary import (
+    INACTIVE_CARD_STATUSES, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, StateUnknown, contains_holdout_reference,
+)
 from ..repos.forge import repo_identity
 from ..repos.git_ops import create_branch_at, drop_branch, merge_base
 from ..repos.merge_freshness import required_rigor
@@ -70,6 +72,8 @@ def _repo(spec: str) -> dict[str, Any]:
     repo: Optional[dict[str, Any]] = facade().get_repo(spec)
     if repo is None:
         raise MergeOnlyRefused("the Repository is not registered with Factonio")
+    if contains_holdout_reference(repo["repo"]):  # stored redacted, so its admissions could never be counted
+        raise MergeOnlyRefused("the Decision Trail cannot store this Repository's name, so its cap cannot be kept")
     return repo
 
 
@@ -188,8 +192,8 @@ def _delivery(found: _Eligible, policy: str, change: str) -> str:
     if policy == "ask":
         return ("## Local-Only Delivery (publish_policy: ask)\n"
                 f"`{change}` already exists. Commit on this worktree branch only: no push, no Change, no forge write. Report "
-                f"{record}, plus `branch` (this worktree branch) and `base_branch` (`{base}`), in completion metadata. The "
-                f"owner approves any update of `{branch}`.\n")
+                f"{record}, plus `branch` (`{branch}`, the Change's branch), `local_branch` (this worktree branch) and "
+                f"`base_branch` (`{base}`), in completion metadata. The owner approves any update of `{branch}`.\n")
     return ("## Change Publication (update the existing Change)\n"
             f"`{change}` is already open from `{branch}`. Push the result there (`git push origin HEAD:refs/heads/{branch}`) "
             "without force, and open no other Change. If the push is rejected because the branch moved, stop and block "
@@ -240,7 +244,8 @@ def _body(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], policy:
 
 def _evidence(found: _Eligible, req: MergeOnlyRequest, floor: str, branch: str, policy: str, contract: str,
               grant: tuple[Optional[str], Optional[str]]) -> dict[str, Any]:
-    kept = {k: v for k, v in found.terms.items() if k not in ("count_used", "earlier_card_ids", "admissions", "workstream")}
+    history = ("count_used", "earlier_card_ids", "admissions", "history")
+    kept = {k: v for k, v in found.terms.items() if k not in (*history, "workstream")}
     return {
         "merge_only": True, **kept, "count_used": len(found.prior) + 1, "retry_cost": 0,
         "reverify_required": True, "rigor_floor": floor, "key_digest": key_digest(req.idempotency_key),

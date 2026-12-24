@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
-from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import query_workstream_cards, read_task_row, resolve_kanban_db_path
 from ..foundation.validators import full_sha_or_none, validate_default_branch
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, stored_text
 from ..metrics.card_scope import linked_cards
-from ..trail import query_decisions_by_name, query_decisions_in_append_order
+from ..trail import merge_only_rows, query_decisions_by_name, query_decisions_in_append_order
 from ..trail.countersign import active_publications
 from ..verification.findings_ledger import GROUP_OPEN_CODE, build_findings_ledger, ledger_groups, unit_builds
 from ..verification.panel import parse_unit_slug
@@ -60,6 +60,21 @@ def _published_link(req: RebaseRequest, entry: Mapping[str, Any], branch: Any, h
         for r in rows for ev in [r["evidence"]])
 
 
+def _source_branch(req: RebaseRequest, entry: Mapping[str, Any], branch: str) -> str:
+    """The Change's branch for a Build that recorded ``branch``. A merge-only Build that names its own worktree branch
+    (local delivery) is on the branch its admission names, in the form the Decision Trail stores; else ``branch``."""
+    card = read_task_row(resolve_kanban_db_path(None), req.card_id, "branch_name")
+    if card is None or card["branch_name"] != branch:
+        return branch
+    try:
+        return next((str(ev["head_branch"]) for r in merge_only_rows() for ev in [r["evidence"]]
+                     if r["decision"] == "spawn_build" and ev.get("merge_only") is True
+                     and (r["card_id"], r["workstream"]) == (req.card_id, req.workstream)
+                     and ev["change"]["change_id"] == req.change_id and _is_repo(ev["change"]["repo"], entry)), branch)
+    except (OSError, ValueError, KeyError, TypeError):
+        raise RebaseRefused("the merge-only Build records cannot be read", blocked_by="state_unknown") from None
+
+
 def _recorded_build(req: RebaseRequest, entry: Mapping[str, Any], build: Mapping[str, Any], runs: list[dict[str, Any]]
                     ) -> tuple[Optional[str], str]:
     """``(branch, head)`` the Build recorded for this Change, from structured records only."""
@@ -75,7 +90,7 @@ def _recorded_build(req: RebaseRequest, entry: Mapping[str, Any], build: Mapping
     linked = numbers == {req.change_id} if numbers else _published_link(req, entry, branch, head)
     if not linked or not head or not repos or not all(_is_repo(r, entry) for r in repos):
         raise RebaseRefused(f"Build {req.card_id} did not record this Change, its Repository and its head")
-    return branch if isinstance(branch, str) else None, head
+    return _source_branch(req, entry, branch) if isinstance(branch, str) else None, head
 
 
 def _update_of(row: Mapping[str, Any], req: RebaseRequest, entry: Mapping[str, Any]) -> Optional[HeadUpdate]:
@@ -158,9 +173,11 @@ def read_target(req: RebaseRequest) -> Target:
     source = load_provenance(req, entry)
     base_branch = validate_default_branch(entry.get("default_branch") or "main")
     gate = inspect_pr_gate(req.repo, req.change_id, check_trunk_drift=False, record_trail=False, source=None)
+    live = gate.get("head_branch")
+    recorded = live if live and stored_text(live) == source.branch else source.branch
     branch = validate_default_branch(require_target(
         gate, full_repo=str(entry["repo"]), default_branch=base_branch, expected_head=req.expected_head_sha,
-        recorded_branch=source.branch))
+        recorded_branch=recorded))
     base_sha = remote_branch_commit(cwd, REMOTE, base_branch)
     if base_sha is None or remote_branch_commit(cwd, REMOTE, branch) != req.expected_head_sha:
         raise RebaseRefused("the remote's current base or Change branch could not be read at the expected head")

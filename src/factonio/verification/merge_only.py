@@ -17,6 +17,7 @@ from typing import Any, Collection, Iterable, Mapping, Optional, Sequence
 from ..foundation.change_identity import RepoIdentity
 from ..foundation.registries import KNOWN_FORGE_HOSTS
 from ..foundation.validators import validate_full_sha, validate_idempotency_key, validate_workstream_slug
+from ..foundation.vocabulary import scrub_public
 from .decision_host import Terms, terms_digest
 
 CAP = 2
@@ -169,22 +170,27 @@ def replayed(found: Iterable[Admission], req: MergeOnlyRequest, change: Mapping[
 
 def request_terms(change: Mapping[str, Any], req: MergeOnlyRequest, *, unit: Optional[str], head_branch: str,
                   base_branch: str, prior: Sequence[Admission]) -> dict[str, Any]:
-    """Everything one owner answer is bound to: the Change, its exact pins and its whole admission history."""
-    return {"change": dict(change), "workstream": req.workstream, "unit": unit, "source_card_id": req.card_id,
-            "reason": req.reason, "head_branch": head_branch, "base_branch": base_branch, "old_head_sha": req.head_sha,
-            "target_base_sha": req.base_sha, "count_used": len(prior),
-            "earlier_card_ids": [a.card_id for a in prior[:CAP]], "admissions": [a.decision_id for a in prior]}
+    """Everything one owner answer is bound to: the Change, its exact pins and its whole admission history. In the form
+    the Decision Trail stores (`scrub_public`), so live terms equal the recorded ones whatever a branch is called."""
+    terms: dict[str, Any] = scrub_public({
+        "change": dict(change), "workstream": req.workstream, "unit": unit, "source_card_id": req.card_id,
+        "reason": req.reason, "head_branch": head_branch, "base_branch": base_branch, "old_head_sha": req.head_sha,
+        "target_base_sha": req.base_sha, "count_used": len(prior),
+        "earlier_card_ids": [a.card_id for a in prior[:CAP]], "admissions": [a.decision_id for a in prior],
+        "history": [{"card_id": a.card_id, "decision_id": a.decision_id, "choice_id": a.choice_id} for a in prior]})
+    return terms
 
 
-_ATTEMPT = ("change", "old_head_sha", "target_base_sha", "count_used")
+def _attempt(terms: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in terms.items() if k != "reason"}
 
 
 def standing_question(rows: Iterable[Mapping[str, Any]], terms: Mapping[str, Any], decision: str
                       ) -> Optional[Mapping[str, Any]]:
-    """The one question already asked for this Change, head, base and admission count. Another reason, Card or delivery
-    key asks no second one."""
+    """The one question already asked for these terms. Another reason or delivery key asks no second one; a newer source
+    Build does, because the owner can no longer answer the question that names the older one."""
     return next((r for r in rows if r["decision"] == decision
-                 and all(r["evidence"]["terms"][k] == terms[k] for k in _ATTEMPT)), None)
+                 and _attempt(r["evidence"]["terms"]) == _attempt(terms)), None)
 
 
 def answer(rows: Iterable[Mapping[str, Any]], request_id: str, decision: str) -> Optional[Mapping[str, Any]]:
@@ -225,7 +231,7 @@ def question_view(question: Mapping[str, Any], choice: Optional[Mapping[str, Any
     return {"request_id": str(question["id"]), "repo": repo_name(terms["change"]),
             **{k: terms[k] for k in ("workstream", "unit", "source_card_id", "reason", "head_branch", "base_branch",
                                      "old_head_sha", "target_base_sha", "earlier_card_ids", "count_used")},
-            "change_id": terms["change"]["change_id"],
+            "change_id": terms["change"]["change_id"], "admissions": terms["history"],
             "question": f"Allow one more merge-only Build for {repo_name(terms['change'])}#{terms['change']['change_id']}? "
                         f"It already had {terms['count_used']}; the cap is {CAP}.",
             "choices": dict(CHOICES), "choice": None if choice is None else choice["evidence"]["choice"],
@@ -248,7 +254,10 @@ def render_question(view: Mapping[str, Any]) -> str:
         f"Workstream: {text(view['workstream'])}", f"Unit: {text(view['unit']) if view['unit'] else '(implicit)'}",
         f"Continues Build: {text(view['source_card_id'])}", f"Reason: {view['reason']}: {REASONS[view['reason']]}",
         f"First two merge-only Cards: {', '.join(map(text, view['earlier_card_ids']))}",
-        f"Merge-only Builds so far: {view['count_used']}", "",
+        f"Merge-only Builds so far: {view['count_used']}",
+        *(f"  {n}. {text(a['card_id'])}, admitted by {text(a['decision_id'])}"
+          + (f" on owner grant {text(a['choice_id'])}" if a["choice_id"] else "")
+          for n, a in enumerate(view["admissions"], 1)), "",
         *(f"{name}: {effect}" for name, effect in view["choices"].items()), "", f"Answer: {state}", ""]
     return "\n".join(lines)
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -16,7 +17,8 @@ import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._repo_fixtures import _cli, _git, _proc, _tools, _trail_rows
+from tests import test_rebase_only
+from tests._repo_fixtures import _cli, _git, _proc, _set_repo_field, _tools, _trail_rows
 from tests.test_findings_ledger import WS, _board, _seed, card, run
 from tests.test_rebase_only import (
     BRANCH, LINES, PR, REPO, _Case, edit, fixture, handoff, record_round, round_cards, used_builds, verified,
@@ -33,6 +35,13 @@ SUPPORT = {"cli": {"owner_input": True}}
 CHANGE = f"- Change: `{REPO}#{PR}`\n"
 FINDING = {"kind": "code", "severity": "blocking", "rule": "keeps totals", "file": "b.txt", "line": 1, "detail": "wrong total",
            "input": "x", "observed": "y", "expected": "z"}
+
+
+@contextlib.contextmanager
+def on_branch(name: str) -> Iterator[None]:
+    """A `fixture` opened inside has its Change on branch ``name``."""
+    with mock.patch.dict(globals(), BRANCH=name), mock.patch.object(test_rebase_only, "BRANCH", name):
+        yield
 
 
 def ask(fx: Any, key: str = "mo-1", **over: Any) -> dict[str, Any]:
@@ -179,6 +188,89 @@ class TestMergeOnlyAdmission(_Case):
             body = sql("SELECT body FROM tasks WHERE id = ?", res["task_id"])[0][0]
             self.assertIn("no push, no Change", body)
             self.assertNotIn("git push", body)
+
+    def deliver_locally(self, fx: Any, card_id: str, **over: Any) -> None:
+        """Complete ``card_id`` with exactly the metadata its own brief asks for; the owner then updates the Change."""
+        [(body, local)] = sql("SELECT body, branch_name FROM tasks WHERE id = ?", card_id)
+        asked = body.split("## Local-Only Delivery", 1)[1].split("Report ", 1)[1].split(" in completion metadata", 1)[0]
+        values = {"pr_number": PR, "repo": REPO, "head_sha": integrate(fx), "local_branch": local, "base_branch": "main",
+                  "branch": dict(re.findall(r"`(\w+)` \(`([^`]+)`", asked)).get("branch", local)}
+        names = [n for n in re.findall(r"`([a-z_]+)`", asked) if n in values]
+        self.assertEqual(sorted(names), sorted(values), asked)
+        sql("UPDATE tasks SET status = 'done' WHERE id = ?", card_id)
+        sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+            "VALUES (?, 'factonio', 'completed', 1, 2, 'completed', ?)", card_id,
+            json.dumps({**{n: values[n] for n in names}, **over}))
+
+    def test_admission_continues_the_change_after_a_local_delivery(self):
+        from factonio.repos import update_repo
+
+        def second(change_branch: str = BRANCH, **over: Any) -> dict[str, Any]:
+            """The next eligible request after a first Build whose brief was followed, with ``over`` reported instead."""
+            with on_branch(change_branch), fixture(CONFLICT) as fx:
+                update_repo(REPO, publish_policy="ask")
+                fx.move_base(TRUNK)
+                first = ask(fx)
+                self.assertTrue(first["ok"], first)
+                if over.get("branch") == "own":
+                    over["branch"] = first["branch_name"]
+                self.deliver_locally(fx, first["task_id"], **over)
+                fx.move_base({"next.txt": "n\n"})
+                return ask(fx, "mo-2", card_id=first["task_id"])
+
+        # `own`: the build skill's local-delivery default, the Card's worktree branch, still names this Change.
+        for name, res in {"as asked": second(), "own": second(branch="own"),
+                          "own, unstorable name": second("feat/holdout-fix", branch="own")}.items():
+            with self.subTest(name):
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["count_used"], 2)
+        for other in ("feat/other", "sample/merge-00000000"):
+            with self.subTest(other):
+                self.assertRegex(second(branch=other)["error"], "not the one its Build recorded")
+
+    def test_admission_of_an_ordinary_build_never_borrows_a_change_branch(self):
+        with fixture(CONFLICT) as fx:
+            sql("UPDATE tasks SET branch_name = 'sample/own' WHERE id = 't_b1'")
+            sql("UPDATE task_runs SET metadata = ? WHERE task_id = 't_b1'",
+                json.dumps({**json.loads(handoff(fx.head)["metadata"]), "branch": "sample/own"}))
+            fx.move_base(TRUNK)
+            self.assert_nothing(fx, ask(fx), "not the one its Build recorded")
+
+    def test_admission_works_on_a_gitlab_merge_request(self):
+        from factonio.foundation.ports import ChangeState
+
+        def inspect(_entry: Any, change_id: int) -> ChangeState:
+            return ChangeState(forge="gitlab", change_id=change_id, state="open", head_sha=fx.ref(BRANCH), head_branch=BRANCH,
+                               base_branch="main", mergeable=False, is_cross_repository=False)
+
+        with fixture(CONFLICT) as fx:
+            _set_repo_field("acme-sample", forge="gitlab", host="gitlab.example.com")
+            base, before = fx.move_base(TRUNK), fx.refs()
+            with mock.patch("factonio.repos.pr_gate.inspect_forge_change", inspect):
+                res = ask(fx)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["count_used"], res["old_head_sha"], res["target_base_sha"], fx.refs()), (1, fx.head, base, before))
+            [row] = _trail_rows("spawn_build")
+            self.assertEqual(row["evidence"]["change"],
+                             {"forge": "gitlab", "host": "gitlab.example.com", "repo": REPO, "change_id": PR})
+            self.assertEqual((len(cards()), fx.forge.calls), (2, 0))
+
+    def test_admission_waits_for_plan_approval(self):
+        with fixture(CONFLICT) as fx:
+            fx.move_base(TRUNK)
+            _set_repo_field("acme-sample", plan_approval="ask", plan_approval_period="0" * 32)
+            before = fx.refs()
+            self.assert_nothing(fx, ask(fx), "plan approval is required")
+            self.assertEqual((cards(), fx.refs()), (["t_b1"], before))
+            _set_repo_field("acme-sample", plan_approval="auto")
+            self.assertTrue(ask(fx)["ok"])
+
+    def test_admission_refuses_a_repository_the_trail_cannot_name(self):
+        from factonio.orchestrator import merge_only
+
+        with fixture(CONFLICT) as fx, mock.patch.object(merge_only, "facade") as facade:
+            facade.return_value.get_repo.return_value = {"repo": "acme/holdout-x", "slug": "acme-holdout-x"}
+            self.assert_nothing(fx, ask(fx), "cap cannot be kept")
 
     def test_admission_refuses_malformed_and_mixed_requests_without_falling_back(self):
         with fixture(CONFLICT) as fx:
@@ -549,6 +641,56 @@ class TestMergeOnlyLimitGrant(_Case):
             self.assertFalse(res["ok"])
             self.assertNotEqual(res["request_id"], request_id)
 
+    def test_limit_grant_asks_again_once_a_newer_build_made_the_question_stale(self):
+        for given in (None, "grant", "decline"):
+            with self.subTest(given=given), self.asked() as (fx, source, request_id):
+                if given:
+                    answer(request_id, given, fx=fx)
+                _seed([card("t_same", "build", int(time.time()) + 1000)], {})
+                finish("t_same", fx.ref(BRANCH))  # e.g. a review-thread triage that changed no code
+                asked = ask(fx, "mo-4", card_id="t_same")
+                self.assertEqual((asked["blocked_by"], asked["count_used"]), ("merge_only_limit", 2), asked)
+                self.assertIn("not answered", asked["error"])
+                self.assertNotEqual(asked["request_id"], request_id)
+                self.assertEqual(ask(fx, "mo-5", card_id="t_same")["request_id"], asked["request_id"])
+                answer(asked["request_id"], "grant", fx=fx)
+                res = ask(fx, "mo-4", card_id="t_same")
+                self.assertEqual((res["ok"], res["count_used"]), (True, 3), res)
+                self.assertFalse(ask(fx, "mo-6", card_id="t_same")["ok"])
+                self.assertEqual(len(_trail_rows("merge_only_request")), 2)
+
+    def test_limit_grant_works_for_a_branch_name_the_trail_redacts(self):
+        with on_branch("feat/holdout-fix"), self.asked() as (fx, source, request_id):
+            self.assertEqual(ask(fx, "mo-9", card_id=source)["request_id"], request_id)
+            answer(request_id, "grant", fx=fx)
+            res = ask(fx, "mo-3", card_id=source)
+            self.assertEqual((res["ok"], res["count_used"]), (True, 3), res)
+
+    def test_limit_grant_question_shows_every_earlier_admission(self):
+        from factonio.orchestrator.merge_only import read_limit_request
+
+        with self.asked() as (fx, source, request_id):
+            for n in (3, 4):
+                choice = answer(request_id, "grant", fx=fx)
+                source = ask(fx, f"mo-{n}", card_id=source)["task_id"]
+                finish(source, integrate(fx))
+                fx.move_base({f"after{n}.txt": "x\n"})
+                request_id = ask(fx, f"mo-{n + 1}", card_id=source)["request_id"]
+            rows = sorted(_trail_rows("spawn_build"), key=lambda r: r["evidence"]["count_used"])
+            history = [{"card_id": r["card_id"], "decision_id": r["id"], "choice_id": r["evidence"]["choice_id"]} for r in rows]
+            self.assertEqual(([h["choice_id"] is None for h in history], history[3]["choice_id"]), ([True, True, False, False], choice))
+            shown = json.loads(_cli()("merge-only-limit", request_id, "--json")[1])
+            self.assertEqual((shown["admissions"], shown["count_used"], shown["earlier_card_ids"], shown["source_card_id"]),
+                             (history, 4, [h["card_id"] for h in history[:2]], source))
+            question, view = read_limit_request(request_id)
+            text = core.render_question(view)
+            for n, h in enumerate(history, 1):
+                self.assertIn(f"{n}. {h['card_id']}, admitted by {h['decision_id']}", text)
+            # The typed confirmation covers the shown history.
+            terms = question["evidence"]["terms"]
+            other = {**question, "evidence": {"terms": {**terms, "history": history[:3]}}}
+            self.assertNotEqual(intent_digest(core.choice_terms(question, "grant")), intent_digest(core.choice_terms(other, "grant")))
+
     def test_limit_grant_records_nothing_for_a_wrong_confirmation_or_a_moved_change(self):
         from factonio.orchestrator.merge_only import read_limit_request, record_limit_choice
 
@@ -808,7 +950,8 @@ class TestMergeOnlyCore(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNotNone(core.grant_problem(*args))
         self.assertIs(core.standing_question([question], {**terms, "reason": "formal_reproof"}, "ask"), question)
-        for change in ({"old_head_sha": "c" * 40}, {"target_base_sha": "c" * 40}, {"count_used": 3}, {"change": {}}):
+        for change in ({"old_head_sha": "c" * 40}, {"target_base_sha": "c" * 40}, {"count_used": 3}, {"change": {}},
+                       {"source_card_id": "t_new"}):
             self.assertIsNone(core.standing_question([question], {**terms, **change}, "ask"))
         first = choice()
         self.assertIs(core.answer([question, first, choice(choice="decline")], "d_q", "chose"), first)
@@ -837,7 +980,8 @@ class TestMergeOnlyCore(unittest.TestCase):
         terms = {"change": {"forge": "github", "host": "github.com", "repo": "a/b", "change_id": 7}, "workstream": "w",
                  "unit": None, "source_card_id": "t_b", "reason": "semantic_conflict", "head_branch": "x\nAnswer: grant",
                  "base_branch": "main", "old_head_sha": "a" * 40, "target_base_sha": "b" * 40, "count_used": 2,
-                 "earlier_card_ids": ["t_1", "t_2"], "admissions": ["d_1", "d_2"]}
+                 "earlier_card_ids": ["t_1", "t_2"], "admissions": ["d_1", "d_2"],
+                 "history": [{"card_id": "t_1\nAnswer: grant", "decision_id": "d_1", "choice_id": None}]}
         text = core.render_question(core.question_view({"id": "d_q", "evidence": {"terms": terms}}, None, []))
         self.assertEqual([line for line in text.splitlines() if line.startswith("Answer:")], ["Answer: not answered"])
 
