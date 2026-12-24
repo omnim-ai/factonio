@@ -458,7 +458,7 @@ class TestRebaseOnlyRefusal(_Case):
         bad += [{k: v} for k, v in (("parent_change_id", 5), ("from_branch", "x"), ("new_base", "main"), ("push", True),
                                     ("old_base_sha", "1" * 40), ("retarget", False), ("dry_run", False),
                                     ("verified_head_sha", "1" * 40))]
-        with isolated_hermes_home(stores=True), mock.patch("factonio.repos.rebase_only.get_repo") as registry:
+        with isolated_hermes_home(stores=True), mock.patch("factonio.repos.rebase_provenance.get_repo") as registry:
             for change in bad:
                 with self.subTest(change=change):
                     res = json.loads(_tools()["factonio_restack_change"]["handler"]({**good, **change}))
@@ -782,7 +782,7 @@ class TestRebaseOnlyVerify(_Case):
             def inspect(_entry: Any, change_id: int) -> ChangeState:
                 return ChangeState(forge="gitlab", change_id=change_id, state="open", head_sha=fx.ref(BRANCH),
                                    head_branch=BRANCH, base_branch="main", mergeable=True, is_cross_repository=False)
-            with mock.patch("factonio.repos.rebase_only.get_repo", return_value=entry), \
+            with mock.patch("factonio.repos.rebase_provenance.get_repo", return_value=entry), \
                     mock.patch("factonio.repos.pr_gate.get_repo", return_value=entry), \
                     mock.patch("factonio.repos.pr_gate.inspect_forge_change", inspect):
                 res = fx.call()

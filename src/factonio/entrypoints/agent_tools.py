@@ -121,6 +121,13 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..orchestrator import spawn_build_card
     from ..orchestrator.retry_limit import OWNER_SURFACES, RetryLimitReached
 
+    if "merge_only" in args:  # present, even null: never an ordinary Build
+        from ..orchestrator.merge_only import spawn_merge_only
+
+        return spawn_merge_only(args, session_id=kwargs.get("session_id"))
+    missing = [name for name in ("title", "body") if name not in args]
+    if missing:
+        raise ValueError(f"{' and '.join(missing)} required (only a merge_only request takes none)")
     if "allow_retry_overflow" in args:
         raise ValueError("allow_retry_overflow is no longer accepted: past the Retry limit the owner records a "
                          f"Retry-limit decision with {OWNER_SURFACES}; nothing was created.")

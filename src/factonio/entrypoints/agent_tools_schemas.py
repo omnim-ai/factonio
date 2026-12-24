@@ -22,7 +22,9 @@ SPAWN_BUILD_DESCRIPTION = (
     "linked to the Specification (`spec.md`) without exposing `holdout/`, using the configured Build model. "
     "Pass `base_branch` (and `stack_parent_change_id`) to Stack the Unit on a parent Change's branch. "
     "For a local-only (`publish_policy: ask`) Retry, pass `seed_branch=<previous attempt branch>` to continue "
-    "its commits without Stacking."
+    "its commits without Stacking. With `merge_only` it instead integrates a moved default base into a published Change "
+    "that `rebase_only` cannot update: no Retry is spent, at most 2 per Change without an owner grant, and the merged "
+    "head needs a fresh Verify."
 )
 
 
@@ -31,10 +33,10 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
     "properties": {
         "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
         "workstream": {"type": "string", "description": "Workstream slug."},
-        "title": {"type": "string", "description": "Short Card title."},
-        "body": {"type": "string", "description": "Scoped Unit instructions and acceptance criteria."},
+        "title": {"type": "string", "description": "Short Card title (required without merge_only)."},
+        "body": {"type": "string", "description": "Scoped Unit instructions and acceptance criteria (required without merge_only)."},
         "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent Card ids."},
-        "idempotency_key": {"type": "string", "description": "Optional retry-safe key."},
+        "idempotency_key": {"type": "string", "description": "Optional retry-safe key (required with merge_only)."},
         "base_branch": {
             "type": "string",
             "description": "Stack parent base branch (default: the Repository's default branch).",
@@ -69,8 +71,26 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
                  "same blocking finding open, no Build is created and "
                  "the refusal carries `retry_limit` (one assessment Card, then the owner's recorded decision)."},
         "allow_closed_workstream": ALLOW_CLOSED_SCHEMA,
+        "merge_only": {
+            "type": "object",
+            "description": "Orchestrator only. Takes only repo, workstream and idempotency_key beside it; the Unit, title "
+                           "and brief come from card_id. At the cap the refusal carries `request_id` and the owner's "
+                           "`review_command`; after a grant, resubmit the unchanged request.",
+            "properties": {
+                "change_id": {"type": "integer", "minimum": 1, "description": "The published PR / MR number."},
+                "card_id": {"type": "string", "description": "The Unit's newest completed Build Card."},
+                "expected_head_sha": {"type": "string", "description": "The Change's recorded live head (full SHA)."},
+                "expected_base_sha": {"type": "string", "description": "The default branch's live head (full SHA)."},
+                "reason": {"type": "string",
+                           "enum": ["semantic_conflict", "generated_rebuild", "formal_reproof", "replay_refused"],
+                           "description": "Why `rebase_only` cannot do it. `replay_refused`: it does not support this "
+                                          "integration, never a missing permission, transport error or unconfirmed push."},
+            },
+            "required": ["change_id", "card_id", "expected_head_sha", "expected_base_sha", "reason"],
+            "additionalProperties": False,
+        },
     },
-    "required": ["repo", "workstream", "title", "body"],
+    "required": ["repo", "workstream"],
 }
 
 

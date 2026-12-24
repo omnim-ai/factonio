@@ -19,6 +19,7 @@ SUBMODULES = (
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_owner", "pause_resume", "workstream_done",
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "retry_wake", "run_documents", "design_decision",
     "plan_review", "plan_checkpoint", "plan_choice", "plan_design", "plan_revision", "guarded_resume", "finding_retry",
+    "merge_only",
 )
 SEAMS = {
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "current_plan", "_format_impl_verification_contract",

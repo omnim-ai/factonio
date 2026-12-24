@@ -20,11 +20,12 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_idempotency_key, validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..harness import resolve_holdout_scope
-from ..trail import log_decision_once, query_decisions_in_append_order, record_transition, retry_decided_id
+from ..trail import log_decision_once, merge_only_card_ids, query_decisions_in_append_order, record_transition, retry_decided_id
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
     newest_round_verdicts, open_advisories_only, render_findings_ledger, unfinished_verify_cards, unit_builds,
 )
+from ..verification.merge_only import repair_cards
 from ..verification.panel import (
     card_targets, check_unit_retry_budget, classify_phase_from_card, summarize_unit_retries,
 )
@@ -97,9 +98,10 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     Card, assessment or Retry (``selected``: validated `retry_finding_ids` are the reason, so only that refusal is
     skipped). Returns ``{entry, decision_id, fix_inventory}``: the Unit's retry entry, the governing
     decision the Build is stamped with (``None`` under the plain budget) and the ``## Fix Inventory`` a
-    ``complete_fix`` Build carries. Must run under `kanban_spawn_lock`.
+    ``complete_fix`` Build carries. Merge-only Builds are left out throughout (`merge_only.repair_cards`): the limit,
+    its assessment and the owner's decision stay on the last real repair. Must run under `kanban_spawn_lock`.
     """
-    limit = resolve_repo_max_retries(repo)
+    limit, tasks = resolve_repo_max_retries(repo), repair_cards(tasks, merge_only_card_ids())
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
     builds = unit_builds(tasks, unit)
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
@@ -359,7 +361,7 @@ def _board(workstream: Any, board: Optional[str]) -> tuple[list[dict[str, Any]],
     status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
     if status != "ok":
         raise RetryStoreUnavailable(f"kanban.db is {status}; the assessment Card cannot be read.")
-    return tasks, runs
+    return repair_cards(tasks, merge_only_card_ids()), runs
 
 
 def _owner_only() -> None:
@@ -509,7 +511,8 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
         raise ValueError(f"Workstream mode {mode!r} has no Specification to amend (only {', '.join(SPEC_MODES)})")
     digest = _spec_promise(workstream, reason)
     limit = resolve_repo_max_retries(repo)
-    entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
+    entry = summarize_unit_retries(repair_cards(tasks, merge_only_card_ids()), runs, max_retries=limit,
+                                   implicit_unit=True)["by_unit"].get(unit)
     header = {
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "mode": mode,
         "unit_line": unit_line(unit), "spec_path": spec_file_path(workstream),

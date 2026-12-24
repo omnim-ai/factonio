@@ -404,6 +404,25 @@ class TestVerifyReuseFailure(_Rounds):
                     _complete(card, "pass", head_sha=HEAD)
                 self.assertFalse(set(_tool()["spawned_cards"]) & set(old["spawned_cards"]))
 
+    def test_verify_reuse_failure_a_round_from_before_a_merge_only_build_is_not_reused(self):
+        from factonio import trail
+        from factonio.repos import get_repo
+        from factonio.repos.forge import repo_identity
+        from factonio.verification.merge_only import change_key
+
+        with self._home():
+            _cli_json()
+            [row] = _rows()
+            change = change_key(repo_identity(get_repo("acme-svc")), row["evidence"]["pr_number"])
+            admitted = {"merge_only": True, "unit": None, "source_card_id": "t_b", "head_branch": "b", "old_head_sha": "a" * 40,
+                        "target_base_sha": "b" * 40, "count_used": 1, "rigor_floor": "standard", "key_digest": "k",
+                        "binding": "x", "choice_id": None}
+            trail.log_decision("spawn_build", workstream="t-other", card_id="t_m",
+                               evidence={**admitted, "change": {**change, "change_id": change["change_id"] + 1}})
+            self.assertIs(_tool()["round_reused"], True)
+            trail.log_decision("spawn_build", workstream=WS, card_id="t_m", evidence={**admitted, "change": change})
+            self._assert_refused("started before this Change's merge-only Build")
+
     def test_verify_reuse_failure_an_unreadable_store_creates_nothing(self):
         import sqlite3
 

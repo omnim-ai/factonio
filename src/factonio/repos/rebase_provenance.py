@@ -1,14 +1,17 @@
 """Which head a base-only Change update may start from: the Unit's newest completed Build on the board, the updates the
-Decision Trail recorded since, and the repairs the Unit still owes. Reads only."""
+Decision Trail recorded since, and the repairs the Unit still owes; with the live Change it is on.
+It only reads, apart from fetching commits."""
 
 from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..config.config import get_repo
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-from ..foundation.validators import full_sha_or_none
+from ..foundation.validators import full_sha_or_none, validate_default_branch
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..metrics.card_scope import linked_cards
 from ..trail import query_decisions_by_name, query_decisions_in_append_order
@@ -17,7 +20,13 @@ from ..verification.findings_ledger import GROUP_OPEN_CODE, build_findings_ledge
 from ..verification.panel import parse_unit_slug
 from ..verification.pause import FORGE_DECISIONS, card_phase
 from .build_records import readable_handoffs, recorded_target
-from .rebase_core import HeadUpdate, RebaseRefused, RebaseRequest, follow_updates, newest_completed_build
+from .forge import entry_checkout, repo_forge_id
+from .git_ops import fetch_branch, remote_branch_commit, verify_commit
+from .pause_gate import forge_pause_refusal
+from .pr_gate import inspect_pr_gate
+from .rebase_core import (
+    HeadUpdate, RebaseRefused, RebaseRequest, follow_updates, newest_completed_build, require_target,
+)
 
 
 @dataclass(frozen=True)
@@ -82,7 +91,8 @@ def _update_of(row: Mapping[str, Any], req: RebaseRequest, entry: Mapping[str, A
                       row["result"] == "continuous")
 
 
-def _updates(req: RebaseRequest, entry: Mapping[str, Any]) -> list[HeadUpdate]:
+def recorded_updates(req: RebaseRequest, entry: Mapping[str, Any]) -> list[HeadUpdate]:
+    """Every sent update of the Change recorded for ``req``'s Build, oldest first."""
     rows = [r for name in ("restack_change", "rebase_change") for r in reversed(query_decisions_by_name(name))]
     found = (_update_of(r, req, entry) for r in sorted(rows, key=lambda r: str(r["ts"])))
     return [u for u in found if u is not None]
@@ -107,7 +117,7 @@ def load_provenance(req: RebaseRequest, entry: Mapping[str, Any]) -> Provenance:
         unit = parse_unit_slug(card.get("body"))
         build = newest_completed_build(unit_builds(tasks, unit), req.card_id)
         branch, built = _recorded_build(req, entry, build, list(runs.get(req.card_id) or []))
-        head, verified = follow_updates(built, _updates(req, entry))
+        head, verified = follow_updates(built, recorded_updates(req, entry))
         repairs = _open_repairs(tasks, runs, req.workstream, unit)
     except sqlite3.Error as exc:
         raise RebaseRefused(f"the board or the Decision Trail cannot be read ({exc})", blocked_by="state_unknown") from None
@@ -115,3 +125,49 @@ def load_provenance(req: RebaseRequest, entry: Mapping[str, Any]) -> Provenance:
         raise RebaseRefused(f"expected_head_sha is not the head recorded for Build {req.card_id} ({head}): the branch holds an "
                             "unrecorded edit or the request is stale; an edit goes through a normal Build Retry")
     return Provenance(unit, branch, head, verified, repairs)
+
+
+REMOTE = "origin"
+
+
+@dataclass(frozen=True)
+class Target:
+    """Every fact the update is bound to; read again just before the push and refused when any of it moved."""
+
+    entry: Mapping[str, Any]
+    forge: str
+    cwd: Path
+    source: Provenance
+    branch: str
+    base_branch: str
+    base_sha: str
+
+
+def read_target(req: RebaseRequest) -> Target:
+    """The live, open, unstacked Change of ``req`` at the head its newest completed Build recorded (`RebaseRefused`)."""
+    entry = get_repo(req.repo)
+    forge = "" if entry is None else repo_forge_id(entry)
+    if entry is None or forge not in ("github", "gitlab"):
+        raise RebaseRefused("the Repository is not registered with a GitHub or GitLab forge")
+    paused = forge_pause_refusal(req.workstream, str(entry["repo"]), req.change_id, "rebasing")
+    if paused is not None:
+        raise RebaseRefused(paused["error"], **{k: paused[k] for k in ("blocked_by",) if k in paused})
+    cwd = entry_checkout(entry)
+    if cwd is None:
+        raise RebaseRefused("the Repository's local checkout is not registered or missing")
+    source = load_provenance(req, entry)
+    base_branch = validate_default_branch(entry.get("default_branch") or "main")
+    gate = inspect_pr_gate(req.repo, req.change_id, check_trunk_drift=False, record_trail=False, source=None)
+    branch = validate_default_branch(require_target(
+        gate, full_repo=str(entry["repo"]), default_branch=base_branch, expected_head=req.expected_head_sha,
+        recorded_branch=source.branch))
+    base_sha = remote_branch_commit(cwd, REMOTE, base_branch)
+    if base_sha is None or remote_branch_commit(cwd, REMOTE, branch) != req.expected_head_sha:
+        raise RebaseRefused("the remote's current base or Change branch could not be read at the expected head")
+    return Target(entry, forge, cwd, source, branch, base_branch, base_sha)
+
+
+def fetch_target(target: Target, head: str) -> None:
+    fetched = [fetch_branch(target.cwd, REMOTE, b) for b in (target.base_branch, target.branch)]
+    if not all(fetched) or not all(verify_commit(target.cwd, sha) for sha in (target.base_sha, head)):
+        raise RebaseRefused("the base and the Change could not be fetched at their current commits; request again")

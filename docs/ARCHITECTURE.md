@@ -99,6 +99,20 @@ that started the server, not the gateway's own environment, which gains agent se
 committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
 
+### Merge-only builds
+
+`factonio_spawn_build` with `merge_only` integrates a moved base into a published Change on its existing Unit.
+[verification/merge_only.py](../src/factonio/verification/merge_only.py) (Pure Core) owns the closed request, the cap of 2 per
+Change, the owner grant, the Retry exemption and the fresh-Verify rule.
+[orchestrator/merge_only.py](../src/factonio/orchestrator/merge_only.py) admits one: the Card and its reserved `spawn_build` row
+commit together, and the count is checked again inside the Decision Trail's write transaction, so boards cannot race.
+Past the cap, one reserved `merge_only_request` asks the owner. `hermes factonio merge-only-limit` records the one
+`merge_only_choice` through the owner decision boundary above, and the admission that uses a grant names it.
+Retry accounting reads Cards through `merge_only.repair_cards`, which drops only Cards the Decision Trail admitted.
+[merge_freshness.py](../src/factonio/repos/merge_freshness.py) gives the Verify gate the facts to refuse a round from
+before the admission. It judges the round that `round_scope` selected and never selects one itself. Verify reuse
+([verify_identity.py](../src/factonio/orchestrator/verify_identity.py)) refuses such a round too.
+
 The same Dashboard page and caller rules record the owner's dismissal of one rejected round and its undo.
 [projections/rejection_dismissal.py](../src/factonio/projections/rejection_dismissal.py) (pure) decides, after every
 retirement, whether a rejection is dismissed and which choice is open, for the `/v2` reads and for

@@ -585,6 +585,29 @@ def fetch_branch(cwd: Path, remote: str, branch: str) -> bool:
     return fetch_refspec(cwd, remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
 
 
+def merge_base(cwd: Path, left: str, right: str) -> Optional[str]:
+    """The best common ancestor of two commits, ``None`` when they share no history; ``RuntimeError`` when unreadable."""
+    proc = _facade._run_git(["merge-base", left, right], cwd=cwd)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(f"git merge-base failed (exit {proc.returncode})")
+    return proc.stdout.strip() or None
+
+
+def create_branch_at(cwd: Path, branch: str, sha: str) -> None:
+    """Create the new local ``branch`` at exactly ``sha``; ``RuntimeError`` when Git refuses."""
+    proc = _facade._run_git(["branch", "--no-track", "--", branch, sha], cwd=cwd)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git branch failed (exit {proc.returncode})")
+
+
+def drop_branch(cwd: Path, branch: str) -> None:
+    """Best effort: remove a local ``branch`` made for a Card that was never created."""
+    try:
+        _facade._run_git(["branch", "-D", "--", branch], cwd=cwd)
+    except (OSError, subprocess.SubprocessError):
+        pass  # a leftover local branch holds no work
+
+
 def seed_stacked_branch(
     repo_path: str | Path,
     base_branch: str,
