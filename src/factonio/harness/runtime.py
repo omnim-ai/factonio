@@ -884,7 +884,7 @@ def run_harness_hooks(
             def run(index: int, turn: ContextManager[Any]) -> None:
                 hook, hook_timeout = planned[index]
                 public = hook_public(hook, hook_timeout)
-                try:  # an ``aborted`` run (its session failed) starts no queued hook
+                try:  # an ``aborted`` run (its session failed or a hook crashed) starts no queued hook
                     entry = facade().admit_hook(
                         hook, session.runner_id, (turn, aborted),
                         lambda: emit_progress(progress_cb, {"event": "hook_waiting", **public}),
@@ -893,7 +893,7 @@ def run_harness_hooks(
                             progress_cb, cache_env, session, opt_outs, slotted_cache_env, as_of, changed_list,
                             scheduled=scheduled, managed=managed),
                         lambda why: _refuse_resource_hook(hook, public, why, progress_cb))
-                except EnvRunnerError:
+                except BaseException:  # here, not only in `_run_wave`, which first sees the results of earlier hooks
                     aborted.set()
                     raise
                 if entry is not None:

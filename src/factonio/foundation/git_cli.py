@@ -49,6 +49,8 @@ SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = frozenset({
     "FACTONIO_FORMAL_TRACE_JSONL", "FACTONIO_FAST_PATH_TRACE_JSONL", "FACTONIO_MAX_CLONE_PERCENT",
     "FACTONIO_MAX_CRAP", "FACTONIO_MAX_DIFF", "FACTONIO_MAX_MUTANTS", "FACTONIO_MIN_KILL_RATE",
     "FACTONIO_MUTATION_MANIFEST", "FACTONIO_PARALLEL_HOOKS",
+    # What the hook above this process holds (`host_lock`): a hook run below it, however started, must not wait for it
+    "FACTONIO_CALLING_HOOK", "FACTONIO_HOST_HOOK_LOCK",
 })
 
 

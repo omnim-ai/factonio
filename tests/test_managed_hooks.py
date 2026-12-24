@@ -58,6 +58,8 @@ def progress(event):
 with mock.patch("factonio.harness.approval.evaluate_approval_match", return_value=(True, None)):  # `approval_stub`
     if mode == "build":
         res = check_harness(repo, run_hooks=True, progress_cb=progress)
+    elif mode == "doctor":
+        res = check_harness(repo, run_doctor=True)
     elif mode == "lint":
         res = run_harness_hooks(repo, kinds=["static_check"], progress_cb=progress)
     else:
@@ -375,6 +377,32 @@ class TestTiming(ManagedHooks):
         self.assertEqual((res["ok"], res["results"], self.queue()), (False, [], (1, [])))
         self.assertIn("runner died", res["error"])
 
+    def test_timing_a_crashed_hook_withdraws_the_waiting_ones(self) -> None:
+        self.pools(browser=1)
+        repo = self.repo(self.suite(**slots()), self.suite("plain"))
+        lease = self.hold()
+        crashed: list[BaseException] = []
+
+        def crash(*_: Any, **__: Any) -> dict[str, Any]:
+            self.until_queue(1, (1, "capacity"))
+            raise RuntimeError("hook crashed")
+
+        def run() -> None:
+            try:
+                run_harness_hooks(repo, parallel_hooks=True)
+            except RuntimeError as exc:
+                crashed.append(exc)
+
+        with mock.patch.object(hr, "_execute_hook", crash):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            thread.join(20)
+            waiting = thread.is_alive()
+            lease.close()
+            thread.join(WAIT_S)
+        self.assertEqual((waiting, [str(exc) for exc in crashed]), (False, ["hook crashed"]))
+        self.until_queue(0)
+
     def test_timing_waiting_keeps_the_live_snapshot_pending_and_fresh(self) -> None:
         from factonio.trail import live_progress as lp
 
@@ -444,6 +472,43 @@ class TestRefusal(ManagedHooks):
             res = run_mechanical_verify("acme/svc", "acme-svc-w", branch="feat", base_branch="base", head_sha=head)
             self.assertEqual((res["status"], res["warnings"]), ("pass", [line]), res)
 
+    def test_refusal_of_an_optional_hook_stays_visible_on_verify_its_cards_and_a_reused_receipt(self) -> None:
+        from factonio.orchestrator import spawn_verification_pair
+        from factonio.repos import add_repo
+
+        line = ("Optional hook 'extra' did not run: cannot reserve 1 slot(s) of host resource browser: this host has "
+                "no resource policy")
+        for denied in (True, False):
+            with self.subTest(denied=denied), isolated_hermes_home(stores=True) as home:
+                self.home, self.data = home, home / "plugin-data" / "factonio"
+                if not denied:
+                    self.data.mkdir(parents=True, exist_ok=True)
+                    self.pools(browser=1)
+                repo = self.repo({"name": "extra", "kind": "custom", "command": "true", "optional": True, **slots()},
+                                 {"name": "lint", "kind": "static_check", "command": "true"})
+                _git(repo, "branch", "feat")
+                _git(repo, "branch", "-f", "base")
+                add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
+                spec = self.data / "runs" / "acme-svc-w" / "spec.md"
+                spec.parent.mkdir(parents=True, exist_ok=True)
+                spec.write_text("# Spec\n\n## Goals and acceptance criteria\n- [ ] works\n")
+
+                head = _git(repo, "rev-parse", "HEAD")
+                expected = [line] if denied else []
+                fresh, again, reused = (spawn_verification_pair(
+                    "acme/svc", "acme-svc-w", branch="feat", base_branch="base", head_sha=head, mechanical_only=only)
+                    for only in (False, False, True))
+                self.assertEqual((fresh["ok"], len(fresh["spawned_cards"]), fresh["mechanical_verify"]["reused"]),
+                                 (True, 2, False))
+                self.assertEqual((again["round_reused"], reused["reused"]), (True, True))
+                for res in (fresh, again, reused):
+                    self.assertEqual(res.get("warnings", []), expected)
+                for card in fresh["spawned_cards"]:
+                    body = str(_task(card).body)
+                    self.assertEqual(body.count(f"- Not proven on this head: {line}\n"), int(denied))
+                    self.assertEqual("every other declared check" in body, not denied)
+                    self.assertEqual("every other required check" in body, denied)
+
     def test_refusal_without_a_usable_policy_or_supervision_never_starts_the_command(self) -> None:
         repo = self.repo(self.suite(**slots()))
         self.refused(repo, "this host has no resource policy", "e2e")
@@ -510,6 +575,42 @@ class TestRefusal(ManagedHooks):
                 got = json.loads(out.read_text())
                 self.assertEqual(got["ok"], admitted, got)
                 if not admitted:
+                    self.assertIn("a run started by another hook cannot wait", got["hook_results"]["results"][0]["stderr"])
+                self.until_queue(0)
+
+    def test_refusal_of_a_nested_request_started_by_a_doctor_command(self) -> None:
+        """The calling hook checks another harness, whose Doctor command runs a third Repository's declared hook."""
+        inner = self.repo(self.suite("inner", **slots()), name="inner")
+        self.release("main-inner")
+        out, doctored = self.home / "nested.json", self.home / "doctored.json"
+        paths = os.pathsep.join([str(PLUGIN_ROOT / "src"), str(PLUGIN_ROOT), *filter(None, sys.path)])
+        here = f"HERMES_HOME={shlex.quote(str(self.home))} PYTHONPATH={shlex.quote(paths)} "
+        mid = self.repo({"name": "lint", "kind": "static_check", "command": "true"}, name="mid")
+        doctor = here + shlex.join([sys.executable, "-c", RUN, "build", str(inner), "-", str(out)])
+        manifest = json.loads((mid / ".factonio" / "harness.json").read_text())
+        manifest["phases"]["doctor"] = [doctor]
+        (mid / ".factonio" / "harness.json").write_text(json.dumps(manifest))
+        _commit_all(mid, "doctor")
+        nested = here + shlex.join([sys.executable, "-c", RUN, "doctor", str(mid), "-", str(doctored)])
+        cases: list[tuple[str, int, dict[str, Any], bool]] = [
+            ("held by the caller", 1, slots(), False), ("free", 2, slots(), True), ("held elsewhere", 1, {}, False)]
+        for index, (label, capacity, demand, admitted) in enumerate(cases):
+            with self.subTest(label):
+                self.pools(browser=capacity)
+                out.unlink(missing_ok=True)
+                outer = self.repo({"name": "outer", "kind": "custom", "command": nested, "timeout": 30, **demand},
+                                  name=f"outer-{index}")
+                lease = self.hold() if not demand else None
+                res = run_harness_hooks(outer)
+                if lease is not None:
+                    lease.close()
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(json.loads(doctored.read_text())["doctor"]["ok"])
+                got = json.loads(out.read_text())
+                self.assertEqual(got["ok"], admitted, got)
+                if admitted:
+                    self.assertEqual(got["hook_results"]["results"][0]["host"]["lock"], "inherited")
+                else:
                     self.assertIn("a run started by another hook cannot wait", got["hook_results"]["results"][0]["stderr"])
                 self.until_queue(0)
 

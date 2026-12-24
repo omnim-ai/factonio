@@ -6,7 +6,7 @@ import inspect
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional
 
 from ..config.config import holdout_dir_path, resolve_gate_verify_on_ci, resolve_rigor
 from ..verification.formal import (
@@ -104,8 +104,7 @@ def mv_target(repo: dict[str, Any], workstream: Any, pr_number: Any, branch: Any
 
 def mv_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, Any]] = None,
                decision_id: Optional[str] = None, reasons: Optional[list[str]] = None, reused: bool = False,
-               mode: Optional[dict[str, Any]] = None, not_run: Sequence[str] = ()) -> dict[str, Any]:
-    """``not_run``: this run's own warnings about optional hooks that did not run (the receipt keeps no reason)."""
+               mode: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     rec = receipt or {}
     return {
         "ok": status in ("pass", "skipped"),
@@ -116,7 +115,7 @@ def mv_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, Any
         "reused": reused,
         "reasons": list(reasons or []),
         "public_errors": list(rec.get("public_errors") or []),
-        "warnings": [*checkout_root_warnings(rec), *not_run],
+        "warnings": [*checkout_root_warnings(rec), *optional_not_run(rec)],
         "verification_mode": mode,
         "workstream": t["workstream"],
         "repo": t["full_repo"],
@@ -136,6 +135,11 @@ def checkout_root_warnings(receipt: Mapping[str, Any]) -> list[str]:
     """The public non-blocking warnings derived from a (fresh or reused) receipt: exactly `WORK_ROOT_WARNING` when its
     throwaway checkout fell back to the system temp directory, else none (legacy receipts included)."""
     return [WORK_ROOT_WARNING] if receipt.get("checkout_root") == "temp_fallback" else []
+
+
+def optional_not_run(fields: Mapping[str, Any]) -> list[str]:
+    """The public warnings of ``fields`` (a run's local fields or its receipt) about optional hooks that did not run."""
+    return [str(scrub_public(line)) for line in fields.get("optional_not_run") or [] if isinstance(line, str)]
 
 
 def mv_mode(t: dict[str, Any], receipt: dict[str, Any], has_ui: Any, globs: Any) -> Optional[dict[str, Any]]:
@@ -175,6 +179,7 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
     receipt["unit"] = t["unit"]
     receipt["setup"] = normalize_setup_receipt(fields.get("setup"))
     receipt["watched_file_changes"] = public_watched_files(fields.get("watched_file_changes"))
+    receipt.update({"optional_not_run": optional_not_run(fields)} if optional_not_run(fields) else {})
     return with_journey_acceptance(with_journey_fields(receipt, fields), fields)
 
 
@@ -464,7 +469,6 @@ def mv_run(t: dict[str, Any], live: LiveCheckTracker, *, head_sha: Optional[str]
         decision_id, receipt, _ = reused
         return mv_result(t, "pass", receipt=receipt, decision_id=decision_id, reused=True,
                           mode=mv_mode(t, receipt, has_ui, pure_core_globs))
-    not_run: list[str] = []
     if reused is not None:
         receipt = reused[1]
     elif ci["status"] in ("fail", "pending"):
@@ -475,14 +479,13 @@ def mv_run(t: dict[str, Any], live: LiveCheckTracker, *, head_sha: Optional[str]
         fields = mv_local(t, run_mechanical_checks_fn=run_mechanical_checks_fn, timeout=timeout, head_drift=drift,
                            progress_cb=live.progress)
         live.check_group("harness", status_of_local(fields))
-        not_run = [str(scrub_public(line)) for line in fields.get("optional_not_run") or []]
         receipt = mv_receipt(t, ci, {**fields, "has_ui": has_ui,
                                       **({"pure_core_globs": pure_core_globs} if pure_core_globs else {})},
                               duration_s=time.monotonic() - started)
     decision_id = facade()._mv_log(t, receipt, impl_card_id=impl_card_id, actor=actor)
     fail, waiting = mechanical_verify_blocking_reasons(receipt)
     return mv_result(t, receipt["status"], receipt=receipt, decision_id=decision_id, reasons=fail + waiting,
-                      mode=mv_mode(t, receipt, has_ui, pure_core_globs), not_run=not_run)
+                      mode=mv_mode(t, receipt, has_ui, pure_core_globs))
 
 
 def status_of_local(fields: Any) -> str:
@@ -492,14 +495,17 @@ def status_of_local(fields: Any) -> str:
 
 
 def mv_proven_line(receipt: Mapping[str, Any]) -> str:
+    """What the receipt proves (every declared check only when each optional hook passed), then what did not run."""
     hooks = [h for h in receipt.get("hook_results") or [] if isinstance(h, Mapping)]
     passed = sum(1 for h in hooks if h.get("ok") is True)
     ci = mapping_or_empty(receipt.get("ci_gate")).get("status")
     formal = mapping_or_empty(receipt.get("formal_spec")).get("status")
+    not_run = optional_not_run(receipt)
+    all_passed = not not_run and all(mapping_or_empty(h).get("ok") is True for h in receipt.get("optional_hook_results") or [])
     return (f"- Proven on this head: {passed}/{len(hooks)} required hooks passed (unit tests, lint, type checks and "
-            f"every other declared check), Doctor and read-only probes ok, formal specs `{formal}`, "
+            f"every other {'declared' if all_passed else 'required'} check), Doctor and read-only probes ok, formal specs `{formal}`, "
             f"{'only owner-accepted journey loosening' if ACCEPTED_KEY in receipt else 'no gate loosening'}, remote CI "
-            f"pre-gate `{ci}`\n")
+            f"pre-gate `{ci}`\n" + "".join(f"- Not proven on this head: {line}\n" for line in not_run))
 
 
 def watched_files_line(receipt: Mapping[str, Any]) -> str:
@@ -575,6 +581,7 @@ def mv_summary(gate: Mapping[str, Any]) -> dict[str, Any]:
         "mechanical_checks": mapping_or_empty(receipt.get("mechanical_checks")).get("status"),
         "formal_spec": mapping_or_empty(receipt.get("formal_spec")).get("status"),
         "harness_present": receipt.get("harness_present"),
+        **({"warnings": gate["warnings"]} if gate.get("warnings") else {}),
         **unit_field(gate.get("unit")),
     })
 

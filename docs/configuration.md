@@ -906,7 +906,7 @@ The second suite always uses port 8080, so its pool has one slot on every machin
 - It takes its slots first and the host lock of [exclusive hooks](#exclusive-hooks) second. A Repository listed in `unscheduled-hooks` still waits for its slots.
 - If a worker dies, its slots return once every process of its job has ended.
 
-**Refusals.** The command does not start, and the result reads `hook did not run: cannot reserve <n> slot(s) of host resource <name>: <reason>`. A required hook fails the run, and an optional one is a warning. Reasons:
+**Refusals.** The command does not start, and the result reads `hook did not run: cannot reserve <n> slot(s) of host resource <name>: <reason>`. A required hook fails the run. An optional one is a warning, also on the Verify result (a reused receipt included) and in the Verify Cards. Reasons:
 
 - The host has no policy file or no such pool, the request is larger than the pool, or the policy or queue is invalid, unsafe or unreadable.
 - The run is not on the `host` runtime (`mise`, `devcontainer`) or not on Linux.
