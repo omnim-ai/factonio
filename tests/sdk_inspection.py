@@ -91,6 +91,7 @@ class TestInspectionFault(unittest.TestCase):
                 self.assertEqual((sdk["new"], sdk["known"], sdk["gone"]), ([], [], []))
                 self.assertEqual(sorted(sdk["failures"]), sorted(f"Python SDK: {finding}" for finding in FINDINGS))
                 self.assertIn("NO RESULT", text.splitlines()[0])
+                self.assertIn(f"\n## SDK validation: entries about files Hermes could not inspect ({len(shown)})\n", text)
                 for line in shown:
                     self.assertIn(f"- `{line}`\n", text)
                 self.assertNotIn("SECRET", text + json.dumps(report))

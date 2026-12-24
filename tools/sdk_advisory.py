@@ -333,7 +333,7 @@ def render(report: dict[str, Any]) -> str:
     lines += [f"| {name} | {s['state']} | {s['detail']} | {report['exits'].get(name, '')} |"
               for name, s in report["sections"].items()]
     for name, s in report["sections"].items():
-        for title, key in (("files Hermes could not inspect", "uninspected"), ("failures", "failures"),
+        for title, key in (("entries about files Hermes could not inspect", "uninspected"), ("failures", "failures"),
                            ("new findings", "new"), ("known findings", "known"),
                            ("known findings no longer reported (review the baseline)", "gone")):
             if s[key]:

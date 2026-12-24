@@ -75,6 +75,15 @@ class TestInspectionSafe(unittest.TestCase):
             with self.subTest(case):
                 self.assertEqual(self._shown(_uninspected(reason, *notes), export), shown)
 
+    def test_inspection_safe_counts_entries_not_files(self) -> None:
+        reason = "invalid syntax (x.py, line 1)"
+        run = _uninspected(reason, _note("a/x.py"), _note("b/x.py"), others=(f"src/b.py:1 hermes_cli.y{pinned.ONLY}",))
+        export = {"a/x.py": {reason}, "b/x.py": {reason}}
+        self.assertEqual(len(self._shown(run, export)), 3, "two files: one summary with the line and two notes")
+        self.assertEqual([line for line in _report(run, export)[1].splitlines() if line.startswith("## ")],
+                         ["## SDK validation: entries about files Hermes could not inspect (3)",
+                          "## SDK validation: failures (1)"])
+
     def test_inspection_safe_survives_evidence_without_usable_notes(self) -> None:
         run = _uninspected("invalid syntax (x.py, line 1)", None, 7, "ctx.x() is skipped in the host")
         self.assertEqual(self._shown(run, {}), ["unknown file, line 1: invalid syntax"])
