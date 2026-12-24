@@ -681,8 +681,9 @@ def local_verify_outcome(
 ) -> VerifyOutcome:
     """`local_verification_refusal` of the one Unit ``claim`` (default: ``workstream`` alone) names, as a `VerifyOutcome`
     (round head ``sha``) with its countersignable failing set, held by a failing latest exact-target Mechanical
-    Verification receipt. Every Card of the Unit at ``sha`` still counts, and its governing round must itself be usable
-    there (`_local_round_problem`), so no older round passes in its place."""
+    Verification receipt. The Unit's governing round decides, in append order: a governing Panel is the only Panel
+    judged, and no older pass or older failing set stands in for that round (`_local_round_problem`). An older standard
+    rejection at ``sha`` still blocks beside it."""
     found = read_landing_round(full_repo, {"branch": branch}, claim or landing_claim(workstream))
     if not found.readable:
         return VerifyOutcome("Verification state for this branch could not be read; refusing to land")
@@ -690,19 +691,21 @@ def local_verify_outcome(
         return VerifyOutcome(found.refusal)
     if found.subject is not None and found.refusal is None:
         workstream = found.subject.workstream or None
-    refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream, found.foreign)
+    refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream,
+                                                 found.foreign | found.replaced)
     if found.refusal is not None:
         return VerifyOutcome("; ".join(w for w in (found.refusal, refusal) if w))
     outcome = _local_status_outcome(full_repo, branch, sha, target_base, workstream, refusal, status, found.row)
-    problem = _local_round_problem(found, sha, target_base) if refusal is None or outcome.countersignable else None
+    problem = _local_round_problem(found, sha, target_base, outcome) if refusal is None or outcome.countersignable else None
     return outcome if problem is None else VerifyOutcome(f"Not locally verified at {sha}: {problem}",
                                                          round_id=outcome.round_id)
 
 
-def _local_round_problem(found: LandingRound, sha: str, target_base: Optional[str]) -> Optional[str]:
-    """Why a local branch's governing round proves nothing at ``sha`` against ``target_base``: it is unknown, incomplete
-    or for another head or base, whatever its verdict. ``None`` also for a completed rejection at ``sha``, which the
-    branch's own status decides."""
+def _local_round_problem(found: LandingRound, sha: str, target_base: Optional[str],
+                         judged: VerifyOutcome) -> Optional[str]:
+    """Why a local branch's governing round forbids using ``judged``, the outcome of the branch's Cards at ``sha``: the
+    round is unknown, incomplete or for another head or base, whatever its verdict, or it is a completed rejection whose
+    failing set ``judged`` does not name (Cards are read by creation time, which a clock step can reverse)."""
     problem = _round_problem(found)
     if problem is not None or found.row is None:
         return problem or (_RETIRED if found.retired else None)
@@ -712,9 +715,16 @@ def _local_round_problem(found: LandingRound, sha: str, target_base: Optional[st
     bind = head_binding(sha, allow_patch_continuity=False, cwd=None, base_branch=target_base, pinned=found.needs_head)
     outcome = _active_round_outcome(found.row, found.cards, bind)
     if not outcome.countersignable:
+        evidence = found.row["evidence"]
+        if outcome.refusal is None and evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY \
+                and not _replaces_behavior_check(evidence):
+            return f"the Mechanical Checks receipt of Verify round {found.row['id']} is missing, malformed or not passing"
         return outcome.refusal
     head = bind(found.row["evidence"].get("head_sha"))  # that status reads only Cards at ``sha``, so it would miss this
-    return f"Verification round: {head}" if head is not None else None
+    if head is not None:
+        return f"Verification round: {head}"
+    named = judged.panel_id == outcome.panel_id and outcome.verdicts.keys() <= judged.verdicts.keys()
+    return None if named else outcome.refusal
 
 
 def _local_status_outcome(

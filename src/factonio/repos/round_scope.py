@@ -21,7 +21,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import is_full_sha, parse_forge_repo_spec
 from ..foundation.vocabulary import VERIFY_PHASES
 from ..trail import query_decisions_in_append_order
-from ..verification.panel import card_targets, parse_unit_slug
+from ..verification.panel import card_targets, parse_panel_tag, parse_unit_slug
 from ..verification.panel_parts.stamps import classify_phase
 from ..verification.pause import round_lane_ids
 from ..verification.rounds import (
@@ -97,7 +97,8 @@ class LandingRound:
     name the one ``subject`` (`SubjectDecision`); ``problem``: why the subject's deciding round is unknown or unusable;
     ``row``: that round's `trail.db` row (``None``: none); ``round_ids``: the subject's active rounds, newest first;
     ``retired``: every round it recorded is superseded; ``cards``: the target's Verify Cards not proven another
-    Unit's (``foreign``); ``needs_head``: the round names no head although an earlier one of the subject did."""
+    Unit's (``foreign``); ``replaced``: when the round is a Panel, the Cards among them of the subject's other recorded
+    Panels; ``needs_head``: the round names no head although an earlier one of the subject did."""
 
     readable: bool = True
     refusal: Optional[str] = None
@@ -109,6 +110,7 @@ class LandingRound:
     retired: bool = False
     cards: CardRuns = field(default_factory=list)
     foreign: frozenset[str] = frozenset()
+    replaced: frozenset[str] = frozenset()
     on_board: frozenset[str] = frozenset()
     needs_head: bool = False
 
@@ -179,6 +181,13 @@ def read_landing_round(full_repo: str, target: Target, claim: Optional[SubjectCl
         cards=[(t, runs) for t, runs in cards if str(t["id"]) in mine]), {str(r["id"]): r for r in rows})
 
 
+def _replaced_panel_cards(record: RoundRecord, recorded: Sequence[RoundRecord], cards: CardRuns) -> frozenset[str]:
+    if not record.evidence.get("panel_id"):
+        return frozenset()
+    others = {str(r.evidence.get("panel_id")) for r in recorded} - {str(record.evidence["panel_id"])}
+    return frozenset(str(t["id"]) for t, _ in cards if (parse_panel_tag(t.get("body")) or {}).get("panel_id") in others)
+
+
 def _governed(subject: RoundSubject, records: Sequence[RoundRecord], facts: Sequence[SubjectCard], found: LandingRound,
               rows: Mapping[str, Mapping[str, Any]]) -> LandingRound:
     """``found`` with the subject's governing round (`governing_round`)."""
@@ -191,4 +200,5 @@ def _governed(subject: RoundSubject, records: Sequence[RoundRecord], facts: Sequ
     headless = not record.evidence.get("head_sha") and any(is_full_sha(r.evidence.get("head_sha")) for r in active)
     return replace(found, problem=mixed_roster(record, facts), row=rows[record.decision_id],
                    linked=record.linked_change is not None, needs_head=headless,
+                   replaced=_replaced_panel_cards(record, recorded, found.cards),
                    round_ids=tuple(r.decision_id for r in reversed(active)))

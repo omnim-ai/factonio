@@ -8,8 +8,10 @@ import dataclasses
 import io
 import json
 import sqlite3
+import time
 import unittest
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Any, Optional
 from unittest import mock
 
@@ -55,6 +57,17 @@ class TestGoverningRound(unittest.TestCase):
 
 
 HEAD_B = "b" * 40
+CLOCK_STEPS = (0, -3600)
+
+
+@contextlib.contextmanager
+def _clock(step: int) -> Iterator[None]:
+    """The system clock set ``step`` seconds off, for the board and the Decision Trail."""
+    real = time.time
+    with mock.patch("time.time", lambda: real() + step), mock.patch(
+            "factonio.trail.decisions.now_iso", lambda: datetime.fromtimestamp(time.time(), timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")):
+        yield
 
 
 def _stamps(unit: Optional[str], head: Optional[str] = SHA) -> str:
@@ -458,20 +471,23 @@ class TestLocalAndGitLab(unittest.TestCase):
             base = _git(repo, "rev-parse", "main").strip()
 
             def review(unit: str, verdict: Optional[str], head: str = sha, workstream: str = "ws-a",
-                       vendors: tuple[str, ...] = ()) -> list[str]:
-                """A round of the Unit, a standard pair or a Panel of ``vendors``; its first Code and Behavior Check."""
+                       vendors: tuple[str, ...] = (), panel: str = "vp_0123456789", receipt: Any = None, **meta: Any) -> list[str]:
+                """A round of the Unit, a standard pair, a Panel of ``vendors`` or a Code Check with a Mechanical Checks
+                ``receipt``; its first Code and Behavior Check."""
                 lanes = []
                 for vendor in vendors or ("",):
                     body = f"- Unit: `{unit}`\n- Local branch target: `feat/x` (base=`main`, head=`{head}`)\n" + (
-                        f"- Verification panel: `vp_0123456789` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n" if vendor else "")
+                        f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n" if vendor else "")
                     with mock.patch("tests.test_merge_method_and_ask_defaults.REPO", "local/app"):
-                        cards = [_verify_card(kind, workstream, body) for kind in ("code", "behavior")]
+                        cards = [_verify_card(kind, workstream, body) for kind in (("code", "behavior") if receipt is None else ("code",))]
                     _complete(cards[0], "pass")
-                    if verdict is not None:
-                        _complete(cards[1], verdict)
-                    lanes.append({"verify_code_task_id": cards[0], "verify_behavior_task_id": cards[1]})
-                roster = {"rigor": "high", "panel_id": "vp_0123456789",
+                    if verdict is not None and receipt is None:
+                        _complete(cards[1], verdict, **meta)
+                    lanes.append(dict(zip(("verify_code_task_id", "verify_behavior_task_id"), cards, strict=False)))
+                roster = {"rigor": "high", "panel_id": panel,
                           "panel_lanes": [{**lane, "vendor": v} for lane, v in zip(lanes, vendors, strict=True)]} if vendors else lanes[0]
+                if receipt is not None:
+                    roster = {**roster, "blackbox_mode": "mechanical_only", "mechanical_checks_receipt": receipt}
                 _spawn_row(workstream, "local-app", pr_number=None, branch="feat/x", base_branch="main", unit=unit,
                            head_sha=head, **roster)
                 return list(lanes[0].values())
@@ -566,6 +582,85 @@ class TestLocalAndGitLab(unittest.TestCase):
             review("one", "reject", HEAD_B)
             review("one", "pass")
             self.assertTrue(land("ws-a", None)["merged"])
+
+    def _sign(self, **failing: Any) -> dict[str, Any]:
+        from factonio.repos import countersign
+
+        head = str(_rows()[-1]["evidence"]["head_sha"])
+        return countersign.countersign_change("local-app", "feat/x", expected_head_sha=head, why="ok", actor="cli", **failing)
+
+    def test_unresolved_local_append_order_decides_between_panels_whatever_the_clock_says(self):
+        from factonio.repos.countersign import CountersignConflictError
+
+        old, new, vendors = "vp_00000000aa", "vp_00000000bb", ("openai", "anthropic")
+        for step in CLOCK_STEPS:
+            for verdict in ("reject", "inconclusive"):
+                for older in ("pass", "reject"):
+                    with self.subTest(step=step, older=older, newer=verdict), self._local() as (review, land):
+                        review("one", older, vendors=vendors, panel=old)
+                        if older == "reject":
+                            self._sign(panel_id=old)
+                            self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
+                        with _clock(step):
+                            cards = review("one", verdict, vendors=vendors, panel=new)
+                        for claim in (("ws-a", None), (None, None), ("ws-a", cards[0])):
+                            self.assertIn(f"Panel {new} consensus is {verdict}", land(*claim)["error"])
+                        with self.assertRaises(CountersignConflictError) as refused:
+                            self._sign(panel_id=old)
+                        self.assertEqual(refused.exception.expected, {"verify_card_ids": [], "panel_id": new})
+                        self._sign(panel_id=new)
+                        self.assertTrue(land("ws-a", None)["merged"])
+            with self.subTest(step=step, older="reject", newer="pass"), self._local() as (review, land):
+                review("one", "reject", vendors=vendors, panel=old)
+                with _clock(step):
+                    review("one", "pass", vendors=vendors, panel=new)
+                self.assertTrue(land("ws-a", None)["merged"])
+
+    def test_unresolved_local_a_superseded_panel_never_decides(self):
+        vendors = ("openai", "anthropic")
+        with self._local() as (review, land):
+            review("one", "reject", vendors=vendors, panel="vp_00000000aa")
+            review("one", "pass", vendors=vendors, panel="vp_00000000bb")
+            _supersede(str(_rows()[-1]["id"]))
+            self.assertIn("Panel vp_00000000aa consensus is reject", land("ws-a", None)["error"])
+
+    def test_unresolved_local_an_older_panel_never_stands_for_a_newer_standard_rejection(self):
+        from factonio.repos.countersign import CountersignConflictError
+
+        for step in CLOCK_STEPS:
+            for older in ("pass", "reject"):
+                with self.subTest(step=step, older=older), self._local() as (review, land):
+                    review("one", older, vendors=("openai", "anthropic"))
+                    with _clock(step):
+                        rejected = review("one", "reject")
+                    self.assertIn(rejected[1], land("ws-a", None)["error"])
+                    with self.assertRaises(CountersignConflictError):
+                        self._sign(panel_id="vp_0123456789")
+                    self.assertFalse(land("ws-a", None)["merged"])
+
+    def test_unresolved_local_an_older_deferring_pass_never_supersedes_a_newer_inconclusive_round(self):
+        from factonio.repos.publish_verify import local_verify_outcome
+
+        deferred = {"inconclusive_cause": "deferred_criteria",
+                    "deferred_criteria": [{"criterion": "CI is green", "kind": "forge_checks"}]}
+        for step in CLOCK_STEPS:
+            with self.subTest(step=step), self._local() as (review, land):
+                review("one", "pass", deferred_criteria=deferred["deferred_criteria"])
+                with _clock(step):
+                    newer = review("one", "inconclusive", **deferred)
+                self.assertFalse(land("ws-a", None)["merged"])  # whatever its Verify state, a local deferral never lands
+                outcome = local_verify_outcome("local/app", "feat/x", str(_rows()[-1]["evidence"]["head_sha"]), "main", "ws-a")
+                self.assertIn(newer[1], str(outcome.refusal))
+
+    def test_unresolved_local_mechanical_checks_of_an_older_round_never_stand_for_a_newer_one(self):
+        passing = {"ran": True, "ok": True, "hooks_ok": True}
+        for step in CLOCK_STEPS:
+            with self.subTest(step=step), self._local() as (review, land):
+                review("one", "pass", receipt=passing)
+                self.assertIn("requires an explicit human approval", land("ws-a", None, merge_policy="ask")["error"])
+                with _clock(step):
+                    review("one", "pass", receipt={**passing, "ok": False})
+                self.assertIn("Mechanical Checks receipt", land("ws-a", None)["error"])
 
     def test_isolation_gitlab_units_of_one_merge_request(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
