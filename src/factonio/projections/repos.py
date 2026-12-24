@@ -55,7 +55,7 @@ REGISTRY_IDENTITY_FIELDS: tuple[str, ...] = ("repo", "path", "slug")
 SETTINGS_UNAVAILABLE = "config.yaml or the repository registry (repos.json) is unreadable or corrupt"
 APPROVALS_UNAVAILABLE = "the Harness approval store is unreadable"
 _TOKEN_RE = re.compile(r"\S+")
-# A `file:` URI, or any URI whose path starts at a home / host directory (`vocabulary` misses ``file:///home/...``).
+# A `file:` URI, or any URI whose path starts at a home / host directory (`vocabulary` misses ``ssh:/~/x``).
 _URI_HOST_PATH_RE = re.compile(
     r"(?:^|[^\w+.-])(?:file:/|[A-Za-z][\w+.-]*:/*(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/))",
     re.IGNORECASE,

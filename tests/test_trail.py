@@ -1908,6 +1908,8 @@ HOST_PATH_CASES: tuple[tuple[str, bool], ...] = (
     ("/home/u/.hermes/plugin-data/x.md", True), ("/", True), ("~/a", True), ("~\\a", True), ("C:\\x", True),
     ("d:/x", True), (" /tmp/a", True), ("see /Users/a/b", True), ("x (/var/y)", True), ("a=~/q", True),
     ("plugin-data/runs", True), ("X/.HERMES", True), ("hermes_home", True), ("hermes-home", True),
+    ("at file:///home/u/x.js:3", True), ("-FILE://localhost/etc/p", True), ("db sqlite:///home/u/x", True),
+    ("the file:// scheme", False), ("profile:/x", False), ("https://b.example/home/x", False), ("https://home/x", False),
     ("a...b", False), ("3f80d2a..a0d89dd", False), ("GET /cards", False), ("feat/x", False), ("acme/api", False),
     ("", False), ("..", False), ("home/u", False), ("panel (a/b) disagreed...", False),
 )
