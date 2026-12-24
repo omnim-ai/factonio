@@ -299,8 +299,19 @@ class TestGuardedResume(unittest.TestCase):
         """One registered `factonio_request_intervention` call of the worker run."""
         from tools.registry import registry
 
-        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)}):
+        # `mock.patch.dict` would restore by clearing os.environ for an instant, and a resume waiting on another thread
+        # would then look for the Trail in another home (#790): touch only these two keys.
+        worker = {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)}
+        saved = {key: os.environ.get(key) for key in worker}
+        os.environ.update(worker)
+        try:
             out = registry.dispatch("factonio_request_intervention", {**REQUEST, **changes}, scope=self.mgr.scope_key)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
         return dict(json.loads(out))
 
     def _card(self) -> str:
