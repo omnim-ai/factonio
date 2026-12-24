@@ -34,11 +34,10 @@ from ..trail.store import (
     query_trail_ro, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
 )
 from ..verification.delivery_target import DeliveryBinding, DeliveryDecision, governing, recorded_binding
-from ..verification.findings_ledger import card_target_head
 from ..verification.panel import (
     card_targets, local_branch_verification_status, parse_json_dict, parse_unit_slug, verdict_bucket,
 )
-from ..verification.pause import card_phase, round_lane_ids
+from ..verification.pause import card_phase, card_target_head, round_lane_ids
 from ..verification.rounds import RoundSubject, SubjectClaim
 from .build_records import board_builds, board_checks, recorded_target
 from .git_ops import repo_host, verify_commit
