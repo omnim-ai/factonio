@@ -885,7 +885,7 @@ def run_harness_hooks(
                 hook, hook_timeout = planned[index]
                 public = hook_public(hook, hook_timeout)
                 try:  # an ``aborted`` run (its session failed) starts no queued hook
-                    entry = facade()._admit_hook(
+                    entry = facade().admit_hook(
                         hook, session.runner_id, (turn, aborted),
                         lambda: emit_progress(progress_cb, {"event": "hook_waiting", **public}),
                         lambda managed: _execute_hook(
