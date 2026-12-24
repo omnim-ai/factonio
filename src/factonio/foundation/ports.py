@@ -301,6 +301,12 @@ class ForgeAdapter(Protocol):
 
     def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None: ...
 
+    def source_branch_exists(
+        self, repo: RepoIdentity, change_id: ChangeId, *, checkout: Optional[Path] = None,
+    ) -> Optional[bool]:
+        """Whether ``change_id``'s head branch exists right now; ``None`` when the forge does not say."""
+        ...
+
     def list_open_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
     ) -> tuple[ChangeSummary, ...]: ...

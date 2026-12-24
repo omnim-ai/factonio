@@ -252,9 +252,11 @@ class TestMergeParity(_Base):
         self.assertTrue(res["merged"] and tool["merged"])
         self.assertEqual(_rows("change_gate"), [], "merge's internal gate inspection never records a pr_gate row")
         domain, via_tool = _rows("land_change")
-        for row in (domain, via_tool):
+        for row, result in ((domain, res), (via_tool, tool)):
             self.assertEqual((row["result"], row["phase"], row["repo_slug"]), ("merged", "merge", "acme-sample"))
+            self.assertEqual(result["child_protection"]["branch_action"], "kept")
             self.assertEqual(row["evidence"], {
+                "child_protection": result["child_protection"],
                 "change_id": 21, "repo": REPO, "head_sha": SHA_A, "expected_head_sha": SHA_A, "landed_sha": None,
                 "method": "squash", "delete_branch": True, "merged": True, "url": f"https://github.com/{REPO}/pull/21",
                 "worktree_cleanup": {"removed": [], "detached": [], "pruned_metadata": [], "branches_deleted": [],

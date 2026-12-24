@@ -517,7 +517,7 @@ def build_land_change_parser(p: Any) -> Any:
     p.add_argument("--method", choices=list(LAND_METHODS), default=None,
                    help="Merge method (default: the Repository's merge_method, then settings.default_merge_method); "
                         "fast-forward (ff-only) lands only a local-forge branch.")
-    p.add_argument("--keep-branch", action="store_true", help="Keep the head branch after landing.")
+    p.add_argument("--keep-branch", action="store_true", help="Leave local worktrees and open children's bases alone (a remote branch is always kept).")
     p.add_argument("--allow-patch-continuity", action="store_true",
                    help="Accept a live head whose `git patch-id --stable` matches the verified patch.")
     p.add_argument("--allow-stacked-merge", action="store_true", help="Land a stacked Change into its parent branch.")
@@ -531,8 +531,20 @@ def print_land(res: dict[str, Any], repo: str, change_id: Any) -> None:
     if res.get("merged") or res.get("queued"):
         state = "Landed" if res.get("merged") else "Queued"
         print(f"{state} {repo}#{change_id} at {res.get('head_sha')} ({res.get('method')})")
+        _print_child_protection(res.get("child_protection"))
+        if res.get("trail_recorded") is False:
+            print(f"Warning: {res.get('warning') or res.get('error')}", file=sys.stderr)
         return
     print(f"Refused: {res.get('error')}", file=sys.stderr)
+
+
+def _print_child_protection(report: Any) -> None:
+    if not isinstance(report, dict):
+        return
+    print(f"  source branch {report['branch_action']}: {report['reason']} (child discovery: {report['discovery']})")
+    for child in report["children"]:
+        print(f"  child {child['change_id']} {child['outcome']} on {child['base_branch'] or 'an unknown base'}: "
+              f"{child['reason']}")
 
 
 def build_countersign_parser(p: Any) -> Any:

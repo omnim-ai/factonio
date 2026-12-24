@@ -115,6 +115,18 @@ def profile_free_temp_root() -> Path:
     raise RuntimeError("no temp root without a `profiles` path segment; set TMPDIR to one")
 
 
+def _adapter_gh(args: list[str], **kwargs: Any) -> Any:
+    """The GitHub adapter's ``gh`` inside `isolated_hermes_home`: a test double installed as ``factonio.repos._run_gh``
+    serves it too, so a landing under that double never reaches the live tool through the adapter."""
+    from factonio.foundation.git_cli import run_gh
+    from factonio.repos import _run_gh
+    from factonio.repos.git_ops import run_gh_default
+
+    if _run_gh is run_gh_default:
+        return run_gh(args, **kwargs)
+    return _run_gh(args, **{k: v for k, v in kwargs.items() if k == "timeout" or (k == "host" and v is not None)})
+
+
 @contextlib.contextmanager
 def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fresh: bool = False) -> Iterator[Path]:
     """Run inside a brand-new temporary HERMES_HOME (under ``root`` when given) with isolated Kanban env vars: a home
@@ -173,7 +185,8 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
 
         # Test seam: the owner-only `/proc` ancestry probe would see the Kanban worker running this suite.
         try:
-            with mock.patch("factonio.config.config._ancestor_environs", return_value=[]):
+            with mock.patch("factonio.config.config._ancestor_environs", return_value=[]), \
+                    mock.patch("factonio.adapters.forges.github.run_gh", _adapter_gh):
                 if stores:
                     init_land_stores()
                 elif not fresh:

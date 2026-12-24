@@ -602,6 +602,15 @@ class GitLabForgeAdapter:
         if self._mr(repo, iid).get("target_branch") != base:
             raise ForgeError(f"glab api retarget readback: !{iid} does not target {base!r}")
 
+    def source_branch_exists(
+        self, repo: RepoIdentity, change_id: ChangeId, *, checkout: Optional[Path] = None,
+    ) -> Optional[bool]:
+        iid = self._iid(change_id)
+        proc = self._glab(repo, ["api", "--method", "GET", _source_branch_path(self._mr(repo, iid), iid)])
+        if proc.returncode == 0:
+            return True
+        return False if "HTTP 404" in command_error(proc, "glab api branch") else None
+
     def list_open_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
     ) -> tuple[ChangeSummary, ...]:

@@ -77,6 +77,10 @@ _BASE_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
     "pullRequest(number:$number){headRefOid baseRefName baseRef{target{oid}}}}}"
 )
+_HEAD_REF_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$number){headRef{name}}}}"
+)
 _SOURCE_FIELDS = "headRepository,headRepositoryOwner"
 _VIEW_FIELDS = ("number,state,isDraft,headRefOid,headRefName,baseRefName,mergeable,reviewDecision,statusCheckRollup,url,"
                 f"isCrossRepository,{_SOURCE_FIELDS}")
@@ -274,12 +278,21 @@ class GitHubForgeAdapter:
         return found
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
-        owner, name = repo.path.split("/", 1)
-        pull = self._pull_node(repo, ["api", "graphql", "-f", f"query={_BASE_QUERY}", "-f", f"owner={owner}",
-                                      "-f", f"name={name}", "-F", f"number={validate_change_id(change_id)}"])
+        pull = self._queried_pull(repo, change_id, _BASE_QUERY)
         return ChangeBase(
             base_branch=text_field(pull, "baseRefName"), head_sha=forge_sha(pull.get("headRefOid"), "headRefOid"),
             base_sha=forge_sha(dict_field(dict_field(pull, "baseRef"), "target").get("oid"), "baseRef.target.oid"))
+
+    def source_branch_exists(
+        self, repo: RepoIdentity, change_id: ChangeId, *, checkout: Optional[Path] = None,
+    ) -> Optional[bool]:
+        pull = self._queried_pull(repo, change_id, _HEAD_REF_QUERY)
+        return pull["headRef"] is not None if "headRef" in pull else None
+
+    def _queried_pull(self, repo: RepoIdentity, change_id: ChangeId, query: str) -> dict[str, Any]:
+        owner, name = repo.path.split("/", 1)
+        return self._pull_node(repo, ["api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}",
+                                      "-f", f"name={name}", "-F", f"number={validate_change_id(change_id)}"])
 
     def _review_threads(self, repo: RepoIdentity, number: int) -> tuple[ReviewThread, ...]:
         owner, name = repo.path.split("/", 1)
@@ -437,6 +450,8 @@ class GitHubForgeAdapter:
         rows = tuple(_summary(repo, row) for row in json_list(self._gh(repo, args), "gh pr list"))
         if len(rows) > MAX_LIST:
             raise ForgeError(f"gh pr list found more than {MAX_LIST} open pull requests; refusing a partial list")
+        if any(not r.base_branch for r in rows):
+            raise ForgeError("gh pr list returned a pull request without its base branch; refusing a partial list")
         return rows if base is None else tuple(r for r in rows if r.base_branch == base)
 
     def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:

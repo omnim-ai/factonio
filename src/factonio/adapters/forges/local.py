@@ -459,6 +459,12 @@ class LocalForgeAdapter:
         validate_change_id(change_id, forge=self.id)
         validate_branch_field(base_branch, "base_branch")
 
+    def source_branch_exists(
+        self, repo: RepoIdentity, change_id: ChangeId, *, checkout: Optional[Path] = None,
+    ) -> Optional[bool]:
+        branch = validate_change_id(change_id, forge=self.id)
+        return _rev(_cwd(checkout), f"refs/heads/{branch}") is not None
+
     def list_open_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
     ) -> tuple[ChangeSummary, ...]:
