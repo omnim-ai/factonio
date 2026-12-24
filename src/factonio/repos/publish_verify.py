@@ -55,7 +55,7 @@ from ..foundation.vocabulary import (
     canonical_or_legacy,
 )
 from .git_ops import remote_branch_commit, verify_commit, verify_patch_continuity
-from .merge_freshness import fresh_verify_facts
+from .merge_freshness import fresh_verify_facts, owes_fresh_verify
 from ..verification.deferred_criteria import LAND_STORES, store_loss_refusal
 from ..verification.land_gate import VerifyOutcome, held_refusal
 from ..verification.rounds import SubjectClaim
@@ -344,6 +344,11 @@ def _stale_merge(full_repo: str, pr_number: int, found: LandingRound, live_head:
     except ValueError:
         return "the merge-only Build records of this Change could not be read; refusing to merge"
     return None if facts is None else freshness_problem(facts, None if live_head is None else live_head.lower())
+
+
+def patch_pass_carries(full_repo: str, change_id: int) -> bool:
+    """Whether patch continuity may carry a pass of this Change to another head at all: never after a merge-only Build."""
+    return not owes_fresh_verify(full_repo, change_id)
 
 
 def verify_state_outcome(

@@ -73,6 +73,14 @@ def _owed(full_repo: str, change_id: int) -> tuple[Optional[Admission], Mapping[
     return (mine[-1] if mine else None), entry
 
 
+def owes_fresh_verify(full_repo: str, change_id: int) -> bool:
+    """Whether this Change ever had a merge-only Build, so only a round of its live head counts; unreadable records say so."""
+    try:
+        return _owed(full_repo, change_id)[0] is not None
+    except (sqlite3.Error, OSError, ValueError):
+        return True
+
+
 def fresh_verify_facts(full_repo: str, change_id: int, found: LandingRound) -> Optional[FreshVerify]:
     """What the round ``found`` governs with proves about the fresh Verify a merge-only Build of this Change requires;
     ``None`` when the Change never had one. ``ValueError`` when the records cannot be read."""

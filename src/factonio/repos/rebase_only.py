@@ -18,7 +18,7 @@ from ..foundation.git_cli import git_err
 from ..trail import log_decision
 from .generated import classify_restack_overlap, restack_continuity
 from .git_ops import compute_patch_id, remote_branch_commit
-from .publish_verify import verify_state_outcome
+from .publish_verify import patch_pass_carries, verify_state_outcome
 from .round_scope import landing_claim
 from .rebase_core import (
     COUNTED_PATH, RebaseRefused, RebaseRequest, carries_verdicts, parse_request, require_all_used,
@@ -38,12 +38,14 @@ def _patch_id(cwd: Path, head: str, base: str) -> Optional[str]:
         return None
 
 
-def _verified(req: RebaseRequest, target: Target) -> bool:
-    """Whether the round governing the request's Unit passed, with no countersign, at a head with this same patch."""
+def _verified(req: RebaseRequest, target: Target, new_head: str) -> bool:
+    """Whether the round governing the request's Unit passed, with no countersign, at a head with this same patch. After a
+    merge-only Build only a round of ``new_head`` itself counts, as at the Merge Gate."""
+    carries = patch_pass_carries(str(target.entry["repo"]), req.change_id)
     outcomes = (verify_state_outcome(str(target.entry["repo"]), req.change_id, head_sha=head,
                                      base_branch=target.base_branch, pinned=True,
                                      claim=landing_claim(req.workstream, req.card_id))
-                for head in target.source.verified_heads)
+                for head in target.source.verified_heads if carries or head == new_head)
     return any(o.refusal is None and not o.untracked for o in outcomes)
 
 
@@ -60,7 +62,7 @@ def _disposition(req: RebaseRequest, target: Target, base: str, replay: Replay) 
         forge=target.forge, clean=not replay.resolved, open_repairs=target.source.open_repairs,
         same_patch=restack_continuity(before, after, generated_rebuilt=False, generated_overlap=bool(overlap),
                                       overlap_checked=checked),
-        verified=_verified(req, target))
+        verified=_verified(req, target, new))
     return {"before_patch_id": before, "after_patch_id": after, "verdict_continuous": carried,
             "reverify_required": not carried}
 
@@ -148,7 +150,7 @@ def _update(req: RebaseRequest, result: dict[str, Any], actor: Optional[str]) ->
             raise RebaseRefused(owed) from None
         raise
     if replay is None:
-        current = target.forge == "github" and not repairs and _verified(req, target)
+        current = target.forge == "github" and not repairs and _verified(req, target, req.expected_head_sha)
         result.update(ok=True, noop=True, new_head_sha=req.expected_head_sha, verdict_continuous=current,
                       reverify_required=not current)
         return

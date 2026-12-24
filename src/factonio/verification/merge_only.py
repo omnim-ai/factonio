@@ -320,8 +320,10 @@ class FreshVerify:
 
 
 def freshness_problem(facts: FreshVerify, live_head: Optional[str]) -> Optional[str]:
-    """Why ``facts`` are not a fresh Verify of the merged head, else ``None``."""
+    """Why ``facts`` are not a fresh Verify of the merged head, else ``None``. Only a round of exactly ``live_head`` is one:
+    patch continuity never carries it to a later head."""
     owed, subject, round_seq, round_evidence = facts.owed, facts.subject, facts.round_seq, facts.round_evidence
+    reviewed = str(round_evidence.get("head_sha") or "").lower()
     why = f"the Change was given a merge-only Build ({owed.decision_id})"
     if subject is None or round_seq is None:
         return f"{why} and no Verify round of its merged head is recorded; {_AGAIN}"
@@ -331,8 +333,10 @@ def freshness_problem(facts: FreshVerify, live_head: Optional[str]) -> Optional[
         return f"{why} after its last Verify round; an earlier pass or an identical patch does not count, {_AGAIN}"
     if not facts.merged_heads:
         return f"{why} whose merged head is not recorded yet; wait for that Build, then {_AGAIN}"
-    if live_head == owed.old_head_sha or str(round_evidence.get("head_sha") or "").lower() not in facts.merged_heads:
+    if live_head == owed.old_head_sha or reviewed not in facts.merged_heads:
         return f"{why} and the last Verify round did not review its merged head; {_AGAIN}"
+    if reviewed != live_head:
+        return f"{why} and the last Verify round reviewed an earlier head; run a fresh Verify of the live head"
     if not _proves_rigor(round_evidence, owed.rigor_floor):
         return f"{why} and its last Verify round does not prove {owed.rigor_floor} rigor; {_AGAIN} at that rigor"
     return None

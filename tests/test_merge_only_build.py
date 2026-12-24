@@ -890,6 +890,81 @@ class TestMergeOnlyFreshness(_Case):
             review("t_w", head)
             self.assertIsNone(self.outcome(fx).refusal)
 
+    def test_freshness_a_later_build_with_the_same_patch_needs_its_own_round(self):
+        from factonio.repos import merge_pr
+
+        def same_patch_build(fx: Any) -> str:
+            """The head of an ordinary Build that completed on the Change without changing its patch."""
+            built = raw(fx, {"repo": REPO, "workstream": WS, "title": "Triage", "body": "Triage a thread.", "unit": "u1"}, ORDINARY)
+            self.assertTrue(built["ok"], built)
+            _git(fx.seed, "checkout", "-q", BRANCH)
+            _git(fx.seed, "commit", "-q", "--allow-empty", "-m", "Triage")
+            _git(fx.seed, "push", "-q", "origin", BRANCH)
+            _git(fx.local, "fetch", "-q", "origin")
+            finish(built["task_id"], fx.ref(BRANCH))
+            return fx.ref(BRANCH)
+
+        with self.merged() as (fx, _, merged_head):
+            review("t_v", merged_head)
+            self.assertIsNone(self.outcome(fx).refusal)
+            live = same_patch_build(fx)
+            self.assertNotEqual(live, merged_head)
+            sent: list[list[str]] = []
+
+            def gh(args: list[str], **kw: Any) -> Any:
+                sent.append(args)
+                return fx.forge(args, **kw) if args[:2] == ["api", "graphql"] else subprocess.CompletedProcess(args, 1, "", "refused")
+
+            def land() -> tuple[str, list[list[str]]]:
+                """The landing's error and the merge or queue calls it made."""
+                sent.clear()
+                with mock.patch("factonio.repos._run_gh", gh):
+                    error = str(merge_pr(REPO, PR, expected_head_sha=live, allow_patch_continuity=True)["error"])
+                return error, [a for a in sent if a[:2] == ["pr", "merge"] or "mutation" in " ".join(a)]
+
+            for continuity in (True, False):
+                self.assertRegex(self.outcome(fx, continuity=continuity).refusal, "reviewed an earlier head")
+            error, writes = land()
+            self.assertRegex(error, "reviewed an earlier head")
+            self.assertEqual(writes, [])
+            review("t_w", live)
+            self.assertIsNone(self.outcome(fx, continuity=False).refusal)
+            self.assertIn(live, land()[1][0])  # the exact-head round clears it: the same landing now reaches the forge
+        with fixture({"b.txt": "b\n"}) as fx:  # no merge-only Build: patch continuity still carries the pass
+            review("t_v", fx.head)
+            self.assertNotEqual(same_patch_build(fx), fx.head)
+            self.assertIsNone(self.outcome(fx).refusal)
+            self.assertIsNotNone(self.outcome(fx, continuity=False).refusal)
+
+    def test_freshness_a_mechanical_update_after_the_merge_owes_its_own_round(self):
+        with fixture({"b.txt": "b\n"}) as fx:
+            fx.move_base({"t.txt": "t\n"})
+            card_id = ask(fx)["task_id"]
+            _git(fx.seed, "checkout", "-q", BRANCH)
+            _git(fx.seed, "rebase", "-q", "main")  # a linear integration, which rebase_only can replay again
+            _git(fx.seed, "push", "-qf", "origin", BRANCH)
+            merged_head = fx.ref(BRANCH)
+            finish(card_id, merged_head)
+            review("t_v", merged_head)
+
+            def update() -> dict[str, Any]:
+                return fx.raw({"repo": REPO, "change_id": PR, "workstream": WS, "card_id": card_id,
+                               "rebase_only": {"expected_head_sha": fx.ref(BRANCH)}})
+
+            current = update()
+            self.assertEqual((current["noop"], current["reverify_required"]), (True, False), current)
+            fx.move_base({"t2.txt": "t\n"})
+            moved = update()
+            self.assertEqual((moved["ok"], moved["noop"]), (True, False), moved)
+            self.assertEqual(moved["before_patch_id"], moved["after_patch_id"])
+            self.assertEqual((moved["verdict_continuous"], moved["reverify_required"]), (False, True))
+            _git(fx.local, "fetch", "-q", "origin")
+            self.assertRegex(self.outcome(fx).refusal, "did not review its merged head")
+            self.assertTrue(update()["reverify_required"])  # the pass of the earlier head is not this head's either
+            review("t_w", moved["new_head_sha"])
+            self.assertIsNone(self.outcome(fx).refusal)
+            self.assertFalse(update()["reverify_required"])
+
     def test_freshness_unreadable_records_refuse(self):
         with self.merged() as (fx, _, head):
             review("t_v", head)
@@ -906,6 +981,10 @@ class TestMergeOnlyCore(unittest.TestCase):
             "round_evidence": {"head_sha": "d" * 40, "rigor": "high", "panel_id": "vp_1"}}
         self.assertIsNone(core.freshness_problem(core.FreshVerify(owed, **good), "d" * 40))
         self.assertIsNotNone(core.freshness_problem(core.FreshVerify(owed, **good), "a" * 40))
+        later = {**good, "merged_heads": frozenset({"d" * 40, "e" * 40})}
+        self.assertIsNone(core.freshness_problem(core.FreshVerify(owed, **later), "d" * 40))
+        for live in ("e" * 40, None):
+            self.assertIsNotNone(core.freshness_problem(core.FreshVerify(owed, **later), live))
         for name, change in {
             "no round": {"round_seq": None}, "unreviewed": {"subject": None}, "another Unit": {"subject": ("w", None)},
             "older": {"round_seq": 9}, "not completed": {"merged_heads": frozenset()},
