@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from ..config.config import get_repo
 from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
 from ..foundation.store_kanban import chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, VERIFY_PHASES
+from ..foundation.vocabulary import DECIDING_RUNS, MECHANICAL_VERIFY_DECISION, VERIFY_PHASES
 from ..foundation.validators import (
     FULL_SHA_LOWER_PATTERN, is_full_sha, validate_branch_field, validate_full_sha, validate_pr_number,
 )
@@ -52,7 +52,7 @@ from ..verification.land_gate import (
 )
 # The `deferred_criteria` core through the `panel` facade, which already applies its supersession rule.
 from ..verification.panel import (
-    card_targets, deferral_ci_status, deferred_kinds, local_target_from_body, parse_json_dict,
+    card_targets, deferral_ci_status, deferred_kinds, local_target_from_body, parse_json_dict, recorded_lane_ids,
 )
 from ..verification.deferred_criteria import store_loss_refusal
 from ..verification.findings_ledger import card_target_head
@@ -315,11 +315,11 @@ def _card_rows(conn: sqlite3.Connection, card_ids: list[str]) -> tuple[list[dict
 def card_facts(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], *, round_id: Optional[str]) -> dict[str, Any]:
     """The facts `land_gate.specialist_reviewer_state` reads from one Card: its status, skill-decided phase, trusted
     header stamp and identity (``round_id``: the one round rostering it, ``None`` when reused or unrostered) and
-    latest run's outcome and metadata. The title is never read."""
+    latest run's id, outcome and metadata. The title is never read."""
     last = runs[-1] if runs else {}
     return {"status": task.get("status"), "phase": classify_phase({"skills": task.get("skills")}),
             "stamp": parse_specialist_stamp(task.get("body")), "identity": card_identity(task.get("body"), round_id),
-            "outcome": last.get("outcome"), "metadata": parse_json_dict(last.get("metadata"))}
+            "run_id": last.get("id"), "outcome": last.get("outcome"), "metadata": parse_json_dict(last.get("metadata"))}
 
 
 def _round_view(row: Mapping[str, Any], roster: Mapping[str, Any], index: Optional[int] = None) -> dict[str, Any]:
@@ -350,6 +350,16 @@ def _history(repo: str, rounds: list[tuple[dict[str, Any], dict[str, Any], int]]
                       head=row["evidence"].get("head_sha"), identity=round_identity(repo, row, roster))
         for r in roster["reviewers"]]}
         for row, roster, index in rounds]
+
+
+def round_reviewers(entry: Mapping[str, Any], rows: Iterable[Mapping[str, Any]], tasks: list[dict[str, Any]],
+                    runs: Mapping[str, Any]) -> dict[str, Optional[list[dict[str, Any]]]]:
+    """``{round id: its rostered reviewers as reviewed (`_history`)}`` of ``spawn_verify`` ``rows`` over already read
+    Cards and runs (``None``: a malformed roster), required and advisory alike; `trail.db` read errors propagate."""
+    cards = _cards_of(tasks, runs, RepoRounds(_trail_rows(entry)).owners())
+    rosters = {str(row["id"]): (row, parse_roster(row["evidence"].get("specialists"))) for row in rows}
+    return {rid: None if roster is None else _history(str(entry["repo"]), [(dict(row), roster, 0)], cards)[0]["reviewers"]
+            for rid, (row, roster) in rosters.items()}
 
 
 Gathered = tuple[Optional[str], bool, list[tuple[dict[str, Any], Any]], dict[str, Any], list[dict[str, Any]]]
@@ -470,9 +480,19 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
             gathered = _request_gathered(*lent)
         out[key] = _assemble(entry, req["target"], reviewers, revision, gathered,
                              live_head=req["live_head"], target_base=req["target_base"])
+        if deciding := _deciding_runs(out[key], gathered[3]):
+            out[key][DECIDING_RUNS] = deciding
         if signed := signed_rounds(entry, req["target"], gathered):
             out[key][SIGNED_ROUNDS] = signed
     return out
+
+
+def _deciding_runs(review: Mapping[str, Any], cards: Mapping[str, Any]) -> dict[str, Any]:
+    """``{reviewer id: run id}`` of ``review``'s failing reviewers, read from the Cards that decided it (whichever
+    Workstream they belong to); a reviewer whose run is unknown is left out."""
+    failing = set(review["failing_reviewer_ids"])
+    runs = {r["id"]: (cards.get(str(r["card_id"])) or {}).get("run_id") for r in review["reviewers"] if r["id"] in failing}
+    return {rid: run for rid, run in runs.items() if run is not None}
 
 
 def _repo_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -867,11 +887,8 @@ def _tracked(entry: Mapping[str, Any], target: Target, links: Mapping[str, list[
 def _round_cards(row: Optional[Mapping[str, Any]]) -> frozenset[str]:
     """Every Code / Behavior Check card id a ``spawn_verify`` ``row`` names (standard lanes and panel roster)."""
     ev = row["evidence"] if row is not None else {}
-    lanes = ev.get("panel_lanes")
-    keys = (*CODE_TASK_KEYS, *BEHAVIOR_TASK_KEYS)
-    return frozenset(src[k].strip() for src in (ev, *(lane for lane in (lanes if isinstance(lanes, list) else [])
-                                                      if isinstance(lane, Mapping)))
-                     for k in keys if isinstance(src.get(k), str) and src[k].strip())
+    own = (ev.get(k) for k in (*CODE_TASK_KEYS, *BEHAVIOR_TASK_KEYS))
+    return frozenset(i.strip() for i in own if isinstance(i, str) and i.strip()) | frozenset(recorded_lane_ids(ev))
 
 
 def _card_head(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[str]:

@@ -191,7 +191,10 @@ class TestToolSpecRegistry(unittest.TestCase):
         for attr, tool, args in cases:
             with self.subTest(attr=attr), isolated_hermes_home(), auto, \
                     mock.patch(f"factonio.repos.{attr}", return_value={"ok": True, "seam": attr}) as fake:
-                self.assertEqual(json.loads(tools[tool](args)), {"ok": True, "seam": attr})
+                out = json.loads(tools[tool](args))
+                self.assertEqual("merge_restriction" in out, tool == "factonio_change_gate")
+                out.pop("merge_restriction", None)
+                self.assertEqual(out, {"ok": True, "seam": attr})
                 self.assertEqual(fake.call_count, 1)
 
 

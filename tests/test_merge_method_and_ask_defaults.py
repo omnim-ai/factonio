@@ -503,6 +503,12 @@ class TestMergePrHardening(unittest.TestCase):
         self._refused(res, gh, "Verification panel vp_abc123 consensus is inconclusive")
         _spawn_row(panel_id="vp_abc123", panel_lanes=lanes)
         self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
+        # The same pairs with one Behavior id lost never read as two Code Checks and one Behavior Check.
+        torn = [lanes[0], {k: v for k, v in lanes[1].items() if k != "verify_behavior_task_id"}]
+        for rows in (torn, [lanes[0], {**lanes[1], "verify_behavior_task_id": None}]):
+            _spawn_row(panel_id="vp_abc123", panel_lanes=rows)
+            res, gh = self._merge(workstream="t-m")
+            self._refused(res, gh, "Verification panel vp_abc123 consensus is inconclusive")
         _spawn_row(panel_id="vp_def456", panel_lanes=[])
         res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "no recorded lane roster")
@@ -883,6 +889,35 @@ class TestMergePrHardening(unittest.TestCase):
         _spawn_row(panel_id="vp_rej001", panel_lanes=self._panel("vp_rej001", {"openai": "reject", "google": "pass"}))
         self._refused(*self._merge(workstream="t-other"), "Verification panel vp_rej001 consensus is")
 
+    def test_one_behavior_check_panel_gates_the_change_as_a_whole(self):
+        from factonio.repos.publish_merge import verify_state_outcome
+        from tests._repo_fixtures import _complete
+
+        for n, (verdict, want) in enumerate((("pass", None), ("reject", "reject"), ("inconclusive", "inconclusive"))):
+            panel_id = f"vp_one00{n}"
+
+            def card(role: str, vendor: str, panel_id: str = panel_id) -> str:
+                return _verify_card(role, panel=f"- Verification panel: `{panel_id}` (rigor=`high`, vendor=`{vendor}`, "
+                                                "model=`m`)\n")
+
+            codes, behavior = [card("code", v) for v in ("openai", "google")], card("behavior", "unknown")
+            rows = [{"verify_code_task_id": c, "verify_behavior_task_id": None} for c in codes]
+            rows.append({"verify_code_task_id": None, "verify_behavior_task_id": behavior})
+            _spawn_row(panel_id=panel_id, panel_lanes=rows, expected_lane_ids=[*codes, behavior])
+            for code in codes:
+                _complete(code, "pass")
+            with self.subTest(verdict=verdict):
+                self._refused(*self._merge(workstream="t-m"), "Verification is pending: card(s)")
+                self.assertFalse(verify_state_outcome(REPO, 21, head_sha=SHA).countersignable)
+                _complete(behavior, verdict)
+                out = verify_state_outcome(REPO, 21, head_sha=SHA)
+                # A failing Behavior Check is excepted as this panel only, never as a Card of its own.
+                self.assertEqual((out.panel_consensus if want else out.refusal, out.failing_card_ids), (want, []))
+                self.assertEqual(out.countersignable, want is not None)
+                _spawn_row(panel_id=panel_id, panel_lanes=rows, expected_lane_ids=[*codes, behavior, "t_lost"])
+                out = verify_state_outcome(REPO, 21, head_sha=SHA)
+                self.assertEqual((out.refusal is None, out.countersignable), (False, False))
+
     def test_panel_cards_without_an_active_roster_fail_closed(self):
         from factonio import trail
 
@@ -1057,6 +1092,7 @@ class TestPolicyGate(unittest.TestCase):
         stack.enter_context(mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}))
         stack.enter_context(mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []))
         _register(self.home, checkout=False)  # formal_spec gate: TestMergePrHardening + test_pr_gate_and_git
+        stack.enter_context(mock.patch("factonio.repos._run_gh", FakeGh()))  # a landing prompt reads the live branches
         self.gate = agent_tools
         self.hook = agent_tools.make_pre_tool_call_hook(None)
         self.merge_args = {"repo": REPO, "change_id": 21, "expected_head_sha": SHA}
@@ -1081,6 +1117,11 @@ class TestPolicyGate(unittest.TestCase):
         self.gate.post_approval_response(pattern_key=f"plugin_rule:{out['rule_key']}", choice=choice, **extra)
         return out
 
+    def _key(self, tool: str, args: dict[str, Any]) -> Any:
+        """The consent identity the hook and the handler both resolve for one call (``None``: invalid arguments)."""
+        decision = self.gate._resolved(tool, args).decision
+        return None if decision is None else self.gate.escalation_key(self.gate._as_approved(decision))
+
     def _refused_before_domain(self, tool: str, args: dict[str, Any]) -> None:
         domain = "land_change" if tool == "factonio_land_change" else "publish_pr"
         gh = FakeGh()
@@ -1104,13 +1145,13 @@ class TestPolicyGate(unittest.TestCase):
     def test_every_repo_spelling_binds_the_same_policy_and_escalation(self):
         from factonio.repos import update_repo
 
-        want = self.gate.escalation_key("factonio_land_change", self.merge_args)
-        self.assertIsNotNone(want)
         update_repo(REPO, merge_policy="auto")
+        want = self._key("factonio_land_change", self.merge_args)
+        self.assertIsNotNone(want)
         for spec in SPELLINGS:
             with self.subTest(spec=spec):
                 self.assertEqual(self.gate.effective_tool_policy("factonio_land_change", spec), "auto")
-                key = self.gate.escalation_key("factonio_land_change", {**self.merge_args, "repo": spec})
+                key = self._key("factonio_land_change", {**self.merge_args, "repo": spec})
                 self.assertEqual(key, want)
 
     def test_other_tools_fast_return_none_without_any_policy_work(self):
@@ -1306,12 +1347,16 @@ class TestPolicyGate(unittest.TestCase):
         self.assertEqual(fake.call_args.kwargs["base_branch"], "main")
 
     def test_land_prompt_labels_a_numeric_local_branch_as_a_branch_and_a_forge_number_as_a_change(self):
-        flags = (True, False, False, False)
-        local = self.gate._approval_message(("factonio_land_change", "local-app", "123", "a" * 40, "merge", *flags, "main"))
-        forge = self.gate._approval_message(("factonio_land_change", REPO, "123", "a" * 40, "squash", *flags, None))
-        self.assertIn("Land change branch 123 in local-app onto branch main", local)
-        self.assertNotIn("#123", local)
-        self.assertIn(f"Land change #123 in {REPO} at head", forge)
+        from factonio.repos import add_repo
+        from tests.test_local_and_ghes_repos import _local_git
+
+        add_repo("local/app", local_path=str(_local_git(self.home, "loc", branch="main")))
+        local = self._approve("factonio_land_change", {"repo": "local-app", "change_id": "123", "expected_head_sha": SHA})
+        forge = self._approve("factonio_land_change", {**self.merge_args, "change_id": "123"})
+        self.assertIn("Land change branch 123 in local-app onto branch main", local["message"])
+        self.assertNotIn("#123", local["message"])
+        self.assertIn(f"Land change #123 in acme-sample onto branch main at head {SHA}", forge["message"])
+        self.assertIn("from an unidentified repository branch feat/a", forge["message"])
 
     def test_local_landing_approval_binds_and_enforces_its_destination_branch(self):
         from factonio.repos import add_repo, update_repo
@@ -1331,9 +1376,9 @@ class TestPolicyGate(unittest.TestCase):
 
         prompt = self._approve("factonio_land_change", args)["message"]
         self.assertIn("onto branch main", prompt)
-        before = self.gate.escalation_key("factonio_land_change", args)
+        before = self._key("factonio_land_change", args)
         update_repo("local-app", default_branch="release")  # redirect after consent: the approval no longer matches
-        self.assertNotEqual(self.gate.escalation_key("factonio_land_change", args), before)
+        self.assertNotEqual(self._key("factonio_land_change", args), before)
         self._refused_before_domain("factonio_land_change", args)
 
         self._approve("factonio_land_change", args)  # approved onto release, then redirected after clearance
@@ -1406,7 +1451,7 @@ class TestPolicyGate(unittest.TestCase):
         import threading
 
         self._approve("factonio_land_change", self.merge_args)
-        key = self.gate.escalation_key("factonio_land_change", self.merge_args)
+        key = self._key("factonio_land_change", self.merge_args)
         wins: list[bool] = []
         threads = [threading.Thread(target=lambda: wins.append(self.gate.consume_authorized_escalation(key)))
                    for _ in range(8)]

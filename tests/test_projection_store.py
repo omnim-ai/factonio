@@ -27,7 +27,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.projections import memo, store, store_codec as codec  # noqa: E402
+from factonio.projections import memo, publish_bases, store, store_codec as codec  # noqa: E402
 from factonio.projections import workstream_grains as grains  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 
@@ -50,6 +50,7 @@ def _restart() -> None:
     memo.clear()
     grains.GRAINS.clear()
     grains._RACES[0] = 0
+    publish_bases._RECORDS.clear()
     store._LOADED.clear()
     store.STATS.update(used=0, rejected=0)
 

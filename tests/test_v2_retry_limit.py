@@ -44,9 +44,9 @@ def _home() -> Iterator[Any]:
     memo.clear()
 
 
-def _set(card_id: str, status: str, *, started: Optional[float] = None) -> None:
+def _set(card_id: str, status: str, *, started: Optional[float] = None, kind: Optional[str] = None) -> None:
     with contextlib.closing(_db()) as conn, conn:
-        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card_id))
+        conn.execute("UPDATE tasks SET status = ?, block_kind = ? WHERE id = ?", (status, kind, card_id))
         if started is not None:
             conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at) VALUES (?, 'factonio', "
                          "'running', ?)", (card_id, started))
@@ -154,10 +154,19 @@ class TestRetryLimitStates(unittest.TestCase):
             self.assertEqual(api.inbox()[0]["lane_reason"], rl.LANE_REASONS["running"])
             _set(card_id, "blocked")
             unit = api.unit()
-            self.assertEqual((unit["retry_limit"]["status"], unit["retry_limit"]["label"]), ("warn", "Blocked"))
+            self.assertEqual((unit["retry_limit"]["status"], unit["retry_limit"]["label"]), ("fail", "Blocked"))
             self.assertNotEqual(unit["badge"], "Assessing")
             self.assertEqual(api.inbox()[0]["lane_reason"],
                              "The Retry assessment is blocked. You decide what happens next when it finishes.")
+            _set(card_id, "blocked", kind="needs_input")
+            limit = api.unit()["retry_limit"]
+            self.assertEqual((limit["state"], limit["status"], limit["label"], limit["assessment"]["card"]["display_status"]),
+                             ("assessment", "needs_input", "Needs input", "needs_input"))
+            [item_] = api.inbox()
+            self.assertEqual((item_["lane"], item_["actions"], item_["lane_reason"]), ("handled", [],
+                             "The Retry assessment is waiting for your input. You decide what happens next when it finishes."))
+            _set(card_id, "triage", kind="needs_input")
+            self.assertEqual(api.unit()["retry_limit"]["status"], "fail")
 
     def test_a_queued_last_permitted_build_without_runs_or_receipts_serves_verify(self):
         api = _Api()
@@ -399,6 +408,12 @@ class TestDecidedStates(unittest.TestCase):
             self.assertEqual(([c["id"] for c in detail["framing_cards"]], unit["status_line"]),
                              ([], "Amendment · Running"))
             self.assertEqual(api.summary_unit()["status_line"], "Amendment · Running")
+            for kind, status, label in (("needs_input", "needs_input", "Amendment needs input"),
+                                        ("capability", "fail", "Amendment is blocked")):
+                _set("t_am", "blocked", kind=kind)
+                limit = api.unit()["retry_limit"]
+                self.assertEqual((limit["state"], limit["status"], limit["label"]), ("amendment", status, label))
+                self.assertEqual(limit["decision"]["choice"], "spec_conflict")
             _complete("t_am", {})
             unit = api.unit()
             self.assertEqual((unit["retry_limit"]["state"], unit["retry_limit"]["label"], unit["retry_limit"]["sentence"]),

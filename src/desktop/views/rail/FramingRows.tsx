@@ -9,7 +9,7 @@ import { gateHref, inspectorHref } from '../../api/routes'
 import { useRef } from '../../api/runtime'
 import { Badge } from '../../components/Badge'
 import { Glyph } from '../../components/Glyph'
-import { FramingGlyph, framingStepView } from '../../components/Spine'
+import { FramingGlyph, capitalized, framingStepView } from '../../components/Spine'
 import { fmtDur, plural } from '../../pure/formatters'
 import type { CardV2, FramingActiveV2, FramingStepV2, InboxItemV2, TaxonomyResponse, UnitNeedRefV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { CardTime, VendorChip } from '../workstreams/Rounds'
@@ -42,11 +42,8 @@ const IDLE: Readonly<Record<string, string>> = {
 export const framingIdle = (step: Pick<FramingStepV2, 'phase' | 'status'>): string | null =>
   IDLE[`${step.phase}:${step.status === 'pending' ? 'queued' : step.status}`] ?? null
 
-/** A step's served state word, as a rail row reads it (`Awaiting your approval`). */
-export const stepWord = (status: string): string => {
-  const word = framingStepView(status).word
-  return word.charAt(0).toUpperCase() + word.slice(1)
-}
+/** A step's served state word, as a rail row reads it (`Awaiting approval`). */
+export const stepWord = (status: string): string => capitalized(framingStepView(status).word)
 
 /** True once both steps are settled (passed or skipped): the pair condenses to one line. */
 export const framingSettled = (steps: readonly FramingStepV2[]): boolean => steps.length === 2 && steps.every(s => s.status === 'pass' || s.status === 'skipped')
@@ -62,7 +59,7 @@ export function StepTime({ step }: { step: FramingStepV2 }) {
 const latestCard = (step: FramingStepV2): CardV2[] => (step.latest === null ? [] : [{
   id: step.latest.card_id, phase: step.phase, title: step.latest.title, status: step.latest.status, verdict: null, vendor: step.latest.vendor,
   model_short: step.latest.model_short, active_seconds: step.latest.active_seconds, anchor_epoch_ms: step.latest.anchor_epoch_ms, panel_id: null,
-  superseded: false, earlier_runs: [], run_counts: null, crash_stop: null,
+  superseded: false, earlier_runs: [], run_counts: null, crash_stop: null, display_status: step.latest.display_status ?? null,
 }])
 
 interface PeekProps { ws: string; step: FramingStepV2; detail: WorkstreamDetailResponse | undefined; taxonomy: TaxonomyResponse | null }
@@ -109,10 +106,10 @@ function StepRow({ open, id, onToggle, ...p }: RowProps) {
   return <li className="fc2-sp-stage" data-stage={s.phase} data-status={s.status}>
     <button key="r" ref={row} type="button" className="fc2-sp-row" data-action="framing-step" data-stage={s.phase}
       aria-expanded={open ? 'true' : 'false'} aria-controls={open ? id : undefined} onClick={onToggle} onKeyDown={open ? onKeyDown : undefined}>
-      <FramingGlyph key="g" status={s.status} label={s.label} />
+      <FramingGlyph key="g" status={s.status} />
       <span key="n" className="fc2-sp-name">
         <span key="l">{s.label}</span>
-        <span key="w" className="fc2-sp-word">{stepWord(s.status)}</span>
+        <span key="w" className="fc2-sp-word" data-tone={framingStepView(s.status).tone}>{stepWord(s.status)}</span>
       </span>
       <span key="t" className="fc2-sp-time"><StepTime step={s} /></span>
       {CHEVRON}
@@ -134,10 +131,10 @@ function SettledPair({ ws, steps, detail, taxonomy, open, onOpen }: SettledProps
   return <div className="fc2-sp-settled">
     <ol key="l" className="fc2-sp fc2-sp--framing fc2-sp--pair" aria-label="Define and Design, oldest to newest">
       {steps.map(s => <li key={s.phase} className="fc2-sp-stage" data-stage={s.phase} data-status={s.status}>
-        <button ref={rows[s.phase]} type="button" className="fc2-sp-row" data-action="framing-step" data-stage={s.phase}
+        <button ref={rows[s.phase]} type="button" className="fc2-sp-row" data-action="framing-step" data-stage={s.phase} aria-label={`${s.label} ${framingStepView(s.status).word}`}
           aria-expanded={open === s.phase ? 'true' : 'false'} aria-controls={open === s.phase ? domId('fs', ws, s.phase) : undefined} onClick={toggle(s.phase)}
           onKeyDown={open === s.phase ? onKeyDown : undefined}>
-          <FramingGlyph key="g" status={s.status} label={s.label} />
+          <FramingGlyph key="g" status={s.status} />
           <span key="n" className="fc2-sp-name">{s.label}</span>
           {s.status === 'skipped' ? <span key="w" className="fc2-sp-word">{stepWord(s.status)}</span> : null}
         </button>

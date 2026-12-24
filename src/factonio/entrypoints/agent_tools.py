@@ -22,6 +22,9 @@ from ..foundation.vocabulary import contains_holdout_reference, scrub_public
 from ..projections.interventions import parse_run_id
 from ..trail import log_decision
 from .agent_tools_common import json_err, json_ok, passthrough, present, strict_int, ToolSpec
+from .agent_tools_delivery import (
+    dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
+)
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
     assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
@@ -31,20 +34,18 @@ from .agent_tools_verify_handoff import verify_handoff_gate
 from .agent_tools_policy import (
     approval_message,
     approve_directive,
+    approved_landing,
     APPROVING_CHOICES,
     completion_barrier_block_message,
     COMPLETION_BARRIER_TOOLS,
     COMPLETION_SUMMARY_FIELDS,
-    consent_kwargs,
     decide_policy_gate,
     escalation_key,
     ESCALATION_TTL_SECONDS,
     EscalationKey,
     MAX_PENDING_ESCALATIONS,
-    MERGE_FLAGS,
     needs_approval,
     OWNER_SURFACE,
-    POLICY_FIELD,
     POLICY_GATED_TOOLS,
     registered_entry,
     strict_flag,
@@ -86,6 +87,7 @@ from .agent_tools_workflow import (
 
 if TYPE_CHECKING:
     from ..orchestrator import define_guardrails
+    from ..verification.delivery_target import DeliveryDecision
 
 logger = logging.getLogger("factonio.agent_tools")
 
@@ -123,7 +125,7 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         raise ValueError("allow_retry_overflow is no longer accepted: past the Retry limit the owner records a "
                          f"Retry-limit decision with {OWNER_SURFACES}; nothing was created.")
     # repro_test_path passes through raw so spawn_build_card fails closed on bad input.
-    extra = {**passthrough(args, "repro_test_path", "unit"), **present(args, "allow_closed_workstream")}
+    extra = {**passthrough(args, "repro_test_path", "unit"), **present(args, "allow_closed_workstream", "retry_finding_ids")}
     try:
         return spawn_build_card(
             str(args["repo"]),
@@ -151,6 +153,15 @@ _SPAWN_BUILD_TOOL = ToolSpec(
 
 
 def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """The read-only gate plus ``merge_restriction``: what consent landing still needs, never consent itself."""
+    found = inspected_restriction(args, _trail_context(args)["workstream"], effective_tool_policy)
+    unavailable = found.pop("unavailable", None)
+    if unavailable is not None:
+        return {"ok": False, "refused": True, "ready_to_merge": False, "error": unavailable, **found}
+    return {**_inspect_gate(args, **kwargs), **found}
+
+
+def _inspect_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..repos import inspect_change_gate, inspect_stack_gate
 
     fetch = strict_flag(args, "fetch", False)
@@ -246,6 +257,16 @@ def consume_authorized_escalation(key: EscalationKey) -> bool:
     return False
 
 
+def _as_approved(decision: DeliveryDecision) -> DeliveryDecision:
+    """``decision`` with the branches of its newest unexpired approval (`approved_landing`); unchanged without one."""
+    if not decision.needs_branches:
+        return decision
+    with _ESCALATION_LOCK:
+        now = _clock()
+        armed = [key for key, expires_at in reversed(_AUTHORIZED_ESCALATIONS) if now <= expires_at]
+    return next((d for d in (approved_landing(decision, key) for key in armed) if d is not None), decision)
+
+
 def _approvals_off() -> bool:
     """``approvals.mode`` is ``off`` (YAML ``off`` loads as ``False``); unreadable or unknown values fail closed."""
     try:
@@ -299,35 +320,46 @@ def _interactive_human() -> bool:
         return False
 
 
+def _resolved(tool_name: str, args: dict[str, Any]) -> ResolvedCall:
+    return resolve_call(tool_name, args, _trail_context(args)["workstream"], effective_tool_policy)
+
+
+def _owner_hint(tool_name: str, bound: bool = False) -> str:
+    """Where the owner does it directly; nothing for a bound route, which no owner surface delivers yet."""
+    return "" if bound else f" The owner runs {OWNER_SURFACE[tool_name]}."
+
+
+def _blocked(tool_name: str, reason: str, bound: bool = False) -> dict[str, Any]:
+    return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}.{_owner_hint(tool_name, bound)}"}
+
+
 def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``factonio_land_change`` / ``factonio_publish_change`` (``None`` for every other
-    tool or an explicit ``auto`` policy): ``block`` in workers and whenever no human can approve an ``ask`` call,
-    else ``approve`` with a per-invocation ``rule_key`` and a NON-authorizing pending escalation for the exact call
-    (only a human approval seen by ``post_approval_response`` arms it)."""
+    tool or an explicit ``auto`` policy of the exact target): ``block`` in workers, for a request without a route and
+    whenever no human can approve an ``ask`` call, else ``approve`` with a per-invocation ``rule_key`` and a
+    NON-authorizing pending escalation for the exact decision (only a human approval seen by
+    ``post_approval_response`` arms it)."""
     if tool_name not in POLICY_GATED_TOOLS:
         return None
-    surface, field = OWNER_SURFACE[tool_name], POLICY_FIELD[tool_name]
-    repo = args.get("repo") if isinstance(args, dict) else None
-    is_worker = is_worker_profile(ctx)
-    decision = decide_policy_gate(
-        is_worker=is_worker, policy=effective_tool_policy(tool_name, repo),
-        approvals_off=_approvals_off(), yolo=_yolo_active(), interactive_human=_interactive_human(),
-    )
-    if decision == "allow":
+    if is_worker_profile(ctx):
+        return _blocked(tool_name, "is owner-only and refused in the factonio worker profile and Kanban worker runs")
+    route, decision, refusal = _resolved(tool_name, args if isinstance(args, dict) else {})
+    if route is None:
+        return {"action": "block", "message": f"BLOCKED: {tool_name} refused before any write: {refusal}."}
+    gate = decide_policy_gate(is_worker=False, policy=route.policy, approvals_off=_approvals_off(),
+                              yolo=_yolo_active(), interactive_human=_interactive_human())
+    if gate == "allow":
         return None
-    if decision == "block":
-        reason = ("is owner-only and refused in the factonio worker profile and Kanban worker runs"
-                  if is_worker else
-                  f"needs human approval ({field}: ask) but this session has approvals off, YOLO active, or no "
-                  "interactive human to approve it")
-        return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}. The owner runs {surface}."}
-    key = escalation_key(tool_name, args)
-    if key is None:
+    if gate == "block":
+        return _blocked(tool_name, f"needs human approval ({route.policy_field}: ask) but this session has approvals "
+                                   "off, YOLO active, or no interactive human to approve it", route.bound)
+    if decision is None:
         return {"action": "block", "message": (
-            f"BLOCKED: {tool_name} under {field}: ask needs a registered repo, a full 40/64-hex expected_head_sha "
-            "and a valid change id, merge method and boolean flags (land) or single-line branch, title, base_branch "
-            "and remote, a boolean draft and an inline body instead of body_file (publish).")}
-    return approve_directive(key, approval_message(key), _register_pending_escalation)
+            f"BLOCKED: {tool_name} under {route.policy_field}: ask needs a registered repo, a full 40/64-hex "
+            "expected_head_sha and a valid change id, merge method and boolean flags (land) or single-line branch, "
+            "title, base_branch and remote, a boolean draft and an inline body instead of body_file (publish).")}
+    decision = promptable(decision)
+    return approve_directive(escalation_key(decision), approval_message(decision), _register_pending_escalation)
 
 
 def completion_barrier_fields(args: Any) -> tuple[str, ...]:
@@ -533,51 +565,36 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
     return pre_tool_call
 
 
-def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[EscalationKey]:
-    """Handler-side guard, before any ``git`` / ``gh`` call: refuse workers, and under an ``ask`` policy consume the
-    one-shot authorization a human approval armed for exactly this call (missing, denied, expired, reused or
-    mismatched authorizations fail closed). Returns the consumed escalation key (``None`` under ``auto``) so the
-    handler executes exactly what the human approved."""
-    surface = OWNER_SURFACE[tool_name]
+def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[DeliveryDecision]:
+    """Handler-side guard, before any ``git`` / ``gh`` call: refuse workers and requests without a route, and under an
+    ``ask`` policy consume the one-shot authorization a human approval armed for exactly this decision (missing,
+    denied, expired, reused or mismatched authorizations fail closed). Returns the decision the handler must execute;
+    ``None`` only for an ``auto`` direct call without one, which then reaches the domain only to be refused."""
     if in_worker_context():
         raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
-                              f"worker runs; the owner runs {surface}.")
-    if not needs_approval(effective_tool_policy(tool_name, args.get("repo"))):
+                              f"worker runs.{_owner_hint(tool_name)}")
+    route, decision, refusal = _resolved(tool_name, args)
+    if route is None:
+        if refusal is not None and domain_refuses(refusal, tool_name, args, effective_tool_policy):
+            return None
+        raise PermissionError(f"{tool_name} refused before any write: {refusal}.")
+    asks = needs_approval(route.policy)
+    if decision is not None and asks:
+        decision = _as_approved(decision)
+    if decision is None and not asks and not route.bound:
         return None
-    key = escalation_key(tool_name, args)
-    if key is None or not consume_authorized_escalation(key):
+    if decision is None or (asks and not consume_authorized_escalation(escalation_key(decision))):
+        why = "is ask and no matching human approval was granted" if asks else "cannot authorize invalid arguments"
         raise PermissionError(
-            f"{tool_name} refused: {POLICY_FIELD[tool_name]} is ask and no matching human approval was granted "
-            f"for this exact call (repo, target, head SHA and every method/title/flag argument; approvals are one-shot "
-            f"and expire after "
-            f"{int(ESCALATION_TTL_SECONDS)}s). The owner runs {surface}."
-        )
-    return key
+            f"{tool_name} refused: {route.policy_field} {why} "
+            f"for this exact call (repo, target, Workstream, branches, head SHA and every method/title/flag argument; "
+            f"approvals are one-shot and expire after {int(ESCALATION_TTL_SECONDS)}s).{_owner_hint(tool_name, route.bound)}")
+    return decision
 
 
 def _tool_land_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    cleared_key = require_policy_clearance("factonio_land_change", args)
-    from ..repos import land_change
-
-    flags: dict[str, Any] = {name: strict_flag(args, name, default) for name, default in MERGE_FLAGS}
-    change_id = args.get("change_id")
-    if isinstance(change_id, bool):
-        raise ValueError("change_id must be a change number or local branch name, not a boolean")
-    if change_id is None:
-        raise ValueError("change_id is required")
-    # An approved call runs the method resolved at approval time, even if the repo's merge_method changed since,
-    # and refuses to land a local branch anywhere but the destination the human approved.
-    method = cleared_key[4] if cleared_key is not None else args.get("method")
-    return land_change(
-        str(args["repo"]),
-        change_id,
-        expected_head_sha=args.get("expected_head_sha"),
-        method=method,
-        expected_base_branch=cleared_key[-1] if cleared_key is not None else None,
-        **consent_kwargs("factonio_land_change", cleared_key),
-        **flags,
-        **_domain_trail_kwargs(args),
-    )
+    decision = require_policy_clearance("factonio_land_change", args)
+    return dispatch_delivery("factonio_land_change", args, decision, _domain_trail_kwargs(args))
 
 
 _LAND_CHANGE_TOOL = ToolSpec(
@@ -591,28 +608,8 @@ _LAND_CHANGE_TOOL = ToolSpec(
 def _tool_publish_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "body_file" in args:
         raise ValueError("factonio_publish_change refused: body_file is not accepted; pass the body inline as body")
-    cleared_key = require_policy_clearance("factonio_publish_change", args)
-    from ..repos import publish_pr
-
-    ctx_args = _trail_context(args)
-    # An approved call publishes onto the base resolved at approval time, even if default_branch changed since.
-    base_branch = cleared_key[4] if cleared_key is not None else args.get("base_branch")
-    # Pass raw values: publish_pr validates and records a refused trail row for bad input.
-    raw: Callable[[str], Any] = args.get
-    return publish_pr(
-        raw("repo"),
-        raw("branch"),
-        expected_head_sha=raw("expected_head_sha"),
-        title=raw("title"),
-        body=args.get("body"),
-        base_branch=base_branch,
-        draft=args["draft"] if "draft" in args else False,
-        remote=args["remote"] if "remote" in args else "origin",
-        workstream=ctx_args["workstream"] or None,
-        card_id=ctx_args["card_id"] or None,
-        actor=ctx_args["actor"],
-        **consent_kwargs("factonio_publish_change", cleared_key),
-    )
+    decision = require_policy_clearance("factonio_publish_change", args)
+    return dispatch_delivery("factonio_publish_change", args, decision, _domain_trail_kwargs(args))
 
 
 _PUBLISH_CHANGE_TOOL = ToolSpec(

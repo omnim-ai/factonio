@@ -30,7 +30,7 @@ from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechani
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
 from ..foundation.validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, WORK_ROOT_WARNING
-from .common import facade, mapping_or_empty, optional_unit, unit_field
+from .common import effective_ui, facade, mapping_or_empty, optional_unit, unit_field
 from .verify_cards import receipt_behavior_rule, resolve_verify_target, verification_mode, verify_task_ids
 
 MV_RECEIPT_FIELDS = (
@@ -142,7 +142,8 @@ def mv_mode(t: dict[str, Any], receipt: dict[str, Any], has_ui: Any, globs: Any)
     accepted a journey loosening)."""
     if receipt.get("status") != "pass" or receipt.get("harness_present") is not True or ACCEPTED_KEY in receipt:
         return None
-    return derive_fast_path_from_receipt(receipt, rigor=t["rigor"], has_ui=has_ui, pure_core_globs=globs)
+    ui = effective_ui(receipt, has_ui) is not False  # unknown reviews as a UI change: full verification
+    return derive_fast_path_from_receipt(receipt, rigor=t["rigor"], has_ui=ui, pure_core_globs=globs)
 
 
 def mv_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional[str], actor: str) -> str:
@@ -586,11 +587,3 @@ def mv_spawn_inputs(gate: dict[str, Any], fast_path: Optional[Mapping[str, Any]]
     mode = gate.get("verification_mode")
     local = mapping_or_empty(receipt).get("mechanical_checks")
     return mode, ({"mechanical_checks_result": local} if mode is not None else None)
-
-
-def mv_spawned(res: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]:
-    panel = res.get("panel") or {}
-    lanes = panel.get("lanes") or [res]
-    ids = [lane.get(k) for lane in lanes for k in ("verify_code_task_id", "verify_behavior_task_id")]
-    return {**res, "mechanical_verify_status": gate["status"], "mechanical_verify_decision_id": gate["decision_id"],
-            "mechanical_verify": mv_summary(gate), "spawned_cards": [i for i in ids if i]}

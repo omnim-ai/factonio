@@ -136,6 +136,51 @@ def retry_limit_kwargs(args: Any) -> dict[str, Any]:
     return {} if value is None else {"max_retries": cli_int(value)}
 
 
+_INTEGRATION_CLEARS: dict[str, tuple[str, ...]] = {
+    "clear_integration": ("integration_remote", "integration_repo"),
+    "clear_integration_publish_policy": ("integration_publish_policy",),
+    "clear_integration_merge_policy": ("integration_merge_policy",),
+}
+
+
+def _add_integration_arguments(p: Any) -> None:
+    # Raw strings: the domain validates them, so a bad value exits 1 without echoing it.
+    p.add_argument("--integration-remote", default=None, metavar="NAME",
+                   help="Owner-only: existing Git remote of the fork that collects verified Units (never origin).")
+    p.add_argument("--integration-repo", default=None, metavar="PATH",
+                   help="Owner-only: the fork's owner/repo or group/.../repo path on the same forge host.")
+    p.add_argument("--integration-publish-policy", default=None, metavar="{auto,ask}",
+                   help="Owner-only: publish policy for the fork (default: ask, whatever --publish-policy is).")
+    p.add_argument("--integration-merge-policy", default=None, metavar="{auto,ask}",
+                   help="Owner-only: merge policy for the fork (default: ask, whatever --merge-policy is).")
+    p.add_argument("--clear-integration", action="store_true", help="Owner-only: remove the fork remote and repo.")
+    p.add_argument("--clear-integration-publish-policy", action="store_true",
+                   help="Owner-only: reset the fork publish policy to ask.")
+    p.add_argument("--clear-integration-merge-policy", action="store_true",
+                   help="Owner-only: reset the fork merge policy to ask.")
+
+
+def integration_kwargs(args: Any) -> dict[str, Any]:
+    """The passed fork settings, a clear flag as ``None``; setting and clearing the same setting is refused."""
+    from ..repos import INTEGRATION_FIELDS
+
+    given = {f: getattr(args, f) for f in INTEGRATION_FIELDS if getattr(args, f, None) is not None}
+    cleared = [f for flag, fields in _INTEGRATION_CLEARS.items() if getattr(args, flag, False) for f in fields]
+    both = [f"--{f.replace('_', '-')}" for f in cleared if f in given]
+    if both:
+        raise ValueError(f"{', '.join(both)} cannot be combined with the flag that clears it")
+    return {**given, **dict.fromkeys(cleared)}
+
+
+def integration_line(r: dict[str, Any]) -> str:
+    from ..repos.integration_fork import integration_view
+
+    view = integration_view(r)
+    fork = f"{view['integration_repo']} (remote {view['integration_remote']})" if view["integration_repo"] else "none"
+    return (f"  Integration fork: {fork} | Publish: {view['integration_publish_policy'] or 'invalid'}"
+            f" | Merge: {view['integration_merge_policy'] or 'invalid'}")
+
+
 def build_add_parser(p: Any) -> Any:
     p.add_argument(
         "repo", nargs="?", default=None,
@@ -162,6 +207,7 @@ def build_add_parser(p: Any) -> Any:
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=GATE_CI_HELP)
     p.add_argument("--generated-rebuild-command", default=None, metavar="CMD", help=_REBUILD_HELP + ".")
     _add_opt_in_arguments(p)
+    _add_integration_arguments(p)
     return p
 
 
@@ -227,6 +273,7 @@ def build_update_parser(p: Any) -> Any:
         "--clear-generated-rebuild-command", action="store_true", help="Remove the generated rebuild command.",
     )
     _add_opt_in_arguments(p)
+    _add_integration_arguments(p)
     return p
 
 

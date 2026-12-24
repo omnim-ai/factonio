@@ -20,6 +20,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests.test_merge_method_and_ask_defaults import _register as _register_ask
 from tests._repo_fixtures import (
     HEAD_SHA,
     FakeGh,
@@ -1484,7 +1485,8 @@ class TestCliAndTools(unittest.TestCase):
             self.assertTrue(any((r.get("evidence") or {}).get("stack_change_ids") == [11, 10, 12] for r in rows), rows)
 
     def test_merge_tool_refuses_stacked_by_default(self):
-        with isolated_hermes_home(stores=True):
+        with isolated_hermes_home(stores=True) as home:
+            _register_ask(home, checkout=False)
             handler = self._tools()["factonio_land_change"]["handler"]
             views = {11: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "s/1"}}
             gh = Gh(_stack_prs(), views=views)
@@ -1533,7 +1535,8 @@ class TestMergeTrailAudit(unittest.TestCase):
         return trail.audit_trail_evidence(workstream=self.CTX["workstream"])
 
     def test_refused_stacked_merge_then_bottom_up_is_clean(self):
-        with isolated_hermes_home(stores=True):
+        with isolated_hermes_home(stores=True) as home:
+            _register_ask(home, checkout=False)
             handler = self._handler()
             prs = _stack_prs()
             views = {10: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "main"},
@@ -1597,7 +1600,8 @@ class TestMergeTrailAudit(unittest.TestCase):
             self.assertEqual(finding["result"], "merged")
 
     def test_explicit_stacked_override_is_flagged(self):
-        with isolated_hermes_home(stores=True):
+        with isolated_hermes_home(stores=True) as home:
+            _register_ask(home, checkout=False)
             handler = self._handler()
             views = {11: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "s/1"}}
             with mock.patch("factonio.repos._run_gh", Gh(_stack_prs(), views=views)):

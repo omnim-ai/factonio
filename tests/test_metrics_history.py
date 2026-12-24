@@ -628,9 +628,8 @@ class TestMilestoneHooks(unittest.TestCase):
             self.assertIsNone(pending["metrics_snapshot_id"])
             self.assertEqual(trail.query_metric_snapshots(), [])
 
-            for lane in res["panel"]["lanes"]:
-                _complete(lane["verify_code_task_id"], "pass")
-                _complete(lane["verify_behavior_task_id"], "pass")
+            for card_id in res["spawned_cards"]:
+                _complete(card_id, "pass")
             unrecorded = evaluate_verification_panel(panel_id=pid, record_trail=False)
             self.assertEqual((unrecorded["consensus"], unrecorded["metrics_snapshot_id"]), ("pass", None))
             self.assertEqual(trail.query_metric_snapshots(), [])

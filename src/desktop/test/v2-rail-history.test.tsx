@@ -155,6 +155,7 @@ describe('the Unit head: one retry line from the served retry_summary', () => {
 describe('one row grammar for Build, Mechanical Verification and AI Verification', () => {
   test('Build: the current row first, a restart in place as one served counts line (quiet_run_history)', () => {
     const u = unit({ spine: ['running', 'pending', 'pending', 'pending'], stage_flow: flow('running', 'pending', 'pending'), retry_summary: { used: 1, limit: 3, rounds: ['fail', 'running'], reruns: 2 },
+      stage_hints: { mechanical_verification: 'waiting', ai_verification: 'waiting' },
       rounds: [round(1, [build('done', 1166), code('done', 'reject', 247), beh('done', 'pass', 362)], mech(9, 9, 79, 'pass')),
         round(2, [build('running', 252, [{ label: 'Blocked', tone: 'bad', active_seconds: 125 }, { label: 'Crashed', tone: 'bad', active_seconds: null }], { run_counts: counts(2, 1, 1) })])] })
     const m = mount(u)

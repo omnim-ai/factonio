@@ -24,13 +24,15 @@ from ..foundation.store_kanban import (
 from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
 from ..foundation.validators import is_full_sha
 from ..verification.panel import (
-    aggregate_panel_verdicts,
+    PanelRoster,
     card_targets,
     card_verdict,
     classify_phase,
     panel_lane,
+    panel_roster,
     parse_panel_tag,
     parse_unit_slug,
+    summarize_panel,
     summarize_unit_retries,
     task_budgeted_runs,
     valid_mechanical_checks_receipt,
@@ -106,23 +108,39 @@ def _evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
     return next((ev[key] for key in keys if ev.get(key) is not None), None)
 
 
-def _mechanical_checks_rows(*, workstream: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
-    """Active `spawn_verify` rows that replaced the Behavior Check card with Mechanical Checks only (read-only);
-    each is its evidence plus the row's ``workstream`` under ``_row_workstream``."""
+def _spawn_verify_rows(*, workstream: Optional[str], since: Optional[str], trail_db: Optional[Path],
+                       include_superseded: Optional[bool]) -> list[dict[str, Any]]:
+    """The `spawn_verify` rows in scope, newest first (read-only; an unreadable trail has none)."""
     seams = _facade()
     try:
         if seams.query_decisions is _UNPATCHED_QUERY_DECISIONS:
             rows = seams.query_decisions_by_name("spawn_verify", workstream=workstream, phase="verify", since=since,
-                                                 include_superseded=False, db_path=trail_db)
+                                                 include_superseded=include_superseded, db_path=trail_db)
         else:  # a patched `query_decisions` seam keeps receiving the lookup
             rows = seams.query_decisions(workstream=workstream, phase="verify", since=since, limit=500,
-                                         db_path=trail_db, include_superseded=False)
+                                         db_path=trail_db, include_superseded=include_superseded)
     except (sqlite3.Error, OSError, ValueError):
         return []
+    return [r for r in rows if r.get("decision") == "spawn_verify"]
+
+
+def _panel_rosters(rows: list[dict[str, Any]]) -> dict[str, PanelRoster]:
+    """The recorded roster of each panel, from its newest `spawn_verify` row."""
+    out: dict[str, PanelRoster] = {}
+    for ev in (r.get("evidence") for r in rows):
+        if isinstance(ev, Mapping) and isinstance(ev.get("panel_id"), str):
+            out.setdefault(ev["panel_id"], panel_roster(ev))
+    return out
+
+
+def _mechanical_checks_rows(*, workstream: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
+    """Active `spawn_verify` rows that replaced the Behavior Check card with Mechanical Checks only (read-only);
+    each is its evidence plus the row's ``workstream`` under ``_row_workstream``."""
+    rows = _spawn_verify_rows(workstream=workstream, since=since, trail_db=trail_db, include_superseded=False)
     out: list[dict[str, Any]] = []
     for r in rows:
         ev = r.get("evidence") or {}
-        if (r.get("decision") == "spawn_verify" and ev.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY
+        if (ev.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY
                 and _evidence_id(ev, _BEHAVIOR_TASK_KEYS) is None):
             out.append({**ev, "_row_workstream": r.get("workstream")})
     return out
@@ -237,7 +255,8 @@ def compute_metrics(
     trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Compute phase durations, verification pass rates, rework, escape rate, trail and history counts."""
-    result = _compute_kanban_metrics(db_path, range_key=range_key, workstream=workstream, assignee=assignee, now=now)
+    result = _compute_kanban_metrics(db_path, range_key=range_key, workstream=workstream, assignee=assignee, now=now,
+                                     trail_db=trail_db)
     window = RANGE_SECONDS[range_key]
     now_ts = float(now if now is not None else time.time())
     cutoff = (now_ts - window) if window is not None else None
@@ -485,10 +504,11 @@ def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str,
     return executions
 
 
-def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+def _panel_block(panel_lanes: dict[str, list[dict[str, Any]]], rosters: Mapping[str, PanelRoster]) -> dict[str, int]:
+    """Panels by consensus, each judged against its recorded roster, so a panel that lost a lane never counts as passed."""
     panel_counts = _empty_panel_counts()
-    for lanes in panel_lanes.values():
-        agg = aggregate_panel_verdicts(lanes)
+    for panel_id, lanes in panel_lanes.items():
+        agg = summarize_panel(panel_id, lanes, roster=rosters.get(panel_id))
         panel_counts["total"] += 1
         panel_counts[agg["consensus"]] += 1
         if agg["has_disagreement"]:
@@ -548,6 +568,7 @@ def _compute_kanban_metrics(
     workstream: Optional[str],
     assignee: str,
     now: Optional[float],
+    trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     if range_key not in RANGE_SECONDS:
         raise ValueError(f"Unsupported range {range_key!r} (expected one of {', '.join(RANGE_SECONDS)})")
@@ -586,7 +607,9 @@ def _compute_kanban_metrics(
                 "verified_total": verified_total,
                 "escape_rate": round(escape_count / verified_total, 3) if verified_total else None,
             }
-            empty["verification_panels"] = _panel_block(acc["panel_lanes"])
+            empty["verification_panels"] = _panel_block(acc["panel_lanes"], _panel_rosters(_spawn_verify_rows(
+                workstream=workstream, since=_since_iso(cutoff), trail_db=trail_db, include_superseded=None))
+                if acc["panel_lanes"] else {})
             return empty
     except sqlite3.Error:
         return empty

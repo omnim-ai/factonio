@@ -48,7 +48,7 @@ The **Gate-Integrity + Intent** pass confirms the diff touches only the listed p
 A Card titled `[verify:code] <owner/repo>@<branch>` (legacy `[verify:diff]`) carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number: the change has not been pushed or opened as a PR yet.
 
 - Exact HEAD check: a missing branch or any mismatch between `git -C <repo_path> rev-parse refs/heads/<branch>` and `expected_head_sha` means the target moved: call `kanban_block(kind="needs_input", ...)` quoting both SHAs instead of reviewing a different commit.
-- Diff: the Card names `<base_ref>`, normally `base_branch` or `origin/<base_branch>`; `git -C <repo_path> log <base_ref>..<head_sha>` is fine for commit context.
+- Diff: the Card's command pins `<base_ref>` to a commit; `git -C <repo_path> log <base_ref>..<head_sha>` is fine for commit context.
 - Never push, open a PR / MR, or call `factonio_publish_change`; publication is the Orchestrator's decision after human approval.
 - Run tests from a scratch Worktree or clone at `<head_sha>` (never edit the Build worker's Worktree) and apply the whole checklist. Report `branch`, `base_branch`, and `head_sha` in metadata (with `pr_number: null`).
 

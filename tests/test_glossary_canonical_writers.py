@@ -133,7 +133,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
         from factonio.verification.panel import classify_phase, local_target_from_body
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home, specs=("t-std", "t-loc"))
+            _register(home, git_repo=True, specs=("t-std", "t-loc"))
             res = spawn_verification_pair("acme/svc", "t-std", 5, head_sha=SHA)
             for canon, legacy in DUAL_IDS + DUAL_MODELS:
                 self.assertNotIn(legacy, res, canon)
@@ -171,7 +171,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
             save_settings({"verify_panel": TWO_VENDORS})
             res = spawn_verification_pair("acme/svc", "t-hi", 7, head_sha=SHA, rigor="high")
             lanes = res["panel"]["lanes"]
-            self.assertEqual(len(lanes), 2)
+            self.assertEqual(len(lanes), 3)
             for canon, legacy in DUAL_IDS + DUAL_MODELS:
                 self.assertNotIn(legacy, res, canon)
             [row] = _rows("t-hi", "spawn_verify")
@@ -182,14 +182,15 @@ class TestCanonicalCardWriters(unittest.TestCase):
                 vendor = lane["vendor"]
                 for canon, legacy in DUAL_IDS + DUAL_MODELS:
                     self.assertEqual((ev_lane[canon], legacy in lane, legacy in ev_lane), (lane[canon], False, False))
-                self.assertEqual(lane["code_model"], lane["model_resolved"])
-                self.assertEqual(lane["behavior_model"]["model"], lane["model"])
-                code = _task(lane["verify_code_task_id"])
-                self.assertEqual(code["title"], f"[verify:code] acme/svc#7 [panel:{vendor}]")
-                self.assertEqual(_task(lane["verify_behavior_task_id"])["title"],
-                                 f"[verify:behavior] acme/svc#7 [panel:{vendor}]")
-                self.assertEqual(parse_panel_tag(code["body"])["panel_id"], res["panel"]["panel_id"])
-            ids = [lane[k] for lane in lanes for k in ("verify_code_task_id", "verify_behavior_task_id")]
+                role, other = ("code", "behavior") if lane is not lanes[-1] else ("behavior", "code")
+                self.assertEqual((lane[f"{role}_model"], lane[f"{role}_model"]["model"]),
+                                 (lane["model_resolved"], lane["model"]))
+                self.assertEqual((lane[f"{other}_model"], lane[f"verify_{other}_task_id"]), (None, None))
+                task = _task(lane[f"verify_{role}_task_id"])
+                self.assertEqual(task["title"], f"[verify:{role}] acme/svc#7 [panel:{vendor or 'unknown'}]")
+                self.assertEqual(parse_panel_tag(task["body"])["panel_id"], res["panel"]["panel_id"])
+            ids = [lane["verify_code_task_id"] or lane["verify_behavior_task_id"] for lane in lanes]
+            self.assertEqual((row["evidence"]["expected_lane_ids"], res["spawned_cards"]), (ids, ids))
             self.assertEqual(sorted(expected_panel_lane_ids(res["panel"]["panel_id"], [{"workstream": "t-hi"}]) or []),
                              sorted(ids))
 

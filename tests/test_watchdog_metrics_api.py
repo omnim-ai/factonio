@@ -1771,7 +1771,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
             missing = status(home / "nope.db", repo="acme/svc", branch="feat/x", head_sha=_SHA)
             self.assertEqual((missing["verified"], missing["mode"]), (False, "none"))
             self.assertFalse((home / "nope.db").exists())
-            _cp_register(home, specs=("ws-loc",))
+            _cp_register(home, git_repo=True, specs=("ws-loc",))
             self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"])
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             pending = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
@@ -1788,7 +1788,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            _cp_register(home, specs=("ws-loc",))
+            _cp_register(home, git_repo=True, specs=("ws-loc",))
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             _cp_complete(pair["verify_code_task_id"], "pass")
             _cp_complete(pair["verify_behavior_task_id"], "pass")
@@ -1813,21 +1813,18 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            _cp_register(home, specs=("ws-p",))
+            _cp_register(home, git_repo=True, specs=("ws-p",))
             loc = spawn_verification_pair("acme/svc", "ws-p", branch="feat/p", head_sha=_SHA, rigor="high",
                                           panel_models=TWO_VENDORS)
             lanes = loc["panel"]["lanes"]
-            for lane in lanes[:1]:
-                _cp_complete(lane["verify_code_task_id"], "pass")
-                _cp_complete(lane["verify_behavior_task_id"], "pass")
+            _cp_complete(lanes[0]["verify_code_task_id"], "pass")
+            _cp_complete(loc["verify_behavior_task_id"], "pass")
             partial = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
             self.assertEqual((partial["verified"], partial["mode"], partial["consensus"]), (False, "panel", "pending"))
             self.assertEqual(partial["panel_id"], loc["panel"]["panel_id"])
-            for lane in lanes[1:]:
-                _cp_complete(lane["verify_code_task_id"], "pass")
-                _cp_complete(lane["verify_behavior_task_id"], "pass")
+            _cp_complete(lanes[1]["verify_code_task_id"], "pass")
             ok = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
-            self.assertEqual((ok["verified"], ok["consensus"], len(ok["lanes"])), (True, "pass", 4))
+            self.assertEqual((ok["verified"], ok["consensus"], len(ok["lanes"])), (True, "pass", 3))
             # Archiving a spawned lane shrinks the panel: the recorded roster makes it fail closed.
             from hermes_cli.kanban_db_connect import connect_closing
 
@@ -1883,7 +1880,7 @@ class TestPublishPrApi(unittest.TestCase):
         from unittest import mock
 
         with isolated_hermes_home(stores=True) as home:
-            _cp_register(home, specs=("ws-pub",))
+            _cp_register(home, git_repo=True, specs=("ws-pub",))
             mod = _load_plugin_api()
             client = _client(mod)
             with mock.patch.object(mod._repos, "publish_pr", side_effect=AssertionError("must not publish")), \
@@ -1912,7 +1909,7 @@ class TestPublishPrApi(unittest.TestCase):
         from unittest import mock
 
         with isolated_hermes_home(stores=True) as home:
-            _cp_register(home, specs=("ws-pub",))
+            _cp_register(home, git_repo=True, specs=("ws-pub",))
             self._verified(home)
             mod = _load_plugin_api()
             client = _client(mod)
@@ -2257,9 +2254,8 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
                     self.assertEqual(client.post(url, json=payload).status_code, 422)
             self.assertEqual(client.post(url, json={"pr_number": 9}).status_code, 404)
             res = spawn_verification_pair("acme/svc", "ws-pan", 9, rigor="high", panel_models=TWO_VENDORS)
-            for lane in res["panel"]["lanes"]:
-                _cp_complete(lane["verify_code_task_id"], "pass", findings=["see holdout/s.md"])
-                _cp_complete(lane["verify_behavior_task_id"], "pass")
+            for card_id in res["spawned_cards"]:
+                _cp_complete(card_id, "pass", findings=["see holdout/s.md"])
             r = client.post(url, json={"workstream": "ws-pan", "pr_number": 9})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual((r.json()["consensus"], r.json()["merge_allowed"]), ("pass", True))

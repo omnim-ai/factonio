@@ -16,6 +16,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "publish_change": ("POST", "/publish-change"),
     "record_decision": ("POST", "/trail/decisions"),
     "refresh_gate": ("POST", "/changes/{slug}/{change_id}/refresh-gate"),
+    "rejection_dismissal": ("POST", "/v2/inbox/{item_id}/rejection"),
     "repo_settings": ("PATCH", "/repos/{slug}"),
     "retry_decision": ("POST", "/retry-decision"),
     "trail_audit": ("GET", "/trail/audit"),

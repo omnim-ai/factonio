@@ -1,5 +1,5 @@
-"""The owner's plan approval setting of one registered Repository (Domain Operations): ``ask`` makes every Build wait for
-the owner's approval of its exact plan, ``auto`` (the default) does not. It is stored in the Repository's registry entry
+"""The owner's plan approval setting of one registered Repository (Domain Operations): ``ask`` makes every Design and
+Build wait for the owner's approval of its exact plan, ``auto`` (the default) does not. It is stored in the Repository's registry entry
 apart from the generic editable fields, so no agent tool, `update_repo` call or Dashboard edit can name it, and other
 registry writes keep it. Turning it on starts a new enabling period, which older approvals do not match.
 """
@@ -40,7 +40,7 @@ def plan_policy(slug_or_full: str) -> dict[str, str]:
     repo = registered_repository(slug_or_full, get_repo)
     setting = stored_plan_approval(repo)
     if setting.policy == PLAN_APPROVAL_INVALID:
-        raise PlanRefused("The stored plan approval setting is invalid, so Build waits. The owner sets it with "
+        raise PlanRefused("The stored plan approval setting is invalid, so Design and Build wait. The owner sets it with "
                           f"`{policy_command(str(repo['repo']))} --set ask` or `--set auto`.")
     try:
         design = str(resolve_design_provider(repo_slug=str(repo["slug"]))["approval"])

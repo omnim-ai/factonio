@@ -16,18 +16,30 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
 
 1. **Define (`factonio:define`)** writes the **Specification** `spec.md` (criteria, plan, Unit DAG), the public **Acceptance Contract** `acceptance.md` and hidden prose **Holdouts** in `holdout/`.
    - Read the result with `hermes factonio plan review <repo> <workstream>` in your own terminal, with or without a Design. `plan status` says where the plan stands. A review alone is a preview and changes nothing.
-   - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Build starts until you approve its exact plan with `plan review <repo> <workstream> --choice approve`. This covers further Units, stacked Builds and Retries. Quick and skip-Define starts are refused.
+   - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Design or Build starts until you approve its exact plan with `plan review <repo> <workstream> --choice approve`. This covers a Design Arena, further Units, stacked Builds and Retries. A Define Arena can still write the plan. Quick and skip-Define starts are refused.
      - `--choice hold` keeps the plan waiting until you choose again. One approval covers every Unit of the unchanged plan.
+     - `--choice request-changes --why "<feedback>"` closes this exact plan to approval and returns it to Define in the same Workstream. One new Define Card gets your feedback, the original request and the obligations of its mode. New Design and Build work waits until you approve the replacement, even if its text is the same. No Retry is spent.
+     - If that Card cannot be created yet, for example while other Cards of the Workstream are open or it is paused, the request stays recorded and `plan status` says `changes_requested`. Repeat the same command with the same feedback to finish the delivery. It never creates a second Card for one request.
      - Any edit to `spec.md` or `acceptance.md`, a new Define result, or turning the setting off and on needs a fresh approval.
-     - Approving starts nothing. Continue the session that drives the Workstream, which requests the Build again. Work already created keeps running.
-     - It is separate from `design_approval`: neither one stands in for the other. The checkpoint covers Build only, so a Design can still start before you approve the plan.
+     - Approving starts nothing. Continue the session that drives the Workstream, which requests the Design or Build again. Work already created keeps running.
+     - It is separate from `design_approval`: neither one stands in for the other. The Design step below shows how the two combine.
 2. **Design, optional (`factonio:design`)** runs for UI (`has_ui: true` or on request). `design_provider: hermes` (default) builds HTML/CSS previews, `claude-design` uses the `claude` CLI, `design_provider: off` skips it.
    - `design_approval: ask` (default) waits for you before Build, `design_approval: auto` does not.
+   - While plan approval is on, a UI plan (`has_ui: true`, or any plan you asked a Design for) goes plan, then Design, then Build:
+
+     | `plan_approval` | `design_approval` | Before Build |
+     |---|---|---|
+     | `ask` | `ask` | You approve the plan, Design runs, you approve that Design |
+     | `ask` | `auto` | You approve the plan, then Design runs and completes |
+     | `auto` | either | No plan stop, and Design works as described above |
+
+     - Every Build of that plan waits, because Factonio cannot tell which of its Units touch the UI. A plan with no UI, or with `design_provider: off`, skips Design but never the plan approval.
+     - Only the newest Design counts, made for the approved plan. After a revision request or a changed plan, a new Design is needed. Each such Design Card writes its own `designs/<key>/` directory. Build links only that Card's directory, and Verify only the one its Build was given, unless you asked for a revision of it. Files left in `design/` release nothing.
    - Design delivers the smallest design you can approve and Build can implement without guessing: a binding `DESIGN.md`, self-contained HTML previews and rendered screenshots, scaled to the change.
 3. **Build, parallel (`factonio:build`)** runs each Unit as a `[build]` Card in its own Worktree. It reads `spec.md` and approved `design/`, never `holdout/`, and opens a Change (PR or MR).
 4. **Verify, isolated (`factonio:verify-code` + `factonio:verify-behavior`)** has two stages.
    - **Mechanical Verification (zero-LLM)** runs the [Harness](https://factonio.omnim.ai/docs/reference/glossary/#term-harness) (Doctor, required hooks, read-only probes, Gate Loosening checks) and **Formal Check** on the exact `head_sha` in a throwaway worktree, never the prose Holdouts.
-   - `gate_verify_on_ci` sets a CI pre-gate: `auto` waits for green CI only before `rigor: high` Verification Panels (multi-vendor check pairs), `always` before every AI check, `never` never. The **Merge Gate** still enforces CI.
+   - `gate_verify_on_ci` sets a CI pre-gate: `auto` waits for green CI only before `rigor: high` Verification Panels (multi-vendor Code Checks plus one Behavior Check), `always` before every AI check, `never` never. The **Merge Gate** still enforces CI.
    - Its `head_sha`-pinned `mechanical_verify` receipt goes to the Decision Trail (the decision log). A failed or pending one spawns no AI check.
    - A passing receipt earns the fast path: Behavior Check is skipped only when zero Holdouts exist.
    - **AI Verification** runs two isolated checks in parallel that skip what Mechanical Verification proved.
@@ -46,7 +58,7 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
 - `factonio_land_change` / `hermes factonio land-change` land only at the verified HEAD SHA (see the [CLI reference](cli-and-tools.md#cli-subcommands-hermes-factonio-)).
 - **Forge:** with your `gh auth` / `glab auth` token Factonio reads metadata, CI and issues, and pushes, opens, closes and merges PRs / MRs per `publish_policy` and `merge_policy`. `local` only merges verified branches into its default branch.
 - Both policies default to `ask`. A `pre_tool_call` hook blocks `factonio_land_change` / `factonio_publish_change` in the `factonio` worker profile and unattended, YOLO or approvals-off sessions.
-- Elsewhere it asks you to approve the exact call (`head_sha` included). Only approval, never a denial or timeout, authorizes it.
+- Elsewhere it asks you to approve the exact call (`head_sha`, Workstream and destination included). Only approval, never a denial or timeout, authorizes it.
 - Keep forge branch protection on.
 - **Stacked Changes:** a Build Card can stack on a parent Change (`base_branch` / `stack_parent_change_id`). After the parent lands, `factonio_restack_change` / `hermes factonio restack-change` rebase the open children in a throwaway Worktree and report `git patch-id` Verdict continuity.
 - **Absorbed children:** a child the forge already merged into the parent's branch has nothing left to restack. The parent may land on the default branch with its own Verify passed and recorded at the exact landed head (a legacy Verdict that records no head lands the parent alone). That landing then settles each tracked direct child that the forge merged into the parent branch no later, with its merge commit in that head. The forge must also attest, after the merge, that the parent landed on the default branch its gate saw and name the full merge or squash commit it put there. Only structured Build handoffs and publications locate or claim a child: a Change reference in Card text does neither. One `land_change` row (`result: merged`, `absorbed: true`) names the parent landing decision, both Changes, the child merge commit and the parent head. The child's Unit then reads Merged. A child merged later, into another branch or outside the landed head stays unsettled and still blocks Done. So does one already recorded closed, one with any recorded Build handoff or active publication naming another forge, host, repository, Change number or an unreadable URL, or any unreadable Build handoff (whatever its age). So does one that a Build or publication of another or an unknown Workstream names, whatever base it records. So does one whose proof cannot be read, or whose parent's head branch the forge does not attest is in the registered repository (a fork or unknown). An active publication of the repository whose recorded evidence cannot be read, or a registry or discovery failure after the parent's row is recorded, settles no child. Nothing else changes: the parent landing stands, and no child Verify, review or branch deletion is claimed.
@@ -58,6 +70,9 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
 - It feeds the inbox `need_you_count` and preview, `/status.attention`, each Workstream's `needs_you_count`, `needs` and status, and each Unit's `need`.
 - Others keep their actions, in `handled` (a Build Retry runs) or `maintenance` (`maintenance_count`, with a `lane_reason`).
 - A rejected Change needs a countersign only while its stored gate snapshot says `open` (an unlanded local branch counts) and no Build Retry runs.
+- **Not accepting a round:** beside Countersign, `Don't accept this round` leads to that exact review on the signed-in Hermes Dashboard (`/factonio?rejection=<item_id>&version=<version>`, a path to copy). Only `Confirm dismissal` there records it (`dismiss_rejection`). The item moves to `Being handled` with its evidence and `Undo dismissal` (`undo_rejection_dismissal`), which takes the same route.
+  - A dismissal removes the prompt and nothing else. The round stays rejected, landing stays blocked and no Retry starts. It never expires.
+  - It holds for that round only. A new round or a rerun asks again, even at the same head. A queued or running Build Retry takes precedence over both choices.
 - A failed forge read keeps the stored state. A merged, closed or unread Change is `maintenance`.
 - `POST /v2/refresh {}` re-checks, in the background, each countersign Change whose snapshot is missing or due.
 - An unapproved Harness needs you only while an active Workstream (a running, ready, todo, blocked or triage Card) uses it.
@@ -107,7 +122,7 @@ With `publish_policy: ask`, nothing reaches the forge until you approve. The [Ma
 
 ## Verification Panels (`rigor: high`)
 
-A high-Rigor Verify runs one isolated check pair per model of a multi-vendor `verify_panel`. The [Manual](https://factonio.omnim.ai/docs/learn/retries-panels-stacking-and-trail/#verification-panels) explains the consensus.
+A high-Rigor Verify runs one isolated Code Check per model of a multi-vendor `verify_panel` and one Behavior Check on the Verify model. It passes only when every lane does and the Code Checks span >= 2 known vendor families. Panels recorded earlier with a Behavior Check per model stay readable. The [Manual](https://factonio.omnim.ai/docs/learn/retries-panels-stacking-and-trail/#verification-panels) explains the consensus.
 
 - `rigor: "high"` applies per call or via `default_rigor: high`, failing closed below 2 vendor families.
 - `gate_verify_on_ci: auto` waits for green CI.
@@ -130,7 +145,7 @@ A Repository owner can add reviewers for one concern each, such as SDK compatibi
 
 An Arena runs rival candidates for a contested Specification or Design. The [Manual](https://factonio.omnim.ai/docs/learn/retries-panels-stacking-and-trail/#the-arena) explains the judge.
 
-- `factonio_spawn_arena` (`hermes factonio arena spawn`) spawns one Define or Design candidate per vendor family (>= 2, else it fails closed) and a judge that grafts the canonical artifact.
+- `factonio_spawn_arena` (`hermes factonio arena spawn`) spawns one Define or Design candidate per vendor family (>= 2, else it fails closed) and a judge that grafts the canonical artifact. While plan approval is on, a Design Arena and its judge need the approved plan.
 - `factonio_evaluate_arena` (`hermes factonio arena status`): read-only progress (`ready_for_synthesis`, `synthesized`).
 
 ## Formal backends

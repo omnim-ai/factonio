@@ -39,6 +39,7 @@ from .core import (
     publish_target as publish_target,
     ts_seconds as ts_seconds,
     unit_is_settled as unit_is_settled,
+    verified_base as verified_base,
     verdict_tone as verdict_tone,
 )
 from .holds import (
@@ -51,6 +52,7 @@ from .holds import (
 )
 from .units import (
     Scope as Scope,
+    block_display as block_display,
     build_unit,
     card_needs_attention,
     countersign_target as countersign_target,

@@ -4,8 +4,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..foundation.vocabulary import HOOK_KINDS, LAND_METHODS, TRIAGE_ACTIONS
+from ..foundation.vocabulary import DELIVERY_TARGETS, HOOK_KINDS, LAND_METHODS, TRIAGE_ACTIONS
 from .agent_tools_common import ALLOW_CLOSED_SCHEMA, CHANGE_ID_SCHEMA, UNIT_SCHEMA
+
+
+_TARGET_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "enum": list(DELIVERY_TARGETS),
+    "description": "Omit for direct delivery to the registered Repository. A Workstream with an integration branch must "
+    "name 'integration' (the configured fork, under the integration_* policies) or 'upstream' (under the Repository's "
+    "own policies); those deliveries are refused until they are available.",
+}
 
 
 SPAWN_BUILD_DESCRIPTION = (
@@ -40,6 +49,16 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
             "description": "Local-only Retry: seed the worktree branch at this previous attempt's branch tip "
             "(publish_policy ask only; never changes the target base or Stacking).",
         },
+        "retry_finding_ids": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^t_[A-Za-z0-9_]+#[1-9][0-9]*$"},
+            "minItems": 1,
+            "uniqueItems": True,
+            "description": "Request one Retry for these findings of the Unit's current Verify round, as "
+            "`<reporting Card id>#<finding number from 1>`: open `code` findings (blocking or not) or findings of a "
+            "specialist `reject`, required or advisory. The Build continues the reviewed Change or local branch. Any "
+            "ineligible id refuses the whole request; the Retry limit applies.",
+        },
         "repro_test_path": {
             "type": "string",
             "description": "Optional absolute path of the `bug` regression test from define (metadata.repro_test_path); "
@@ -61,7 +80,8 @@ CHANGE_GATE_DESCRIPTION = (
     "`blocker_category` (priority order `conflicts`, `review_threads`, `ci_failed`, `human_approval`, "
     "`ci_pending`), `human_approval` `approval_gates`, `review_automation_running`, `had_previous_passing_ci` "
     "(flake signal), tiered `trunk_drift` and `patch_continuity`; pass `stack_change_ids` to gate a whole "
-    "GitHub stack bottom-to-top in blocker-category order."
+    "GitHub stack bottom-to-top in blocker-category order. `merge_restriction` names the policy that still governs "
+    "landing; reading the gate never authorizes it."
 )
 
 
@@ -85,6 +105,7 @@ CHANGE_GATE_PARAMETERS: dict[str, Any] = {
             "default": False,
             "description": "Fetch the base branch and PR head into the registered checkout before drift checks.",
         },
+        "target": _TARGET_SCHEMA,
         "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
     },
@@ -136,6 +157,7 @@ LAND_CHANGE_PARAMETERS: dict[str, Any] = {
             "default": False,
             "description": "Fetch base/head into the registered checkout before drift and continuity checks.",
         },
+        "target": _TARGET_SCHEMA,
         "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
     },
@@ -164,6 +186,12 @@ PUBLISH_CHANGE_PARAMETERS: dict[str, Any] = {
         "base_branch": {"type": "string", "description": "Change base branch (defaults to the Repository default branch)."},
         "draft": {"type": "boolean", "default": False, "description": "Open the Change as a draft."},
         "remote": {"type": "string", "default": "origin", "description": "Git remote to push to."},
+        "target": _TARGET_SCHEMA,
+        "from_integration": {
+            "type": "boolean",
+            "default": False,
+            "description": "With target=upstream: publish the combined integration branch.",
+        },
         "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
     },

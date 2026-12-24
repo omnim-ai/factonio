@@ -806,6 +806,123 @@ class TestStackParent(unittest.TestCase):
         self.assertEqual(len(out), 3)
         return out
 
+    def _raw_run(self, home: Path, card: str, metadata: Any) -> None:
+        """A newer completed run of ``card`` with this very ``metadata`` text, and its completion event."""
+        import sqlite3
+
+        with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+            run = conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                               "VALUES (?, 'factonio', 'done', 3, 4, 'completed', ?)", (card, metadata)).lastrowid
+            conn.execute("INSERT INTO task_events (task_id, run_id, kind, created_at) VALUES (?, ?, 'completed', 4)", (card, run))
+
+    OWN = json.dumps({"repo": "acme/api", "pr_number": 700, "head_sha": HEAD})
+
+    def test_an_unreadable_newer_child_run_retracts_the_link_from_every_list(self):
+        for warm in (False, True):
+            with self.subTest(warm=warm), _home() as home:
+                self._pair(home)
+                self._seed(home, [_stacked("t_twin", "twin", 568, 2, pr_number=701)])
+                self._observe(568)
+                client = _client()[1]
+                if warm:
+                    self.assertEqual(self._everywhere(client), [self._linked(568)] * 3)
+                self._raw_run(home, "t_kid", '{"pr_number":')
+                self.assertEqual(self._everywhere(client) + self._everywhere(client), [self.ORDINARY] * 6)
+                self.assertEqual(self._reason(client, title="t_twin"), self._linked(568))  # only the uncertain Build
+                memo.clear()  # a restarted process restores the persisted view
+                self.assertEqual(self._everywhere(client), [self.ORDINARY] * 3)
+                self._raw_run(home, "t_kid", self.OWN)
+                self.assertEqual(self._everywhere(client), [self._linked(568)] * 3)
+
+    def _kid(self, client: Any) -> dict[str, Any]:
+        """``t_kid`` as only the detail serves it, with no raw run metadata on the wire."""
+        response = client.get(f"{API}/v2/workstreams/ws-s")
+        self.assertEqual((response.status_code, "pr_number" in response.text), (200, False))
+        kid: dict[str, Any] = next(u for u in response.json()["units"] if u["title"] == "t_kid")
+        return kid
+
+    def test_an_unreadable_newer_child_run_retracts_the_link_from_a_detail_read_first(self):
+        for warm in (False, True):
+            with self.subTest(warm=warm), _home() as home:
+                self._pair(home)
+                self._observe(568)
+                client = _client()[1]
+
+                before = self._kid(client) if warm else None
+                self._raw_run(home, "t_kid", '{"pr_number":')
+                kid = self._kid(client)
+                self.assertEqual((kid["key"], kid["state"], kid["queue_reason"]), ("pr:acme/api#700", "queued", self.ORDINARY))
+                if before is not None:
+                    self.assertEqual((before["queue_reason"], before["key"], before["state"]), (self._linked(568), kid["key"], kid["state"]))
+                self.assertEqual(self._kid(client), kid)
+
+    def test_only_a_newer_readable_target_of_the_same_build_settles_an_unreadable_run(self):
+        bad = '{"pr_number":'
+        for name, card, texts, linked in (
+            ("absent metadata is not unreadable", "t_kid", [None], True), ("an empty object is readable", "t_kid", ["{}"], True),
+            ("empty text", "t_kid", [""], False), ("a JSON array", "t_kid", ["[]"], False),
+            ("an older unreadable run", "t_kid", [bad, self.OWN], True), ("a newest unreadable run", "t_kid", [bad, self.OWN, bad], False),
+            ("then no metadata", "t_kid", [bad, None], False), ("then a run naming no target", "t_kid", [bad, '{"note": "ok"}'], False),
+            ("then a number without a repository", "t_kid", [bad, '{"pr_number": 700}'], False),
+            ("then a local handoff", "t_kid", [bad, json.dumps({"branch": "kid", "head_sha": HEAD})], True),
+            ("the parent's own Build", "t_par", [bad], False), ("another Unit's Build", "t_twin", [bad], True),
+        ):
+            with self.subTest(name), _home() as home:
+                self._pair(home)
+                self._seed(home, [_stacked("t_twin", "twin", None, 2, pr_number=701)])
+                self._observe(568)
+                for text in texts:
+                    self._raw_run(home, card, text)
+                self.assertEqual(self._reads(_client()[1]), [self._linked(568) if linked else self.ORDINARY] * 2)
+
+    def test_a_child_with_only_a_local_branch_is_linked_until_a_run_is_unreadable(self):
+        with _home() as home:
+            self._pair(home)
+            self._seed(home, [_stacked("t_new", "new", 568, 2, branch="new")])
+            self._observe(568)
+            client = _client()[1]
+            self.assertEqual(self._reason(client, title="t_new"), self._linked(568))
+            self._raw_run(home, "t_new", "{")
+            self.assertEqual(self._reason(client, title="t_new"), self.ORDINARY)
+
+    def test_growing_run_histories_add_no_query_and_linear_work(self):
+        from factonio.projections import stack_parent
+
+        def cost(children: int, history: int) -> tuple[int, int]:
+            statements = 0
+            real = ws.open_kanban
+
+            @contextlib.contextmanager
+            def opened() -> Iterator[Any]:
+                def count(_sql: str) -> None:
+                    nonlocal statements
+                    statements += 1
+
+                with real() as conn:
+                    conn.set_trace_callback(count)
+                    try:
+                        yield conn
+                    finally:
+                        conn.set_trace_callback(None)
+
+            with _home() as home:
+                self._pair(home)
+                self._seed(home, [_stacked(f"t_k{i}", f"k{i}", 568, 2 + i, pr_number=800 + i) for i in range(children)])
+                for i in range(children):
+                    for text in ["{"] * history:
+                        self._raw_run(home, f"t_k{i}", text)
+                self._observe(568)
+                with mock.patch.object(ws, "open_kanban", opened), \
+                        mock.patch.object(stack_parent, "_doubt", wraps=stack_parent._doubt) as doubts:
+                    response = _client()[1].get(f"{API}/v2/workstreams/ws-s")
+                self.assertEqual(response.status_code, 200)
+                self.assertGreater(statements, 0)
+                return statements, doubts.call_count
+
+        base = cost(2, 1)
+        self.assertEqual(cost(2, 40), base)
+        self.assertEqual(cost(12, 1), (base[0], base[1] + 10))
+
     def test_only_an_observation_of_the_served_parent_head_links_it(self):
         """Each mismatch is well inside the refresh deadline a snapshot of another head still has."""
         record, other = {"repo": "acme/api", "pr_number": 568}, "d" * 40

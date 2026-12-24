@@ -18,15 +18,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from ...foundation.store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
 from ...foundation.store_kanban import BoardUnavailable, mark_spawn_lock_held
-from ...foundation.store_kanban import (  # re-exports for the Decision Trail, which sits on config, not on the board
-    KANBAN_WORKSTREAM_COLUMN as KANBAN_WORKSTREAM_COLUMN,
-    StoreProblem as StoreProblem,
-    guarded_ro as guarded_ro,
-    open_kanban_ro as open_kanban_ro,
-    resolve_kanban_db_path as resolve_kanban_db_path,
-    sqlite_problem as sqlite_problem,
-    store_health as store_health,
-)
+from ...foundation.store_kanban import StoreProblem as StoreProblem  # re-export for `trail.pause`, which sits on config
 from ...foundation.store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
 from ...foundation.store_kanban import normalize_reasoning_effort as normalize_reasoning_effort  # re-export
 from ...foundation.validators import is_local_only_entry, normalize_repo
@@ -433,6 +425,14 @@ def live_plan_approval(repo_slug: str) -> PlanApproval:
     """The registered Repository's plan approval setting read now; one no longer registered is never ``auto``."""
     repo = get_repo(repo_slug)
     return PlanApproval(PLAN_APPROVAL_INVALID) if repo is None else stored_plan_approval(repo)
+
+
+def resolve_repo_slug(repo: Optional[str]) -> str:
+    """Map a registered `owner/repo` (or slug) to its slug; fall back to the raw value."""
+    raw = str(repo or "").strip()
+    with contextlib.suppress(Exception):  # an unreadable registry resolves nothing
+        return str((get_repo(raw) or {}).get("slug") or raw)
+    return raw
 
 
 def registered_repo_for_path(path: str | os.PathLike[str]) -> Optional[dict[str, Any]]:

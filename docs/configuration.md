@@ -28,7 +28,7 @@ Seven Hermes Auxiliary Model slots, one per Phase or helper ([Manual](https://fa
 | `factonio_summary` | Human-readable names and plain-English attention summaries (opt-in: `Off (not configured)` until set; never falls back to the profile default) | Low-cost fast model |
 | `factonio_evidence` | `Draft from session` evidence drafts for flagged Ledger rows (`POST /v2/trail/evidence-draft`; opt-in: off until set, never falls back to the profile default, no per-repository override). Unset: zero model calls, drafts use only the Trail and the card. Owner-only: a worker context never calls it | Low-cost fast model |
 
-- **Single-provider multi-vendor routers work out of the box:** with **Nous Portal (`nous`)**, **OpenRouter (`openrouter`)**, **Vertex (`vertex`)** or **Bedrock (`bedrock`)**, cross-vendor Verify and `rigor="high"` Verification Panels (multi-vendor check pairs) need no second provider.
+- **Single-provider multi-vendor routers work out of the box:** with **Nous Portal (`nous`)**, **OpenRouter (`openrouter`)**, **Vertex (`vertex`)** or **Bedrock (`bedrock`)**, cross-vendor Verify and `rigor="high"` Verification Panels (multi-vendor Code Checks, one Behavior Check) need no second provider.
 - Pick models from different vendor families on that provider, e.g. `nous` with `anthropic/claude-...` for `factonio_build` and `nous` with `openai/gpt-...` or `google/gemini-...` for `factonio_verify`.
 - Set the slots in `hermes model` → **Auxiliary Models** or Hermes Desktop **Settings → Model → Auxiliary**. `--phase build`, `verify-code` or `verify-behavior` shows one pass, and historical `implement` / `verify-diff` / `verify-blackbox` spellings are still read.
 
@@ -104,9 +104,9 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 - Also `factonio_update_repo` from chat, or `/factonio` (`PATCH /api/plugins/factonio/repos/<slug>`, which requires `"confirmed": true`).
 - Each update appends an immutable `update_repo` row to `trail.db` with the changed fields and the actor (`human` Dashboard, `cli`, `orchestrator` agent tool).
-- **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check`, `flag_audit` and `specialist_reviewers` ([written separately](#writing-the-policy-owner-only)). Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not. `plan_approval` (`auto` default, or `ask`) is set only with `hermes factonio plan policy <repo> --set ask|auto` ([pipeline](pipeline.md#the-four-phases)).
+- **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check`, `flag_audit`, the `integration_*` [fork settings](#integration-fork-owner-only) and `specialist_reviewers` ([written separately](#writing-the-policy-owner-only)). Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not. `plan_approval` (`auto` default, or `ask`) is set only with `hermes factonio plan policy <repo> --set ask|auto` ([pipeline](pipeline.md#the-four-phases)).
 - **Retry limits:** only `--max-retries N` / `max_retries` (an integer `>= 1`) on `add`, `update` / `edit`, `factonio_add_repo`, `factonio_update_repo` and `PATCH /repos/{slug}`, persisted as `max_retries` in `repos.json`.
-- The default is the global `default_max_retries` (3) Retries (repeat Build Cards) per Unit (scoped task). The first Build Card is free, and so is one that follows a passing Verify with no recorded rejection. Any other costs one Retry, which a later pass never refunds. Restarts, crashes, timeouts and handoffs of the same Card cost nothing.
+- The default is the global `default_max_retries` (3) Retries (repeat Build Cards) per Unit (scoped task). The first Build Card is free, and so is one that follows a passing Verify with no recorded rejection, unless it was requested for named findings (`retry_finding_ids`). Any other costs one Retry, which a later pass never refunds. Restarts, crashes, timeouts and handoffs of the same Card cost nothing.
 - The retired `--max-fix-rounds` / `max_fix_rounds` input and invalid values fail closed with no write (CLI exit `2` / `1`, tool `ok: false`, HTTP `422`).
 - **`overlap_rebase_policy`** (`strict` / `conflicts_only` / `inherit`): the Repository override, else the global default, else `strict`. `conflicts_only` reports trunk overlap as `overlap_allowed` only when GitHub reports the Change `MERGEABLE`.
 - Conflicts, workflow rebases and unknown mergeability stay blockers, and invalid config fails closed to `strict`.
@@ -115,6 +115,31 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 - **`o11y_check` / `flag_audit`** (`off` / `on`, default `off`): owner-only opt-ins via `--o11y-check` / `--flag-audit` on `add` and `update` / `edit`, or `PATCH /repos/{slug}`. No global (`config.yaml`) level.
 - An absent or invalid stored value reads as `off`. `/v2` reports them with `source` `repo`, `default` or `invalid`.
 - They are not clearable: `null`, `inherit` and other values fail with HTTP `422` and no write.
+
+## Integration fork (owner-only)
+
+Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. These settings only record the destination and its policies: fork delivery is not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
+
+```bash
+git -C ~/dev/app remote add fork git@github.com:me/app.git   # the remote must exist first
+hermes factonio update acme/app --integration-remote fork --integration-repo me/app
+hermes factonio update acme/app --integration-publish-policy auto   # merge stays ask
+hermes factonio update acme/app --clear-integration   # also --clear-integration-publish-policy / -merge-policy
+```
+
+| Field | Rule |
+|---|---|
+| `integration_remote` | Plain name of an existing remote of the registered checkout, never `origin`, a URL, path or ref |
+| `integration_repo` | The fork's `owner/repo` or nested GitLab path, different from the upstream in any letter case |
+| `integration_publish_policy`, `integration_merge_policy` | `ask` or `auto`, each `ask` by default. They never inherit the upstream or global policy |
+
+- The two names are set and cleared together. An omitted field keeps its value, `null` for either name clears both, and `null` for a policy resets only that policy.
+- Every fetch and push URL of the remote, after Git URL rewrites, must reach that one fork on the registered forge host and port.
+- `origin` must still fetch from and push to only the upstream.
+- A Git remote group (`remotes.<name>`) named like the fork remote or `origin` is refused, because Git would use the group instead of the remote.
+- SSH host aliases are not resolved, so they are refused. The check is offline and does not ask the forge whether the fork exists.
+- `local` Repositories cannot have these settings.
+- A change is saved only with its `update_repo` row in `trail.db`: if that row cannot be written, the change is rolled back (CLI exit `1`, HTTP `503`).
 
 ## Specialist reviewers
 

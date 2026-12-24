@@ -505,11 +505,12 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
 
     def test_local_branch_ready_to_publish_and_panel_consensus(self):
         target = {"repo": "acme/api", "branch": "feat/x", "head_sha": SHA}
-        lanes = [_wire(f"v{i}", "verify-code", at=2 + i, local_target=target, verdict="pass", panel_id="vp_1",
-                       panel_vendor=vendor) for i, vendor in enumerate(("openai", "anthropic"))]
+        lanes = [_wire(f"v{i}", phase, at=2 + i, local_target=target, verdict="pass", panel_id="vp_1",
+                       panel_vendor=vendor) for i, (phase, vendor) in enumerate((
+                           ("verify-code", "openai"), ("verify-code", "anthropic"), ("verify-behavior", "openai")))]
         cards = [_wire("b", "build", at=1, local_target=target), *lanes]
         passed = [{"decision": "verify_panel_consensus", "result": "pass", "ts": "2026-01-02T00:00:00Z",
-                   "evidence": {"panel_id": "vp_1", "lanes": ["v0", "v1"]}}]
+                   "evidence": {"panel_id": "vp_1", "lanes": ["v0", "v1", "v2"]}}]
         ws = self._ws(cards, trail=passed)
         self.assertEqual((ws["human_badge"], ws["human_turn"], ws["units"][0]["state"], ws["units"][0]["badge"],
                           ws["units"][0]["tone"]), ("Ready to publish", True, "human", "Ready to publish", "warn"))
@@ -522,7 +523,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((split["units"][0]["badge"], split["state"]), ("Rejected", "attention"))
         self.assertEqual(split["attention_subtitle"], {"text": "anthropic reject vs openai pass", "tone": "bad"})
         spawned = [{"decision": "spawn_verify", "ts": "2026-01-01T00:00:00Z",
-                    "evidence": {"panel_id": "vp_1", "expected_lane_count": 3, "panel_lanes": [{"task_id": "v9"}]}}]
+                    "evidence": {"panel_id": "vp_1", "expected_lane_count": 4, "panel_lanes": [{"task_id": "v9"}]}}]
         lanes[1]["verdict"] = "pass"
         short = self._ws(cards, trail=passed + spawned)
         self.assertEqual(short["units"][0]["badge"], "Inconclusive")
@@ -1244,7 +1245,7 @@ class TestWorkstreamsApi(unittest.TestCase):
 
 
 def _seed_governed(db_path: Path, workstream: str) -> None:
-    """One PR unit verified by a two-lane panel `vp_abc`, plus a done shared design card `t_g`."""
+    """One PR unit verified by a three-lane panel `vp_abc`, plus a done shared design card `t_g`."""
     now = time.time() - 1_000.0
     pr = {"repo": "omnim-ai/factonio", "pr_number": 7}
     with contextlib.closing(_init_kanban_db(db_path)) as conn:
@@ -1252,9 +1253,9 @@ def _seed_governed(db_path: Path, workstream: str) -> None:
                      skill="factonio:design", created_at=now - 10)
         _insert_card(conn, task_id="t_b", title="[build] U", workstream=workstream, session_id="s_gov",
                      skill="factonio:build", created_at=now, body="- Unit: `u1`\n", run_meta=pr, parents=("t_g",))
-        for i, vendor in enumerate(("openai", "anthropic")):
-            _insert_card(conn, task_id=f"t_v{i}", title="[verify:code] omnim-ai/factonio#7", workstream=workstream,
-                         session_id="s_gov", skill="factonio:verify-code", created_at=now + 2 + i,
+        for i, (role, vendor) in enumerate((("code", "openai"), ("code", "anthropic"), ("behavior", "openai"))):
+            _insert_card(conn, task_id=f"t_v{i}", title=f"[verify:{role}] omnim-ai/factonio#7", workstream=workstream,
+                         session_id="s_gov", skill=f"factonio:verify-{role}", created_at=now + 2 + i,
                          body=f"- Unit: `u1`\n- Verification panel: `vp_abc` (rigor=`high`, vendor=`{vendor}`, "
                               "model=`m`)\n", run_meta={**pr, "verdict": "pass"}, parents=("t_b",))
         conn.commit()
@@ -1284,7 +1285,7 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             _seed_governed(home / "kanban.db", self.T)
             consensus = trail.log_decision("verify_panel_consensus", workstream=self.T, phase="verify",
                                            actor="orchestrator", why="ok", result="pass",
-                                           evidence={"panel_id": "vp_abc", "lanes": ["t_v0", "t_v1"]})
+                                           evidence={"panel_id": "vp_abc", "lanes": ["t_v0", "t_v1", "t_v2"]})
             client = _api_client()
             expected = ("completed", [("Passed", True)])
             ws = self._summary(client)

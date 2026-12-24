@@ -18,10 +18,12 @@ function servedSummary(unit: UnitSummaryV2): RetrySummaryV2 | null | undefined {
   return ok ? s as RetrySummaryV2 : undefined
 }
 
+/** The current round's pending mark is a wait; an earlier round's is a result that was never recorded. */
 function Marks({ rounds }: { rounds: RetrySummaryV2['rounds'] }) {
-  const said = `Rounds, oldest to newest: ${rounds.map((r, i) => `${i + 1} ${stageStateWord(r)}`).join(', ')}`
+  const hint = (i: number) => (i === rounds.length - 1 ? 'waiting' : undefined)
+  const said = `Rounds, oldest to newest: ${rounds.map((r, i) => `${i + 1} ${stageStateWord(r, hint(i))}`).join(', ')}`
   return <span className="fc2-rt-marks" role="img" aria-label={said} title={said}>
-    {rounds.map((r, i) => <StateGlyph key={String(i)} state={r} />)}
+    {rounds.map((r, i) => <StateGlyph key={String(i)} state={r} hint={hint(i)} />)}
   </span>
 }
 

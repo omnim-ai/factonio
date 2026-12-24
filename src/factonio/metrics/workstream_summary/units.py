@@ -79,6 +79,12 @@ def is_hard_block(card: Card) -> bool:
     return status == "triage" or (status == "blocked" and card.get("block_kind") != "needs_input")
 
 
+def block_display(card: Card) -> Optional[str]:
+    """What the current block of ``card`` is: ``needs_input`` (a question to the owner), ``blocked`` (any other block,
+    and triage whatever kind it kept), ``None`` when nothing blocks it."""
+    return "needs_input" if needs_input(card) else "blocked" if is_hard_block(card) else None
+
+
 def is_superseded_block(card: Card, unit_cards: Iterable[Card]) -> bool:
     return is_hard_block(card) and norm_phase(card) in UNIT_PHASES and _is_superseded_in_unit(card, unit_cards)
 

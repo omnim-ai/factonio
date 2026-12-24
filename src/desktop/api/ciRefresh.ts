@@ -75,7 +75,7 @@ interface Sub { evidence: readonly CiEvidence[]; demand: boolean; readonly liste
 interface RefreshDeps { readonly ctx: PluginContext; readonly client: QueryClient; readonly status: Status }
 
 const doc = (): Document | undefined => (globalThis as { document?: Document }).document
-const visible = (): boolean => doc()?.visibilityState !== 'hidden'
+export const visible = (): boolean => doc()?.visibilityState !== 'hidden'
 
 export class CiSchedule {
   private readonly subs = new Set<Sub>()

@@ -73,6 +73,8 @@ from .commands_repos import (
     handle_models,
     handle_panel,
     handle_remove,
+    integration_kwargs,
+    integration_line,
     max_retries_label,
     opt_ins_line,
     rebuild_command_kwargs,
@@ -169,7 +171,7 @@ def _refuse_in_worker(command: str, as_json: bool) -> None:
 
 
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..repos import add_repo
+    from ..repos import RegistryUnavailableError, add_repo
 
     policy_kwargs = {
         k: getattr(args, k)
@@ -178,6 +180,9 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     }
     policy_kwargs.update(retry_limit_kwargs(args))
     try:
+        fork = integration_kwargs(args)
+        _refuse_owner_only_in_worker(fork, as_json)
+        policy_kwargs.update(fork)
         if "overlap_rebase_policy" in policy_kwargs:
             strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
         policy_kwargs.update(rebuild_command_kwargs(args))
@@ -193,7 +198,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
             forge=args.forge,
             **policy_kwargs,
         )
-    except ValueError as exc:
+    except (RegistryUnavailableError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
         emit_json(res)
@@ -211,6 +216,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
     print(f"  Generated rebuild: {rebuild_command_label(r)}")
     print(opt_ins_line(r))
+    print(integration_line(r))
 
 
 def _parser_update(sub: Any) -> Any:
@@ -223,16 +229,17 @@ def _parser_update(sub: Any) -> Any:
 
 
 def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..repos import RepoNotFoundError, update_repo
+    from ..repos import RegistryUnavailableError, RepoNotFoundError, update_repo
 
     flag_map = {field: getattr(args, field, None) for field in UPDATE_FIELDS}
     kwargs = {k: v for k, v in flag_map.items() if v is not None}
     kwargs.update(retry_limit_kwargs(args))
     try:
+        kwargs.update(integration_kwargs(args))
         kwargs.update(rebuild_command_kwargs(args))
         _refuse_owner_only_in_worker(kwargs, as_json)
         res = update_repo(args.repo, actor="cli", **kwargs)
-    except (RepoNotFoundError, ValueError) as exc:
+    except (RegistryUnavailableError, RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
         emit_json(res)
@@ -253,6 +260,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     )
     print(f"  Generated rebuild: {rebuild_command_label(r)}")
     print(opt_ins_line(r))
+    print(integration_line(r))
 
 
 def _parser_remove(sub: Any) -> Any:
@@ -811,7 +819,7 @@ def _parser_plan(sub: Any) -> Any:
     p = sub.add_parser(
         "plan",
         help="Read and decide on a Workstream's completed Specification (review, owner), show its state (status), or "
-             "whether Build waits for that decision (policy).",
+             "whether Design and Build wait for that decision (policy).",
     )
     return build_plan_parser(p)
 

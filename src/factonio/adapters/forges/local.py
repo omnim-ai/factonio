@@ -19,6 +19,7 @@ from typing import Optional
 
 from ...foundation.git_cli import dirty_status_entries, run_git, run_git_ro
 from ...foundation.ports import (
+    ChangeBase,
     ChangeId,
     ChangeMerge,
     ChangeState,
@@ -335,6 +336,8 @@ class LocalForgeAdapter:
 
     def create_change(self, req: CreateChangeReq) -> ChangeSummary:
         """A local Change already exists as its branch: confirm it is exactly ``head_sha`` and describe it."""
+        if req.source_repo not in (None, req.repo):
+            raise ValueError("the local forge has no cross-repository Changes")
         cwd = _cwd(req.checkout)
         branch = str(validate_change_id(req.head_branch, forge=self.id, field="head_branch"))
         base = validate_branch_field(req.base_branch, "base_branch")
@@ -473,6 +476,9 @@ class LocalForgeAdapter:
 
     def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
         raise ForgeError("a local branch has no forge merge record")
+
+    def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
+        raise ForgeError("a local branch has no forge diff")
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         return None

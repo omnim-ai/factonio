@@ -13,20 +13,19 @@ import { openExternalUrl } from '../../api/host'
 import { laneOf } from '../../api/lanes'
 import { RETRY_KIND, RETRY_STAGE, gateHref, inspectorHref, specialistsHref } from '../../api/routes'
 import { useEffect, useRef, useState } from '../../api/runtime'
-import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
-import { CiNote, LastChecked, STALE_GATE, ciDerived, gateHead, lastOf, useCiView } from '../../components/CiEvidence'
+import { CiNote, LastChecked, STALE_GATE, ciGateWord, gateHead, lastOf, useCiView } from '../../components/CiEvidence'
 import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { Cell, RunningGlyph, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
-import { Glyph } from '../../components/Glyph'
-import { GATE_SETTLED, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
+import { GATE_SETTLED, StateGlyph, UNCONFIRMED, capitalized, gateIdle, hintOf, stageIdle, stageStateWord, stageView } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
+import type { StageHint } from '../../components/Spine'
 import type { ActionV2, CheckV2, InboxItemV2, MergeGateV2, RetryLimitDetailV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
 import { DashLink, NavLink } from './NavLink'
 import { RETRY_NAME, RetryDetail, RetryLive, RetryMark, retryView, servedRetryDetail } from './RetryStage'
 import { SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, hasNonGreen, specialistView } from './Specialists'
-import { LaneRow, aiLanes, cardLane, isBuild, isVerify, newestCards } from './SpineLanes'
+import { LaneRow, aiLanes, cardLane, isBuild, newestCards } from './SpineLanes'
 import type { Tax } from './SpineLanes'
 import { AiHistory, BuildHistory, MechHistory } from './StageHistory'
 import { BuildRows, CheckRows, MechRows, Panel, WaitingLine, hasPanel, keyedChecks, stateWord, undecided, waitingPhases } from './StageRows'
@@ -34,7 +33,7 @@ import { BuildRows, CheckRows, MechRows, Panel, WaitingLine, hasPanel, keyedChec
 export type StageCode = StageV2['stage']
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
-const LIVE: ReadonlySet<string> = new Set(['running', 'fail', 'warn'])
+const LIVE: ReadonlySet<string> = new Set(['running', 'fail', 'needs_input', 'warn'])
 /** A live strip lists at most this many checks that are not green. */
 const LIVE_MAX = 3
 
@@ -59,7 +58,7 @@ function CheckList({ ctx, checks, last = null }: { ctx: PluginContext; checks: r
   const old = last?.historical === true
   return <ul className="fc2-ck-list">
     {keyedChecks(checks).map(([key, c]) => <li key={key} className="fc2-ck" data-state={old ? 'pending' : c.state} data-name={c.name}>
-      <StateGlyph key="g" state={old ? 'pending' : c.state} label={`${c.name} ${old ? lastOf(last, stateWord(c.state)) : stageStateWord(c.state)}`} />
+      <StateGlyph key="g" state={old ? 'pending' : c.state} hint={old ? UNCONFIRMED : 'waiting'} label={`${c.name} ${old ? lastOf(last, stateWord(c.state)) : stageStateWord(c.state, 'waiting')}`} />
       <code key="n" className="fc2-mono">{c.name}</code>
       <span key="x" className="fc2-ck-x">
         {c.duration_seconds == null ? null : <span key="d">{fmtDur(c.duration_seconds)}</span>}
@@ -95,45 +94,32 @@ function chips(unit: UnitDetailV2, stage: StageV2): string[] {
   return unit.merge_gate?.stale === true ? ['Stale'] : []
 }
 
-/** Served evidence for a stage, in this round or an earlier one (newest Build card; a receipt or harness / formal
- * rows; check cards or a panel; a Merge Gate snapshot): a pending stage with any reads `Waiting`, else `Not started`. */
-function hasEvidence(unit: UnitDetailV2, code: StageCode): boolean {
-  if (code === 'build') return newestCards(unit).some(isBuild)
-  if (code === 'mechanical_verification') return mechChecks(unit).length > 0 || unit.rounds.some(r => r.mechanical != null)
-  if (code === 'ai_verification') return unit.panel !== null || unit.rounds.some(r => r.cards.some(isVerify))
-  return unit.merge_gate !== null
+/** A stage's served hint; an older backend's Build the dispatcher stopped after crashes is `blocked` too. */
+function stageHint(unit: UnitDetailV2, s: StageV2): StageHint {
+  const hint = hintOf(unit, s.stage)
+  return hint === undefined && s.stage === 'build' && newestCards(unit).some(c => isBuild(c) && c.crash_stop != null) ? 'blocked' : hint
 }
-
-/** A stage's status word; a Build the dispatcher stopped after crashes is `Blocked` (nothing rejected it). */
-const stageWord = (unit: UnitDetailV2, s: StageV2) =>
-  (s.stage === 'build' && s.status === 'fail' && newestCards(unit).some(c => isBuild(c) && c.crash_stop != null) ? 'Blocked' : stateWord(s.status))
 
 interface StateView { glyph: ReactNode; word: string; tone: string | undefined }
 
-/** The Merge Gate's word: the served `merge_state` label (`Held`, `Ready to merge`, …). A backend without it: none for
- * a `pass` gate (it may be green yet unmerged), else `fallback`, the stage's own word. */
-function gateWord(unit: UnitDetailV2, s: StageV2, taxonomy: Tax, fallback: string): string {
-  if (typeof unit.merge_state === 'string') return taxonomyLabel(taxonomy, 'merge_states', unit.merge_state)
-  return s.status === 'pass' ? '' : fallback
-}
+/** A row's text tone: a pending stage holds while it waits and is idle before it starts. */
+const rowTone = (status: string, hint: StageHint) =>
+  (status === 'pending' ? hint === 'waiting' ? 'hold' : 'idle' : status === 'needs_input' ? 'warn' : status)
 
-/** The stage's glyph and visible word from its served status (and, for `pending`, whether anything is served); the
- * Merge Gate's word is its served `merge_state` label. */
+/** The stage's glyph and visible word from its served status and hint; the Merge Gate's word is its served
+ * `merge_state` label. */
 function stateView(unit: UnitDetailV2, s: StageV2, taxonomy: Tax, ci: CiView | null): StateView {
   const name = (word: string) => [s.label, word.toLowerCase()].filter(Boolean).join(' ')
-  const say = (fallback: string) => (s.stage === 'merge_gate' ? gateWord(unit, s, taxonomy, fallback) : fallback)
+  // Without a word of its own a `pass` Merge Gate says nothing: it may be green yet unmerged.
+  const say = (fallback: string) => (s.stage === 'merge_gate' ? ciGateWord(unit, s.status, ci, taxonomy) ?? (s.status === 'pass' ? '' : fallback) : fallback)
   if (s.stage === 'merge_gate' && ci?.historical === true) {
     // Historical CI: a static ring, never a running or verdict glyph; CI-derived status reads the CI word.
-    const word = ci.word !== null && ciDerived(unit) ? ci.word : say(stateWord(s.status))
-    return { glyph: <span className="fc2-spine-step" data-tone="muted" data-state="pending"><Glyph kind="ring" label={name(word)} /></span>, word, tone: 'hold' }
+    const word = say(stateWord(s.status))
+    return { glyph: <StateGlyph state="pending" hint={UNCONFIRMED} label={name(word)} />, word, tone: 'hold' }
   }
-  if (s.status === 'pending') {
-    const waiting = hasEvidence(unit, s.stage)
-    const word = say(waiting ? 'Waiting' : 'Not started')
-    return { glyph: <span className="fc2-spine-step" data-tone="muted" data-state="pending"><Glyph kind={waiting ? 'half' : 'ring'} label={name(word)} /></span>, word, tone: waiting ? 'hold' : 'idle' }
-  }
-  const word = say(stageWord(unit, s))
-  return { glyph: <StateGlyph state={s.status} label={name(word)} />, word, tone: s.status }
+  const hint = stageHint(unit, s)
+  const word = say(capitalized(stageView(s.status, hint).word))
+  return { glyph: <StateGlyph state={s.status} hint={hint} label={name(word)} />, word, tone: rowTone(s.status, hint) }
 }
 
 /** CI, Reviews, Branch: an `info` cell gets the running mark. Historical evidence: `Last: <word>`, no glyph. */
@@ -172,7 +158,7 @@ const More = ({ children }: { children: string }) => <p className="fc2-sp-more">
 function BuildDetail({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Tax }) {
   const started = newestCards(unit).some(isBuild)
   return [
-    started ? <BuildRows key="r" unit={unit} taxonomy={taxonomy} /> : <More key="n">{'Not started. Build begins when the unit is planned.'}</More>,
+    started ? <BuildRows key="r" unit={unit} taxonomy={taxonomy} /> : <More key="n">{stageIdle(unit, 'build')}</More>,
     <BuildHistory key="h" unit={unit} taxonomy={taxonomy} />,
   ]
 }
@@ -180,10 +166,9 @@ function BuildDetail({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Tax }) 
 function MechDetail({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   const rows = mechChecks(unit)
   const current = unit.rounds.at(-1)?.mechanical != null || rows.length > 0
-  const idle = unit.rounds.length > 1 ? 'Not started in this round yet.' : 'Not started. It runs the approved harness commands and the Formal Check when Build finishes.'
   const open = notGreen(rows)
   return [
-    current ? <MechRows key="r" unit={unit} /> : <More key="n">{idle}</More>,
+    current ? <MechRows key="r" unit={unit} /> : <More key="n">{stageIdle(unit, 'mechanical_verification')}</More>,
     <CheckList key="l" ctx={ctx} checks={open} />,
     ...keyedChecks(open.filter(c => c.repro_command)).map(([key, c]) => <CopyCommand key={`r/${key}`} ctx={ctx} command={c.repro_command ?? ''} what="repro command" />),
     unit.fast_path ? <More key="f">{'Fast path earned: Code Check runs in fast-path mode.'}</More> : null,
@@ -199,10 +184,9 @@ function StageActions({ ctx, unit, stage }: { ctx: PluginContext; unit: UnitDeta
 }
 
 function AiDetail({ ctx, unit, taxonomy }: Omit<StageProps, 'stage'>) {
-  const idle = unit.rounds.length > 1 ? 'Not started in this round yet.' : 'Not started. Code Check and Behavior Check run after Mechanical Verification.'
   const empty = unit.panel === null && aiLanes(unit).length === 0 && waitingPhases(unit, taxonomy).length === 0
   return [
-    empty ? <More key="n">{idle}</More> : <AiRows key="r" unit={unit} taxonomy={taxonomy} all />,
+    empty ? <More key="n">{stageIdle(unit, 'ai_verification')}</More> : <AiRows key="r" unit={unit} taxonomy={taxonomy} all />,
     <StageActions key="a" ctx={ctx} unit={unit} stage="ai_verification" />,
     <AiHistory key="h" unit={unit} taxonomy={taxonomy} />,
   ]
@@ -223,11 +207,11 @@ function GateFacts({ gate, ci }: { gate: MergeGateV2; ci: CiView | null }) {
   </p>
 }
 
-function GateDetail({ ctx, unit, live, ci }: { ctx: PluginContext; unit: UnitDetailV2; live: boolean; ci: CiShownAt }) {
+function GateDetail({ ctx, unit, taxonomy, live, ci }: Omit<StageProps, 'stage'> & { live: boolean }) {
   const g = unit.merge_gate
   const v = ci.view
   const lead = [<CiNote key="ci" view={v} />, <LastChecked key="t" view={v} nowMs={ci.nowMs} />]
-  if (g === null) return [...lead, <More key="n">{gateIdle(unit)}</More>, <StageActions key="a" ctx={ctx} unit={unit} stage="merge_gate" />]
+  if (g === null) return [...lead, <More key="n">{gateIdle(unit, taxonomy)}</More>, <StageActions key="a" ctx={ctx} unit={unit} stage="merge_gate" />]
   const rows = checksOf(unit, 'ci')
   const open = notGreen(rows)
   return [
@@ -245,7 +229,7 @@ function DetailBody(p: StageProps) {
   if (p.stage.stage === 'build') return <BuildDetail unit={p.unit} taxonomy={p.taxonomy} />
   if (p.stage.stage === 'mechanical_verification') return <MechDetail ctx={p.ctx} unit={p.unit} />
   if (p.stage.stage === 'ai_verification') return <AiDetail {...p} />
-  return <GateDetail ctx={p.ctx} unit={p.unit} live={LIVE.has(p.stage.status)} ci={p.ci} />
+  return <GateDetail ctx={p.ctx} unit={p.unit} taxonomy={p.taxonomy} live={LIVE.has(p.stage.status)} ci={p.ci} />
 }
 
 /** Escape closes an open stage's detail (and stops there); other keys pass through to the host. */

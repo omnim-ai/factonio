@@ -10,7 +10,8 @@ import { Disclosure } from '../../components/Disclosure'
 import { Glyph } from '../../components/Glyph'
 import { KeyValue } from '../../components/KeyValue'
 import { shortSha } from '../../pure/formatters'
-import type { SpecialistHistoryV2, SpecialistReviewV2, SpecialistReviewerV2 } from '../../types/api.generated'
+import type { InboxItemV2, SpecialistHistoryV2, SpecialistReviewV2, SpecialistReviewerV2 } from '../../types/api.generated'
+import { RejectionChoice, besideChoice, rejectionChoice } from '../inbox/RejectionChoice'
 import { VendorChip } from './Rounds'
 import { Actions } from './StagePanels'
 
@@ -76,10 +77,11 @@ function EarlierRound({ past, current }: { past: SpecialistHistoryV2; current: s
   </div>
 }
 
-/** The section; `focus` (a changing truthy value) scrolls to and focuses it (`Go to Specialist reviews`), as does
+/** The section, with the round's owner choice (`item`: its inbox item) beside its Countersign; `focus` (a changing truthy value) scrolls to and focuses it (`Go to Specialist reviews`), as does
  * `routed` turning true (a sidebar link to `?section=specialist_reviews`, once the section mounts). */
-export function SpecialistReviews({ ctx, review, focus, routed = false }: { ctx: PluginContext; review: SpecialistReviewV2; focus: unknown; routed?: boolean }) {
+export function SpecialistReviews({ ctx, review, item, focus, routed = false }: { ctx: PluginContext; review: SpecialistReviewV2; item?: InboxItemV2 | undefined; focus: unknown; routed?: boolean }) {
   const ref = useFocusWhen<HTMLElement>(focus, routed)
+  const acts = besideChoice(item, review.actions)
   return <section ref={ref} id={SECTION_ID} className="fc2-sec" aria-labelledby="fc2-sr-h" data-section="specialist-reviews" data-state={review.state} tabIndex={-1}>
     <div key="h" className="fc2-sec-head">
       <h3 key="t" id="fc2-sr-h">{'Specialist reviews'}</h3>
@@ -89,7 +91,9 @@ export function SpecialistReviews({ ctx, review, focus, routed = false }: { ctx:
     <Facts key="f" review={review} />
     {review.reviewers.length === 0 ? null : <ReviewerResults key="l" idBase="fc2-sr-current" rows={review.reviewers} />}
     {review.countersign_id === null ? null : <p key="cs" className="fc2-note" data-countersign={review.countersign_id}>{`Countersigned by the owner · record ${review.countersign_id}`}</p>}
-    {review.actions.length === 0 ? null : <div key="a" className="fc2-sr-acts"><Actions ctx={ctx} actions={review.actions} emphasis={review.countersignable} /></div>}
+    {review.actions.length === 0 ? null : <div key="a" className="fc2-sr-acts"><RejectionChoice ctx={ctx} item={item}>
+      {acts.length === 0 ? null : <Actions ctx={ctx} actions={acts} emphasis={review.countersignable && rejectionChoice(item) === null} />}
+    </RejectionChoice></div>}
     {review.history.map(h => <EarlierRound key={h.id} past={h} current={review.round?.head_sha ?? review.head_sha} />)}
   </section>
 }

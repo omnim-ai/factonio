@@ -172,6 +172,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-item-act { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 400px; padding: 6px 8px; }
 .fc2-item-body { display: flex; flex-direction: column; gap: 12px; margin: 4px 4px 0; padding: 12px 8px 8px 33px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); }
 .fc2-item-context { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; }
+/* A rejection's review and round, over what failed. */
+.fc2-item-review { display: block; color: var(--fc2-fg-1); font-weight: 600; overflow-wrap: anywhere; }
 .fc2-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 /* The one filled action of a page detail: the first served action of the selected needs-you item. */
 :is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"] > .fc2-act:first-child:not(.fc2-confirm) .fc2-btn:is([data-action="run"], [data-action="hold"], [data-action="open-confirm"]) { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }
@@ -254,9 +256,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-audit-link { color: var(--fc2-fg-2); font-weight: 400; }
 .fc2-ws > .fc2-audit-link { margin: 0 8px 6px; }
 .fc2-units { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
-.fc2-unit-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 4px 8px; border: 0; border-top: 1px solid var(--fc2-line); background: none; color: inherit; font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-unit-row { position: relative; display: flex; align-items: center; gap: 10px; box-sizing: border-box; width: 100%; min-height: 32px; padding: 4px 8px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-unit-row:hover { background: var(--fc2-bg-2); }
-.fc2-unit-row:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-unit-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc2-unit-state { flex: none; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-ws .fc2-done, .fc2-sec .fc2-done { border-top: 1px solid var(--fc2-line); }
@@ -267,19 +268,19 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* == fc2:work-deps == A Queued unit's served reason line, and the selected workstream's plan table (Unit dependencies). */
 .fc2-unit-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
 /* A row with a reason line: spine, title and state share the first 20px line. */
-.fc2-unit-row:has(> .fc2-unit-text) { align-items: flex-start; }
-.fc2-unit-row:has(> .fc2-unit-text) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
-.fc2-unit-text > .fc2-unit-title { line-height: 20px; }
+.fc2-unit-row:has(.fc2-unit-reason) { align-items: flex-start; }
+.fc2-unit-row:has(.fc2-unit-reason) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
 .fc2-unit-reason { display: block; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); white-space: normal; overflow-wrap: anywhere; }
 /* A linked reference in a reason sentence: a 24px target on the sentence's own line height. */
 .fc2-link.fc2-parent-ref { justify-content: center; min-width: 24px; margin: -5px 0; white-space: nowrap; }
-/* A row whose reason holds a link: the title button covers the row, the link sits above it. */
-.fc2-unit-row--link { position: relative; box-sizing: border-box; }
+/* The title button covers its whole row; a link in the reason sits above it. */
 .fc2-unit-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; line-height: 20px; text-align: left; cursor: pointer; }
 .fc2-unit-open::after { content: ""; position: absolute; inset: 0; }
 .fc2-unit-open:focus-visible { outline: none; }
 .fc2-unit-open:focus-visible::after { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-unit-row--link .fc2-parent-ref { position: relative; z-index: 1; }
+/* The raw dark accent reads below 4.5:1 on the selected row, so dark mixes it toward the text colour there. */
+.fc2-unit-row[data-current="true"] .fc2-parent-ref { color: light-dark(var(--fc2-accent-text), color-mix(in srgb, var(--fc2-accent-text) 60%, var(--fc2-fg-0))); }
 .fc2-unit-ref { color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-deps { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
 .fc2-deps th { padding: 4px 8px; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-2); text-align: left; white-space: nowrap; }
@@ -333,6 +334,10 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-card { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 28px; padding: 2px 8px; border-left: 2px solid var(--fc2-line); }
 .fc2-card-status { min-width: 56px; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-card-title { flex: 1 1 200px; min-width: 0; }
+.fc2-cards :is(.fc2-card-status, .fc2-card-title).fc2-tone { gap: 6px; }
+/* A card's or lane's stopped state: its words mixed to stay AA in light, its mark in the full state tone. */
+.fc2-cards .fc2-tone:is([data-tone="warn"], [data-tone="bad"]) { color: color-mix(in srgb, var(--fc2-ink) 53%, var(--fc2-fg-0)); }
+.fc2-cards .fc2-tone:is([data-tone="warn"], [data-tone="bad"]) > .fc2-g { color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); }
 .fc2-timer { font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; color: var(--fc2-fg-1); }
 .fc2-timer[data-live="true"] { color: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-recap { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 12px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
@@ -403,7 +408,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-pick-text { flex: 1 1 auto; min-width: 0; }
 .fc2-pick-title { display: block; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc2-pick-sub { display: block; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc2-unit-row:is([aria-current="true"], [data-current="true"]), .fc2-ws[data-current="true"] > .fc2-ws-head { background: var(--fc2-sel); }
+.fc2-unit-row[data-current="true"], .fc2-ws[data-current="true"] > .fc2-ws-head { background: var(--fc2-sel); }
 .fc2-ws[data-current="true"] > .fc2-ws-head { border-radius: var(--fc2-r2); }
 .fc2-work-item { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-work-item[data-needs="true"] { border-color: color-mix(in srgb, var(--fc2-warn) 35%, var(--fc2-line)); }
@@ -420,7 +425,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
   .fc2-work[data-picked="true"] > .fc2-work-list { display: none; }
   .fc2-work[data-picked="false"] > .fc2-work-detail { display: none; }
   /* Stacked: the default selection has no detail on screen, so no row reads as current. */
-  .fc2-work[data-picked="false"] :is(.fc2-pick, .fc2-unit-row):is([aria-current="true"], [data-current="true"]):not(:hover) { background: none; }
+  .fc2-work[data-picked="false"] :is(.fc2-pick[aria-current="true"], .fc2-unit-row[data-current="true"]):not(:hover) { background: none; }
 }
 @media (forced-colors: active) {
   .fc2-picks, .fc2-work-item, .fc2-report { border-color: CanvasText; }
@@ -782,6 +787,21 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-item[data-variant="rail"] .fc2-iv-resp { gap: 6px; }
 /* An opened rail item's actions sit in its card, after the brief, aligned with it. */
 .fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }
+/* A rejected round's owner choice: the effect, the equal outline pair (dismiss or undo, then Countersign), the handoff. */
+.fc2-rej { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
+.fc2-rej > p { margin: 0; overflow-wrap: anywhere; }
+.fc2-rej-status:empty { position: absolute; }  /* no gap, yet still a live region */
+.fc2-rej-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; min-width: 0; max-width: 100%; }
+.fc2-rej-row .fc2-btn { max-width: 100%; white-space: normal; text-align: left; }
+.fc2-rej .fc2-rej-row > :is(.fc2-item-act, .fc2-acts) { min-width: 0; max-width: 100%; margin: 0; padding: 0; }
+.fc2-rej-na { margin: 0; }
+.fc2-rej-hand { display: flex; flex-direction: column; align-items: stretch; gap: 8px; align-self: stretch; min-width: 0; margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--fc2-line); }
+.fc2-rej-hand > p { margin: 0; }
+.fc2-rej-h { margin: 0; font-size: inherit; font-weight: 600; }
+.fc2-rej-terms { margin: 0; padding-left: 12px; border-left: 2px solid var(--fc2-line-2); color: var(--fc2-fg-1); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fc2-rej-path { display: flex; flex-direction: column; gap: 4px; }
+.fc2-rej-path textarea.fc2-in { width: 100%; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); overflow-wrap: anywhere; resize: vertical; }
+.fc2-item[data-variant="rail"] .fc2-item-main > :is(.fc2-rej, .fc2-rej-na) { padding: 2px 8px 6px 27px; }
 /* An open item reads as one block, as an open unit does: the same tint, nothing else. */
 .fc2-item[data-variant="rail"][data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
 .fc2-item[data-variant="rail"] .fc2-iv-more .fc2-disc-body:not([hidden]) { padding: 2px 0 8px; }
@@ -1081,6 +1101,9 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp--framing .fc2-sp-row > .fc2-chev { margin-top: 3px; }
 .fc2-sp--framing .fc2-sp-name { flex-wrap: wrap; gap: 0 6px; }
 .fc2-sp-word { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 400; white-space: nowrap; }
+.fc2-sp-word:is([data-tone="warn"], [data-tone="bad"]) { color: color-mix(in srgb, var(--fc2-tone) 53%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-sp-word[data-tone="warn"] { --fc2-tone: var(--fc2-warn); }
+.fc2-sp-word[data-tone="bad"] { --fc2-tone: var(--fc2-bad); }
 /* Settled Define and Design: one line of two controls (label, then its glyph; a skipped step says so), the opened
    step's detail under the whole line. */
 .fc2-sp--pair { display: flex; flex-wrap: wrap; gap: 0 12px; padding: 0 0 2px 3px; }
@@ -1171,6 +1194,7 @@ ${IDLE}::after {
   .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-state { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }
 .fc2-sp-stage[data-stage="retry_limit"][data-tone="warn"] .fc2-sp-state, .fc2-rl[data-tone="warn"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-warn) 45%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-rl[data-tone="fail"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-bad) 53%, var(--fc2-fg-0)); font-weight: 500; }
 .fc2-rl-say, .fc2-rl-more { margin: 0; color: var(--fc2-fg-1); line-height: 16px; text-wrap: pretty; }
 .fc2-rl { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 5px; align-items: start; min-height: 18px; margin: 0; padding: 0 6px 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
 .fc2-rl > .fc2-spine-step { justify-self: center; height: 16px; }

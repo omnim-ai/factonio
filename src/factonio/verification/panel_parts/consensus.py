@@ -13,11 +13,6 @@ def text_or_none(value: Any) -> Optional[str]:
     return text or None
 
 
-def known_vendor(vendor: Any) -> Optional[str]:
-    text = str(vendor or "").strip().lower()
-    return text if text and text not in ("unknown", "none") else None
-
-
 def lane_label(lane: dict[str, Any]) -> str:
     phase = str(lane.get("phase") or "lane")
     vendor = lane.get("vendor") or "unknown"
@@ -76,20 +71,21 @@ def collect_lane_evidence(
 
 
 def panel_consensus(
-    norm_lanes: list[dict[str, Any]], buckets: dict[str, list[str]], vendors: list[str]
+    norm_lanes: list[dict[str, Any]], buckets: dict[str, list[str]], vendors: list[str], shortfall: Optional[str]
 ) -> tuple[str, str]:
-    """Precedence mirrors ``panel_consensus.qnt``: reject > inconclusive > pending > pass > degenerate."""
+    """Precedence mirrors ``panel_consensus.qnt``: reject > inconclusive > pending > pass > degenerate (``shortfall``,
+    `panel_shortfall`)."""
     if buckets["reject"]:
         return "reject", f"{len(buckets['reject'])} lane(s) rejected"
     if buckets["inconclusive"]:
         return "inconclusive", f"{len(buckets['inconclusive'])} lane(s) inconclusive"
     if any(not lane["complete"] for lane in norm_lanes):
         return "pending", f"{len(buckets['pending'])} lane(s) still pending"
-    if len(norm_lanes) >= 2 and len(vendors) >= 2:
+    if shortfall is None:
         return "pass", f"all {len(norm_lanes)} lanes passed across {len(vendors)} vendor families"
     return "inconclusive", (
         f"degenerate panel: {len(norm_lanes)} lane(s) across {len(vendors)} known vendor famil"
-        f"{'y' if len(vendors) == 1 else 'ies'}; a pass needs >= 2 lanes and >= 2 vendors"
+        f"{'y' if len(vendors) == 1 else 'ies'}; {shortfall}"
     )
 
 
@@ -109,6 +105,14 @@ def panel_disagreement(
     return True, summary + "."
 
 
+def _apply_panel_refusal(agg: dict[str, Any], note: str) -> None:
+    if agg["consensus"] != "reject":
+        agg.update(consensus="inconclusive", reason=note)
+    agg["merge_allowed"] = False
+    prior = agg.get("disagreement_summary")
+    agg["disagreement_summary"] = f"{prior} {note}." if prior else f"{note}."
+
+
 def require_expected_lanes(agg: dict[str, Any], lanes: list[dict[str, Any]], expected: list[str]) -> list[str]:
     """Fail closed when spawned lanes are absent from ``lanes`` (missing card or unparseable stamp)."""
     observed = {str(lane.get("task_id")) for lane in lanes if lane.get("task_id")}
@@ -119,17 +123,19 @@ def require_expected_lanes(agg: dict[str, Any], lanes: list[dict[str, Any]], exp
         f"{len(missing)} of {len(set(expected))} spawned panel lane(s) missing or unparseable: "
         f"{', '.join(missing)}; the panel cannot pass without every lane"
     )
-    if agg["consensus"] != "reject":
-        agg["consensus"] = "inconclusive"
-        agg["reason"] = note
-    agg["merge_allowed"] = False
-    prior = agg.get("disagreement_summary")
-    agg["disagreement_summary"] = f"{prior} {note}." if prior else f"{note}."
+    _apply_panel_refusal(agg, note)
     for tid in missing:
         agg["disclosed_limits"].append(
             {"lane": tid, "vendor": None, "phase": None, "item": f"Expected panel lane {tid} missing or unparseable"}
         )
     return missing
+
+
+def require_whole_roster(agg: dict[str, Any], problem: str) -> None:
+    """Fail closed when the recorded roster cannot prove which lanes were spawned (`PanelRoster.problem`)."""
+    note = f"the recorded panel roster is incomplete or malformed: {problem}; the panel cannot pass"
+    _apply_panel_refusal(agg, note)
+    agg["disclosed_limits"].append({"lane": None, "vendor": None, "phase": None, "item": note})
 
 
 def lane_matches_filters(lane: dict[str, Any], *, pr_number: Optional[int], branch: Optional[str]) -> bool:

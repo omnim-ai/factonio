@@ -1,9 +1,11 @@
-"""`hermes factonio plan`: read a Workstream's exact Define result, decide on it, and set whether Builds wait for that.
+"""`hermes factonio plan`: read a Workstream's exact Define result, decide on it, and set whether Designs and
+Builds wait for that.
 
 ``status`` and ``policy`` without ``--set`` are read-only anywhere, workers included, and never carry document text.
 ``review`` and ``policy --set`` are owner-only: a worker, an agent terminal, automation or a caller without an
 interactive terminal is refused before the target is looked up. A choice or a setting is recorded only after the owner
-types the shown prefix of the digest that binds those exact terms. Under ``--json`` stdout carries only the result.
+types the shown prefix of the digest that binds those exact terms. A request for changes is recorded, then delivered as
+one new Define Card; repeating it only finishes a delivery that failed. Under ``--json`` stdout carries only the result.
 """
 
 from __future__ import annotations
@@ -25,13 +27,15 @@ ACTIONS = ("review", "status", "policy")
 def build_plan_parser(p: Any) -> Any:
     p.add_argument("action", choices=ACTIONS,
                    help="review: read the exact plan and optionally decide on it (owner, interactive terminal) | status: "
-                        "its state (read-only) | policy: whether Build waits for plan approval (--set: owner).")
+                        "its state (read-only) | policy: whether Design and Build wait for plan approval (--set: owner).")
     p.add_argument("repo", help="Registered Repository (owner/repo or slug).")
     p.add_argument("workstream", nargs="?", default=None, help="Workstream id (review, status).")
     p.add_argument("--choice", choices=PLAN_CHOICES, default=None,
                    help="Decide on the reviewed plan after a typed confirmation (review).")
+    p.add_argument("--why", default=None, metavar="TEXT",
+                   help="The feedback Define gets with --choice request-changes, exactly as given (review).")
     p.add_argument("--set", dest="set_policy", choices=PLAN_APPROVAL_POLICIES, default=None,
-                   help="Make Build wait for plan approval (ask) or not (auto), after a typed confirmation (policy).")
+                   help="Make Design and Build wait for plan approval (ask) or not (auto), after a typed confirmation (policy).")
     return p
 
 
@@ -62,11 +66,13 @@ def _show(text: str, display: TextIO, as_json: bool) -> None:
 
 def _confirmed(terms: Terms, effect: str, submit: Callable[[str], Any], check: str, display: TextIO,
                as_json: bool) -> Any:
-    """``submit(typed)`` after showing ``effect`` and asking for the prefix bound to ``terms``. An interrupt before
-    submitting changes nothing; one after it points to ``check``."""
+    """``submit(typed)`` after showing any feedback, ``effect`` and the prefix bound to ``terms`` it asks for. An
+    interrupt before submitting changes nothing; one after it points to ``check``."""
     prefix = intent_digest(terms)[:INTENT_PREFIX_CHARS]
-    _show(f"\nChoice: {terms.choice}\nEffect: {effect}\nType {prefix} to confirm exactly this (anything else cancels): ",
-          display, as_json)
+    why = terms.inputs.get("why")
+    feedback = "" if why is None else "Feedback:\n" + "".join(f"| {line}\n" for line in why.split("\n"))
+    _show(f"\nChoice: {terms.choice}\n{feedback}Effect: {effect}\n"
+          f"Type {prefix} to confirm exactly this (anything else cancels): ", display, as_json)
     try:
         typed = input()
     except (EOFError, KeyboardInterrupt):
@@ -77,23 +83,60 @@ def _confirmed(terms: Terms, effect: str, submit: Callable[[str], Any], check: s
         emit_error_and_exit(f"Interrupted after submitting; it may have been recorded. Check with `{check}`.", as_json)
 
 
-def _decide(shown: Plan, choice: str, owner: tuple[Any, Any], display: TextIO, as_json: bool) -> tuple[Plan, str]:
+def _decide(shown: Plan, choice: str, why: Optional[str], owner: tuple[Any, Any], display: TextIO,
+            as_json: bool) -> tuple[Plan, str]:
     """``(plan now, decision id)`` of the owner's choice; one that already stands is returned without asking."""
     from ..orchestrator.plan_choice import record_plan_choice
-    from ..verification.plan_review import CHOICE_EFFECTS, choice_terms, choice_verdict, render_review, standing_choice
+    from ..orchestrator.plan_revision import original_brief
+    from ..verification.plan_review import (
+        CHOICE_EFFECTS, CHOICE_NOTES, choice_terms, choice_verdict, render_review, standing_choice,
+    )
 
-    verdict, standing = choice_verdict(shown, choice), standing_choice(shown)
+    verdict, standing = choice_verdict(shown, choice, why), standing_choice(shown)
     if verdict.code == "standing" and standing is not None:
         return shown, standing.row_id
     if not verdict.allowed:
         emit_error_and_exit(verdict.reason, as_json)
+    if why is not None:
+        original_brief(shown)  # a request that could never be delivered is refused before it is recorded
     _show(render_review(shown, choice), display, as_json)
     caller, support = owner
     now: tuple[Plan, str] = _confirmed(
-        choice_terms(shown, choice), CHOICE_EFFECTS[choice],
-        lambda typed: record_plan_choice(shown, choice, typed=typed, caller=caller, support=support),
+        choice_terms(shown, choice, why), CHOICE_EFFECTS[choice] + CHOICE_NOTES.get(choice, ""),
+        lambda typed: record_plan_choice(shown, choice, typed=typed, caller=caller, support=support, why=why),
         f"hermes factonio plan status {shown.target.repository} {shown.target.workstream}", display, as_json)
     return now
+
+
+def _request_changes(plan: Plan, why: str, owner: tuple[Any, Any], display: TextIO, as_json: bool) -> dict[str, Any]:
+    """The result of the owner's request for changes: recorded once, then delivered as one Define Card."""
+    from ..orchestrator import current_plan
+    from ..orchestrator.plan_revision import deliver_revision
+    from ..verification.plan_review import PlanRefused, delivered_request, plan_status
+
+    delivered = delivered_request(plan, why)
+    if delivered is not None:
+        return {**plan_status(plan), "decision_id": delivered.decision_id, "revision_card_id": delivered.card_id}
+    _require_ready(plan, as_json)
+    _, decision_id = _decide(plan, "request-changes", why, owner, display, as_json)
+    try:
+        card_id = deliver_revision(plan, decision_id, caller=owner[0], support=owner[1])
+    except KeyboardInterrupt:
+        raise PlanRefused(f"Interrupted. Your request is recorded (decision {decision_id}); repeat the same command with "
+                          "the same feedback to finish its delivery.") from None
+    try:
+        now = plan_status(current_plan(plan.target.repository, plan.target.workstream))
+    except PlanRefused as exc:
+        raise PlanRefused(f"Your request (decision {decision_id}) was delivered as Define Card {card_id}, but the plan's "
+                          f"status could not be read. {exc}") from None
+    return {**now, "decision_id": decision_id, "revision_card_id": card_id}
+
+
+def _require_ready(plan: Plan, as_json: bool) -> None:
+    from ..verification.plan_review import plan_status
+
+    if plan.version is None:
+        emit_error_and_exit(f"This plan is not ready for review. {plan_status(plan)['next_step']}", as_json)
 
 
 def _emit(result: dict[str, Any], as_json: bool, text: Optional[str]) -> None:
@@ -118,16 +161,23 @@ def _status(args: Any, as_json: bool, display: TextIO) -> None:
 def _review(args: Any, as_json: bool, display: TextIO) -> None:
     owner = _require_owner("Reading a plan", display, as_json)
     from ..orchestrator import current_plan
+    from ..orchestrator.plan_revision import require_feedback
     from ..verification.plan_review import plan_status, render_review
 
+    if args.why is not None:
+        require_feedback(args.workstream, args.why)
     plan = current_plan(args.repo, args.workstream)
-    if plan.version is None:
-        emit_error_and_exit(f"This plan is not ready for review. {plan_status(plan)['next_step']}", as_json)
+    if args.why is not None:
+        result = _request_changes(plan, args.why, owner, display, as_json)
+        _emit(result, as_json, f"Decision {result['decision_id']}: Define Card {result['revision_card_id']} revises the "
+                               f"plan. {_status_text(result)}")
+        return
+    _require_ready(plan, as_json)
     if args.choice is None:
         _show(render_review(plan), display, as_json)
         _emit(plan_status(plan), as_json, None)
         return
-    plan, decision_id = _decide(plan, args.choice, owner, display, as_json)
+    plan, decision_id = _decide(plan, args.choice, None, owner, display, as_json)
     result = plan_status(plan)
     _emit({**result, "decision_id": decision_id}, as_json, f"Decision {decision_id}: {_status_text(result)}")
 
@@ -156,6 +206,8 @@ def _policy(args: Any, as_json: bool, display: TextIO) -> None:
 
 
 def _misused(args: Any) -> Optional[str]:
+    if (args.choice == "request-changes") != (args.why is not None):
+        return "--choice request-changes and --why TEXT belong together."
     if args.action == "policy":
         return "policy takes a Repository and optionally --set." if args.workstream or args.choice else None
     if args.set_policy is not None or (args.choice is not None and args.action != "review"):

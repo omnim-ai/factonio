@@ -21,7 +21,10 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, seed_local_verification
+from tests._repo_fixtures import (
+    PublishFixture, PublishGh, _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, auto_policy_gate,
+    seed_local_verification,
+)
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -881,6 +884,7 @@ class TestForgeRouting(unittest.TestCase):
         _git(home, "init", "--bare", "-q", "-b", "main", str(remote))
         checkout = _local_git(home, "gl", branch="main", origin="https://gitlab.com/grp/sub/app.git")
         _git(checkout, "remote", "add", "pushme", str(remote))
+        _git(checkout, "push", "-q", "pushme", "main")
         with _git_env():
             _git(checkout, "checkout", "-q", "-b", "feat/x")
             sha = _commit(checkout, {"x.txt": "x\n"}, "feat")
@@ -927,9 +931,262 @@ class TestForgeRouting(unittest.TestCase):
             self.assertEqual((pub["ok"], pub["refused"], pub["pushed"], pub["check"]),
                              (False, True, False, "invalid_input"))
             self.assertIn("forge must be one of", pub["error"])
-            self.assertEqual(_git(remote, "for-each-ref").strip(), "")
+            self.assertEqual(_git(remote, "for-each-ref", "--format=%(refname)").strip(), "refs/heads/main")
             (row,) = _trail_rows("publish_change")
             self.assertEqual(row["result"], "refused")
+
+    def test_gitlab_publish_checks_the_base_and_keeps_the_branch_of_a_failed_creation(self):
+        from factonio import repos
+        from tests._repo_fixtures import _trail_rows
+
+        def tag_only(remote: Path, checkout: Path) -> None:
+            _git(checkout, "push", "-q", "pushme", "main:refs/tags/main")
+            _git(remote, "symbolic-ref", "HEAD", "refs/heads/other")
+            _git(remote, "update-ref", "-d", "refs/heads/main")
+
+        def two_targets(remote: Path, checkout: Path) -> None:
+            for url in (str(remote), str(remote) + "2"):
+                _git(checkout, "remote", "set-url", "--add", "--push", "pushme", url)
+
+        def point_at(url: str) -> Any:
+            return lambda _remote, checkout: _git(checkout, "remote", "set-url", "pushme", url)
+
+        def existing_branch(_remote: Path, checkout: Path) -> None:
+            _git(checkout, "push", "-q", "pushme", "main:refs/heads/feat/x")
+
+        def glab(rc: int, stderr: str) -> Any:
+            return lambda *_a, **_k: subprocess.CompletedProcess(["glab"], rc, "", stderr)
+
+        def undecodable(*_a: Any, **_k: Any) -> Any:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+
+        denied = glab(1, "Creating merge request for feat/x into main in grp/sub/app\n\n   ERROR  \n\n  POST https://gitlab.com/api/v4/"
+                         "projects/grp%2Fsub%2Fapp/merge_requests: 403 {message: 403   \n  Forbidden} glpat-s3cret /home/me/.netrc")
+        missing = "Base branch 'main' does not exist on grp/sub/app. Nothing was pushed."
+        failed = "Could not check base branch 'main' on grp/sub/app. Nothing was pushed."
+        no_access = "Kept pushme/feat/x. GitLab denied permission to open a merge request on grp/sub/app."
+        cases: dict[str, tuple[Any, Any, str, str]] = {
+            "only a tag": (tag_only, None, "base_missing", missing),
+            "unreachable": (point_at("/nonexistent/r.git"), None, "base_check_failed", failed),
+            "two push targets": (two_targets, None, "base_check_failed", failed),
+            "another repository": (point_at("https://u:***@gitlab.com/grp/other.git"), None, "base_check_failed", failed),
+            "denied": (None, denied, "create_failed", no_access),
+            "denied, branch existed": (existing_branch, denied, "create_failed", no_access),
+            "no glab": (None, glab(128, "[Errno 2] No such file or directory: 'glab'"), "create_failed",
+                        "Kept pushme/feat/x. The merge request was not opened because glab is not installed."),
+            "timed out": (None, glab(128, "Command '['glab', 'a merge request already exists']' timed out after 60 seconds"),
+                          "create_failed", "Kept pushme/feat/x. GitLab timed out before confirming whether the merge request was "
+                                           "opened. Check GitLab before trying again."),
+            "unreadable": (None, undecodable, "create_failed",
+                           "Kept pushme/feat/x. glab returned a response that could not be read. It is not confirmed whether "
+                           "the merge request was opened: check GitLab before trying again."),
+        }
+        for name, (prepare, forge, check, error) in cases.items():
+            with self.subTest(case=name), isolated_hermes_home(stores=True) as home:
+                checkout, remote, sha = self._gitlab_publish_fixture(home)
+                if prepare:
+                    prepare(remote, checkout)
+                kept = check == "create_failed"
+                with mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=forge or AssertionError("no creation")), \
+                        mock.patch.object(repos, "_run_git", wraps=repos._run_git) as git:
+                    pub = repos.publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
+                self.assertEqual((pub["check"], pub["refused"], pub["pushed"], pub["created"], pub["ok"], pub["error"]),
+                                 (check, check == "base_missing", kept, False, False, error))
+                self.assertNotRegex(json.dumps(pub), "s3cret|/home/me|nonexistent")
+                self.assertEqual(sum(c.args[0][0] == "push" for c in git.call_args_list), int(kept))  # nothing compensates
+                self.assertEqual(_git(remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/feat").strip(),
+                                 f"refs/heads/feat/x {sha}" if kept else "")
+                (row,) = _trail_rows("publish_change")
+                self.assertEqual((row["result"], row["why"], row["evidence"]["gate"]),
+                                 ("refused" if check == "base_missing" else "error", error,
+                                  {"check": check, "pushed": kept, "created": False, "published": False}))
+                self.assertEqual([row["evidence"][k] for k in ("remote", "branch", "head_sha")], ["pushme", "feat/x", sha])
+
+    def test_a_creation_failure_names_only_a_cause_the_forge_stated(self):
+        """Output shapes of gh 2.97 / glab 1.141. A name they echo decides nothing."""
+        from factonio.repos.publish_rules import CREATE_CAUSES, create_failed_error, failed_cause
+
+        gh, ql = "pull request create failed: ", "pull request create failed: GraphQL: "
+        post = "  POST https://gitlab.com/api/v4/projects/grp%2Fnested-     \n  level%2Fapp/merge_requests: "
+        echo = "Creating merge request for fix/connection-timeout into rate-limit in grp/forbidden\n\n"
+        for want, output in (
+            (("no_commits", None), ql + "No commits between main and fix/connection-timeout (createPullRequest)"),
+            (("missing_ref", None), ql + "Head sha can't be blank, Base sha can't be blank, No commits between main and x, "
+                                         "Base ref must be a branch (createPullRequest)"),
+            (("existing", None), 'a pull request for branch "feat/x" into branch "main" already exists:\nhttps://github.com/a/b/pull/5'),
+            (("existing", None), ql + "A pull request already exists for acme:feat/x. (createPullRequest)"),
+            (("existing", None), post + "409 {message: [Another open merge request already   \n  exists for this source branch: !5]}."),
+            (("denied", None), ql + "acme does not have the correct permissions to execute `CreatePullRequest` (createPullRequest)"),
+            (("denied", None), "GraphQL: Resource protected by organization SAML enforcement. (repository)"),
+            (("denied", 403), echo + post + "403 {message: 403 Forbidden}.   "),
+            (("not_found", None), "GraphQL: Could not resolve to a Repository with the name 'acme/app'. (repository)"),
+            (("not_found", 404), post + "404 {message: 404 Project Not Found}."), (("signed_out", 401), "HTTP 401: Bad credentials"),
+            (("rate_limited", None), "HTTP 403: API rate limit exceeded for user ID 1."), (("rate_limited", 429), "HTTP 429: slow down"),
+            (("rejected", 422), "HTTP 422: Validation Failed (https://api.github.com/repos/acme/app/pulls)"),
+            (("incomplete", None), ql + "Resource not accessible by integration (createPullRequest.pullRequest.url)"),
+            (("server_error", 502), gh + "HTTP 502: Bad Gateway (https://api.github.com/graphql)"),
+            (("server_error", 500), "HTTP 403: no\nHTTP 500: oops"), (("server_error", 408), "HTTP 408: slow"),
+            (("timeout", None), echo + 'Post "https://gitlab.com": net/http: timeout'), (("timeout", None), "dial tcp: i/o timeout"),
+            (("unreachable", None), "error connecting to api.github.com"), (("unreachable", None), 'Post "https://gitlab.com": EOF'),
+            (("unreadable", None), gh + "invalid character '<' looking for beginning of value"),
+            (("unknown", 1), ql + "Something went wrong while executing your query (createPullRequest)"),
+            (("unknown", 1), echo), (("unknown", 1), ""),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(failed_cause(1, output), want)
+                self.assertEqual(failed_cause(-15, output), ("interrupted", None))
+        self.assertEqual([failed_cause(4, "gh auth login"), failed_cause(128, "[Errno 13] Permission denied: 'glab'"),
+                          failed_cause(128, "fatal")], [("signed_out", None), ("not_started", None), ("unknown", 128)])
+
+        names = {"repo": "acme/app", "base": "main", "remote": "fork", "branch": "feat/{x}"}
+        for code in CREATE_CAUSES:
+            for github in (True, False):
+                error = create_failed_error((code, 418), github=github, **names)
+                self.assertTrue(error.startswith("Kept fork/feat/{x}. "), error)
+                self.assertNotRegex(error, "None|merge request|GitLab" if github else "None|pull request|GitHub")
+        # A name the public scrubber redacts would take the whole explanation with it.
+        self.assertEqual(create_failed_error(("no_commits", None), github=True, **{**names, "branch": "fix/holdout-reader"}),
+                         "Kept the pushed branch. GitHub could not open the pull request because there are no commits between main "
+                         "and the pushed branch.")
+
+    def test_base_explanations_survive_the_public_scrubber(self):
+        from factonio.foundation.vocabulary import scrub_public
+        from factonio.repos import publish_rules as core
+
+        def said(base, repo):
+            return [core.base_missing_error(base, repo), core.check_failed_error(base, repo),
+                    *(core.unavailable_reason(state, base, repo) for state in (core.MISSING, core.UNKNOWN, core.LOCAL_ONLY)),
+                    core.unavailable_reason(core.UNKNOWN, None, repo)]
+
+        local, unnamed = " is a local-only Repository: it has no remote to publish to.", "has not yet been confirmed"
+        for base, repo, want in (
+            ("main", "acme/app", [
+                "Base branch 'main' does not exist on acme/app. Nothing was pushed.",
+                "Could not check base branch 'main' on acme/app. Nothing was pushed.",
+                "Base branch 'main' does not exist on acme/app", f"Base branch 'main' {unnamed} on acme/app.",
+                f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
+            ("holdout-v2", "acme/app", [
+                "The base branch does not exist on acme/app. Nothing was pushed.",
+                "Could not check the base branch on acme/app. Nothing was pushed.",
+                "The base branch does not exist on acme/app", f"The base branch {unnamed} on acme/app.",
+                f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
+            ("main", "acme/holdout-tools", [
+                "Base branch 'main' does not exist on the Repository. Nothing was pushed.",
+                "Could not check base branch 'main' on the Repository. Nothing was pushed.",
+                "Base branch 'main' does not exist on the Repository", f"Base branch 'main' {unnamed} on the Repository.",
+                f"This{local}", f"The verified base branch for the Repository {unnamed}."]),
+        ):
+            with self.subTest(base=base, repo=repo):
+                self.assertEqual(scrub_public(said(base, repo)), want)
+
+    def test_cli_and_tool_report_the_kept_branch_and_its_cause(self):
+        from factonio import repos
+
+        want = "Kept origin/feat/x. GitHub could not open the pull request because there are no commits between main and feat/x."
+        argv = ["publish-change", "acme/sample", "feat/x", "--title", "T", "--expected-head-sha"]
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            fx = PublishFixture(home)
+            with auto_policy_gate(), mock.patch.object(repos, "_run_gh", PublishGh(head=fx.sha, create_rc=1)):
+                code, out, err = _cli()(*argv, fx.sha)
+                json_code, json_out, _ = _cli()(*argv, fx.sha, "--json")
+                tool = json.loads(_tools()["factonio_publish_change"]["handler"](
+                    {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": fx.sha, "title": "T"}))
+            self.assertEqual((code, out, json_code), (1, "", 1))
+            self.assertIn(f"Error: {want}\n", err)
+            for res in (json.loads(json_out), tool):
+                self.assertEqual((res["error"], res["check"], res["remote"], res["branch"], res["head_sha"]),
+                                 (want, "create_failed", "origin", "feat/x", fx.sha))
+            self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
+
+    def test_a_destination_git_would_resolve_again_is_uncertain(self):
+        from factonio.config.config import get_repo
+        from factonio.repos.publish_remote import push_destination
+
+        with isolated_hermes_home(stores=True) as home:
+            checkout, remote, _sha = self._gitlab_publish_fixture(home)
+            entry, url = get_repo("grp/sub/app"), str(remote)
+            self.assertEqual(push_destination(entry, checkout, "pushme"), url)
+            for setting, old, want in (("insteadOf", "/elsewhere/", url), ("insteadOf", url, url), ("insteadOf", str(home), None),
+                                       ("pushInsteadOf", str(home), None)):
+                with self.subTest(setting=setting, old=old):
+                    key = f"url.{url if old == url else str(home) + '/sub'}.{setting}"
+                    _git(checkout, "config", key, old)
+                    # `get-url` already rewrote it once; a push to the result would rewrite it again.
+                    self.assertEqual(push_destination(entry, checkout, "pushme"), want)
+                    _git(checkout, "config", "--unset", key)
+            _git(checkout, "remote", "add", "mirror", url)
+            _git(checkout, "remote", "set-url", "pushme", "mirror")
+            self.assertIsNone(push_destination(entry, checkout, "pushme"))
+
+    def test_a_push_timeout_never_repeats_the_destination(self):
+        from factonio import repos
+
+        with isolated_hermes_home(stores=True) as home:
+            _checkout, _remote, sha = self._gitlab_publish_fixture(home)
+            real = repos._run_git
+
+            def git(args: list[str], **kw: Any) -> Any:
+                if args[0] == "push":
+                    raise subprocess.TimeoutExpired(["git", *args], kw["timeout"])
+                return real(args, **kw)
+
+            with mock.patch.object(repos, "_run_git", git):
+                pub = repos.publish_pr("grp/sub/app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
+            self.assertEqual((pub["check"], pub["error"]), ("push_failed", "git push failed: timed out after 120 seconds"))
+
+    def test_a_background_lookup_never_asks_for_credentials(self):
+        from factonio.foundation.git_cli import run_git_lookup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asked, ask = Path(tmp) / "asked", Path(tmp) / "ask.sh"
+            ask.write_text(f"#!/bin/sh\ntouch {asked}\necho x\n", encoding="utf-8")
+            ask.chmod(0o755)
+            env = {**os.environ, "GIT_ASKPASS": str(ask), "SSH_ASKPASS": str(ask)}
+            args = ["-c", "credential.helper=", "-c", f"core.askPass={ask}", "credential", "fill"]
+            with mock.patch("factonio.foundation.git_cli.run_process_captured") as run:
+                run.return_value = {"timed_out": False, "exit_code": 0, "stdout": "", "stderr": ""}
+                run_git_lookup(["ls-remote"], cwd=tmp, timeout=5, env=env)
+                quiet = run.call_args.args[3]
+            for used, prompts in ((env, True), (quiet, False)):
+                subprocess.run(["git", *args], input="protocol=https\nhost=forge.invalid\n\n", text=True, env=used, cwd=tmp,
+                               capture_output=True, timeout=30, check=False)
+                self.assertIs(asked.exists(), prompts)
+                asked.unlink(missing_ok=True)
+
+    def test_remote_base_facts_are_never_guessed(self):
+        from factonio.foundation.ports import RepoIdentity
+        from factonio.repos.repo_origin import remote_names_repo
+        from factonio.repos import publish_rules as core
+
+        ref, sha = "refs/heads/main", "a" * 40
+        for want, rc, out in (("present", 0, f"{sha}\t{ref}\n"), ("missing", 2, ""), ("unknown", 0, ""),
+                              ("unknown", 0, f"{sha}\trefs/tags/main\n"), ("unknown", 0, f"{sha[:12]}\t{ref}\n"),
+                              ("unknown", 0, f"{sha}\t{ref}\n{sha}\t{ref}\n"), ("unknown", 128, ""),
+                              ("unknown", 0, f"{sha}\t{ref}\nnoise\n"), ("unknown", 2, "noise\n")):
+            with self.subTest(rc=rc, out=out):
+                self.assertEqual(core.lookup_state(rc, out, ref), want)
+        seen = {"state": "present", "started_ms": 1_000}
+        states = [core.observed_state(seen, at) for at in (999, 1_000, 999 + core.VALID_FOR_MS, 1_000 + core.VALID_FOR_MS)]
+        self.assertEqual(states, ["unknown", "present", "present", "unknown"])
+        self.assertEqual([core.is_due(o, 1_000 + core.REFRESH_AFTER_MS) for o in (None, seen)], [True, True])
+        self.assertFalse(core.is_due(seen, 1_001))
+
+        gitlab = RepoIdentity("gitlab", None, "grp/sub/app", "s")
+        selfhosted = RepoIdentity("gitlab", "git.acme.dev:8443", "grp/app", "s")
+        portless, tls = (RepoIdentity("gitlab", h, "grp/app", "s") for h in ("git.acme.dev", "git.acme.dev:443"))
+        github = RepoIdentity("github", None, "acme/app", "s")
+        for want_ok, ident, url in (
+            (True, gitlab, "git@gitlab.com:grp/sub/app.git"), (True, gitlab, "https://t:k@GitLab.com/Grp/sub/app"),
+            (False, gitlab, "https://gitlab.com/grp/app.git"), (False, gitlab, "https://gitlab.com.evil.dev/grp/sub/app"),
+            (True, selfhosted, "https://git.acme.dev:8443/grp/app.git"), (True, selfhosted, "ssh://git@git.acme.dev:22/grp/app"),
+            (False, selfhosted, "https://git.acme.dev/grp/app.git"), (False, github, "git@gitlab.com:acme/app.git"),
+            (True, portless, "https://git.acme.dev:443/grp/app"), (True, portless, "http://git.acme.dev/grp/app.git"),
+            (False, portless, "https://git.acme.dev:8443/grp/app.git"), (False, portless, "http://git.acme.dev:443/grp/app"),
+            (True, portless, "ssh://git@git.acme.dev:2222/grp/app"), (True, tls, "https://git.acme.dev/grp/app.git"),
+            (True, github, "ssh://git@ssh.github.com:443/acme/app.git"), (False, github, "https://github.com/acme/app?x=1"),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(remote_names_repo(url, ident), want_ok)
 
     def test_gate_fetch_falls_back_to_the_mr_head_ref_when_the_head_branch_fetch_times_out(self):
         from factonio.config.config import get_repo
@@ -1139,7 +1396,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
                              ["fast-forward", "fast-forward"])
 
     def test_remote_forges_refuse_fast_forward_before_any_forge_call(self):
-        from factonio.entrypoints.agent_tools import escalation_key
+        from factonio.entrypoints.agent_tools import _resolved
         from factonio.repos import add_repo, land_change
 
         with isolated_hermes_home(stores=True) as home:
@@ -1157,12 +1414,13 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
                         self.assertEqual((res["ok"], res["merged"], res["refused"]), (False, False, True), res)
                         self.assertIn("got 'fast-forward'", res["error"])
                         args = {"repo": slug, "change_id": 7, "expected_head_sha": "a" * 40, "method": "fast-forward"}
-                        self.assertIsNone(escalation_key("factonio_land_change", args))
+                        self.assertIsNone(_resolved("factonio_land_change", args).decision)
             gate.assert_not_called()
             self.assertEqual(gh.calls, [])
             local = {"repo": "local-app", "change_id": "feat/x", "expected_head_sha": shas["feat/x"],
                      "method": "fast-forward"}
-            self.assertEqual(escalation_key("factonio_land_change", local)[4], "fast-forward")
+            decision = _resolved("factonio_land_change", local).decision
+            self.assertEqual(dict(decision.terms)["method"], "fast-forward")
 
     def test_cli_and_http_land_a_local_branch_with_omitted_workstream_and_fast_forward(self):
         from fastapi import FastAPI
@@ -1231,7 +1489,8 @@ class TestOfflineLocalFlow(unittest.TestCase):
                 res = spawn_verification_pair("local-app", "t-off", branch="feat/x", head_sha=sha)
             self.assertEqual((res["target_mode"], res["base_branch"], res["head_sha"]), ("local", "trunk", sha))
             diff = _get_task(res["verify_code_task_id"]).body
-            self.assertIn(f"diff refs/heads/trunk...{sha}", diff)
+            self.assertIn("`refs/heads/trunk`", diff)
+            self.assertIn(f"diff {_git(repo, 'rev-parse', 'refs/heads/trunk').strip()}...{sha}", diff)
             self.assertIn("local-only repository (no remote)", diff)
             self.assertNotIn("fetch origin", diff)
             self.assertNotIn("origin/trunk", diff)

@@ -105,7 +105,8 @@ class TestRetrySummary(unittest.TestCase):
         unit = _unit(cards, runs)
         self.assertEqual(unit["retry_summary"], {"used": 0, "limit": 3, "rounds": ["running"], "reruns": 1})
         [card] = unit["rounds"][0]["cards"]
-        self.assertEqual(card["earlier_runs"], [{"label": "Interrupted", "tone": "warn", "active_seconds": 60}])
+        self.assertEqual(card["earlier_runs"], [{"label": "Interrupted", "tone": "warn", "active_seconds": 60,
+                                                 "display_status": None}])
         self.assertEqual((card["active_seconds"], card["anchor_epoch_ms"]), (0, int((T0 + 600) * 1000)))
         self.assertEqual(unit["live_anchors_ms"], [int((T0 + 600) * 1000)])
 
@@ -177,6 +178,12 @@ class TestRetrySummary(unittest.TestCase):
                          [("Blocked", "bad", 30), ("Crashed", "bad", None), ("Failed to start", "bad", None),
                           ("Ended", "muted", None), ("Ended", "muted", 5)])
         self.assertNotIn("alice", json.dumps(got))
+        # Each run speaks for its own recorded block, never the Card's current one.
+        waits = [_run(T0, T0 + 30, "blocked", block_kind="needs_input"), _run(T0 + 40, T0 + 50, "blocked", block_kind="capability"),
+                 _run(T0 + 60, T0 + 70, "dependency_wait"), _run(T0 + 80, T0 + 90, "crashed", block_kind="needs_input")]
+        self.assertEqual([(r["label"], r["tone"], r["display_status"]) for r in uh.earlier_runs(waits, "ready")],
+                         [("Needs input", "warn", "needs_input"), ("Blocked", "bad", None), ("Waiting", "muted", "waiting"),
+                          ("Crashed", "bad", None)])
         self.assertEqual(len(uh.earlier_runs(runs, "ready")), 5)  # a queued Card's runs are all earlier
 
     def test_a_required_specialist_rejection_marks_its_round_and_an_advisory_one_never_does(self):
@@ -615,7 +622,7 @@ class TestQuietRunHistory(unittest.TestCase):
     def test_quiet_run_history_only_a_standing_give_up_after_crashes_is_a_crash_stop(self):
         crash, trip = ("crashed", {}), ("gave_up", {"failures": 2, "trigger_outcome": "crashed"})
         slow = ("gave_up", {"failures": 2, "trigger_outcome": "timed_out"})
-        ask, clear = ("blocked", {"kind": "needs_input"}), ("unblocked", {})
+        ask, clear, run = ("blocked", {"kind": "needs_input"}), ("unblocked", {}), ("claimed", {"run_id": 1})
         exits = ("gave_up", {"failures": 1, "protocol_violations": 3, "trigger_outcome": "crashed"})
         for events, crashes in (
                 ([crash, crash, trip], 2), ([crash, ("timed_out", {}), slow], 2),
@@ -626,7 +633,10 @@ class TestQuietRunHistory(unittest.TestCase):
                 ([crash, crash, ask], None), ([ask], None), ([crash, crash, trip, ask], None),
                 ([crash, crash, trip, ("block_loop_detected", {"kind": "capability"})], None),
                 ([("gave_up", {"failures": 2, "trigger_outcome": "spawn_failed"})], None),
-                ([crash, ("gave_up", {"trigger_outcome": "crashed"})], None), ([trip], None), ([], None)):
+                ([crash, ("gave_up", {"trigger_outcome": "crashed"})], None), ([trip], None), ([], None),
+                # A new run is neither a crash nor a fresh streak.
+                ([run, ask, run, crash, run, crash, trip], 2), ([run, crash, trip, run, crash, trip], 2),
+                ([run, crash, run, trip], 1), ([run, run, trip], None)):
             with self.subTest(events=events):
                 self.assertEqual(uh.crash_stop("blocked", events), crashes and {"crashes": crashes})
                 self.assertIsNone(uh.crash_stop("ready", events))
@@ -665,6 +675,11 @@ class TestQuietRunHistoryOnARealBoard(unittest.TestCase):
             unit = client.get(f"{API}/v2/workstreams/ws-q").json()["units"][0]
             return unit["badge"], unit["rounds"][-1]["cards"][0]
 
+        def build(client: Any) -> tuple[Any, ...]:
+            unit = client.get(f"{API}/v2/workstreams/ws-q").json()["units"][0]
+            card = unit["rounds"][-1]["cards"][0]
+            return unit["spine"][0], unit["stage_hints"].get("build"), card["display_status"], [r["label"] for r in card["earlier_runs"]]
+
         with _home() as home, mock.patch.dict("os.environ", {"HERMES_KANBAN_CRASH_GRACE_SECONDS": "0"}), \
                 connect_closing(db_path=home / "kanban.db") as conn:
             tid = kb.create_task(conn, title="[build] u-1", assignee="factonio", tenant="ws-q", skills=["factonio:build"],
@@ -685,6 +700,7 @@ class TestQuietRunHistoryOnARealBoard(unittest.TestCase):
             ask("needs_input")
             badge, card = served(client)
             self.assertEqual((badge, card["status"], card["crash_stop"]), ("Needs reply", "blocked", None))
+            self.assertEqual(build(client), ("needs_input", None, "needs_input", []))
             kb.unblock_task(conn, tid)
             crash()
             self.assertEqual((served(client)[1]["crash_stop"], served(client)[1]["run_counts"]), (None, _counts(2, 1, 1)))
@@ -692,6 +708,7 @@ class TestQuietRunHistoryOnARealBoard(unittest.TestCase):
             badge, card = served(client)
             # The question answered before the crashes no longer reads as what blocks the Card.
             self.assertEqual((badge, card["status"], card["crash_stop"]), ("Blocked", "blocked", {"crashes": 2}))
+            self.assertEqual(build(client), ("fail", "blocked", "blocked", ["Needs input", "Crashed"]))
             self.assertEqual(client.get(f"{API}/v2/inbox").json()["items"], [])
             self.assertEqual(card["run_counts"], _counts(2, 1, 1))  # the last crash is the current run
             kb.unblock_task(conn, tid)

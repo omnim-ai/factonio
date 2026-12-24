@@ -74,10 +74,10 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
     "harness/flags.py", "harness/resource_queue.py", "harness/o11y_starter.py", "harness/arch_starter.py",
-    "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py",
+    "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py", "verification/delivery_target.py",
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
     "verification/rounds.py", "verification/retry_assessment.py", "verification/review_correction.py",
-    "verification/retry_wake_notice.py", "verification/plan_review.py")]
+    "verification/retry_wake_notice.py", "verification/plan_review.py", "projections/guarded_resume.py")]
 _HARDENING_TARGETS = [*PURE_CORE_TARGETS[1:6], *(p for p in PURE_CORE_TARGETS if "/panel_parts/" in p)]
 # Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles*` only.
 _ARCH_RULES = "tests.test_mutation_hardening_arch_rules"
@@ -1040,15 +1040,24 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_starter_helpers"] if p.endswith("harness/structure_starter.py") else
                           ["tests.test_otlp_core"] if p.endswith("metrics/otlp.py") else
                           ["tests.test_mutation_hardening_land_gate"] if p.endswith("verification/land_gate.py") else
+                          ["tests.test_target_consent.TestTargetConsentGuardCore"]
+                          if p.endswith("verification/delivery_target.py") else
                           ["tests.test_deferred_criteria"] if p.endswith("verification/deferred_criteria.py") else
                           ["tests.test_build_progress.TestBuildProgressCore"] if p.endswith("metrics/build_progress.py") else
-                          ["tests.test_findings_ledger"] if p.endswith(("/findings_ledger.py", "/rounds.py")) else
+                          ["tests.test_findings_ledger"] if p.endswith("/findings_ledger.py") else
+                          ["tests.test_verify_reuse.TestDecideRound", "tests.test_verify_identity.TestReviewKeyCore",
+                           "tests.test_findings_ledger"]
+                          if p.endswith("/rounds.py") else
                           ["tests.review_correction_cases", "tests.test_findings_ledger"]
                           if p.endswith("/review_correction.py") else
-                          ["tests.test_plan_review"] if p.endswith("/plan_review.py") else
+                          ["tests.test_plan_review.TestPlanCore"] if p.endswith("/plan_review.py") else
+                          ["tests.test_guarded_resume.TestDecision"] if p.endswith("/guarded_resume.py") else
                           ["tests.test_retry_limit"] if p.endswith(("/retry_assessment.py", "/retry_wake_notice.py")) else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
-                             *(["tests.test_mutation_hardening", *(["tests.test_findings_ledger", "tests.test_round_charge"]
+                             *(["tests.test_mutation_hardening",
+                                *(["tests.test_mutation_hardening_panel"]
+                                  if p.endswith(("/panel.py", "/panel_parts/stamps.py", "/panel_parts/consensus.py")) else []),
+                                *(["tests.test_findings_ledger", "tests.test_round_charge"]
                                                                        if p.endswith("/panel.py") else [])]
                                if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]

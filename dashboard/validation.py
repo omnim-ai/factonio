@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -194,3 +195,20 @@ def human_decision_evidence(body: dict[str, Any]) -> dict[str, Any]:
     if len(encoded.encode("utf-8")) > _EVIDENCE_MAX_BYTES:
         raise unprocessable(f"evidence must be at most {_EVIDENCE_MAX_BYTES} bytes of JSON.")
     return evidence
+
+
+# One list member: unquoted text and whole quoted strings, so a comma inside a quoted entity tag never splits it.
+_ETAG_MEMBER_RE = re.compile(r'(?:[^,"]|"[^"]*"?)+')
+
+
+def if_none_match(request: Request) -> tuple[set[str], bool]:
+    """``(entity tags, wildcard)`` of ``If-None-Match``: tags (weak or strong) unquoted; ``wildcard`` iff a member is
+    the bare ``*`` (RFC 9110 13.1.2), never a quoted ``"*"``."""
+    tags, wildcard = set(), False
+    for raw in request.headers.getlist("if-none-match"):
+        for part in _ETAG_MEMBER_RE.findall(raw):
+            tag = part.strip()
+            wildcard |= tag == "*"
+            tag = tag.removeprefix("W/")
+            tags.add(tag[1:-1] if len(tag) >= 2 and tag[0] == tag[-1] == '"' else tag)
+    return tags, wildcard

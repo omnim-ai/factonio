@@ -664,17 +664,19 @@ describe('Define and Design rows', () => {
 
   test('every served status has its glyph, tone and word (the shared framingStepView); queued and skipped rows are quiet', () => {
     const want: [string, string, string, string][] = [
-      ['pending', 'ring', 'muted', 'queued'], ['running', 'running', 'info', 'running'], ['pass', 'check', 'ok', 'done'],
-      ['awaiting', 'half', 'warn', 'awaiting your approval'], ['warn', 'dia', 'warn', 'needs attention'], ['fail', 'x', 'bad', 'blocked'], ['skipped', 'dash', 'muted', 'skipped'],
+      ['pending', 'clock', 'muted', 'queued'], ['running', 'running', 'info', 'running'], ['pass', 'check', 'ok', 'done'],
+      ['awaiting', 'dia', 'warn', 'awaiting approval'], ['needs_input', 'dia', 'warn', 'needs input'], ['warn', 'dia', 'warn', 'needs attention'], ['fail', 'x', 'bad', 'blocked'], ['skipped', 'dash', 'muted', 'skipped'],
+      // A newer server's code: a neutral ring, never an invented gate.
+      ['escalated', 'ring', 'muted', 'unknown'],
     ]
     for (const [status, glyph, tone, word] of want) {
       const tree = mountRail({ answers: answers(framed([STEP('define', 'Define', status), STEP('design', 'Design', 'pending')])) }).render()
       const li = get(spine(tree), n => n.type === 'li' && n.props['data-stage'] === 'define')
       const g = get(li, n => n.props['data-glyph'] !== undefined)
-      expect([li.props['className'], li.props['data-status'], g.props['data-glyph'], get(li, hasCls('fc2-spine-step')).props['data-tone'], g.props['aria-label'], normText(get(li, hasCls('fc2-sp-word')))])
-        .toEqual(['fc2-sp-stage', status, glyph, tone, `Define ${word}`, word.charAt(0).toUpperCase() + word.slice(1)])
+      expect([li.props['className'], li.props['data-status'], g.props['data-glyph'], get(li, hasCls('fc2-spine-step')).props['data-tone'], g.props['aria-label'] ?? g.props['aria-hidden'], normText(get(li, hasCls('fc2-sp-name')))])
+        .toEqual(['fc2-sp-stage', status, glyph, tone, 'true', `Define ${word.charAt(0).toUpperCase()}${word.slice(1)}`])
     }
-    expect(stepWord('awaiting')).toBe('Awaiting your approval')
+    expect(stepWord('awaiting')).toBe('Awaiting approval')
     expect(STYLES).toContain('.fc2-sp-stage:is([data-status="pending"], [data-status="skipped"]) .fc2-sp-name { color: var(--fc2-fg-1); font-weight: 400; }')
   })
 
@@ -779,7 +781,7 @@ describe('Define and Design rows', () => {
     // Label then glyph by CSS order; a passed step is its label, a skipped step also says Skipped; no clocks, chips or chevrons.
     expect(['define', 'design'].map(ph => normText(get(pair(), isRow(ph))))).toEqual(['Define', 'Design Skipped'])
     expect([find(pair(), hasCls('fc2-sp-time')), find(pair(), hasCls('fc2-chip-vendor')), find(pair(), hasCls('fc2-chev'))]).toEqual([null, null, null])
-    expect(get(get(pair(), isRow('define')), n => n.props['data-glyph'] !== undefined).props['aria-label']).toBe('Define done')
+    expect(['define', 'design'].map(ph => [get(pair(), isRow(ph)).props['aria-label'], get(get(pair(), isRow(ph)), n => n.props['data-glyph'] !== undefined).props['aria-hidden']])).toEqual([['Define done', 'true'], ['Design skipped', 'true']])
     // Opening Design shows its skipped explanation and dashboard link under the whole line, without opening Define.
     fire(find(pair(), isRow('design')))
     let alpha = section(m.render(), 'alpha')
@@ -794,10 +796,25 @@ describe('Define and Design rows', () => {
     expect([find(alpha, byAttr('aria-label', 'Design detail')), find(alpha, byAttr('aria-label', 'Define detail')) !== null]).toEqual([null, true])
     expect(keydown(get(alpha, byAttr('aria-label', 'Define detail')), 'Escape')).toEqual({ stopped: true, prevented: true })
     expect([get(pair(), isRow('define')).props['aria-expanded'], find(section(m.render(), 'alpha'), byAttr('role', 'group'))]).toEqual(['false', null])
-    // Any live step keeps the full rows (no pair): pending, running, awaiting, warn, fail.
-    for (const live of ['pending', 'running', 'awaiting', 'warn', 'fail']) {
+    // Any live step keeps the full rows (no pair): pending, running, awaiting, needs_input, warn, fail.
+    for (const live of ['pending', 'running', 'awaiting', 'needs_input', 'warn', 'fail']) {
       const tree = mountRail({ answers: answers(framed([steps[0] ?? {}, STEP('design', 'Design', live)])) }).render()
       expect([live, find(section(tree, 'alpha'), hasCls('fc2-sp--pair')), findAll(spine(tree), n => n.props['data-action'] === 'framing-step').length]).toEqual([live, null, 2])
+    }
+  })
+
+  test('an opened step\'s latest card says what the step says: input, approval, queue or block', () => {
+    for (const [status, raw, display, word] of [['needs_input', 'blocked', 'needs_input', 'Needs input'], ['awaiting', 'done', 'awaiting', 'Awaiting approval'], ['pending', 'ready', 'queued', 'Queued'], ['fail', 'triage', 'blocked', 'Blocked']] as const) {
+      const latest = { ...LATEST, card_id: 't_g1', status: raw, anchor_epoch_ms: null, display_status: display }
+      const steps = [STEP('define', 'Define', 'pass'), STEP('design', 'Design', status, { card_count: 1, latest })]
+      const loaded = { ...DETAIL(NOW), framing_cards: [card('t_g1', 'design', raw, null, 'opus', { display_status: display })] }
+      // Before the detail loads the summary's latest card speaks; the loaded card says the same.
+      for (const detail of [undefined, loaded]) {
+        const m = mountRail({ answers: answers(framed(steps), { 'workstream/alpha': detail }) })
+        toggle(m.render(), 'design')
+        const row = get(get(section(m.render(), 'alpha'), byAttr('aria-label', 'Design detail')), hasCls('fc2-ln'))
+        expect([normText(get(stepRow(m.render(), 'design'), hasCls('fc2-sp-word'))), normText(get(row, hasCls('fc2-ln-word')))]).toEqual([word, word])
+      }
     }
   })
 

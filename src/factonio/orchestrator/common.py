@@ -59,6 +59,13 @@ def has_design_artifacts(workstream: str) -> Optional[Path]:
     return None
 
 
+def effective_ui(receipt: Mapping[str, Any], has_ui: Any) -> Optional[bool]:
+    """The UI choice a round on ``receipt`` reviews under, shared by its earned mode and its ``review_key``: the
+    request's ``has_ui``, else the receipt's own. ``None`` is unknown (a malformed value never defers to the receipt)."""
+    choice = receipt.get("has_ui") if has_ui is None else has_ui
+    return choice if isinstance(choice, bool) else None
+
+
 def phase_model_kwargs(phase: str, repo_slug: str, subphase: Optional[str] = None) -> dict[str, Any]:
     resolved = resolve_phase_model(phase, repo_slug=repo_slug, subphase=subphase)
     model = resolved.get("model")

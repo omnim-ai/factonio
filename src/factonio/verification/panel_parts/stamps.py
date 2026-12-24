@@ -1,10 +1,12 @@
-"""Stdlib-only card stamp patterns, trusted card-header parsing, phase classification and local-status helpers."""
+"""Stdlib-only card stamp patterns, trusted card-header parsing, phase classification, local-status helpers
+and the panel roster and eligibility rules every reader shares."""
 
 from __future__ import annotations
 
 import json
 import re
-from typing import Any, Mapping, Optional
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping, Optional
 
 
 # Panel identity (id, rigor, vendor) is parsed independently of the free-form display `model=` label,
@@ -41,6 +43,11 @@ _UNTRUSTED_HEADING_RE = re.compile(
 # Evidence keys naming a spawned Code Check / Behavior Check card: canonical first, then legacy.
 CODE_TASK_KEYS: tuple[str, ...] = ("verify_code_task_id", "verify_diff_task_id")
 BEHAVIOR_TASK_KEYS: tuple[str, ...] = ("verify_behavior_task_id", "verify_blackbox_task_id")
+# The findings an Orchestrator named as the reason for a Retry (`review_correction.selected_findings_stamp` writes it).
+SELECTED_FINDINGS_LABEL = "- Selected findings:"
+SELECTED_ID_PATTERN = r"t_[A-Za-z0-9_]{1,64}#[1-9][0-9]{0,5}"
+_SELECTED_STAMP_RE = re.compile(
+    rf"^{SELECTED_FINDINGS_LABEL} (`{SELECTED_ID_PATTERN}`(?: `{SELECTED_ID_PATTERN}`)*)[ \t]*$", re.MULTILINE)
 _BEHAVIOR_CARD_KEYS: tuple[str, ...] = (*BEHAVIOR_TASK_KEYS, "behavior_card_id", "blackbox_card_id")
 
 
@@ -94,6 +101,12 @@ def _first_heading_after_start(text: str) -> int:
             return start
         pos = text.find("\n", i) + 1
     return len(text)
+
+
+def selected_finding_ids(body: Any) -> set[str]:
+    """The ids of the one well-formed ``- Selected findings:`` stamp of the trusted card header, else empty."""
+    found = _SELECTED_STAMP_RE.findall(card_header_block(body))
+    return set(found[0].replace("`", "").split()) if len(found) == 1 else set()
 
 
 def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
@@ -221,3 +234,98 @@ def classify_phase(task: dict[str, Any]) -> str:
         if title.startswith(prefix) or (needle is not None and needle in title):
             return phase
     return "other"
+
+
+# --- Panel roster and eligibility ---------------------------------------------------------------------------------
+
+CODE_ROLE, BEHAVIOR_ROLE = "verify-code", "verify-behavior"
+
+
+def known_vendor(vendor: Any) -> Optional[str]:
+    text = str(vendor or "").strip().lower()
+    return text if text and text not in ("unknown", "none") else None
+
+
+@dataclass(frozen=True)
+class PanelRoster:
+    """The built-in Cards a ``spawn_verify`` row names for its panel. ``lane_ids`` is every id it still names (for
+    cleanup and diagnostics); only a roster without a ``problem`` proves that they are the whole round."""
+
+    lane_ids: tuple[str, ...]
+    problem: Optional[str]
+
+
+def _is_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def recorded_lane_ids(evidence: Mapping[str, Any]) -> list[str]:
+    """Every Code / Behavior Check id a row's ``panel_lanes`` (canonical or legacy keys) and ``expected_lane_ids``
+    still name, deduplicated in recorded order, whether or not the roster is whole."""
+    rows, expected = evidence.get("panel_lanes"), evidence.get("expected_lane_ids")
+    found = [row.get(key) for row in (rows if isinstance(rows, list) else []) if isinstance(row, Mapping)
+             for key in (*CODE_TASK_KEYS, *BEHAVIOR_TASK_KEYS)]
+    found += expected if isinstance(expected, list) else []
+    return list(dict.fromkeys(i.strip() for i in found if isinstance(i, str) and i.strip()))
+
+
+def _row_roles(row: Any) -> Optional[str]:
+    """``paired`` (historical: one member's Code and Behavior Check), ``code`` or ``behavior`` (one Card, the other
+    role's id explicitly null), else ``None``: a row that lost an id never reads as a one-Card row."""
+    if not isinstance(row, Mapping):
+        return None
+    code, behavior = ([row[k] for k in keys if row.get(k) is not None] for keys in (CODE_TASK_KEYS, BEHAVIOR_TASK_KEYS))
+    if not all(_is_id(i) for i in (*code, *behavior)) or len(set(code)) > 1 or len(set(behavior)) > 1:
+        return None
+    if code and behavior:
+        return "paired"
+    if code and BEHAVIOR_TASK_KEYS[0] in row and row.get("behavior_model") is None:
+        return "code"
+    if behavior and CODE_TASK_KEYS[0] in row and row.get("code_model") is None:
+        return "behavior"
+    return None
+
+
+def _roster_problem(evidence: Mapping[str, Any], lane_ids: list[str]) -> Optional[str]:
+    rows = evidence.get("panel_lanes")
+    if not isinstance(rows, list) or not rows:
+        return "it names no lanes"
+    roles = [_row_roles(row) for row in rows]
+    if None in roles:
+        return "a lane row is malformed or lost a Card id"
+    paired = roles.count("paired")
+    if paired:
+        if paired != len(roles) or paired < 2:
+            return "its lane rows are not two or more whole Code and Behavior Check pairs"
+    elif roles.count("code") < 2 or roles.count("behavior") != 1:
+        return "its lane rows are not two or more Code Checks and one Behavior Check"
+    named = len(rows) + paired
+    if len(recorded_lane_ids({"panel_lanes": rows})) != named:
+        return "two lanes name the same Card"
+    if not paired or "expected_lane_ids" in evidence:  # paired rows predate the recorded list
+        expected = evidence.get("expected_lane_ids")
+        if not isinstance(expected, list) or len(expected) != named or len(lane_ids) != named \
+                or not all(_is_id(i) for i in expected) or len(set(expected)) != named:
+            return "its lane rows and expected_lane_ids differ"
+    return None
+
+
+def panel_roster(evidence: Mapping[str, Any]) -> PanelRoster:
+    """The roster of a panel's ``spawn_verify`` evidence: whole as N Code Check rows and one Behavior Check row that
+    ``expected_lane_ids`` confirms, or as the N paired rows recorded before that."""
+    lane_ids = recorded_lane_ids(evidence)
+    return PanelRoster(tuple(lane_ids), _roster_problem(evidence, lane_ids))
+
+
+def panel_shortfall(votes: Iterable[tuple[Any, Any]]) -> Optional[str]:
+    """Why a panel cannot pass even when every lane does, from each lane's ``(canonical phase, vendor)``; ``None`` when
+    it can. Only Code Checks earn vendor diversity; a Behavior Check is required but never supplies it."""
+    lanes = list(votes)
+    families = {known_vendor(vendor) for role, vendor in lanes if role == CODE_ROLE} - {None}
+    if len(families) < 2:
+        return f"its Code Checks cover {len(families)} known vendor famil{'y' if len(families) == 1 else 'ies'}, not >= 2"
+    if all(role != BEHAVIOR_ROLE for role, _ in lanes):
+        return "it has no Behavior Check"
+    if any(role not in (CODE_ROLE, BEHAVIOR_ROLE) for role, _ in lanes):
+        return "a lane is neither a Code Check nor a Behavior Check"
+    return None

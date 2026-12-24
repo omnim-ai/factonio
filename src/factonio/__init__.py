@@ -25,7 +25,9 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .foundation.host_bindings import (
         ARENA_EVALUATE_LISTENERS,
         ARENA_SPAWN_LISTENERS,
+        AdmittedDesign,
         add_listener,
+        register_design_gate,
         set_plugin_host,
         set_plugin_llm,
     )
@@ -70,9 +72,15 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
         return workstream_pause.forge_refusal(*args)
 
+    def _admit_design(*args: Any) -> Optional[AdmittedDesign]:
+        from .orchestrator import plan_checkpoint
+
+        return plan_checkpoint.admit_design(*args)
+
     defer_adapters(_load_adapters)
     register_card_gate(_card_refusal, _record_board)
     register_forge_gate(_forge_refusal)
+    register_design_gate(_admit_design)
 
     PLUGIN_DIR = Path(__file__).resolve().parents[2]
 

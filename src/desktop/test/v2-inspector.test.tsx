@@ -283,7 +283,7 @@ describe('Unit Inspector', () => {
     expect(normText(get(tree, byAttr('aria-label', 'Breadcrumb')))).toBe(`Work / Title of ${WS} / Retry budget`)
     expect(normText(get(tree, hasCls('fc2-insp-head')))).toBe('Retry budget Ready to land #42 acme/api')
     expect(steps(tree)).toEqual([
-      ['define', 'Define done', 'false'], ['design', 'Design awaiting your approval', 'false'], ['build', 'Build passed · 30m 0s', 'false'],
+      ['define', 'Define done', 'false'], ['design', 'Design awaiting approval', 'false'], ['build', 'Build passed · 30m 0s', 'false'],
       ['mechanical_verification', 'Mechanical Verification passed', 'false'], ['ai_verification', 'AI Verification passed', 'false'],
       ['merge_gate', 'Merge Gate running', 'true'],
     ])
@@ -376,7 +376,7 @@ describe('Unit Inspector', () => {
     expect(runs(show('mechanical_verification'))).toEqual(['Harness 5/7 \u00b7 Formal passed 42s', 'Harness 7/7 \u00b7 Formal passed 52s'])
     for (const u of [unit, { ...unit, panel: null }]) {
       const ai = show('ai_verification', u)
-      expect([runs(ai), normText(get(ai, hasCls('fc2-note')))]).toEqual([['Crashed 9s'], expect.stringContaining('The worker crashed 3 times in a row without completing the verify-code.')])
+      expect([runs(ai), normText(get(ai, hasCls('fc2-note')))]).toEqual([['Crashed 9s'], expect.stringContaining('The worker crashed 3 times in a row without completing the Code Check.')])
     }
   })
 
@@ -538,7 +538,7 @@ describe('Unit Inspector', () => {
     expect([st.length, st.slice(0, 2).map(x => x[0]), st[1]?.[1]]).toEqual([6, ['define', 'design'], 'Design queued'])
     expect(st[0]?.[1]).toBe('Define running · 1m 15s')
     const defineTab = get(tree, n => n.props['role'] === 'tab' && n.props['data-stage'] === 'define')
-    expect([get(defineTab, byAttr('data-glyph', 'running')).props['aria-label'], get(defineTab, hasCls('fc2-timer')).props['data-live']]).toEqual(['Define running', 'true'])
+    expect([get(defineTab, byAttr('data-glyph', 'running')).props['aria-hidden'], get(defineTab, hasCls('fc2-timer')).props['data-live']]).toEqual(['true', 'true'])
     const def = stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=define`))
     expect([normText(get(def, hasCls('fc2-facts'))), findAll(def, hasCls('fc2-stage-sub')).map(h => normText(h.node))]).toEqual(['Mode: feature', ['Cards', 'Arenas']])
     expect(findAll(get(def, hasCls('fc2-stage-group')), hasCls('fc2-card')).map(h => h.node.props['data-id'])).toEqual(['t_def0', 't_def1'])
@@ -1067,5 +1067,77 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
     await tick()
     expect(normText(get(card(m), byAttr('data-outcome', 'pause'))))
       .toBe('Paused. No new card starts until you resume. Still running 0 Held 1 Waiting for your decision 0 Already sent to the forge 0 Open in page ↗ Close')
+  })
+})
+
+describe('Unit Inspector: a rejected round the owner does not accept', () => {
+  const CAPS_R = [...SR_CAPS, 'rejection_dismissal']
+  const choiceOf = (id: string, choice: 'dismiss' | 'undo') => ({
+    review_path: `/factonio?rejection=${id}&version=v1`, review: 'Round 1', terms: 'Failures:\n- Rejected',
+    action: action({ kind: choice === 'undo' ? 'undo_rejection_dismissal' : 'dismiss_rejection', label: choice === 'undo' ? 'Undo dismissal' : "Don't accept this round", consequence_label: `Effect of ${choice}.`, pins: { workstream: WS, choice, version: 'v1', intent: 'i' } }),
+  })
+  const SIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
+  const off = (a: Rec) => ({ ...a, enabled: false, disabled_reason: 'You dismissed this round.' })
+  const CHECK = { ...SR_ITEM, id: 'review_rejection-1', kind: 'review_rejection', context: 'Rejected', actions: [SIGN], rejection_choice: choiceOf('review_rejection-1', 'dismiss') }
+  const SPEC = { ...SR_ITEM, rejection_choice: choiceOf(SR_ITEM.id, 'dismiss') }
+  const dismissed = (i: Rec) => ({ ...i, needs_you: false, lane: 'handled', lane_reason: 'Dismissed by owner · 23 Dec 2026, 11:32 UTC.', sentence: 'Not accepted. Landing remains blocked.', rejection_choice: choiceOf(String(i['id']), 'undo') })
+  const openWith = (items: Rec[], sign: unknown[], reviewActions: unknown[] = [COUNTERSIGN_SR], need: string | null = null) => {
+    v2Env({ workstream: ok(detailOf({ units: [{ ...UNIT, actions: sign, specialist_review: review({ actions: reviewActions }), need: need === null ? null : { item_id: need, kind: 'x' } }] })), trail: ok(TRAIL),
+      inbox: o => (o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items })) }, CAPS_R)
+    const tree = at(mountArea('page'), `${INSPECT}&unit=pr%3A42`)
+    const block = get(tree, byAttr('aria-label', 'Owner action'))
+    const section = get(tree, byAttr('data-section', 'specialist-reviews'))
+    const seenIn = (n: HostNode) => [findAll(n, byAttr('data-action', 'review-rejection')).map(h => normText(h.node)), findAll(n, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]
+    return { block, section, owner: seenIn(block), specialist: seenIn(section) }
+  }
+  const DISMISS = "Don't accept this round"
+
+  test('both failing: each pair sits at its own review, none filled', () => {
+    const r = openWith([CHECK, SPEC], [SIGN])
+    expect([r.owner, r.specialist]).toEqual([[[DISMISS], ['countersign']], [[DISMISS], ['countersign_specialists']]])
+    expect([...findAll(r.block, byAttr('data-emphasis', 'primary')), ...findAll(r.section, byAttr('data-emphasis', 'primary'))]).toEqual([])
+  })
+
+  test('Countersign alone is paired with the choice; Land and its reason stay outside, whichever item leads', () => {
+    const land = off(action({ kind: 'land_change', label: 'Land', endpoint: '/land' }))
+    for (const items of [[CHECK], [CHECK, SPEC], [SPEC, CHECK]]) {
+      const { block, owner } = openWith(items, [land, SIGN], [COUNTERSIGN_SR], String(items[0]?.['id']))
+      const pair = get(get(block, byAttr('data-rejection', CHECK.id)), hasCls('fc2-rej-row'))
+      expect([findAll(pair, n => n.type === 'button').map(h => normText(h.node)), owner]).toEqual([[DISMISS, 'Countersign'], [[DISMISS], ['countersign', 'land_change']]])
+      expect(normText(block)).toContain('You dismissed this round.')
+    }
+  })
+
+  test('a dismissal drops only the disabled Countersign: Land stays, disabled, with its reason', () => {
+    const land = { ...off(action({ kind: 'land_change', label: 'Land', endpoint: '/land' })), disabled_reason: 'The unit is not ready to land (Rejected).' }
+    for (const items of [[dismissed(CHECK)], [dismissed(CHECK), SPEC]]) {
+      const { block, owner } = openWith(items, [land, off(SIGN)], [COUNTERSIGN_SR], items.length > 1 ? SPEC.id : null)
+      expect(owner).toEqual([['Undo dismissal'], ['land_change']])
+      expect(normText(block)).toContain('The unit is not ready to land (Rejected).')
+      expect(normText(block)).not.toContain('You dismissed this round.')
+    }
+  })
+
+  test('one dismissed: its undo replaces its Countersign and the other prompt stays', () => {
+    const check = openWith([dismissed(CHECK), SPEC], [off(SIGN)], [COUNTERSIGN_SR], SPEC.id)
+    expect([check.owner, check.specialist]).toEqual([[['Undo dismissal'], []], [[DISMISS], ['countersign_specialists']]])
+    expect(normText(check.block)).toContain('SDK compatibility rejected this Change. Effect of dismiss. Go to Specialist reviews')
+    const spec = openWith([CHECK, dismissed(SPEC)], [SIGN], [off(COUNTERSIGN_SR)], CHECK.id)
+    expect([spec.owner, spec.specialist]).toEqual([[[DISMISS], ['countersign']], [['Undo dismissal'], []]])
+  })
+
+  test('another item shown first: the rejection keeps its unfilled pair', () => {
+    const reply = { ...SR_ITEM, id: 'reply_blocked-1', kind: 'reply_blocked', actions: [], rejection_choice: null }
+    const r = openWith([reply, CHECK], [SIGN], [], reply.id)
+    expect(r.owner).toEqual([[DISMISS], ['countersign']])
+    expect(findAll(get(r.block, byAttr('data-rejection', CHECK.id)), hasCls('fc2-act'))).toHaveLength(1)
+    expect(findAll(r.block, byAttr('data-emphasis', 'primary'))).toEqual([])
+  })
+
+  test('a sole dismissal keeps its stamp and undo at the decision site, with no stale prompt', () => {
+    const check = openWith([dismissed(CHECK)], [off(SIGN)], [])
+    expect([check.owner, normText(get(check.block, byAttr('data-part', 'rejection-line')))]).toEqual([[['Undo dismissal'], []], 'Dismissed by owner · 23 Dec 2026, 11:32 UTC. Not accepted. Landing remains blocked.'])
+    const spec = openWith([dismissed(SPEC)], [], [off(COUNTERSIGN_SR)])
+    expect([spec.owner, spec.specialist, normText(spec.block)]).toEqual([[[], []], [['Undo dismissal'], []], 'Dismissed by owner · 23 Dec 2026, 11:32 UTC. Not accepted. Landing remains blocked. Go to Specialist reviews'])
   })
 })

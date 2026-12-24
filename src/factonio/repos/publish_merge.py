@@ -32,8 +32,8 @@ from ..trail.countersign import merged_landing
 from ..foundation.validators import (
     is_full_sha,
     normalize_repo,
+    validate_branch_field,
     validate_change_id,
-    validate_default_branch,
     validate_full_sha,
     validate_pr_number,
 )
@@ -214,13 +214,15 @@ def merge_pr(
     actor: str = "orchestrator",
     merge_policy: str = "auto",
     approved_head_sha: Optional[str] = None,
+    expected_base_branch: Optional[str] = None,
+    expected_source_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """Merge a verified GitHub PR; with ``record_trail`` append one ``land_change`` row (merged/queued/refused).
 
     The internal gate inspection never records its own ``change_gate`` row. See ``_merge_pr``. ``merge_policy`` /
     ``approved_head_sha`` are the consent facts `verification.land_gate.land_authorization` decides on (the owner
     CLI / Dashboard call is itself the approval: ``auto``; the policy-gated agent tool passes ``ask`` and the head
-    its one-shot human approval names).
+    its one-shot human approval names). ``expected_base_branch`` / ``expected_source_branch`` are those of `land_change`.
     A blank ``workstream`` is inferred read-only from ``kanban.db`` (see ``_resolve_merge_trail_context``)
     for both the trail row and the merge metrics snapshot. An omitted ``method`` resolves through
     ``resolve_merge_method``; an invalid one refuses with zero ``gh`` calls.
@@ -244,7 +246,8 @@ def merge_pr(
         repo_spec, pr_number, expected_head_sha=expected_head_sha, method=resolved, delete_branch=delete_branch,
         workstream=workstream, allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
         check_trunk_drift=check_trunk_drift, fetch=fetch, merge_policy=merge_policy,
-        approved_head_sha=approved_head_sha,
+        approved_head_sha=approved_head_sha, expected_base_branch=expected_base_branch,
+        expected_source_branch=expected_source_branch,
     )
     if record_trail:
         row = record_land(
@@ -457,6 +460,34 @@ def _readback_merge_state(
     }
 
 
+def _pin_refusal(gate: dict[str, Any], base_branch: Optional[str], source_branch: Optional[str]) -> Optional[str]:
+    """Why the inspected Change is no longer the approved landing: its live base or source branch differs from the
+    pinned one (``None``: it is, nothing is pinned, or the inspection failed, which its own refusal reports)."""
+    if not gate.get("ok"):
+        return None
+    refusal = base_refusal(gate, base_branch)
+    if refusal is None and source_branch is not None and gate.get("head_branch") != source_branch:
+        refusal = (f"Source mismatch: landing was approved from {source_branch!r}, but the change now comes from "
+                   f"{gate.get('head_branch')!r}; request a new approval")
+    return refusal
+
+
+def _validate_pins(base_branch: Optional[str], source_branch: Optional[str]) -> None:
+    """``ValueError`` unless each pinned branch is a plain branch name (``None``: not pinned)."""
+    for value, field in ((base_branch, "expected_base_branch"), (source_branch, "expected_source_branch")):
+        if value is not None:
+            validate_branch_field(value, field)
+
+
+def _report_retarget(res: dict[str, Any], base_branch: Optional[str]) -> None:
+    """A confirmed merge whose forge readback names another base than the pinned one stays ``merged`` but not ``ok``."""
+    merged_base = res.get("merged_base_branch")
+    if res.get("merged") and base_branch is not None and merged_base and merged_base != base_branch:
+        error = (f"merged onto {merged_base!r}, not the approved base {base_branch!r}: the change was retargeted "
+                 "just before the merge; do not land it again")
+        res.update(ok=False, error=f"{res['error']}; {error}" if res.get("error") else error)
+
+
 def _merge_pr(
     repo_spec: str,
     pr_number: int,
@@ -471,6 +502,8 @@ def _merge_pr(
     fetch: bool = False,
     merge_policy: str = "auto",
     approved_head_sha: Optional[str] = None,
+    expected_base_branch: Optional[str] = None,
+    expected_source_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """Verify PR gates, merge via `gh pr merge`, then confirm the live PR state.
 
@@ -496,6 +529,10 @@ def _merge_pr(
     resolved = _resolve_merge_method_or_refuse(repo_spec, method)
     if isinstance(resolved, dict):
         return resolved
+    try:
+        _validate_pins(expected_base_branch, expected_source_branch)
+    except ValueError as exc:
+        return _refusal({}, str(exc))
     gate = inspect_pr_gate(
         repo_spec,
         pr_number,
@@ -512,6 +549,9 @@ def _merge_pr(
         # A local-only repository is a deliberate refusal; gh/network gate failures stay errors.
         refused = {"refused": True} if gate.get("local_only") else {}
         return {**gate, "merged": False, "queued": False, **refused}
+    moved = _pin_refusal(gate, expected_base_branch, expected_source_branch)
+    if moved is not None:
+        return {"ok": False, "merged": False, "queued": False, "refused": True, "error": moved, "gate": gate}
     stacked = stacked_refusal(gate, pr_number, allow_stacked_merge)
     if stacked is not None:
         return stacked
@@ -547,7 +587,8 @@ def _merge_pr(
         return _with_review(refusal, review)
     return _with_review(_run_merge_and_readback(repo_spec, gate, pr_number, resolved, delete_branch=delete_branch,
                                                 expected_head_sha=expected_head_sha, countersign_id=countersign_id,
-                                                workstream=workstream, verified_head_sha=verified_head), review)
+                                                workstream=workstream, verified_head_sha=verified_head,
+                                                expected_base_branch=expected_base_branch), review)
 
 
 def _specialist_reason(review: Optional[dict[str, Any]]) -> Optional[str]:
@@ -562,7 +603,7 @@ def _with_review(res: dict[str, Any], review: Optional[dict[str, Any]]) -> dict[
 def _run_merge_and_readback(
     repo_spec: str, gate: dict[str, Any], pr_number: int, resolved: str, *, delete_branch: bool,
     expected_head_sha: Optional[str], countersign_id: Optional[str], workstream: Optional[str],
-    verified_head_sha: Optional[str] = None,
+    verified_head_sha: Optional[str] = None, expected_base_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """An authorized `gh pr merge`, its live readback and (confirmed, branch-deleting merges only) the landing cleanup."""
     host = repo_host(get_repo(str(gate["repo"])))
@@ -583,6 +624,7 @@ def _run_merge_and_readback(
     if countersign_id:
         base_result.update(countersigned=True, countersign_decision_id=countersign_id)
     res = _readback_merge_state(repo_spec, gate, pr_number, base_result, workstream=workstream, host=host)
+    _report_retarget(res, expected_base_branch)
     if res.get("merged") and delete_branch:
         _land_cleanup(res, get_repo(repo_spec) or get_repo(str(gate["repo"])), gate.get("head_branch"),
                       gate["head_sha"])
@@ -740,15 +782,15 @@ def _land_with_adapter(
 def _land_via_forge(
     repo_spec: str, entry: dict[str, Any], cid: Any, res: dict[str, Any], *, expected_head_sha: Any,
     method: Any, delete_branch: bool, allow_stacked_merge: bool, check_trunk_drift: bool, fetch: bool,
-    expected_base_branch: Optional[str], merge_policy: str, approved_head_sha: Optional[str],
+    expected_base_branch: Optional[str], expected_source_branch: Optional[str], merge_policy: str,
+    approved_head_sha: Optional[str],
 ) -> dict[str, Any]:
     forge = res["forge"]
     try:
         if expected_head_sha is None:
             raise ValueError(f"expected_head_sha is required to land a {forge} change (exact verified HEAD)")
         sha = validate_full_sha(expected_head_sha)
-        if expected_base_branch is not None:
-            validate_default_branch(expected_base_branch)
+        _validate_pins(expected_base_branch, expected_source_branch)
         resolved = resolve_land_method(forge=forge, repo_slug=str(entry["slug"]), override=method)
     except ValueError as exc:
         return _refusal(res, str(exc))
@@ -773,7 +815,7 @@ def _land_via_forge(
     if not landed_before:  # an already-landed head is never landed again: it only finishes its release
         gate, unreadable = deferral_gate(facts, gate, str(entry["repo"]), target, forge=forge, conclusions=conclusions)
         res["gate"] = gate
-    refusal = base_refusal(gate, expected_base_branch) or gate_refusal(
+    refusal = _pin_refusal(gate, expected_base_branch, expected_source_branch) or gate_refusal(
         land_authorization(**facts, **UNREAD_VERIFY), gate, sha, allow_stacked_merge, landed=landed_before,
     ) or _bind_local_workstream(res, entry, gate, sha) or _authorization_refusal(res, entry, gate, sha, facts) \
         or unreadable or (None if landed_before else land_store_refusal(str(entry["repo"]), target))
@@ -783,6 +825,7 @@ def _land_via_forge(
         res.update(ok=True, merged=True, refused=False)
     elif not _land_with_adapter(res, entry, cid, sha, resolved, gate.get("base_branch"), delete_branch, local):
         return res
+    _report_retarget(res, expected_base_branch)
     if res["merged"] and delete_branch:
         _release_landed(res, entry, cid, sha, gate)
     return res
@@ -844,6 +887,7 @@ def land_change(
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
     expected_base_branch: Optional[str] = None,
+    expected_source_branch: Optional[str] = None,
     merge_policy: str = "auto",
     approved_head_sha: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -856,7 +900,9 @@ def land_change(
     ``fast-forward``) onto its base; a local landing without ``workstream`` binds the one verified Workstream. The trail
     row keeps ``change_id``, ``head_sha``, ``landed_sha``, ``method``, ``delete_branch`` and ``merged`` even when
     the branch is kept. An invalid ``change_id`` raises ``ValueError`` before any forge call or row.
-    ``expected_base_branch`` (GitLab / local only) refuses landing onto any other destination. A local branch is
+    ``expected_base_branch`` / ``expected_source_branch`` (every forge) refuse, with no merge, a Change whose live
+    base or source branch is another one; no forge can pin them in the merge call itself, so a retarget after this
+    inspection still merges: the readback then reports ``merged`` with ``ok: False`` and both bases. A local branch is
     refused before any Git update while ``trail.db`` is unwritable, and a landing whose row then fails to record
     returns ``merged`` with ``ok: False`` and ``trail_recorded: False`` (settlement pending, never re-land).
     ``merge_policy`` / ``approved_head_sha``: the consent facts of `merge_pr`, on every forge. While the Workstream
@@ -873,14 +919,13 @@ def land_change(
         return _paused_land(repo_spec, cid, paused, forge=forge, entry=entry, delete_branch=bool(delete_branch),
                             record_trail=record_trail, card_id=card_id, actor=actor)
     if forge == "github":
-        if expected_base_branch is not None:
-            raise ValueError("expected_base_branch is not supported on the github forge")
         return {**merge_pr(
             repo_spec, int(cid), expected_head_sha=expected_head_sha, method=method,
             delete_branch=delete_branch, workstream=workstream, allow_patch_continuity=allow_patch_continuity,
             allow_stacked_merge=allow_stacked_merge, check_trunk_drift=check_trunk_drift, fetch=fetch,
             record_trail=record_trail, card_id=card_id, actor=actor, merge_policy=merge_policy,
-            approved_head_sha=approved_head_sha,
+            approved_head_sha=approved_head_sha, expected_base_branch=expected_base_branch,
+            expected_source_branch=expected_source_branch,
         ), "change_id": int(cid)}
     assert entry is not None  # a non-github forge id only resolves from a registered entry
     res: dict[str, Any] = {
@@ -903,7 +948,8 @@ def land_change(
         _land_via_forge(repo_spec, entry, cid, res, expected_head_sha=expected_head_sha, method=method,
                         delete_branch=bool(delete_branch), allow_stacked_merge=allow_stacked_merge,
                         check_trunk_drift=bool(check_trunk_drift), fetch=bool(fetch),
-                        expected_base_branch=expected_base_branch, merge_policy=merge_policy,
+                        expected_base_branch=expected_base_branch,
+                        expected_source_branch=expected_source_branch, merge_policy=merge_policy,
                         approved_head_sha=approved_head_sha)
     if record_trail:
         recorded = record_land(repo_spec, cid, res, expected_head_sha=res.get("expected_head_sha"),

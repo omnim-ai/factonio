@@ -16,18 +16,19 @@ from typing import Any, Generic, Iterable, Optional, TypeVar
 from .journey_contract import JourneyContract, validate_journeys
 from .ports import (
     MAX_QUARANTINE_HORIZON_DAYS as MAX_QUARANTINE_HORIZON_DAYS, MAX_QUARANTINED_TESTS, EnvRunner, EnvRunnerConfig,
-    FormalBackend, FormalBackendConfig, ForgeAdapter, QuarantinedTest, ReportConfig, ReportParser,
-    ReportThreshold, RequiredEvent, StackDepTree as StackDepTree, StackHookDefault, StackPack as StackPack,
+    FormalBackend, FormalBackendConfig, ForgeAdapter, QuarantinedTest, RepoIdentity as RepoIdentity, ReportConfig,
+    ReportParser, ReportThreshold, RequiredEvent, StackDepTree as StackDepTree, StackHookDefault, StackPack as StackPack,
     StackToolkitEntry as StackToolkitEntry, is_report_bound,
 )
 from .validators import (
-    TOOLKIT_TOOL_RE, is_local_only_entry, validate_cache_env, validate_dep_tree, validate_manifest_cache_env,
-    validate_regenerable_dirs, validate_runner_rel_path,
+    TOOLKIT_TOOL_RE, is_local_only_entry, parse_forge_repo_spec, validate_cache_env, validate_dep_tree,
+    validate_manifest_cache_env, validate_regenerable_dirs, validate_runner_rel_path,
 )
-# `harness_profiles` (Pure Core, one consumer) reaches Foundation only through this module, so the Stable
-# Dependencies check keeps it at a single efferent component: it imports these names from here.
+# `harness_profiles` (Pure Core, one consumer) and `verification.review_correction` reach Foundation only through this
+# module, so the Stable Dependencies check keeps each at a single Foundation edge: they import these names from here.
 from .vocabulary import (
-    CAPABILITY_CATEGORIES, FORGE_IDS, HOOK_KINDS, QUINT_RUN_COMMAND as QUINT_RUN_COMMAND, RESERVED_HOOK_KINDS, scrub_public,
+    CAPABILITY_CATEGORIES, FORGE_IDS, HOOK_KINDS, QUINT_RUN_COMMAND as QUINT_RUN_COMMAND, RESERVED_HOOK_KINDS,
+    barrier_text as barrier_text, hidden_names as hidden_names, names_any as names_any, scrub_public,
 )
 
 T = TypeVar("T")
@@ -313,6 +314,14 @@ def resolve_repo_forge_id(entry: Mapping[str, Any]) -> str:
     if not isinstance(forge, str) or forge not in FORGE_IDS:
         raise ValueError(f"forge must be one of {', '.join(FORGE_IDS)}; got {forge!r}")
     return forge
+
+
+def forge_repo_identity(spec: Any, forge: str, host: Optional[str] = None) -> RepoIdentity:
+    """``spec`` (a path or URL) as a comparable identity on ``forge``, by the parser registration uses: a lowercase path
+    and ``None`` for the forge's default host. ``ValueError`` when malformed or on another host than ``host``."""
+    default = next((h for h, known in KNOWN_FORGE_HOSTS.items() if known == forge), None)
+    path, slug, at = parse_forge_repo_spec(spec, default_host=default, host=host, max_segments=2 if forge == "github" else None)
+    return RepoIdentity(forge=forge, host=at, path=path.lower(), slug=slug)
 
 
 def infer_forge_from_url_host(host: Any) -> Optional[str]:

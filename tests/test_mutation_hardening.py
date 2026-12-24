@@ -487,7 +487,7 @@ class TestForgePortHardening(unittest.TestCase):
         from factonio.foundation import ports
 
         shapes = [v for v in vars(ports).values() if dataclasses.is_dataclass(v)]
-        self.assertEqual(len(shapes), 35)
+        self.assertEqual(len(shapes), 37)
         for shape in shapes:
             self.assertTrue(shape.__dataclass_params__.frozen, shape.__name__)
         defaults = {f"{s.__name__}.{f.name}": f.default for s in shapes for f in dataclasses.fields(s)
@@ -978,21 +978,23 @@ class TestVerificationTargetsHardening(unittest.TestCase):
         self.assertEqual(pr_ref["number"], 5)
 
 
-def _lane(status: str, verdict: Optional[str], vendor: Optional[str], **extra: Any) -> dict[str, Any]:
-    return {"status": status, "verdict": verdict, "vendor": vendor, "phase": "verify-diff", **extra}
+def _lane(status: str, verdict: Optional[str], vendor: Optional[str], phase: str = "verify-diff",
+          **extra: Any) -> dict[str, Any]:
+    return {"status": status, "verdict": verdict, "vendor": vendor, "phase": phase, **extra}
 
 
 class TestPanelAggregationHardening(unittest.TestCase):
     def test_consensus_rules(self):
         from factonio.verification.panel import aggregate_panel_verdicts as agg
 
-        two = [_lane("done", "pass", "openai", task_id="t1"), _lane("done", " PASS ", "anthropic", task_id="t2")]
-        res = agg(two)
+        whole = [_lane("done", "pass", "openai", task_id="t1"), _lane("done", " PASS ", "anthropic", task_id="t2"),
+                 _lane("done", "pass", "openai", phase="verify-blackbox", task_id="t3")]
+        res = agg(whole)
         self.assertEqual((res["consensus"], res["merge_allowed"], res["vendors"]), ("pass", True,
                                                                                    ["anthropic", "openai"]))
-        self.assertEqual(res["reason"], "all 2 lanes passed across 2 vendor families")
-        self.assertEqual((res["lane_count"], res["completed_count"], res["distinct_vendor_count"]), (2, 2, 2))
-        self.assertEqual(res["verdicts"]["pass"], ["verify-diff/openai (t1)", "verify-diff/anthropic (t2)"])
+        self.assertEqual(res["reason"], "all 3 lanes passed across 2 vendor families")
+        self.assertEqual((res["lane_count"], res["completed_count"], res["distinct_vendor_count"]), (3, 3, 2))
+        self.assertEqual(res["verdicts"]["pass"][1:], ["verify-diff/anthropic (t2)", "verify-blackbox/openai (t3)"])
         self.assertFalse(res["has_disagreement"])
         self.assertIsNone(res["disagreement_summary"])
         one_vendor = agg([_lane("done", "pass", "openai"), _lane("done", "pass", "OpenAI")])
@@ -1048,30 +1050,6 @@ class TestPanelAggregationHardening(unittest.TestCase):
         quiet = agg([_lane("done", "pass", "a"), _lane("done", "reject", "b")])
         self.assertEqual(quiet["disagreement_summary"], "Panel lanes disagree -- pass: verify-diff/a; reject: "
                                                         "verify-diff/b.")
-
-    def test_summarize_panel_expected_lanes(self):
-        from factonio.verification.panel import summarize_panel
-
-        lanes = [_lane("done", "pass", "openai", task_id="t1", workstream="ten", seq=3, created_at=5.0,
-                       pr={"number": 1}), _lane("done", "pass", "google", task_id="t2", seq=4, created_at=2.0)]
-        ok = summarize_panel("vp_1", lanes, expected_lane_ids=["t1", "t2"])
-        self.assertEqual((ok["consensus"], ok["missing_lane_ids"], ok["expected_lane_count"]), ("pass", [], 2))
-        self.assertEqual((ok["workstream"], ok["pr"], ok["seq"], ok["created_at"]), ("ten", {"number": 1}, 4, 2.0))
-        short = summarize_panel("vp_1", lanes, expected_lane_ids=["t1", "t2", "t3", "t3"])
-        self.assertEqual((short["consensus"], short["merge_allowed"], short["missing_lane_ids"]),
-                         ("inconclusive", False, ["t3"]))
-        self.assertEqual(short["reason"], "1 of 3 spawned panel lane(s) missing or unparseable: t3; the panel "
-                                          "cannot pass without every lane")
-        self.assertEqual(short["disagreement_summary"], short["reason"] + ".")
-        self.assertEqual(short["disclosed_limits"][-1]["item"], "Expected panel lane t3 missing or unparseable")
-        rejected = summarize_panel("vp_1", [_lane("done", "reject", "a", task_id="t1"),
-                                            _lane("done", "pass", "b", task_id="t2")], expected_lane_ids=["t1", "t9"])
-        self.assertEqual(rejected["consensus"], "reject")
-        self.assertTrue(rejected["disagreement_summary"].endswith("the panel cannot pass without every lane."))
-        self.assertIn(". 1 of 2 spawned", rejected["disagreement_summary"])
-        bare = summarize_panel("vp_2", [])
-        self.assertEqual((bare["workstream"], bare["created_at"], bare["seq"], bare["expected_lane_count"]),
-                         (None, None, 0, None))
 
 
 def _make_board(path: Path, tasks: list[dict[str, Any]], runs: list[tuple[str, dict[str, Any], str]],
@@ -1252,20 +1230,22 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
             db = home / "kanban.db"
             trail = init_trail_store(home / "trail.db")
             body = _local_body()
-            _make_board(db, [{"id": "d1", "skills": DIFF, "body": _panel_body("vp_a", "openai") + body},
-                             {"id": "b1", "skills": BB, "body": _panel_body("vp_a", "google") + body}],
-                        [("d1", {"verdict": "pass"}, "c"), ("b1", {"verdict": "pass"}, "c")])
+            cards = [(f"{role}{n}", skills, vendor) for n, vendor in ((1, "openai"), (2, "google"))
+                     for role, skills in (("d", DIFF), ("b", BB))]
+            _make_board(db, [{"id": i, "skills": skills, "body": _panel_body("vp_a", vendor) + body}
+                             for i, skills, vendor in cards], [(i, {"verdict": "pass"}, "c") for i, _, _ in cards])
             res = _status(db, trail_db=trail)
             self.assertEqual((res["mode"], res["verified"], res["panel_id"]), ("panel", False, "vp_a"))
             self.assertEqual(res["reason"], "Panel vp_a has no recorded lane roster (spawn_verify); it cannot be "
                                             "confirmed complete.")
             log_decision("other", workstream="ten", phase="verify", evidence={"panel_id": "vp_a"}, db_path=trail)
             log_decision("spawn_verify", workstream="ten", phase="verify", evidence={"panel_id": "vp_zz"}, db_path=trail)
-            log_decision("spawn_verify", workstream="ten", phase="verify", db_path=trail, evidence={
-                "panel_id": "vp_a", "panel_lanes": [{"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"},
-                                                    "junk", {"verify_diff_task_id": None}]})
-            res = _status(db, trail_db=trail)
-            self.assertEqual((res["verified"], res["consensus"]), (True, "pass"))
+            pairs = [{"verify_diff_task_id": f"d{n}", "verify_blackbox_task_id": f"b{n}"} for n in (1, 2)]
+            for rows, want in (([*pairs, "junk"], (False, "inconclusive")), (pairs, (True, "pass"))):
+                log_decision("spawn_verify", workstream="ten", phase="verify", db_path=trail,
+                             evidence={"panel_id": "vp_a", "panel_lanes": rows})
+                res = _status(db, trail_db=trail)
+                self.assertEqual((res["verified"], res["consensus"]), want)
             self.assertEqual(res["reason"], f"Panel vp_a passed with every expected lane at {SHA}.")
 
     def test_expected_panel_lane_ids(self):

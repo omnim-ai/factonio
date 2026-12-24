@@ -34,6 +34,7 @@ from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
 from ..repos.roster_index import RosterIndex, repo_spellings
 from ..repos.specialist_gate import review_applies, roster_index, specialist_reviews
 from . import actions
+from .memo import MAX_ENTRIES, remember_bounded
 from .served import served_text
 from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
 from .workstream_units import lifecycle_unit, safe_card_id
@@ -355,7 +356,7 @@ class _Record(NamedTuple):
 
 
 _RECORDS: dict[str, _Record] = {}
-_RECORDS_MAX = 512  # one per memoized workstream view (`memo.MAX_ENTRIES`; not imported, keeping this module stable)
+_RECORDS_MAX = MAX_ENTRIES  # one per memoized workstream view
 _LOCK = threading.Lock()
 _INDEX: dict[str, tuple[int, str, RosterIndex]] = {}  # trail.db identity -> (rowid, its anchor, index up to it)
 
@@ -414,10 +415,7 @@ def review_versions(unders: Mapping[str, Hashable], registry: Mapping[str, Any],
 def record_reviews(name: str, under: Hashable, version: Hashable, done: Reviewed) -> None:
     """Record what the view of ``name`` stored under ``version`` decided (`review_versions` reads it back)."""
     with _LOCK:
-        _RECORDS.pop(name, None)
-        _RECORDS[name] = _Record(under, done, version)
-        while len(_RECORDS) > _RECORDS_MAX:
-            del _RECORDS[next(iter(_RECORDS))]
+        remember_bounded(_RECORDS, name, _Record(under, done, version), _RECORDS_MAX)
 
 
 # --- Repository policy (pure view, read only when a policy is stored) ----------------------------------------------

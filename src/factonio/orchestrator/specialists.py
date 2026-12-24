@@ -29,8 +29,8 @@ from ..foundation.vocabulary import StateUnknown
 from ..trail import scrub_public
 from ..verification.panel import parse_unit_slug
 from ..verification.panel_parts.stamps import parse_specialist_stamp, specialist_stamp_line
-from .common import facade, phase_model_kwargs, require_unit_stamp, shell_block
-from .verify_cards import local_target_lines, local_verify_commands
+from .common import phase_model_kwargs, require_unit_stamp, shell_block
+from .verify_cards import local_diff_against, local_target_lines, local_verify_commands
 
 SPECIALIST_SKILL = "factonio:verify-specialist"
 BRIEF_HEADING = "## Specialist Brief"
@@ -66,15 +66,9 @@ def _diff_section(ctx: Mapping[str, Any], base_branch: Optional[str]) -> str:
     local = common["local"]
     if local is not None:
         cmds = local_verify_commands(common["repo_path"], local)
-        if ctx["diff_forge"]["local_only"]:
-            how = f"against `refs/heads/{local['base_branch']}` only (no remote; never `git fetch` or `origin/`):\n" \
-                  f"{shell_block(cmds['diff_local'])}"
-        else:
-            how = (f"against `origin/{local['base_branch']}` when that remote-tracking ref exists (fetch it first):\n"
-                   f"{shell_block(cmds['fetch_base'] + chr(10) + cmds['diff_remote'])}"
-                   f"   otherwise against `refs/heads/{local['base_branch']}`:\n{shell_block(cmds['diff_local'])}")
         return (f"1. Confirm this prints exactly `{local['head_sha']}`; any other value is `head_drift` "
-                f"(block, never review a moving tip):\n{shell_block(cmds['rev_parse'])}2. Read the diff {how}")
+                f"(block, never review a moving tip):\n{shell_block(cmds['rev_parse'])}2. Read the diff "
+                f"{local_diff_against(common['repo_path'], local)}")
     diff = ctx["diff_forge"]["diff_command"] or f"git -C {shlex.quote(common['repo_path'])} diff"
     base = f" `{base_branch}`" if base_branch else ""
     pin = "Confirm the live head SHA equals the Expected HEAD SHA" if ctx["target_info"]["head_sha"] else \
@@ -151,21 +145,12 @@ def _create(ctx: Mapping[str, Any], conn: Any, entry: Mapping[str, Any], create_
                        lane=f"specialist:{entry['reviewer']['id']}")
 
 
-def _subscribe(ctx: Mapping[str, Any], conn: Any, card_id: str) -> bool:
-    """Completion-wake subscription for an existing Card; any failure is ``False``, never a lost Card id."""
-    try:
-        return bool(facade().auto_subscribe_task(conn, card_id, session_id=ctx["session_id"]))
-    except Exception:  # advisory notification only: the Card exists and stays pending
-        return False
-
-
 def spawn_specialist_cards(ctx: Mapping[str, Any], conn: Any, plan: Mapping[str, Any],
                            create_card: CreateCard) -> dict[str, Any]:
-    """Create one Card per planned reviewer on the round's board ``conn``, in plan order, and return ``{"roster",
-    "specialists", "specialist_cards"}`` (`subscribe_specialists` adds ``subscribed`` once the round committed). A
-    reviewer whose creation fails for its own reason is recorded with ``card_id: None`` and a scrubbed
-    ``start_error`` (status ``not_started``); the creation gate's refusal or a store failure stops the whole round
-    instead (a ``state_unknown`` naming the reviewer), so no round is recorded without its reviewers."""
+    """Create one Card per planned reviewer on the round's board ``conn``, in plan order, and return the ``spawn_verify``
+    ``specialists`` roster (`verify_result.roster_result` renders it). A reviewer whose creation fails for its own
+    reason is recorded with ``card_id: None`` and a scrubbed ``start_error``; the creation gate's refusal or a store failure stops the
+    whole round instead (a ``state_unknown`` naming the reviewer), so no round is recorded without its reviewers."""
     outcomes: dict[int, tuple[Optional[str], Optional[str]]] = {}
     for i, entry in enumerate(plan["entries"]):
         try:
@@ -185,17 +170,5 @@ def spawn_specialist_cards(ctx: Mapping[str, Any], conn: Any, plan: Mapping[str,
                      "brief_sha256": brief_sha256(reviewer["brief"]),
                      "model_selection": model_selection(reviewer)["selection"],
                      "model": dict(entry["model"]["resolved"]), "card_id": card_id, "start_error": error})
-    roster = {"schema_version": ROSTER_SCHEMA_VERSION, "policy_revision": plan["policy_revision"],
-              "base_branch": plan["base_branch"], "reviewers": rows}
-    public = {"policy_revision": plan["policy_revision"], "reviewers": [
-        {"id": r["id"], "role": r["role"], "card_id": r["card_id"],
-         "status": "pending" if r["card_id"] else "not_started", "model": r["model"],
-         **({"start_error": r["start_error"]} if r["start_error"] else {})} for r in rows]}
-    return {"roster": roster, "specialists": public,
-            "specialist_cards": [r["card_id"] for r in rows if r["card_id"]]}
-
-
-def subscribe_specialists(ctx: Mapping[str, Any], conn: Any, out: Mapping[str, Any]) -> bool:
-    """Subscribe every created specialist Card (after its round committed): ``False`` when any subscription failed
-    (the Card stays ``pending``)."""
-    return all([_subscribe(ctx, conn, card) for card in out["specialist_cards"]])
+    return {"schema_version": ROSTER_SCHEMA_VERSION, "policy_revision": plan["policy_revision"],
+            "base_branch": plan["base_branch"], "reviewers": rows}
