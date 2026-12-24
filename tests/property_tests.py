@@ -3138,7 +3138,6 @@ refs = _load("verification.panel_parts.refs")
 audit = _load("trail.audit")
 trail_store = _load("trail.store")
 ledger = _load("projections.ledger")
-ws_core = _load("metrics.workstream_summary.core")
 card_memo = _load("metrics.card_memo")
 _BASE_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
 COLD_PIECES = st.sampled_from([
@@ -3372,7 +3371,7 @@ class TestColdReadFastPathProperties(unittest.TestCase):
         self.assertEqual(vocabulary._public_key(text), _base_public_key(text))
         self.assertEqual(vocabulary.is_host_path_value(text), _base_is_host_path_value(text))
         self.assertEqual(vocabulary.norm_token_text(text), _base_norm_token_text(text))
-        self.assertEqual(ws_core.clip_line(text, limit), _base_clip_line(text, limit))
+        self.assertEqual(vocabulary.clip_line(text, limit), _base_clip_line(text, limit))
         self.assertEqual(summaries_core._clean_token(text), _base_clean_token(text))
         for phase in (text, text.strip().lower(), *vocabulary.CARD_PHASES, *vocabulary.CARD_PHASE_ALIASES):
             self.assertEqual(_either(vocabulary.normalize_card_phase, phase), _either(_base_normalize_card_phase, phase))
