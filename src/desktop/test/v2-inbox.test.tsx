@@ -1109,9 +1109,8 @@ describe('sidebar: a rejected round the owner does not accept', () => {
   })
 
   test('opened, the row holds one pair in compact buttons with the effect in view; closed, none', () => {
-    expect(controls(row(open))).toEqual([[], []])
     const tree = row(open, true)
-    expect(controls(tree)).toEqual([["Don't accept this round"], ['countersign']])
+    expect([controls(row(open)), controls(tree)]).toEqual([[[], []], [["Don't accept this round"], ['countersign']]])
     expect([normText(get(tree, byAttr('data-part', 'rejection-line'))), get(tree, byAttr('data-action', 'review-rejection')).props['className']]).toEqual(['Effect.', 'fc2-btn fc2-btn--sm'])
   })
 
