@@ -18,8 +18,8 @@ from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import build_findings_ledger
 from ..verification.retry_assessment import select_findings
 from ..verification.review_correction import (
-    FindingFacts, RetryRoute, ReviewTarget, continuation_route, recorded_base, render_selected_findings,
-    replayed_route, selected_findings_stamp, selection_refusal,
+    BASE_DECISIONS, FindingFacts, RetryRoute, ReviewTarget, continuation_route, recorded_base,
+    render_selected_findings, replayed_route, selected_findings_stamp, selection_refusal,
 )
 from .guards import linked_cards, mechanical_receipts, restricted_scenario_names
 
@@ -52,8 +52,13 @@ def _facts(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit:
                         identities={str(t["id"]): card_identity(t.get("body"), None) for t in linked})
 
 
-def _change_publication(full_repo: str, target: ReviewTarget, base_branch: Optional[str]) -> str:
-    """Replaces the open-a-Change instructions: the reviewed Change exists, so this Build updates it."""
+def _change_publication(full_repo: str, target: ReviewTarget, base_branch: Optional[str], *, pushes: bool) -> str:
+    """Replaces the open-a-Change instructions: the reviewed Change exists, so this Build updates it (``pushes``) or
+    leaves its repair on the local branch."""
+    if not pushes:
+        return ("## Reviewed Change\n"
+                f"`{full_repo}#{target.pr_number}` is already open against `{base_branch}`. Rebase onto and diff against "
+                f"`{base_branch}` locally. The repair belongs to that Change: no other Change is opened for it.\n\n")
     return ("## Change Publication (update the reviewed Change)\n"
             f"`{full_repo}#{target.pr_number}` is already open against `{base_branch}`. Push the repair to that Change's "
             "own head branch and open no other Change; if its live head moved past the reviewed one, keep those commits "
@@ -74,13 +79,12 @@ def _require_reviewed_tip(repo: Mapping[str, Any], target: ReviewTarget) -> None
 
 
 def _reviewed_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget) -> str:
-    """The branch ``target`` is reviewed against: a local branch's own base, else what the numbered Change's records
-    state (`recorded_base`), else the forge's live answer while the Change is still at the reviewed head."""
+    """The branch ``target`` is reviewed against: a local branch's own base, else the one all of the numbered Change's
+    records state (`recorded_base`), else the forge's live answer while the Change is still at the reviewed head."""
     if target.base_branch is not None:
         return target.base_branch
-    try:  # a publication or restack may be recorded outside the Workstream
-        rows = [*query_decisions_in_append_order(("spawn_build", "mechanical_verify"), workstream=facts.workstream),
-                *query_decisions_in_append_order(("publish_change", "restack_change"), workstream=None)]
+    try:  # a landing, publication or restack may be recorded outside the Workstream
+        rows = query_decisions_in_append_order(BASE_DECISIONS, workstream=None)
     except (sqlite3.Error, OSError, ValueError):
         raise selection_refusal("trail.db is unreadable, so the reviewed Change's base cannot be confirmed") from None
     base = recorded_base(facts, build, target, rows)
@@ -92,8 +96,8 @@ def _reviewed_base(facts: FindingFacts, build: Mapping[str, Any], target: Review
             return validate_default_branch(live.base_branch)
     except FORGE_ERRORS:
         pass
-    raise selection_refusal(f"no record of Build {build['id']} states the reviewed Change's target base, and its forge did "
-                            "not confirm one at the reviewed head; restore forge access or run a fresh Verify")
+    raise selection_refusal(f"the records of Build {build['id']}'s Change state no target base or disagree on it, and its "
+                            "forge did not confirm one at the reviewed head (no usable answer, or another head)")
 
 
 def resolve_selection(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
@@ -106,10 +110,11 @@ def resolve_selection(workstream: str, board: Optional[str], repo: Mapping[str, 
     route = continuation_route(target, build.get("body"), asked, base=_reviewed_base(facts, build, target))
     if target.branch is not None:
         _require_reviewed_tip(repo, target)
-    pushes = target.pr_number is not None and resolve_publish_policy(repo=dict(repo)) != "ask"
+    pushes = resolve_publish_policy(repo=dict(repo)) != "ask"
     return SelectedRetry(route, selected_findings_stamp(ids),
                          render_selected_findings(full_repo, target, str(build["id"]), findings),
-                         _change_publication(full_repo, target, route.base_branch) if pushes else "")
+                         _change_publication(full_repo, target, route.base_branch, pushes=pushes)
+                         if target.pr_number is not None else "")
 
 
 def replay_selection(card_id: str, workstream: str, board: Optional[str], repo: Mapping[str, Any],
