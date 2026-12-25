@@ -32,6 +32,8 @@ from typing import Any, Optional
 from hypothesis import configuration, given, settings
 from hypothesis import strategies as st
 
+from tests._json_leaves import leaves as _leaves
+
 _HYPOTHESIS_HOME = tempfile.mkdtemp(prefix="factonio-hypothesis-")
 atexit.register(shutil.rmtree, _HYPOTHESIS_HOME, True)
 configuration.set_hypothesis_home_dir(_HYPOTHESIS_HOME)
@@ -235,14 +237,6 @@ PROSE = st.sampled_from(["a...b", "3f80d2a..a0d89dd", "GET /cards", "feat/x", "a
 HOST_JSON = st.recursive(st.one_of(st.none(), st.integers(), SAFE_TEXT, HOST_PATHS, PROSE),
                          lambda kids: st.lists(kids, max_size=4) | st.dictionaries(SAFE_TEXT, kids, max_size=4),
                          max_leaves=12)
-
-
-def _leaves(value: Any) -> list[Any]:
-    if isinstance(value, dict):
-        return [x for v in value.values() for x in _leaves(v)]
-    if isinstance(value, list):
-        return [x for v in value for x in _leaves(v)]
-    return [value]
 
 
 class TestHostPathScrubProperties(unittest.TestCase):
