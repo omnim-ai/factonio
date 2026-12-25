@@ -45,6 +45,12 @@ def _resolve_hook_board(board: Any) -> tuple[Optional[str], Optional[Path]]:
     return slug, None
 
 
+def hook_db_path(board: Any) -> Path:
+    """The `kanban.db` a hook payload's ``board`` names (`_resolve_hook_board`)."""
+    slug, pinned = _resolve_hook_board(board)
+    return pinned or resolve_kanban_db_path(slug)
+
+
 def _load_task(task_id: str, board: Optional[str], db_path: Optional[Path]) -> Optional[dict[str, Any]]:
     """The card row, read-only; ``None`` when missing or the board is unreadable."""
     conn = open_kanban_ro(db_path or resolve_kanban_db_path(board))

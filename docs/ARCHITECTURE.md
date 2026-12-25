@@ -340,7 +340,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
   only for a Unit whose Repository stores a policy or whose exact target any Workstream recorded a roster for (one
   roster index per `trail.db` revision). Its pure core adds served labels,
   tones and the pinned `countersign_specialists` / `revoke_countersign` actions. `GET /status` advertises
-  `specialist_reviewers`.
+  `specialist_reviewers`. Which attempt of a reviewer counts is folded once, in the pure
+  `verification/rounds.py`. `repos/specialist_gate.py` applies it to every roster it reads.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`, with its by-path Insights part
   `schemas_insights.py`) and scrub.

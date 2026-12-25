@@ -56,10 +56,8 @@ from .pr_gate import (
     record_gate_row,
     split_conclusions,
 )
-from .specialist_gate import (
-    deferral_gate, land_store_health, land_store_refusal, review_applies, specialist_review,
-    specialist_row_evidence,
-)
+from .land_evidence import deferral_gate, land_store_health, land_store_refusal
+from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 from .round_scope import landing_claim
 from .worktrees import WorktreeCleanup, guarded_cleanup, housekeep_branch, release_local_cleanup
 from ..verification.deferred_criteria import store_loss_refusal

@@ -109,10 +109,11 @@ def countersign_action(*, repo: str, change_id: Any, expected_head_sha: str, ver
 
 def countersign_specialists_action(*, repo: str, change_id: Any, expected_head_sha: str,
                                    specialist_reviewer_ids: list[str], policy_revision: str,
-                                   base_branch: Optional[str] = None, disabled_reason: Optional[str] = None
-                                   ) -> dict[str, Any]:
+                                   base_branch: Optional[str] = None, specialist_generation: Optional[str] = None,
+                                   disabled_reason: Optional[str] = None) -> dict[str, Any]:
     """The owner countersign of exactly the failing required specialist reviewers of ``change_id`` (a Change number
-    or a branch) at ``expected_head_sha`` under ``policy_revision`` (`POST /countersign` specialist fields)."""
+    or a branch) at ``expected_head_sha`` under ``policy_revision`` (`POST /countersign` specialist fields), pinned to
+    the attempts it was offered on once a required reviewer was rerun (``specialist_generation``)."""
     ids = list(specialist_reviewer_ids)
     target = f"branch {change_id}" if isinstance(change_id, str) else f"change {change_id}"
     return action(
@@ -121,7 +122,8 @@ def countersign_specialists_action(*, repo: str, change_id: Any, expected_head_s
         f"{_short(expected_head_sha)} under required revision {policy_revision[:12]}. It covers only this {target}; "
         "it is not publish approval and never covers a built-in check.", "/countersign",
         pins={"repo": repo, "change_id": change_id, "expected_head_sha": expected_head_sha,
-              "specialist_reviewer_ids": ids, "policy_revision": policy_revision, "base_branch": base_branch},
+              "specialist_reviewer_ids": ids, "policy_revision": policy_revision, "base_branch": base_branch,
+              **({} if specialist_generation is None else {"specialist_generation": specialist_generation})},
         inputs=[_why()], disabled_reason=disabled_reason,
     )
 
