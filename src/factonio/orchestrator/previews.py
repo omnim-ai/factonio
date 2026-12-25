@@ -1,7 +1,7 @@
 """Publish previews for the owner's surfaces (#473): the reads, the pinned actions, the artifact read and the reconciler that
 the CLI and the Dashboard share. Neither adapter decides a transition.
 
-A read never writes: it shows every record as the durable facts leave it (`verification.preview.reconcile`), and an
+A read changes no record: it shows every record as the durable facts leave it (`verification.preview.reconcile`), and an
 action or `reconcile` stores exactly that before anything else. A preview is never a Verdict or publish consent.
 """
 
@@ -126,7 +126,7 @@ class _Request(NamedTuple):
 
 
 def _requests(scope: _Scope) -> dict[UnitRef, _Request]:
-    """What each Unit would publish now: the revision its newest finished Build left local, once that passed the
+    """What each Unit would publish now: the revision its newest finished Build on the board left local, once that passed the
     verification Publish asks for and its Repository waits for the owner. An older Build never stands in for it, and an
     unconfirmed remote base holds nothing, since a preview pushes nothing."""
     found = {}
@@ -193,11 +193,13 @@ def _units(workstream: str, reviews: Collection[Review], *, offers: bool = True)
         reader, entry = readers[ref.repo], facade().get_repo(ref.repo)
         heads = reader.heads or {}
         gone = published.get(str((entry or {}).get("repo") or "").lower(), frozenset())
-        over = preview.ended(review, Lifecycle(scope.closed, scope.evidence.verified.get(ref), scope.evidence.builds, gone,
-                                               heads))
+        facts = Lifecycle(scope.closed, scope.evidence.verified.get(ref), scope.evidence.builds, gone, heads)
+        over = preview.ended(review, facts)
         current = request is not None and not scope.closed and (request.branch, request.head_sha) not in gone \
             and heads.get(request.branch) == request.head_sha
         offer = _offer(ref, request, held) if offers and request and current else None
+        if offer is not None and preview.replaced(offer.candidate, facts):  # by a Build that was archived since
+            offer = None
         after = preview.reconcile(review, over, granted=reader.granted)
         ready = after.current.candidate if after.current and after.state == preview.READY else None
         if offers and ready is not None:

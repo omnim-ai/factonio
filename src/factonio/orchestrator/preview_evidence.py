@@ -1,8 +1,9 @@
 """The one read behind publish previews (#473): what each Unit of a Workstream delivered and which exact revisions passed
 verification, by the rules Publish and the Merge Gate apply themselves (`repos.publish_verify`, `repos.specialist_gate`).
 
-Both stores are read once, in one snapshot each, however many reviews, Units or rounds there are, and every target is judged
-over that. Nothing here is written, and no summary of the board decides what counts as verified.
+Both stores are read once, in one snapshot each, and indexed once (`repos.verify_index`), however many reviews, Units or
+rounds there are, and every target is judged over that. Nothing here is written, and no summary of the board decides what
+counts as verified.
 """
 
 from __future__ import annotations
@@ -12,25 +13,26 @@ from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 from ..config.config import list_repos
-from ..foundation.store_kanban import query_workstream_cards
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, query_workstream_cards
 from ..foundation.validators import is_full_sha
-from ..foundation.vocabulary import contains_holdout_reference, trail_phase_filter_values
+from ..foundation.vocabulary import contains_holdout_reference
 from ..projections import specialists
 from ..repos import change_verification_refusal, local_round_id, local_verification_refusal
 from ..repos.build_records import readable_handoffs, recorded_target
 from ..repos.rebase_provenance import UPDATE_DECISIONS, RebaseRequest, follow_updates, recorded_updates
 from ..repos.roster_index import repo_spellings
 from ..repos.round_scope import ROUND_DECISIONS, LandingRound, verify_cards_on
+from ..repos.verify_index import TrailRows, VerifyIndex
 from ..trail import merge_only_rows_on, rows_in_append_order_on
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
-from ..verification.panel import local_target_from_body, parse_unit_slug
+from ..verification.panel import parse_unit_slug
 from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
 from ..verification.pause import build_handoff, card_phase
-from ..verification.preview import Candidate, Review, UnitRef, Verified
+from ..verification.preview import CLOSED, Attempt, Candidate, Review, UnitRef, Verified
 from ..verification.rounds import SubjectClaim
-from ..verification.verify_facts import VerifyFacts
 from .preview_target import Proof
 
+OTHER_UNIT = "Only another Unit's Verification of this Change is recorded"
 _FAULTS = (sqlite3.Error, OSError, ValueError)
 Registry = dict[str, dict[str, Any]]
 
@@ -49,15 +51,18 @@ class Target(NamedTuple):
 
 class Delivery(NamedTuple):
     """What one finished Build delivered. ``targets``: its revision, newest first when recorded base updates moved its
-    Change since; none when its handoff names no exact one."""
+    Change since; none when its handoff names no exact one. ``archived``: its Card left the board, so it may still
+    replace a review but is never offered."""
 
     build: str
     targets: tuple[Target, ...]
+    archived: bool = False
 
 
 class Evidence(NamedTuple):
     """One Workstream. ``known``: the board has a Card of it; ``archived``: only archived ones. ``builds``: Card id -> its
-    place in creation order. ``newest``: what each Unit delivered last. ``proofs``: ``None`` for what could not be judged."""
+    place in creation order. ``newest``: what each Unit's last Build on the board delivered. ``verified``: the newest
+    verified delivery that may replace its open review or that offer. ``proofs``: ``None`` for what could not be judged."""
 
     known: bool = False
     archived: bool = False
@@ -86,59 +91,56 @@ def read_evidence(workstream: str, reviews: Collection[Review], board: Optional[
         raise ValueError("the board cannot be read")
     rows = [] if trail is None else rows_in_append_order_on(trail, (*ROUND_DECISIONS, *UPDATE_DECISIONS))
     order = {str(c["id"]): at for at, c in enumerate(cards)}
-    registry = list_repos()
-    history = _deliveries(workstream, cards, runs, rows, registry)
-    newest = {ref: found[-1] for ref, found in history.items()}
-    newer = {r.ref: _since(history.get(r.ref, []), r, order) for r in reviews}
-    judged = [*newest.values(), *(d for found in newer.values() for d in found)]
-    pins = [_pinned(registry.get(r.ref.repo), a.candidate) for r in reviews for a in r.attempts]
-    wanted = list(dict.fromkeys([*pins, *(t for d in judged for t in d.targets)]))
-    facts = _facts(workstream, cards, runs, rows, board, trail, changes=any(t.number is not None for t in wanted))
-    proofs = _proofs(wanted, facts, registry, board, trail)
+    registry, recorded = list_repos(), TrailRows(rows)
+    history = _deliveries(workstream, cards, _finished(board, workstream), runs, recorded, registry)
+    newest = {ref: kept[-1] for ref, found in history.items() if (kept := [d for d in found if not d.archived])}
+    attempts = {r.ref: [a for a in r.attempts if a.state != CLOSED] for r in reviews}
+    newer = {ref: _since(found, attempts.get(ref, []), newest.get(ref), order) for ref, found in history.items()}
+    pins = [_pinned(registry.get(ref.repo), a.candidate) for ref, mine in attempts.items() for a in mine]
+    wanted = list(dict.fromkeys([*pins, *(t for found in newer.values() for d in found for t in d.targets)]))
+    changes = _change_facts(board, trail) if any(t.number is not None for t in wanted) else {}
+    proofs = _proofs(wanted, VerifyIndex(workstream, cards, runs, recorded, **changes), registry, board, trail)
     verified = {ref: v for ref, found in newer.items() if (v := _newest_verified(found, proofs)) is not None}
     return Evidence(bool(cards), bool(cards) and all(c["status"] == "archived" for c in cards), order, newest, verified,
                     proofs, rows)
 
 
-def _facts(workstream: str, cards: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]], rows: list[dict[str, Any]],
-           board: sqlite3.Connection, trail: Optional[sqlite3.Connection], *, changes: bool) -> VerifyFacts:
-    local: dict[str, list[dict[str, Any]]] = {}
-    for card in cards:
-        target = local_target_from_body(card.get("body")) if card["status"] != "archived" else None
-        if target is not None:
-            local.setdefault(target["branch"], []).append(card)
-    rounds = [r for r in rows if r["decision"] == "spawn_verify" and r["workstream"] == workstream
-              and r["phase"] in trail_phase_filter_values("verify")]
-    rounds.sort(key=lambda r: (str(r["ts"]), r["seq"]), reverse=True)
-    if not changes:
-        return VerifyFacts(workstream, cards, runs, local, rounds, rows)
+def _finished(board: sqlite3.Connection, workstream: str) -> frozenset[str]:
+    """The Cards of ``workstream`` that were completed and not reopened, also when they were archived since."""
+    return frozenset(str(row[0]) for row in board.execute(
+        f"SELECT id FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND (status = 'done' OR "
+        "status = 'archived' AND completed_at IS NOT NULL)", (workstream,)))
+
+
+def _change_facts(board: sqlite3.Connection, trail: Optional[sqlite3.Connection]) -> dict[str, Any]:
+    """What only a Change needs."""
     try:
         merge_only: Optional[list[dict[str, Any]]] = [] if trail is None else merge_only_rows_on(trail)
     except ValueError:  # one unreadable record withholds the proof of every Change, not of a local branch
         merge_only = None
-    return VerifyFacts(workstream, cards, runs, local, rounds, rows, merge_only, verify_cards_on(board))
+    return {"merge_only": merge_only, "checks": verify_cards_on(board)}
 
 
 # --- what was delivered ------------------------------------------------------------------------------------------
 
 
-def _deliveries(workstream: str, cards: Iterable[Mapping[str, Any]], runs: Mapping[str, list[dict[str, Any]]],
-                rows: Sequence[Mapping[str, Any]], registry: Registry) -> dict[UnitRef, list[Delivery]]:
-    """Every finished Build on the board by the Unit it belongs to, oldest first."""
+def _deliveries(workstream: str, cards: Iterable[Mapping[str, Any]], finished: Collection[str],
+                runs: Mapping[str, list[dict[str, Any]]], recorded: TrailRows, registry: Registry) -> dict[UnitRef, list[Delivery]]:
+    """Every ``finished`` Build, archived since or not, by the Unit it belongs to, oldest first."""
     found: dict[UnitRef, list[Delivery]] = {}
     for card in cards:
-        if card["status"] != "done" or card_phase(card) != "build":
+        if str(card["id"]) not in finished or card_phase(card) != "build":
             continue
         try:
-            ref, delivery = _delivery(workstream, card, runs.get(str(card["id"])) or [], rows, registry)
+            ref, delivery = _delivery(workstream, card, runs.get(str(card["id"])) or [], recorded, registry)
         except (TypeError, ValueError):  # a malformed handoff names no revision and no Unit
             continue
         if ref is not None:
-            found.setdefault(ref, []).append(delivery)
+            found.setdefault(ref, []).append(delivery._replace(archived=card["status"] == "archived"))
     return found
 
 
-def _delivery(workstream: str, card: Mapping[str, Any], runs: list[dict[str, Any]], rows: Sequence[Mapping[str, Any]],
+def _delivery(workstream: str, card: Mapping[str, Any], runs: list[dict[str, Any]], recorded: TrailRows,
               registry: Registry) -> tuple[Optional[UnitRef], Delivery]:
     """The Unit is the ``- Unit:`` stamp, else the exact branch the Build's newest handoff names, also when it delivered
     a Change. Without either it is ``None``: an unknown Unit is never matched with another."""
@@ -152,7 +154,7 @@ def _delivery(workstream: str, card: Mapping[str, Any], runs: list[dict[str, Any
     branch = handoff.get("branch")
     named = f"unit:{unit}" if unit else f"branch:{branch.strip()}" if isinstance(branch, str) and branch.strip() else None
     ref = None if named is None else UnitRef(str(entry["slug"]), workstream, named)
-    return ref, Delivery(build, _targets(workstream, build, unit, entry, handoff, target, rows))
+    return ref, Delivery(build, _targets(workstream, build, unit, entry, handoff, target, recorded))
 
 
 def _unreadable_since(recorded: list[Optional[dict[str, Any]]]) -> bool:
@@ -172,7 +174,7 @@ def _repository(card: Mapping[str, Any], named: Any, registry: Registry) -> Opti
 
 
 def _targets(workstream: str, build: str, unit: Optional[str], entry: Mapping[str, Any], handoff: Mapping[str, Any],
-             target: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> tuple[Target, ...]:
+             target: Mapping[str, Any], recorded: TrailRows) -> tuple[Target, ...]:
     repo, head = str(entry["repo"]), str(target.get("head_sha") or "")
     if not is_full_sha(head) or str(handoff.get("head_sha") or "").strip().lower() != head:
         return ()
@@ -180,14 +182,18 @@ def _targets(workstream: str, build: str, unit: Optional[str], entry: Mapping[st
     if number is None:
         return (Target(repo, branch, None, head, target["base_branch"]),) \
             if branch and not contains_holdout_reference(branch) else ()
-    updates = recorded_updates(RebaseRequest(repo, number, workstream, build, head), entry, rows)
+    updates = recorded_updates(RebaseRequest(repo, number, workstream, build, head), entry, recorded.updates(number))
     tip, same = follow_updates(head, updates)
     return tuple(Target(repo, None, number, sha, unit=unit) for sha in dict.fromkeys((tip, *same, head)))
 
 
-def _since(history: list[Delivery], review: Review, order: Mapping[str, int]) -> list[Delivery]:
-    """What was delivered from the oldest known attempt of ``review`` on: all that may replace any of them."""
-    known = [order[a.candidate.build] for a in review.attempts if a.candidate.build in order]
+def _since(history: list[Delivery], attempts: Iterable[Attempt], offered: Optional[Delivery], order: Mapping[str, int]
+           ) -> list[Delivery]:
+    """What was delivered from the oldest of the open ``attempts`` or the ``offered`` local revision on: all that may
+    replace any of them. Without either nothing can be replaced."""
+    local = offered is not None and any(t.branch is not None for t in offered.targets)
+    builds = [*(a.candidate.build for a in attempts), *([offered.build] if offered is not None and local else [])]
+    known = [order[b] for b in builds if b in order]
     return [d for d in history if order[d.build] >= min(known)] if known else []
 
 
@@ -203,7 +209,7 @@ def _newest_verified(history: list[Delivery], proofs: Mapping[Target, Optional[P
 # --- what was verified -------------------------------------------------------------------------------------------
 
 
-def _proofs(wanted: Sequence[Target], facts: VerifyFacts, registry: Registry, board: sqlite3.Connection,
+def _proofs(wanted: Sequence[Target], index: VerifyIndex, registry: Registry, board: sqlite3.Connection,
             trail: Optional[sqlite3.Connection]) -> dict[Target, Optional[Proof]]:
     """The `Proof` of every ``wanted`` target: Publish's own verification rule or the Merge Gate's for a Change, then one
     read of the required specialist reviews of them all, each bound to the round that decided."""
@@ -211,23 +217,24 @@ def _proofs(wanted: Sequence[Target], facts: VerifyFacts, registry: Registry, bo
     requests: dict[str, dict[str, Any]] = {}
     for at, target in enumerate(wanted):
         try:
-            verified, base, bound = _judge(target, facts)
+            verified, base, bound = _judge(target, index)
         except _FAULTS:
             continue
         judged[target] = verified, base
         requests[str(at)] = {"repo": target.repo, "live_head": target.head_sha, "target_base": base, **bound}
-    reviews = specialists.decide({facts.workstream: requests}, registry, trail_conn=trail, kanban_conn=board)[facts.workstream]
+    reviews = specialists.decide({index.workstream: requests}, registry, trail_conn=trail, kanban_conn=board)[index.workstream]
     return {t: Proof(judged[t][0], reviews[str(at)]["state"] in SPECIALIST_CLEAR_STATES, judged[t][1])
             if t in judged else None for at, t in enumerate(wanted)}
 
 
-def _judge(t: Target, facts: VerifyFacts) -> tuple[bool, Optional[str], dict[str, Any]]:
+def _judge(t: Target, index: VerifyIndex) -> tuple[bool, Optional[str], dict[str, Any]]:
     """``(verified, base, what its specialist review is bound to)``."""
     if t.number is not None:
-        refusal, found = _change_refusal(t, facts)
+        refusal, found = _change_refusal(t, index)
         base = None if found.row is None else found.row["evidence"].get("base_branch")
         return refusal is None, base, {"target": {"pr_number": t.number}, "found": found}
     assert t.branch is not None
+    facts = index.local(t.branch, t.head_sha)
     refusal, status = local_verification_refusal(t.repo, t.branch, t.head_sha, t.base, facts.workstream, facts=facts)
     base = t.base or status.get("base_branch")  # a Build that named no base is published onto its one verified base
     verified = status.get("verified") is True and (t.base is None or refusal is None)
@@ -235,13 +242,18 @@ def _judge(t: Target, facts: VerifyFacts) -> tuple[bool, Optional[str], dict[str
         status, branch=t.branch, workstream=facts.workstream, facts=facts)}
 
 
-def _change_refusal(t: Target, facts: VerifyFacts) -> tuple[Optional[str], LandingRound]:
-    """`change_verification_refusal` for the Build's own Unit. Checks that carry no Unit stamp count too, those of another
-    Unit never do."""
+def _change_refusal(t: Target, index: VerifyIndex) -> tuple[Optional[str], LandingRound]:
+    """``(refusal, round)`` of `change_verification_refusal` for the Build's own Unit. Checks that carry no Unit stamp
+    count too, those of another Unit never do."""
     assert t.number is not None
-    refusal, found = change_verification_refusal(t.repo, t.number, t.head_sha, SubjectClaim(facts.workstream, unit=t.unit),
-                                                 facts)
-    if refusal is None or t.unit is None:
+    change = index.change(t.repo, t.number)
+    found = change.round_for(SubjectClaim(index.workstream, unit=t.unit))
+    refusal = change_verification_refusal(t.repo, t.number, t.head_sha, found, change.facts)
+    if t.unit is None:
+        return refusal or (OTHER_UNIT if found.subject is not None and found.subject.unit is not None else None), found
+    if refusal is None:
+        return None, found
+    unstamped = change.round_for(SubjectClaim(index.workstream))
+    if unstamped.subject is None or unstamped.subject.unit is not None:
         return refusal, found
-    legacy, unstamped = change_verification_refusal(t.repo, t.number, t.head_sha, SubjectClaim(facts.workstream), facts)
-    return (legacy, unstamped) if unstamped.subject is not None and unstamped.subject.unit is None else (refusal, found)
+    return change_verification_refusal(t.repo, t.number, t.head_sha, unstamped, change.facts), unstamped

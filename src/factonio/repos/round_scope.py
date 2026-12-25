@@ -1,7 +1,8 @@
 """Thin shell (read-only): which Verify round decides one landing.
 
 `read_landing_round` reads every recorded round and publication link of the Repository (`trail.db`, append order) and
-every Code Check and Behavior Check (`kanban.db`), then asks the Pure Core `verification.rounds` which Unit the landing is
+every Code Check and Behavior Check (`kanban.db`), or `verify_index` hands over the part of them one Change needs. Either
+way `landing_history` parses it and `landing_round` asks the Pure Core `verification.rounds` which Unit the landing is
 for and which of its rounds governs. The Verify gate, the specialist review and the store-loss rule of every landing path
 read that one answer; `round_records` is also how Verify reuse reads its rounds, so both select from the same facts.
 """
@@ -12,7 +13,7 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from ..config.config import get_repo, resolve_repo_slug
 from ..foundation.store_kanban import (
@@ -51,9 +52,13 @@ def published_branches(rows: Sequence[Mapping[str, Any]], pr_number: int) -> dic
         ev = row["evidence"]
         if row["decision"] == "publish_change" and row.get("result") == "published" \
                 and ev.get("change_id") == pr_number and isinstance(ev.get("branch"), str):
-            links.setdefault(ev["branch"], []).append((str(ev.get("head_sha") or "").lower(),
-                                                       str(ev.get("base_branch") or "")))
+            links.setdefault(ev["branch"], []).append(recorded_revision(ev))
     return links
+
+
+def recorded_revision(ev: Mapping[str, Any]) -> tuple[str, str]:
+    """The ``(head_sha, base_branch)`` a round and the publication of its branch must share."""
+    return str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")
 
 
 def round_matches(ev: Mapping[str, Any], target: Target, links: Links) -> bool:
@@ -63,10 +68,10 @@ def round_matches(ev: Mapping[str, Any], target: Target, links: Links) -> bool:
         return True
     branch = ev.get("branch")
     linked = links.get(branch, []) if ev.get("pr_number") is None and isinstance(branch, str) else []
-    return (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")) in linked
+    return recorded_revision(ev) in linked
 
 
-def _spellings(repo: str) -> set[str]:
+def recorded_slugs(repo: str) -> set[str]:
     """Every ``repo_slug`` a row of ``repo`` may carry, registered or not."""
     found = {*repo_spellings(get_repo(repo) or {"repo": repo}), repo.strip(), resolve_repo_slug(repo)} - {""}
     with suppress(ValueError):  # a local-only path has no forge spelling
@@ -77,7 +82,7 @@ def _spellings(repo: str) -> set[str]:
 def round_records(rows: Sequence[Mapping[str, Any]], repo: str, slug: str, change: Optional[int]) -> list[RoundRecord]:
     """The `RoundRecord` of every ``spawn_verify`` row among the append-ordered ``rows`` recorded under any spelling of
     ``repo``, named ``slug``; a local branch round published as ``change`` carries that link."""
-    spellings = _spellings(repo) | {slug}
+    spellings = recorded_slugs(repo) | {slug}
     mine = [r for r in rows if r["repo_slug"] in spellings]
     links = {} if change is None else published_branches([r for r in mine if not r["is_superseded"]], change)
     records = []
@@ -150,42 +155,84 @@ def _read_rows() -> Optional[list[dict[str, Any]]]:
         return None
 
 
-def _on_target(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], repo: str, target: Target,
-               linked: frozenset[str]) -> bool:
-    """Whether a Verify Card reviews ``target``; a local-first Card reviews the Change its ``linked`` round became."""
+class Named(NamedTuple):
+    """The one target a Verify Card names: a Change, or a local branch."""
+
+    repo: str
+    change: Optional[int]
+    branch: Optional[str]
+
+
+class CheckCard(NamedTuple):
+    """One Verify Card with its runs and the target it names (``None``: none)."""
+
+    task: dict[str, Any]
+    runs: list[dict[str, Any]]
+    named: Optional[Named]
+
+
+def check_card(task: dict[str, Any], runs: list[dict[str, Any]]) -> CheckCard:
     try:
         pr, local = card_targets(dict(task), [dict(r) for r in runs])
     except (TypeError, ValueError):
-        return False  # malformed run metadata names no target
+        return CheckCard(task, runs, None)  # malformed run metadata names no target
     found = pr if local is None else local
-    if not found or str(found.get("repo") or "").lower() != repo:
+    if not found:
+        return CheckCard(task, runs, None)
+    repo = str(found.get("repo") or "").lower()
+    return CheckCard(task, runs, Named(repo, found.get("number"), None) if local is None else Named(repo, None, local["branch"]))
+
+
+def _on_target(task: Mapping[str, Any], named: Optional[Named], repo: str, where: RoundTarget, linked: frozenset[str]) -> bool:
+    """Whether a Verify Card reviews ``where``; a local-first Card reviews the Change its ``linked`` round became."""
+    if named is None or named.repo != repo:
         return False
-    if local is not None:
-        return str(task["id"]) in linked or "branch" in target and local["branch"] == target["branch"]
-    return "pr_number" in target and found.get("number") == target["pr_number"]
+    if named.branch is not None:
+        return str(task["id"]) in linked or named.branch == where.branch
+    return where.change is not None and named.change == where.change
 
 
-def read_landing_round(full_repo: str, target: Target, claim: Optional[SubjectClaim] = None,
-                       facts: Optional[VerifyFacts] = None) -> LandingRound:
-    """The `LandingRound` of ``target`` for ``claim`` (``None``: the caller claims nothing), from one read of each store
-    or from the ``facts`` a batch already read."""
-    cards, rows = (read_verify_cards(), _read_rows()) if facts is None else (list(facts.checks), list(facts.rows))
+@dataclass(frozen=True)
+class LandingHistory:
+    """Everything recorded about one target, parsed: what `landing_round` decides over for any claim."""
+
+    where: RoundTarget
+    checks: Sequence[CheckCard]
+    subjects: Sequence[SubjectCard]
+    records: Sequence[RoundRecord]
+    rows: Mapping[str, Mapping[str, Any]]
+
+
+def landing_history(full_repo: str, where: RoundTarget, checks: Sequence[CheckCard],
+                    rows: Sequence[Mapping[str, Any]]) -> LandingHistory:
+    records = round_records(rows, full_repo, where.repo_slug, where.change)
+    linked = frozenset(i for r in records if r.linked_change is not None for i in r.card_ids)
+    subjects = [SubjectCard(str(c.task["id"]), task_workstream(c.task), parse_unit_slug(c.task.get("body")),
+                            _on_target(c.task, c.named, full_repo.lower(), where, linked)) for c in checks]
+    return LandingHistory(where, checks, subjects, records, {str(r["id"]): r for r in rows})
+
+
+def read_landing_round(full_repo: str, target: Target, claim: Optional[SubjectClaim] = None) -> LandingRound:
+    """The `LandingRound` of ``target`` for ``claim`` (``None``: the caller claims nothing), from one read of each store."""
+    cards, rows = read_verify_cards(), _read_rows()
     if cards is None or rows is None:
         return LandingRound(readable=False)
-    slug = resolve_repo_slug(full_repo)
-    where = RoundTarget(slug, target.get("pr_number"), target.get("branch"))
-    records = round_records(rows, full_repo, slug, where.change)
-    linked = frozenset(i for r in records if r.linked_change is not None for i in r.card_ids)
-    subjects = [SubjectCard(str(t["id"]), task_workstream(t), parse_unit_slug(t.get("body")),
-                            _on_target(t, runs, full_repo.lower(), target, linked)) for t, runs in cards]
-    decision = resolve_subject(where, claim or SubjectClaim(), records, subjects)
+    where = RoundTarget(resolve_repo_slug(full_repo), target.get("pr_number"), target.get("branch"))
+    return landing_round(landing_history(full_repo, where, [check_card(t, runs) for t, runs in cards], rows),
+                         claim or SubjectClaim())
+
+
+def landing_round(history: LandingHistory, claim: SubjectClaim) -> LandingRound:
+    """Which Unit the landing ``claim`` describes is for, and the round of ``history`` that decides for it."""
+    records, subjects = history.records, history.subjects
+    decision = resolve_subject(history.where, claim, records, subjects)
     if decision.subject is None:
         return LandingRound(refusal=decision.refusal)
     foreign = foreign_card_ids(decision.subject, records, subjects)
     mine = {c.id for c in subjects if c.on_target} - foreign
     return _governed(decision.subject, records, subjects, LandingRound(
         refusal=decision.refusal, subject=decision.subject, foreign=foreign, on_board=frozenset(c.id for c in subjects),
-        cards=[(t, runs) for t, runs in cards if str(t["id"]) in mine]), {str(r["id"]): r for r in rows})
+        cards=[(c.task, c.runs) for c in history.checks if str(c.task["id"]) in mine]), history.rows)
 
 
 def _replaced_panel_cards(record: RoundRecord, recorded: Sequence[RoundRecord], cards: CardRuns) -> frozenset[str]:

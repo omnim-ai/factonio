@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -34,7 +35,9 @@ from factonio.orchestrator import preview_target, previews, spawn_verification_p
 from factonio.orchestrator.pause_actions import pause_workstream
 from factonio.orchestrator.workstream_done import mark_workstream_done
 from factonio.projections import preview_rows
-from factonio.repos import archive_workstream, preview_host as host, preview_space as space, publish_pr, publish_verify
+from factonio.repos import (
+    archive_workstream, preview_host as host, preview_space as space, publish_pr, publish_verify, round_scope, verify_index,
+)
 from factonio.repos.publish_change import local_publish_decision
 from factonio.repos.publish_remote import base_target
 from factonio.verification import preview as pv
@@ -666,6 +669,37 @@ class TestReplacement(LifecycleCase):
                 self.drain()
                 self.assertTrue(self.cleaned(ready["preview_id"]))
 
+    def test_a_start_is_spent_when_the_same_revision_is_offered_from_another_branch(self) -> None:
+        sha = self.deliver()
+        first = self.row()
+        self.deliver_again("feat/y", sha)
+        moved = self.row()
+        self.assertEqual((moved["head_sha"], moved["branch"]), (sha, "feat/y"))
+        with mock.patch.object(previews, "_offer", self.one_key(first["unit_key"])):
+            self.assertEqual(self.row()["unit_key"], first["unit_key"])
+            self.conflict("conflict", first, "start")
+
+    def deliver_again(self, branch: str, sha: str) -> None:
+        """Another Build of Unit one that left the same ``sha`` on ``branch``."""
+        self.deliver(branch=branch)
+        _git(self.repo, "branch", "-f", branch, sha)
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            conn.execute("UPDATE task_runs SET metadata = json_set(metadata, '$.head_sha', ?) WHERE task_id = ?",
+                         (sha, self.cards[-3]))
+            conn.commit()
+        self.cards += seed_local_verification("acme/svc", branch, sha, workstream=WS)
+
+    def one_key(self, key: str) -> Any:
+        """Offers under one public ``key``: it is display data, so only the version tells two branches apart."""
+        real = previews._offer
+
+        def offer(*args: Any) -> Any:
+            found = real(*args)
+            return found._replace(candidate=replace(found.candidate, unit_key=key))
+        return offer
+
     def test_an_older_branch_is_not_offered_while_a_newer_build_waits_for_verification(self) -> None:
         self.deliver()
         offered = self.row()
@@ -850,6 +884,21 @@ class TestBranchSuccessor(SuccessorCase):
                     row = self.row(preview_id=old["preview_id"])
                     self.assertEqual((row["state"], row["url"]), ("ready", old["url"] if policy == "ask" else None))
 
+    def test_the_checks_of_a_named_unit_never_verify_a_build_without_one(self) -> None:
+        for unit in ("other", None):
+            with self.subTest(reviewed=unit):
+                self.fresh()
+                sha = "b" * 40
+                self.deliver(unit=None)
+                old, before = self.reviewed(), self.records()
+                build = self.build(unit=None, pr_number=17, branch="feat/x", head_sha=sha)
+                self.passed(self.verify(17, head_sha=sha, impl_card_id=build, unit=unit), sha)
+                if unit is None:
+                    self.assert_replaced(old)
+                else:
+                    self.assert_kept(old, before)
+                    self.assertEqual(self.rows(), [old])
+
     def test_a_late_verdict_on_an_older_change_never_replaces_a_newer_review(self) -> None:
         sha = "b" * 40
         self.deliver(branch="feat/old", unit="other")
@@ -859,6 +908,83 @@ class TestBranchSuccessor(SuccessorCase):
         self.passed(self.verify(17, head_sha=sha, impl_card_id=build), sha)
         self.assert_kept(old, before)
         self.assertEqual(self.row(preview_id=old["preview_id"]), old)
+
+
+class TestArchivedSuccessor(SuccessorCase):
+    """A finished Build whose Card was archived before anything noticed it."""
+
+    def newer(self, how: str, *, unit: Optional[str] = "one", number: int = 17, verified: bool = True) -> str:
+        """A newer finished Build of ``unit``, left local on ``feat/x-2`` or opened as Change ``number``."""
+        if how == "local":
+            at = len(self.cards)
+            self.deliver(branch="feat/x-2", unit=unit, verified=verified)
+            return self.cards[at]
+        sha = f"{number:040x}"
+        build = self.build(unit=unit, pr_number=number, branch="feat/x-2", head_sha=sha)
+        if verified:
+            self.passed(self.verify(number, head_sha=sha, impl_card_id=build, unit=unit), sha)
+        return build
+
+    def test_a_verified_successor_still_replaces_the_review_once_its_build_is_archived(self) -> None:
+        for policy in ("ask", "auto"):
+            for how in ("local", "change"):
+                for archived in (True, False):
+                    with self.subTest(policy=policy, how=how, archived=archived):
+                        self.fresh()
+                        self.deliver()
+                        old = self.reviewed()
+                        _set_repo_field("acme-svc", publish_policy=policy)
+                        build = self.newer(how)
+                        if archived:
+                            self.archive(build)
+                        self.assert_replaced(old)
+                        starts = [r["branch"] for r in self.rows() if "start" in self.offered(r)]
+                        self.assertEqual(starts, ["feat/x-2"] if (policy, how, archived) == ("ask", "local", False) else [])
+
+    def test_an_archived_build_that_proves_no_newer_revision_of_the_unit_replaces_nothing(self) -> None:
+        for how in ("local", "change"):
+            for label in ("unverified", "another unit", "older", "never finished"):
+                with self.subTest(how=how, build=label):
+                    self.fresh()
+                    self.deliver(branch="feat/other", unit="other")
+                    if label == "older":
+                        build = self.newer(how)
+                    self.deliver()
+                    old, before = self.reviewed(branch="feat/x"), self.records()
+                    if label != "older":
+                        build = self.newer(how, unit="other" if label == "another unit" else "one", verified=label != "unverified")
+                    if label == "never finished":
+                        self.unfinish(build)
+                    self.archive(build)
+                    self.assert_kept(old, before)
+                    self.assertEqual(self.row(branch="feat/x"), old)
+
+    def unfinish(self, card: str) -> None:
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            conn.execute("UPDATE tasks SET status = 'todo', completed_at = NULL WHERE id = ?", (card,))
+            conn.commit()
+
+    def test_neither_an_archived_build_nor_one_it_outdated_is_offered(self) -> None:
+        for how in ("local", "change"):
+            for verified in (False, True):
+                with self.subTest(how, verified=verified):
+                    self.fresh()
+                    self.deliver()
+                    offered = self.row(state="idle")
+                    self.archive(self.newer(how, verified=verified))
+                    if verified:  # a review of the older one would end as soon as it started
+                        self.assertEqual(self.rows(), [])
+                        self.conflict("not_found", offered, "start")
+                    else:
+                        self.assertEqual(self.rows(), [offered])
+
+    def test_an_archived_build_of_the_same_revision_leaves_the_offer(self) -> None:
+        sha = self.deliver()
+        offered = self.row()
+        self.archive(self.build(unit="one", policy="ask", branch="feat/x", base_branch="main", head_sha=sha))
+        self.assertEqual(self.rows(), [offered])
 
 
 class TestProofParity(SuccessorCase):
@@ -978,7 +1104,7 @@ class TestProofParity(SuccessorCase):
                 self.assert_replaced(old)
 
 
-class TestScopedHistory(LifecycleCase):
+class TestScopedHistory(SuccessorCase):
     @contextlib.contextmanager
     def reads(self) -> Iterator[dict[str, list[str]]]:
         """Every real SQLite connection opened meanwhile and every statement it ran on the history."""
@@ -994,6 +1120,66 @@ class TestScopedHistory(LifecycleCase):
 
         with mock.patch.object(sqlite3, "connect", traced):
             yield seen
+
+    @contextlib.contextmanager
+    def parsed(self) -> Iterator[dict[str, list[str]]]:
+        """The Verify Cards whose target was read, and those that were matched with a Change."""
+        seen: dict[str, list[str]] = {"read": [], "matched": []}
+
+        def traced(name: str, real: Any) -> Any:
+            def call(task: Any, *args: Any) -> Any:
+                seen[name].append(str(task["id"]))
+                return real(task, *args)
+            return call
+
+        with mock.patch.object(verify_index, "check_card", traced("read", verify_index.check_card)), \
+                mock.patch.object(round_scope, "_on_target", traced("matched", round_scope._on_target)):
+            yield seen
+
+    def change(self, unit: str, number: int, sha: str) -> list[str]:
+        """A verified Build of ``unit`` that opened or updated Change ``number``; returns its Verify Cards."""
+        build = self.build(unit=unit, pr_number=number, branch=f"feat/{unit}", head_sha=sha)
+        opened = self.verify(number, head_sha=sha, impl_card_id=build, unit=unit)
+        self.passed(opened, sha)
+        return [str(c) for c in opened["spawned_cards"]]
+
+    def test_each_verify_card_is_parsed_once_however_many_changes_are_judged(self) -> None:
+        made, judged, local = 0, set(), 0
+        for units in (2, 4, 8):
+            for at in range(made, units):
+                self.deliver(branch=f"feat/u{at}", unit=f"u{at}")
+                self.reviewed(branch=f"feat/u{at}")
+                local += 2
+                judged |= {*self.change(f"u{at}", 17 + at, f"{17 + at:040x}"), *self.change(f"u{at}", 17 + at, f"{99 + at:040x}")}
+                self.change(f"extra{at}", 50 + at, f"{50 + at:040x}")  # a Unit without a preview
+            made = units
+            before = self.records()
+            with self.parsed() as seen:
+                rows = self.rows()
+            self.assertEqual([(r["state"], r["url"]) for r in rows], [("cleaning", None)] * units)
+            self.assertEqual((self.records(), self.queue), (before, []))
+            self.assertEqual(sorted(seen["matched"]), sorted(judged))  # none twice, none of the extra Units
+            self.assertEqual((len(seen["read"]), len(set(seen["read"]))), (local + 6 * units,) * 2)
+
+        opened = self.verify(17, head_sha=f"{99:040x}", unit="u0")  # a pending round of one Change withholds only its own proof
+        self.assertEqual({r["branch"]: r["state"] for r in self.rows() if r["state"] != "cleaning"}, {"feat/u0": "ready"})
+        for card in opened["spawned_cards"]:
+            _complete(card, "reject", head_sha=f"{99:040x}")
+        self.assertEqual({r["branch"]: r["state"] for r in self.rows() if r["state"] != "cleaning"}, {"feat/u0": "ready"})
+
+    def test_a_change_of_a_unit_without_an_open_review_is_not_judged(self) -> None:
+        self.deliver()
+        old = self.reviewed()
+        self.change("extra", 50, f"{50:040x}")
+        with self.parsed() as seen:
+            self.assertEqual(self.rows(), [old])
+        self.assertEqual(seen, {"read": [], "matched": []})
+        self.do(old, "stop")
+        self.drain()
+        self.change("one", 17, f"{17:040x}")
+        with self.parsed() as seen:
+            self.assertEqual([r["state"] for r in self.rows()], ["closed"])
+        self.assertEqual(seen, {"read": [], "matched": []})
 
     def test_history_reads_do_not_grow_with_ready_rows(self) -> None:
         made, counts = 0, []

@@ -1,7 +1,7 @@
-"""Everything the Verify rules of one Workstream read, already loaded (Pure Core, zero I/O).
+"""Everything the Verify rules read about one target, already loaded (Pure Core, zero I/O).
 
-`orchestrator.preview_evidence` reads it once, in one snapshot per store, and judges any number of targets over it. The
-rules are those a single Publish or landing asks (`panel.local_branch_verification_status`, `repos.publish_verify`):
+`orchestrator.preview_evidence` reads both stores once, in one snapshot each, and `repos.verify_index` takes from that what
+each of any number of targets depends on. The rules are those a single Publish or landing asks (`panel.local_branch_verification_status`, `repos.publish_verify`):
 given ``facts`` they take their Cards and rounds from here instead of opening the stores.
 """
 
@@ -17,11 +17,11 @@ RunsByTask = dict[str, list[dict[str, Any]]]
 
 @dataclass(frozen=True)
 class VerifyFacts:
-    """``cards``: every worker Card of the ``workstream``, archived too, in creation order, with its ``runs``; ``local``:
-    the ones on the board that verify a local branch, by branch. ``rounds``: its Verify rounds, newest first. ``rows``:
-    every Verify round, publication and Change update of any Workstream in append order. Both include superseded rows.
-    Only a Change needs the rest: ``merge_only``, the merge-only Build records (``None``: unreadable), and ``checks``,
-    every Verify Card of the board with its runs."""
+    """``cards``: every worker Card of the ``workstream``, archived too, in creation order, with its ``runs``. A local
+    revision needs ``local``, the Cards on the board that verify it, by branch, and ``rounds``, the Verify rounds that name
+    them, newest first. A Change needs the rest: ``rows``, its Verify rounds, publications and updates in append order,
+    ``merge_only``, its merge-only Build records (``None``: unreadable), and ``checks``, its Verify Cards with their runs.
+    Rounds and rows include superseded ones."""
 
     workstream: str
     cards: Sequence[Row] = ()

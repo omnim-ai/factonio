@@ -76,8 +76,8 @@ class Reader(NamedTuple):
 def _version(review: Review, attempt: Optional[Attempt], candidate: Candidate, offered: Mapping[str, Optional[str]]) -> str:
     """Opaque: spent by any visible change of the row and of what the owner may do with it."""
     facts = [review.key, attempt.preview_id if attempt else None, attempt.state if attempt else preview.IDLE,
-             attempt.version if attempt else review.slot_version, candidate.head_sha, candidate.approval_digest,
-             sorted(offered.items())]
+             attempt.version if attempt else review.slot_version, candidate.branch, candidate.head_sha,
+             candidate.approval_digest, sorted(offered.items())]
     return hashlib.sha256(json.dumps(facts).encode("ascii")).hexdigest()[:32]
 
 

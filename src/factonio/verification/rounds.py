@@ -357,13 +357,17 @@ def _round_owner(record: RoundRecord) -> tuple[str, Optional[str]]:
     return record.workstream, unit if isinstance(unit, str) else None
 
 
+def names_no_target(evidence: Mapping[str, Any]) -> bool:
+    """Whether a round's evidence cannot say what it reviewed: undecodable (stored as ``{}`` or a bare ``value``) or a
+    malformed Change number. Such a round may be of any target."""
+    return not evidence or evidence.keys() == {"value"} or type(evidence.get("pr_number")) not in (int, float, type(None))
+
+
 def _unidentified(record: RoundRecord, target: RoundTarget) -> bool:
-    """Whether the round's evidence cannot say what it reviewed: undecodable (stored as ``{}`` or a bare ``value``), a
-    malformed Change number, or on ``target`` a malformed Unit."""
-    evidence, change = record.evidence, record.evidence.get("pr_number")
-    if not evidence or evidence.keys() == {"value"} or type(change) not in (int, float, type(None)):
+    """Whether the round may be ``target``'s without saying so (`names_no_target`), or names a malformed Unit on it."""
+    if names_no_target(record.evidence):
         return True
-    return not isinstance(evidence.get("unit"), (str, type(None))) and _on_round_target(record, target)
+    return not isinstance(record.evidence.get("unit"), (str, type(None))) and _on_round_target(record, target)
 
 
 def subject_rounds(rounds: Sequence[RoundRecord], subject: RoundSubject) -> list[RoundRecord]:

@@ -484,7 +484,7 @@ class Lifecycle:
     heads: Mapping[str, str] = MappingProxyType({})
 
 
-def _replaced(c: Candidate, facts: Lifecycle) -> bool:
+def replaced(c: Candidate, facts: Lifecycle) -> bool:
     """Whether ``facts.verified`` is another revision that no older Build delivered: an older branch may be the only one
     that is verified now, and replaces nothing. The same Build names another revision only once it delivered again."""
     new = facts.verified
@@ -499,7 +499,7 @@ def ended(review: Review, facts: Lifecycle) -> tuple[str, ...]:
     replaced it, also on another branch. A branch that merely moved ends nothing, unless its new head was published."""
     def over(c: Candidate) -> bool:
         revision = (c.branch, c.head_sha)
-        return (facts.closed or _replaced(c, facts)
+        return (facts.closed or replaced(c, facts)
                 or revision in facts.published or (c.branch, facts.heads.get(c.branch)) in facts.published)
     return tuple(a.preview_id for a in review.attempts if over(a.candidate))
 

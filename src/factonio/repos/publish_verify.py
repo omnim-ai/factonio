@@ -371,12 +371,12 @@ def verify_state_outcome(
     match the live ``head_sha`` unless ``allow_patch_continuity`` proves a mechanical rebase in ``cwd``. Unreadable
     state refuses. Strictly read-only. Only the governing round's rejected / inconclusive verdict or consensus
     carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none. ``found`` is the
-    `LandingRound` the caller already read (``None``: read it here). ``pinned`` also refuses a deciding
+    `LandingRound` the caller already read, as a batch with ``facts`` did (``None``: read it here). ``pinned`` also refuses a deciding
     verdict or round that records no head (positive exact-head proof, `absorption.exact_verified_head`). After a
     merge-only Build only a fresh round of its merged head can pass (`verification.merge_only.freshness_problem`).
     ``facts`` answer for the stores when a batch already read them."""
     if found is None:
-        found = read_landing_round(full_repo, {"pr_number": pr_number}, claim, facts)
+        found = read_landing_round(full_repo, {"pr_number": pr_number}, claim)
     if not found.readable:
         return VerifyOutcome(_UNREADABLE)
     if found.refusal is not None and found.subject is None:
@@ -826,17 +826,16 @@ def local_round_id(status: Mapping[str, Any], *, branch: str, workstream: Option
     return None if row is None else str(row["id"])
 
 
-def change_verification_refusal(full_repo: str, number: int, sha: str, claim: SubjectClaim,
-                                facts: VerifyFacts) -> tuple[Optional[str], LandingRound]:
-    """``(why Change number is not positively verified at exactly sha or None, its governing round)`` over ``facts``: the
-    Merge Gate's own Verify rule (`verify_state_outcome`) with every deciding Verdict naming ``sha``. What no round or
+def change_verification_refusal(full_repo: str, number: int, sha: str, found: LandingRound,
+                                facts: VerifyFacts) -> Optional[str]:
+    """Why Change ``number`` is not positively verified at exactly ``sha`` by its round ``found``, or ``None``, over
+    ``facts``: the Merge Gate's own Verify rule (`verify_state_outcome`) with every deciding Verdict naming ``sha``. What no round or
     Card ever reviewed proves nothing here, and a Code Check stands alone only beside the passing Mechanical Checks
     receipt its round recorded, as for a local branch. It lands nothing and reads no owner countersign."""
-    found = read_landing_round(full_repo, {"pr_number": number}, claim, facts)
     outcome = verify_state_outcome(full_repo, number, head_sha=sha, found=found, pinned=True, facts=facts)
     if outcome.refusal is not None or outcome.untracked:
-        return outcome.refusal or "No Verification of this Change is recorded", found
+        return outcome.refusal or "No Verification of this Change is recorded"
     evidence = {} if found.row is None else found.row["evidence"]
     if evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY and not _replaces_behavior_check(evidence):
-        return "The Mechanical Checks receipt replacing the Behavior Check is missing, malformed or not passing", found
-    return None, found
+        return "The Mechanical Checks receipt replacing the Behavior Check is missing, malformed or not passing"
+    return None

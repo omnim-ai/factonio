@@ -1,6 +1,6 @@
 """Publish preview state: the pure transitions (`TestGenerationCore`, `TestRecoveryCore`), the strict record
-(`TestSchemaCore`) and the private store under real processes (`TestGenerationStore`, `TestRecoveryStore`,
-`TestStoreSafety`)."""
+(`TestSchemaCore`), the private store under real processes (`TestGenerationStore`, `TestRecoveryStore`,
+`TestStoreSafety`) and what a batch hands its verification rules (`TestVerifyIndex`, `TestVerifyFactsCore`)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,10 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.config import preview_store as ps  # noqa: E402
+from factonio.repos import round_scope  # noqa: E402
+from factonio.repos.verify_index import TrailRows, VerifyIndex  # noqa: E402
 from factonio.verification import preview as pv  # noqa: E402
+from factonio.verification.rounds import SubjectClaim  # noqa: E402
 from factonio.verification.verify_facts import VerifyFacts  # noqa: E402
 
 REF = pv.UnitRef("acme/svc", "acme-svc-w", "unit-one")
@@ -692,6 +695,69 @@ class TestStoreSafety(StoreCase):
         with self.assertRaises(ps.PreviewStoreUnavailable):
             self.store.update(REF.key, stopped)
         self.assertEqual((self.store.read(REF.key), (self.home / "elsewhere").exists()), (review, False))
+
+
+class TestVerifyIndex(unittest.TestCase):
+    """What the index hands over for one Change is all that its decision depends on, and nothing of another Change."""
+
+    def setUp(self):
+        self.cards = [self.card("t_1", "verify-code", self.LOCAL), self.card("t_2", "verify-behavior", self.LOCAL),
+                      self.card("t_3", "verify-code", "- Pull Request: `acme/svc#2`\n")]
+        self.rows = [self.row(1, branch="feat/x", head_sha=OLD.head_sha, base_branch="main", unit="u", verify_code_task_id="t_1",
+                              verify_behavior_task_id="t_2"),
+                     self.row(2, "publish_change", change_id=1, branch="feat/x", head_sha=OLD.head_sha, base_branch="main"),
+                     self.row(3, pr_number=2, unit="u", verify_code_task_id="t_3"),
+                     self.row(4, "rebase_change", change_id=1)]
+
+    LOCAL = f"- Local branch target: `feat/x` (base=`main`, head=`{OLD.head_sha}`)\n"
+
+    def card(self, card_id, phase, header):
+        body = f"- Repository: `acme/svc`\n- Unit: `u`\n{header}"
+        return {"id": card_id, "status": "done", "workstream": "w", "skills": f'["factonio:{phase}"]', "body": body}, []
+
+    def row(self, seq, decision="spawn_verify", **evidence):
+        return {"id": f"d_{seq}", "seq": seq, "ts": str(seq), "decision": decision, "result": "published", "repo_slug": "acme/svc",
+                "workstream": "w", "phase": "verify", "card_id": None, "is_superseded": 0, "evidence": evidence}
+
+    def change(self, number=1, merge_only=()):
+        index = VerifyIndex("w", [], {}, TrailRows(self.rows), merge_only, self.cards)
+        with mock.patch.object(round_scope, "get_repo", return_value=None):
+            found = index.change("acme/svc", number)
+            self.assertIs(index.change("acme/svc", number), found)
+        return found, found.round_for(SubjectClaim("w", unit="u"))
+
+    def ids(self, items):
+        return [i["id"] for i in items]
+
+    def test_a_published_local_round_decides_for_its_change_alone(self):
+        found, decided = self.change()
+        self.assertEqual((self.ids(found.facts.rows), self.ids(t for t, _ in found.facts.checks)),
+                         (["d_1", "d_2", "d_4"], ["t_1", "t_2"]))
+        self.assertEqual((decided.row["id"], decided.linked, decided.problem, self.ids(t for t, _ in decided.cards)),
+                         ("d_1", True, None, ["t_1", "t_2"]))
+        found, decided = self.change(2)
+        self.assertEqual((self.ids(found.facts.rows), decided.row["id"], decided.linked), (["d_3"], "d_3", False))
+        self.rows[1]["evidence"]["head_sha"] = "9" * 40  # another revision of that branch was published
+        self.assertIsNone(self.change()[1].row)
+
+    def test_a_round_that_names_no_target_withholds_the_answer_of_every_change(self):
+        self.rows.append(self.row(5, pr_number="1", unit="u"))
+        for number in (1, 2):
+            self.assertIn("d_5 cannot be read", self.change(number)[1].problem)
+
+    def test_the_cards_of_its_rosters_and_panels_come_along_whatever_they_review(self):
+        self.cards.append(self.card("t_4", "verify-code", "- Pull Request: `acme/svc#9`\n- Verification panel: "
+                                    "`vp_00000000aa` (rigor=`high`, vendor=`openai`, model=`m`)\n"))
+        self.rows[0]["evidence"].update(panel_id="vp_00000000aa", verify_code_task_id="t_3")
+        found, decided = self.change()
+        self.assertEqual(self.ids(t for t, _ in found.facts.checks), ["t_2", "t_3", "t_4"])
+        self.assertIn("names Card t_3", decided.problem)
+
+    def test_one_unreadable_merge_only_record_withholds_all_of_them(self):
+        self.assertEqual(self.change()[0].facts.merge_only, [])
+        self.assertIsNone(self.change(merge_only=None)[0].facts.merge_only)
+        broken = self.row(6, "spawn_build", merge_only=True)
+        self.assertIsNone(self.change(merge_only=[broken])[0].facts.merge_only)
 
 
 class TestVerifyFactsCore(unittest.TestCase):
