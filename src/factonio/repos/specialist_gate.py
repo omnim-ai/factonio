@@ -43,9 +43,9 @@ from ..trail.store import (
     decode_evidence, query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists,
 )
 from .forge import entry_checkout, repo_forge_id
-from .git_ops import verify_commit
 from .roster_index import GoverningRound, RosterIndex, index_rosters, repo_spellings
 from .round_scope import read_landing_round, round_matches as _round_matches
+from .verify_stage import fork_unit_round, local_tip
 from ..verification.land_gate import (
     SPECIALIST_ACTIONS,
     SPECIALIST_VERDICTS,
@@ -524,6 +524,14 @@ def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: Subject
     return error, False, rounds, gathered[3], gathered[4]
 
 
+def _owed(entry: Optional[Mapping[str, Any]], gathered: Gathered, target_base: Any, reviewers: list[dict[str, Any]],
+          revision: Optional[str], trail_conn: Any = None) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """The reviewers and revision the target owes: none when its deciding round is a proven fork Unit's."""
+    rounds = gathered[2]
+    exempt = entry is not None and bool(rounds) and fork_unit_round(entry, rounds[0][0], target_base, trail_conn)
+    return ([], None) if exempt else (reviewers, revision)
+
+
 def recorded_subject(entry: Mapping[str, Any], target: Target, claim: SubjectClaim
                      ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     """``(row, roster, reviewers as reviewed)`` of the round that decides for the Unit ``claim`` names on ``target``,
@@ -559,6 +567,7 @@ def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_
             gathered = _unit_gathered(gathered, str(entry.get("repo") or repo_spec), target, claim)
     if gathered[1] and raise_unavailable:
         raise SpecialistStoreUnavailableError(f"specialist review evidence is unavailable: {gathered[0]}")
+    reviewers, revision = _owed(entry, gathered, target_base, reviewers, revision)
     return _assemble(entry or {"repo": repo_spec}, target, reviewers, revision, gathered, live_head=live_head,
                      target_base=target_base, verify_round_id=verify_round_id)
 
@@ -613,17 +622,21 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
                                            (*recorded[:4], index.countersigns_for(recorded[2]))):
                     out[key][SIGNED_ROUNDS] = signed
             continue
-        out[key], ask = _live_review(entry, error, reviewers, revision, req, lent)
+        out[key], ask = _live_review(entry, error, reviewers, revision, req, lent, trail_conn)
         if governing is not None and ask is not None:
             governing[key] = ask
     return out
 
 
 def _live_review(entry: dict[str, Any], error: Optional[str], reviewers: list[dict[str, Any]], revision: Optional[str],
-                 req: Mapping[str, Any], lent: tuple[Any, ...]) -> tuple[dict[str, Any], Optional[GoverningRound]]:
+                 req: Mapping[str, Any], lent: tuple[Any, ...], trail_conn: Any
+                 ) -> tuple[dict[str, Any], Optional[GoverningRound]]:
     """One unlanded request's review with its private keys and its `GoverningRound` (``None``: no readable round with a
     reviewer)."""
-    gathered: Gathered = _request_gathered(*lent) if error is None else (error, False, [], {}, [])
+    gathered: Gathered = (error, False, [], {}, [])
+    if error is None:
+        gathered = _request_gathered(*lent)
+        reviewers, revision = _owed(entry, gathered, req["target_base"], reviewers, revision, trail_conn)
     review = _assemble(entry, req["target"], reviewers, revision, gathered, live_head=req["live_head"],
                        target_base=req["target_base"])
     if deciding := _deciding_runs(review, gathered[3]):
@@ -946,7 +959,7 @@ def specialist_status(repo_spec: str, *, change: Optional[int] = None, branch: O
         checkout = entry_checkout(entry)
         if head is None and checkout is not None:
             try:
-                head = verify_commit(checkout, f"refs/heads/{clean}")
+                head = local_tip(checkout, clean)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise ValueError(f"could not read refs/heads/{clean}: {type(exc).__name__}") from None
         target: dict[str, Any] = {"branch": clean}

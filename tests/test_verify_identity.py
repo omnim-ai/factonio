@@ -42,7 +42,8 @@ class TestReviewKeyCore(unittest.TestCase):
         changes: dict[str, Any] = {
             "repository": dataclasses.replace(TARGET.repository, host="git.acme.dev"), "workstream": "t-other",
             "unit": "u1", "parent": "t_build", "change": 8, "branch": "feat", "base_branch": "stack-base",
-            "base_commit": None, "review_base": "b" * 40, "head_sha": "c" * 40}
+            "base_commit": None, "review_base": "b" * 40, "head_sha": "c" * 40,
+            "binding_revision": "d_1"}
         self.assertEqual(set(changes), {f.name for f in dataclasses.fields(r.ReviewTarget)})
         keys = [r.review_key(dataclasses.replace(TARGET, **{k: v}), POLICY) for k, v in changes.items()]
         self.assertEqual(len({*keys, r.review_key(TARGET, POLICY)}), len(changes) + 1)

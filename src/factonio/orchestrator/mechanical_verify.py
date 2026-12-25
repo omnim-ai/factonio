@@ -8,7 +8,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config.config import holdout_dir_path, resolve_gate_verify_on_ci, resolve_rigor
+from ..config.config import holdout_dir_path, resolve_gate_verify_on_ci
+from ..verification.delivery_target import VerifyRound, VerifyStage, proof_problem
 from ..verification.formal import (
     build_mechanical_verify_evidence,
     ci_pre_gate_required,
@@ -25,12 +26,14 @@ from ..harness.journey_receipt import (
 from ..foundation.git_cli import run_git
 from ..repos.forge import change_head_refspec
 from ..repos.git_ops import remote_branch_commit
+from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
 from ..trail.loosening_acceptance import journey_acceptances
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
 from ..foundation.validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, WORK_ROOT_WARNING
 from .common import effective_ui, facade, mapping_or_empty, optional_unit, unit_field
+from .mechanical_stamp import escape_public_path, mv_proven_line, optional_not_run, watched_files_line
 from .verify_cards import receipt_behavior_rule, resolve_verify_target, verification_mode, verify_task_ids
 
 MV_RECEIPT_FIELDS = (
@@ -40,6 +43,7 @@ MV_RECEIPT_FIELDS = (
 )
 
 
+DIRECT_ROUND = VerifyRound(VerifyStage())  # a target built without one
 MV_SKIPPED_LOCAL: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 
 
@@ -82,13 +86,15 @@ def safe_pr_gate(pr_gate_fn: Any, full_repo: str, pr: int) -> dict[str, Any]:
 
 
 def mv_target(repo: dict[str, Any], workstream: Any, pr_number: Any, branch: Any, base_branch: Any, head_sha: Any,
-               rigor: Any, gate_verify_on_ci: Any, unit: Any = None) -> dict[str, Any]:
+               rigor: Any, gate_verify_on_ci: Any, unit: Any = None, verify_round: Optional[VerifyRound] = None
+              ) -> dict[str, Any]:
     """Validated Mechanical Verification target and policy; ``ValueError`` (fail closed) before anything runs."""
     clean_unit = optional_unit(unit)
     require_clean_str(workstream, "workstream", non_empty=True)
     pr, local = resolve_verify_target(repo, pr_number, branch, base_branch, head_sha)
     slug = str(repo["slug"])
-    eff_rigor = resolve_rigor(repo_slug=slug, override=rigor)
+    current = verify_round or VerifyRound(resolve_stage(repo, str(workstream).strip(), local, clean_unit))
+    eff_rigor = stage_rigor(current.stage, slug, rigor)
     policy = resolve_gate_verify_on_ci(repo=repo, override=gate_verify_on_ci)
     mode = "local" if local else "pr"
     sha = local["head_sha"] if local else (head_sha.strip().lower() if is_full_sha(head_sha) else None)
@@ -97,7 +103,7 @@ def mv_target(repo: dict[str, Any], workstream: Any, pr_number: Any, branch: Any
         "workstream": str(workstream).strip(), "slug": slug, "full_repo": str(repo["repo"]), "path": str(repo.get("path") or ""),
         "pr": pr, "head_refspec": change_head_refspec(repo, pr) if pr is not None else None,
         "local": local, "target_mode": mode, "rigor": eff_rigor, "policy": policy, "head_sha": sha,
-        "base_branch": base, "branch": local["branch"] if local else None,
+        "repo": repo, "verify_round": current, "base_branch": base, "branch": local["branch"] if local else None,
         "ci_required": ci_pre_gate_required(policy=policy, rigor=eff_rigor, target_mode=mode), "unit": clean_unit,
     }
 
@@ -137,11 +143,6 @@ def checkout_root_warnings(receipt: Mapping[str, Any]) -> list[str]:
     return [WORK_ROOT_WARNING] if receipt.get("checkout_root") == "temp_fallback" else []
 
 
-def optional_not_run(fields: Mapping[str, Any]) -> list[str]:
-    """The public warnings of ``fields`` (a run's local fields or its receipt) about optional hooks that did not run."""
-    return [str(scrub_public(line)) for line in fields.get("optional_not_run") or [] if isinstance(line, str)]
-
-
 def mv_mode(t: dict[str, Any], receipt: dict[str, Any], has_ui: Any, globs: Any) -> Optional[dict[str, Any]]:
     """Earned fast path from a passing harnessed receipt (``None`` keeps full verification, always after an owner
     accepted a journey loosening)."""
@@ -177,10 +178,19 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
         **{k: fields[k] for k in MV_RECEIPT_FIELDS if k in fields},
     )
     receipt["unit"] = t["unit"]
+    if "verify_round" in t:
+        receipt.update(t["verify_round"].provenance(mv_compared_base(t)))
     receipt["setup"] = normalize_setup_receipt(fields.get("setup"))
     receipt["watched_file_changes"] = public_watched_files(fields.get("watched_file_changes"))
     receipt.update({"optional_not_run": optional_not_run(fields)} if optional_not_run(fields) else {})
     return with_journey_acceptance(with_journey_fields(receipt, fields), fields)
+
+
+def mv_compared_base(t: dict[str, Any]) -> Optional[str]:
+    """The commit `mv_base_ref` names in the registered checkout, which the local checks compared."""
+    if not (t["base_branch"] and t["path"] and Path(t["path"]).is_dir()):
+        return None
+    return git_ok(t["path"], ["rev-parse", "--verify", "-q", f"{mv_base_ref(t)}^{{commit}}"])
 
 
 def utc_today() -> date:
@@ -190,10 +200,11 @@ def utc_today() -> date:
 def mv_current_base(t: dict[str, Any]) -> Optional[str]:
     """The current base commit: a local branch's ``refs/heads/<base>`` in the registered checkout, else the forge's
     ``<base>`` read live (`remote_branch_commit`, so a failed base fetch never passes stale evidence or acceptance)."""
+    if t["local"]:
+        return mv_compared_base(t)
     if not (t["base_branch"] and t["path"] and Path(t["path"]).is_dir()):
         return None
-    return git_ok(t["path"], ["rev-parse", "--verify", "-q", f"{mv_base_ref(t)}^{{commit}}"]) if t["local"] \
-        else remote_branch_commit(Path(t["path"]), "origin", t["base_branch"])
+    return remote_branch_commit(Path(t["path"]), "origin", t["base_branch"])
 
 
 def mv_journey_errors(t: dict[str, Any], receipt: Any) -> list[str]:
@@ -207,9 +218,6 @@ def mv_journey_errors(t: dict[str, Any], receipt: Any) -> list[str]:
         receipt, journey_acceptances(t["full_repo"], t["head_sha"]) if accepted else [], base)
 
 
-MAX_INLINE_WATCHED_FILES = 50
-
-
 def public_watched_files(paths: Any) -> list[str]:
     """Every distinct non-blocking ``watched_files`` change for the receipt, in order: barrier-scrubbed and losslessly
     escaped by `escape_public_path` so a path never breaks the Code Check stamp's code spans or lines, yet two
@@ -217,20 +225,6 @@ def public_watched_files(paths: Any) -> list[str]:
     items = paths if isinstance(paths, (list, tuple)) else []
     raw = dict.fromkeys(p for p in items if isinstance(p, str) and p)
     return [str(scrub_public(escape_public_path(p))) for p in raw]
-
-
-def escape_public_path(path: str) -> str:
-    r"""``path`` with a backslash doubled, a backtick as ``\x60`` and every unprintable character as its Python
-    ``repr`` escape (``\n``, ``\x00``, ``\u200b``, a lone surrogate): injective, printable and backtick-free."""
-    return "".join(ch if ch.isprintable() and ch not in "`\\" else "\\x60" if ch == "`" else repr(ch)[1:-1]
-                   for ch in path)
-
-
-def _display_paths(paths: list[str]) -> list[str]:
-    """``paths`` verbatim when every one is display-safe (a `public_watched_files` receipt, escaped exactly once),
-    else ALL escaped by `escape_public_path` (a raw list): per list, never per path, so a raw literal ``\\x60``
-    and an escaped backtick can never render alike."""
-    return paths if all(p.isprintable() and "`" not in p for p in paths) else [escape_public_path(p) for p in paths]
 
 
 def mv_base_ref(t: dict[str, Any]) -> str:
@@ -251,6 +245,8 @@ def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[
     receipt = canonical_receipt(raw)
     if row is None or mapping_or_empty(receipt).get("unit") != t["unit"]:
         return None  # defense in depth: never reuse another unit's (or an unscoped) receipt
+    if proof_problem(receipt, t.get("verify_round", DIRECT_ROUND).stage) is not None:
+        return None  # it proved another stage, integration binding or bound base commit: run it again
     if mv_journey_errors(t, raw):
         return None  # journey evidence binds the receipt to today and the current base commit: run it again
     kw = {"target_mode": t["target_mode"], "head_sha": t["head_sha"], "pr_number": t["pr"], "branch": t["branch"],
@@ -322,6 +318,10 @@ def mv_local(t: dict[str, Any], *, run_mechanical_checks_fn: Any, timeout: int, 
     except Exception as exc:  # any runner crash fails the gate closed, with a barrier-scrubbed reason
         return {"mechanical_checks": {**MV_SKIPPED_LOCAL, "status": "fail", "ok": False},
                 "public_errors": [f"Mechanical Verification local checks could not run: {scrub_public(str(exc))}"]}
+    moved = stage_moved(t["repo"], t["workstream"], t["verify_round"].stage)
+    if moved is not None:  # what ran proves a stage that is gone: never a passing receipt
+        fields = {**fields, "mechanical_checks": {**MV_SKIPPED_LOCAL, "status": "fail", "ok": False},
+                  "public_errors": [*(fields.get("public_errors") or []), moved]}
     return with_local_duration(fields, time.monotonic() - started)
 
 
@@ -391,7 +391,7 @@ def run_mechanical_verify(
     actor: str = "orchestrator",
     run_mechanical_checks_fn: Any = None,
     pr_gate_fn: Any = None,
-    unit: Optional[str] = None, exact_commit: bool = False,
+    unit: Optional[str] = None, exact_commit: bool = False, verify_round: Optional[VerifyRound] = None,
 ) -> dict[str, Any]:
     """Mechanical Verification: the synchronous, zero-LLM, fail-closed gate before any AI Verification card.
 
@@ -406,7 +406,9 @@ def run_mechanical_verify(
     ``verification_mode``. ``status`` is ``pass``, ``fail``, ``pending`` or (nothing to pin and nothing to check)
     ``skipped``. ``unit`` (validated before anything runs) scopes the hidden scenarios to ``holdout/<unit>/``
     (`harness.resolve_holdout_scope`), is stamped on the receipt and returned additively, and a receipt is only reused
-    for the same unit. ``ValueError`` on an unregistered repo or invalid target / rigor / policy / unit.
+    for the same unit, stage and integration binding (`proof_problem`). ``verify_round``: the request a Verify already
+    resolved (default: resolved here, for no round). ``ValueError`` on an unregistered repo or invalid target / rigor /
+    policy / unit.
 
     While it runs, a barrier-safe live progress snapshot (`trail.LiveCheckTracker`: check_group states, per-hook status and
     timings) is published for `GET /cards` and always removed in a ``finally``; the receipt records the overall,
@@ -417,7 +419,8 @@ def run_mechanical_verify(
     repo = facade().get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
-    t = mv_target(repo, workstream, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit)
+    t = mv_target(repo, workstream, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit,
+                  verify_round)
     t["exact_commit"] = exact_commit is True
     live = mv_live_tracker(t)
     try:
@@ -492,35 +495,6 @@ def status_of_local(fields: Any) -> str:
     local = fields.get("mechanical_checks") if isinstance(fields, Mapping) else None
     status = local.get("status") if isinstance(local, Mapping) else None
     return status if status in ("pass", "fail", "skipped") else "fail"
-
-
-def mv_proven_line(receipt: Mapping[str, Any]) -> str:
-    """What the receipt proves (every declared check only when each optional hook passed), then what did not run."""
-    hooks = [h for h in receipt.get("hook_results") or [] if isinstance(h, Mapping)]
-    passed = sum(1 for h in hooks if h.get("ok") is True)
-    ci = mapping_or_empty(receipt.get("ci_gate")).get("status")
-    formal = mapping_or_empty(receipt.get("formal_spec")).get("status")
-    not_run = optional_not_run(receipt)
-    all_passed = not not_run and all(mapping_or_empty(h).get("ok") is True for h in receipt.get("optional_hook_results") or [])
-    return (f"- Proven on this head: {passed}/{len(hooks)} required hooks passed (unit tests, lint, type checks and "
-            f"every other {'declared' if all_passed else 'required'} check), Doctor and read-only probes ok, formal specs `{formal}`, "
-            f"{'only owner-accepted journey loosening' if ACCEPTED_KEY in receipt else 'no gate loosening'}, remote CI "
-            f"pre-gate `{ci}`\n" + "".join(f"- Not proven on this head: {line}\n" for line in not_run))
-
-
-def watched_files_line(receipt: Mapping[str, Any]) -> str:
-    """The Code Check review bullet for non-blocking ``watched_file_changes`` (``""`` when none): at most
-    `MAX_INLINE_WATCHED_FILES` inline, then an explicit count of the omitted ones (all stay on the receipt)."""
-    stored = receipt.get("watched_file_changes")
-    items = dict.fromkeys(p for p in (stored if isinstance(stored, (list, tuple)) else []) if isinstance(p, str) and p)
-    changed = [str(scrub_public(p)) for p in _display_paths(list(items))]
-    if not changed:
-        return ""
-    more = len(changed) - MAX_INLINE_WATCHED_FILES
-    suffix = (f" ... (+{more} more; all {len(changed)} watched files recorded on the Mechanical Verification receipt)"
-              if more > 0 else "")
-    return ("- Watched files changed vs the base (non-blocking; review them for indirect gate loosening): "
-            + ", ".join(f"`{p}`" for p in changed[:MAX_INLINE_WATCHED_FILES]) + suffix + "\n")
 
 
 def mechanical_verify_sections(gate: Optional[Mapping[str, Any]], *, zero_scope: bool = False) -> tuple[str, str]:

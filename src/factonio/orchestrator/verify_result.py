@@ -10,6 +10,8 @@ from .verify_cards import acceptance_result, mode_result
 
 LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id")
 LANE_MODEL_KEYS = ("code_model", "behavior_model")
+# `verification.delivery_target.VerifyRound.provenance`, shown for a Workstream with an integration branch only
+_PROVENANCE_KEYS = ("stage", "scope", "base_sha", "binding_revision", "round_id")
 _BLACKBOX_KEYS = ("blackbox_card_id", "blackbox_mode", "mechanical_checks_receipt")
 
 
@@ -79,6 +81,7 @@ def round_result(ctx: Mapping[str, Any], conn: Any, evidence: Mapping[str, Any],
         **{k: evidence[k] for k in (*LANE_ID_KEYS, *LANE_MODEL_KEYS)},
         "panel": _panel_result(evidence, panel),
         **{k: evidence[k] for k in _BLACKBOX_KEYS if k in evidence},
+        **({k: evidence[k] for k in _PROVENANCE_KEYS} if evidence.get("stage") in ("unit", "combined") else {}),
         **mode_result(mode),
         **specialists,
         "subscribed": subscribed,

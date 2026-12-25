@@ -269,7 +269,9 @@ def build_verify_parser(p: Any) -> Any:
                    help="Change number: GitHub PR / GitLab MR (change target).")
     p.add_argument("--branch", default=None, help="Unpublished local branch (local target; needs --head-sha).")
     p.add_argument("--head-sha", default=None, help="Expected full head commit SHA.")
-    p.add_argument("--base-branch", default=None, help="Local target only: base branch (default: the Repository default).")
+    p.add_argument("--base-branch", default=None,
+                   help="Local target only: base branch (default: the Repository default). A Unit of a Workstream with an "
+                        "integration branch names that branch.")
     p.add_argument("--mechanical-only", action="store_true", help="Run the Mechanical Verification only; spawn no Cards.")
     p.add_argument("--rigor", choices=["standard", "high"], default=None, help="Verify Rigor override.")
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=GATE_CI_HELP)

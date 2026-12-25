@@ -13,6 +13,7 @@ from ..repos.forge import FORGE_ERRORS, entry_checkout, inspect_forge_change_bas
 from ..repos.git_ops import is_local_only_repo, merge_base
 from ..repos.roster_index import repo_spellings
 from ..trail import get_decision, query_decisions_by_name, scrub_public
+from ..verification.delivery_target import VerifyRound, VerifyStage
 from ..verification.rerun_proof import landing_problem, published_as, published_problem, receipt_problem
 from ..verification.specialist_rerun import FULL_VERIFY
 from .mechanical_verify import canonical_receipt, git_ok, mv_base_ref, mv_journey_errors
@@ -80,9 +81,17 @@ def _require_unpublished(repo: Row, branch: str, head: str) -> None:
         raise ValueError(published_problem(branch, links[0]))
 
 
-def prove_target(repo: Row, change_id: int | str, binding: Row) -> ProvenTarget:
-    """The live `ProvenTarget` of the round ``binding`` (`rounds.round_binding`) asked for through ``change_id``;
-    ``ValueError`` when it is closed, landed, queued, published elsewhere or cannot be read."""
+def _recorded_round(evidence: Row, binding: Row, base: str, base_commit: Optional[str]) -> Optional[VerifyRound]:
+    """The round's own stage at the local base's current commit; ``None`` for a direct round, whose base is `pin_review_base`'s."""
+    if evidence.get("stage") not in ("unit", "combined"):
+        return None
+    return VerifyRound(VerifyStage(evidence["stage"], evidence.get("binding_revision"), base, base_commit), binding["round_id"])
+
+
+def prove_target(repo: Row, change_id: int | str, binding: Row, evidence: Row) -> ProvenTarget:
+    """The live `ProvenTarget` of the round ``binding`` (`rounds.round_binding`) asked for through ``change_id``, compared
+    as the stage its ``spawn_verify`` ``evidence`` recorded; ``ValueError`` when it is closed, landed, queued, published
+    elsewhere or cannot be read."""
     branch, head, base = binding["target"].get("branch"), binding["head_sha"], str(binding["base_branch"] or "")
     _require_unlanded(repo, tuple(i for i in (change_id, branch) if i is not None), head)
     live = _open_change(repo, change_id) if isinstance(change_id, int) else None
@@ -91,9 +100,10 @@ def prove_target(repo: Row, change_id: int | str, binding: Row) -> ProvenTarget:
     if live is None:
         _require_unpublished(repo, str(branch), head)
     path = str(repo["path"])
-    local = pin_review_base(repo, {"branch": str(branch), "base_branch": base, "head_sha": head})
-    assert local is not None  # a branch target always has one
     base_commit = commit_of(path, mv_base_ref({"target_mode": "local", "base_branch": base}))
+    local = pin_review_base(repo, {"branch": str(branch), "base_branch": base, "head_sha": head},
+                            _recorded_round(evidence, binding, base, base_commit))
+    assert local is not None  # a branch target always has one
     if live is None:
         tip = commit_of(path, f"refs/heads/{branch}")
         if any(c and git_ok(path, ["merge-base", "--is-ancestor", head, c]) is not None
