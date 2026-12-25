@@ -1,4 +1,4 @@
-"""Release the exact worker wait one saved answer addressed, at most once (internal: no live path calls this yet).
+"""Release the exact worker wait one saved answer addressed, at most once (`orchestrator.worker_answer` is its caller).
 
 `resume_saved_wait` makes one attempt through Hermes's public ``unblock_task`` on its own single-use connection. A TEMP
 trigger on that connection vetoes every update of ``tasks`` unless `projections.guarded_resume` proves the original
@@ -21,18 +21,22 @@ import inspect
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
+from functools import lru_cache
 from pathlib import Path
 from types import CodeType, FunctionType, ModuleType
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, NamedTuple, Optional
 
+from ..config.config import kanban_spawn_lock
 from ..foundation.store_kanban import (
     WORKSTREAM_SELECT,
+    BoardUnavailable,
     board_file,
     board_generation,
     board_health,
     open_kanban_ro,
     read_snapshot,
+    resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
 from ..projections.guarded_resume import (
@@ -97,8 +101,16 @@ _PENDING_MIGRATION_SQL = (
 Unblock = Callable[[Any, str], bool]
 
 
-class _Refused(Exception):
+class Refused(Exception):
     """Refused before or inside the attempt; ``str()`` is the outcome's reason code."""
+
+
+class BoardFile(NamedTuple):
+    """The identity of one `kanban.db`, as a `SavedWait` keeps it."""
+
+    board: str
+    generation: str
+    device: int
 
 
 # --- host and storage ------------------------------------------------------------------------------------------------
@@ -124,18 +136,18 @@ def _qualified_host() -> tuple[Callable[..., Any], Unblock]:
         digest = hashlib.sha256(source).hexdigest()
         hosts = tuple(host for host in hosts if host[name] == digest)
         if not hosts or not _runs_source(module, source):
-            raise _Refused("host_unsupported")
+            raise Refused("host_unsupported")
     from hermes_cli.kanban_db import unblock_task
     from hermes_cli.kanban_db_connect import connect_closing
 
     return connect_closing, unblock_task
 
 
-def _require_same_file(wait: SavedWait) -> None:
+def _require_same_file(wait: SavedWait | BoardFile) -> None:
     st = os.lstat(wait.board)
     if (os.path.realpath(wait.board), board_generation(wait.board), st.st_dev, st.st_nlink) != (
             wait.board, wait.generation, wait.device, 1):
-        raise _Refused("board_replaced")
+        raise Refused("board_replaced")
 
 
 def _schema_shape(conn: sqlite3.Connection) -> str:
@@ -155,7 +167,32 @@ def _schema_shape(conn: sqlite3.Connection) -> str:
 
 def _require_storage(conn: sqlite3.Connection) -> None:
     if _schema_shape(conn) != QUALIFIED_SCHEMA or conn.execute(_PENDING_MIGRATION_SQL).fetchone() is not None:
-        raise _Refused("storage_unsupported")
+        raise Refused("storage_unsupported")
+
+
+def _require_sound(conn: sqlite3.Connection) -> None:
+    _require_storage(conn)
+    if [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()] != ["ok"]:
+        raise Refused("storage_unsupported")
+
+
+@lru_cache(maxsize=1)
+def _supported(_stamps: tuple[tuple[int, int, int], ...]) -> bool:
+    try:
+        _qualified_host()
+    except Refused:
+        return False
+    return True
+
+
+def host_supported() -> bool:
+    """Whether this process runs a qualified Hermes, checked again when a source file changes. For display only: every
+    write proves its host itself."""
+    try:
+        stats = [os.stat(str(importlib.import_module(name).__file__)) for name in _HERMES_050B618B]
+        return _supported(tuple((st.st_ino, st.st_mtime_ns, st.st_size) for st in stats))
+    except (ImportError, OSError, SyntaxError, ValueError):
+        return False
 
 
 # --- facts -----------------------------------------------------------------------------------------------------------
@@ -185,12 +222,10 @@ def _read_board(wait: SavedWait, *, qualify: bool = False) -> dict[str, Any]:
     _require_same_file(wait)
     conn = open_kanban_ro(wait.board, strict=True)
     if conn is None:
-        raise _Refused("board_replaced")
+        raise Refused("board_replaced")
     with closing(conn), read_snapshot(conn):
         if qualify:
-            _require_storage(conn)
-            if [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()] != ["ok"]:
-                raise _Refused("storage_unsupported")
+            _require_sound(conn)
         facts = _board_facts(conn, wait)
     _require_same_file(wait)
     return facts
@@ -200,7 +235,7 @@ def _require_trail(conn: sqlite3.Connection, wait: SavedWait) -> None:
     """Raise unless the Decision Trail on ``conn`` has the current schema and proves the wait's request."""
     version = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
     if version is None or version[0] != SCHEMA_VERSION:
-        raise _Refused("trail_unsupported")
+        raise Refused("trail_unsupported")
     marks = ", ".join("?" for _ in BOUND_DECISIONS)
     requests = conn.execute(f"SELECT * FROM decisions WHERE card_id = ? AND decision IN ({marks}) ORDER BY rowid",
                             (wait.card_id, *BOUND_DECISIONS)).fetchall()
@@ -208,14 +243,14 @@ def _require_trail(conn: sqlite3.Connection, wait: SavedWait) -> None:
         "boards": workstream_rows_on_conn(conn, wait.workstream, (*ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS)),
         "requests": enrich(conn, requests)})
     if refusal is not None:
-        raise _Refused(refusal)
+        raise Refused(refusal)
 
 
 def _trail_path() -> Path:
     path = resolve_db_path(None)
     problem = trail_health(path, write_probe=False)
     if problem is not None:
-        raise _Refused("trail_locked" if problem == _TRAIL_LOCKED else "trail_unsupported")
+        raise Refused("trail_locked" if problem == _TRAIL_LOCKED else "trail_unsupported")
     return path
 
 
@@ -226,10 +261,58 @@ def _preflight(wait: SavedWait) -> tuple[Callable[..., Any], Unblock]:
     board_health(Path(wait.board))
     refusal = board_refusal(wait, _read_board(wait, qualify=True))
     if refusal is not None:
-        raise _Refused(refusal)
+        raise Refused(refusal)
     with closing(query_trail_ro(_trail_path())) as trail, read_trail_snapshot(trail):
         _require_trail(trail, wait)
     return host
+
+
+# --- saving the answer a later release needs ---------------------------------------------------------------------------
+
+
+@contextmanager
+def submission_lock() -> Iterator[None]:
+    """The board's spawn lock, which every pause and resume of a Workstream also takes: a pause is either seen by a read
+    inside or waits until the block ends. `Refused` when it cannot be taken."""
+    try:
+        with kanban_spawn_lock(resolve_kanban_db_path()):
+            yield
+    except BoardUnavailable:
+        raise Refused("board_unavailable") from None
+
+
+@contextmanager
+def answer_board() -> Iterator[tuple[sqlite3.Connection, BoardFile]]:
+    """Factonio's board in one Hermes write transaction and its identity: a clean exit commits, an exception rolls
+    back. Host, file and schema are proven as for a release (`Refused`), before Hermes opens the board."""
+    connect, _ = _qualified_host()
+    from hermes_cli.kanban_db_connect import write_txn
+
+    real = os.path.realpath(resolve_kanban_db_path())
+    file = BoardFile(real, board_generation(real), os.lstat(real).st_dev)
+    _require_same_file(file)
+    readable = open_kanban_ro(real, strict=True)
+    if readable is None:
+        raise Refused("board_replaced")
+    with closing(readable), read_snapshot(readable):
+        _require_sound(readable)
+    with connect(db_path=Path(real)) as conn, write_txn(conn):
+        _require_same_file(file)
+        _require_storage(conn)
+        yield conn, file
+
+
+def wait_refusal(conn: sqlite3.Connection, wait: SavedWait) -> Optional[str]:
+    """Why ``wait`` could not be released from the board on ``conn`` and the Decision Trail now, or ``None``. The Trail
+    read is over on return, so an append may follow on any journal mode."""
+    refusal = board_refusal(wait, _board_facts(conn, wait))
+    if refusal is None:
+        try:
+            with closing(query_trail_ro(_trail_path())) as trail:
+                _require_trail(trail, wait)
+        except Refused as exc:
+            return str(exc)
+    return refusal
 
 
 # --- the guard -------------------------------------------------------------------------------------------------------
@@ -250,7 +333,7 @@ class _Guard:
         """Install the trigger on a fresh connection to the saved board and prove it is exactly in force."""
         attached = {str(r[1]) for r in conn.execute("PRAGMA database_list").fetchall()} - {"main", "temp"}
         if conn.in_transaction or attached or board_file(conn) != self.wait.board:
-            raise _Refused("board_replaced")
+            raise Refused("board_replaced")
         _require_same_file(self.wait)
         _require_storage(conn)
         conn.execute(f"PRAGMA busy_timeout={_WAIT_MS}")
@@ -262,7 +345,7 @@ class _Guard:
         if (installed != [("trigger", _GUARD, "tasks", f"CREATE TRIGGER {_TRIGGER}")]
                 or functions != [(0, "s", len(_GUARD_ARGS))] or conn.in_transaction
                 or conn.getconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER) is not True):
-            raise _Refused("guard_unproven")
+            raise Refused("guard_unproven")
         self._conn = conn
 
     def _allow(self, *update: Any) -> int:
@@ -270,7 +353,7 @@ class _Guard:
         it is a veto, so nothing escapes into SQLite."""
         try:
             self._prove(*update)
-        except _Refused as exc:
+        except Refused as exc:
             self.refusal = str(exc)
         except Exception:
             self.refusal = "proof_unavailable"
@@ -279,16 +362,16 @@ class _Guard:
     def _prove(self, old_id: Any, new_id: Any, landing: Any, run_pointer: Any, schedule: Any) -> None:
         wait, conn = self.wait, self._conn
         if conn is None or self.grant is not None or not conn.in_transaction:
-            raise _Refused("guard_unproven")
+            raise Refused("guard_unproven")
         if (old_id, new_id, run_pointer, schedule) != (wait.card_id, wait.card_id, None, None):
-            raise _Refused("unexpected_update")
+            raise Refused("unexpected_update")
         _require_same_file(wait)
         board = _board_facts(conn, wait)
         refusal = board_refusal(wait, board)
         if refusal is not None:
-            raise _Refused(refusal)
+            raise Refused(refusal)
         if not landing_allowed(wait, board, landing):
-            raise _Refused("unexpected_update")
+            raise Refused("unexpected_update")
         self._trail = sqlite3.connect(f"{_trail_path().resolve().as_uri()}?mode=rw", uri=True, timeout=_WAIT_MS / 1000)
         self._trail.row_factory = sqlite3.Row
         self._trail.execute("BEGIN IMMEDIATE")  # excludes a correction from any other board too, until released
@@ -322,7 +405,7 @@ def resume_saved_wait(wait: SavedWait) -> ResumeOutcome:
     guard, answered, failure = _Guard(wait), False, "not_waiting"
     try:
         answered = _attempt(wait, guard)
-    except _Refused as exc:
+    except Refused as exc:
         failure = str(exc)
     except Exception:  # Hermes, SQLite or the filesystem: whether anything committed is settled below, never assumed
         failure = "unavailable"

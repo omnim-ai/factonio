@@ -4,6 +4,7 @@
 // alone with `Back to Work` (CSS, `data-picked`).
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useFocusWhen } from '../../api/host'
+import { answerEndsFor, useAnswerEnds } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
 import { parseV2Error } from '../../api/v2'
@@ -14,6 +15,7 @@ import { useGlobalInbox } from '../inbox/data'
 import { ItemLinks } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
 import { GateList } from '../inbox/InboxView'
+import { AnswerReceipt } from '../inbox/WorkerAnswer'
 import { Inspector } from '../workstreams/Inspector'
 import { useWorkstreamsRoute } from '../workstreams/route'
 import type { Go, WsRoute } from '../workstreams/route'
@@ -39,6 +41,13 @@ function Calm({ title, help }: { title: string; help: string }) {
   </div>
 }
 
+/** A gate that is not in the inbox: how the owner's answer to it ended, else that it closed. */
+function ClosedGate({ ctx, id }: { ctx: PluginContext; id: string }) {
+  const end = useAnswerEnds(ctx).get(id)
+  if (end !== null) return <AnswerReceipt ctx={ctx} end={end} />
+  return <Calm title="That gate is closed" help="It was handled since this link was made." />
+}
+
 /**
  * The routed (or default) gate from the global inbox; a link to a gate that has since closed says so. `Back to Work`
  * sits outside the capability and load states, so a failing fetch never strands a narrow page on the detail.
@@ -52,7 +61,7 @@ function SelectedGate({ ctx, id, onBack }: { ctx: PluginContext; id: string; onB
         {data => {
           const item = data.items.find(i => i.id === id)
           // Keyed by gate: switching gates resets gate-local state (open disclosures, a draft's status, the detail page).
-          if (item === undefined) return <Calm title="That gate is closed" help="It was handled since this link was made." />
+          if (item === undefined) return <ClosedGate key={id} ctx={ctx} id={id} />
           return [inbox.isError ? <p key="err" className="fc2-err" role="alert" data-part="list-error">{`Could not refresh the list: ${parseV2Error(inbox.error).message}`}</p> : null,
             <GateDetail key={item.id} ctx={ctx} item={item} />]
         }}
@@ -67,22 +76,26 @@ function Detail({ ctx, sel, route, go, onBack }: { ctx: PluginContext; sel: Sele
   return <Inspector ctx={ctx} ws={sel.ws} route={route} go={go} />
 }
 
-/** `item`, else `ws` [+ `unit`]; with neither, the first needs-you gate is the default detail (wide layouts only). */
+/** `item`, else `ws` [+ `unit`]; with neither, the gate just answered (its receipt), else the first needs-you gate is the
+ * default detail (wide layouts only). */
 function useSelection(ctx: PluginContext): { sel: Selection; picked: boolean } {
   const { item, ws, unit } = useRoute()
-  const first = useGlobalInbox(ctx).inbox.data?.items.find(i => laneOf(i) === 'needs_you')?.id
+  const needs = useGlobalInbox(ctx).inbox.data?.items.find(i => laneOf(i) === 'needs_you')?.id
+  const first = useAnswerEnds(ctx).latest() ?? needs
   if (item !== null) return { sel: { item }, picked: true }
   if (ws !== null) return { sel: { ws, unit }, picked: true }
   return { sel: first === undefined ? null : { item: first }, picked: false }
 }
 
 export function WorkView({ ctx }: { ctx: PluginContext }) {
-  const [route, go] = useWorkstreamsRoute()
+  const [route, goTo] = useWorkstreamsRoute()
   const { status } = useGlobalInbox(ctx)
   const { sel, picked } = useSelection(ctx)
   const filters = { status: route.status, repo: route.repo }
-  const pick = (item: string) => navigatePage({ tab: 'work', ...filters, item })
-  const back = () => navigatePage({ tab: 'work', ...filters })
+  const leave = (to: Parameters<typeof navigatePage>[0]) => { answerEndsFor(ctx).forgetSettled(); navigatePage(to) }
+  const go: Go = next => { answerEndsFor(ctx).forgetSettled(); goTo(next) }
+  const pick = (item: string) => leave({ tab: 'work', ...filters, item })
+  const back = () => leave({ tab: 'work', ...filters })
   // A pick moves focus to the detail (on a narrow page the list it was made in is hidden).
   const detail = useFocusWhen<HTMLDivElement>(picked ? JSON.stringify(sel) : null)
   return <div className="fc2-work" data-picked={picked ? 'true' : 'false'}>

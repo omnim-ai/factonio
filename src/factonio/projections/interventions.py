@@ -7,7 +7,8 @@ superseded, so a request raised in an earlier run never becomes the current inte
 ``role_drift`` row is a ``blocker``; a bound ``intervention_request`` row is a ``decision`` / ``blocker`` when it
 validates (`validate_request`), else ``unavailable``; no bound row is a ``legacy`` ``message`` (nothing is inferred
 from the reason text). Gate items are ``projected`` from the facts the inbox already holds. Responses are drafts:
-nothing here (or in any client) sends, comments on, unblocks or edits a Card. Every ``decision`` and ``message`` of
+nothing here sends, comments on, unblocks or edits a Card (the owner's one-click answer to a ``decision`` is a served
+action of `worker_answers`, never a draft). Every ``decision`` and ``message`` of
 a card serves one ``generic`` draft naming the card, after any option draft; a ``blocker`` (no one waits for an
 answer) and a gate serve none. Each item's `request_key` tells clients whether two reads describe one request
 without comparing served wording.

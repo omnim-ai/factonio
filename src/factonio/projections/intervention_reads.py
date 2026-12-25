@@ -11,11 +11,19 @@ import os
 import sqlite3
 import stat
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from typing import Any, Optional
 
 from ..foundation.git_storage import symlink_free
-from ..foundation.store_kanban import chunked_in_query, read_snapshot, table_columns
-from ..trail.store import read_trail_snapshot
+from ..foundation.store_kanban import (
+    WORKSTREAM_SELECT,
+    chunked_in_query,
+    open_kanban_ro,
+    read_snapshot,
+    resolve_kanban_db_path,
+    table_columns,
+)
+from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict
 from .interventions import (
     BOUND_DECISIONS,
     COMMENT_MAX_BYTES,
@@ -36,9 +44,10 @@ from .watermark import (
     store_identities,
     watermark_on,
 )
+from .worker_answers import ANSWER_DECISION, Answer, Question, answer_of, comment_digest, question
 from .workstream_units import epoch_ms
 
-BlockFacts = dict[str, dict[str, Any]]  # card id -> {reason, event, rows, replies_since}
+BlockFacts = dict[str, dict[str, Any]]  # card id -> {reason, event, rows, replies_since, comments}
 _BLOCK_KINDS = "('blocked', 'block_loop_detected')"
 _NEWEST_BLOCK = f"SELECT MAX(id) FROM task_events WHERE kind IN {_BLOCK_KINDS}"
 
@@ -57,7 +66,7 @@ def _events(conn: sqlite3.Connection, ids: list[str]) -> BlockFacts:
     for task_id, event_id, run_id, kind, raw, created in rows:
         payload = _json(raw)
         payload = payload if isinstance(payload, dict) else {}
-        out[str(task_id)] = {"reason": payload.get("reason"), "replies_since": 0, "rows": [],
+        out[str(task_id)] = {"reason": payload.get("reason"), "replies_since": 0, "rows": [], "comments": {},
                              "event": {"id": event_id, "run_id": run_id, "kind": kind, "payload": payload,
                                        "created_ms": epoch_ms(created)}}
     return out
@@ -144,7 +153,7 @@ def _trail_rows(conn: Optional[sqlite3.Connection], ids: list[str], registry: Ma
                 ) -> dict[str, list[dict[str, Any]]]:
     if conn is None or not has_table(conn, "decisions"):
         return {}
-    names = ", ".join(f"'{name}'" for name in LOADED_DECISIONS)
+    names = ", ".join(f"'{name}'" for name in (*LOADED_DECISIONS, ANSWER_DECISION))
     rows = chunked_in_query(
         conn, "SELECT d.card_id, d.id, d.ts, d.decision, d.evidence_json, EXISTS (SELECT 1 FROM decisions s WHERE "
         f"s.supersedes_id = d.id) FROM decisions d WHERE d.decision IN ({names}) AND d.card_id IN ({{placeholders}}) "
@@ -157,11 +166,24 @@ def _trail_rows(conn: Optional[sqlite3.Connection], ids: list[str], registry: Ma
     return out
 
 
+def _answer_comments(conn: sqlite3.Connection, rows: Mapping[str, list[dict[str, Any]]]) -> dict[str, dict[int, str]]:
+    """``{card id: {comment id: its digest}}`` of the comments the cards' saved answers name (`worker_answers`), one
+    query by comment id, none without a saved answer."""
+    ids = [str(a.wait.comment_id) for own in rows.values() for r in own if (a := answer_of(r)) is not None]
+    out: dict[str, dict[int, str]] = {}
+    if ids:
+        for comment_id, task_id, author, body in chunked_in_query(
+                conn, "SELECT id, task_id, author, body FROM task_comments WHERE id IN ({placeholders})", ids):
+            out.setdefault(str(task_id), {})[comment_id] = comment_digest(author, body)
+    return out
+
+
 def load_blocks(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], cards: Sequence[Mapping[str, Any]],
                 registry: Mapping[str, Any]) -> BlockFacts:
-    """``{card id: {reason, event, rows, replies_since}}`` of every ``blocked`` / ``triage`` card in ``cards``:
+    """``{card id: {reason, event, rows, replies_since, comments}}`` of every ``blocked`` / ``triage`` card in ``cards``:
     its newest block event (``reason`` is that event's), the comments since it and its `LOADED_DECISIONS` Trail rows
-    (oldest first, host paths replaced by registered slugs). ``sqlite3.Error`` propagates (callers fail closed)."""
+    and saved answers (oldest first, host paths replaced by registered slugs), with the comments those answers name.
+    ``sqlite3.Error`` propagates (callers fail closed)."""
     ids = sorted({str(c.get("id")) for c in cards if c.get("status") in ("blocked", "triage")})
     if not ids or not has_table(kconn, "task_events"):
         return {}
@@ -169,9 +191,11 @@ def load_blocks(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], 
     for card_id, count in _replies_since(kconn, ids).items():
         if card_id in out:
             out[card_id]["replies_since"] = count
-    for card_id, rows in _trail_rows(tconn, ids, registry).items():
+    trail_rows = _trail_rows(tconn, ids, registry)
+    comments = _answer_comments(kconn, trail_rows)
+    for card_id, rows in trail_rows.items():
         if card_id in out:
-            out[card_id]["rows"] = rows
+            out[card_id].update(rows=rows, comments=comments.get(card_id, {}))
     return out
 
 
@@ -200,6 +224,36 @@ def load_recheck(card_id: str) -> dict[str, Any]:
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return {"event": (found or {}).get("event"), "rows": rows}
+
+
+# --- the saved answers of `POST /v2/inbox/{item_id}/answer` ---------------------------------------------------------
+
+
+def load_question(kconn: sqlite3.Connection, card_id: str) -> tuple[str, Optional[Question]]:
+    """``(workstream, the question the Card waits on)`` from the caller's locked board and a fresh Trail read, which is
+    over on return. Paths in unrelated rows are not resolved: no registry is needed."""
+    task = kconn.execute(f"SELECT id, status, {WORKSTREAM_SELECT} FROM tasks WHERE id = ?", (card_id,)).fetchone()
+    if task is None:
+        return "", None
+    with closing(query_trail_ro(resolve_db_path(None))) as tconn:
+        block = load_blocks(kconn, tconn, [{"id": task[0], "status": task[1]}], {}).get(card_id)
+    return str(task[2] or ""), question(card_id, task[1], block)
+
+
+def load_answer(request_key: str) -> Optional[Answer]:
+    """The answer saved for ``request_key``, whatever its Card waits on now, from fresh reads: the row first, since its
+    comment commits after it. ``sqlite3.Error`` or ``OSError`` when a store cannot be read."""
+    with closing(query_trail_ro(resolve_db_path(None))) as tconn:
+        rows = [row_to_dict(r) for r in tconn.execute(
+            "SELECT * FROM decisions WHERE decision = ? AND json_extract(evidence_json, '$.request_key') = ? "
+            "ORDER BY rowid", (ANSWER_DECISION, request_key)).fetchall()]
+    kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+    if kconn is None:
+        raise FileNotFoundError("kanban.db")
+    with closing(kconn):
+        comments = _answer_comments(kconn, {"": rows})
+    return next((a for r in reversed(rows) if (a := answer_of(r)) is not None
+                 and comments.get(a.wait.card_id, {}).get(a.wait.comment_id) == a.comment_sha256), None)
 
 
 # --- `GET /v2/inbox/{item_id}`: one card's detail facts from one read snapshot per store ---------------------------

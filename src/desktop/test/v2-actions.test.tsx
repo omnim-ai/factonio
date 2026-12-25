@@ -10,6 +10,8 @@ import type { ActionV2 } from '../types/api.generated'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
 const { ActionExecutor, actionBody, inputErrors, isSafeEndpoint, rowActions } = await import('../api/actions')
+const { answerEndsFor, checkAnswer, submitAnswer } = await import('../api/workerAnswer')
+const { InboxItem } = await import('../views/inbox/InboxItem')
 const { ActionControl, HOLD_MS, SHA_MISMATCH, shaPrefix } = await import('../components/ActionControl')
 
 type Rec = Record<string, unknown>
@@ -488,11 +490,62 @@ describe('a failed Publish in the Unit Inspector', () => {
 })
 
 describe('rowActions', () => {
-  test('drops only the Inspector-only record_retry_decision kind, keeping order and every other action', () => {
+  test('drops only the Inspector-only record_retry_decision and the answer kinds, keeping order and every other action', () => {
     const land = action()
     const retry = action({ kind: 'record_retry_decision', endpoint: '/retry-decision' })
     const sign = action({ kind: 'countersign' })
-    expect(rowActions([retry, land, retry, sign])).toEqual([land, sign])
+    expect(rowActions([retry, land, action({ kind: 'answer_worker' }), action({ kind: 'resume_worker' }), sign])).toEqual([land, sign])
     expect(rowActions([])).toEqual([])
+  })
+})
+
+// --- the owner's answer to a worker (`api/workerAnswer.ts`); its card is in `v2-inbox.test.tsx` --------------------
+
+describe('worker answers', () => {
+  const ID = 'reply_blocked-0000000000000aa1'
+  const send = (option: string) => action({ kind: 'answer_worker', label: 'Send', endpoint: `/v2/inbox/${ID}/answer`, pins: { request_key: 'k-1', op: 'answer', option_id: option, intent: option } })
+  const asked = (over: Rec = {}) => ({
+    id: ID, kind: 'reply_blocked', needs_you: true, title: 'Build: export', sentence: 'A worker asks.', context: null, workstream: 'w', unit_key: null, repo: 'acme-api', card_id: 't_1', created_ms: 1, deep_link: '/v2/workstreams/w',
+    actions: [send('one'), send('two')], intervention: {
+      type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which?', why: 'Because.', goal: null, answer: null, who_can_act: 'The owner.', condition: null, parked: null, replies_since: 0,
+      message_clipped: false, responses: [], recommendation: null, request_key: 'k-1', options: ['one', 'two'].map(id => ({ id, label: id, consequence: id, recommended: false })), ...over },
+  }) as never
+
+  test('an unconfirmed answer stays locked until a fresh read says whether it was saved, replaced or is no longer awaited', async () => {
+    const read = async (inbox: () => unknown) => {
+      const { ctx, calls } = fakeCtx((_p, o) => (o?.method === 'POST' ? Promise.reject({ status: 503, body: { detail: 'x' } }) : inbox()))
+      const ends = answerEndsFor(ctx)
+      await submitAnswer(ctx, makeClient(), asked(), send('one'), 'one')
+      const before = ends.get(ID)
+      if (before === null) throw new Error('no end kept')
+      expect([before.end, before.settled]).toEqual(['unconfirmed', false])
+      await checkAnswer(ctx, makeClient(), before)
+      const after = ends.get(ID)
+      return [after?.end, after?.settled, after?.title, calls.filter(c => c.opts?.method === 'POST').length]
+    }
+    expect(await read(() => ({ items: [asked()] }))).toEqual(['refused', true, 'Your answer was not sent', 1])
+    expect(await read(() => ({ items: [asked({ answer: { option_id: 'one', label: 'one' } })] }))).toEqual(['refused', true, 'Answer saved, Card not resumed', 1])
+    expect(await read(() => ({ items: [asked({ request_key: 'k-2' })] }))).toEqual(['refused', true, 'The question changed', 1])
+    expect(await read(() => ({ items: [] }))).toEqual(['refused', true, 'No longer waiting', 1])
+    expect(await read(() => Promise.reject(new Error('offline')))).toEqual(['unconfirmed', false, 'Answer not confirmed', 1])
+  })
+
+  test('while one choice is in flight no other choice of the question is posted', async () => {
+    const gate = deferred<unknown>()
+    const { ctx, calls } = fakeCtx(() => gate.promise)
+    const first = submitAnswer(ctx, makeClient(), asked(), send('one'), 'one')
+    await submitAnswer(ctx, makeClient(), asked(), send('two'), 'two')
+    gate.resolve({ ok: true })
+    await first
+    expect([calls.length, answerEndsFor(ctx).get(ID)?.title]).toEqual([1, 'Answered: one'])
+  })
+
+  test('a sidebar row never carries a Send or takes focus on one; its opened card does the answering', () => {
+    const row = (open: boolean) => {
+      env.hooks = new Hooks()
+      return expand(InboxItem({ ctx: fakeCtx().ctx, item: asked(), open, onToggle: () => undefined, taxonomy: undefined, variant: 'rail', focus: 1 }))
+    }
+    expect(findAll(row(false), byAttr('data-kind', 'answer_worker'))).toEqual([])
+    expect([findAll(row(true), byAttr('data-action', 'answer_worker')).length, findAll(row(true), n => n.props['className'] === 'fc2-item-act').length]).toEqual([2, 0])
   })
 })

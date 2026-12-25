@@ -7,7 +7,8 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
-import { actionId } from '../../api/actions'
+import { ANSWER_ACTIONS, actionId } from '../../api/actions'
+import { answerActions } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import { useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
@@ -21,6 +22,7 @@ import { itemSig, useOpenDiscs, useSnapshot } from './snapshot'
 import type { CardSnapshot, DetailState, Open } from './snapshot'
 import { RejectionChoice, isDismissed, pairOf, rejectionChoice } from './RejectionChoice'
 import { FileName, Tone, createdAgo } from './text'
+import { WorkerAnswer } from './WorkerAnswer'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
 const TYPES: ReadonlySet<string> = new Set(['decision', 'blocker', 'message', 'gate'])
@@ -392,9 +394,13 @@ const offersDrafts = (item: InboxItemV2, compact: boolean) => {
   return lane !== 'handled' && (!compact || lane === 'needs_you') && responsesOf(item).length > 0
 }
 
+/** Whether the owner answers this question in the card itself: its served answer (or resume) actions, enabled or not. */
+const answerable = (item: InboxItemV2) => ivOf(item)?.provenance === 'structured' && ivOf(item)?.type === 'decision' && answerActions(item).length > 0
+
 /** Which control of an opened card a sidebar reveal focuses: its first draft button, else its first action (else
  * none: the row's head takes it). */
 export function revealControl(item: InboxItemV2, actions: readonly ActionV2[], compact: boolean): 'draft' | 'action' | null {
+  if (answerable(item)) return null  // focus never lands on a Send
   if (offersDrafts(item, compact)) return 'draft'
   return laneOf(item) !== 'handled' && actions.length > 0 ? 'action' : null
 }
@@ -417,10 +423,44 @@ function Respond({ ctx, item, actions, compact, onDone, focus, own }: RespondPro
   return fill.cleared ? [drafts, choice, others] : [choice, others, drafts]
 }
 
+/** An answerable question: the goal it serves and why it is asked now, the answers, then any other served action. */
+function AnswerBody({ ctx, item, iv, actions, compact, onDone }: { iv: InterventionV2 } & Pick<BodyProps, 'ctx' | 'item' | 'actions' | 'compact' | 'onDone'>) {
+  return <>
+    <div key="work" className="fc2-wa-work" data-part="work">
+      {iv.goal == null ? null : <p key="g" data-part="goal">{marked(`Goal: ${iv.goal}`)}</p>}
+      {iv.why === null ? null : <p key="w" data-part="why" data-by="worker">{marked(iv.why)}</p>}
+    </div>
+    <WorkerAnswer key="answer" ctx={ctx} item={item} iv={iv} />
+    <ServedActions key="acts" ctx={ctx} actions={actions.filter(a => !ANSWER_ACTIONS.has(a.kind))} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
+  </>
+}
+
+/** Under an answerable question: unsent drafts, then the rest of the Card (who can act, the worker's reason for its
+ * recommendation, its message and history). */
+function AnswerMore({ ctx, compact, ...more }: MoreProps & { ctx: PluginContext; compact: boolean }) {
+  const { item, open, toggle } = more
+  const iv = ivOf(item)
+  const disc = (k: string, name: string, body: () => ReactNode) =>
+    <Disc key={k} id={`fc2-iv-${item.id.replace(/[^A-Za-z0-9_-]+/g, '-')}-${k}`} name={name} open={open[k] ?? false} onToggle={() => toggle(k, false)}>{body}</Disc>
+  return <div className="fc2-iv-more">
+    {offersDrafts(item, compact) ? disc('drafts', 'Draft in chat instead', () => <DraftResponses ctx={ctx} item={item} compact={compact} />) : null}
+    {disc('card', 'Card details', () => <>
+      {iv === null ? null : <Sec key="who" label="Who can act"><p className="fc2-iv-text">{marked(iv.who_can_act)}</p></Sec>}
+      {iv === null ? null : <Recommendation key="rec" iv={iv} slot={undefined} by="worker" />}
+      <More key="more" {...more} />
+    </>)}
+  </div>
+}
+
+/** The supporting material under the body, by what the card asks. */
+const Supporting = ({ ctx, compact, ...more }: MoreProps & { ctx: PluginContext; compact: boolean }) =>
+  answerable(more.item) ? <AnswerMore ctx={ctx} compact={compact} {...more} /> : <More {...more} />
+
 /** The body under the header: what it says, the condition, the decision, the actions and drafts, the message start. */
 function Body({ detail, slot, ...respond }: BodyProps) {
   const { item } = respond
   const iv = ivOf(item)
+  if (iv !== null && answerable(item)) return <><QuietReason key="q" item={item} /><AnswerBody key="answer" iv={iv} {...respond} /></>
   return <>
     <Says key="says" item={item} />
     {iv?.condition == null ? null : <Condition key="cond" c={iv.condition} />}
@@ -455,7 +495,7 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
   const sig = itemSig(snap.item)
   const iv = ivOf(item)
   const closed = detail.state === 'closed'
-  const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => setOpen(o => ({ ...o, comments: true }))} />
+  const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => setOpen(o => ({ ...o, card: true, comments: true }))} />
   const label = (t: string) => (TYPES.has(t) ? taxonomyLabel(taxonomy, 'intervention_types', t) : 'Message')
   const onDone = (r: unknown) => { snap.onPosted(); setChecked(checkedOf(sig, r)) }
   return <div className="fc2-iv" data-type={iv?.type ?? 'none'} data-provenance={iv?.provenance ?? 'none'} data-variant={variant} data-settled={settled ? 'true' : 'false'} data-read={snap.state}>
@@ -464,6 +504,6 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
     {closed
       ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
       : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} compact={variant === 'rail'} onDone={onDone} focus={focus} slot={decision} own={!actionsElsewhere} />,
-        <More key="more" item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
+        <Supporting key="more" ctx={ctx} compact={variant === 'rail'} item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
   </div>
 }

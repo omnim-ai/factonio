@@ -19,8 +19,10 @@ export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['record_retr
 export const SELF_SETTLED_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
 const refreshesOnStale = (action: Pick<ActionV2, 'kind'>, error: Pick<V2ClientError, 'status'>): boolean =>
   isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind)
-/** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS` dropped). */
-export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.filter(a => !INSPECTOR_ONLY_ACTIONS.has(a.kind))
+/** The owner's answer to a worker's question and its resume: drawn only beside the question (`WorkerAnswer`). */
+export const ANSWER_ACTIONS: ReadonlySet<string> = new Set(['answer_worker', 'resume_worker'])
+/** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS`, `ANSWER_ACTIONS` dropped). */
+export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.filter(a => !INSPECTOR_ONLY_ACTIONS.has(a.kind) && !ANSWER_ACTIONS.has(a.kind))
 
 export type ActionOutcome =
   | { readonly ok: true; readonly result: unknown }
@@ -87,7 +89,7 @@ export function refreshStale(client: Pick<QueryClient, 'invalidateQueries'> | nu
  * action a generic one. */
 function announce(ctx: object, action: ActionV2, result: unknown): void {
   if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(ctx, action, result)
-  else host.notify({ kind: 'success', message: `${action.label} · done` })
+  else host.notify({ kind: 'success', message: ANSWER_ACTIONS.has(action.kind) ? 'This Card resumed with your answer' : `${action.label} · done` })
 }
 
 /** The store kind of each action's last failed post, by `actionId` (its pins included). It outlives the control that
