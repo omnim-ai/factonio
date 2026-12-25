@@ -28,12 +28,12 @@ try:
 except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
     fcntl = None  # type: ignore[assignment]
 
+from ..foundation.shared_reads import guarded_ro
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     CardStateUnknown,
     StoreProblem,
     get_root_hermes_home_path,
-    guarded_ro,
     open_kanban_ro,
     resolve_kanban_db_path,
     sqlite_problem,
@@ -706,7 +706,7 @@ def open_trail_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
 
 def query_trail_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
     """Read-only `trail.db` handle for every query path: never creates, migrates, or write-locks it
-    (``immutable=1`` only for an idle store whose caller fails closed on a change, see `store_kanban.sqlite_idle`)."""
+    (``immutable=1`` only for an idle store whose caller fails closed on a change, see `shared_reads.sqlite_idle`)."""
     seams = facade()
     conn = seams._open_trail_ro(path, immutable=True) if immutable else seams._open_trail_ro(path)
     try:

@@ -22,8 +22,9 @@ from ..config.config import (
     PLUGIN_ID, WORKER_PROFILE, in_worker_context, kanban_spawn_lock, plan_approval_lock, resolve_publish_policy,
 )
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, WorkstreamOnOtherBoard, board_file, check_card_creation,
-    create_workstream_task, open_board, open_board_ro, query_workstream_cards, resolve_calling_session_id, resolve_kanban_db_path,
+    KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, WorkstreamOnOtherBoard, board_file, board_txn, check_card_creation,
+    create_workstream_task, open_board, open_board_ro, query_workstream_cards, require_board_txn, resolve_calling_session_id,
+    resolve_kanban_db_path,
 )
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import SPEC_MODES, StateUnknown
@@ -134,8 +135,7 @@ def _board(target: Target) -> Optional[str]:
 
 
 def _create(conn: Any, plan: Plan, request: OwnerChoice, key: str, stamp: str) -> str:
-    from hermes_cli.kanban_db_connect import write_txn
-
+    require_board_txn()
     target, brief = plan.target, original_brief(plan)
     repo = facade().get_repo(target.repository)
     slug = str(repo["slug"])
@@ -145,7 +145,7 @@ def _create(conn: Any, plan: Plan, request: OwnerChoice, key: str, stamp: str) -
                            revision=(stamp, revision_section(plan, request)))
     model = phase_model_kwargs("define", slug)
     session = resolve_calling_session_id(None)
-    with write_txn(conn):
+    with board_txn(conn):
         card_id = create_workstream_task(
             conn, title=card["title"][:120], body=card["body"], assignee=WORKER_PROFILE, created_by=PLUGIN_ID,
             workspace_kind="worktree", workspace_path=str(repo["path"]), project_id="", workstream=target.workstream,

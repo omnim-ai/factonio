@@ -19,7 +19,7 @@ from ..arena.arena.manifests import runs_root
 from ..config.config import live_plan_approval, plan_approval_lock, stored_plan_approval
 from ..foundation.confined_fs import open_parent, read_confined
 from ..foundation.host_bindings import AdmittedDesign
-from ..foundation.store_kanban import create_workstream_task, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import board_txn, create_workstream_task, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
 from ..harness.checked_directory import publish_new_file
 from ..verification.plan_review import (
@@ -110,9 +110,7 @@ def admit_replay(repo: Mapping[str, Any], workstream: str, board: Optional[str],
 def create_admitted_task(conn: Any, replay: Optional[str], work: str, **card: Any) -> str:
     """`create_workstream_task` that commits only the ``replay`` Card when the guards were skipped for one: a Card
     archived since then would otherwise be replaced by new, unguarded ``work``."""
-    from hermes_cli.kanban_db_connect import write_txn
-
-    with write_txn(conn):
+    with board_txn(conn):
         task_id = create_workstream_task(conn, **card)
         if replay not in (None, task_id):
             raise PlanApprovalRequired(f"Card {replay} was archived meanwhile; no {work} was created. Request it again.")
