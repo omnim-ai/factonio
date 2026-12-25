@@ -39,8 +39,9 @@ class SelectedRetry(NamedTuple):
     publication: str = ""
 
 
-def _facts(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-           tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> FindingFacts:
+def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+                  tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> FindingFacts:
+    """One read of the board and Trail facts that bind the Unit's newest Build to the round that reviewed it."""
     linked, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
     try:
         rounds = query_decisions_in_append_order(("spawn_verify",), workstream=workstream)
@@ -55,7 +56,7 @@ def _facts(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit:
                         identities={str(t["id"]): card_identity(t.get("body"), None) for t in linked})
 
 
-def _change_publication(full_repo: str, target: ReviewTarget, base_branch: Optional[str], *, pushes: bool) -> str:
+def change_publication(full_repo: str, target: ReviewTarget, base_branch: Optional[str], *, pushes: bool) -> str:
     """Replaces the open-a-Change instructions: the reviewed Change exists, so this Build updates it (``pushes``) or
     leaves its repair on the local branch."""
     if not pushes:
@@ -108,7 +109,7 @@ def resolve_selection(workstream: str, board: Optional[str], repo: Mapping[str, 
                       runs: Mapping[str, Any]) -> SelectedRetry:
     """The selected Retry of ``ids``, or ``ValueError`` for the whole request. Must run under `kanban_spawn_lock`."""
     full_repo = str(repo["repo"])
-    facts = _facts(workstream, board, repo, unit, tasks, runs)
+    facts = finding_facts(workstream, board, repo, unit, tasks, runs)
     target, build, findings = select_findings(facts, ids)
     route = continuation_route(target, build.get("body"), asked, base=_reviewed_base(facts, build, target))
     if target.branch is not None:
@@ -116,7 +117,7 @@ def resolve_selection(workstream: str, board: Optional[str], repo: Mapping[str, 
     pushes = resolve_publish_policy(repo=dict(repo)) != "ask"
     return SelectedRetry(route, selected_findings_stamp(ids),
                          render_selected_findings(full_repo, target, str(build["id"]), findings),
-                         _change_publication(full_repo, target, route.base_branch, pushes=pushes)
+                         change_publication(full_repo, target, route.base_branch, pushes=pushes)
                          if target.pr_number is not None else "")
 
 

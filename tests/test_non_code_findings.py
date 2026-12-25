@@ -226,14 +226,16 @@ PANEL = [{"provider": "anthropic", "model": "claude-opus-5-6"}, {"provider": "op
 
 class FindingRetryCase(unittest.TestCase):
     """One Unit driven through the registered tools on an isolated board and Trail: a Build, its Verify round and the
-    Retry request. Only Mechanical Verification is stubbed."""
+    Retry request. Only Mechanical Verification and the Change's live base are stubbed."""
+
+    live_base = "main"  # where Verify finds the Change: the base its newest Build was asked for
 
     def setUp(self) -> None:
         self.tools = _tools()
 
     @contextlib.contextmanager
     def factory(self, *, reviewers: Optional[list[dict[str, Any]]] = None, **repo: Any) -> Iterator[Any]:
-        with isolated_hermes_home() as home, change_base_stub(), \
+        with isolated_hermes_home() as home, change_base_stub(lambda: self.live_base), \
                 mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify):
             _register(home, **{"max_retries": 3, "publish_policy": "auto", **repo})
             _set_repo_field("acme-svc", specialist_reviewers=reviewers or [])
@@ -242,6 +244,7 @@ class FindingRetryCase(unittest.TestCase):
     def build(self, *, unit: Optional[str] = "u1", number: int = 7, head: str = HEAD, **extra: Any) -> str:
         out = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="B", body="Do it",
                          **({"unit": unit} if unit else {}), **extra)
+        self.live_base = extra.get("base_branch") or "main"
         return self.delivered(out, number, head)
 
     def delivered(self, out: dict[str, Any], number: int = 7, head: str = HEAD) -> str:
@@ -840,7 +843,8 @@ class TestSelectedRetryBase(unittest.TestCase):
 
     def reviewed_change(self, case: FindingRetryCase, row: Any = None, **build: Any) -> tuple[str, str]:
         """``(Build Card id, selectable finding id)`` of a Change built and reviewed while the default was `main`, its
-        ``spawn_build`` row recorded with the fields of ``row`` instead (an older or damaged Trail)."""
+        ``spawn_build`` row recorded with the fields of ``row`` instead (an older or damaged Trail, whose round names no
+        base either)."""
         from factonio.trail import record_transition
 
         changed = row or {}
@@ -850,7 +854,8 @@ class TestSelectedRetryBase(unittest.TestCase):
 
         with mock.patch("factonio.orchestrator.build.record_transition", side_effect=write):
             build_id = case.build(**build)
-        cards = case.verify(build_id)
+        with mock.patch("factonio.orchestrator.verify_identity.REVIEWED_BASE", "unknown") if row else contextlib.nullcontext():
+            cards = case.verify(build_id)
         case.reviewed(cards, code=[CODE])
         return build_id, f"{cards['code']}#1"
 
@@ -1122,6 +1127,23 @@ class TestSelectedRetryBase(unittest.TestCase):
                     out = case.retry(finding)
                 self.assertEqual((out.get("base_branch"), out.get("stack_parent_pr")), (base, None), out)
                 self.assertIn(f"`{REPO}#7` is already open against `{base}`", case.assert_built(out, finding))
+
+    def test_a_round_that_reviewed_the_change_on_another_base_asks_the_forge(self):
+        case = self.case()
+        with case.factory():
+            build_id = case.build(base_branch="feat/parent", stack_parent_change_id=5)
+            case.live_base = "main"  # retargeted outside Factonio: only the round's own record says so
+            cards = case.verify(build_id)
+            case.reviewed(cards, code=[CODE])
+            finding = f"{cards['code']}#1"
+            for answer in ((None,), ("main", OTHER_HEAD)):
+                with self.forge(*answer):
+                    self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+            with self.forge("main") as read:
+                out = case.retry(finding)
+                read.assert_called_once()
+            self.assertEqual((out.get("base_branch"), out.get("stack_parent_pr")), ("main", None), out)
+            self.assertIn(f"`{REPO}#7` is already open against `main`", case.assert_built(out, finding))
 
     def test_under_ask_no_brief_of_an_open_change_tells_anyone_to_open_it(self):
         case = self.case()

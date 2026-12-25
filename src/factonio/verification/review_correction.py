@@ -70,6 +70,7 @@ SEED_BRANCH_RE = re.compile(r"^- Seed branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 _TARGET_BASE_RE = re.compile(r"^- Target base branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 _DEFAULT_BRANCH_RE = re.compile(r"^- Default branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 _STACK_PARENT_RE = re.compile(r"^- Stack parent Change: `[^`\n]+#([1-9][0-9]{0,17})`[ \t]*$", re.MULTILINE)
+REVIEWED_BASE = "reviewed_base_branch"  # `spawn_verify` evidence: the base a round's Change or branch was reviewed on
 _HISTORY_FIELDS = ("location", "issue", "cause", "input", "observed", "expected")
 
 
@@ -488,7 +489,7 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
 BASE_DECISIONS = ("spawn_build", "spawn_verify", "mechanical_verify", "publish_change", "restack_change", "rebase_change",
                   "land_change", "countersign_rejection", "countersign_specialist", "rerun_specialist",
                   "merge_only_request")
-_BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch")
+_BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch", REVIEWED_BASE)
 _UNREAD: Any = object()  # the Change may be on a base the row does not name
 
 
@@ -534,13 +535,18 @@ def recorded_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewT
 def continuation_route(target: ReviewTarget, build_body: Any, asked: RetryRoute, *, base: str) -> RetryRoute:
     """How a Retry continues ``target`` on its settled ``base``: a local branch seeds from the reviewed branch; the stack
     parent stays only while ``base`` is the branch the Build was stacked on. ``ValueError`` when ``asked`` contradicts it."""
-    parent = header_stamp(_STACK_PARENT_RE, build_body) if header_stamp(_TARGET_BASE_RE, build_body) == base else None
-    route = RetryRoute(base, target.branch, int(parent) if parent else None)
+    route = RetryRoute(base, target.branch, stack_parent_on(build_body, base))
     conflicts = [name for name, want, got in zip(RetryRoute._fields, route, asked, strict=True)
                  if got is not None and got != want]
     if conflicts:
         raise selection_refusal(f"{', '.join(conflicts)} contradicts the reviewed target; omit it to continue that target")
     return route
+
+
+def stack_parent_on(build_body: Any, base: str) -> Optional[int]:
+    """The stack parent a Build Card records, while ``base`` is the branch it was stacked on."""
+    parent = header_stamp(_STACK_PARENT_RE, build_body)
+    return int(parent) if parent and header_stamp(_TARGET_BASE_RE, build_body) == base else None
 
 
 def replayed_route(body: Any, ids: Sequence[str], *, repo: Mapping[str, Any], workstream: str,
