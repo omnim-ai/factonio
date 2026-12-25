@@ -119,8 +119,9 @@ def specialist_card_body(ctx: Mapping[str, Any], reviewer: SpecialistReviewer, *
 
 
 def specialist_plan(ctx: Mapping[str, Any], reviewers: list[SpecialistReviewer],
-                    base_branch: Optional[str]) -> Optional[dict[str, Any]]:
-    """Every reviewer's validated body and model (``None`` with no reviewer). Raises ``ValueError`` before any Card
+                    base_branch: Optional[str], *, only: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Every reviewer's validated body and model (``None`` with no reviewer), or ``only`` that reviewer's under the
+    whole policy's revision. Raises ``ValueError`` before any Card
     exists when a body or model cannot be used."""
     if not reviewers:
         return None
@@ -128,7 +129,8 @@ def specialist_plan(ctx: Mapping[str, Any], reviewers: list[SpecialistReviewer],
     code_lane = phase_model_kwargs("verify", ctx["slug"], subphase="verify_code")
     entries: list[dict[str, Any]] = [
         {"reviewer": r, "model": reviewer_model(r, code_lane),
-         "body": specialist_card_body(ctx, r, policy_revision=revision, base_branch=base_branch)} for r in reviewers]
+         "body": specialist_card_body(ctx, r, policy_revision=revision, base_branch=base_branch)} for r in reviewers
+        if only in (None, r["id"])]
     require_reasoning_effort_support([e["model"]["reasoning_effort"] for e in entries])
     return {"policy_revision": revision, "base_branch": base_branch, "entries": entries}
 
@@ -138,7 +140,8 @@ def _start_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {scrub_public(str(exc)[:MAX_START_ERROR_CHARS])}"
 
 
-def _create(ctx: Mapping[str, Any], conn: Any, entry: Mapping[str, Any], create_card: CreateCard) -> str:
+def create_specialist_card(ctx: Mapping[str, Any], conn: Any, entry: Mapping[str, Any], create_card: CreateCard) -> str:
+    """The isolated Card of one planned reviewer ``entry`` (`specialist_plan`)."""
     # The title is display only (never classified: the skill decides the phase) and never starts with `[verify`.
     return create_card(ctx, conn, title=f"[specialist:{entry['reviewer']['id']}] {ctx['pr_ref']}",
                        body=entry["body"], skill=SPECIALIST_SKILL, model=entry["model"],
@@ -154,7 +157,7 @@ def spawn_specialist_cards(ctx: Mapping[str, Any], conn: Any, plan: Mapping[str,
     outcomes: dict[int, tuple[Optional[str], Optional[str]]] = {}
     for i, entry in enumerate(plan["entries"]):
         try:
-            outcomes[i] = (_create(ctx, conn, entry, create_card), None)
+            outcomes[i] = (create_specialist_card(ctx, conn, entry, create_card), None)
         except (StateUnknown, CardCreationRefused):
             raise
         except (sqlite3.Error, OSError) as exc:

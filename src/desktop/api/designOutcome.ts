@@ -5,6 +5,7 @@
 import type { ActionV2 } from '../types/api.generated'
 import { refusalsFor, useRefusals } from './locks'
 import { host } from './runtime'
+import { useScopeOf } from './scope'
 
 /** Served action kinds whose success carries the Design wake outcome (`notified`, `message`). */
 export const DESIGN_DECISION_ACTIONS: ReadonlySet<string> = new Set(['approve_design', 'request_design_revision'])
@@ -24,14 +25,14 @@ export const messageOf = (result: unknown): { message: string; notified: boolean
 
 const pin = (action: Pick<ActionV2, 'pins'>, name: string): string => String(action.pins[name] ?? '')
 
-/** Keep a successful Design decision's served message (else `DESIGN_RECORDED`) for its Workstream and Card, and
+/** For request scope `scope` (`scopeOf`), keep a successful Design decision's served message (else `DESIGN_RECORDED`) for its Workstream and Card, and
  * announce it outside the item that clears: a warning when no session was asked to continue, neutral without wake
  * fields. */
-export function keepDesignOutcome(ctx: object, action: Pick<ActionV2, 'pins'>, result: unknown): void {
+export function keepDesignOutcome(scope: object, action: Pick<ActionV2, 'pins'>, result: unknown): void {
   const ws = pin(action, 'workstream')
   const out = messageOf(result)
-  refusalsFor(ctx, CARD).set(ws, pin(action, 'card_id'))
-  refusalsFor(ctx, RESULT).set(ws, out?.message ?? DESIGN_RECORDED)
+  refusalsFor(scope, CARD).set(ws, pin(action, 'card_id'))
+  refusalsFor(scope, RESULT).set(ws, out?.message ?? DESIGN_RECORDED)
   host.notify(out === null ? { kind: 'info', message: DESIGN_RECORDED }
     : { kind: out.notified ? 'success' : 'warning', message: out.message })
 }
@@ -39,7 +40,8 @@ export function keepDesignOutcome(ctx: object, action: Pick<ActionV2, 'pins'>, r
 /** The kept outcome of the last Design decision recorded on `ws`, while `offered` (the Design actions served now)
  * names no other Design Card; null otherwise. */
 export function useDesignOutcome(ctx: object, ws: string, offered: readonly Pick<ActionV2, 'pins'>[]): string | null {
-  const results = useRefusals(ctx, RESULT)
-  const cards = useRefusals(ctx, CARD)
+  const scope = useScopeOf(ctx)
+  const results = useRefusals(scope, RESULT)
+  const cards = useRefusals(scope, CARD)
   return offered.every(a => pin(a, 'card_id') === cards.get(ws)) ? results.get(ws) : null
 }

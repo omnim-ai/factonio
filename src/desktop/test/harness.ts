@@ -336,7 +336,8 @@ let dirtyPass: ReadonlySet<string> | null = null
 function renderComponent(el: Element & { type: Component }, p: string, force: boolean): unknown {
   const hooks = env.hooks
   const name = el.type.name || 'anon'
-  const path = `${p}/${name}`
+  // A changed key is a new mount, also for a component returned alone (React's rule).
+  const path = el.key === null || el.key === undefined ? `${p}/${name}` : `${p}/${name}#${el.key}`
   const call = force || dirtyPass === null || dirtyPass.has(path) || !hooks.outputs.has(path)
   const prev = hooks.enter(path)
   let out: unknown
@@ -575,8 +576,9 @@ export function mountAreas(ids: readonly string[], opts: MountOptions = {}): Mou
 
 function mountRegistered(regs: readonly PluginContribution[], rests: RestCall[], id: string): Mounted {
   const area = regs.find(r => r.id === id)
-  if (area?.render === undefined) throw new Error(`${id} not registered`)
-  const areaRender = area.render
+  // A transcript directive renders from its data, with the attributes the transcript parsed (here none).
+  const areaRender = area?.render ?? (area?.data as { render?: (props: object) => unknown } | undefined)?.render?.bind(null, {})
+  if (areaRender === undefined) throw new Error(`${id} not registered`)
   const hooks = new Hooks()
   // Runs after the current test, or at the end of the describe / file that mounted it.
   afterAll(() => { hooks.unmount() })

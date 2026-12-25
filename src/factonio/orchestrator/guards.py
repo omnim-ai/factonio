@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import card_scope, define_planned_units, merged_prs_from_trail, workstream_modes_from_trail
@@ -26,7 +26,8 @@ from ..verification.findings_ledger import (
     render_findings_ledger, review_reports, unfinished_verify_cards, unit_builds,
 )
 from ..verification.retry_assessment import (
-    PROMISE_APPROVAL_DECISION, AmendmentStamps, early_wait, promise_approved, repeated_blockers, stamp_repeated_blockers,
+    PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, AmendmentStamps, early_wait, promise_approved, repeated_blockers,
+    stamp_repeated_blockers,
 )
 from .common import facade
 
@@ -262,6 +263,50 @@ def awaited_repeats(workstream: str, board: Optional[str], repo: Mapping[str, An
         return []
     return early_wait(tasks, unit, str(builds[-1]["id"]), decision, confirmed_repeats(
         workstream, board, str(repo["repo"]), unit, tasks, runs) if allowed else [])
+
+
+def require_current_build(tasks: list[dict[str, Any]], binding: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The Unit's Builds. One after the reviewed Build, or one still at work, retires the round (``ValueError``): its head
+    is about to move."""
+    unit = unit_builds(tasks, binding["unit"])
+    builds = [b for b in unit
+              if str(b["id"]) == binding["parent"] or b.get("status") not in ("archived", "cancelled")]
+    if builds and (binding["parent"] not in (None, str(builds[-1]["id"]))
+                   or builds[-1].get("status") not in ("done", "archived", "cancelled")):
+        raise ValueError(f"Build Card {builds[-1]['id']} follows this Verify round; run a fresh full Verify once it is done")
+    return unit
+
+
+class RetryContext(NamedTuple):
+    """What one more Retry of a Unit is judged on. ``limit`` / ``entry``: `unit_retry_entry`; ``tasks`` / ``builds``: the
+    Workstream's Cards and the Unit's Builds without merge-only ones; ``budget``: `build_budget` of ``entry``;
+    ``decision``: the owner's governing Retry-limit decision, ``amended``: its amendment is done; ``mode``:
+    `resolved_mode`; ``reruns``: what specialist reruns spent from that decision's fresh limit (``None``: unreadable);
+    ``answered``: the `answered_stamp_line` of a Build created now."""
+
+    limit: Optional[int]
+    entry: Optional[Mapping[str, Any]]
+    tasks: list[dict[str, Any]]
+    builds: list[dict[str, Any]]
+    budget: tuple[bool, str]
+    decision: Optional[dict[str, Any]]
+    amended: bool
+    mode: Optional[str]
+    reruns: Optional[int]
+    answered: str
+
+
+def retry_decision_rows(workstream: str) -> list[dict[str, Any]]:
+    """The Workstream's ``retry_limit_decision`` rows in Decision Trail append order; ``ValueError`` if unreadable."""
+    try:
+        return query_decisions_in_append_order((RETRY_LIMIT_DECISION,), workstream=workstream)
+    except (sqlite3.Error, OSError, ValueError):
+        raise ValueError("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
+
+
+def resolved_mode(workstream: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> Optional[str]:
+    """The Workstream's resolved mode, as its closure reads it (`workstream_mode`: start evidence first)."""
+    return workstream_mode(workstream, closure_cards(tasks, runs), runs, None)[0]
 
 
 def keep_wait(board: Optional[str], card: Mapping[str, Any], repeats: list[str]) -> None:

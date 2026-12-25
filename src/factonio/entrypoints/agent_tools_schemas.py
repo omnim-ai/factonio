@@ -119,6 +119,35 @@ SPAWN_MERGE_ONLY_BUILD_PARAMETERS: dict[str, Any] = {
 }
 
 
+RERUN_SPECIALIST_DESCRIPTION = (
+    "Orchestrator only. Rerun one specialist reviewer of the Verify round that decides for a Unit: one fresh isolated "
+    "Card, no other review, Build or check. Read `round.id` and the reviewer's `controlling_attempt` with `hermes "
+    "factonio specialists status` first. Every accepted rerun spends one Retry of the Unit and its result alone counts, "
+    "whatever the earlier attempt said. Refused at no cost while that attempt is pending or when the head, base, "
+    "policy, documents or receipt changed (run a fresh full Verify). At the Retry limit it returns `awaiting` and, when "
+    "there is one, `assessment_task_id`."
+)
+RERUN_SPECIALIST_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
+        "workstream": {"type": "string", "pattern": f"^{WORKSTREAM_RE.pattern}$", "description": "Workstream slug."},
+        "unit": {"type": "string", "description": "Unit slug; needed when the Workstream has several on the target."},
+        "change_id": {"type": ["integer", "string"], "minimum": 1,
+                      "description": "The Change number, or the branch of an unpublished local round."},
+        "reviewer_id": {"type": "string", "description": "The rostered reviewer, required or advisory."},
+        "round_id": {"type": "string", "description": "The deciding Verify round (`d_...`)."},
+        "expected_attempt": {"type": "integer", "minimum": 1, "description": "The attempt that counts now."},
+        "why": {"type": "string", "minLength": 1, "maxLength": 4000,
+                "description": "Why a rerun is needed; recorded, never shown to the reviewer."},
+        "idempotency_key": {"type": "string", "minLength": 1, "maxLength": IDEMPOTENCY_KEY_MAX_LEN,
+                            "description": "Repeating the exact request with this key returns the first receipt."},
+    },
+    "required": ["repo", "workstream", "change_id", "reviewer_id", "round_id", "expected_attempt", "why"],
+    "additionalProperties": False,
+}
+
+
 CHANGE_GATE_DESCRIPTION = (
     "Check a Change's (GitHub PR, GitLab MR or local branch) live HEAD SHA, draft/mergeable status, review "
     "threads and CI checks through its forge. Always run before reporting a Change ready or landing it. Reports "

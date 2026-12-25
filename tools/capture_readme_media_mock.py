@@ -13,6 +13,7 @@ from capture_readme_media_interventions import INTERVENTION_SCENES_JS
 from capture_readme_media_resources import RESOURCES_SCENES_JS
 from capture_readme_media_retry import RETRY_SCENES_JS
 from capture_readme_media_retry_limit import RETRY_LIMIT_SCENES_JS
+from capture_readme_media_sign import SIGN_SCENE_JS
 from capture_readme_media_verify import VERIFY_SCENES_JS
 from capture_readme_media_work_deps import WORK_DEPS_SCENE_JS
 
@@ -741,9 +742,9 @@ export function v2RailFixture(route, query) {
 // Every inbox item carries its served `lane`; five maintenance items nothing waits on (Changes merged or closed on the
 // forge without a countersign, a harness no workstream uses). `calm`: nothing blocks (no warn tone, no hold control);
 // `blocking`: today's blockers, then the same five maintenance items. Sidebar and dashboard read the same answers.
-const MAINT_COUNTERSIGN = (n) => v2Action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign', accepts_idempotency_key: true,
-  consequence_label: `Accepts the rejected round of change ${n} without another Verify run.`, pins: { repo: 'omnim-ai/factonio', change_id: n },
-  inputs: [{ name: 'reason', label: 'Why', type: 'multiline', required: true, max_length: 500 }] });
+const MAINT_COUNTERSIGN = (n) => v2Action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign', accepts_idempotency_key: true, confirmation: 'hold_or_sha',
+  consequence_label: `Accepts the rejected round of change ${n} without another Verify run.`, pins: { repo: 'omnim-ai/factonio', change_id: n, expected_head_sha: V2_HEAD, verify_card_ids: [`t_${n}c`] },
+  inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] });
 const maintRejection = (n, verb, ago) => ({ ...railItem(`review_rejection:${V2_REPO}:${n}`, 'review_rejection', false, `Code Check rejected PR #${n}`,
   { ago, sentence: 'Verification did not pass this unit; countersign the round to accept it.' }), actions: [MAINT_COUNTERSIGN(n)],
   lane: 'maintenance', lane_reason: `Change #${n} was ${verb} on the forge without a countersign.` });
@@ -979,4 +980,4 @@ export async function bootPlugin(restHandler, stored = {}) {
   plugin.register(ctx);
   return { regs, settingsPage, ctx };
 }
-""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS + RESOURCES_SCENES_JS + DIRECT_GATES_SCENE_JS
+""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS + RESOURCES_SCENES_JS + SIGN_SCENE_JS + DIRECT_GATES_SCENE_JS

@@ -151,7 +151,7 @@ class TestToolSpecRegistry(unittest.TestCase):
         from factonio.entrypoints.agent_tools import register_tools
 
         expected = _provides_tools()
-        self.assertEqual(len(expected), 22)
+        self.assertEqual(len(expected), 23)
         self.assertEqual(sorted(s.name for s in agent_tools.TOOL_SPECS), sorted(expected))
         ctx = _FakeCtx()
         register_tools(ctx)

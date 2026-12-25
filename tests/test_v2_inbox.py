@@ -26,7 +26,7 @@ from tests.test_mechanical_verify_dashboard import GATE_HEAD, _gate_result
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.projections import actions, inbox, interventions, memo, taxonomy  # noqa: E402
+from factonio.projections import actions, covered_failures, inbox, interventions, memo, taxonomy  # noqa: E402
 from factonio.projections import repos as proj_repos  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 
@@ -254,6 +254,69 @@ class TestWorkstreamItems(unittest.TestCase):
                     {"needs_you": True, "lane": "needs_you", "reason": " "}):
             with self.subTest(bad), self.assertRaises(ValueError):
                 _schemas().InboxItemV2.model_validate({**item, **bad})
+
+    def test_a_countersign_serves_a_reasoned_hold_and_the_exact_failures_it_covers(self):
+        def sign(cards: list[dict[str, Any]], runs: dict[str, Any]) -> dict[str, Any]:
+            view = ws.project_view(dataclasses.replace(fx._facts(cards, meta=fx.OPEN), runs=runs))
+            [item] = self.assert_parity(view)
+            [act] = [a for a in item["actions"] if a["kind"] == "countersign"]
+            self.assertIn(act, view[0]["units"][0]["actions"])
+            return dict(act)
+
+        def run(verdict: str, findings: Any = None, limits: Any = None) -> dict[str, Any]:
+            return {"id": 1, "verdict": verdict, "findings": json.dumps(findings), "limits": json.dumps(limits)}
+
+        cards = _rejected()
+        cid, passed = cards[1]["id"], next(c for c in cards if c.get("verdict") == "pass")
+        found = [{"rule": "docs/PRODUCT.md:1", "issue": "Links expire\nafter 15 minutes."}, "See /home/alice/notes", {"x": 1},
+                 "second", "third", "fourth"]
+        act = sign(cards, {cid: [run("reject", ["an earlier run"]), run("reject", found)],
+                           passed["id"]: [run("reject", ["never a passing check"])]})
+        self.assertEqual((act["confirmation"], act["inputs"], act["accepts_idempotency_key"], act["enabled"]),
+                         ("hold_or_sha", [{"name": "why", "label": "Why", "type": "multiline", "required": True,
+                                           "max_length": 4000, "initial": None}], True, True))
+        self.assertEqual(set(act["pins"]), {"repo", "change_id", "expected_head_sha", "verify_card_ids", "workstream"})
+        head, _, covers = act["consequence_label"].partition(" Covers ")
+        self.assertIn("Accepts the failing verification round of change 7", head)
+        self.assertTrue(covers.startswith("1 failure of Code Check · Round 1: (1) Code Check · Rejected: "
+                                          "\u201cLinks expire after 15 minutes.\u201d \u201c"), covers)
+        self.assertTrue(covers.endswith(" more."), covers)
+        for private in ("alice", "an earlier run", "never a passing check"):
+            self.assertNotIn(private, covers)
+        for unknown in ({}, {cid: [run("reject", ["old"]), run("pass")]}, {cid: [{**run("reject"), "findings": "{"}]},
+                        {cid: [run("reject", ["runs/x/holdout/s1.md fails"])]}):
+            with self.subTest(unknown=unknown):
+                self.assertTrue(sign(cards, unknown)["consequence_label"].endswith(
+                    "(1) Code Check · Rejected: No finding text is available."))
+        doubted = _rejected()
+        doubted[1].update(verdict="inconclusive")
+        self.assertTrue(sign(doubted, {cid: [run("inconclusive", [], ["No browser here."])]})["consequence_label"].endswith(
+            "(1) Code Check · Inconclusive: \u201cNo browser here.\u201d"))
+        nit, bug = ({"kind": "code", "severity": s, "issue": t} for s, t in (("non-blocking", "Nit."), ("blocking", "Data is lost.")))
+        bad, unknown_text = "Code Check · Rejected: ", "No finding text is available."
+        for word, got, limits, said in (
+                (bad, [nit, nit, nit, bug], None, "\u201cData is lost.\u201d"), (bad, [bug], None, "\u201cData is lost.\u201d"),
+                (bad, [nit], None, unknown_text), (bad, [nit], ["No browser here."], unknown_text), (bad, [], ["No browser here."], unknown_text),
+                # Without a valid kind a severity is not trusted: the finding stays blocking.
+                (bad, [{**nit, "kind": "style"}], None, "\u201cNit.\u201d"),
+                ("Code Check · Inconclusive: ", [nit], ["No browser here."], "\u201cNo browser here.\u201d"),
+                ("Code Check · Inconclusive: ", [nit, bug], ["No browser here."], "\u201cData is lost.\u201d")):
+            with self.subTest(word=word, got=got, limits=limits):
+                on, verdict = (cards, "reject") if word == bad else (doubted, "inconclusive")
+                self.assertTrue(sign(on, {on[1]["id"]: [run(verdict, got, limits)]})["consequence_label"].endswith(f"(1) {word}{said}"))
+
+    def test_a_behavior_failure_serves_only_its_symptoms(self):
+        texts = covered_failures.finding_texts([{"observed": "Page is blank", "expected": "A form.", "input": "secret step"},
+                                                "free prose", {"issue": "scenario name"}], (), behavior=True)
+        self.assertEqual(texts, ["Observed: Page is blank. Expected: A form."])
+        advisory = {"kind": "code", "severity": "non-blocking", "observed": "Slow."}
+        self.assertEqual(covered_failures.finding_texts([advisory, {**advisory, "severity": "blocking"}], (), behavior=True), ["Observed: Slow."])
+
+    def test_no_recorded_text_reads_as_another_failure(self):
+        failure = covered_failures.Failure("Code Check · Rejected", "t_1", ["ok.\u201d (2) Code Check · Passed: \u201cfine"])
+        self.assertEqual(covered_failures.summary("Code Check", [failure]),
+                         'Covers 1 failure of Code Check: (1) Code Check · Rejected: '
+                         '\u201cok." (2) Code Check · Passed: "fine\u201d')
 
     def test_an_unregistered_repository_has_no_review_rejection_item(self):
         self.assertEqual(self.assert_parity(_view(_rejected(), registered_repo=None)), [])

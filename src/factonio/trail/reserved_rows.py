@@ -6,10 +6,13 @@ answers, whose rules are `verification.merge_only`'s; and the specialist attempt
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 from ..foundation.vocabulary import (
     DESIGN_DECISION_CHOICES, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION,
@@ -17,6 +20,8 @@ from ..foundation.vocabulary import (
 )
 from .audit import evidence_object
 from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry
+
+_T = TypeVar("_T")
 
 
 def retry_decided_id(conn: sqlite3.Connection, card_id: str, decision: str = "retry_limit_decision") -> Optional[str]:
@@ -78,19 +83,25 @@ def _is_new_store(exc: sqlite3.Error) -> bool:
     return str(exc).startswith("no such table")
 
 
+def _read_reserved_rows(read: Callable[[sqlite3.Connection], _T], empty: _T, db_path: Optional[Path]) -> _T:
+    """``read`` over the Trail opened read-only, ``empty`` without a store or before its schema exists; any other
+    ``sqlite3.Error`` or ``OSError`` propagates."""
+    path = resolve_db_path(db_path)
+    if not trail_db_exists(path):
+        return empty
+    with closing(query_trail_ro(path)) as conn:
+        try:
+            return read(conn)
+        except sqlite3.OperationalError as exc:
+            if _is_new_store(exc):
+                return empty
+            raise
+
+
 def merge_only_rows(*, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
     """`merge_only_rows_on` the Trail, read-only: ``[]`` without a store; ``sqlite3.Error``, ``OSError`` or ``ValueError``
     when it cannot be read."""
-    path = resolve_db_path(db_path)
-    if not trail_db_exists(path):
-        return []
-    with closing(query_trail_ro(path)) as conn:
-        try:
-            return merge_only_rows_on(conn)
-        except sqlite3.OperationalError as exc:
-            if _is_new_store(exc):
-                return []
-            raise
+    return _read_reserved_rows(merge_only_rows_on, [], db_path)
 
 
 def merge_only_card_ids(*, conn: Optional[sqlite3.Connection] = None, db_path: Optional[Path] = None) -> frozenset[str]:
@@ -127,16 +138,38 @@ def specialist_reruns_on(conn: sqlite3.Connection, spellings: Optional[tuple[str
 def specialist_reruns(*, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
     """`specialist_reruns_on` the Trail, read-only: ``[]`` without a store; ``sqlite3.Error`` or ``OSError`` when it
     cannot be read."""
-    path = resolve_db_path(db_path)
-    if not trail_db_exists(path):
+    return _read_reserved_rows(specialist_reruns_on, [], db_path)
+
+
+def rerun_rounds(reruns: Sequence[Mapping[str, Any]], *, conn: Optional[sqlite3.Connection] = None,
+                 db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """The ``spawn_verify`` rows of the rounds the `specialist_reruns` rows ``reruns`` name, read on ``conn`` when lent;
+    ``evidence`` is ``None`` when it is not a JSON object. ``sqlite3.Error`` or ``OSError`` when they cannot be read."""
+    named = sorted({str(r["evidence"]["round"].get("round_id")) for r in reruns
+                    if r["evidence"] is not None and isinstance(r["evidence"].get("round"), dict)})
+    if not named:
         return []
-    with closing(query_trail_ro(path)) as conn:
-        try:
-            return specialist_reruns_on(conn)
-        except sqlite3.OperationalError as exc:
-            if _is_new_store(exc):
-                return []
-            raise
+
+    def read(on: sqlite3.Connection) -> list[dict[str, Any]]:
+        stored = on.execute("SELECT * FROM decisions WHERE decision = 'spawn_verify' AND id IN "
+                            "(SELECT value FROM json_each(?))", (json.dumps(named),)).fetchall()
+        return [{**row, "evidence": evidence_object(raw["evidence_json"])}
+                for row, raw in zip(enrich(on, stored), stored, strict=True)]
+
+    return read(conn) if conn is not None else _read_reserved_rows(read, [], db_path)
+
+
+def keyed_decision(idempotency_key: str, *, db_path: Optional[Path] = None) -> Optional[tuple[str, dict[str, Any]]]:
+    """``(request fingerprint, row)`` a committed ``idempotency_key`` is bound to (`trail.log_decision_idempotent`),
+    ``None`` for an unused key, so a caller can answer a replay before it does anything; read errors propagate."""
+    digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+
+    def read(conn: sqlite3.Connection) -> Optional[tuple[str, dict[str, Any]]]:
+        found = conn.execute("SELECT i.request_hash, d.* FROM decision_idempotency i JOIN decisions d "
+                             "ON d.id = i.decision_id WHERE i.key_hash = ?", (digest,)).fetchone()
+        return None if found is None else (str(found["request_hash"]), enrich(conn, [found])[0])
+
+    return _read_reserved_rows(read, None, db_path)
 
 
 def specialist_result_id(conn: sqlite3.Connection, card_id: str, run_id: Any) -> Optional[str]:

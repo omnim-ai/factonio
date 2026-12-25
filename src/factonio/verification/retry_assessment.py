@@ -57,8 +57,7 @@ from .findings_ledger import (
 )
 from .land_gate import SPECIALIST_VERDICTS
 from .panel import (
-    card_targets, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug,
-    summarize_unit_retries,
+    card_targets, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import REPO_LINE_RE, SELECTED_FINDINGS_LABEL, card_header_block
 from .pause import round_card_ids, round_lane_ids
@@ -67,6 +66,7 @@ from .review_correction import (
     delivered_target, header_stamp as _one, lane_cards, mandatory_findings_stamp, repaired_ids, reports_target,
     round_mismatch, round_reviewed, selection_refusal, specialist_finding,
 )
+from .retry_charges import UNKNOWN_RETRIES, fresh_budget
 from .rounds import PRIOR_SOURCES_LABEL, board_order, prior_sources_stamp, round_lanes
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
@@ -292,17 +292,6 @@ def _stamped(builds: Sequence[Mapping[str, Any]], decision_id: str) -> int:
     return sum(1 for b in builds if parse_retry_decision_stamp(b.get("body")) == decision_id)
 
 
-def _fresh_budget(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], max_retries: Optional[int],
-                  decision_id: str) -> tuple[bool, str]:
-    """The existing Retry accounting over only the Builds stamped with ``decision_id``: dispatcher re-runs spend it,
-    proven interruptions do not."""
-    if type(max_retries) is not int or max_retries <= 0:
-        return False, f"max_retries {max_retries!r} is not a positive integer"
-    stamped = [b for b in builds if parse_retry_decision_stamp(b.get("body")) == decision_id]
-    entries = summarize_unit_retries(stamped, runs, max_retries=max_retries, implicit_unit=True)["by_unit"]
-    return check_unit_retry_budget(next(iter(entries.values()), None), max_retries)
-
-
 def newest_build_rejected(builds: Sequence[Mapping[str, Any]], verdicts: Sequence[Any], unfinished: Sequence[str]
                           ) -> bool:
     """Has the Unit's newest Build a new Verify rejection: it is ``done``, no Verify Card of the Unit is unfinished,
@@ -325,7 +314,7 @@ def _unrejected_refusal(builds: Sequence[Mapping[str, Any]], decision: Mapping[s
 
 def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], max_retries: Optional[int],
                         decision: Mapping[str, Any], amendment_done: bool, mode: Any,
-                        newest_rejected: bool) -> dict[str, Any]:
+                        newest_rejected: bool, reruns: Optional[int]) -> dict[str, Any]:
     choice, effect = decision["choice"], decision_effect(mode, decision["choice"])
     if effect == "none":
         return _verdict(False, "the owner chose verification_problem: the fix is in verification, not a Build",
@@ -336,11 +325,14 @@ def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, 
     if effect == "amendment" and not amendment_done:
         return _verdict(False, f"the owner chose {choice}: a Build waits for the done amendment Card stamped with "
                                f"decision {decision['id']}", awaiting="amendment", decision=decision)
+    if reruns is None:  # what is spent is unknown, so no choice of the owner grants capacity
+        return _verdict(False, UNKNOWN_RETRIES, limit=True, decision=decision)
     if effect == "one_build":
         stamped = _stamped(builds, decision["id"])
         allowed, why = stamped < 1, f"{stamped} of 1"
     else:
-        allowed, why = _fresh_budget(builds, runs, max_retries, decision["id"])
+        mine = [b for b in builds if parse_retry_decision_stamp(b.get("body")) == decision["id"]]
+        allowed, why = fresh_budget(mine, runs, max_retries, reruns)
     if not allowed:  # before the rejection rule: a spent budget is assessed even when the last round rejected nothing
         return _verdict(False, f"the Builds the owner's {choice} decision {decision['id']} allows are spent ({why})",
                         limit=True, decision=decision)
@@ -351,19 +343,20 @@ def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, 
 def retry_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[int],
                     decision: Optional[Mapping[str, Any]], amendment_done: bool, *,
                     budget: tuple[bool, str], runs: Mapping[str, Any], mode: Any = None,
-                    newest_rejected: bool = False) -> dict[str, Any]:
+                    newest_rejected: bool = False, reruns: Optional[int] = 0) -> dict[str, Any]:
     """May another Build Card of the Unit be spawned? ``{allowed, reason, awaiting, limit, decision_id}``.
 
     ``builds`` are the Unit's Build Cards, ``runs`` the ``task_runs`` by Card id, ``decision`` its
     `governing_decision`, ``amendment_done`` whether a ``done`` Card carries that decision's amendment stamp,
     ``budget`` the `check_unit_retry_budget` result, ``mode`` the Workstream's resolved mode (``None``: unknown, never
-    owner-directed) and ``newest_rejected`` `newest_build_rejected`.
+    owner-directed), ``newest_rejected`` `newest_build_rejected` and ``reruns`` `retry_charges.epoch_charges` (``None``:
+    unknown, which allows nothing).
     ``limit`` marks a refusal the assessment flow answers; ``awaiting`` names the owner's choice that refuses.
     """
     if decision is None:
         allowed, reason = budget
         return _verdict(allowed, reason, limit=not allowed)
-    return _decision_allowance(builds, runs, max_retries, decision, amendment_done, mode, newest_rejected)
+    return _decision_allowance(builds, runs, max_retries, decision, amendment_done, mode, newest_rejected, reruns)
 
 
 def can_assess(newest_build: Optional[Mapping[str, Any]], *, has_evidence: bool, unfinished: Sequence[str]) -> bool:

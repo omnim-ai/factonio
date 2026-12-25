@@ -25,6 +25,12 @@ def json_err(exc: Exception) -> str:
     return json.dumps({"ok": False, **refusal_fields(exc), "error": str(exc)})
 
 
+def limit_refusal(exc: Any) -> dict[str, Any]:
+    """The payload of a specialist rerun refused at the Retry limit (`retry_limit.RetryLimitReached`)."""
+    return {"ok": False, "error": str(exc), **{k: exc.retry_limit[k] for k in ("awaiting", "assessment_task_id")
+                                             if exc.retry_limit[k] is not None}}
+
+
 def strict_int(value: Any, name: str, *, default: Optional[int] = None, minimum: int = 1) -> Optional[int]:
     """Integer tool argument: booleans, floats and non-decimal strings are rejected, never coerced."""
     if value is None:
