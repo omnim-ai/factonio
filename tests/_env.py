@@ -23,6 +23,10 @@ PLUGIN_CONFIG = "plugins:\n  enabled:\n    - factonio\n"
 # Behavior-test fixtures only (owner decision d_11e29d4bb344): a loaded CI runner can overrun the 10 s deadline,
 # which skips the plugin (no tools, no hooks); the host's maximum keeps the deadline-bounded load path.
 BEHAVIOR_PLUGIN_CONFIG = PLUGIN_CONFIG + "  load_timeout_seconds: 600\n"
+# `git maintenance run --auto` detaches from the Git command that started it, so it can still hold
+# `objects/maintenance.lock` while a test compares or removes that repository.
+# A fixture with its own global Git configuration writes this into it.
+NO_GIT_MAINTENANCE = "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[receive]\n\tautogc = false\n"
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -34,6 +38,8 @@ def isolate_test_process() -> Path:
     drop every inherited ``HERMES_*`` variable (the delegated-child fence, worker task/profile pins, the real
     ``HERMES_HOME``) and point ``HOME`` / ``HERMES_HOME`` at a disposable directory removed at exit. A ``TMPDIR``
     inside the real Hermes root (a worker's scratch dir) moves out too, so no test can reach the real ``~/.hermes``.
+    ``GIT_CONFIG_GLOBAL`` names a file there that turns automatic Git maintenance off: unlike ``GIT_CONFIG_COUNT`` it
+    reaches a push's receiver and product code's reduced environments, and it outlives a test's own ``HOME``.
     Only this process's ``os.environ`` changes, never the caller's; tests of worker or owner-only behaviour set the
     markers they assert on themselves. Returns the disposable directory."""
     real_homes = {Path.home() / ".hermes"}
@@ -62,6 +68,8 @@ def isolate_test_process() -> Path:
     (proc / "home" / ".hermes").mkdir(parents=True)
     os.environ["HOME"] = str(proc / "home")
     os.environ["HERMES_HOME"] = str(proc / "home" / ".hermes")
+    (proc / "gitconfig").write_text(NO_GIT_MAINTENANCE, encoding="utf-8")
+    os.environ["GIT_CONFIG_GLOBAL"] = str(proc / "gitconfig")
     if relocate:
         (proc / "tmp").mkdir()
         os.environ["TMPDIR"] = str(proc / "tmp")
