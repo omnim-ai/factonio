@@ -557,21 +557,32 @@ def run_stage_escape(page: CdpPipe, base: str, scene: str, pane: int) -> dict[st
     return out
 
 
-# The focused control's box against the rail's visible part (under the sticky bar), once a full re-render settled.
+# The focused control's box against the rail's visible part (under the sticky bar) and its position among the list's
+# tabbable controls, once a full re-render settled.
 RAIL_TAB_JS = r"""(async () => {
   const at = () => document.activeElement;
   if (!at()?.closest('.fc2-rail-list')) return null;
   (await import('react')).__rerender();
   await new Promise(r => setTimeout(r, 60));
+  const tabbable = [...document.querySelectorAll('.fc2-rail-list :is(a[href], button, input, select, textarea, summary, [tabindex])')]
+    .filter(e => e.tabIndex >= 0 && !e.disabled && e.getClientRects().length > 0);
   const r = at().getBoundingClientRect(), rail = document.querySelector('.fc2-rail').getBoundingClientRect(), style = getComputedStyle(at());
   return { label: (at().getAttribute('aria-label') ?? at().textContent).trim().slice(0, 60), action: at().dataset.action ?? null, inside: !!at().closest('.fc2-rail-list'), top: r.top, bottom: r.bottom,
+    index: tabbable.indexOf(at()), count: tabbable.length,
     head: document.querySelector('.fc2-rail-head').getBoundingClientRect().bottom, end: rail.bottom, outline: `${style.outlineStyle} ${style.outlineWidth}` };
 })()"""
 
 
+class RailTabError(RuntimeError):
+    """`run_rail_tab` never saw one whole, uninterrupted Tab pass through the rail's list."""
+
+
 def run_rail_tab(page: CdpPipe, base: str, pane: int, height: int, limit: int = 90) -> list[dict[str, Any]]:
-    """The default sidebar in a `height` px viewport with its first question open, Tab-traversed from the bar until focus
-    leaves the list: one `RAIL_TAB_JS` row per control."""
+    """The default sidebar in a `height` px viewport with its first question open, Tab-traversed once from the bar through
+    the list: one `RAIL_TAB_JS` row per control, from its first in order to the first Tab out after its last one.
+
+    Raises `RailTabError` when `limit` Tabs never enter or never leave the list, a Tab skips or repeats one of its
+    controls, or focus leaves early or drops to the page: such rows would not describe one traversal."""
     page.send("Emulation.setDeviceMetricsOverride", {"width": 1200, "height": height, "deviceScaleFactor": 1, "mobile": False})
     try:
         page.goto(f"{base}/__harness/sidebar.html?pane={pane}")
@@ -579,13 +590,22 @@ def run_rail_tab(page: CdpPipe, base: str, pane: int, height: int, limit: int = 
         page.settle(150)
         page.evaluate("document.querySelector('[data-action=\"next-pending\"]').focus()")
         rows: list[dict[str, Any]] = []
-        for _ in range(limit):
+        for n in range(1, limit + 1):
             page.press("Tab", settle_ms=40)
             row = page.evaluate(RAIL_TAB_JS)
+            done = len(rows)
             if row is None:
+                if not rows:
+                    continue
+                if page.focus()["tag"] in (None, "BODY", "HTML"):
+                    raise RailTabError(f"Tab {n}: focus dropped to the page after {done} controls")
+                if done != rows[-1]["count"]:
+                    raise RailTabError(f"Tab {n} left the list after {done} of its {rows[-1]['count']} controls")
                 return rows
+            if row["index"] != done or not row["inside"]:
+                raise RailTabError(f"Tab {n}: expected control {done}, focus went to {row['index']} of {row['count']} ({row['label']!r}), settled inside the list: {row['inside']}")
             rows.append(row)
-        return rows
+        raise RailTabError(f"{limit} Tabs never left the list ({len(rows)} controls traversed)" if rows else f"{limit} Tabs never entered the list")
     finally:
         page.send("Emulation.clearDeviceMetricsOverride")
 

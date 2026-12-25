@@ -1,6 +1,6 @@
 // The state of an action's inline form, whichever way it confirms: open or closed, its typed values, its run, and which
 // control takes focus.
-import { useCarried } from '../api/carried'
+import { useCarried, useDraft } from '../api/carried'
 import { useFocusWhen } from '../api/host'
 import { useState } from '../api/runtime'
 import { carryKey, useActionRun } from './actionParts'
@@ -14,7 +14,7 @@ const initialValues = (action: ActionV2): Readonly<Record<string, string>> =>
 export function useActionForm(p: Shared) {
   const [open, setOpen] = useCarried<boolean>(p.ctx, carryKey(p, 'open'), false)
   // Only what the owner typed: a field they left alone follows the served `initial`, which a refresh can change.
-  const [edits, setEdits] = useCarried<Readonly<Record<string, string>>>(p.ctx, carryKey(p, 'edits'), {})
+  const [edits, setEdits] = useDraft(p.ctx, p.action, p.compact)
   // Bumped when the form opens or an attempt is refused before it is sent: the first field takes focus.
   const [fieldFocus, setFieldFocus] = useState(0)
   const run = useActionRun(p)

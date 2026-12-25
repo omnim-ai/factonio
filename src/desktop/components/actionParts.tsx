@@ -4,6 +4,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, KeyboardEvent, MouseEvent, PointerEvent, RefObject } from 'react'
 import { actionId, inputErrors, useActionExecutor, useFailedPosts } from '../api/actions'
 import type { InputValues, Review } from '../api/actions'
+import { termsKey } from '../api/carried'
 import { onNavigate } from '../api/host'
 import { useEffect, useQueryClient, useRef, useState } from '../api/runtime'
 import type { ActionInputV2, ActionV2 } from '../types/api.generated'
@@ -34,7 +35,7 @@ export interface Shared {
 
 /** Names a `part` of a sidebar control under its exact terms, for `useCarried`; null on the page, where nothing moves. */
 export const carryKey = ({ action, compact }: Pick<Shared, 'action' | 'compact'>, part: string): string | null =>
-  (compact ? JSON.stringify([actionId(action), action.consequence_label, part]) : null)
+  (compact ? termsKey(action, part) : null)
 
 /** One ref fits whichever control takes focus: an opener, a Confirm button, or a form's first field. */
 export type Focusable = HTMLButtonElement & HTMLInputElement & HTMLTextAreaElement

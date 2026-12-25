@@ -5,14 +5,16 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { RefObject } from 'react'
 import { useActionExecutor } from '../../api/actions'
+import { useAskedDrafts } from '../../api/carried'
 import { spendGo } from '../../api/host'
 import type { Disclosure, Go, RailFocus } from '../../api/host'
 import { getOrCreate } from '../../api/registry'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { scopeOf } from '../../api/scope'
 import { isDone } from '../../components/DoneSection'
-import { nextAsk, placeAsks } from '../../pure/cards'
+import { nextAsk, placeAsks, slot } from '../../pure/cards'
 import type { Place } from '../../pure/cards'
+import { groupBy } from '../../pure/formatters'
 import type { InboxItemV2, InboxResponse, TaxonomyResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import type { ShowUnit } from '../inbox/InboxItem'
 import { headId } from '../inbox/RejectionChoice'
@@ -136,7 +138,7 @@ interface PendingInput {
 }
 
 /** Where every question on show sits now (a recorded one while its row has a receipt to show), and the display order of
- * those that still ask. */
+ * those that still ask. Each index is built here, once; rows only look up. */
 function layoutOf({ box, shown }: PendingInput, { open, early }: Pick<Cycle, 'open' | 'early'>, executor: ReturnType<typeof useActionExecutor>) {
   const inside = insideOf(open?.[1])
   const held = early ? inside : null
@@ -144,8 +146,14 @@ function layoutOf({ box, shown }: PendingInput, { open, early }: Pick<Cycle, 'op
   const places = shown(keptIn)
   const items = executor.listed(box?.items ?? [])
   const placed = placeAsks(items, places.map(placeOf(held)), open)
-  return { keptIn, held, places, items, placed, slots: new Map([...placed].flatMap(([at, rows]) => rows.map(i => [i.id, at] as const))),
-    order: executor.pending([...placed.values()].flat()) }
+  const slots = new Map([...placed].flatMap(([at, rows]) => rows.map(i => [i.id, at] as const)))
+  const order = executor.pending([...placed.values()].flat())
+  return { keptIn, held, places, items, placed, slots, order,
+    byId: new Map(items.map(i => [i.id, i])),
+    /** By the unit each is about, wherever it sits. */
+    byUnit: groupBy(items, i => slot('unit', i.workstream ?? '', i.unit_key ?? '')),
+    waitingAt: groupBy(order, i => slots.get(i.id)),
+    waitingUnder: groupBy(order, i => insideOf(slots.get(i.id))?.ws) }
 }
 
 type Layout = ReturnType<typeof layoutOf>
@@ -207,16 +215,17 @@ export function usePending(input: PendingInput) {
     setCycle({ ...cycle, open: null })
     return setGoing({ id })
   }
-  useForgotten(input.box, layout.items, cycle, setCycle)
+  useForgotten(input.box, layout.byId, cycle, setCycle)
+  useAskedDrafts(ctx, input.scope, input.box?.items)
   useRevealVisit(revealed, visit)
   useEffect(() => { follow([...slots.keys()]) })
   return { ...layout, openId, going, revealed, uncovered: revealed === null ? null : insideOf(slots.get(revealed.itemId)), refs, toggle, next, go, keepFocus: useKeptFocus() }
 }
 
 /** A question a served list no longer holds is forgotten: should it be asked again, it is new (closed, unvisited). */
-function useForgotten(box: InboxResponse | undefined, items: readonly InboxItemV2[], cycle: Cycle, set: (c: Cycle) => void): void {
+function useForgotten(box: InboxResponse | undefined, items: ReadonlyMap<string, InboxItemV2>, cycle: Cycle, set: (c: Cycle) => void): void {
   useEffect(() => {
-    const left = new Set([...cycle.visited].filter(id => items.some(i => i.id === id)))
+    const left = new Set([...cycle.visited].filter(id => items.has(id)))
     if (box === undefined || left.size === cycle.visited.size) return
     set({ ...cycle, open: cycle.open !== null && left.has(cycle.open[0]) ? cycle.open : null, visited: left })
   })
@@ -237,12 +246,12 @@ export type Pending = ReturnType<typeof usePending>
 export interface Asks { readonly ctx: PluginContext; readonly taxonomy: TaxonomyResponse | null; readonly pending: Pending; readonly onShowUnit: ShowUnit }
 
 /** The pending questions of one unit, joined on workstream and unit key, plus the one its served need names. */
-export const asksOf = (asks: Asks, workstream: string, unit: { key: string; need?: { item_id: string } | null }): readonly InboxItemV2[] =>
-  asks.pending.items.filter(i => (i.workstream === workstream && i.unit_key === unit.key) || i.id === unit.need?.item_id)
+export function asksOf({ pending }: Asks, workstream: string, unit: { key: string; need?: { item_id: string } | null }): readonly InboxItemV2[] {
+  const own = pending.byUnit.get(slot('unit', workstream, unit.key)) ?? []
+  const named = pending.byId.get(unit.need?.item_id ?? '')
+  return named === undefined || own.includes(named) ? own : [...own, named]
+}
 
 /** How many questions still ask inside a folded workstream, or (with `units`) under those of its units. */
 export const waitingIn = ({ pending }: Asks, workstream: string, units: readonly string[] | null = null): number =>
-  pending.order.filter(i => {
-    const inside = insideOf(pending.slots.get(i.id))
-    return inside?.ws === workstream && (units === null || (inside.unit !== null && units.includes(inside.unit)))
-  }).length
+  (units === null ? pending.waitingUnder.get(workstream)?.length ?? 0 : units.reduce((n, u) => n + (pending.waitingAt.get(slot('unit', workstream, u))?.length ?? 0), 0))

@@ -1983,6 +1983,83 @@ function useScopeOf(ctx) {
   return scopeOf(ctx);
 }
 
+// src/desktop/api/carried.ts
+var KEPT = 64;
+var DRAFT = "edits";
+var termsKey = (action, part) => JSON.stringify([actionId(action), action.consequence_label, part]);
+var isBlank = (draft) => Object.values(draft).every((v) => v === "");
+
+class Carried {
+  kept = new Map;
+  asked = new Map;
+  get(key) {
+    return this.kept.get(key);
+  }
+  hold(key, value, copy) {
+    const entry = getOrCreate(this.kept, key, () => ({ value, copies: new Set }));
+    entry.value = value;
+    entry.copies.add(copy);
+    return () => {
+      entry.copies.delete(copy);
+      if (entry.copies.size > 0)
+        return;
+      if ([...this.asked.values()].some((keys) => keys.has(key)) && !isBlank(entry.value))
+        boundedSet(this.kept, key, entry, KEPT);
+      else
+        this.kept.delete(key);
+    };
+  }
+  put(key, value) {
+    const entry = this.kept.get(key);
+    if (entry === undefined)
+      return;
+    entry.value = value;
+    for (const copy of entry.copies)
+      copy(value);
+    if (entry.copies.size === 0 && isBlank(value))
+      this.kept.delete(key);
+  }
+  ask(scope, now) {
+    const gone = [...this.asked.get(scope) ?? []].filter((key) => !now.has(key));
+    this.asked.set(scope, now);
+    for (const key of gone) {
+      for (const keys of this.asked.values())
+        keys.delete(key);
+      if (this.kept.get(key)?.copies.size === 0)
+        this.kept.delete(key);
+    }
+  }
+}
+var stores = new WeakMap;
+var storeOf = (scope) => getOrCreate(stores, scope, () => new Carried);
+function useCarried(ctx, key, init) {
+  const store = storeOf(scopeOf(ctx));
+  const [value, setValue] = useState(() => {
+    const entry = key === null ? undefined : store.get(key);
+    return entry === undefined ? init : entry.value;
+  });
+  useEffect(() => key === null ? undefined : store.hold(key, value, setValue), [store, key, value]);
+  const set = (next) => {
+    const entry = key === null ? undefined : store.get(key);
+    const to = entry !== undefined && typeof next === "function" ? next(entry.value) : next;
+    setValue(to);
+    if (key !== null)
+      store.put(key, to);
+  };
+  return [value, set];
+}
+var useDraft = (ctx, action, keep) => useCarried(ctx, keep ? termsKey(action, DRAFT) : null, {});
+var forgetDraft = (scope, action) => {
+  storeOf(scope).put(termsKey(action, DRAFT), {});
+};
+function useAskedDrafts(ctx, scope, items) {
+  const store = storeOf(scopeOf(ctx));
+  useEffect(() => {
+    if (items !== undefined)
+      store.ask(scope, new Set(items.flatMap((i) => i.actions.filter((a) => a.enabled).map((a) => termsKey(a, DRAFT)))));
+  }, [store, scope, items]);
+}
+
 // src/desktop/api/designOutcome.ts
 var DESIGN_DECISION_ACTIONS = new Set(["approve_design", "request_design_revision"]);
 var DESIGN_RECORDED = "Decision recorded. If the Workstream’s chat does not continue with it, continue there.";
@@ -2018,7 +2095,7 @@ function laneOf(item) {
 var inLane = (items, lane) => items.filter((i) => laneOf(i) === lane);
 
 // src/desktop/api/reads.ts
-var KEPT = 32;
+var KEPT2 = 32;
 
 class ReadLog {
   clock = 0;
@@ -2059,7 +2136,7 @@ class ReadLog {
   }
   shown(queryKey, data) {
     if (data !== undefined && !this.answers.has(queryKey))
-      boundedSet(this.answers, queryKey, { started: 0, data }, KEPT);
+      boundedSet(this.answers, queryKey, { started: 0, data }, KEPT2);
   }
   latest() {
     return [...this.answers].map(([key, a]) => [key, a.data]);
@@ -2072,7 +2149,7 @@ class ReadLog {
     const started = this.mark();
     this.lastStart = started;
     this.open.set(started, key);
-    boundedSet(this.starts, key, started, KEPT);
+    boundedSet(this.starts, key, started, KEPT2);
     for (const listener of [...this.startListeners])
       listener();
     try {
@@ -2087,7 +2164,7 @@ class ReadLog {
   settle(answer) {
     this.open.delete(answer.started);
     if (answer.ok && !this.superseded(answer))
-      boundedSet(this.answers, answer.key, { started: answer.started, data: answer.data }, KEPT);
+      boundedSet(this.answers, answer.key, { started: answer.started, data: answer.data }, KEPT2);
     for (const listener of [...this.listeners])
       listener(answer);
   }
@@ -2097,7 +2174,7 @@ var readLogFor = (ctx) => getOrCreate(logs, scopeOf(ctx), () => new ReadLog);
 
 // src/desktop/api/settlement.ts
 var SETTLE_GRACE_MS = 1000;
-var KEPT2 = 64;
+var KEPT3 = 64;
 var isObj = (v) => typeof v === "object" && v !== null;
 var isAction = (v) => typeof v["kind"] === "string" && typeof v["endpoint"] === "string" && typeof v["method"] === "string" && isObj(v["pins"]);
 function* objectsIn(data) {
@@ -2154,7 +2231,7 @@ class Settlements {
       carriers: new Set(reads.filter(([, data]) => offersAction(data, id)).map(([key]) => key)),
       items: new Set(asks.map(({ item }) => item.id)),
       chats: new Set(asks.filter(({ item }) => item.in_session === true).map(({ key }) => chatOf(key)))
-    }, KEPT2);
+    }, KEPT3);
   }
   of(action) {
     const e = this.entries.get(decisionId(action));
@@ -2668,6 +2745,7 @@ class ActionExecutor {
   recorded(action, result, client) {
     const receipt = receiptOf(action.kind, result);
     this.attempts.delete(actionId(action));
+    forgetDraft(this.scope, action);
     this.settlements.record(action, receipt, isUndelivered(result));
     announce(this.scope, action, result, receipt);
     this.settlements.follow(action, refreshAll2(client));
@@ -3611,27 +3689,11 @@ function Spine(view) {
   });
 }
 
-// src/desktop/api/carried.ts
-var carried = new WeakMap;
-function useCarried(ctx, key, init) {
-  const kept = getOrCreate(carried, scopeOf(ctx), () => new Map);
-  const [value, setValue] = useState(() => key !== null && kept.has(key) ? kept.get(key) : init);
-  useEffect(() => {
-    if (key === null)
-      return;
-    kept.set(key, value);
-    return () => {
-      kept.delete(key);
-    };
-  }, [kept, key, value]);
-  return [value, setValue];
-}
-
 // src/desktop/components/actionParts.tsx
 import { jsx as jsx6, jsxs as jsxs3 } from "react/jsx-runtime";
 var HOLD_MS = 1000;
 var domId = (action, part) => `fc2-act-${actionId(action).replace(/[^A-Za-z0-9_-]+/g, "-")}-${part}`;
-var carryKey = ({ action, compact }, part) => compact ? JSON.stringify([actionId(action), action.consequence_label, part]) : null;
+var carryKey = ({ action, compact }, part) => compact ? termsKey(action, part) : null;
 var btn = (compact, extra = "") => `fc2-btn${compact ? " fc2-btn--sm" : ""}${extra}`;
 var density = (compact) => compact ? "compact" : undefined;
 var holdsFocus = (el) => {
@@ -4029,7 +4091,7 @@ function namesHead(typed, head) {
 var initialValues = (action) => Object.fromEntries(action.inputs.flatMap((i) => typeof i.initial === "string" ? [[i.name, i.initial]] : []));
 function useActionForm(p) {
   const [open, setOpen] = useCarried(p.ctx, carryKey(p, "open"), false);
-  const [edits, setEdits] = useCarried(p.ctx, carryKey(p, "edits"), {});
+  const [edits, setEdits] = useDraft(p.ctx, p.action, p.compact);
   const [fieldFocus, setFieldFocus] = useState(0);
   const run = useActionRun(p);
   const inputRef = useFocusWhen(p.focus, fieldFocus);
@@ -4074,7 +4136,7 @@ function Target({ pins }) {
     }, term))
   });
 }
-function TypedConfirm({ p, busy, onConfirm }) {
+function TypedConfirm({ p, busy, ready, onConfirm }) {
   const { action, compact } = p;
   const [open, setOpen] = useCarried(p.ctx, carryKey(p, "typing"), false);
   const [sha, setSha] = useCarried(p.ctx, carryKey(p, "sha"), "");
@@ -4088,12 +4150,10 @@ function TypedConfirm({ p, busy, onConfirm }) {
     if (busy)
       return;
     setTried(!matches);
-    if (!matches)
+    if (!matches || !ready())
       return;
-    onConfirm().then((sent) => {
-      if (sent)
-        setSha("");
-    });
+    setSha("");
+    onConfirm();
   };
   return /* @__PURE__ */ jsxs7("div", {
     className: "fc2-act-typed",
@@ -4175,15 +4235,11 @@ function ReasonedHold(p) {
       f.toField();
     return ok;
   };
-  const send = async () => {
-    if (!complete())
-      return false;
-    await f.run(f.values);
-    return true;
+  const send = () => {
+    if (complete())
+      f.run(f.values);
   };
-  const hold = useHold(() => {
-    send();
-  }, { ...f, ready: complete });
+  const hold = useHold(send, { ...f, ready: complete });
   if (!f.open)
     return /* @__PURE__ */ jsx10(Opener, {
       p,
@@ -4195,9 +4251,9 @@ function ReasonedHold(p) {
     hold.cancel();
     f.edit(input, v);
   };
-  const sendTyped = () => {
+  const readyTyped = () => {
     hold.forget();
-    return send();
+    return complete();
   };
   return /* @__PURE__ */ jsxs7("div", {
     ref: p.rootRef,
@@ -4260,7 +4316,8 @@ function ReasonedHold(p) {
       /* @__PURE__ */ jsx10(TypedConfirm, {
         p,
         busy: f.busy,
-        onConfirm: sendTyped
+        ready: readyTyped,
+        onConfirm: send
       }, "s"),
       /* @__PURE__ */ jsx10(ProgressLine, {
         text: f.progress
@@ -9820,12 +9877,12 @@ class LedgerComposerStore {
     }
   }
 }
-var stores = new WeakMap;
+var stores2 = new WeakMap;
 function ledgerComposerFor(ctx) {
-  let store = stores.get(ctx);
+  let store = stores2.get(ctx);
   if (store === undefined) {
     store = new LedgerComposerStore(ctx);
-    stores.set(ctx, store);
+    stores2.set(ctx, store);
   }
   return store;
 }
@@ -15506,18 +15563,18 @@ function WorkstreamDecisions({ id, count, ...p }) {
 var slot = (...parts) => JSON.stringify(parts);
 var slotsOf = (p) => [...["define", "design", "workstream"].map((at) => slot(at, p.workstream)), ...p.units.map((u) => slot("unit", p.workstream, u))];
 var STAGE_OF = new Map([["plan_decision", "define"], ["approve_design", "design"]]);
-function slotOf(a, place) {
+function slotOf(a, place, fixed) {
   if (a.repo && (a.kind === "approve_harness" || !a.workstream))
     return slot("repo", a.repo);
   if (place === undefined)
     return a.workstream ? slot("away", a.workstream) : slot("unlinked");
-  return a.unit_key !== null && place.units.includes(a.unit_key) ? slot("unit", place.workstream, a.unit_key) : slot(place.stages.get(a.id) ?? STAGE_OF.get(a.kind) ?? "workstream", place.workstream);
+  return a.unit_key !== null && fixed.has(slot("unit", place.workstream, a.unit_key)) ? slot("unit", place.workstream, a.unit_key) : slot(place.stages.get(a.id) ?? STAGE_OF.get(a.kind) ?? "workstream", place.workstream);
 }
 function placeAsks(asks, places, held) {
-  const fixed = places.flatMap(slotsOf);
-  const kept = held !== null && (fixed.includes(held[1]) || /^\["(away|repo|unlinked)"/.test(held[1])) ? held : null;
-  const bySlot = groupBy(new Map(asks.map((a) => [a.id, a])).values(), (a) => kept !== null && kept[0] === a.id ? kept[1] : slotOf(a, places.find((p) => p.workstream === a.workstream)));
-  return new Map([...fixed.map((s) => [s, bySlot.get(s) ?? []]), ...bySlot]);
+  const [fixed, listed] = [new Set(places.flatMap(slotsOf)), new Map(places.map((p) => [p.workstream, p]))];
+  const kept = held !== null && (fixed.has(held[1]) || /^\["(away|repo|unlinked)"/.test(held[1])) ? held : null;
+  const bySlot = groupBy(new Map(asks.map((a) => [a.id, a])).values(), (a) => kept !== null && kept[0] === a.id ? kept[1] : slotOf(a, listed.get(a.workstream ?? ""), fixed));
+  return new Map([...[...fixed].map((s) => [s, bySlot.get(s) ?? []]), ...bySlot]);
 }
 function nextAsk(order, visited, at, trail = []) {
   const from = order.includes(at ?? "") ? order.indexOf(at ?? "") + 1 : Math.max(0, order.indexOf(trail.slice(trail.indexOf(at ?? "") + 1).find((id) => order.includes(id)) ?? ""));
@@ -15879,7 +15936,7 @@ import { jsx as jsx57, jsxs as jsxs50 } from "react/jsx-runtime";
 function Row4({ asks, item }) {
   const { pending } = asks;
   const revealed = pending.revealed?.itemId === item.id ? { focus: pending.revealed.at, rowRef: pending.refs.row, headRef: pending.refs.head } : {};
-  const listed = pending.places.some((w) => w.workstream === item.workstream && w.units.some((u) => u.key === item.unit_key));
+  const listed = item.workstream !== null && item.unit_key !== null && pending.placed.has(slot("unit", item.workstream, item.unit_key));
   return /* @__PURE__ */ jsx57(InboxItem, {
     ctx: asks.ctx,
     item,
@@ -15944,7 +16001,7 @@ function PendingNav({ pending }) {
     ]
   });
 }
-function outsideLabel(at, data) {
+function outsideLabel(at, titles) {
   const [kind, name = ""] = JSON.parse(at);
   if (kind === "repo")
     return { title: name, note: "Repository" };
@@ -15952,12 +16009,12 @@ function outsideLabel(at, data) {
     return { title: "Other questions", note: "No workstream or repository" };
   if (kind !== "away")
     return null;
-  const known = data?.workstreams.find((w) => w.workstream === name);
-  return { title: known?.title ?? name, note: "Workstream" };
+  return { title: titles.get(name) ?? name, note: "Workstream" };
 }
 function OutsideAsks({ asks, data }) {
+  const titles = new Map(data?.workstreams.map((w) => [w.workstream, w.title]));
   return [...asks.pending.placed.keys()].map((at) => {
-    const label = outsideLabel(at, data);
+    const label = outsideLabel(at, titles);
     if (label === null)
       return null;
     return /* @__PURE__ */ jsxs50("section", {
@@ -15986,7 +16043,7 @@ function OutsideAsks({ asks, data }) {
   });
 }
 function SharedHarness({ asks, named }) {
-  const item = asks.pending.items.find((i) => i.kind === "approve_harness" && named.includes(i.id));
+  const item = named.map((id) => asks.pending.byId.get(id)).find((i) => i?.kind === "approve_harness");
   if (item === undefined || asks.pending.slots.get(item.id) !== slot("repo", item.repo ?? ""))
     return null;
   return /* @__PURE__ */ jsx57("button", {
@@ -19115,7 +19172,7 @@ function retrySnapshot(unit, item) {
 }
 var EMPTY2 = { open: null, text: {} };
 var drafts = new WeakMap;
-function useDraft(ctx, card) {
+function useDraft2(ctx, card) {
   const [draft, setDraft] = useState(() => contextMapFor(drafts, ctx).get(card) ?? EMPTY2);
   const set = (next) => {
     contextMapFor(drafts, ctx).set(card, next);
@@ -19355,7 +19412,7 @@ function noteOf(s, awaiting, held) {
 }
 function RetryChoices({ ctx, snap }) {
   const { scope, choices, held, recommended } = snap;
-  const [draft, setDraft] = useDraft(ctx, scope);
+  const [draft, setDraft] = useDraft2(ctx, scope);
   const s = useSubmit(ctx, snap);
   const [moved, setMoved] = useState({ to: "", n: 0 });
   const rootRef = useRef(null);
@@ -21828,14 +21885,20 @@ function layoutOf({ box, shown }, { open, early }, executor) {
   const places = shown(keptIn);
   const items = executor.listed(box?.items ?? []);
   const placed = placeAsks(items, places.map(placeOf(held)), open);
+  const slots = new Map([...placed].flatMap(([at, rows]) => rows.map((i) => [i.id, at])));
+  const order = executor.pending([...placed.values()].flat());
   return {
     keptIn,
     held,
     places,
     items,
     placed,
-    slots: new Map([...placed].flatMap(([at, rows]) => rows.map((i) => [i.id, at]))),
-    order: executor.pending([...placed.values()].flat())
+    slots,
+    order,
+    byId: new Map(items.map((i) => [i.id, i])),
+    byUnit: groupBy(items, (i) => slot("unit", i.workstream ?? "", i.unit_key ?? "")),
+    waitingAt: groupBy(order, (i) => slots.get(i.id)),
+    waitingUnder: groupBy(order, (i) => insideOf(slots.get(i.id))?.ws)
   };
 }
 function seatOf({ slots, places, held }, id) {
@@ -21894,7 +21957,8 @@ function usePending(input) {
     setCycle({ ...cycle, open: null });
     return setGoing({ id });
   };
-  useForgotten(input.box, layout.items, cycle, setCycle);
+  useForgotten(input.box, layout.byId, cycle, setCycle);
+  useAskedDrafts(ctx, input.scope, input.box?.items);
   useRevealVisit(revealed, visit);
   useEffect(() => {
     follow([...slots.keys()]);
@@ -21903,7 +21967,7 @@ function usePending(input) {
 }
 function useForgotten(box, items, cycle, set) {
   useEffect(() => {
-    const left = new Set([...cycle.visited].filter((id) => items.some((i) => i.id === id)));
+    const left = new Set([...cycle.visited].filter((id) => items.has(id)));
     if (box === undefined || left.size === cycle.visited.size)
       return;
     set({ ...cycle, open: cycle.open !== null && left.has(cycle.open[0]) ? cycle.open : null, visited: left });
@@ -21921,11 +21985,12 @@ function useRevealVisit(revealed, visit) {
       visitRef.current(id);
   }, [id, at]);
 }
-var asksOf = (asks, workstream, unit) => asks.pending.items.filter((i) => i.workstream === workstream && i.unit_key === unit.key || i.id === unit.need?.item_id);
-var waitingIn = ({ pending }, workstream, units = null) => pending.order.filter((i) => {
-  const inside = insideOf(pending.slots.get(i.id));
-  return inside?.ws === workstream && (units === null || inside.unit !== null && units.includes(inside.unit));
-}).length;
+function asksOf({ pending }, workstream, unit) {
+  const own = pending.byUnit.get(slot("unit", workstream, unit.key)) ?? [];
+  const named = pending.byId.get(unit.need?.item_id ?? "");
+  return named === undefined || own.includes(named) ? own : [...own, named];
+}
+var waitingIn = ({ pending }, workstream, units = null) => units === null ? pending.waitingUnder.get(workstream)?.length ?? 0 : units.reduce((n, u) => n + (pending.waitingAt.get(slot("unit", workstream, u))?.length ?? 0), 0);
 
 // src/desktop/views/rail/UnitRow.tsx
 import { jsx as jsx83, jsxs as jsxs74 } from "react/jsx-runtime";
@@ -22286,8 +22351,9 @@ function Units({ ctx, ws, units, asks, taxonomy, open, detail, paused, shown, de
   });
 }
 function UnitGroups(p) {
-  const done = p.ws.units.filter(doneIn(p));
-  const rest = p.ws.units.filter((u) => !done.includes(u));
+  const isIn = doneIn(p);
+  const done = p.ws.units.filter(isIn);
+  const rest = p.ws.units.filter((u) => !isIn(u));
   const open = doneOpen(p);
   return [
     rest.length > 0 ? /* @__PURE__ */ jsx84(Units, {
@@ -22864,7 +22930,7 @@ function isHeld(ctx, id) {
   const known = knownOf(ctx, id);
   return known !== undefined && (known.pending || known.reserved);
 }
-function carried2(ctx, scope, id) {
+function carried(ctx, scope, id) {
   const known = knownOf(ctx, id);
   return known?.scope === scope && isHeld(ctx, id) && known.attempt?.refused === false ? known.attempt : null;
 }
@@ -22922,7 +22988,7 @@ async function readTest(ctx, scope, id, shown, own) {
   const got = await fetchReview(ctx, id);
   if (got?.reserved)
     learn(ctx, scope, got.id, { reserved: true });
-  const attempt = own ?? carried2(ctx, scope, id);
+  const attempt = own ?? carried(ctx, scope, id);
   if (got !== null)
     return judge(ctx, shown, attempt, expectedOf(id, shown, attempt), got);
   if (attempt !== null && !shown?.receipt)
@@ -22932,7 +22998,7 @@ async function readTest(ctx, scope, id, shown, own) {
 function heldOutcome(ctx, scope, review) {
   if (!isHeld(ctx, review.id))
     return null;
-  const attempt = carried2(ctx, scope, review.id);
+  const attempt = carried(ctx, scope, review.id);
   return attempt === null ? { phase: "uncertain", review, attempt, reason: heldReason2(ctx, review.id) } : unresolved(attempt, review, "An earlier attempt is unresolved.");
 }
 var REFUSALS = new Set([401, 403, 404, 409, 422]);

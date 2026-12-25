@@ -192,16 +192,106 @@ class TestMovedReviewInChromium(unittest.TestCase):
         self.assertEqual((r["text"], r["focus"]), ("Split it in two", "next-pending"))
 
 
+def assert_rail_traversal(test: unittest.TestCase, rows: list[dict[str, Any]]) -> None:
+    """One whole ordered pass, every control in view under the bar with a visible outline."""
+    test.assertEqual([(r["index"], r["count"]) for r in rows], [(i, len(rows)) for i in range(len(rows))])
+    test.assertGreaterEqual(len(rows), 20)
+    test.assertLessEqual({"toggle-item", "hold", "type-sha", "toggle-unit", "toggle-ws"}, {r["action"] for r in rows})
+    test.assertEqual([r["label"] for r in rows if not (r["inside"] and r["top"] >= r["head"] - 0.5 and r["bottom"] <= r["end"] + 0.5)], [])
+    test.assertEqual([r["label"] for r in rows if not (r["outline"].startswith("solid") and float(r["outline"].split()[1][:-2]) >= 2)], [])
+
+
 class TestRailTabOrderInChromium(unittest.TestCase):
-    def test_every_control_is_reached_in_view_under_the_bar_with_a_visible_outline(self):
+    def test_every_control_is_reached_once_in_order_in_view_under_the_bar_with_a_visible_outline(self):
         for react in ("shim", "real"):
             rows = _probe(react, lambda mod, page, base: {"rows": mod.run_rail_tab(page, base, 320, HEIGHT)})["rows"]
             with self.subTest(react=react):
-                self.assertGreaterEqual(len(rows), 20)
-                self.assertLess(len(rows), 90)  # focus left the list
-                self.assertLessEqual({"toggle-item", "hold", "type-sha", "toggle-unit", "toggle-ws"}, {r["action"] for r in rows})
-                self.assertEqual([r["label"] for r in rows if not (r["inside"] and r["top"] >= r["head"] - 0.5 and r["bottom"] <= r["end"] + 0.5)], [])
-                self.assertEqual([r["label"] for r in rows if not (r["outline"].startswith("solid") and float(r["outline"].split()[1][:-2]) >= 2)], [])
+                assert_rail_traversal(self, rows)
+
+
+class _ScriptedPage:
+    """Stands in for `CdpPipe` under `run_rail_tab`: each Tab moves focus to the script's next step, then "out". A step is
+    "out" (a control outside the list), "body" (focus dropped to the page) or a control's index[, still inside once settled]."""
+
+    def __init__(self, mod: Any, script: list[Any], count: int) -> None:
+        self.mod, self.script, self.count, self.tabs = mod, script, count, 0
+
+    def _step(self) -> Any:
+        return self.script[self.tabs - 1] if 0 < self.tabs <= len(self.script) else "out"
+
+    def send(self, method: str, params: Any = None) -> dict[str, Any]:
+        return {}
+
+    def goto(self, url: str) -> None:
+        pass
+
+    def settle(self, ms: int) -> None:
+        pass
+
+    def press(self, name: str, settle_ms: int = 150) -> None:
+        assert name == "Tab"
+        self.tabs += 1
+
+    def focus(self) -> dict[str, Any]:
+        return {"tag": "BODY" if self._step() == "body" else "BUTTON"}
+
+    def evaluate(self, expr: str) -> Any:
+        step = self._step()
+        if expr != self.mod.RAIL_TAB_JS or isinstance(step, str):
+            return None
+        index, inside = step if isinstance(step, tuple) else (step, True)
+        return {"label": f"control {index}", "action": ("toggle-item", "hold", "type-sha", "toggle-unit", "toggle-ws")[index % 5], "inside": inside,
+                "index": index, "count": self.count, "top": 40, "bottom": 60, "head": 20, "end": 200, "outline": "solid 2px"}
+
+
+class TestRailTabTraversalProbe(unittest.TestCase):
+    """`run_rail_tab` keeps exactly one whole Tab pass through the list and fails clearly on a broken one, though every
+    control it did reach is in view and outlined."""
+
+    COUNT = 25  # controls in the scripted list
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _focus_module()
+
+    def run_script(self, script: list[Any], limit: int = 90) -> list[dict[str, Any]]:
+        return list(self.mod.run_rail_tab(_ScriptedPage(self.mod, script, self.COUNT), "http://probe", 320, HEIGHT, limit=limit))
+
+    def test_one_whole_ordered_pass_is_kept_whatever_focus_does_before_and_after_it(self):
+        whole = list(range(self.COUNT))
+        for script in (whole, ["out", *whole, "out", "body", *whole[:3]]):
+            rows = self.run_script(script)
+            assert_rail_traversal(self, rows)
+            self.assertEqual([r["label"] for r in rows], [f"control {i}" for i in whole])
+
+    def test_a_broken_traversal_fails_clearly(self):
+        whole = list(range(self.COUNT))
+        cases: dict[str, tuple[list[Any], int]] = {
+            "never entered": ([], 90),
+            "never left": (whole, self.COUNT),
+            "expected control 0, focus went to 1 of 25": (whole[1:], 90),
+            "expected control 20, focus went to 21 of 25": ([i for i in whole if i != 20], 90),
+            "expected control 20, focus went to 19 of 25": ([*whole[:20], 19, *whole[20:]], 90),
+            "expected control 25, focus went to 0 of 25": ([*whole, 0], 90),
+            "left the list after 24 of its 25 controls": (whole[:-1], 90),
+            "focus dropped to the page after 21": ([*whole[:21], "body", *whole[21:]], 90),
+            "settled inside the list: False": ([*whole[:5], (5, False), *whole[6:]], 90),
+        }
+        for message, (script, limit) in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(self.mod.RailTabError, message):
+                self.run_script(script, limit)
+
+    def test_a_short_unordered_hidden_or_unoutlined_pass_fails_the_traversal_assertions(self):
+        whole = self.run_script(list(range(self.COUNT)))
+        broken = {
+            "short": whole[:-1],
+            "unordered": [whole[1], whole[0], *whole[2:]],
+            "hidden": [{**r, "top": 0} if i == 5 else r for i, r in enumerate(whole)],
+            "unoutlined": [{**r, "outline": "none 0px"} if i == 5 else r for i, r in enumerate(whole)],
+        }
+        for kind, rows in broken.items():
+            with self.subTest(kind), self.assertRaises(AssertionError):
+                assert_rail_traversal(self, rows)
 
 
 # AI Verification rejected (the scene presses it open) and waiting (closed), at the reviewed narrow pane.

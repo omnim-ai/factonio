@@ -22,10 +22,11 @@ function Target({ pins }: { pins: ActionV2['pins'] }) {
   </dl>
 }
 
-interface TypedProps { p: Shared; busy: boolean; onConfirm: () => Promise<boolean> }
+/** `ready`: the reason can be sent, else its field says why not. */
+interface TypedProps { p: Shared; busy: boolean; ready: () => boolean; onConfirm: () => void }
 
 /** `Confirm without holding`: a labeled SHA and its own Confirm; typing never submits. */
-function TypedConfirm({ p, busy, onConfirm }: TypedProps) {
+function TypedConfirm({ p, busy, ready, onConfirm }: TypedProps) {
   const { action, compact } = p
   const [open, setOpen] = useCarried<boolean>(p.ctx, carryKey(p, 'typing'), false)
   const [sha, setSha] = useCarried<string>(p.ctx, carryKey(p, 'sha'), '')
@@ -38,8 +39,9 @@ function TypedConfirm({ p, busy, onConfirm }: TypedProps) {
   const confirm = () => {
     if (busy) return
     setTried(!matches)
-    if (!matches) return
-    void onConfirm().then(sent => { if (sent) setSha('') })  // typed consent is for one request
+    if (!matches || !ready()) return
+    setSha('')  // typed consent is for one request: spent before it is sent, wherever this form is once it is answered
+    onConfirm()
   }
   return <div className="fc2-act-typed">
     <button key="t" type="button" className="fc2-disc-btn" data-action="type-sha" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? body : undefined} onClick={() => setOpen(!open)}>{CHEVRON}<span key="l">{'Confirm without holding'}</span></button>
@@ -64,21 +66,17 @@ export function ReasonedHold(p: Shared) {
     if (!ok) f.toField()
     return ok
   }
-  const send = async (): Promise<boolean> => {
-    if (!complete()) return false
-    await f.run(f.values)
-    return true
-  }
-  const hold = useHold(() => { void send() }, { ...f, ready: complete })
+  const send = () => { if (complete()) void f.run(f.values) }
+  const hold = useHold(send, { ...f, ready: complete })
   if (!f.open) return <Opener p={p} {...f} onOpen={f.show} />
   const hint = domId(action, 'hint')
   const edit = (input: string) => (v: string) => {
     hold.cancel()
     f.edit(input, v)
   }
-  const sendTyped = () => {
+  const readyTyped = () => {
     hold.forget()  // what became of an earlier hold says nothing of this request
-    return send()
+    return complete()
   }
   return <div ref={p.rootRef} className="fc2-act fc2-confirm" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)} role="group" aria-label={name ?? action.label} onKeyDown={hold.escape}>
     <Target key="t" pins={action.pins} />
@@ -91,7 +89,7 @@ export function ReasonedHold(p: Shared) {
       <button key="no" type="button" className={btn(compact)} data-action="cancel" onClick={() => { hold.cancel(); f.close() }}>{'Cancel'}</button>
     </div>
     <p key="g" id={hint} className="fc2-help" role="status" data-part="hold-hint">{HOLD_HINT[hold.hint]}</p>
-    <TypedConfirm key="s" p={p} busy={f.busy} onConfirm={sendTyped} />
+    <TypedConfirm key="s" p={p} busy={f.busy} ready={readyTyped} onConfirm={send} />
     <ProgressLine key="p" text={f.progress} />
     <ErrorLine key="e" error={f.error} />
   </div>

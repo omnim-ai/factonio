@@ -106,8 +106,9 @@ function Units({ ctx, ws, units, asks, taxonomy, open, detail, paused, shown, de
 
 /** The served units not done, then the trailing `Done · N`, which says how many questions it hides while closed. */
 function UnitGroups(p: Omit<UnitsProps, 'units' | 'listId'> & { listIds: ListIds }) {
-  const done = p.ws.units.filter(doneIn(p))
-  const rest = p.ws.units.filter(u => !done.includes(u))
+  const isIn = doneIn(p)
+  const done = p.ws.units.filter(isIn)
+  const rest = p.ws.units.filter(u => !isIn(u))
   const open = doneOpen(p)
   return [
     rest.length > 0 ? <Units key="u" {...p} units={rest} listId={p.listIds.rest} /> : null,
