@@ -764,6 +764,13 @@ def rerun_round_id(record: Row) -> Optional[str]:
     return found if isinstance(found, str) and found else None
 
 
+def unplaced_rerun_seq(records: Iterable[Row], workstream: Optional[str]) -> int:
+    """The place in the Trail of the newest record that may be of ``workstream`` and names no round (0: none). It may be of
+    any round recorded before it, so which attempts of those count is unknown; a round after it is not affected."""
+    return max((r["seq"] for r in records if rerun_round_id(r) is None and r.get("workstream") in (workstream, "", None)),
+               default=0)
+
+
 def is_advisory_rerun(record: Row) -> bool:
     """Whether a record plainly replaces an advisory reviewer, whose attempts never move a required clearance."""
     return _object(_object(record.get("evidence")).get("reviewer")).get("role") == "advisory"

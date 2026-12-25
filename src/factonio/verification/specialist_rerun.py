@@ -167,14 +167,15 @@ def live_replacement(rounds: Sequence[RoundRecord], subject: RoundSubject, head_
 
 class RerunAllowance(NamedTuple):
     """May one more rerun of the Unit be admitted? ``epoch``: the owner decision whose fresh limit it spends (``None``:
-    the first one). Refused, ``awaiting`` names what the Unit waits for; ``assess`` leaves that to the Retry-limit
-    assessment flow."""
+    the first one), ``used``: the Retries that limit has spent before this one. Refused, ``awaiting`` names what the
+    Unit waits for; ``assess`` leaves that to the Retry-limit assessment flow."""
 
     allowed: bool
     reason: str = ""
     epoch: Optional[str] = None
     awaiting: Optional[str] = None
     assess: bool = False
+    used: int = 0
 
 
 def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int], decision: Optional[Row], *,
@@ -200,7 +201,7 @@ def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int]
         fresh = summarize_unit_retries(stamped, runs, max_retries=max_retries, implicit_unit=True)["by_unit"].values()
         used, epoch = sum(e["retries"] for e in fresh) + epoch_used, str(decision["id"])
     if used < max_retries:
-        return RerunAllowance(True, epoch=epoch)
+        return RerunAllowance(True, epoch=epoch, used=used)
     reason = f"Retry budget exhausted: {used} of {max_retries} retries used"
     if decision is None or newest_stamped:
         return RerunAllowance(False, reason, assess=True)

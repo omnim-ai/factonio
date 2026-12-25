@@ -221,12 +221,16 @@ def _triage_ambiguous_stall(
     return verdict
 
 
-def _retry_cap_reason(failures: int, unit_retries: Optional[int], limit: Optional[int]) -> Optional[str]:
+def _retry_cap_reason(failures: int, unit_retries: Optional[int], limit: Optional[int], *,
+                      retries_known: bool = True) -> Optional[str]:
     """Why a blocked card hit its Retry limit (consecutive failures or its Unit's unified retries), else None.
 
-    An unknown limit (invalid or unreadable config) fails closed: any failure or retry escalates.
+    An unknown limit (invalid or unreadable config) fails closed: any failure or retry escalates. So do unknown Unit
+    retries (``retries_known`` false: the recorded specialist reruns are unreadable): the cap may already be reached.
     """
     used = f"{failures} consecutive failures"
+    if not retries_known:
+        return f"Blocked after {used} (Unit retries unknown)"
     if unit_retries is not None:
         used += f", {unit_retries} Unit retries"
     if limit is None:
@@ -245,8 +249,10 @@ def _blocked_finding(
     blocked_s: int,
     max_retries: Optional[int],
     unit_retries: Optional[int] = None,
+    retries_known: bool = True,
 ) -> Optional[dict[str, Any]]:
-    cap = _retry_cap_reason(int(task.get("consecutive_failures") or 0), unit_retries, max_retries)
+    cap = _retry_cap_reason(int(task.get("consecutive_failures") or 0), unit_retries, max_retries,
+                            retries_known=retries_known)
     if cap is not None:
         return {**base, "kind": "retry_cap_reached", "reason": f"{cap}: {scrub_public(task.get('result') or 'no reason')}"}
     if last_activity and (now_ts - float(last_activity)) >= blocked_s:
@@ -286,7 +292,7 @@ def scan_stuck_cards(
     post-start side effect within ``initial_progress_minutes``; ``<= 0`` disables it). Ambiguous
     stalls are optionally triaged by the ``factonio_watchdog`` model through ``llm`` (``ctx.llm``, else the
     bound plugin LLM; a ``PluginLlmTrustError`` or missing LLM falls back deterministically). Blocked cards hit ``max_retries`` (``None``
-    = unknown, fail closed) on ``consecutive_failures`` or, for Unit-stamped Build cards, their Unit's unified retries.
+    = unknown, fail closed) on ``consecutive_failures`` or, for Unit-stamped Build cards, their Unit's unified retries (unknown: fail closed).
     ``triage_cooldowns`` is mutated in place so callers can persist it between ticks. ``triage=False`` skips model
     triage entirely (no model call, no cooldown update) and returns the deterministic findings.
     """
@@ -344,14 +350,18 @@ def _blocked_unit_targets(rows: list[Any]) -> dict[str, list[tuple[Any, str]]]:
     return out
 
 
-def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict[Any, int]:
+def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict[Any, Optional[int]]:
     """Unified Unit retries (``task_runs`` + repeat Build cards) per blocked Unit-stamped Build card, read-only.
 
-    A workstream whose cards cannot be read contributes nothing (``consecutive_failures`` still applies).
+    ``None``: unknown, because the recorded specialist reruns cannot be read. A workstream whose cards cannot be read
+    contributes nothing (``consecutive_failures`` still applies).
     """
-    out: dict[Any, int] = {}
+    out: dict[Any, Optional[int]] = {}
     records = read_retry_records()
     for workstream, targets in _blocked_unit_targets(rows).items():
+        if records.reruns is None:
+            out.update((task_id, None) for task_id, _ in targets)
+            continue
         status, tasks, runs = query_workstream_cards(db_path, workstream=workstream, assignee=assignee)
         by_unit = unit_retries(tasks, runs, records)["by_unit"] if status == "ok" else {}
         for task_id, unit in targets:
@@ -444,10 +454,11 @@ def _evaluate_card(
         })
         return
     if status == "blocked":
+        by_card = opts["unit_retries"]
         blocked_finding = _blocked_finding(
             base, task, last_activity,
             now_ts=opts["now_ts"], blocked_s=opts["blocked_s"], max_retries=opts["max_retries"],
-            unit_retries=opts.get("unit_retries", {}).get(tid),
+            unit_retries=by_card.get(tid), retries_known=by_card.get(tid, 0) is not None,
         )
         if blocked_finding is not None:
             findings.append(blocked_finding)

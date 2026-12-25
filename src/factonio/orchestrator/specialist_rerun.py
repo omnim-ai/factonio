@@ -163,7 +163,7 @@ def _plan(repo: Row, request: RerunRequest, row: Row, roster: Row, binding: Row,
 
 def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optional[str],
                  tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
-    """``({retries, max_retries}, budget epoch)`` of the Unit once one more specialist rerun is spent, or
+    """``({retries, max_retries}, budget epoch)`` of the limit this rerun spends from once it is spent, or
     `RetryLimitReached` (`specialist_rerun.rerun_allowance`), starting or reusing the one assessment Card when the limit
     can be assessed. As for a Build, only an assessment stamped with repeated blockers is waited for below the limit too.
     Must run under `kanban_spawn_lock`, after every other check: only a valid request may start an assessment."""
@@ -177,7 +177,7 @@ def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optiona
                                "decision_id": decision["id"] if decision else None, "awaiting": allowance.awaiting}
     repeats = awaited_repeats(workstream, board, repo, unit, tasks, runs, builds, decision, False)  # none is confirmed anew
     if allowance.allowed and not repeats:
-        return {"retries": used + 1, "max_retries": limit}, allowance.epoch
+        return {"retries": allowance.used + 1, "max_retries": limit}, allowance.epoch
     if allowance.assess or repeats:
         payload.update(assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, repeats))
     reason = repeat_reason(repeats) or allowance.reason

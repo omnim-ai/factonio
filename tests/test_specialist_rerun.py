@@ -192,7 +192,7 @@ class TestRerunCore(unittest.TestCase):
                                       entry={"retries": used}, amendment_done=kw.pop("amended", False), mode="standard",
                                       epoch_used=kw.pop("epoch_used", 0))
 
-        self.assertEqual(allowed(1), sr.RerunAllowance(True))
+        self.assertEqual(allowed(1), sr.RerunAllowance(True, used=1))
         self.assertEqual((allowed(2).allowed, allowed(2).assess), (False, True))
         for limit in (None, 0, True, 2.0):
             self.assertIs(allowed(0, limit=limit).allowed, False, limit)
@@ -208,9 +208,21 @@ class TestRerunCore(unittest.TestCase):
                         mock.patch.object(sr, "decision_effect", return_value=effect):
                     got = allowed(2, {"id": did, "choice": "x"}, builds=builds, amended=amended, epoch_used=epoch_used)
                     self.assertEqual((got.allowed, got.epoch), want)
+                    self.assertEqual(got.used, epoch_used if got.allowed else 0, "what its own limit has spent")
                     self.assertTrue(got.allowed or got.reason)
         records = rc.RetryRecords(reruns=[_row(epoch=did), _row(), _row("u2", epoch=did)])
         self.assertEqual(rc.epoch_charges(records, WS, UNIT, did), 1)
+
+    def test_a_rerun_whose_epoch_cannot_be_read_counts_in_every_one(self):
+        did, other = "d_0123456789ab", "d_ba9876543210"
+        shape = {"round": {"unit": UNIT}}
+        for name, evidence, want in (
+                ("the first limit", {**shape, "budget_epoch": None}, (1, 0, 0)), ("one decision", {**shape, "budget_epoch": did}, (0, 1, 0)),
+                ("missing", shape, (1, 1, 1)), ("no evidence", None, (1, 1, 1)), ("a list", [did], (1, 1, 1)),
+                *((f"mistyped {bad!r}", {**shape, "budget_epoch": bad}, (1, 1, 1)) for bad in (0, False, [did], {"id": did}))):
+            with self.subTest(name):
+                records = rc.RetryRecords(reruns=[{"workstream": WS, "card_id": "t_r", "evidence": evidence}])
+                self.assertEqual(tuple(rc.epoch_charges(records, WS, UNIT, e) for e in (None, did, other)), want)
 
     def test_a_build_is_free_only_after_a_replacement_that_had_passed(self):
         head = "a" * 40
@@ -291,9 +303,6 @@ class TestRerunCore(unittest.TestCase):
             self.assertIsNone(clear)
 
 
-# --- The admission, on a real board, Trail and checkout -------------------------------------------------------------------
-
-
     def test_what_a_build_recorded_about_its_rejections_is_final_and_a_broken_record_frees_nothing(self):
         header = "- Repository: `acme/svc` (`/x`)\n" + ps.specialist_stamp_line("sdk", "required", "1" * 64, "2" * 64)
         attempts = [_task("t_a", 3, body=header, phase="verify-specialist"), _task("t_b", 4, body=header, phase="verify-specialist")]
@@ -326,6 +335,9 @@ class TestRerunCore(unittest.TestCase):
                 ("in free text, not the header", "\n## Unit\n" + free, attempts[:1], 1)):
             with self.subTest(name):
                 self.assertEqual(charge(body, cards), want)
+
+
+# --- The admission, on a real board, Trail and checkout -------------------------------------------------------------------
 
 
 class _Forge:
@@ -554,6 +566,45 @@ class TestAdmission(_Case):
             self.assertTrue(res["round_reused"], res)
             self.assertEqual({r["id"]: r["card_id"] for r in res["specialists"]["reviewers"]}["sdk"], card)
             self.assertNotIn(fx.cards["sdk"], json.dumps(res))
+
+
+    def test_a_full_verify_never_returns_a_round_a_rerun_without_a_round_follows(self):
+        from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio.orchestrator import spawn_verification_pair
+
+        def verify() -> dict[str, Any]:
+            return spawn_verification_pair("acme/svc", WS, branch="feat", base_branch="main", head_sha=fx.head, unit=UNIT,
+                                           impl_card_id=fx.build, gate_verify_on_ci="never")
+
+        for name, column, value, refused in (("its own", "workstream", WS, True), ("no", "workstream", "", True),
+                                             ("another", "workstream", "t-elsewhere", False)):
+            with self.subTest(workstream=name), fixture() as fx:
+                self.assertTrue(verify()["round_reused"])
+                fx.settle()
+                fx.settle(card=fx.tool()["card_id"])
+                self.assertTrue(verify()["round_reused"], "a rerun of the round itself is read")
+                with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
+                    conn.row_factory = sqlite3.Row
+                    row = dict(conn.execute("SELECT * FROM decisions WHERE decision = 'rerun_specialist'").fetchone())
+                    row.update({"id": "d_0123456789ab", "card_id": "t_gone", "evidence_json": "{}", column: value})
+                    conn.execute(f"INSERT INTO decisions ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", [*row.values()])
+                before = _task_count()
+                if not refused:
+                    self.assertTrue(verify()["round_reused"])
+                    continue
+                with self.assertRaisesRegex(CardStateUnknown, f"round {fx.round_id} .*{rn.UNREADABLE_RERUN}"):
+                    verify()
+                self.assertEqual((_task_count(), len(_trail_rows("spawn_verify"))), (before, 1))
+                review = json.loads(_cli()("specialists", "status", "acme/svc", "--branch", "feat", "--json")[1])["specialist_review"]
+                self.assertIn(rn.UNREADABLE_RERUN, review["reason"], "the Merge Gate does not read that round either")
+                for lane in ("verify_code_task_id", "verify_behavior_task_id"):
+                    _complete(fx.row["evidence"][lane], "pass", head_sha=fx.head)
+                fx.settle("maint")
+                fresh = verify()
+                self.assertNotIn("round_reused", fresh)
+                again = verify()
+                self.assertTrue(again["round_reused"], "a round recorded after that rerun is whole")
+                self.assertEqual(again["verify_code_task_id"], fresh["verify_code_task_id"])
 
 
 class TestResume(_Case):
@@ -1260,6 +1311,61 @@ class TestSharedRetries(_Case):
             fx.tool(reviewer_id="maint")
             self.assert_refused(fx.tool(expected_attempt=2), "Attempt 1 controls", (_task_count(), 1))
 
+    def test_a_receipt_counts_from_the_limit_the_rerun_spends(self):
+        from factonio import trail
+        from factonio.orchestrator import spawn_verification_pair
+        from factonio.repos.registry import update_repo
+
+        with self.subTest("the first limit, raised"), fixture(max_retries=1) as fx:
+            self._reviewed(fx, "reject", "reject")
+            update_repo("acme/svc", max_retries=3)
+            res = fx.tool(expected_attempt=2)
+            self.assertEqual((res["retries"], res["retries_remaining"], res["max_retries"]), (2, 1, 3))
+        with self.subTest("an owner decision's fresh limit"), fixture(max_retries=2) as fx:
+            trail.record_transition("start_workstream", workstream=WS, phase="define", why="r", evidence={"mode": "quick"})
+            self._reviewed(fx, "reject", "reject", "reject")
+            assessment = fx.tool(expected_attempt=3)["assessment_task_id"]
+            _complete(assessment, None, outcome="different_approach", why="w", recommendation="r")
+            code, out, err = _cli()("retry-decision", "acme/svc", "--workstream", WS, "--unit", UNIT, "--assessment", assessment,
+                                    "--choice", "different_approach", "--why", "Another way.", "--confirm", "--json")
+            self.assertEqual(code, 0, err)
+            build = _build()["task_id"]
+            _complete(build, None, repo="acme/svc", branch="feat", head_sha=fx.head)
+            pair = spawn_verification_pair("acme/svc", WS, branch="feat", base_branch="main", head_sha=fx.head, unit=UNIT,
+                                           impl_card_id=build, gate_verify_on_ci="never")
+            self.assertTrue(pair["ok"], pair)
+            fx.row = next(r for r in _trail_rows("spawn_verify") if r["card_id"] == build)
+            fx.round_id = fx.row["id"]
+            fx.cards = {r["id"]: r["card_id"] for r in fx.row["evidence"]["specialists"]["reviewers"]}
+            self._reviewed(fx, "reject")
+            first = fx.tool(idempotency_key="k1")
+            self.assertEqual((first["retries"], first["retries_remaining"], first["max_retries"]), (1, 1, 2), first)
+            [row] = [r for r in _rows() if r["id"] == first["decision_id"]]
+            self.assertEqual((row["evidence"]["budget_epoch"], row["evidence"]["budget"]),
+                             (json.loads(out)["decision_id"], {"retries": 1, "max_retries": 2}))
+            fx.settle(card=first["card_id"])
+            last = fx.tool(expected_attempt=2)
+            self.assertEqual((last["retries"], last["retries_remaining"]), (2, 0), last)
+            self.assertEqual(fx.tool(idempotency_key="k1"), {**first, "replayed": True})
+
+    def test_the_watchdog_reports_a_blocked_build_whose_spent_retries_are_unreadable(self):
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.runtime.watchdog import scan_stuck_cards
+
+        def alerts(card: str) -> list[tuple[str, str]]:
+            return [(f["kind"], f["reason"]) for f in scan_stuck_cards(resolve_kanban_db_path(), max_retries=2, triage=False)
+                    if f["task_id"] == card]
+
+        with fixture(max_retries=2) as fx:
+            self._reviewed(fx, "pass", "pass")
+            build = _build()["task_id"]
+            with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+                conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (build,))
+            self.assertEqual(alerts(build), [], "one of two Retries is spent")
+            with mock.patch("factonio.metrics.card_scope.specialist_reruns", side_effect=sqlite3.DatabaseError("malformed")):
+                self.assertEqual(alerts(build), [("retry_cap_reached",
+                                                  "Blocked after 0 consecutive failures (Unit retries unknown): no reason")])
+
     def test_a_long_reason_is_kept_and_its_secret_is_not(self):
         secret = "ghp_" + "A1b2C3d4" * 5
         why = f"{secret} " + "w" * 3900 + " END"
@@ -1274,6 +1380,22 @@ class TestSharedRetries(_Case):
 
 
 class TestSurfaces(_Case):
+    def test_an_attempt_of_zero_is_a_rerun_flag_to_every_other_action(self):
+        with fixture():
+            changes = "--name", "Renamed", "--confirm"
+            for argv, needle in ((("set", "acme/svc", "sdk", *changes), "set takes no target or rerun flags"),
+                                 (("remove", "acme/svc", "sdk", "--confirm"), "remove takes no target or rerun flags"),
+                                 (("list", "acme/svc"), "list is read-only"),
+                                 (("status", "acme/svc", "--branch", "feat", "--workstream", WS), "status is read-only")):
+                with self.subTest(argv[0]):
+                    code, out, err = _cli()("specialists", *argv, "--expected-attempt", "0", "--json")
+                    self.assertEqual(code, 1)
+                    self.assertIn(needle, json.loads(out or err)["error"])
+            self.assertEqual(_trail_rows("specialist_policy_change"), [])
+            for argv in (("list", "acme/svc"), ("status", "acme/svc", "--branch", "feat"), ("set", "acme/svc", "sdk", *changes)):
+                code, _, err = _cli()("specialists", *argv, "--json")
+                self.assertEqual(code, 0, f"an omitted flag is not one: {err}")
+
     def test_the_cli_needs_every_pin_and_an_explicit_confirmation(self):
         with fixture() as fx:
             fx.settle()

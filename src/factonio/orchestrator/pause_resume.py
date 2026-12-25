@@ -55,7 +55,7 @@ from ..verification.pause import (
     round_lane_ids,
     unknown_result,
 )
-from ..verification.rounds import controlling_evidence, rerun_round_id
+from ..verification.rounds import controlling_evidence, rerun_round_id, unplaced_rerun_seq
 from .common import facade
 from .pause import (
     block_reason, board_errors, board_lock,
@@ -129,7 +129,7 @@ def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[li
     attempt's: a round whose required replacement is unfinished, or whose attempts cannot be told, is not completed."""
     done = {str(t["id"]) for t in tasks if t["status"] == "done"}
     completed, rounds, reruns = [], [], specialist_reruns()
-    lost = max((r["seq"] for r in reruns if rerun_round_id(r) is None and r["workstream"] in (workstream, "", None)), default=0)
+    lost = unplaced_rerun_seq(reruns, workstream)
     for row in query_decisions_by_name("spawn_verify", workstream=workstream):
         ev = row_evidence(row)
         fact = {"repo": canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"),

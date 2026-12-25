@@ -164,7 +164,8 @@ def _valid_current(current: Any) -> Any:
 
 
 def _given(args: Any, flags: tuple[str, ...]) -> bool:
-    return any(getattr(args, k) not in (None, False) for k in flags)
+    values = [getattr(args, k) for k in flags]
+    return any(v is not None and v is not False for v in values)  # by identity: ``0`` was given
 
 
 def _target_flags(args: Any) -> bool:

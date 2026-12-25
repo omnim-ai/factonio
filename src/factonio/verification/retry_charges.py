@@ -55,14 +55,21 @@ def _charges(record: Row, workstream: str, unit: Optional[str]) -> bool:
     return str(record.get("workstream") or "") == workstream and _unit_of(record) in (unit, _UNKNOWN)
 
 
+def _epoch_of(record: Row) -> Any:
+    ev = record.get("evidence")
+    epoch = ev.get("budget_epoch", _UNKNOWN) if isinstance(ev, Mapping) else _UNKNOWN
+    return epoch if epoch is None or isinstance(epoch, str) else _UNKNOWN
+
+
 def epoch_charges(records: RetryRecords, workstream: str, unit: Optional[str],
                   decision_id: Optional[str]) -> Optional[int]:
     """The Retries reruns of the Unit spent from the fresh limit of the owner decision ``decision_id`` (``None``: from the
-    first limit); ``None`` when the reruns are unreadable, which is never zero."""
+    first limit); ``None`` when the reruns are unreadable, which is never zero. A row that names no readable epoch counts
+    in every one."""
     if records.reruns is None:
         return None
     return RERUN_CHARGE * sum(1 for r in records.reruns if _charges(r, workstream, unit)
-                              and (not isinstance(r.get("evidence"), Mapping) or r["evidence"].get("budget_epoch") == decision_id))
+                              and _epoch_of(r) in (decision_id, _UNKNOWN))
 
 
 def _recounted(entry: Row, retries: int, known: bool) -> dict[str, Any]:

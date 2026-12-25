@@ -58,7 +58,7 @@ from ..verification.pause import round_lane_ids
 from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block, classify_phase, parse_specialist_stamp
 from ..verification.rounds import (
     UNREADABLE_RERUN, SubjectClaim, build_result_evidence, compared_pins, effective_roster, pinned_roster,
-    recorded_pins, required_attempts, rerun_round_id, review_generation,
+    recorded_pins, required_attempts, rerun_round_id, review_generation, unplaced_rerun_seq,
 )
 
 Target = Mapping[str, Any]  # {"pr_number": int} or {"branch": str}
@@ -224,8 +224,7 @@ class RepoRounds:
         roster = parse_roster(row["evidence"].get("specialists"))
         if roster is None:
             return None
-        lost = any(r["seq"] > (row.get("seq") or 0) and r.get("workstream") in (row.get("workstream"), "", None)
-                   for r in self._reruns_by_round.get(None, ()))
+        lost = unplaced_rerun_seq(self._reruns_by_round.get(None, ()), row.get("workstream")) > (row.get("seq") or 0)
         out = effective_roster(row, roster, self._reruns_by_round.get(str(row["id"]), ()), repo=self.repo)
         return {**out, "attempts_error": UNREADABLE_RERUN} if lost and roster["reviewers"] else out
 

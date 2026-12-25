@@ -24,9 +24,9 @@ from ..verification.merge_only import admissions, change_key, of_change
 from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag, parse_specialist_stamp
 from ..verification.review_correction import REVIEWED_BASE
-from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
+from ..verification.rounds import (UNREADABLE_RERUN, ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
                                    RoundRecord, RoundSubject, RoundTarget, controlling_evidence, decide_round,
-                                   rerun_round_id, review_key, review_pins)
+                                   rerun_round_id, review_key, review_pins, unplaced_rerun_seq)
 from ..verification.specialist_rerun import live_replacement
 from .common import effective_ui
 from .mechanical_verify import git_ok, mv_base_ref
@@ -211,8 +211,24 @@ def active_round(ctx: Mapping[str, Any], conn: Any, policy: ReviewPolicy,
         raise CardStateUnknown(f"no Verify Card was created: {decision.refusal}", workstream)
     if decision.reuse is None:
         return None
+    _require_known_attempts(decision.reuse, reruns, workstream)
     _require_fresh(ctx["review_target"], decision.reuse, workstream)
     return decision.reuse.evidence
+
+
+def _require_known_attempts(found: RoundRecord, reruns: Sequence[Mapping[str, Any]], workstream: str) -> None:
+    """Refuse to reuse a round with reviewers that a rerun naming no round follows: the Merge Gate would not accept it."""
+    lost, roster = unplaced_rerun_seq(reruns, workstream), parse_roster(found.evidence.get("specialists"))
+    if not lost or roster is not None and not roster["reviewers"]:
+        return
+    try:
+        followed = (decision_seq(found.decision_id) or 0) < lost
+    except (sqlite3.Error, OSError) as exc:
+        raise CardStateUnknown(f"the Decision Trail trail.db is {sqlite_problem(exc)} ({exc})", workstream) from None
+    if followed:
+        raise CardStateUnknown(f"no Verify Card was created: round {found.decision_id} is active for this request but "
+                               f"{UNREADABLE_RERUN}, so which of its attempts count is unknown; let its active Cards finish "
+                               "or archive them, then run Verify again", workstream)
 
 
 def _require_fresh(target: ReviewTarget, found: RoundRecord, workstream: str) -> None:
