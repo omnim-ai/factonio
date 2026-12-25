@@ -605,6 +605,10 @@ def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: 
     def run_command(argv: list[str], cwd: Path, timeout: float) -> dict[str, Any]:
         if before_spawn is not None:
             before_spawn()
+        started, total = budget
+        timeout = min(timeout, total - (time.monotonic() - started))  # what the check above left of it
+        if timeout <= 0:
+            return {"exit_code": None, "ok": False, "timed_out": True, "stdout": "", "stderr": ""}
         return session_command(session, argv, cwd, timeout, env, opt_outs)
 
     return DepCacheRequest(

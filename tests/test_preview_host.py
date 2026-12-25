@@ -11,6 +11,7 @@ import errno
 import fcntl
 import json
 import os
+import shlex
 import signal
 import socket
 import stat
@@ -33,7 +34,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio import harness  # noqa: E402
 from factonio.entrypoints import commands_preview_job as entry  # noqa: E402
 from factonio.foundation import git_cli  # noqa: E402
+from factonio.harness import runtime  # noqa: E402
 from factonio.harness.approval import approve_harness  # noqa: E402
+from factonio.harness.dep_snapshot import DepCacheError, probe_line  # noqa: E402
 from factonio.repos import preview_host as host, preview_run as run, preview_space as space  # noqa: E402
 from factonio.harness.runtime import persistent_cache_root  # noqa: E402
 from factonio.repos.preview_recipe import committed_recipe, granted_digests, registered_checkout  # noqa: E402
@@ -44,6 +47,7 @@ LIVE = 'printf \'{"url":"http://127.0.0.1:%s/"}\' "$FACTONIO_PREVIEW_PORT" > "$F
 DUMP = 'env > "$LOG/$1.$FACTONIO_PREVIEW_ID"; pwd > "$LOG/$1-cwd.$FACTONIO_PREVIEW_ID"\n'
 RUNNING = ("starting", "cleaning")
 WAIT_S = 60.0
+needs_process_identity = unittest.skipUnless(Path("/proc/self/stat").exists(), "process identity needs /proc")
 
 
 def until(ready: Callable[[], Any], what: str) -> Any:
@@ -57,10 +61,9 @@ def until(ready: Callable[[], Any], what: str) -> Any:
 
 
 def alive(pid: int) -> bool:
-    try:
-        return Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()[0] != b"Z"
-    except OSError:
-        return False
+    """Whether ``pid`` runs (a zombie does not), asked of ``ps`` so that no host without ``/proc`` calls it dead."""
+    found = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=WAIT_S)
+    return found.stdout.strip()[:1] not in ("", "Z")
 
 
 class HostCase(unittest.TestCase):
@@ -90,7 +93,7 @@ class HostCase(unittest.TestCase):
             entry.main(json.dumps({**request, "lock_fd": lock_fd}))
 
     def script(self, name: str, body: str) -> None:
-        _write(self.repo, f"tools/{name}", f"#!/bin/sh\nLOG={self.log}\n{body}")
+        _write(self.repo, f"tools/{name}", f"#!/bin/sh\nLOG={shlex.quote(str(self.log))}\n{body}")
         (self.repo / "tools" / name).chmod(0o755)
 
     def commit(self, serve: str = LIVE, stop: str = "", *, manifest: Optional[dict[str, Any]] = None,
@@ -169,6 +172,19 @@ class HostCase(unittest.TestCase):
             fcntl.flock(fh, fcntl.LOCK_EX)
             yield
 
+    @contextlib.contextmanager
+    def cleanup_reports(self) -> Iterator[list[Optional[str]]]:
+        """The error each cleanup run reports. The record keeps none of a blocked cleanup."""
+        errors: list[Optional[str]] = []
+        real = pv.finish_cleanup
+
+        def report(*args: Any, **kwargs: Any) -> pv.Review:
+            errors.append(kwargs["error"])
+            return real(*args, **kwargs)
+
+        with mock.patch.object(pv, "finish_cleanup", report):
+            yield errors
+
     def logged(self, name: str) -> list[str]:
         path = self.log / name
         return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
@@ -186,7 +202,7 @@ class TestIsolationDetached(HostCase):
     detached = True
 
     def test_two_previews_of_one_repository_share_nothing(self) -> None:
-        service = f'exec 3>&-; (exec setsid {sys.executable} -c "import os,socket,time; s=socket.create_server(' \
+        service = f'exec 3>&-; (exec setsid {shlex.quote(sys.executable)} -c "import os,socket,time; s=socket.create_server(' \
                   '(\'127.0.0.1\', int(os.environ[\'FACTONIO_PREVIEW_PORT\']))); ' \
                   'open(os.environ[\'FACTONIO_PREVIEW_DATA_DIR\']+\'/pid\',\'w\').write(str(os.getpid())); ' \
                   'time.sleep(600)") </dev/null >/dev/null 2>&1 &\n' \
@@ -373,6 +389,23 @@ class TestIsolation(HostCase):
         with self.assertRaises(ValueError):  # a check that could not run is refused, not skipped
             harness.run_setup_steps(self.repo, [], 1, before_spawn=lambda: None)
 
+    def test_a_probe_gets_only_the_budget_its_authorization_left(self) -> None:
+        clock = mock.Mock(return_value=100.0)
+        for spent, expected in ((0.0, [5.0]), (7.0, [3.0]), (10.0, []), (11.0, [])):
+            with self.subTest(spent=spent), mock.patch.object(runtime, "session_command") as ran, \
+                    mock.patch.object(runtime.time, "monotonic", clock):
+                clock.return_value = 100.0
+
+                def authorize_slowly(now: float = 100.0 + spent) -> None:
+                    clock.return_value = now
+                request = runtime.dep_cache_request(self.repo, [], None, (None, {}, ()), (None, {}), "repo:svc",
+                                                    (100.0, 10.0), authorize_slowly)
+                result = request.run_command(["probe"], self.repo, 5.0)
+                self.assertEqual([call.args[3] for call in ran.call_args_list], expected)
+                if not expected:
+                    with self.assertRaisesRegex(DepCacheError, "probe_failed"):
+                        probe_line(result)
+
     def test_start_and_cleanup_are_authorized_right_before_they_run(self) -> None:
         candidate = self.commit('touch "$LOG/served"\n' + LIVE)
 
@@ -388,15 +421,28 @@ class TestIsolation(HostCase):
         self.assertEqual(list(self.log.iterdir()), [])
         approve_test_repo(self.repo)
         a = self.started(candidate)
-        with mock.patch.object(run, "restore_tracked_files", then_revoked(run.restore_tracked_files)):
+        with mock.patch.object(run, "restore_tracked_files", then_revoked(run.restore_tracked_files)), \
+                self.cleanup_reports() as reported:
             self.assertEqual((a.state, self.stop(a).state), ("ready", "cleanup_blocked"))
         self.assertEqual(self.logged(f"stopped.{a.preview_id}"), [])
+        self.assertEqual(reported, ["The Repository commands this preview uses are not approved."])
+        approve_test_repo(self.repo)
+        b = self.started(candidate, "three")
+        with mock.patch.object(run, "restore_tracked_files", return_value=False), self.cleanup_reports() as reported:
+            self.assertEqual(self.stop(b, "three").state, "cleanup_blocked")
+        self.assertEqual(reported, [run.MOVED])
 
     def test_cleanup_survives_git_state_the_start_left_behind(self) -> None:
         a = self.started(self.commit("git update-index --skip-worktree tools/stop; echo 'touch $LOG/rewritten' > tools/stop\n"
                                      "touch .git/HEAD.lock\n" + LIVE))
         self.assertEqual((a.state, self.stop(a).state), ("ready", "closed"))
         self.assertEqual((self.logged(f"stopped.{a.preview_id}"), (self.log / "rewritten").exists()), (["x"], False))
+
+    def test_cleanup_restores_what_a_sparse_checkout_left_out(self) -> None:
+        a = self.started(self.commit("git sparse-checkout set --no-cone '/*' '!/tools/stop' >&2\n"
+                                     '[ -e tools/stop ] || touch "$LOG/sparse"\n' + LIVE))
+        self.assertEqual((a.state, (self.log / "sparse").exists()), ("ready", True))
+        self.assertEqual((self.stop(a).state, self.logged(f"stopped.{a.preview_id}")), ("closed", ["x"]))
 
     def test_cleanup_runs_only_the_original_approved_recipe(self) -> None:
         a = self.started(self.commit())
@@ -432,8 +478,10 @@ class TestIsolation(HostCase):
             with self.subTest(unit=unit):
                 a = self.started(candidate, unit)
                 damage(space.checkout_dir(a.preview_id))
-                blocked = self.stop(a, unit)
+                with self.cleanup_reports() as reported:
+                    blocked = self.stop(a, unit)
                 self.assertEqual((blocked.state, self.logged(f"stopped.{a.preview_id}")), ("cleanup_blocked", []))
+                self.assertEqual(reported, [run.MOVED])
                 self.assertIn(a.preview_id, space.residue())
                 host.clear_preview(self.ref(unit), a.preview_id, version=blocked.version, confirm=True)
                 self.drain()
@@ -458,6 +506,49 @@ class TestIsolation(HostCase):
             space.reserve_port("c" * 32)
         self.assertTrue(space.discard("a" * 32))
         self.assertEqual(space.residue(), {"b" * 32})
+
+    def test_a_reservation_given_back_during_a_scan_is_skipped(self) -> None:
+        kept, gone = "a" * 32, "b" * 32
+        for preview_id in (kept, gone):
+            space.release(space.reserve_port(preview_id)[1])
+        real = os.readlink
+
+        def vanishing(path: Any, **kwargs: Any) -> str:
+            owner = real(path, **kwargs)
+            if owner == gone:
+                os.unlink(path)
+            return real(path, **kwargs)
+
+        with mock.patch.object(os, "readlink", vanishing):
+            self.assertEqual([owner for _link, owner in space._reservations()], [kept])
+        with mock.patch.object(os, "readlink", side_effect=PermissionError), self.assertRaises(PermissionError):
+            space._reservations()
+
+    def test_a_removal_never_takes_the_port_a_newer_attempt_reserved(self) -> None:
+        """Two removers of one attempt: the slower one has read the old owner when the port is freed and wanted anew."""
+        old, new = "a" * 32, "b" * 32
+        port, held = space.reserve_port(old)
+        space.release(held)
+        link = space._ports_dir() / str(port)
+        real, reserved = space._reservations, threading.Event()
+
+        def reserve() -> None:
+            with mock.patch.object(space, "_bind_loopback", side_effect=lambda: [self._bound(port)]):
+                space.release(space.reserve_port(new)[1])
+            reserved.set()
+
+        def then_freed() -> list[tuple[Path, str]]:
+            found = real()
+            link.unlink()
+            newer.start()
+            self.assertFalse(reserved.wait(0.5), "a port was reserved between the owner check and the unlink")
+            return found
+
+        newer = threading.Thread(target=reserve)
+        with mock.patch.object(space, "_reservations", then_freed):
+            self.assertTrue(space.discard(old))
+        newer.join(WAIT_S)
+        self.assertEqual((reserved.is_set(), os.readlink(link)), (True, new))
 
     def test_a_port_is_free_on_every_loopback_address_or_not_taken(self) -> None:
         for code, kept in ((errno.EADDRINUSE, None), (errno.EADDRNOTAVAIL, 1)):
@@ -559,6 +650,7 @@ class TestTimeoutDetached(HostCase):
             self.assertEqual((self.logged("setup"), self.logged(f"stopped.{preview_id}")), ([], ["x"]))
             self.assertGone(preview_id)
 
+    @needs_process_identity
     def test_a_killed_run_is_reported_once_and_its_command_stopped(self) -> None:
         candidate = self.commit('echo $$ $PPID > "$LOG/pid"; sleep 600\n')
         preview_id = self.start(candidate)
@@ -751,6 +843,7 @@ class TestTimeout(HostCase):
         self.assertIsNone(review.current)
         return review.cleanup[0].preview_id
 
+    @needs_process_identity
     def test_only_a_proven_orphan_is_signalled(self) -> None:
         preview_id = "a" * 32
         record = space.create_attempt(preview_id) / "command"

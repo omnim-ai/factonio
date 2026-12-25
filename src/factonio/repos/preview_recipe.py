@@ -115,5 +115,5 @@ def restore_tracked_files(checkout: Path, sha: str) -> bool:
             (checkout / ".git" / name).unlink(missing_ok=True)
     except OSError:
         return False
-    return run_git(["-c", "core.hooksPath=/dev/null", "read-tree", "--reset", "-u", sha], cwd=checkout, timeout=300,
-                   capture_errors=True, env=clean_git_env()).returncode == 0
+    return run_git(["-c", "core.hooksPath=/dev/null", "read-tree", "--reset", "-u", "--no-sparse-checkout", sha],
+                   cwd=checkout, timeout=300, capture_errors=True, env=clean_git_env()).returncode == 0

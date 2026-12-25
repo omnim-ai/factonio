@@ -7,7 +7,7 @@ Below ``work/preview/`` (``0700``, no fallback; `work_root` never sweeps it and 
 - ``.jobs/<preview_id>.<job>``: held under ``flock`` for the whole life of that run, so a free or missing lock proves
   the run is dead. No process id is trusted for that;
 - ``.ports/<port>``: a symlink whose target text is the preview id. Creating it is the atomic reservation;
-- ``.lock``: held by whoever starts or ends a run, never while a command runs.
+- ``.lock``: held by whoever starts or ends a run, or takes or gives back a port, never while a command runs.
 """
 
 from __future__ import annotations
@@ -180,7 +180,8 @@ def reserve_port(preview_id: str) -> tuple[int, list[socket.socket]]:
             continue
         port = held[0].getsockname()[1]
         try:
-            os.symlink(preview_id, ports / str(port))
+            with action_lock():  # never between the owner check and the unlink of a `discard`
+                os.symlink(preview_id, ports / str(port))
         except FileExistsError:  # reserved by a preview whose service is not listening now
             release(held)
             continue
@@ -192,8 +193,12 @@ def reserve_port(preview_id: str) -> tuple[int, list[socket.socket]]:
 
 
 def _reservations() -> list[tuple[Path, str]]:
-    ports = _ports_dir()
-    return [(ports / name, os.readlink(ports / name)) for name in os.listdir(ports) if (ports / name).is_symlink()]
+    ports, found = _ports_dir(), []
+    for name in os.listdir(ports):
+        with contextlib.suppress(FileNotFoundError):  # given back since it was listed
+            if (ports / name).is_symlink():
+                found.append((ports / name, os.readlink(ports / name)))
+    return found
 
 
 # --- the running command -----------------------------------------------------------------------------------------
@@ -256,12 +261,14 @@ def remove_material(preview_id: str) -> bool:
 
 
 def discard(preview_id: str) -> bool:
-    """Give back everything of an attempt that owes nothing any more; True when nothing is left."""
+    """Give back everything of an attempt that owes nothing any more; True when nothing is left. Never call it under
+    `action_lock`, which it takes."""
     if not remove_temp_dir(attempt_dir(preview_id)):
         return False
-    for link, owner in _reservations():
-        if owner == preview_id:
-            link.unlink(missing_ok=True)
+    with action_lock():  # another remover may have freed the port, and a new attempt may reserve it at any time
+        for link, owner in _reservations():
+            if owner == preview_id:
+                link.unlink(missing_ok=True)
     for job in jobs_of(preview_id):
         (_jobs_dir() / f"{preview_id}.{job}").unlink(missing_ok=True)
     return True

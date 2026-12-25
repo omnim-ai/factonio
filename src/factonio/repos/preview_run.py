@@ -281,8 +281,8 @@ class PreviewRun:
                 self._clean_up_effects(attempt)
             if not space.remove_material(self.preview_id):
                 error = NOT_REMOVED
-        except NotAuthorized:
-            error, granted = MOVED, ()
+        except NotAuthorized as exc:
+            error, granted = str(exc), ()
         except _Failed as exc:
             error, granted = self._error(exc), granted_digests(self.ref)
         except (OSError, ValueError):
