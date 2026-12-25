@@ -8,9 +8,10 @@ action or `reconcile` stores exactly that before anything else. A preview is nev
 from __future__ import annotations
 
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager, nullcontext, suppress
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import Any, Callable, Collection, ContextManager, Iterable, Iterator, Mapping, NamedTuple, NoReturn, Optional
 
 from ..config.config import in_worker_context, list_repos
@@ -34,7 +35,6 @@ from ..trail import read_trail_snapshot
 from ..verification import preview
 from ..verification.preview import Candidate, Lifecycle, Review, UnitRef
 from ..verification.preview_material import MaterialRefused
-from .common import facade
 from .preview_evidence import Evidence, read_evidence
 from .preview_target import (
     BLOCKED_BY_SPECIALIST, UNKNOWN, live_heads, published_revisions, publishes_on_request, target_refusal, withheld,
@@ -48,6 +48,11 @@ INTEGRATION = "This Workstream delivers through an integration branch, which can
 NOT_FOUND = "No such preview."
 _CLOSED = (preview.CLOSED,)
 READ_ATTEMPTS = 3
+
+
+def facade() -> ModuleType:
+    """`common.facade`, without making every other phase's shared module less stable than what it depends on."""
+    return sys.modules[__name__.rpartition(".")[0]]
 
 
 class PreviewError(Exception):

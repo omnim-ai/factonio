@@ -129,6 +129,12 @@ and never writes to a remote. A binding that cannot be established blocks
 Build and delivery. Every publish, landing, restack and base-only update judges the binding again under the locks a change
 takes, board then registry, and holds them through its forge calls ([`repos/pause_gate.py`](../src/factonio/repos/pause_gate.py)).
 
+Verify of such a Workstream is one of two local stages ([`repos/verify_stage.py`](../src/factonio/repos/verify_stage.py)): a Unit
+branch against the local integration branch, or that branch against the default branch at the live upstream tip. Any other
+pair of branches is refused. Each round and its Mechanical Verification receipt record the stage, base commit and binding
+decision they proved, and a local landing counts a round only while all three are still current. Both stages keep the
+Repository's rigor. Only the Unit stage owes no specialist review.
+
 ### Direct owner decisions in Desktop
 
 Every new owner decision or approval ships with a direct Desktop `ActionV2` control through this boundary, unless the feature
@@ -391,7 +397,17 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `guarded_resume.py` (pure) decides whether a saved answer still addresses the exact worker wait it was given for.
   `orchestrator/guarded_resume.py` releases that wait at most once through Hermes's `unblock_task`, on a single-use
   connection whose TEMP trigger vetoes any update the decision does not prove inside the same transaction. It supports
-  only the complete Hermes source sets and the board schema it pins. It is internal: no CLI, API, tool or UI calls it.
+  only the complete Hermes source sets and the board schema it pins. Only `orchestrator/worker_answer.py` calls it.
+- `worker_answers.py` (pure) decides whether the owner can answer a worker's question from its inbox item, serves one
+  action per option (or, once an answer is saved, only its resume) and words every refusal. `POST
+  /v2/inbox/{item_id}/answer` (`dashboard/worker_answer.py`, mounted by `dashboard/plugin_api.py`) refuses a worker
+  before it reads anything. `orchestrator/worker_answer.py` holds the board's spawn lock, so no pause slips past the
+  release. It writes the comment and its reserved `worker_answer` Trail row inside one Hermes board transaction. The
+  Trail commits first, and a row counts only while the exact comment it names is on the Card. Without it, `GET
+  /v2/trail` serves the row as an unconfirmed attempt. The row stores the wait that `guarded_resume` releases, so a
+  retry never rebuilds it. A lost outcome is read back, never sent again. A refused release is read again too: the Card
+  is reported as not resumed only while that question still waits. In the Desktop every Inbox read goes through
+  `api/workerAnswer.ts:readInbox`, so the newest read, not the list drawn last, says what an answered Card shows.
 - `specialists.py` serves a Unit's `specialist_review`, the `specialist_rejection` inbox item and the Repository
   policy view. It never decides a review. Its shell calls `repos/specialist_gate.specialist_reviews`, the reader the
   publication and landing gates use, over the Workstream read's lent `trail.db` / `kanban.db` snapshots. One batch

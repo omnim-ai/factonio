@@ -15,6 +15,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 from urllib.parse import urlencode
 
 from ..foundation.validators import full_sha_or_none, is_full_sha
+from .delivery_target import UNBOUND, DeliveryBinding, VerifyStage, route_problem
 from .panel import local_target_from_body
 from .panel_parts.stamps import (
     BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, card_header_block, classify_phase, has_pr_metadata, panel_roster, parse_json_list,
@@ -292,10 +293,15 @@ def _same_change(row: Mapping[str, Any], build: Mapping[str, Any]) -> bool:
     return _target(row) == _target(build) and _repo(row) == _repo(build)
 
 
-def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]]) -> bool:
+def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]],
+              published: Sequence[Mapping[str, Any]] = ()) -> bool:
     """Whether a ``land_change`` row with result ``merged`` (``landed``: ``repo``, ``branch`` / ``pr_number``) names
-    the Build's target."""
-    return _target(build) is not None and any(_same_change(row, build) for row in landed)
+    the Build's target, or the Change its local branch was published as at exactly its head (``published``: ``repo``,
+    ``pr_number``, ``head_branch``, ``head_sha``). A later head of that branch is new work, which has not landed."""
+    head = _head(build.get("recorded_head")) or _head(build.get("live_head"))
+    links = [p for p in published if head is not None and _head(p.get("head_sha")) == head
+             and _target(build) == ("branch", p.get("head_branch")) and _repo(p) == _repo(build)]
+    return any(_target(own) is not None and _same_change(row, own) for own in (build, *links) for row in landed)
 
 
 def published_build(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
@@ -321,31 +327,74 @@ def recorded_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]
 def needs_live_head(build: Mapping[str, Any], facts: Mapping[str, Any]) -> bool:
     """Whether resume may read the Build's live branch: only a Build that recorded no head and has no land record."""
     return (recorded_head(build, facts.get("restacks") or ()) is None
-            and not is_landed(build, facts.get("landed") or ()))
+            and not is_landed(build, facts.get("landed") or (), facts.get("published") or ()))
 
 
-def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any], completed: frozenset[tuple[Any, ...]],
-                 failed: frozenset[tuple[Any, ...]]) -> tuple[str, Optional[str]]:
-    """``(start | skip | failed | unknown, head or reason)`` for the newest done Build of one Unit; a Build whose
+def _due_stage(build: Mapping[str, Any], bind: DeliveryBinding) -> VerifyStage:
+    """The stage and base a due Build is verified at under ``bind``, the binding its Workstream has now (it may have been
+    set, or changed, after the Build finished). A combined round's base is left to Verify: the default branch."""
+    if bind.state != "bound" or build.get("branch") is None:
+        return VerifyStage(binding_revision=bind.consent_revision, base_branch=build.get("base_branch"))
+    if build["branch"] == bind.branch:
+        return VerifyStage("combined", bind.revision)
+    return VerifyStage("unit", bind.revision, bind.branch)
+
+
+def _due_builds(facts: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """``builds`` as Verify judges them now, each with its ``stage`` (`_due_stage`) and that stage's base. A Build on the
+    integration branch itself owes the combined round, which has no Unit, so only the newest of them owes one."""
+    staged = [{**b, "stage": _due_stage(b, _binding(facts))} for b in facts.get("builds") or ()]
+    combined = [b for b in staged if b["stage"].stage == "combined"]
+    newest = max(combined, key=lambda b: str(b.get("completed_at") or ""), default=None)
+    return [{**b, "base_branch": b["stage"].base_branch, "unit": None if b is newest else b.get("unit")}
+            for b in staged if b is newest or b not in combined]
+
+
+def _binding(facts: Mapping[str, Any]) -> DeliveryBinding:
+    bind: DeliveryBinding = facts.get("binding") or UNBOUND
+    return bind
+
+
+def _counting(records: Any, stage: VerifyStage, facts: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The recorded rounds or results of ``stage`` under the current binding (`route_problem`). An unknown binding cannot
+    be compared, so all of them count: Verify itself refuses whatever is still due."""
+    unknown = _binding(facts).state == "unknown"
+    return [r for r in records or () if unknown or route_problem(r, stage) is None]
+
+
+def _newest_combined(facts: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The newest combined round of the integration branch bound now, whatever its binding (at most one)."""
+    bind = _binding(facts)
+    return [r for r in facts.get("rounds") or () if bind.state == "bound" and r.get("stage") == "combined"
+            and r.get("branch") == bind.branch][:1]
+
+
+def _branch_moved_on(build: Mapping[str, Any], head: str, facts: Mapping[str, Any]) -> bool:
+    """Whether the integration branch had a combined round at another head since ``build`` finished on it: a round at the
+    Build's older head would replace that newer proof."""
+    return build["stage"].stage == "combined" and any(
+        _head(r.get("head_sha")) != head and str(r.get("ts") or "") >= str(build.get("completed_at") or "")
+        for r in _counting(_newest_combined(facts), build["stage"], facts))
+
+
+def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any]) -> tuple[str, Optional[str]]:
+    """``(start | skip | failed | unknown, head or reason)`` for one of `_due_builds`; a Build whose
     target (branch or Change) is unknown cannot be verified, so it refuses rather than being skipped."""
     if _target(build) is None:
         return "unknown", (f"build {build.get('card_id')} recorded no target (branch or Change) to verify; record "
                            "its target, then resume again")
-    if is_landed(build, facts.get("landed") or ()):
+    if is_landed(build, facts.get("landed") or (), facts.get("published") or ()):
         return "skip", None
     head = recorded_head(build, facts.get("restacks") or ()) or _head(build.get("live_head"))
     if head is None:
         return "unknown", (f"build {build.get('card_id')} recorded no head and its branch cannot be resolved; "
                            "restore the branch, then resume again")
     key = verification_key(build, head)
-    if key in completed:
+    completed = _counting(facts.get("completed"), build["stage"], facts)
+    if key in {verification_key(r, r.get("head_sha")) for r in completed} or _branch_moved_on(build, head, facts):
         return "skip", None
+    failed = mv_failed_keys(_counting(facts.get("mv_results"), build["stage"], facts))
     return ("failed", head) if key in failed else ("start", head)
-
-
-def _round_keys(facts: Mapping[str, Any]) -> frozenset[tuple[Any, ...]]:
-    keys = (verification_key(v, v.get("head_sha")) for v in facts.get("completed") or ())
-    return frozenset(k for k in keys if k is not None)
 
 
 def mv_failed_keys(results: Sequence[Mapping[str, Any]]) -> frozenset[tuple[Any, ...]]:
@@ -360,11 +409,22 @@ def mv_failed_keys(results: Sequence[Mapping[str, Any]]) -> frozenset[tuple[Any,
     return frozenset(k for k, outcome in newest.items() if outcome == "fail")
 
 
+def _combined_step(facts: Mapping[str, Any], plan: Mapping[str, Any]) -> list[str]:
+    """The ``next_steps`` line of the bound integration branch's newest combined round when it does not count, unless this
+    resume starts one: usually no Build names that round, so resume cannot."""
+    bound = _binding(facts).branch
+    if any(s["branch"] == bound for s in plan["start"]):
+        return []
+    return [f"The combined Verification round of integration branch {bound!r} against {r['base_branch']!r} did not complete, "
+            f"or the binding changed since, and resume starts no combined round; verify {bound!r} against "
+            f"{r['base_branch']!r} again."
+            for r in _newest_combined(facts)
+            if not (r["complete"] and _counting([r], VerifyStage("combined", _binding(facts).revision), facts))]
+
+
 def _plan_builds(facts: Mapping[str, Any], plan: dict[str, Any]) -> None:
-    completed = _round_keys(facts)
-    failed = mv_failed_keys(facts.get("mv_results") or ())
-    for build in facts.get("builds") or ():
-        verdict, value = _due_verdict(build, facts, completed, failed)
+    for build in _due_builds(facts):
+        verdict, value = _due_verdict(build, facts)
         if verdict == "unknown":
             plan["unknown"].append(value)
         elif verdict == "failed":
@@ -372,9 +432,8 @@ def _plan_builds(facts: Mapping[str, Any], plan: dict[str, Any]) -> None:
             plan["next_steps"].append(f"Mechanical Verification failed for build {build['card_id']} at its head; "
                                       "fix it before Verification can start.")
         elif verdict == "start":
-            plan["start"].append({"card_id": build["card_id"], "repo": build.get("repo"), "branch": build.get("branch"),
-                                  "pr_number": build.get("pr_number"), "head_sha": value,
-                                  "base_branch": build.get("base_branch"), "unit": build.get("unit")})
+            plan["start"].append({"card_id": build["card_id"], "head_sha": value,
+                                  **{k: build.get(k) for k in ("repo", "branch", "pr_number", "base_branch", "unit")}})
 
 
 def _superseded(facts: Mapping[str, Any], plan: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -392,7 +451,7 @@ def _superseded(facts: Mapping[str, Any], plan: Mapping[str, Any]) -> list[dict[
 
 NO_LONGER_DUE = "Its Build is no longer due (a newer Build, a land record or a completed round settled it)."
 SUPERSEDED_REASON = ("Resume starts a fresh full Verification round for this Card's Unit and head; this Card belongs "
-                     "to an earlier round that never completed.")
+                     "to an earlier round that never completed or was of another integration binding.")
 
 
 def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
@@ -404,9 +463,10 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
     Cards); ``builds`` (`newest_builds` with ``card_id``, ``repo``, ``branch`` / ``pr_number``, ``base_branch``,
     ``unit``, ``recorded_head``, ``completed_at`` and, only when `needs_live_head`, ``live_head``); ``completed``
     (``repo``, target, ``unit``, ``head_sha`` of each round whose `round_card_ids` are all ``done``); ``rounds``
-    (every recorded round's identity and ``card_ids``) with ``done_verify`` (ids of the ``done`` Verify Cards);
-    ``landed``; ``restacks``; ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
-    ``pending_decisions``. A Unit is due at its recorded head unless it landed or a completed round exists there.
+    (every recorded round's identity, ``base_branch``, ``ts``, ``complete`` and ``card_ids``, newest first) with ``done_verify`` (ids of the ``done`` Verify Cards);
+    ``binding`` (the Workstream's `DeliveryBinding` now); ``landed`` and ``published`` (`is_landed`); ``restacks``; ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
+    ``pending_decisions``. Rounds and results also carry the ``stage`` and ``binding_revision`` they recorded, and count
+    only for the ones a Build has now. A Unit is due at its recorded head unless it landed or a completed round counts there.
     ``failed`` lists the Builds whose newest Mechanical Verification result at that identity is a failure. Resume approves nothing: pending decisions are only reported.
     """
     own, reason = set(facts.get("own") or ()), invalidated_reason(facts.get("pause_id"))
@@ -417,6 +477,7 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
         "released": list(facts.get("held") or ()), "start": [], "failed": [], "unknown": [], "next_steps": [],
         "unblock": stopped}
     _plan_builds(facts, plan)
+    plan["next_steps"] += _combined_step(facts, plan)
     plan["invalidated"] += _superseded(facts, plan)
     archived = {i["card_id"] for i in plan["invalidated"]}
     plan["next_steps"] += [f"Verify Card {c['card_id']} was blocked waiting for the owner ({c['block_reason']}); "

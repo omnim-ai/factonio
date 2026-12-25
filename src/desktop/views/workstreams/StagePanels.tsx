@@ -2,7 +2,7 @@
 // Verification, a served Retry assessment and Merge Gate, each rendering only served fields.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
-import { actionId, isOwnerGate } from '../../api/actions'
+import { ANSWER_ACTIONS, actionId, isOwnerGate } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { useDesignOutcome } from '../../api/designOutcome'
 import { RETRY_STAGE } from '../../api/routes'
@@ -48,9 +48,12 @@ export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_m
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word
 }
 
+/** The Design step's own decisions: an owner gate has its own card, and a worker's question is answered only beside its
+ * options (`WorkerAnswer`). */
+const isDesignAct = (a: ActionV2): boolean => !isOwnerGate(a) && !ANSWER_ACTIONS.has(a.kind)
 const designActs = (actions: readonly ActionV2[], item: InboxItemV2 | undefined): readonly ActionV2[] => {
-  const own = actions.filter(a => !isOwnerGate(a))
-  return own.length > 0 ? own : (item?.actions ?? []).filter(a => !isOwnerGate(a))
+  const own = actions.filter(isDesignAct)
+  return own.length > 0 ? own : (item?.actions ?? []).filter(isDesignAct)
 }
 
 /** The design decision: the workstream's served actions (else its item's); while its item needs you, its sentence and

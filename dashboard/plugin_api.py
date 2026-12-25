@@ -76,6 +76,7 @@ _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_dr
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
 _integration_branch = importlib.import_module(f"{_DASHBOARD}.dashboard.integration_branch")
+_worker_answer = importlib.import_module(f"{_DASHBOARD}.dashboard.worker_answer")
 _rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
@@ -93,13 +94,10 @@ _kanban_db = _validation.kanban_db
 _serialize_repo = _repo_views.serialize_repo
 _repo_defaults = _repo_views.repo_defaults
 _safe_overlap_rebase_policy = _repo_views.safe_overlap_rebase_policy
-_kick_summary_drainer = _v1_reads.kick_summary_drainer
-_kick_gate_refresh = _v1_reads.kick_gate_refresh
+_kick_summary_drainer, _kick_gate_refresh = _v1_reads.kick_summary_drainer, _v1_reads.kick_gate_refresh
 _HUMAN_DECISION_FIELDS = _change_actions.HUMAN_DECISION_FIELDS
-_PUBLISH_FIELDS = _change_actions.PUBLISH_FIELDS
-_LAND_FIELDS = _change_actions.LAND_FIELDS
-_REFRESH_GATE_FIELDS = _change_actions.REFRESH_GATE_FIELDS
-_COUNTERSIGN_FIELDS = _change_actions.COUNTERSIGN_FIELDS
+_PUBLISH_FIELDS, _LAND_FIELDS = _change_actions.PUBLISH_FIELDS, _change_actions.LAND_FIELDS
+_REFRESH_GATE_FIELDS, _COUNTERSIGN_FIELDS = _change_actions.REFRESH_GATE_FIELDS, _change_actions.COUNTERSIGN_FIELDS
 _PANEL_EVALUATE_FIELDS = _control_actions.PANEL_EVALUATE_FIELDS
 PANEL_ID_RE = _control_actions.PANEL_ID_RE
 _V2_DECISION_FIELDS = _v2_writes.V2_DECISION_FIELDS
@@ -803,7 +801,13 @@ def v2_inbox(request: Request):
 
 
 def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) -> dict[str, Any]:
-    return _inbox_read(session_id, focus_session)[1]
+    return dict(_worker_answer.serve(_inbox_read(session_id, focus_session)[1]))
+
+
+def _load_item(wanted: str) -> Optional[dict[str, Any]]:
+    if not _projection_inbox.is_item_id(wanted):
+        raise _v2_error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
+    return next((i for i in _load_inbox(None)["items"] if i.get("id") == wanted), None)
 
 
 def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) -> tuple[Any, dict[str, Any]]:
@@ -867,19 +871,16 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     throttled}``; ``403`` worker context, ``404`` unknown or closed item, ``409 not_recheckable``, ``422`` malformed
     id or any body key but ``confirmed``, ``503`` unreadable store."""
     _v2_query(request, ())
-    if not _projection_inbox.is_item_id(item_id):
-        raise _v2_error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
     registry = _v2_store(_projection_repos.read_registry)
-
-    def load_item(wanted: str) -> Optional[dict[str, Any]]:
-        return next((i for i in _load_inbox(None)["items"] if i.get("id") == wanted), None)
-
     try:
         with _as_v2_error():
-            body = _v2_store(lambda: _control_actions.recheck_blocker(item_id, payload, load_item, registry))
+            body = _v2_store(lambda: _control_actions.recheck_blocker(item_id, payload, _load_item, registry))
     except _control_actions.RecheckRefused as exc:
         raise _v2_error(exc.status, exc.code, exc.message) from None
     return _v2_public(_schemas.InterventionRecheckResponse, body)
+
+
+_worker_answer.mount(router, lambda wanted: _v2_store(lambda: _load_item(wanted)), _as_v2_error, _v2_query, _v2_error)
 
 
 def _refuse_rejection_caller(request: Request) -> None:

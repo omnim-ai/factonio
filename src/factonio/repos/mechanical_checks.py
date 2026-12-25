@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Collection, Iterable, Mapping, Optional
 
-from ..foundation.vocabulary import BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, canonical_or_legacy
-from ..verification.panel import valid_mechanical_checks_receipt
+from ..verification.panel import BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, canonical_or_legacy, valid_mechanical_checks_receipt
 from ..verification.panel_parts.stamps import CODE_TASK_KEYS, evidence_id, mechanical_checks_row_matches
 
 

@@ -239,7 +239,8 @@ def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: 
                          "full Verify")
     builds = require_current_build(tasks, binding)
     _outlast_second([b for b in builds if str(b["id"]) != binding["parent"]])
-    live = prove_target(repo, request.change_id, binding)  # may wait for a forge, so before the settings are held
+    # May wait for a forge, so before the settings are held.
+    live = prove_target(repo, request.change_id, binding, row["evidence"])
     with _settings_held(repo) as repo:
         ctx, entry = _plan(repo, request, row, roster, binding, live, session_id, board)
         budget, epoch = _guard_limit(workstream, board, repo, binding["unit"], tasks, runs)

@@ -69,6 +69,7 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("countersign_rejection", "Rejection countersigned", "human", "attention"),
     DecisionType("dismiss_rejection", "Dismissed rejection", "human", "key"),
     DecisionType("undo_rejection_dismissal", "Undid dismissal", "human", "key"),
+    DecisionType("worker_answer", "Worker question answered", "human", "key"),
     DecisionType("journey_contract_acceptance", "Journey loosening accepted", "human", "attention"),
     DecisionType("harness_approval", "Harness approval", "human", "key"),
     DecisionType("merge_only_request", "Merge-only Build limit reached", "lifecycle", "attention"),
@@ -198,6 +199,12 @@ def classify(code: str, actor: Optional[str] = None, evidence: Optional[Mapping[
     elif isinstance(kind, str) and kind in NON_ENACTING_KINDS:
         category, importance = "human", "key" if importance == "attention" else importance
     return Classification(canonical, label, category, importance)
+
+
+def answer_outcome(saved: bool) -> tuple[str, str]:
+    """``(label, result)`` a ``worker_answer`` row is shown with. The row commits before the comment that makes the
+    answer count, so only a ``saved`` one (its comment is on the Card) was answered."""
+    return (classify("worker_answer").label, "recorded") if saved else ("Worker answer attempt", "unconfirmed")
 
 
 def classify_result(code: Any) -> tuple[str, str]:
