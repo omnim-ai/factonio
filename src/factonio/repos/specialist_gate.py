@@ -629,14 +629,10 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
 
 
 def _live_review(entry: dict[str, Any], error: Optional[str], reviewers: list[dict[str, Any]], revision: Optional[str],
-                 req: Mapping[str, Any], lent: tuple[Any, ...], trail_conn: Any
-                 ) -> tuple[dict[str, Any], Optional[GoverningRound]]:
-    """One unlanded request's review with its private keys and its `GoverningRound` (``None``: no readable round with a
-    reviewer)."""
-    gathered: Gathered = (error, False, [], {}, [])
-    if error is None:
-        gathered = _request_gathered(*lent)
-        reviewers, revision = _owed(entry, gathered, req["target_base"], reviewers, revision, trail_conn)
+                 req: Mapping[str, Any], lent: tuple[Any, ...], trail_conn: Any) -> tuple[dict[str, Any], Optional[GoverningRound]]:
+    """One unlanded request's review with its private keys, and its `GoverningRound` when a readable round has a reviewer."""
+    gathered: Gathered = _request_gathered(*lent) if error is None else (error, False, [], {}, [])
+    reviewers, revision = _owed(entry, gathered, req["target_base"], reviewers, revision, trail_conn)
     review = _assemble(entry, req["target"], reviewers, revision, gathered, live_head=req["live_head"],
                        target_base=req["target_base"])
     if deciding := _deciding_runs(review, gathered[3]):
