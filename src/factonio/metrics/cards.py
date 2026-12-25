@@ -19,7 +19,7 @@ from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Collection, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 from ..config.config import infer_model_vendor
 from ..foundation.store_kanban import (
@@ -32,21 +32,21 @@ from ..foundation.store_kanban import (
     query_workstreams_cards,
     read_snapshot,
 )
-from ..trail import merge_live_gates, merge_only_card_ids, workstream_closure_marks_from_trail
+from ..trail import merge_live_gates, workstream_closure_marks_from_trail
 from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 from ..foundation.validators import is_full_sha
 from ..verification.panel_parts.stamps import card_header_block
+from .card_scope import read_retry_records
 from .workstream_closure import workstream_closure
-from ..verification.merge_only import repair_cards
 from ..verification.panel import (
     card_verdict,
     classify_phase,
     parse_arena_tag,
     parse_json_dict,
     parse_panel_tag,
-    summarize_unit_retries,
     text_or_none,
 )
+from ..verification.retry_charges import NO_RECORDS, RetryRecords, unit_retries
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
 from .card_memo import (CardMemo, decode_run_metadata, decoded_metadata, header_once, known_cards, remember_cards,
                         header_stamps, pr_runs, target_run, targets_once, with_units, workstream_mode_once)
@@ -283,11 +283,11 @@ def _unit_projection(
     planned_units: Optional[int] = None,
     marks: Optional[Mapping[str, Any]] = None,
     inputs_sink: Optional[dict[str, Any]] = None,
-    merge_only: Collection[str] = (),
+    records: RetryRecords = NO_RECORDS,
 ) -> dict[str, Any]:
     """``{closed, closed_reason, waiting_reason, units}`` over a full workstream snapshot (`workstream_closure` of the
     trail ``marks``; its keyword inputs fill ``inputs_sink``, each card with its ``runs``); ``None`` fails
-    closed (never ``closed``). The Decision Trail's ``merge_only`` Builds are no Retry."""
+    closed (never ``closed``). The Decision Trail's ``records`` say which Builds and reruns are Retries."""
     if snapshot is None:
         return {"closed": False, "closed_reason": None, "waiting_reason": None, "units": {}}
     rows, runs = with_units(snapshot[0], memo), snapshot[1]
@@ -296,7 +296,7 @@ def _unit_projection(
     closure = workstream_closure(**inputs)
     if inputs_sink is not None:
         inputs_sink.update(inputs, cards=[{**row, "runs": runs.get(row["id"], [])} for row in rows])
-    by_unit = summarize_unit_retries(repair_cards(rows, merge_only), runs, max_retries=max_retries)["by_unit"]
+    by_unit = unit_retries(rows, runs, records, max_retries=max_retries)["by_unit"]
     return {
         "closed": closure["closed"] is True,
         "closed_reason": closure["reason"],
@@ -371,7 +371,7 @@ def _resolve_workstreams(
             snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
     lent = lent_trail_conn(trail_conn)
     trail_modes = _facade().workstream_modes_from_trail(workstream_ids, db_path=trail_db, **lent)
-    merge_only = merge_only_card_ids(conn=trail_conn, db_path=trail_db) if workstream_ids else frozenset()
+    records = read_retry_records(conn=trail_conn, db_path=trail_db) if workstream_ids else NO_RECORDS
     runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
     registry, default_max = registry_snapshot() if workstream_ids else ({}, None)
     repos = registry if registry is not None else {}
@@ -415,7 +415,7 @@ def _resolve_workstreams(
         entry["planned_units"] = define_planned_units(snapshot, mode, memo)
         entry.update(_unit_projection(
             snapshot, mode=mode, report_exists=entry["report_exists"], max_retries=entry["max_retries"],
-            merged_prs=entry["merged_prs"], memo=memo, planned_units=entry["planned_units"], marks=marks.get(workstream), merge_only=merge_only,
+            merged_prs=entry["merged_prs"], memo=memo, planned_units=entry["planned_units"], marks=marks.get(workstream), records=records,
             inputs_sink=None if closure_inputs is None else closure_inputs.setdefault(workstream, {}),
         ))
         rows = governing.get(workstream, [])
@@ -500,9 +500,9 @@ def _load_thread_cards(
         workstream_ids = sorted({str(c["workstream"]) for c in result["cards"] if c.get("workstream")} | queried | scope_workstreams)
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee, strict=strict, memo=memo)
         complete = _complete_live_cards(conn, result["cards"], snapshots, assignee, strict=strict, memo=memo)
-    merge_only = merge_only_card_ids(conn=trail_conn, db_path=trail_db)
+    records = read_retry_records(conn=trail_conn, db_path=trail_db)
     charges = {cid: charge for rows, runs in filter(None, snapshots.values()) for cid, charge in
-               summarize_unit_retries(repair_cards(with_units(rows, memo), merge_only), runs)["by_card"].items()}
+               unit_retries(with_units(rows, memo), runs, records)["by_card"].items()}
     for card in result["cards"]:
         card["retries"] = charges.get(str(card["id"]), 0)
     page_ids = {id(c) for c in result["cards"]}

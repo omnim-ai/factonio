@@ -493,7 +493,7 @@ class TestSpecialistsListCli(unittest.TestCase):
         self.assertIn("invalid choice", err)
         from factonio.entrypoints.commands_specialists import SPECIALISTS_ACTIONS
 
-        self.assertEqual(SPECIALISTS_ACTIONS, ("list", "status", "set", "remove"))
+        self.assertEqual(SPECIALISTS_ACTIONS, ("list", "status", "set", "remove", "rerun"))
         with isolated_hermes_home() as home:
             before = self._registry(home, POLICY)
             for argv in (("list", "acme/svc", "sdk-compat"), ("list", "acme/svc", "--confirm"),

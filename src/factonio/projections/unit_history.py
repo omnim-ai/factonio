@@ -12,7 +12,8 @@ from its own evidence, so a new Build, a policy change or a later review never r
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.hook_accounting import FORMAL_KIND
@@ -31,7 +32,8 @@ from ..repos.specialist_gate import SIGNED_ROUNDS, UNSHOWN_HISTORY
 from ..trail.live_progress import REQUIRED_HARNESS_KEY
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.merge_only import repair_cards
-from ..verification.panel import summarize_unit_retries
+from ..verification.panel import classify_phase_from_card, parse_unit_slug
+from ..verification.retry_charges import NO_RECORDS, RetryRecords, unit_retries
 from .workstream_units import CHECK_STAGE, QUEUED, WorkstreamFacts, ai_status, card_stage, run_seconds, unit_plan
 
 Run = Mapping[str, Any]  # one kanban run of a Card: ``started_at``, ``ended_at``, ``outcome`` (+ budget evidence)
@@ -300,17 +302,34 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
     return out
 
 
+def implicit_charges(cards: Sequence[Mapping[str, Any]], records: RetryRecords) -> dict[str, int]:
+    """What the Build guard charges each Card of a Workstream with an unstamped Build, from all its ``cards`` with their
+    ``runs`` (served Cards carry no Verdict history to tell a free Build by); ``{}`` when every Build is stamped."""
+    if not any(classify_phase_from_card(c) == "build" and c.get("unit") is None for c in cards):
+        return {}
+    return dict(unit_retries(cards, {c["id"]: c["runs"] for c in cards}, records, implicit_unit=True)["by_card"])
+
+
 def retry_used(plan: Sequence[RoundPlan], runs: Mapping[str, Sequence[Run]],
-               budgets: Mapping[str, Mapping[str, Any]], merge_only: Collection[str] = ()) -> int:
-    """Build retries the Unit consumed: the stamped `summarize_unit_retries` entry (archived executions included) of
-    its newest Build counted in one, else the implicit Unit of its own Builds; ``0`` without a Build. ``merge_only``
-    Builds are no Retry."""
-    builds = repair_cards([rnd.build for rnd in plan if rnd.build is not None], merge_only)
+               budgets: Mapping[str, Mapping[str, Any]], records: RetryRecords = NO_RECORDS,
+               charges: Mapping[str, int] = MappingProxyType({})) -> int:
+    """Retries the Unit consumed: the stamped `unit_retries` entry (archived executions included) of its newest Build
+    counted in one, else the implicit Unit of its own Builds, each at its `implicit_charges` ``charges``. ``records``: its
+    merge-only Builds are no Retry and each of its specialist reruns is one, also without a Build."""
+    builds = repair_cards([rnd.build for rnd in plan if rnd.build is not None], records.merge_only)
     entry = next((budgets[i] for i in (str(b.get("id")) for b in reversed(builds)) if i in budgets), None)
     if entry is None and builds:
         ids = {str(b.get("id")) for b in builds}
-        entry = next((e for e in summarize_unit_retries(builds, runs, implicit_unit=True)["by_unit"].values()
+        entry = next((e for e in unit_retries(builds, runs, records, implicit_unit=True)["by_unit"].values()
                       if ids & {str(i) for i in e["card_ids"]}), None)
+        if entry is not None and ids <= set(charges):
+            reruns = entry["retries"] - (entry["executions"] - 1)  # ``executions`` never counts a rerun
+            return int(reruns + sum(charges[i] for i in ids))
+    if entry is None and not builds and records.reruns:
+        cards = [c for rnd in plan for c in rnd.cards]
+        units = {c["unit"] if "unit" in c else parse_unit_slug(c.get("body")) for c in cards}
+        entry = next((e for e in unit_retries(cards, runs, records, implicit_unit=True)["by_unit"].values()
+                      if e["unit"] in units), None)
     return int(entry["retries"]) if entry is not None else 0
 
 
@@ -371,7 +390,7 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     mechanical = [round_mechanical(f) for f in found]
     reruns = (sum(len(row[0]["earlier_runs"]) for rnd, row in zip(plan, cards, strict=True) if rnd.build is not None)
               + sum(len(f.earlier) for f in found if f.governing is not None) + sum(len(r.superseded) for r in plan))
-    used = retry_used(plan, facts.runs, facts.budgets, facts.merge_only)
+    used = retry_used(plan, facts.runs, facts.budgets, facts.retries, facts.charges)
     if used == 0 and reruns == 0:
         return UnitHistory(cards, mechanical, None)
     max_retries = facts.meta.get("max_retries")

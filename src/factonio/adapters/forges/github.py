@@ -471,9 +471,12 @@ class GitHubForgeAdapter:
             raise ForgeError("gh pr list returned a pull request without its base branch; refusing a partial list")
         return rows if base is None else tuple(r for r in rows if r.base_branch == base)
 
-    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
+    def list_changes(
+        self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
+    ) -> tuple[ChangeSummary, ...]:
         args = ["pr", "list", "--repo", self._repo_arg(repo), "--state", "all", "--limit", str(MAX_LIST + 1),
-                "--json", _LISTED_FIELDS]
+                "--json", _LISTED_FIELDS,
+                *([] if head_branch is None else ["--head", validate_branch_field(head_branch, "head_branch")])]
         rows = tuple(_listed(repo, row) for row in json_list(self._gh(repo, args), "gh pr list"))
         if len(rows) > MAX_LIST:
             raise ForgeError(f"gh pr list found more than {MAX_LIST} pull requests; refusing a partial list")

@@ -154,7 +154,8 @@ def _create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str
         board=ctx["board"],
         completion_contract="local-only",
         resume_of=ctx.get("resume_of"),
-        idempotency_key=_resume_key(ctx, lane),
+        idempotency_key=ctx.get("held_key") or _resume_key(ctx, lane),
+        initial_status="blocked" if ctx.get("held_key") else "running",  # held until its rerun is recorded
     )
 
 
