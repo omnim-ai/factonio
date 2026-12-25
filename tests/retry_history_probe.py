@@ -41,6 +41,49 @@ class RetryBoard(review.FindingRetryCase):
         self.start(retry)
         return retry
 
+    def later_retry(self, home: Any, *, carried: bool = True, published: bool = False, linked: bool = True
+                    ) -> tuple[str, str]:
+        """``(the running second Retry, the Unit key of the round it repairs)``: round 1 is local, round 2 is on a new
+        local branch or, ``published``, on Change 7. ``carried``: a finding of round 1 is still open; an unlinked Retry
+        owes only that one. Use inside ``self.factory(publish_policy="ask")``."""
+        repo, head = review.TestFindingRetryBinding.local_repo(self, home)  # type: ignore[arg-type]
+        first = {"branch": "feat/x", "base_branch": "main"}
+        review_1 = self.rejecting_round(str(self.spawned()["task_id"]), head, first, first, ["one", "two"])
+        out = self.spawned(seed_branch="feat/x", parents=[review_1])
+        branch, owed = str(out["branch_name"]), [f"{review_1}#1", f"{review_1}#2"]
+        review._git(repo, "checkout", "-q", branch)
+        review._write(repo, "a.py", "a = 3\n")
+        head = review._commit_all(repo, "round 2")
+        review._git(repo, "checkout", "-q", "main")
+        second = {"branch": branch, "base_branch": "main"}
+        prior = [{"id": owed[0], "status": "fixed", "evidence": "ran it"},
+                 {"id": owed[1], "status": "open" if carried else "fixed", "evidence": "ran it"}]
+        review_2 = self.rejecting_round(
+            str(out["task_id"]), head, second, {"change_id": 7} if published else second, ["three"] if linked else [],
+            corrections=[{"finding_ids": owed[:1], "scope": "s", "proof": "p"}], prior_findings=prior)
+        retry = str(self.spawned(**({"parents": [review_2]} if linked else {}),
+                                 **({"seed_branch": branch} if linked and not published else {}))["task_id"])
+        self.assertEqual(owed[1] in review.parse_mandatory_findings(review._bodies()[retry]), carried)
+        self.start(retry)
+        return retry, UNIT_KEY if published else f"local:{branch}"
+
+    def spawned(self, **extra: Any) -> dict[str, Any]:
+        out = review._call_tool(self.tools, "factonio_spawn_build", repo=review.REPO, workstream=review.WS, title="B",
+                                body="b", unit="u1", **extra)
+        self.assertIs(out["ok"], True, out)
+        return dict(out)
+
+    def rejecting_round(self, build: str, head: str, delivered: dict[str, Any], reviewed: dict[str, Any], issues: list[str],
+                        *, corrections: Any = (), prior_findings: Any = ()) -> str:
+        """Finish ``build`` on its local branch and reject it; the Code Check's id."""
+        review._complete(build, {"repo": review.REPO, "head_sha": head, "corrections": list(corrections), **delivered})
+        cards = self.verify(build, head_sha=head, **reviewed)
+        self.report(cards["behavior"], head_sha=head)
+        self.report(cards["code"], "reject", [{**review.CODE, "rule": i, "issue": i} for i in issues], head_sha=head,
+                    prior_findings=list(prior_findings))
+        self.edit("UPDATE tasks SET created_at = created_at - 10")
+        return cards["code"]
+
     def start(self, card_id: str) -> None:
         self.edit("UPDATE tasks SET status = 'running' WHERE id = ?", card_id)
 
@@ -65,14 +108,14 @@ class RetryBoard(review.FindingRetryCase):
             got[name] = response.json()
         [row] = [w for w in got["list"]["workstreams"] if w["workstream"] == review.WS]
         detail = got["detail"]
-        self.assertEqual([(u["key"], u["retry_summary"]) for u in row["units"]],
-                         [(u["key"], u["retry_summary"]) for u in detail["units"]])
+        self.assertEqual([(u["key"], u["badge"], u["retry_summary"]) for u in row["units"]],
+                         [(u["key"], u["badge"], u["retry_summary"]) for u in detail["units"]])
         return {
             "repo": (status["workstreams"][review.WS]["repo"], detail["repo"]),
             "targets": {c["id"]: c["pr"] and f"{c['pr']['repo']}#{c['pr']['number']}" for c in status["cards"]},
             "units": {u["key"]: [[c["id"] for c in r["cards"]] for r in u["rounds"]] for u in detail["units"]},
             "retry": {u["key"]: u["retry_summary"] for u in detail["units"]},
-            "states": {u["key"]: u["state"] for u in detail["units"]},
+            "states": {u["key"]: (u["state"], u["badge"]) for u in detail["units"]},
             "attention": (row["needs_you_count"], detail["needs_you_count"],
                           [i["sentence"] for i in got["inbox"]["items"] if i["lane"] != "handled"]),
         }

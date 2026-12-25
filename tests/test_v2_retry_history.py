@@ -811,6 +811,15 @@ class TestRetryHistoryOnARealBoard(unittest.TestCase):
             self.board.edit("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", build, retry)
             self.board.assert_one_unit(retry, self.board.surfaces())
 
+    def test_a_later_retry_joins_the_current_round_while_it_owes_an_earlier_rounds_finding(self):
+        for kw in ({}, {"carried": False}, {"published": True}, {"published": True, "linked": False}):
+            with self.subTest(**kw), self.board.factory(publish_policy="ask") as home:
+                retry, current = self.board.later_retry(home, **kw)
+                seen = self.board.surfaces()
+                self.assertEqual([k for k, rounds in seen["units"].items() if retry in sum(rounds, [])], [current],
+                                 "the Retry left the round it repairs")
+                self.assertEqual((seen["states"][current], seen["targets"][retry]), (("running", "Building"), None))
+
     def test_a_contradictory_handoff_names_no_change_and_the_repository_stays(self):
         from tests import test_non_code_findings as review
 
@@ -873,6 +882,62 @@ class TestRetryGrouping(unittest.TestCase):
                 self.assertEqual(key(*cards), "card:t_r")
         self.assertEqual(key(bound, seven, merged=[{"repo": "acme/svc", "number": 7}]), "card:t_r")
 
+    def test_earlier_rounds_of_one_lineage_are_history_and_unconnected_branches_are_rivals(self):
+        from factonio.metrics.workstream_summary.core import card_unit_key
+
+        def rounds(*steps: tuple[str, Any, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+            """``b_<name>`` delivered on a branch and its review ``v_<name>`` of that branch or of a Change number."""
+            out: dict[str, dict[str, Any]] = {}
+            for at, (name, reviewed, build) in enumerate(steps):
+                local = {"local_target": {"repo": "acme/svc", "branch": name.rstrip("_"), "head_sha": SHA}}
+                target = {"pr": {"repo": "acme/svc", "number": reviewed}} if reviewed else local
+                for cid, phase, kw in ((f"b_{name}", "build", {**local, **build}),
+                                       (f"v_{name}", "verify-code", {"parents": [f"b_{name}"], **target})):
+                    out[cid] = {"id": cid, "phase": phase, "unit": "u1", "repo_stamp": "acme/svc", "parents": [],
+                                "created_at": at, **kw}
+            return out
+
+        def key(cards: dict[str, dict[str, Any]], merged: Any = (), **kw: Any) -> str:
+            retry = {"id": "r", "phase": "build", "unit": "u1", "repo_stamp": "acme/svc", "parents": [], "created_at": 9, **kw}
+            found = {card_unit_key(retry, dict(order), merged_prs=merged)
+                     for order in ([*cards.items(), ("r", retry)], [("r", retry), *reversed(cards.items())])}
+            self.assertEqual(len(found), 1)  # no order decides
+            return found.pop()
+
+        one = ("one", None, {})
+        linked, seeded = ("two", None, {"parents": ["v_one"]}), ("two", None, {"seed_branch": "one"})
+        both: dict[str, Any] = {"retry_sources": ["v_one", "v_two"]}
+        for second in (linked, seeded, ("two", None, {"retry_sources": ["v_one"]})):
+            with self.subTest(second=second):
+                cards = rounds(one, second)
+                self.assertEqual(key(cards, **both), "local:two")
+                self.assertEqual(key(cards, parents=["v_two"], retry_sources=["v_one"]), "local:two")
+                self.assertEqual(key(cards, seed_branch="two", retry_sources=["v_one"]), "local:two")
+                self.assertEqual(key(cards, retry_sources=["v_one"]), "local:two")
+                self.assertEqual(key(cards, parents=["v_one"]), "local:one")  # a link says which round
+        self.assertEqual(key(rounds(one, linked), retry_sources=["v_one"], created_at=0.5), "local:one")
+        # A published round, then a local repair of it reviewed as the same Change again.
+        again = rounds(("one", 7, {}), linked, ("three", 7, {"parents": ["v_two"]}))
+        self.assertEqual(key(again, retry_sources=["v_one", "v_two", "v_three"]), "pr:acme/svc#7")
+        self.assertEqual(key(again, merged=[{"repo": "acme/svc", "number": 7}], **both, parents=["v_three"]), "card:r")
+
+        fork = rounds(one, linked, ("three", None, {"parents": ["v_one"]}))
+        alone = {
+            "unconnected branches": (rounds(one, ("two", None, {})), both),
+            "unconnected publication": (rounds(one, ("two", 7, {})), both),
+            "two repairs of one round": (fork, {"retry_sources": ["v_two", "v_three"]}),
+            "an unlinked Retry of a forked round": (fork, {"retry_sources": ["v_one"]}),
+            "two connected Changes": (rounds(("one", 7, {}), ("two", 8, {"parents": ["v_one"]})), both),
+            "a branch of another Unit": (rounds(one, ("two", None, {"parents": ["v_one"], "unit": "u2"})), both),
+            "a branch of another repository": (
+                rounds(one, ("two", None, {"parents": ["v_one"], "repo_stamp": "demo/app", "local_target": {
+                    "repo": "demo/app", "branch": "two", "head_sha": SHA}})), both),
+            "a seed branch nobody delivered": (rounds(one), {"seed_branch": "gone"}),
+        }
+        for name, (cards, kw) in alone.items():
+            with self.subTest(name):
+                self.assertEqual(key(cards, **kw), "card:r")
+
     def test_a_retrys_sources_come_from_one_well_formed_header_stamp(self):
         from factonio.metrics.card_memo import header_stamps
 
@@ -884,6 +949,8 @@ class TestRetryGrouping(unittest.TestCase):
         ):
             with self.subTest(header=header):
                 self.assertEqual(header_stamps(header).get("retry_sources"), want)
+        self.assertEqual(header_stamps("- Seed branch: `feat/x`\n")["seed_branch"], "feat/x")
+        self.assertNotIn("seed_branch", header_stamps("- Seed branch: `feat/x`\n- Seed branch: `feat/y`\n"))
 
     def test_a_workstream_repository_comes_from_headers_only(self):
         from factonio.metrics.card_repos import observation_workstream_repos, resolve_workstream_repo
