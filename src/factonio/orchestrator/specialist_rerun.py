@@ -10,11 +10,13 @@ until repeating the request releases its Card.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from functools import partial
 from typing import Any, Optional
 
-from ..config.config import in_worker_context, kanban_spawn_lock, resolve_repo_max_retries, resolve_repo_slug
+from ..config.config import in_worker_context, kanban_spawn_lock, repos_store_lock, resolve_repo_slug, settings_lock
 from ..config.config.specialists import brief_sha256, model_selection
 from ..foundation.store_kanban import (
     CardStateUnknown, check_card_creation, find_idempotent_task, open_board, query_workstream_cards,
@@ -22,12 +24,9 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import decision_request_fingerprint
 from ..foundation.vocabulary import RERUN_OWNER_ONLY_ERROR, RERUN_SPECIALIST_DECISION
-from ..metrics.card_scope import read_retry_records
 from ..repos.specialist_gate import SpecialistStoreUnavailableError, recorded_subject
 from ..trail import IdempotencyConflictError, keyed_decision, log_decision_idempotent, specialist_reruns
-from ..verification.merge_only import repair_cards
-from ..verification.retry_assessment import amendment_done, assessment_awaiting, bound_decision, build_assessment
-from ..verification.retry_charges import epoch_charges, unit_retries
+from ..verification.retry_assessment import assessment_awaiting, build_assessment
 from ..verification.rounds import (
     RERUN_ACTORS, RERUN_RESULT, SubjectClaim, build_rerun_evidence, rerun_refusal, rerun_round_id, round_binding,
 )
@@ -35,9 +34,9 @@ from ..verification.specialist_rerun import (
     RerunPins, RerunRequest, parse_request, pins_problem, rerun_allowance, reviewer_problem,
 )
 from .common import facade
-from .guards import require_current_build, unit_label
-from .rerun_target import governing_receipt, prove_target
-from .retry_limit import RetryLimitReached, assessment_state, resolved_mode, retry_decision_rows
+from .guards import load_unit_retry_context, require_current_build, unit_label
+from .rerun_target import ProvenTarget, governing_receipt, prove_target, same_registration
+from .retry_limit import RetryLimitReached, assessment_state
 from .run_documents import review_input_digests
 from .specialists import create_specialist_card, policy_reviewers, specialist_plan
 from .verify import create_verify_card, verify_context
@@ -55,15 +54,31 @@ def rerun_specialist(args: Mapping[str, Any], *, actor: str, plugin_ctx: Any = N
     if actor not in RERUN_ACTORS:
         raise ValueError("unknown rerun origin")
     request = parse_request(args)
-    repo = facade().get_repo(request.repo)
-    if repo is None:
-        raise ValueError(f"Repository {request.repo!r} is not registered with Factonio.")
     with state_unknown_boundary(request.workstream), kanban_spawn_lock(resolve_kanban_db_path(board)):
         try:
+            repo = _registered(request.repo)  # read under the lock: an edit saved while this request waited counts
             with open_board(board) as conn:
                 return _replayed(conn, repo, request, actor) or _admit(conn, repo, request, actor, session_id, board)
         except (sqlite3.Error, OSError, SpecialistStoreUnavailableError) as exc:
             raise CardStateUnknown(f"the rerun's records cannot be read or written ({exc})", request.workstream) from exc
+
+
+def _registered(spec: str) -> Row:
+    repo = facade().get_repo(spec)
+    if repo is None:
+        raise ValueError(f"Repository {spec!r} is not registered with Factonio.")
+    return repo
+
+
+@contextlib.contextmanager
+def _settings_held(judged: Row) -> Iterator[Row]:
+    """The Repository's entry as it is now, held still until the attempt is recorded: no edit of its policy, models or
+    Retry limit lands in between. ``ValueError`` when it no longer is the Repository and checkout ``judged`` names."""
+    with settings_lock(), repos_store_lock():
+        repo = _registered(str(judged["slug"]))
+        if not same_registration(repo, judged):
+            raise ValueError("the Repository's registration changed while this request was checked; repeat the request")
+        yield repo
 
 
 def _receipt(row: Row, *, replayed: bool) -> dict[str, Any]:
@@ -120,10 +135,9 @@ def _discard(conn: Any, card_id: str) -> None:
         facade().logger.warning("factonio rerun: held Card %s could not be archived", card_id)
 
 
-def _plan(repo: Row, request: RerunRequest, row: Row, roster: Row, binding: Row, session_id: Optional[str],
-          board: Optional[str]) -> tuple[dict[str, Any], Row]:
+def _plan(repo: Row, request: RerunRequest, row: Row, roster: Row, binding: Row, live: ProvenTarget,
+          session_id: Optional[str], board: Optional[str]) -> tuple[dict[str, Any], Row]:
     """``(context, Card plan entry)`` of the replacement, once every input is proven the one the round reviewed."""
-    live = prove_target(repo, request.change_id, binding)
     ctx = verify_context(dict(repo), request.workstream, binding["target"].get("pr_number"), live.local,
                          head_sha=binding["head_sha"], impl_card_id=binding["parent"], run_hint=None,
                          session_id=session_id, board=board, gate=governing_receipt(repo, binding), unit=binding["unit"])
@@ -147,23 +161,16 @@ def _plan(repo: Row, request: RerunRequest, row: Row, roster: Row, binding: Row,
 
 
 def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optional[str],
-                 builds: list[dict[str, Any]], tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
+                 tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
     """``({retries, max_retries}, budget epoch)`` of the Unit once one more specialist rerun is spent, or
     `RetryLimitReached` (`specialist_rerun.rerun_allowance`), starting or reusing the one assessment Card when the limit
     can be assessed. An assessment of the newest Build the owner has not decided on is waited for below the limit too.
     Must run under `kanban_spawn_lock`, after every other check: only a valid request may start an assessment."""
-    limit, records = resolve_repo_max_retries(repo), read_retry_records()
-    if records.reruns is None:
+    limit, entry, tasks, builds, _, decision, amended, mode, reruns = load_unit_retry_context(workstream, repo, unit, tasks, runs)
+    if reruns is None:
         raise ValueError("trail.db is unreadable; the Retries this Unit used are unknown.")
-    entry = unit_retries(tasks, runs, records, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
-    tasks = repair_cards(tasks, records.merge_only)
-    builds, mode, used = repair_cards(builds, records.merge_only), resolved_mode(workstream, tasks, runs), \
-        int((entry or {}).get("retries") or 0)
-    decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
-                              tasks=tasks, runs=runs) if builds else None
-    allowance = rerun_allowance(
-        builds, runs, limit, decision, entry=entry, amendment_done=amendment_done(tasks, decision, workstream, unit),
-        mode=mode, epoch_used=0 if decision is None else epoch_charges(records, workstream, unit, decision["id"]))
+    used = int((entry or {}).get("retries") or 0)
+    allowance = rerun_allowance(builds, runs, limit, decision, entry=entry, amendment_done=amended, mode=mode, epoch_used=reruns)
     payload: dict[str, Any] = {"unit": unit, "retries_used": used, "max_retries": limit, "assessment_task_id": None,
                                "decision_id": decision["id"] if decision else None, "awaiting": allowance.awaiting}
     waiting = build_assessment(tasks, unit, str(builds[-1]["id"])) if builds else None
@@ -179,6 +186,23 @@ def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optiona
                             f"{payload['awaiting']}{card}).", payload)
 
 
+def _commit(conn: Any, repo: Row, request: RerunRequest, actor: str, ctx: dict[str, Any], entry: Row,
+            evidence: Callable[..., dict[str, Any]]) -> Row:
+    """Create the held Card of the planned reviewer ``entry`` and append its row (``evidence`` of a ``card_id``)."""
+    ctx["held_key"] = f"specialist-rerun:{request.round_id}:{request.reviewer_id}:{request.expected_attempt + 1}"
+    left_over = find_idempotent_task(resolve_kanban_db_path(ctx["board"]), ctx["held_key"])
+    if left_over is not None:  # this attempt is not recorded, so its Card is an interrupted request's
+        _discard(conn, left_over)
+    card_id = create_specialist_card(ctx, conn, entry, create_verify_card)
+    try:
+        return log_decision_idempotent(
+            RERUN_SPECIALIST_DECISION, **_append_fields(repo, request, actor, card_id), evidence=evidence(card_id=card_id),
+            request_evidence=request.terms(ctx["unit"], str(repo["slug"])), idempotency_key=request.idempotency_key)[0]
+    except BaseException:
+        _discard(conn, card_id)
+        raise
+
+
 def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: Optional[str],
            board: Optional[str]) -> dict[str, Any]:
     workstream = request.workstream
@@ -190,34 +214,26 @@ def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: 
     row, roster, decided = recorded_subject(repo, target, SubjectClaim(workstream=workstream, unit=request.unit))
     if row["id"] != request.round_id:
         raise ValueError(f"Verify round {row['id']} decides this Unit now, not {request.round_id}; read its status again")
+    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
+    if status != "ok":
+        raise CardStateUnknown(f"kanban.db is {status}", workstream)
     reviewer = next((r for r in decided if r["id"] == request.reviewer_id), None)
-    refusal = rerun_refusal(reviewer, state=str((reviewer or {}).get("state")), expected_attempt=request.expected_attempt)
+    card = next((t for t in tasks if reviewer is not None and t["id"] == reviewer["card_id"]), {})
+    refusal = rerun_refusal(reviewer, state=str((reviewer or {}).get("state")), expected_attempt=request.expected_attempt,
+                            card_status=card.get("status"))
     if refusal is not None or reviewer is None:
         raise ValueError(refusal)
     binding = round_binding(row, roster, str(repo["repo"]))
     if binding["workstream"] != workstream:
         raise ValueError(f"Verify round {row['id']} does not belong to Workstream {workstream}")
-    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
-    if status != "ok":
-        raise CardStateUnknown(f"kanban.db is {status}", workstream)
-    builds = require_current_build(tasks, binding)
-    ctx, entry = _plan(repo, request, row, roster, binding, session_id, board)
-    budget, epoch = _guard_limit(workstream, board, repo, binding["unit"], builds, tasks, runs)
-    ctx["held_key"] = f"specialist-rerun:{row['id']}:{request.reviewer_id}:{request.expected_attempt + 1}"
-    left_over = find_idempotent_task(resolve_kanban_db_path(board), ctx["held_key"])
-    if left_over is not None:  # this attempt is not recorded, so its Card is an interrupted request's
-        _discard(conn, left_over)
-    card_id = create_specialist_card(ctx, conn, entry, create_verify_card)
-    try:
-        recorded, _ = log_decision_idempotent(
-            RERUN_SPECIALIST_DECISION, **_append_fields(repo, request, actor, card_id),
-            evidence=build_rerun_evidence(
-                binding=binding, reviewer=reviewer, change_id=request.change_id, prior_attempt=request.expected_attempt,
-                prior_card_id=reviewer["card_id"], card_id=card_id, budget_epoch=epoch, budget=budget),
-            request_evidence=request.terms(binding["unit"], str(repo["slug"])), idempotency_key=request.idempotency_key)
-    except BaseException:
-        _discard(conn, card_id)
-        raise
-    _release(conn, workstream, card_id)
-    facade().auto_subscribe_task(conn, card_id, session_id=ctx["session_id"])
+    require_current_build(tasks, binding)
+    live = prove_target(repo, request.change_id, binding)  # may wait for a forge, so before the settings are held
+    with _settings_held(repo) as repo:
+        ctx, entry = _plan(repo, request, row, roster, binding, live, session_id, board)
+        budget, epoch = _guard_limit(workstream, board, repo, binding["unit"], tasks, runs)
+        recorded = _commit(conn, repo, request, actor, ctx, entry, partial(
+            build_rerun_evidence, binding=binding, reviewer=reviewer, change_id=request.change_id,
+            prior_attempt=request.expected_attempt, prior_card_id=reviewer["card_id"], budget_epoch=epoch, budget=budget))
+    _release(conn, workstream, recorded["card_id"])
+    facade().auto_subscribe_task(conn, recorded["card_id"], session_id=ctx["session_id"])
     return _receipt(recorded, replayed=False)

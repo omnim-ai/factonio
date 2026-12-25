@@ -25,8 +25,8 @@ from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag, parse_specialist_stamp
 from ..verification.review_correction import REVIEWED_BASE
 from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
-                                   RoundRecord, RoundSubject, RoundTarget, decide_round, effective_roster,
-                                   rerun_round_id, review_key, review_pins, with_controlling_cards)
+                                   RoundRecord, RoundSubject, RoundTarget, controlling_evidence, decide_round,
+                                   rerun_round_id, review_key, review_pins)
 from ..verification.specialist_rerun import live_replacement
 from .common import effective_ui
 from .mechanical_verify import git_ok, mv_base_ref
@@ -181,14 +181,8 @@ def _with_attempts(record: RoundRecord, row: Mapping[str, Any], reruns: Sequence
                    repo: str) -> RoundRecord:
     """``record`` naming each reviewer's controlling Card, and every attempt's among its Cards. A reviewer whose
     attempts contradict each other has none, so its active round is never returned as whole."""
-    mine, roster = [r for r in reruns if rerun_round_id(r) == record.decision_id], parse_roster(record.evidence.get("specialists"))
-    if not mine or roster is None:
-        return record
-    found = effective_roster(row, roster, mine, repo=repo)
-    evidence = with_controlling_cards(record.evidence, found["reviewers"])
-    broken = {r["id"] for r in found["reviewers"] if r["attempts_error"] or found["attempts_error"]}
-    evidence["specialists"] = {**evidence["specialists"], "reviewers": [
-        {**r, "card_id": None, "start_error": None} if r["id"] in broken else r for r in evidence["specialists"]["reviewers"]]}
+    mine = [r for r in reruns if rerun_round_id(r) == record.decision_id]
+    evidence = controlling_evidence(row, parse_roster(record.evidence.get("specialists")), mine, repo=repo)
     return replace(record, evidence=evidence, card_ids=tuple(dict.fromkeys(
         (*record.card_ids, *(str(r["card_id"]) for r in mine)))))
 

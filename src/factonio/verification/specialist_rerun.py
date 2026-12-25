@@ -11,6 +11,7 @@ the ones it reviewed, and whether its Unit has a Retry left for it (`retry_charg
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
@@ -34,7 +35,8 @@ FULL_VERIFY = "run a fresh full Verify"
 
 @dataclass(frozen=True)
 class RerunRequest:
-    """One request as every surface makes it. ``unit`` ``None``: the one Unit reviewed on the target."""
+    """One request as every surface makes it. ``unit`` ``None``: the one Unit reviewed on the target. ``why`` is the
+    public reason; ``why_sha256`` tells reasons apart that read the same once their sensitive text is withheld."""
 
     repo: str
     workstream: str
@@ -44,12 +46,14 @@ class RerunRequest:
     round_id: str
     expected_attempt: int
     why: str
+    why_sha256: str
     idempotency_key: Optional[str]
 
     def terms(self, unit: Optional[str], slug: str) -> dict[str, Any]:
-        """What an idempotency key is bound to besides the reason and the origin, for the resolved ``unit``."""
+        """What an idempotency key is bound to besides the public reason and the origin, for the resolved ``unit``."""
         return {"repo": slug, "workstream": self.workstream, "unit": unit, "change_id": self.change_id,
-                "reviewer_id": self.reviewer_id, "round_id": self.round_id, "expected_attempt": self.expected_attempt}
+                "reviewer_id": self.reviewer_id, "round_id": self.round_id, "expected_attempt": self.expected_attempt,
+                "why_sha256": self.why_sha256}
 
 
 REQUEST_FIELDS = ("repo", "workstream", "unit", "change_id", "reviewer_id", "round_id", "expected_attempt", "why",
@@ -62,13 +66,15 @@ def _change_id(value: Any) -> int | str:
     return validate_change_id(value)
 
 
-def _why(value: Any) -> str:
-    """The reason as every reader may show it: a secret, URL or host path in it is never recorded."""
+def _why(value: Any) -> tuple[str, str]:
+    """``(why, why_sha256)``: the reason as every reader may show it (a secret, URL or host path in it is never recorded)
+    and the digest of the trimmed reason as given. The digest only ever enters the one-way request fingerprint."""
     require_clean_str(value, "why", non_empty=True)
     text = str(value).strip()
     if len(text) > MAX_RERUN_WHY_CHARS:
         raise ValueError(f"why must be 1 to {MAX_RERUN_WHY_CHARS} characters long")
-    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)[:MAX_RERUN_WHY_CHARS]
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)[:MAX_RERUN_WHY_CHARS], digest
 
 
 def parse_request(args: Mapping[str, Any]) -> RerunRequest:
@@ -83,11 +89,12 @@ def parse_request(args: Mapping[str, Any]) -> RerunRequest:
     if type(attempt) is not int or attempt < 1:
         raise ValueError("expected_attempt must be a positive integer")
     unit, key = args.get("unit"), args.get("idempotency_key")
+    why, why_sha256 = _why(args.get("why"))
     return RerunRequest(
         repo=str(args["repo"]).strip(), workstream=validate_workstream_slug(args.get("workstream")),
         unit=None if unit is None else validate_unit_slug(unit), change_id=_change_id(args.get("change_id")),
         reviewer_id=reviewer, round_id=validate_decision_id(args.get("round_id"), "round_id"), expected_attempt=attempt,
-        why=_why(args.get("why")), idempotency_key=None if key is None else validate_idempotency_key(key))
+        why=why, why_sha256=why_sha256, idempotency_key=None if key is None else validate_idempotency_key(key))
 
 
 # --- Unchanged inputs --------------------------------------------------------------------------------------------------
@@ -171,9 +178,13 @@ class RerunAllowance(NamedTuple):
 
 
 def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int], decision: Optional[Row], *,
-                    entry: Optional[Row], amendment_done: bool, mode: Any, epoch_used: int) -> RerunAllowance:
+                    entry: Optional[Row], amendment_done: bool, mode: Any,
+                    epoch_used: Optional[int]) -> RerunAllowance:
     """The Unit's allowance over its Build Cards ``builds`` (oldest first), its `unit_retries` ``entry`` and its governing
-    Retry-limit ``decision``; ``epoch_used`` is `epoch_charges` of that decision."""
+    Retry-limit ``decision``; ``epoch_used`` is `epoch_charges` of that decision (``None``: unknown,
+    so nothing is left)."""
+    if epoch_used is None:
+        return RerunAllowance(False, "the Retries specialist reruns spent cannot be read", awaiting="none")
     if type(max_retries) is not int or max_retries < 1:
         return RerunAllowance(False, f"max_retries {max_retries!r} is not a positive integer", awaiting="none")
     effect = None if decision is None else decision_effect(mode, decision["choice"])

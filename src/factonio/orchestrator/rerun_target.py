@@ -36,6 +36,11 @@ def _unproven(what: str, exc: BaseException) -> ValueError:
     return ValueError(f"{what} could not be proven on its forge ({scrub_public(str(exc))}); nothing was started")
 
 
+def same_registration(repo: Row, judged: Row) -> bool:
+    """Whether ``repo`` still is the Repository, forge and checkout ``judged`` named."""
+    return (repo_identity(repo), repo["path"]) == (repo_identity(judged), judged["path"])
+
+
 def _rows(repo: Row, decision: str) -> list[dict[str, Any]]:
     spellings = repo_spellings(repo)
     return [r for r in query_decisions_by_name(decision, include_superseded=False) if r["repo_slug"] in spellings]

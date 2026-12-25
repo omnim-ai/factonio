@@ -871,6 +871,19 @@ def with_controlling_cards(evidence: Row, reviewers: Optional[Iterable[Row]]) ->
         for r in roster["reviewers"]]}}
 
 
+def controlling_evidence(row: Row, roster: Optional[Row], records: Sequence[Row], *, repo: str) -> Row:
+    """The ``spawn_verify`` evidence of ``row`` naming each reviewer's controlling Card, from its parsed ``roster`` and the
+    ``records`` naming the round. A reviewer whose attempts contradict each other has none: the round is never whole."""
+    recorded = _object(row.get("evidence"))
+    if not records or roster is None:
+        return recorded
+    found = effective_roster(row, roster, records, repo=repo)
+    evidence = with_controlling_cards(recorded, found["reviewers"])
+    broken = {r["id"] for r in found["reviewers"] if r["attempts_error"] or found["attempts_error"]}
+    return {**evidence, "specialists": {**evidence["specialists"], "reviewers": [
+        {**r, "card_id": None, "start_error": None} if r["id"] in broken else r for r in evidence["specialists"]["reviewers"]]}}
+
+
 # --- What a signature covers, and what may be replaced -----------------------------------------------------------------
 
 
@@ -893,9 +906,10 @@ def review_generation(round_id: Any, reviewers: Iterable[Row]) -> Optional[str]:
         f"sg1_{hashlib.sha256(_canonical([str(round_id), attempts]).encode('utf-8')).hexdigest()[:32]}"
 
 
-def rerun_refusal(reviewer: Optional[Row], *, state: str, expected_attempt: Any) -> Optional[str]:
+def rerun_refusal(reviewer: Optional[Row], *, state: str, expected_attempt: Any, card_status: Any = None) -> Optional[str]:
     """Why the recorded evidence admits no replacement of ``reviewer`` (its decided row; ``None``: not on the roster)
-    in ``state``, else ``None``. Live pins, pause and budget are the caller's to check."""
+    in ``state``, else ``None``; ``card_status`` is its controlling Card's. Live pins, pause and budget are the caller's
+    to check."""
     if reviewer is None or not reviewer.get("attempts"):
         return "the reviewer is not on the roster of this Verify round"
     current = reviewer.get("controlling_attempt")
@@ -903,6 +917,9 @@ def rerun_refusal(reviewer: Optional[Row], *, state: str, expected_attempt: Any)
         return "the reviewer's recorded attempts are contradictory; run a fresh full Verify"
     if type(expected_attempt) is not int or expected_attempt != current:
         return f"Attempt {current} controls this review now; read its status again"
+    if state == "pending" and card_status == "blocked":  # it may still be answered, so only the owner ends it
+        return (f"Attempt {current} is pending: its Card {reviewer.get('card_id')} is blocked and will not end by itself. "
+                "Unblock it to let it finish, or archive it and repeat this request")
     if state not in RERUNNABLE_STATES:
         return f"Attempt {current} is {state}; only a settled attempt of a current round can be rerun"
     return None

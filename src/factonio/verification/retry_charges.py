@@ -26,6 +26,7 @@ class RetryRecords(NamedTuple):
 
 
 NO_RECORDS = RetryRecords()
+UNKNOWN_RETRIES = "the Retries this Unit used cannot be read"
 _UNKNOWN: Any = object()
 
 
@@ -45,9 +46,13 @@ def _charges(record: Row, workstream: str, unit: Optional[str]) -> bool:
     return str(record.get("workstream") or "") == workstream and _unit_of(record) in (unit, _UNKNOWN)
 
 
-def epoch_charges(records: RetryRecords, workstream: str, unit: Optional[str], decision_id: str) -> int:
-    """The Retries reruns of the Unit spent from the fresh limit of the owner decision ``decision_id``."""
-    return RERUN_CHARGE * sum(1 for r in records.reruns or () if _charges(r, workstream, unit)
+def epoch_charges(records: RetryRecords, workstream: str, unit: Optional[str],
+                  decision_id: Optional[str]) -> Optional[int]:
+    """The Retries reruns of the Unit spent from the fresh limit of the owner decision ``decision_id`` (``None``: from the
+    first limit); ``None`` when the reruns are unreadable, which is never zero."""
+    if records.reruns is None:
+        return None
+    return RERUN_CHARGE * sum(1 for r in records.reruns if _charges(r, workstream, unit)
                               and (not isinstance(r.get("evidence"), Mapping) or r["evidence"].get("budget_epoch") == decision_id))
 
 
@@ -91,5 +96,15 @@ def build_budget(entry: Optional[Row], max_retries: Optional[int]) -> tuple[bool
         return True, ""
     allowed, reason = check_unit_retry_budget({**entry, "executions": entry["retries"] + 1}, max_retries)
     if allowed and entry["retries_remaining"] is None:
-        return False, "the Retries this Unit used cannot be read"
+        return False, UNKNOWN_RETRIES
     return allowed, reason
+
+
+def fresh_budget(stamped: Sequence[Row], runs: Any, max_retries: Optional[int], reruns: int) -> tuple[bool, str]:
+    """`panel.check_unit_retry_budget` over only the Builds ``stamped`` with one owner decision, plus the ``reruns``
+    charged to it (`epoch_charges`): dispatcher re-runs spend it, proven interruptions do not."""
+    if type(max_retries) is not int or max_retries <= 0:
+        return False, f"max_retries {max_retries!r} is not a positive integer"
+    entries = summarize_unit_retries(stamped, runs, max_retries=max_retries, implicit_unit=True)["by_unit"]
+    entry = next(iter(entries.values()), None)
+    return check_unit_retry_budget(entry and {**entry, "executions": entry["executions"] + reruns}, max_retries)

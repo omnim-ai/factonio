@@ -5,9 +5,9 @@ from __future__ import annotations
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
 from ..metrics import card_scope, define_planned_units, merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
@@ -16,6 +16,7 @@ from ..trail import (
 )
 from ..foundation.validators import safe_workstream_dirname
 from ..harness import resolve_holdout_scope, walk_scenarios
+from ..metrics.card_scope import read_retry_records
 from ..metrics.workstream_closure import workstream_closure
 from ..verification.panel import (
     card_targets,
@@ -25,9 +26,12 @@ from ..verification.findings_ledger import (
     GROUP_OPEN_CODE, build_findings_ledger, has_build_card, ledger_groups, open_non_code_only,
     render_findings_ledger, review_reports, unfinished_verify_cards, unit_builds,
 )
+from ..verification.merge_only import repair_cards
 from ..verification.retry_assessment import (
-    PROMISE_APPROVAL_DECISION, AmendmentStamps, early_wait, promise_approved, repeated_blockers, stamp_repeated_blockers,
+    PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, AmendmentStamps, amendment_done, bound_decision, early_wait,
+    promise_approved, repeated_blockers, stamp_repeated_blockers,
 )
+from ..verification.retry_charges import RetryRecords, build_budget, epoch_charges, unit_retries
 from .common import facade
 
 
@@ -274,6 +278,58 @@ def require_current_build(tasks: list[dict[str, Any]], binding: Mapping[str, Any
                    or builds[-1].get("status") not in ("done", "archived", "cancelled")):
         raise ValueError(f"Build Card {builds[-1]['id']} follows this Verify round; run a fresh full Verify once it is done")
     return unit
+
+
+class RetryContext(NamedTuple):
+    """What one more Retry of a Unit is judged on. ``limit`` / ``entry``: `unit_retry_entry`; ``tasks`` / ``builds``: the
+    Workstream's Cards and the Unit's Builds without merge-only ones; ``budget``: `build_budget` of ``entry``;
+    ``decision``: the owner's governing Retry-limit decision, ``amended``: its amendment is done; ``mode``:
+    `resolved_mode`; ``reruns``: what specialist reruns spent from that decision's fresh limit (``None``: unreadable)."""
+
+    limit: Optional[int]
+    entry: Optional[Mapping[str, Any]]
+    tasks: list[dict[str, Any]]
+    builds: list[dict[str, Any]]
+    budget: tuple[bool, str]
+    decision: Optional[dict[str, Any]]
+    amended: bool
+    mode: Optional[str]
+    reruns: Optional[int]
+
+
+def retry_decision_rows(workstream: str) -> list[dict[str, Any]]:
+    """The Workstream's ``retry_limit_decision`` rows in Decision Trail append order; ``ValueError`` if unreadable."""
+    try:
+        return query_decisions_in_append_order((RETRY_LIMIT_DECISION,), workstream=workstream)
+    except (sqlite3.Error, OSError, ValueError):
+        raise ValueError("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
+
+
+def resolved_mode(workstream: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> Optional[str]:
+    """The Workstream's resolved mode, as its closure reads it (`workstream_mode`: start evidence first)."""
+    return workstream_mode(workstream, closure_cards(tasks, runs), runs, None)[0]
+
+
+def unit_retry_entry(repo: Mapping[str, Any], unit: Optional[str], tasks: list[dict[str, Any]], runs: Mapping[str, Any],
+                     records: RetryRecords) -> tuple[Optional[int], Optional[dict[str, Any]]]:
+    """``(Retry limit of the Repository, the Unit's `unit_retries` entry)``."""
+    limit = resolve_repo_max_retries(repo)
+    return limit, unit_retries(tasks, runs, records, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
+
+
+def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Optional[str], tasks: list[dict[str, Any]],
+                            runs: Mapping[str, Any]) -> RetryContext:
+    """The `RetryContext` a Build and a specialist rerun of ``unit`` share, over the Workstream's Cards ``tasks``. Must run
+    under `kanban_spawn_lock`."""
+    records = read_retry_records()
+    limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
+    tasks = repair_cards(tasks, records.merge_only)
+    builds = unit_builds(tasks, unit)
+    decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
+                              tasks=tasks, runs=runs) if builds else None
+    reruns = epoch_charges(records, workstream, unit, None if decision is None else str(decision["id"]))
+    return RetryContext(limit, entry, tasks, builds, build_budget(entry, limit), decision,
+                        amendment_done(tasks, decision, workstream, unit), resolved_mode(workstream, tasks, runs), reruns)
 
 
 def keep_wait(board: Optional[str], card: Mapping[str, Any], repeats: list[str]) -> None:

@@ -259,12 +259,14 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 
 `hermes factonio specialists rerun` (owner, `--confirm`) and `factonio_rerun_specialist` (Orchestrator) start one fresh isolated Card for one reviewer of the round `specialists status` shows. Nothing else runs again.
 
-- Any ended attempt can be replaced, whatever its result and role. A pending one cannot. `--round-id` and `--expected-attempt` must name the deciding round and its controlling attempt.
+- Any ended attempt can be replaced, whatever its result and role. A pending one cannot. If its Card is `blocked` (Hermes gave up on it, or it waits for an answer), unblock it to let it finish, or archive it and repeat the request. `--round-id` and `--expected-attempt` must name the deciding round and its controlling attempt.
 - The new Card reads exactly what the round read. The head, base, required policy revision, Specification and Design must be unchanged. So must this reviewer's role, brief and model, and the round's own Mechanical Verification receipt must still be valid. The Change must be open, and neither landed nor queued to merge. Otherwise the request is refused and a fresh full Verify is due. A renamed reviewer or another reviewer's advisory edit does not matter.
 - Every accepted rerun spends one Retry of the Unit, once, whatever becomes of its Card. A refusal costs nothing. Builds and reruns share `max_retries`. At the limit the request starts or names the Unit's Retry-limit assessment.
 - The reason (1 to 4000 characters) is recorded with secrets, URLs and host paths withheld, and is never shown to the reviewer.
 - Repeating the exact request with the same `--idempotency-key` returns the first receipt with `replayed: true`. If a request was interrupted, repeat it: a recorded attempt then starts, and an unrecorded Card is archived.
+- The policy, models and Retry limit that count are the ones saved when the attempt is recorded, not when it was requested.
 - While a rerun is active, a full Verify of the same target is refused with `blocked_by: state_unknown`.
+- `hermes factonio resume` treats a round whose required controlling attempt is unfinished as unfinished: it archives that Card and starts one fresh full round. The spent Retry stays spent.
 
 ### Owner countersign of failing specialist reviewers
 

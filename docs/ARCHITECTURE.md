@@ -165,6 +165,8 @@ board's `kanban_spawn_lock`, the lock Build, Verify, publication and landing wri
 `rerun_specialist` row live in two stores. So the Card is created held (`blocked`), the row is appended, then the Card is
 released. An interruption leaves an unrecorded Card that cannot run, or a recorded attempt that blocks the review until the
 request repeats. [rerun_target.py](../src/factonio/orchestrator/rerun_target.py) proves the live target.
+Then the settings and registry locks are held until the row is appended, so no edit of the policy, models or Retry limit lands
+in between.
 [verification/specialist_rerun.py](../src/factonio/verification/specialist_rerun.py) (Pure Core) owns the request, the unchanged
 inputs and the allowance. [verification/retry_charges.py](../src/factonio/verification/retry_charges.py) (Pure Core) is the one
 fold of Builds and reruns into a Unit's Retries. Every reader of a Unit's budget goes through it.
