@@ -1,4 +1,4 @@
-"""What the three-tool SDK trial declares, checked against Hermes's own manifest command and fixed schemas.
+"""What the SDK trial's three tools and three hooks declare, checked against Hermes's own manifest command and fixed schemas.
 
 Not named ``test_*.py``, like ``tests/sdk_status.py``: it needs a Hermes with ``hermes_sdk``. Run ``python3 -B -m unittest
 -v tests.sdk_contract``; ``-k`` takes ``manifest_drift`` and ``schema_drift``. Manifests are generated only for disposable
@@ -23,7 +23,8 @@ import hermes_cli
 import hermes_sdk
 from hermes_sdk import Plugin
 
-from factonio.entrypoints import agent_tools_sdk
+from factonio.entrypoints import agent_tools_sdk, agent_tools_sdk_observers
+from factonio.metrics.worker_observation import Observer
 from tests._env import isolated_hermes_home
 from tests._repo_fixtures import _tools
 from tests.test_sdk_advisory import advisory
@@ -31,6 +32,7 @@ from tests.test_sdk_advisory import advisory
 ROOT, HERMES = Path(__file__).resolve().parents[1], Path(hermes_cli.__file__).resolve().parents[1]
 STATUS, PANEL, ARENA = "factonio_status", "factonio_evaluate_panel", "factonio_evaluate_arena"
 NAMES = [ARENA, PANEL, STATUS]
+HOOKS = ["post_api_request", "post_compaction", "pre_llm_call"]
 
 
 def _text(description: str, **more: Any) -> dict[str, Any]:
@@ -42,12 +44,13 @@ def _tool(description: str, required: list[str], **properties: Any) -> dict[str,
         "type": "object", "additionalProperties": False, "required": required, "properties": properties}}
 
 
-def _listed(*tools: str) -> str:
-    return f"provides_tools: {' '.join(f'- {tool}' for tool in tools)}"
+def _listed(tools: list[str], hooks: list[str]) -> str:
+    return " ".join(f"provides_{kind}: {' '.join(f'- {name}' for name in names)}"
+                    for kind, names in (("tools", tools), ("hooks", hooks)) if names)
 
 
 # Written out by hand, never derived from the declarations or from native.
-CONTRACT: dict[str, Any] = {"hooks": [], "middleware": [], "other": [], "tools": {
+CONTRACT: dict[str, Any] = {"hooks": HOOKS, "middleware": [], "other": [], "tools": {
     STATUS: _tool(
         "Inspect active Factonio Workstream Cards, Phase progress, registered Repositories, and resolved per-Phase "
         "provider/model assignments. With only verify_run_id: read one Verify started by factonio_spawn_verify (state "
@@ -91,7 +94,7 @@ OTHER = ("providers", "provider_factories", "model_factories", "speech_factories
 
 def _declared(plugin: Plugin) -> dict[str, Any]:
     """Everything this plugin would give Hermes, in the shape of `CONTRACT`."""
-    return {"hooks": [s.hook.name for s in plugin.subscriptions], "middleware": [w.target.name for w in plugin.wrappers],
+    return {"hooks": sorted(s.hook.name for s in plugin.subscriptions), "middleware": [w.target.name for w in plugin.wrappers],
             "other": [kind for kind in OTHER if getattr(plugin, kind)],
             "tools": {tool.name: {"toolset": tool.toolset, **tool.schema} for tool in plugin.tools}}
 
@@ -110,10 +113,12 @@ def _drift(actual: Any, expected: Any, path: str = "") -> Iterator[str]:
 
 
 STATUS_ONLY = "from factonio.entrypoints.agent_tools_sdk import plugin\n"
-TRIAL = "from factonio.entrypoints.agent_tools_sdk import reads as plugin\n"
+READS = "from factonio.entrypoints.agent_tools_sdk import reads as plugin\n"
+TRIAL = ("from factonio.entrypoints.agent_tools_sdk import trial\nfrom factonio.metrics.worker_observation import Observer\n"
+         "plugin = trial(Observer(write=lambda *_, **__: None), lambda *_: None)\n")
 VARIANT = """
-from hermes_sdk import Plugin, ToolCall
-from hermes_sdk.hooks import turn
+from hermes_sdk import Plugin, ToolCall, middleware
+from hermes_sdk.hooks import model, session, turn
 from pydantic import ConfigDict, Field
 from factonio.entrypoints import agent_tools_sdk as sdk
 
@@ -124,13 +129,25 @@ def keep(*tools):
     for tool in tools:
         plugin.tool(tool, toolset="factonio")
 
+def watch(*hooks):
+    for hook in hooks:
+        @plugin.on(hook)
+        def observed(ctx, event):
+            return None
+
 """
-KEEP = "keep(sdk.factonio_status, sdk.factonio_evaluate_panel, sdk.factonio_evaluate_arena)\n"
+TOOLS = "keep(sdk.factonio_status, sdk.factonio_evaluate_panel, sdk.factonio_evaluate_arena)\n"
+WATCH = "watch(turn.before_start, session.compacted, model.request.finished)\n"
+KEEP = TOOLS + WATCH
 WRONG = {  # declarations whose own regenerated manifest is consistent, with what is wrong about each
-    "missing": ("keep(sdk.factonio_status, sdk.factonio_evaluate_panel)\n", [f"tools.{ARENA}"]),
+    "missing": (f"keep(sdk.factonio_status, sdk.factonio_evaluate_panel)\n{WATCH}", [f"tools.{ARENA}"]),
     "extra": (f"{KEEP}\ndef factonio_spawn_arena(call: ToolCall) -> str:\n    return ''\n\nkeep(factonio_spawn_arena)\n",
               ["tools.factonio_spawn_arena"]),
-    "hook": (f"{KEEP}\n@plugin.on(turn.before_start)\ndef watch(ctx, event):\n    return None\n", ["hooks"])}
+    "extra hook": (f"{KEEP}watch(model.request.started)\n", ["hooks"]),
+    "missing hook": (f"{TOOLS}watch(turn.before_start, model.request.finished)\n", ["hooks"]),
+    "another hook": (f"{TOOLS}watch(turn.before_start, session.compacted, model.request.failed)\n", ["hooks"]),
+    "no hooks": (TOOLS, ["hooks"]),
+    "middleware": (f"{KEEP}\n@plugin.middleware(middleware.llm_request)\ndef edit(ctx, request):\n    return None\n", ["middleware"])}
 
 
 def _redeclared(name: str, params: str, field: str) -> str:
@@ -175,7 +192,7 @@ class _Disposable(unittest.TestCase):
         live = (ROOT / "plugin.yaml").read_bytes()
         self.addCleanup(lambda: self.assertEqual((ROOT / "plugin.yaml").read_bytes(), live, "the live manifest changed"))
 
-    def facade(self, name: str, source: str, *provides: str) -> Path:
+    def facade(self, name: str, source: str, provides: tuple[list[str], list[str]] = ([], [])) -> Path:
         directory = self.root / name.replace(" ", "-")
         directory.mkdir()
         (directory / "__init__.py").write_text(source, encoding="utf-8")
@@ -183,11 +200,12 @@ class _Disposable(unittest.TestCase):
         return directory
 
     @staticmethod
-    def provide(directory: Path, *tools: str) -> None:
-        listed = "".join(f"  - {tool}\n" for tool in tools)
+    def provide(directory: Path, tools: list[str], hooks: list[str]) -> None:
+        listed = "".join(f"provides_{kind}:\n" + "".join(f"  - {name}\n" for name in names)
+                         for kind, names in (("tools", tools), ("hooks", hooks)) if names)
         (directory / "plugin.yaml").write_text(
             "name: trial\nversion: 0.1.0\ndescription: Offline trial\nauthor: Test\n"
-            + (f"provides_tools:\n{listed}" if tools else ""), encoding="utf-8")
+            + listed, encoding="utf-8")
 
     def plugin(self, directory: Path) -> Plugin:
         name = f"sdk_contract_{directory.name.replace('-', '_')}"
@@ -221,21 +239,26 @@ class TestManifestDrift(_Disposable):
 
     def test_manifest_drift_of_stale_declarations_beside_a_generated_control(self) -> None:
         origins = advisory.execute([sys.executable, "-B", "-c", (
-            "import factonio.entrypoints.agent_tools_sdk as trial, hermes_cli, hermes_sdk; "
-            "print(trial.__file__, hermes_cli.__file__, hermes_sdk.__file__)")], self.root, self.env)
-        self.assertEqual(origins.stdout.split(), [agent_tools_sdk.__file__, hermes_cli.__file__, hermes_sdk.__file__])
-        self.assertTrue(Path(agent_tools_sdk.__file__).is_relative_to(ROOT / "src"))
+            "from factonio.entrypoints import agent_tools_sdk_observers as observers, agent_tools_sdk as tools; import hermes_cli, "
+            "hermes_sdk; print(observers.__file__, tools.__file__, hermes_cli.__file__, hermes_sdk.__file__)")], self.root, self.env)
+        ours = [agent_tools_sdk_observers.__file__, agent_tools_sdk.__file__]
+        self.assertEqual(origins.stdout.split(), [*ours, hermes_cli.__file__, hermes_sdk.__file__])
+        self.assertTrue(all(Path(path).is_relative_to(ROOT / "src") for path in ours))
         for name, source, right, stale in (
-                ("status-only", STATUS_ONLY, [STATUS], {"none": []}),
-                ("trial", TRIAL, NAMES, {"none": [], "missing": NAMES[1:], "extra": [*NAMES, "factonio_spawn_arena"]})):
+                ("status-only", STATUS_ONLY, ([STATUS], []), {"none": ([], [], "tools")}),
+                ("reads", READS, (NAMES, []), {"none": ([], [], "tools"), "missing": (NAMES[1:], [], "tools")}),
+                ("trial", TRIAL, (NAMES, HOOKS), {
+                    "none": ([], [], "tools, provides_hooks"), "missing": (NAMES[1:], HOOKS, "tools"),
+                    "extra": ([*NAMES, "factonio_spawn_arena"], HOOKS, "tools"), "no hooks": (NAMES, [], "hooks"),
+                    "missing hook": (NAMES, HOOKS[1:], "hooks"), "extra hook": (NAMES, [*HOOKS, "pre_tool_call"], "hooks")})):
             directory = self.facade(name, source)
-            for case, listed in stale.items():
+            for case, (tools, hooks, reported) in stale.items():
                 with self.subTest(name=name, case=case):
-                    self.provide(directory, *listed)
+                    self.provide(directory, tools, hooks)
                     before = (directory / "plugin.yaml").read_bytes()
                     code, said = self.manifest(directory, "--check")
                     self.assertEqual(code, 1)
-                    self.assertIn("Stale provides_tools.", said)
+                    self.assertIn(f"Stale provides_{reported}.", said)
                     self.assertEqual((directory / "plugin.yaml").read_bytes(), before, "a check writes nothing")
             self.assertEqual(self.manifest(directory)[0], 0)
             self.assertEqual(self.manifest(directory, "--check"), (0, "plugin.yaml matches the SDK declarations"))
@@ -248,7 +271,7 @@ class TestManifestDrift(_Disposable):
                 directory = self.facade(name, VARIANT + source)
                 self.assertEqual(self.manifest(directory)[0], 0)
                 self.assertEqual(self.manifest(directory, "--check")[0], 0, "Hermes alone is satisfied")
-                self.assertNotEqual(self.provided(directory), _listed(*NAMES))
+                self.assertNotEqual(self.provided(directory), _listed(NAMES, HOOKS))
                 drift = list(_drift(_declared(self.plugin(directory)), CONTRACT))
                 self.assertEqual(drift, wrong)
                 self.show(f"{name}: generated {self.provided(directory)}, drift {drift}")
@@ -260,12 +283,13 @@ class TestSchemaDrift(_Disposable):
     GROUP = "schema_drift"
 
     def test_schema_drift_is_found_where_the_names_still_match(self) -> None:
-        trial = _declared(agent_tools_sdk.reads)
+        trial = _declared(agent_tools_sdk.trial(Observer(), lambda *_: None))
         self.assertEqual(list(_drift(trial, CONTRACT)), [], "the control: the trial itself")
+        self.assertEqual(list(_drift(_declared(agent_tools_sdk.reads), {**CONTRACT, "hooks": []})), [])
         self.show(f"trial: {json.dumps(trial, sort_keys=True)}")
         for name, (source, wrong) in RELAXED.items():
             with self.subTest(name):
-                directory = self.facade(name, VARIANT + source, *NAMES)
+                directory = self.facade(name, VARIANT + source, (NAMES, HOOKS))
                 declared = _declared(self.plugin(directory))
                 self.assertEqual(self.manifest(directory, "--check"), (0, "plugin.yaml matches the SDK declarations"))
                 drift = list(_drift(declared, CONTRACT))
