@@ -22,7 +22,7 @@ from ..verification.pause import FORGE_DECISIONS, card_phase
 from .build_records import readable_handoffs, recorded_target
 from .forge import entry_checkout, repo_forge_id
 from .git_ops import fetch_branch, remote_branch_commit, verify_commit
-from .pause_gate import forge_pause_refusal
+from .pause_gate import live_source_refusal
 from .pr_gate import inspect_pr_gate
 from .rebase_core import (
     HeadUpdate, RebaseRefused, RebaseRequest, RebaseUnreadable, follow_updates, newest_completed_build, require_target,
@@ -160,21 +160,26 @@ class Target:
     base_sha: str
 
 
+def _require_unheld(req: RebaseRequest, repo: str, gate: Mapping[str, Any]) -> None:
+    held = live_source_refusal(req.workstream, repo, req.change_id, "rebasing", gate)
+    if held is not None:
+        raise RebaseRefused(held["error"], **{k: held[k] for k in ("blocked_by",) if k in held})
+
+
 def read_target(req: RebaseRequest) -> Target:
     """The live, open, unstacked Change of ``req`` at the head its newest completed Build recorded (`RebaseRefused`)."""
     entry = get_repo(req.repo)
     forge = "" if entry is None else repo_forge_id(entry)
     if entry is None or forge not in ("github", "gitlab"):
         raise RebaseRefused("the Repository is not registered with a GitHub or GitLab forge")
-    paused = forge_pause_refusal(req.workstream, str(entry["repo"]), req.change_id, "rebasing")
-    if paused is not None:
-        raise RebaseRefused(paused["error"], **{k: paused[k] for k in ("blocked_by",) if k in paused})
+    _require_unheld(req, str(entry["repo"]), {})
     cwd = entry_checkout(entry)
     if cwd is None:
         raise RebaseRefused("the Repository's local checkout is not registered or missing")
     source = load_provenance(req, entry)
     base_branch = validate_default_branch(entry.get("default_branch") or "main")
     gate = inspect_pr_gate(req.repo, req.change_id, check_trunk_drift=False, record_trail=False, source=None)
+    _require_unheld(req, str(entry["repo"]), gate)
     live = gate.get("head_branch")
     recorded = live if live and stored_text(live) == source.branch else source.branch
     branch = validate_default_branch(require_target(

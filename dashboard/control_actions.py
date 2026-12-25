@@ -40,10 +40,7 @@ def _archive_status(res: dict[str, Any]) -> int:
 
 
 def archive_workstream(workstream: str, payload: Any) -> Any:
-    workstream = validation.validate_workstream_slug(workstream)
-    body = validation.require_json_object(payload)
-    validation.reject_unknown_keys(body, ("confirmed", "why", "repo"))
-    validation.require_confirmed(body)
+    workstream, body = validation.confirmed_workstream_request(workstream, payload, ("confirmed", "why", "repo"))
     why = validation.require_clean_str(body, "why", max_len=500)
     repo = validation.require_clean_str(body, "repo")
     res = _repos.archive_workstream(workstream, why=why, repo_spec=repo, actor="human", db_path=validation.kanban_db())
@@ -67,10 +64,7 @@ def archive_workstream(workstream: str, payload: Any) -> Any:
 
 def mark_workstream_done(workstream: str, payload: Any) -> Any:
     """`POST /workstreams/{workstream}/done`: the owner's manual Done (`orchestrator.workstream_done`, actor human)."""
-    workstream = validation.validate_workstream_slug(workstream)
-    body = validation.require_json_object(payload)
-    validation.reject_unknown_keys(body, ("confirmed", "why", "idempotency_key"))
-    validation.require_confirmed(body)
+    workstream, body = validation.confirmed_workstream_request(workstream, payload, ("confirmed", "why", "idempotency_key"))
     why = validation.require_clean_str(body, "why", max_len=_workstream_done.WHY_MAX_CHARS)
     key = validation.require_clean_str(body, "idempotency_key")
     res = _workstream_done.mark_workstream_done(workstream, why=why, actor="human", idempotency_key=key)
@@ -94,10 +88,7 @@ def _owner_pause_action(workstream: str, payload: Any, action: Callable[..., dic
     last carrying the full resume result) when it is refused; a repeat is a ``200``."""
     if _config.in_worker_context():
         raise validation.forbidden(f"Workstream {verb} is owner-only: it cannot run from a worker.")
-    workstream = validation.validate_workstream_slug(workstream)
-    body = validation.require_json_object(payload)
-    validation.reject_unknown_keys(body, ("confirmed", "why"))
-    validation.require_confirmed(body)
+    workstream, body = validation.confirmed_workstream_request(workstream, payload, ("confirmed", "why"))
     why = validation.require_clean_str(body, "why", max_len=_pause_owner.WHY_MAX_CHARS, multiline=True)
     try:
         res = action(workstream, why=why, actor="human")

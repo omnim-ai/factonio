@@ -24,8 +24,8 @@ from ..harness.journey_acceptance import (
 from ..harness.markdown import effective_hooks_and_phases, split_sections
 from ..harness.reports import declared_journeys, journey_loosening, pinned_paths
 from ..harness.schema import any_match, validate_ref
+from ..trail import log_decision_once
 from ..trail.countersign import validate_countersign_why
-from ..trail.decisions import log_decision_once
 from ..trail.loosening_acceptance import journey_acceptance_id
 
 def _commit(root: Path, ref: str, what: str) -> str:

@@ -1,9 +1,10 @@
 """The facts behind `verification.delivery_target`: resolve one agent request to its route and exact terms, bind the
-live branches an approved landing names, and dispatch a consented decision for a bound Workstream."""
+live branches an approved landing names, and dispatch a direct publish or a consented decision for a bound Workstream."""
 
 from __future__ import annotations
 
 import sqlite3
+from functools import partial
 from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
@@ -29,7 +30,8 @@ from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, repo_forg
 from .gate_query import GateQueryError, gate_graphql
 from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .integration_fork import integration_policy, resolve_integration_fork
-from .pause_gate import governing_binding
+from . import publish_change
+from .pause_gate import UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding
 from .pr_gate import head_repository
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
 
@@ -119,7 +121,8 @@ def require_push_target(route: DeliveryRoute) -> None:
 
 def bind_live_branches(entry: Mapping[str, Any], decision: DeliveryDecision) -> DeliveryDecision:
     """``decision``, a landing of a numbered Change, bound to the source and base branches its forge reports now (one
-    read-only query); `DeliveryRefused` when they cannot be read, so no approval is ever asked without them."""
+    read-only query) and to the integration binding of whoever owns that source; `DeliveryRefused` when they cannot be
+    read, so no approval is ever asked without them."""
     change, repo = dict(decision.terms)["change_id"], str(entry["repo"])
     try:
         if repo_forge_id(entry) == "github":
@@ -131,11 +134,12 @@ def bind_live_branches(entry: Mapping[str, Any], decision: DeliveryDecision) -> 
             source, base = state.head_branch, state.base_branch
             attested = {"nameWithOwner": state.source_repo} if state.source_repo else None
             cross = head_repository(repo, state.is_cross_repository, attested)
-        return decision.landing(source_repo=cross["head_repository"] or "an unidentified repository",
-                                source_branch=validate_branch_field(source, "source branch"),
-                                base_branch=validate_branch_field(base, "base branch"))
+        bound = decision.landing(source_repo=cross["head_repository"] or UNIDENTIFIED_REPO,
+                                 source_branch=validate_branch_field(source, "source branch"),
+                                 base_branch=validate_branch_field(base, "base branch"))
     except _LIVE_ERRORS as exc:
         raise DeliveryRefused("branches", f"the Change's live source and base branches cannot be read ({exc})") from exc
+    return bind_source_owners(bound)
 
 
 def resolve_delivery_route(entry: Mapping[str, Any], operation: str, args: Mapping[str, Any], *,
@@ -168,6 +172,23 @@ def resolve_delivery_route(entry: Mapping[str, Any], operation: str, args: Mappi
 def _explicit(args: Mapping[str, Any], name: str) -> Any:
     """``None`` only for an omitted argument: an explicit null reads as an (invalid) empty value."""
     return None if name not in args else "" if args[name] is None else args[name]
+
+
+def _moved_consent(repo_spec: str, branch: str, workstream: Optional[str], approved: str) -> Optional[dict[str, Any]]:
+    return consent_refusal(workstream, (get_repo(repo_spec) or {}).get("repo"), branch, approved, "publish_policy")
+
+
+def publish_pr(repo_spec: str, branch: str, *, approved_binding: Optional[str] = None, workstream: Optional[str] = None,
+               **publication: Any) -> dict[str, Any]:
+    """The one way to publish, for the owner's CLI, the Dashboard and the agent tool: `publish_change.publish_pr` while no
+    integration branch can be bound, changed or cleared. Its owner, pause and proof checks then hold until its push and
+    Change are done, and an owner's change comes before all of them or waits for the result. ``approved_binding``: the
+    integration binding revision the human approval names (`consent_refusal`). Locks that cannot be taken refuse."""
+    refuse = None if approved_binding is None else partial(_moved_consent, repo_spec, branch, workstream, approved_binding)
+    with delivery_held(refuse) as stale:
+        if stale is not None:
+            return {"ok": False, "refused": True, "published": False, "pushed": False, "created": False, **stale}
+        return publish_change.publish_pr(repo_spec, branch, workstream=workstream, **publication)
 
 
 def deliver_bound(decision: DeliveryDecision) -> dict[str, Any]:

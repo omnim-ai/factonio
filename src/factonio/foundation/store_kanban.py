@@ -2,8 +2,7 @@
 
 `resolve_kanban_db_path` and `open_kanban_ro` are the only way Factonio locates and opens the
 board: the connection is always ``mode=ro`` on a ``file:`` URI built by ``Path.as_uri()``, so
-paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment parts.
-"""
+paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment parts."""
 
 from __future__ import annotations
 
@@ -317,10 +316,7 @@ def forge_gate_refusal(workstream: str, action: str) -> Optional[str]:
 
 
 def _thread_list(store: threading.local) -> list[Any]:
-    held: Optional[list[Any]] = getattr(store, "items", None)
-    if held is None:
-        held = store.items = []
-    return held
+    return store.__dict__.setdefault("items", [])
 
 
 @contextmanager
@@ -336,6 +332,11 @@ def mark_spawn_lock_held(kanban_db: PathLike) -> Iterator[None]:
         del _thread_list(_CREATED)[created:]
 
 
+def holds_spawn_lock(kanban_db: PathLike) -> bool:
+    """Whether this thread holds `kanban_spawn_lock` for ``kanban_db``, which it must then not take again."""
+    return os.path.realpath(kanban_db) in _thread_list(_SPAWN_LOCKS)
+
+
 @contextmanager
 def owner_action(workstream: str, decision_id: str) -> Iterator[None]:
     """Mark this thread as running the owner's pause or resume of ``workstream`` under pause ``decision_id``: only
@@ -348,8 +349,7 @@ def owner_action(workstream: str, decision_id: str) -> Iterator[None]:
 
 
 def created_in_this_hold() -> frozenset[str]:
-    """The Cards this thread created under the `kanban_spawn_lock` hold it is in: one spawn's own earlier Cards,
-    which are not a Workstream's history."""
+    """The Cards this thread created under its `kanban_spawn_lock` hold: a spawn's own, not a Workstream's history."""
     return frozenset(_thread_list(_CREATED))
 
 

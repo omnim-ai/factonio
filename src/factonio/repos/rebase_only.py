@@ -18,6 +18,7 @@ from ..foundation.git_cli import git_err
 from ..trail import log_decision
 from .generated import classify_restack_overlap, restack_continuity
 from .git_ops import compute_patch_id, remote_branch_commit
+from .pause_gate import delivery_held
 from .publish_verify import patch_pass_carries, verify_state_outcome
 from .round_scope import landing_claim
 from .rebase_core import (
@@ -154,9 +155,12 @@ def _update(req: RebaseRequest, result: dict[str, Any], actor: Optional[str]) ->
         result.update(ok=True, noop=True, new_head_sha=req.expected_head_sha, verdict_continuous=current,
                       reverify_required=not current)
         return
-    if read_target(req) != target:
-        raise RebaseRefused("the base, the Change or its records moved during the replay; request again")
-    _push(target, req.expected_head_sha, replay.new_head_sha, result)
+    with delivery_held(None) as unheld:  # `read_target` checks the owners again; none can change until the push is done
+        if unheld is not None:
+            raise RebaseRefused(unheld["error"], blocked_by=unheld["blocked_by"])
+        if read_target(req) != target:
+            raise RebaseRefused("the base, the Change or its records moved during the replay; request again")
+        _push(target, req.expected_head_sha, replay.new_head_sha, result)
     try:
         result["decision_id"] = _record(req, target, result, actor)
     except Exception as exc:  # any store failure: the push stands, so it must be reported, never retried
