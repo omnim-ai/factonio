@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import stat
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -30,10 +29,9 @@ def overlapping_read(path: Path) -> Iterator[Callable[[sqlite3.Connection], None
     reader hands its finished connection (no open transaction, ``check_same_thread=False``) to the yielded function
     instead of closing it: the last overlapping read closes it. Nobody waits, and one connection at most is kept.
 
-    shortcut: only this process's reads are counted. A `guarded_ro` reader in another process holds nothing while the
-    WAL is empty, but one that opened after a commit under a ``mode=rw`` read, and closes last, leaves both files (as
-    after any writer it outlasts) until the store's next writer or scope read closes.
-    Upgrade if that must be clean too."""
+    shortcut: only this process's reads are counted. A `guarded_ro` reader in another process that joins the WAL of
+    a ``mode=rw`` read, and closes last, leaves both files (as after any writer it outlasts) until the store's next
+    quiet writer or scope read closes; no commit is lost. Upgrade if that must be clean too."""
     try:
         st = os.stat(path)
         key = (st.st_dev, st.st_ino)
@@ -54,7 +52,7 @@ def overlapping_read(path: Path) -> Iterator[Callable[[sqlite3.Connection], None
 
 
 class StoreChangedError(sqlite3.OperationalError):
-    """A store read ``immutable=1`` changed before its reads finished: the result may mix revisions (retry)."""
+    """An idle store read ``immutable=1`` changed before its reads finished: the result may mix revisions (retry)."""
 
 
 def _file_token(path: Path) -> Optional[tuple[int, int, int, int]]:
@@ -65,29 +63,23 @@ def _file_token(path: Path) -> Optional[tuple[int, int, int, int]]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
-def _wal_empty(path: Path) -> bool:
-    """No ``-wal`` next to the resolved ``path``, or one without a byte (a connection is open, nothing was committed
-    since the last checkpoint): the database file alone holds every commit."""
-    try:
-        st = os.lstat(f"{path.resolve()}-wal")
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode) and st.st_size == 0
+def sqlite_idle(path: Path) -> bool:
+    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and fully checkpointed): only then
+    may a reader open it ``immutable=1``, which takes no lock and never creates either sidecar, so its caller must fail
+    closed when the file changes under the read."""
+    real = path.resolve()
+    return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
 
 
 @contextmanager
-def guarded_ro(path: Path, opener: Callable[[Path, bool], Optional[sqlite3.Connection]],
-               idle: Callable[[Path], bool] = _wal_empty) -> Iterator[Optional[sqlite3.Connection]]:
-    """``opener(path, immutable)``: ``mode=ro``, plus ``immutable=1`` while the store is ``idle`` (its WAL is empty; a
-    store no scope read opens passes the stricter `sqlite_idle` and joins an empty WAL's snapshot). An immutable reader takes
-    no lock and opens neither sidecar, so it creates none and never keeps the connection that did, in whichever process,
-    from removing them. When the file changed under it (a checkpoint, a recreation) before the reads finished,
-    `StoreChangedError` discards everything read."""
+def guarded_ro(path: Path, opener: Callable[[Path, bool], Optional[sqlite3.Connection]]
+               ) -> Iterator[Optional[sqlite3.Connection]]:
+    """``opener(path, immutable)``: ``mode=ro``, plus ``immutable=1`` while the store is `sqlite_idle` so a GET leaves
+    no ``-wal`` / ``-shm`` behind. An immutable reader takes no lock, so when the file changed under it (a
+    checkpoint, a recreation) before the reads finished, `StoreChangedError` discards everything read."""
     with overlapping_read(path):
         before = _file_token(path)
-        immutable = before is not None and idle(path)
+        immutable = before is not None and sqlite_idle(path)
         conn = opener(path, immutable)
         try:
             yield conn

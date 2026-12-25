@@ -189,8 +189,8 @@ def _pinned(path: Path, table: str, timeout: float,
     """One store for a read too long to redo: inside its read snapshot, commits and checkpoints neither change what it
     sees nor wait for it (an ``immutable=1`` read holds no snapshot, so a checkpoint discards it). ``fallback`` (a
     `guarded_ro` read, with its errors) serves any store `_open_wal` declines. A store replaced at ``path`` meanwhile
-    is no commit: `StoreChangedError` discards everything read. An overlapping read that ends later closes the
-    connection (`overlapping_read`); until a commit, reads of any process hold no sidecar of it (`guarded_ro`)."""
+    is no commit: `StoreChangedError` discards everything read. An overlapping read of this process that
+    ends later closes the connection (`overlapping_read`)."""
     before = _file_identity(path)
     with overlapping_read(path) as hand_over:
         conn = _open_wal(path, table, timeout)

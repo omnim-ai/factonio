@@ -233,8 +233,8 @@ class TestOverlappingReads(unittest.TestCase):
     def test_a_reader_in_another_process_that_outlasts_a_detail_read_leaves_at_most_what_the_next_read_removes(self) -> None:
         both = ("kanban.db", "trail.db")
         for reader, end, joined, commit, then in (
-                ("events", "serves", both, None, "read"), ("trail", "serves", both, None, "read"),
-                ("card", "serves", both, None, "read"), ("plan", "serves", both, None, "read"),
+                ("events", "serves", both, None, "read"), ("trail", "serves", ("trail.db",), None, "read"),
+                ("card", "serves", both, None, "read"), ("plan", "serves", ("kanban.db",), None, "read"),
                 ("promise", "serves", ("kanban.db",), None, "read"), ("rows", "serves", ("trail.db",), None, "read"),
                 ("card", "fails", both, None, "read"), ("events", "serves", both, "joined", "read"),
                 ("events", "serves", both, "first", "read"), ("events", "serves", both, "joined", "write")):
@@ -292,7 +292,7 @@ class TestOverlappingReads(unittest.TestCase):
             self.assertEqual([path.read_bytes() for path in stores.values()], data)
         notes = [why for why in ("Newer", "Newest") if commit and (why == "Newer" or then == "write")]
         for name, sql, rows in (("kanban.db", "SELECT title FROM tasks WHERE id = 't_other'", [f"[define] {title}"]),
-                                ("trail.db", "SELECT why FROM decisions WHERE decision = 'note' ORDER BY id", notes)):
+                                ("trail.db", "SELECT why FROM decisions WHERE decision = 'note' ORDER BY rowid", notes)):
             with closing(sqlite3.connect(f"{stores[name].as_uri()}?immutable=1", uri=True)) as conn:
                 self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertEqual([row[0] for row in conn.execute(sql)], rows)
