@@ -373,6 +373,43 @@ class TestSpecialistRejection(fresh._SpecialistBoard):
                          ("needs_you", True, sign_of(item), None))
         self.assertEqual(items_of(client)["specialist_rejection"]["lane"], "handled")
 
+    def test_a_dismissal_ends_when_a_passing_required_sibling_is_replaced_but_not_an_advisory_one(self) -> None:
+        from tests import test_specialist_attempts as attempts
+        from tests._repo_fixtures import _set_repo_field
+
+        _set_repo_field("acme-sample", specialist_reviewers=attempts.TWO)
+        cards = self.lg._round(attempts.TWO)
+        for rid, verdict in (("sdk", "reject"), ("api", "pass"), ("maint", "pass")):
+            self.lg._finish(cards[rid], verdict, rid)
+        client = self._client()
+
+        def current() -> tuple[dict[str, Any], dict[str, Any]]:
+            item = items_of(client)["specialist_rejection"]
+            return item, fact_of(item["id"])
+
+        def replace(rid: str) -> None:
+            self.lg._finish(attempts.rerun(rid), "pass", rid)
+
+        item, offered = current()
+        asked = item["rejection_choice"]["action"]["pins"]
+        replace("maint")
+        self.assertEqual(current()[1], offered)
+        seed(item)
+        replace("maint")
+        self.assertEqual(current()[0]["lane"], "handled")
+        for _ in range(2):  # each required replacement is other evidence, even with the same Verdict
+            before = current()[1]
+            replace("api")
+            item, fact = current()
+            self.assertEqual((item["lane"], fact["choice"]), ("needs_you", "dismiss"))
+            self.assertFalse(rd.matches(item["id"], fact, asked))
+            for key in ("target_sha256", "version"):
+                self.assertNotEqual(fact[key], before[key])
+            asked = item["rejection_choice"]["action"]["pins"]
+            self.assertTrue(rd.matches(item["id"], fact, asked))
+            seed(item)
+            self.assertEqual(current()[0]["lane"], "handled")
+
     def test_a_retry_wins_over_a_dismissed_specialist_round(self) -> None:
         client = self._client()
         seed(items_of(client)["specialist_rejection"])

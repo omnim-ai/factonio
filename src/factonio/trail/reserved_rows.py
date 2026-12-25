@@ -1,7 +1,8 @@
 """Reads of the Decision Trail's reserved rows (Config & Storage): the once-only keys of owner decisions, a Retry-limit
 decision (`orchestrator.retry_limit._not_yet_decided`) and a Design decision (`orchestrator.design_decision`, #635); and
 the merge-only Build records, i.e. the admitted ``spawn_build`` rows, the owner questions asked past the cap and their
-answers, whose rules are `verification.merge_only`'s. All are system decisions, so no note can forge or supersede one."""
+answers, whose rules are `verification.merge_only`'s; and the specialist attempt records, whose rules are
+`verification.rounds`'. All are system decisions, so no note can forge or supersede one."""
 
 from __future__ import annotations
 
@@ -10,16 +11,19 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Optional
 
-from ..foundation.vocabulary import DESIGN_DECISION_CHOICES, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, stored_text
+from ..foundation.vocabulary import (
+    DESIGN_DECISION_CHOICES, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION,
+    stored_text,
+)
 from .audit import evidence_object
 from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry
 
 
-def retry_decided_id(conn: sqlite3.Connection, card_id: str) -> Optional[str]:
-    """The id of the ``retry_limit_decision`` row on assessment Card ``card_id`` (its once-only key) read on
-    ``conn``, else ``None``."""
-    row = conn.execute("SELECT id FROM decisions WHERE decision = 'retry_limit_decision' AND card_id = ? LIMIT 1",
-                       (card_id,)).fetchone()
+def retry_decided_id(conn: sqlite3.Connection, card_id: str, decision: str = "retry_limit_decision") -> Optional[str]:
+    """The id of the ``decision`` row on Card ``card_id`` (by default the Retry-limit decision on that assessment Card),
+    its once-only key, read on ``conn``, else ``None``."""
+    row = conn.execute("SELECT id FROM decisions WHERE decision = ? AND card_id = ? LIMIT 1",
+                       (decision, card_id)).fetchone()
     return None if row is None else str(row[0])
 
 
@@ -105,3 +109,39 @@ def decision_seq(decision_id: str, *, db_path: Optional[Path] = None) -> Optiona
     with closing(query_trail_ro(resolve_db_path(db_path))) as conn:
         row = conn.execute("SELECT rowid FROM decisions WHERE id = ?", (decision_id,)).fetchone()
     return None if row is None else int(row[0])
+
+
+# --- specialist attempts ------------------------------------------------------------------------------------------------
+
+
+def specialist_reruns_on(conn: sqlite3.Connection, spellings: Optional[tuple[str, ...]] = None) -> list[dict[str, Any]]:
+    """Every ``rerun_specialist`` row recorded under one of the ``repo_slug`` ``spellings`` (default: any) in append
+    order, superseded ones too, each with its place ``seq``; ``evidence`` is ``None`` when it is not a JSON object."""
+    where = "" if spellings is None else f" AND repo_slug IN ({', '.join('?' for _ in spellings)})"
+    stored = conn.execute(f"SELECT rowid AS seq, * FROM decisions WHERE decision = ?{where} ORDER BY rowid",
+                          (RERUN_SPECIALIST_DECISION, *(spellings or ()))).fetchall()
+    return [{**row, "seq": raw["seq"], "evidence": evidence_object(raw["evidence_json"])}
+            for row, raw in zip(enrich(conn, stored), stored, strict=True)]
+
+
+def specialist_reruns(*, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """`specialist_reruns_on` the Trail, read-only: ``[]`` without a store; ``sqlite3.Error`` or ``OSError`` when it
+    cannot be read."""
+    path = resolve_db_path(db_path)
+    if not trail_db_exists(path):
+        return []
+    with closing(query_trail_ro(path)) as conn:
+        try:
+            return specialist_reruns_on(conn)
+        except sqlite3.OperationalError as exc:
+            if _is_new_store(exc):
+                return []
+            raise
+
+
+def specialist_result_id(conn: sqlite3.Connection, card_id: str, run_id: Any) -> Optional[str]:
+    """The id of the ``specialist_result`` row of run ``run_id`` of Card ``card_id`` (its once-only key), else
+    ``None``."""
+    rows = conn.execute("SELECT id, evidence_json FROM decisions WHERE decision = ? AND card_id = ? ORDER BY rowid",
+                        (SPECIALIST_RESULT_DECISION, card_id)).fetchall()
+    return next((str(r["id"]) for r in rows if (evidence_object(r["evidence_json"]) or {}).get("run_id") == run_id), None)

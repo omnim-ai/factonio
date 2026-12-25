@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from unittest import mock
 
 from tests._env import write_spec
@@ -76,16 +76,14 @@ def skipped_mechanical_verify(repo_spec: str, workstream: str, pr_number: Option
     }
 
 
-def _live_change_base(repo: Any, change: Any, head_sha: Any, base_branch: Optional[str]) -> Any:
+def change_base_stub(live_base: Callable[[], str] = lambda: "main") -> Any:
+    """A patcher for suites without a forge: a Change's live base reads as one fixed commit of the branch ``live_base``
+    names, under the requested head (`tests/test_verify_identity.py` and `tests/test_forge_contracts.py` cover the real
+    read)."""
     from factonio.foundation.ports import ChangeBase
 
-    return ChangeBase(base_branch=base_branch or "main", base_sha="b" * 40, head_sha=head_sha)
-
-
-def change_base_stub() -> Any:
-    """A patcher for suites without a forge: a Change's live base reads as one fixed commit under the requested head
-    (`tests/test_verify_identity.py` and `tests/test_forge_contracts.py` cover the real read)."""
-    return mock.patch("factonio.orchestrator.verify.pin_change_base", side_effect=_live_change_base)
+    return mock.patch("factonio.orchestrator.verify.pin_change_base", side_effect=lambda repo, change, head_sha, base_branch:
+                      ChangeBase(base_branch=base_branch or live_base(), base_sha="b" * 40, head_sha=head_sha))
 
 
 def start_change_base_stub() -> None:

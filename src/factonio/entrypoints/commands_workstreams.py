@@ -564,6 +564,9 @@ def build_countersign_parser(p: Any) -> Any:
     p.add_argument("--policy-revision", default=None,
                    help="With --specialist: the required_policy_revision the failing round was reviewed under.")
     p.add_argument("--base-branch", default=None, help="With --specialist: the expected target base branch.")
+    p.add_argument("--specialist-generation", default=None,
+                   help="With --specialist, once a required reviewer was rerun: the `generation` of the attempts you "
+                        "accept, as `specialists status` shows it.")
     p.add_argument("--revoke", default=None, metavar="DECISION_ID", help="Revoke this active countersign instead.")
     p.add_argument("--why", default=None, help="Required owner rationale recorded in the Decision Trail.")
     p.add_argument("--confirm", action="store_true", help="Required: confirm you accept the rejected round's risk.")
@@ -579,7 +582,7 @@ def countersign_preflight(args: Any) -> Optional[str]:
     if args.revoke is not None:
         if args.cards or args.panel is not None or args.expected_head_sha is not None or _specialist_args(args):
             return ("--revoke takes only --why and --confirm (no --card, --panel, --specialist, --policy-revision, "
-                    "--base-branch or --expected-head-sha)")
+                    "--base-branch, --specialist-generation or --expected-head-sha)")
         return None
     if args.expected_head_sha is None:
         return "countersign needs --expected-head-sha"
@@ -595,7 +598,8 @@ def countersign_preflight(args: Any) -> Optional[str]:
 
 
 def _specialist_args(args: Any) -> bool:
-    return bool(args.specialists) or args.policy_revision is not None or args.base_branch is not None
+    return bool(args.specialists) or any(
+        v is not None for v in (args.policy_revision, args.base_branch, args.specialist_generation))
 
 
 def print_countersign(res: dict[str, Any]) -> None:

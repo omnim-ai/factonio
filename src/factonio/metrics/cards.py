@@ -268,7 +268,8 @@ def _header_or_body(task: dict[str, Any], memo: Optional[CardMemo]) -> Any:
 def _snapshot_row(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo] = None
                   ) -> dict[str, Any]:
     pr, local_target = targets_once(task, runs, memo)
-    return {**task, "pr": pr, "local_target": local_target, "pr_runs": pr_runs(runs), "target_run": target_run(runs)}
+    return {**task, "header": header_once(task, memo), "pr": pr, "local_target": local_target,
+            "pr_runs": pr_runs(runs), "target_run": target_run(runs)}
 
 
 def _unit_projection(
@@ -285,8 +286,8 @@ def _unit_projection(
     merge_only: Collection[str] = (),
 ) -> dict[str, Any]:
     """``{closed, closed_reason, waiting_reason, units}`` over a full workstream snapshot (`workstream_closure` of the
-    trail ``marks``; its exact keyword inputs fill ``inputs_sink``); ``None`` fails closed (never ``closed``). The Decision
-    Trail's ``merge_only`` Builds are no Retry."""
+    trail ``marks``; its keyword inputs fill ``inputs_sink``, each card with its ``runs``); ``None`` fails
+    closed (never ``closed``). The Decision Trail's ``merge_only`` Builds are no Retry."""
     if snapshot is None:
         return {"closed": False, "closed_reason": None, "waiting_reason": None, "units": {}}
     rows, runs = with_units(snapshot[0], memo), snapshot[1]
@@ -294,7 +295,7 @@ def _unit_projection(
                               "marks": marks, "report_exists": report_exists}
     closure = workstream_closure(**inputs)
     if inputs_sink is not None:
-        inputs_sink.update(inputs)
+        inputs_sink.update(inputs, cards=[{**row, "runs": runs.get(row["id"], [])} for row in rows])
     by_unit = summarize_unit_retries(repair_cards(rows, merge_only), runs, max_retries=max_retries)["by_unit"]
     return {
         "closed": closure["closed"] is True,

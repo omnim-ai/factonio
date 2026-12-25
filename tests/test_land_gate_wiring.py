@@ -784,6 +784,7 @@ class TestRepoRoundsIndex(unittest.TestCase):
         from itertools import product
 
         from factonio.repos import specialist_gate as sg
+        from factonio.repos.round_scope import published_branches
 
         rows: list[dict[str, Any]] = []
         for pr, branch, head, base in product((21, 21.0, True, 22, None, [21], "21"), ("feat/a", None, 5),
@@ -799,7 +800,7 @@ class TestRepoRoundsIndex(unittest.TestCase):
                                          {"branch": "feat/a"}, {"branch": "feat/b"}, {"branch": "feat/a", "pr_number": 21}]
         found, by_id = {}, {r["id"]: r for r in rows}
         for target in targets:
-            links = sg._published_branches(rows, target["pr_number"]) if "pr_number" in target else {}
+            links = published_branches(rows, target["pr_number"]) if "pr_number" in target else {}
             expected = [r["id"] for r in rows if r["decision"] == "spawn_verify"
                         and sg._round_matches(r["evidence"], target, links)]
             self.assertEqual([r["id"] for r, _ in index.rounds_of(target)], expected, target)
@@ -958,9 +959,10 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         review = json.loads(out)["specialist_review"]
         self.assertEqual((code, review["state"]), (0, "pass"))
         self.assertEqual(set(review), {"state", "reason", "policy_revision", "round", "countersignable",
-                                       "failing_reviewer_ids", "countersign_id", "reviewers", "history"})
+                                       "failing_reviewer_ids", "countersign_id", "generation", "reviewers", "history"})
         self.assertEqual(set(review["reviewers"][0]), {"id", "name", "role", "state", "verdict", "reason", "findings",
-                                                       "model", "card_id", "head_sha", "brief_sha256", "action"})
+                                                       "model", "card_id", "head_sha", "brief_sha256", "action",
+                                                       "controlling_attempt", "attempts"})
         code, out, _ = _cli()("specialists", "status", REPO, "--change", "21", "--json")
         self.assertEqual((code, json.loads(out)["specialist_review"]["state"]), (0, "blocked"))
         code, out, _ = _cli()("specialists", "status", REPO, "--json")
@@ -1174,7 +1176,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self._refused(*self._merge()[:2], "deferred_criteria is malformed")
 
     def test_a_pr_card_whose_head_is_unknown_stays_bound(self):
-        from factonio.repos.specialist_gate import bound_deferral
+        from factonio.repos.land_evidence import bound_deferral
 
         unstamped = self.PR_CARD.split("- Expected")[0]
         _deferring_card(unstamped, head_sha=OTHER, deferred_criteria=["x"])  # the run's head is proven superseded
@@ -1190,7 +1192,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertIsNone(bound_deferral(REPO, {"pr_number": 21}, OTHER))  # at OTHER the malformed card binds
 
     def test_a_local_branch_card_binds_only_at_the_landed_head_as_before(self):
-        from factonio.repos.specialist_gate import bound_deferral
+        from factonio.repos.land_evidence import bound_deferral
 
         _deferring_card(LOCAL_A.replace(SHA, OTHER), deferred_criteria=["malformed"])
         _deferring_card(LOCAL_A.replace("feat/a", "feat/b"), deferred_criteria=FORGE_REVIEW)
@@ -1201,7 +1203,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
 
     def test_a_published_local_card_binds_only_at_the_landed_head(self):
         from factonio import trail
-        from factonio.repos.specialist_gate import bound_deferral, land_store_refusal
+        from factonio.repos.land_evidence import bound_deferral, land_store_refusal
 
         old_local = LOCAL_A.replace(SHA, OTHER)
         _deferring_card(old_local, deferred_criteria=["forge_review"])  # malformed, at the older published head

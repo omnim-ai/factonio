@@ -39,6 +39,7 @@ from .pr_gate import comment_id
 from .pause_gate import forge_pause_refusal
 from .publish_remote import check_base
 from .publish_verify import local_round_id, local_verification_refusal
+from .specialist_clearance import SpecialistClearance
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 from ..verification.land_gate import GateDecision, approval_status, publish_authorization
 from . import publish_rules as remote_core
@@ -228,13 +229,15 @@ def _publish_barrier_refusal(finish: _Finish, title: str, body_text: str) -> Opt
 
 def local_publish_decision(
     full_repo: str, branch: str, sha: str, *, live_head: Optional[str], target_base: Optional[str],
-    workstream: Optional[str], consent: Mapping[str, Any],
+    workstream: Optional[str], consent: Mapping[str, Any], clearance: Optional[SpecialistClearance] = None,
 ) -> tuple[GateDecision, Optional[str], dict[str, Any], dict[str, Any]]:
     """``(decision, verification refusal, verification status, specialist review)``: `publish_authorization` over the
-    local verification of exactly ``(full_repo, branch, sha)`` against ``target_base``. Read-only."""
+    local verification of exactly ``(full_repo, branch, sha)`` against ``target_base``. Read-only; a write holds the
+    ``clearance`` its review was decided on."""
     refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
-    review = specialist_review(full_repo, {"branch": branch}, live_head=live_head, target_base=target_base,
-                               verify_round_id=local_round_id(status, branch=branch, workstream=workstream))
+    round_id = local_round_id(status, branch=branch, workstream=workstream)
+    review = (clearance or SpecialistClearance()).decide(lambda: specialist_review(
+        full_repo, {"branch": branch}, live_head=live_head, target_base=target_base, verify_round_id=round_id))
     decision = publish_authorization(head_status="exact" if live_head == sha else "stale",
                                      local_verified=refusal is None, specialist_state=review["state"], **consent)
     return decision, refusal, status, review
@@ -242,13 +245,13 @@ def local_publish_decision(
 
 def _publish_authorization_refusal(
     finish: _Finish, result: dict[str, Any], *, full_repo: str, branch: str, sha: str, target_base: str,
-    workstream: Optional[str], consent: dict[str, Any],
+    workstream: Optional[str], consent: dict[str, Any], clearance: SpecialistClearance,
 ) -> Optional[dict[str, Any]]:
     """Refuse unless `publish_authorization` allows: the exact ``(repo, branch, head_sha)`` passed local verification
     against ``target_base`` and the ``consent`` facts (publish policy and approval) authorize the publish."""
     decision, refusal, status, review = local_publish_decision(
         full_repo, branch, sha, live_head=result.get("head_sha"), target_base=target_base, workstream=workstream,
-        consent=consent)
+        consent=consent, clearance=clearance)
     result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
                                                           "base_branch")}
     if review_applies(review):
@@ -348,21 +351,27 @@ def _publish_shadow_refusal(finish: _Finish, cwd: Path, sha: str) -> Optional[di
     return None
 
 
-def _publish_push(
-    finish: _Finish, result: dict[str, Any], entry: dict[str, Any], cwd: Path, *, remote: str, sha: str, branch: str,
+def _publish_destination(
+    finish: _Finish, result: dict[str, Any], entry: dict[str, Any], cwd: Path, *, remote: str, sha: str,
     target_base: str,
-) -> Optional[dict[str, Any]]:
-    """Push the verified commit once ``target_base`` is confirmed on the destination it is pushed to."""
+) -> tuple[str, Optional[dict[str, Any]]]:
+    """Where the verified commit is pushed, once ``target_base`` is confirmed there."""
     stop = _publish_shadow_refusal(finish, cwd, sha)
     if stop is not None:
-        return stop
+        return "", stop
     result["remote"] = remote
     repo = str(result["repo"])
     state, destination = check_base(entry, cwd, remote, target_base)
     if state == remote_core.MISSING:
-        return finish("refused", "base_missing", remote_core.base_missing_error(target_base, repo))
+        return "", finish("refused", "base_missing", remote_core.base_missing_error(target_base, repo))
     if state != remote_core.PRESENT or destination is None:
-        return finish("error", "base_check_failed", remote_core.check_failed_error(target_base, repo))
+        return "", finish("error", "base_check_failed", remote_core.check_failed_error(target_base, repo))
+    return destination, None
+
+
+def _publish_push(
+    finish: _Finish, result: dict[str, Any], cwd: Path, *, destination: str, remote: str, sha: str, branch: str,
+) -> Optional[dict[str, Any]]:
     try:
         push = _facade._run_git(["push", "--", destination, f"{sha}:refs/heads/{branch}"], cwd=cwd, timeout=120)
     except subprocess.TimeoutExpired as exc:  # its text repeats the command, destination included
@@ -596,6 +605,31 @@ def _create_and_verify_pr(
     return _finish_published(finish, result, entry, clean_branch, live_head)
 
 
+def _publish_write(
+    finish: _Finish, result: dict[str, Any], body_text: str, entry: dict[str, Any], cwd: Path,
+    clearance: SpecialistClearance, *, full_repo: str, remote: str, target_base: str, clean_branch: str,
+    clean_title: str, draft: bool, sha: str,
+) -> dict[str, Any]:
+    """The authorized publication: the push and the Change it opens, under one hold of the specialist ``clearance``."""
+    destination, stop = _publish_destination(finish, result, entry, cwd, remote=remote, sha=sha, target_base=target_base)
+    if stop is not None:
+        return stop
+    with clearance.held() as moved:
+        if review_applies(clearance.review):
+            result["specialist_review"] = clearance.review
+        if moved is not None:
+            return finish("refused", "specialist_review", moved)
+        stop = _publish_push(finish, result, cwd, destination=destination, remote=remote, sha=sha, branch=clean_branch)
+        if stop is not None:
+            return stop
+        if not is_github(entry):
+            return _create_via_forge(finish, result, body_text, entry, target_base=target_base,
+                                     clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)
+        return _create_and_verify_pr(
+            finish, result, body_text, entry, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
+            clean_title=clean_title, draft=draft, sha=sha, host=repo_host(entry))
+
+
 def publish_pr(
     repo_spec: str,
     branch: str,
@@ -681,20 +715,11 @@ def publish_pr(
     stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha, consent)
     if stop is not None:
         return stop
+    clearance = SpecialistClearance()
     stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
-                                          target_base=target_base, workstream=workstream, consent=consent)
+                                          target_base=target_base, workstream=workstream, consent=consent,
+                                          clearance=clearance)
     if stop is not None:
         return stop
-
-    stop = _publish_push(finish, result, entry, cwd, remote=clean_remote, sha=sha, branch=clean_branch,
-                         target_base=target_base)
-    if stop is not None:
-        return stop
-
-    if not is_github(entry):
-        return _create_via_forge(finish, result, body_text, entry, target_base=target_base, clean_branch=clean_branch,
-                                 clean_title=clean_title, draft=draft, sha=sha)
-    return _create_and_verify_pr(
-        finish, result, body_text, entry, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
-        clean_title=clean_title, draft=draft, sha=sha, host=repo_host(entry),
-    )
+    return _publish_write(finish, result, body_text, entry, cwd, clearance, full_repo=full_repo, remote=clean_remote,
+                          target_base=target_base, clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)

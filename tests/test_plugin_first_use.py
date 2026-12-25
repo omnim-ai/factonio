@@ -26,7 +26,7 @@ FACADES = ("harness", "metrics", "orchestrator", "repos", "summaries", "trail")
 EAGER_PACKAGES = ("config.", "entrypoints.", "foundation.", "summaries.", "trail.", "metrics.workstream_summary.")
 EAGER_MODULES = {
     "arena", "evals", "evals.eval_args", "harness", "metrics", "metrics.observation", "metrics.observation_store",
-    "metrics.worker_observation", "orchestrator", "repos", "repos.worktree_hooks", "runtime", "runtime.otlp_sinks",
+    "metrics.worker_observation", "orchestrator", "repos", "repos.specialist_results", "repos.worktree_hooks", "runtime", "runtime.otlp_sinks",
     "runtime.summary_hooks", "verification", "verification.decision_host", "verification.land_gate",
     "verification.panel_parts", "verification.panel_parts.stamps",
     # The `kanban_block` handoff check lets the call through when it cannot read, so it never waits for an import.
