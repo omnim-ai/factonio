@@ -15,7 +15,7 @@ from unittest import mock
 
 from tests import test_specialist_rerun as rr
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, worker_origin
-from tests._mechanical_verify import _git
+from tests._mechanical_verify import _feature_repo, _git, approve_test_repo
 from tests._repo_fixtures import _complete, _set_repo_field, _task_count, _trail_rows
 from tests.test_v2_workstreams import API, _client
 from tests.test_verify_panel import _cli
@@ -38,7 +38,7 @@ def _body(action: dict[str, Any], **over: Any) -> dict[str, Any]:
 
 
 class _Case(unittest.TestCase):
-    change: Optional[int] = None  # the Change whose Unit is read, once its branch's Cards are served beside it
+    change: Optional[int | str] = None  # the Change whose Unit is read, once its branch's Cards are served beside it
 
     def setUp(self) -> None:
         memo.clear()
@@ -118,6 +118,32 @@ def _reviewed(fx: rr.Fx) -> None:
         _complete(fx.row["evidence"][lane], "pass", head_sha=fx.head)
     fx.settle("maint")
     fx.settle("sdk", "reject")
+
+
+def _second_repository(fx: rr.Fx, max_retries: int) -> None:
+    """A later Unit ``u2`` of the same Workstream, built in another Repository with its own Retry limit."""
+    from factonio.orchestrator import spawn_build_card
+    from factonio.repos import add_repo
+
+    (fx.home / "two").mkdir()
+    repo, _, head = _feature_repo(fx.home / "two")
+    _git(repo, "branch", "-m", "feat", "feat2")
+    add_repo("acme/two", local_path=str(repo), clone=False, inspect_remote=False, max_retries=max_retries)
+    approve_test_repo("acme/two")
+    build = spawn_build_card("acme/two", rr.WS, "U2", "body", unit="u2")["task_id"]
+    _complete(build, None, repo="acme/two", branch="feat2", head_sha=head)
+
+
+def _verify_again(fx: rr.Fx, build: str, branch: str = "feat", unit: str = rr.UNIT) -> None:
+    """The round of ``build`` at the same head becomes the one ``fx`` settles."""
+    from factonio.orchestrator import spawn_verification_pair
+
+    _complete(build, None, repo="acme/svc", branch=branch, head_sha=fx.head)
+    out = spawn_verification_pair("acme/svc", rr.WS, branch=branch, base_branch="main", head_sha=fx.head, unit=unit,
+                                  impl_card_id=build, gate_verify_on_ci="never")
+    assert out["ok"], out
+    fx.row = next(r for r in _trail_rows("spawn_verify") if r["card_id"] == build)
+    fx.cards = {r["id"]: r["card_id"] for r in fx.row["evidence"]["specialists"]["reviewers"]}
 
 
 class TestOffer(_Case):
@@ -262,6 +288,64 @@ class TestOffer(_Case):
             self.assertEqual((detail["awaiting"], detail["retries_used"], detail["max_retries"]), ("assessment", 1, 1))
             self.assertEqual(_task_count(), before + 1)
             self.assertNotEqual(self.withheld(""), reason, "the served wait follows the assessment")
+
+    def test_each_unit_is_offered_under_the_retry_limit_of_its_own_repository(self):
+        for own, other, status in ((1, 3, 409), (3, 1, 201), (1, None, 409), (3, None, 201)):
+            with self.subTest(own=own, other=other), rr.fixture(max_retries=own) as fx:
+                memo.clear()
+                self.change = None
+                _reviewed(fx)
+                act = self.offer()
+                fx.settle("sdk", "reject", self.post(_body(act)).json()["card_id"])
+                if other is not None:
+                    _second_repository(fx, other)
+                    self.change = "feat"
+                if status == 201:
+                    self.assertEqual(self.offer()["pins"]["expected_attempt"], 2)
+                else:
+                    self.assertIn("Not started", self.withheld(f"1 of {own} retries used"))
+                res = self.post(_body(act, expected_attempt=2, idempotency_key="k-2"))
+                self.assertEqual(res.status_code, status, res.text)
+                if status == 201:
+                    self.assertEqual((res.json()["retries"], res.json()["max_retries"]), (2, own))
+                else:
+                    self.assertIn("Queued", self.withheld(f"1 of {own} retries used"), "its own assessment, not the other limit's")
+
+    def test_an_owner_decision_binds_to_the_reviewed_changes_own_repository(self):
+        from factonio import trail
+        from factonio.orchestrator.retry_limit import record_retry_decision
+
+        with rr.fixture(max_retries=1) as fx:
+            trail.record_transition("start_workstream", workstream=rr.WS, phase="define", why="r", evidence={"mode": "quick"})
+            _reviewed(fx)
+            act = self.offer()
+            fx.settle("sdk", "reject", self.post(_body(act)).json()["card_id"])
+            limit = self.refused(self.post(_body(act, expected_attempt=2, idempotency_key="k-2")), 409, "conflict")
+            _complete(limit["assessment_task_id"], None, outcome="different_approach", why="w", recommendation="r")
+            record_retry_decision("acme/svc", rr.WS, rr.UNIT, limit["assessment_task_id"], "different_approach", "Another way.",
+                                  actor="cli")
+            _verify_again(fx, rr._build()["task_id"])
+            _reviewed(fx)
+            _second_repository(fx, 1)
+            self.change = "feat"
+            res = self.post(_body(self.offer(), idempotency_key="k-3"))
+            self.assertEqual((res.status_code, res.json().get("retries"), res.json().get("max_retries")), (201, 1, 1), res.text)
+
+    def test_the_pins_of_a_long_branch_name_are_accepted(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with rr.fixture() as fx:
+            branch = f"x/{'a' * 120}/{'b' * 89}"
+            self.assertEqual(len(branch), 212)
+            _git(fx.repo, "branch", branch, fx.head)
+            _verify_again(fx, spawn_build_card("acme/svc", rr.WS, "U2", "body", unit="u2")["task_id"], branch, "u2")
+            _reviewed(fx)
+            [review] = [r for u in self.get(f"/v2/workstreams/{rr.WS}")["units"]
+                        if (r := u["specialist_review"]) is not None and r["round"]["unit"] == "u2"]
+            body = _body(review["reviewers"][0]["rerun_action"])
+            self.assertEqual(body["change_id"], branch)
+            self.refused(self.post({**body, "base_branch": branch}), 409, "conflict")  # a valid name, not the reviewed base
+            self.assertEqual(self.post(body).status_code, 201)
 
     def test_a_linked_change_is_offered_while_open_and_read_only_once_closed(self):
         from factonio.repos.pr_gate import capture_change_gate_snapshot

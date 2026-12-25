@@ -104,14 +104,15 @@ class SpecialistRerunRequest(_Wire):
 
     repo: _Ident; workstream: _Ident; unit: Optional[str] = Field(min_length=1, max_length=200, pattern=_IDENT)
     change_id: int | str; round_id: _Ident; expected_attempt: _Positive; reviewer_id: _Ident
-    expected_head_sha: _Commit; base_branch: _Ident; policy_revision: Optional[str] = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_head_sha: _Commit; base_branch: str = Field(min_length=1, pattern=_IDENT)  # as long as Git allows
+    policy_revision: Optional[str] = Field(pattern=r"^[0-9a-f]{64}$")
     why: _Why; confirmed: Literal[True]
     idempotency_key: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("change_id")
     @classmethod
     def _change(cls, value: int | str) -> int | str:
-        if value < 1 if isinstance(value, int) else not value.strip() or len(value) > 200:
+        if value < 1 if isinstance(value, int) else not value.strip():
             raise ValueError("change_id must be a positive Change number or a branch name")
         return value
 

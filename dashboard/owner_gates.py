@@ -13,7 +13,7 @@ import importlib
 from typing import Any, Callable, NoReturn, Optional
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from . import bootstrap, validation
 from .v2_envelope import as_v2_error, refusal_text, v2_error, v2_public, v2_query
@@ -57,19 +57,11 @@ def _decision(model: type[BaseModel], payload: Any) -> tuple[dict[str, Any], Opt
     values. Nothing is coerced."""
     with as_v2_error():
         body = validation.require_json_object(payload)
-        try:
-            model.model_validate(body)
-        except ValidationError as exc:
-            known = [str(e["loc"][0]) for e in exc.errors() if e["loc"] and e["loc"][0] in model.model_fields]
-            fields = f" Check: {', '.join(dict.fromkeys(known))}." if known else ""
-            raise validation.unprocessable("The body takes exactly the reviewed action's pins, its inputs and "
-                                           f"confirmed: true.{fields}") from None
+        why = validation.validate_action_body(model, body, "the reviewed action's pins, its inputs and confirmed: true")
         try:
             _validators.validate_workstream_slug(body["workstream"])
         except ValueError:
             raise validation.unprocessable("workstream is not a Workstream name.") from None
-        validation.require_confirmed(body)  # the wire model's ``Literal[True]`` also equals the number 1
-        why = validation.require_clean_str(body, "why", max_len=4000, multiline=True)
     return {k: v for k, v in body.items() if k not in ("why", "confirmed")}, why
 
 

@@ -17,7 +17,7 @@ from ..verification.retry_assessment import amendment_done, bound_decision, earl
 from ..verification.retry_charges import epoch_charges, unit_retries
 from ..verification.rounds import board_order, rerun_refusal
 from ..verification.specialist_rerun import build_problem, rerun_allowance
-from . import actions
+from . import actions, retry_limit
 from .served import served_text
 from .workstream_units import WorkstreamFacts
 
@@ -41,17 +41,31 @@ class Offer(NamedTuple):
     disabled_reason: Optional[str]
 
 
+class RepoLimit(NamedTuple):
+    """What the Changes of one Repository are judged by: its own entry and Retry limit, never the Workstream's one."""
+
+    inputs: retry_limit.RetryInputs
+    views: Mapping[str, Row]  # `retry_limit.unit_views` under ``inputs``
+
+
 class Budget(NamedTuple):
     """What one Workstream's Units may still spend (`budget`), folded once however many of them are reviewed."""
 
     entries: Mapping[Optional[str], Row] = {}  # Unit -> its `retry_charges.unit_retries` entry
-    views: Mapping[str, Row] = {}  # `retry_limit.unit_views`
+    repos: Mapping[str, RepoLimit] = {}  # registered slug -> its `RepoLimit`
 
 
 def budget(facts: WorkstreamFacts, views: Mapping[str, Row]) -> Budget:
+    """``views``: the Workstream Repository's `retry_limit.unit_views`."""
     inp = facts.retry
-    return Budget(views=views) if inp is None or not facts.specialist_reviews else Budget(
-        unit_retries(inp.tasks, inp.runs, inp.records, max_retries=inp.max_retries, implicit_unit=True)["by_unit"], views)
+    if inp is None or not facts.specialist_reviews:
+        return Budget()
+    repos = {}
+    for slug, (entry, limit) in facts.retry_repos.items():
+        own = inp._replace(repo=entry, max_retries=limit)
+        repos[slug] = RepoLimit(own, views if own == inp else retry_limit.unit_views(
+            own, facts.workstream, facts.cards, facts.attempts, facts.host_roots))
+    return Budget(unit_retries(inp.tasks, inp.runs, inp.records, implicit_unit=True)["by_unit"], repos)
 
 
 def _refused(reason: str, roots: Sequence[str]) -> Offer:
@@ -59,10 +73,10 @@ def _refused(reason: str, roots: Sequence[str]) -> Offer:
     return Offer(None, WITHHELD if text is None else text if text.endswith((".", "!", "?")) else f"{text}.")
 
 
-def _budget_problem(facts: WorkstreamFacts, unit: Optional[str], spent: Budget) -> Optional[str]:
-    """Why the Unit has no Retry left for a rerun, with what its served Retry-limit step says it waits for; the inputs and
-    the order are `orchestrator.specialist_rerun`'s."""
-    inp = facts.retry
+def _budget_problem(facts: WorkstreamFacts, slug: str, unit: Optional[str], spent: Budget) -> Optional[str]:
+    """Why the Unit has no Retry left for a rerun of its Change in the Repository ``slug``, with what the Retry-limit step
+    under that Repository's limit says it waits for; the inputs and the order are `orchestrator.specialist_rerun`'s."""
+    inp, views = spent.repos.get(slug) or (None, {})
     if inp is None or inp.repo is None or inp.decisions is None or inp.receipts is None:
         return UNKNOWN_RETRIES
     builds = unit_builds(inp.tasks, unit)
@@ -76,7 +90,7 @@ def _budget_problem(facts: WorkstreamFacts, unit: Optional[str], spent: Budget) 
     if allowance.allowed and not repeats:
         return None
     reason = repeat_reason(repeats) or allowance.reason
-    step = (spent.views.get(str(builds[-1]["id"])) or {}).get("detail") if builds else None
+    step = (views.get(str(builds[-1]["id"])) or {}).get("detail") if builds else None
     return reason if step is None else f"{reason}. {step['label']}: {step['sentence']}"
 
 
@@ -100,7 +114,7 @@ def _review_problem(decided: Row, facts: WorkstreamFacts, slug: Optional[str], s
         return UNKNOWN_TARGET, None
     builds = board_order([b for b in facts.builds if b["unit"] == binding["unit"]])
     problem = evidence["problem"] or build_problem(builds, binding)
-    return problem, None if problem is not None else _budget_problem(facts, binding["unit"], spent)
+    return problem, None if problem is not None else _budget_problem(facts, slug, binding["unit"], spent)
 
 
 def offers(decided: Row, facts: WorkstreamFacts, *, slug: Optional[str], spent: Budget) -> dict[str, Offer]:

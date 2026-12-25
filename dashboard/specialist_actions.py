@@ -12,7 +12,6 @@ import importlib
 from typing import Any, NoReturn, Optional
 
 from fastapi import HTTPException, Request
-from pydantic import ValidationError
 
 from . import bootstrap, validation
 from .v2_envelope import as_v2_error, refusal_text
@@ -51,15 +50,9 @@ def _body(payload: Any) -> dict[str, Any]:
     body = dict(validation.require_json_object(payload))
     if isinstance(body.get("why"), str):
         body["why"] = body["why"].strip()
-    try:
-        _schemas.SpecialistRerunRequest.model_validate(body)
-    except ValidationError as exc:
-        fields = _schemas.SpecialistRerunRequest.model_fields
-        known = dict.fromkeys(str(e["loc"][0]) for e in exc.errors() if e["loc"] and e["loc"][0] in fields)
-        raise validation.unprocessable("The body takes exactly the served action's pins, why, confirmed: true and "
-                                       f"idempotency_key.{' Check: ' + ', '.join(known) + '.' if known else ''}") from None
-    validation.require_confirmed(body)  # the wire model's ``Literal[True]`` also equals the number 1
-    validation.require_clean_str(body, "why", max_len=_rules.MAX_RERUN_WHY_CHARS, multiline=True)
+    validation.validate_action_body(
+        _schemas.SpecialistRerunRequest, body, "the served action's pins, why, confirmed: true and idempotency_key",
+        why_max=_rules.MAX_RERUN_WHY_CHARS)
     if not _validators.is_full_sha(body["expected_head_sha"]):
         raise validation.unprocessable("expected_head_sha must be a full commit SHA.")
     return body

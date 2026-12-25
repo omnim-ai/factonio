@@ -670,11 +670,14 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
     own = {str(c.get("id")): runs[str(c.get("id"))] for c in cards if str(c.get("id")) in runs}
     attempts = card_attempts(cards, {k: [(r["started_at"], r["ended_at"]) for r in v] for k, v in own.items()})
     arenas = [a for a in result.get("arenas") or () if isinstance(a, Mapping) and a.get("workstream") == ws]
+    repo_policies = {repo.lower(): _policy(registry, repo, policies) for repo in _card_repos([*cards, *builds])}
     return WorkstreamFacts(ws, cards, meta, arenas, whys.get(ws), attempts, policy, method, slug,
                            _changes(cards, registry), version,
-                           {repo.lower(): _policy(registry, repo, policies) for repo in _card_repos([*cards, *builds])},
-                           roots, reasons, audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)),
-                           human, runs=own, receipts=receipts, retry=retry, builds=builds)
+                           repo_policies, roots, reasons, audit,
+                           metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)),
+                           human, runs=own, receipts=receipts, retry=retry, builds=builds,
+                           retry_repos={} if retry is None else {
+                               s: _repo_limit(registry, s) for _, _, s in repo_policies.values() if s is not None})
 
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
@@ -729,9 +732,12 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
 
 def _retry_repo(registry: Mapping[str, Any], meta: Mapping[str, Any], policies: dict[str, Policy]) -> RetryRepo:
     """The workstream repository's registry entry (with its ``slug``), Retry limit and mode, as the Build guard reads."""
-    slug = _policy(registry, meta.get("repo"), policies)[2]
+    return *_repo_limit(registry, _policy(registry, meta.get("repo"), policies)[2]), meta.get("mode")
+
+
+def _repo_limit(registry: Mapping[str, Any], slug: Optional[str]) -> tuple[Optional[dict[str, Any]], Optional[int]]:
     entry = dict(registry[slug], slug=slug) if slug is not None else None
-    return entry, config.resolve_repo_max_retries(entry), meta.get("mode")
+    return entry, config.resolve_repo_max_retries(entry)
 
 
 def _registry() -> Mapping[str, Any]:
