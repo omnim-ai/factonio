@@ -961,7 +961,8 @@ out["store"] = str(importlib.import_module(NS + ".trail").trail_db_path())
 HOOK_ORDER = ["pre_tool_call", "post_approval_response", "on_kanban_dispatch_tick", "kanban_task_blocked",
               "kanban_task_completed", "on_kanban_worker_exited", "on_kanban_dispatch_tick", "kanban_task_completed",
               "kanban_task_blocked", "on_kanban_worker_exited", "kanban_task_completed", "on_kanban_worker_exited",
-              "kanban_task_completed", "on_kanban_worker_exited", "pre_llm_call", "post_compaction", "post_api_request"]
+              "on_kanban_dispatch_tick", "kanban_task_completed", "kanban_task_completed", "on_kanban_worker_exited",
+              "pre_llm_call", "post_compaction", "post_api_request"]
 WORKER_TOOLS = ["factonio_change_gate", "factonio_log_decision", "factonio_request_intervention"]
 
 
