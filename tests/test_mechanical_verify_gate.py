@@ -213,7 +213,8 @@ class TestBuildReceipt(unittest.TestCase):
         failing = _ci("always", pr_gate_result=_gate(ok=False))
         pending = _ci("always", pr_gate_result=_gate(review_automation_running=True))
         self.assertEqual(_receipt(ci_gate=failing, mechanical_checks=skipped_local)["status"], "fail")
-        self.assertEqual(_receipt(ci_gate=pending, mechanical_checks=skipped_local)["status"], "pending")
+        self.assertEqual(_receipt(ci_gate=pending, mechanical_checks=skipped_local)["status"], "fail")
+        self.assertEqual(_receipt(ci_gate=pending)["status"], "pending")
         self.assertEqual(_receipt(ci_gate={**_ci(), "status": "bogus"})["status"], "fail")
         self.assertEqual(_receipt(ci_gate={**_ci(), "ok": False})["status"], "fail")
 
@@ -848,7 +849,7 @@ class TestTrailAuditSemantics(unittest.TestCase):
                                                                "findings": ["skip_test added"]}),
                            why="Mechanical Verification blocked the PR: gate_loosening / skip_test detected")
             pending = _log(trail, db, _receipt(ci_gate=_ci("always", pr_gate_result=_gate(
-                review_automation_running=True)), mechanical_checks={"status": "skipped"}), why="CI pending; skip_gate")
+                review_automation_running=True))), why="CI pending; skip_gate")
             self.assertEqual((blocked["result"], pending["result"]), ("fail", "pending"))
             audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
             self.assertEqual(self._kinds(audit, blocked["id"]), ["unclosed_escalation"])
@@ -1509,7 +1510,7 @@ class TestRunMechanicalVerify(unittest.TestCase):
             gate = _GateStub(_green(head, checks={"passed": [], "failed": [], "pending": ["ci"]}))
             pending = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, pr_gate_fn=gate)
             self.assertEqual((pending["status"], pending["ok"]), ("pending", False))
-            self.assertEqual(pending["receipt"]["mechanical_checks"]["status"], "skipped")
+            self.assertEqual(pending["receipt"]["mechanical_checks"]["status"], "pass")
             gate.result = _green(head)
             settled = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, pr_gate_fn=gate)
             self.assertEqual((settled["status"], settled["reused"]), ("pass", False))
