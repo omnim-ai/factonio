@@ -3,7 +3,7 @@ import type { Disclosure, Go } from '../../api/host'
 import { useState } from '../../api/runtime'
 import { Badge, TONE_GLYPH, pausedGlyph } from '../../components/Badge'
 import { useServedGates } from '../../components/CiEvidence'
-import { DoneSection, isDone, splitDone } from '../../components/DoneSection'
+import { DoneSection } from '../../components/DoneSection'
 import { slot } from '../../pure/cards'
 import type { TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import type { ScreenQuery } from '../../components/ScreenState'
@@ -17,7 +17,7 @@ import { ACTIVE_STATUSES, doneId, unitId, useWorkstreamDetail } from './railData
 import { UnitRow } from './UnitRow'
 import type { WhyLink } from './UnitRow'
 import { domId } from './UnitSpine'
-import { waitingIn } from './usePending'
+import { inDone, waitingIn } from './usePending'
 import type { Asks } from './usePending'
 import { WorkstreamMenu, noUnitsCopy } from './WorkstreamMenu'
 
@@ -42,10 +42,13 @@ interface ListIds { rest: string; done: string }
 /** Whether `u`'s spine is open: closed until the owner opens it. */
 const unitOpen = (open: Disclosure, workstream: string, u: UnitSummaryV2) => open.isOpen(unitId(workstream, u.key), false)
 
+/** Which of its units sit under `Done · N`. */
+const doneIn = (p: Pick<SectionProps, 'asks' | 'ws'>) => inDone(p.asks.pending.held, p.ws.workstream)
+
 /** Whether the `Done · N` group is open: closed until chosen, or while a reveal's question is under one of its units. */
 const doneOpen = (p: SectionProps): boolean => {
   const within = p.asks.pending.uncovered
-  return p.open.isOpen(doneId(p.ws.workstream), false) || (within?.ws === p.ws.workstream && p.ws.units.some(u => u.key === within.unit && isDone(u)))
+  return p.open.isOpen(doneId(p.ws.workstream), false) || (within?.ws === p.ws.workstream && p.ws.units.some(u => u.key === within.unit && doneIn(p)(u)))
 }
 
 /** Served running work: a running card, unit or Define / Design step. */
@@ -103,7 +106,8 @@ function Units({ ctx, ws, units, asks, taxonomy, open, detail, paused, shown, de
 
 /** The served units not done, then the trailing `Done · N`, which says how many questions it hides while closed. */
 function UnitGroups(p: Omit<UnitsProps, 'units' | 'listId'> & { listIds: ListIds }) {
-  const { rest, done } = splitDone(p.ws.units)
+  const done = p.ws.units.filter(doneIn(p))
+  const rest = p.ws.units.filter(u => !done.includes(u))
   const open = doneOpen(p)
   return [
     rest.length > 0 ? <Units key="u" {...p} units={rest} listId={p.listIds.rest} /> : null,
@@ -131,12 +135,12 @@ function useDeps(ws: WorkstreamSummaryV2, reveal: GoTo): DepsState {
 
 /** A collapsed `Done · N` opens when `key` is one of its cards (a dependency link to it). */
 function openDoneAt(p: SectionProps, key: string) {
-  if (p.ws.units.some(u => u.key === key && isDone(u))) p.open.set(doneId(p.ws.workstream), true)
+  if (p.ws.units.some(u => u.key === key && doneIn(p)(u))) p.open.set(doneId(p.ws.workstream), true)
 }
 
 /** What an open `Dependencies` row controls: each shown unit list, then the planned group (`plannedId`, '' without). */
-const depsControls = (visible: readonly UnitSummaryV2[], ids: ListIds, plannedId: string) =>
-  [visible.some(u => !isDone(u)) ? ids.rest : '', visible.some(isDone) ? ids.done : '', plannedId].filter(Boolean).join(' ')
+const depsControls = (visible: readonly UnitSummaryV2[], done: (u: UnitSummaryV2) => boolean, ids: ListIds, plannedId: string) =>
+  [visible.some(u => !done(u)) ? ids.rest : '', visible.some(done) ? ids.done : '', plannedId].filter(Boolean).join(' ')
 
 /** The ids of every need this workstream, its framing and its units are served with. */
 const namedNeeds = (ws: WorkstreamSummaryV2): readonly string[] =>
@@ -150,7 +154,7 @@ const namedNeeds = (ws: WorkstreamSummaryV2): readonly string[] =>
 function Body(p: SectionProps) {
   const [framing, setFraming] = useState<FramingPhase | null>(null)
   const doneShown = doneOpen(p)
-  const visible = doneShown ? p.ws.units : p.ws.units.filter(u => !isDone(u))
+  const visible = doneShown ? p.ws.units : p.ws.units.filter(u => !doneIn(p)(u))
   const anyOpen = framing !== null || visible.some(u => unitOpen(p.open, p.ws.workstream, u))
   const { query, paused } = useWorkstreamDetail(p.ctx, p.ws.workstream, anyOpen)
   useServedGates(p.ctx, p.ws.workstream, query.data?.units)
@@ -162,7 +166,7 @@ function Body(p: SectionProps) {
     <PendingRows key="asks" asks={p.asks} at={slot('workstream', p.ws.workstream)} label={p.ws.title} />
     <SharedHarness key="sh" asks={p.asks} named={namedNeeds(p.ws)} />
     {deps.plan === null ? null : <DependenciesRow key="dr" plan={deps.plan} open={deps.open} onToggle={deps.toggle}
-      controls={depsControls(visible, listIds, plannedNodes(deps.plan).length > 0 ? plannedId : '')} />}
+      controls={depsControls(visible, doneIn(p), listIds, plannedNodes(deps.plan).length > 0 ? plannedId : '')} />}
     {p.ws.units.length > 0 ? <UnitGroups key="u" {...p} detail={query} paused={paused} deps={deps} listIds={listIds} />
       : framingRunning(p.ws) ? null : <p key="e" className="fc2-rws-sum">{noUnitsCopy(p.ws.framing)}</p>}
     {deps.open && deps.plan !== null ? <PlannedGroup key="pg" plan={deps.plan} units={p.ws.units} onGo={deps.onGo} id={plannedId} /> : null}

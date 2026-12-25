@@ -21,8 +21,8 @@ export function PendingRows({ asks, at, label }: { asks: Asks; at: string; label
   const rows = asks.pending.placed.get(at) ?? []
   if (rows.length === 0) return null
   const onFocus = (e: FocusEvent) => {
-    const row = (e.target as Element).closest<HTMLElement>('.fc2-item')
-    asks.pending.keepFocus(row?.dataset['id'] ?? null, row)
+    const el = e.target as HTMLElement
+    asks.pending.keepFocus(el.closest<HTMLElement>('.fc2-item')?.dataset['id'] ?? null, el)
   }
   return <ul className="fc2-items fc2-asks" aria-label={`Pending: ${label}`} onFocus={onFocus} onBlur={() => asks.pending.keepFocus(null, null)}>
     {rows.map(i => <Row key={i.id} asks={asks} item={i} />)}

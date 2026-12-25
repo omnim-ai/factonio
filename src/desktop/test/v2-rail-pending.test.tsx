@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult, Storage } from './harness'
-import { askIds, askItem, askRows, byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, mountAreas, normText, patchHost, servedSpines, tick, toggleAsk } from './harness'
+import { askIds, askItem, askRows, byAttr, deferred, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, mountAreas, normText, patchHost, servedSpines, tick, toggleAsk } from './harness'
 
 type Rec = Record<string, unknown>
 
@@ -101,7 +101,7 @@ describe('questions in context', () => {
     expect([outside(m.render()).map(([label]) => label), askIds(m.render()).filter(id => id === 'f').length, cue(section(m, 'fin'))]).toEqual([['Workstream: page-two', 'Repository: acme', 'No workstream or repository: Other questions'], 0, '1 pending'])
   })
 
-  test('a Define question sits at the step that names it, a Design one after the steps, in every framing state', () => {
+  test('the Define questions, then the Design ones, sit right after the steps in every framing state', () => {
     const step = (phase: string, status: string, need: string | null) => ({ phase, label: phase, status, card_count: 1, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: need === null ? null : { item_id: need, kind: 'reply_blocked' }, arena_count: 0 })
     const items = [ask('d', { kind: 'approve_design', unit_key: null }), ask('q', { kind: 'reply_blocked', unit_key: null, actions: [] }), ask('w', { unit_key: null })]
     for (const [define, design] of [['needs_input', 'pending'], ['pass', 'needs_input'], ['pass', 'pass']] as const) {
@@ -294,4 +294,185 @@ describe('reads that did not answer', () => {
     const empty = mount().render()
     expect([find(empty, byAttr('data-note', 'idle')) !== null, find(empty, byAttr('role', 'alert')), find(empty, hasCls('fc2-note'))]).toEqual([true, null, null])
   })
+})
+
+const press = (m: Mounted, id: string, action: string) => fire(find(askItem(m.render(), id), byAttr('data-action', action)))
+const type = (m: Mounted, id: string, value: string, by: [string, string] = ['name', 'why']) => {
+  ;(get(askItem(m.render(), id), byAttr(...by)).props['onChange'] as (e: unknown) => void)({ target: { value } })
+  m.render()
+}
+const typedIn = (m: Mounted, id: string, by: [string, string] = ['name', 'why']) => find(askItem(m.render(), id), byAttr(...by))?.node.props['value'] ?? null
+const statuses = (m: Mounted, id: string) => findAll(askItem(m.render(), id), n => n.props['role'] === 'status' && n.props['data-part'] !== 'notice').map(h => normText(h.node))
+
+describe('a closed question still says what became of its decision', () => {
+  const started = async (answer: Promise<unknown>) => {
+    serve([ws('alpha', [unit('u1'), unit('u2')])], [ask('a'), ask('b', { unit_key: 'u2' })])
+    const storage = makeStorage()
+    const [m, other] = mountAreas(['pane', 'pane'], { focused: S, storage, rest: () => answer }) as [Mounted, Mounted]
+    toggleAsk(m, 'a')
+    press(m, 'a', 'open-confirm')
+    type(m, 'a', 'Ready')
+    press(m, 'a', 'confirm')
+    await tick()
+    return { m, other }
+  }
+
+  test('Sending\u2026 stays beside the closed row, politely, while its one request is outstanding: another review, a close, a rebuilt sidebar', async () => {
+    const answer = deferred<unknown>()
+    const { m, other } = await started(answer.promise)
+    expect(statuses(m, 'a')).toEqual(['Sending\u2026'])
+    toggleAsk(m, 'b')
+    const closed = () => [statuses(m, 'a'), findAll(askItem(m.render(), 'a'), hasCls('fc2-act')).length, m.posts().length]
+    expect([opened(m), ...closed()]).toEqual([['b'], ['Sending\u2026'], 0, 1])
+    // The other question is unaffected: it says nothing of this one, and its form opens.
+    press(m, 'b', 'open-confirm')
+    expect([statuses(m, 'b'), typedIn(m, 'b')]).toEqual([[], ''])
+    toggleAsk(m, 'a')
+    expect(statuses(m, 'a')).toEqual(['Sending\u2026'])
+    toggleAsk(m, 'a')
+    expect([opened(m), ...closed()]).toEqual([[], ['Sending\u2026'], 0, 1])
+    m.unmount()
+    expect(statuses(other, 'a')).toEqual(['Sending\u2026'])
+    answer.resolve({ ok: true })
+    for (let i = 0; i < 5; i++) await tick()
+    // The same region says what became of it.
+    expect([statuses(other, 'a'), other.posts().length]).toEqual([[expect.stringMatching(/^Recorded; refreshing/)], 1])
+  })
+
+  test('a post that fails after its review closed says why on the closed row, which still asks', async () => {
+    const answer = deferred<unknown>()
+    const { m } = await started(answer.promise)
+    toggleAsk(m, 'a')
+    answer.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'kanban.db is unreadable.' } } })
+    for (let i = 0; i < 5; i++) await tick()
+    expect([normText(get(askItem(m.render(), 'a'), byAttr('role', 'alert'))), statuses(m, 'a'), count(m)]).toEqual([expect.stringContaining('kanban.db is unreadable.'), [], '2 pending Next'])
+  })
+})
+
+describe('a refresh that would move an open review', () => {
+  const step = (phase: string, status: string) => ({ phase, label: phase, status, card_count: 1, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0 })
+  const planned = (design: string) => ws('alpha', [], { framing_steps: [step('define', 'pass'), step('design', design)] })
+  const plan = ask('p', { kind: 'plan_decision', unit_key: null })
+  /** `a`'s form open with a typed reason, in `list`; nothing has moved the focus since. */
+  const typing = (list: Rec[], item = ask('a')) => {
+    serve(list, [item])
+    const m = mount()
+    toggleAsk(m, String(item.id))
+    press(m, String(item.id), 'open-confirm')
+    type(m, String(item.id), 'Split it')
+    m.focusLog.length = 0
+    env.scrolls.length = 0
+    return m
+  }
+  const kept = (m: Mounted, id: string) => { const now = [opened(m), typedIn(m, id)]; m.render(); return [...now, m.focusLog, env.scrolls] }
+
+  for (const [from, to] of [['running', 'pass'], ['awaiting', 'pass'], ['pending', 'skipped'], ['pass', 'running'], ['running', 'awaiting']] as const) {
+    test(`Design ${from} \u2192 ${to} keeps the Plan form and its text`, () => {
+      const m = typing([planned(from)], plan)
+      const before = m.renderCounts.get('ConfirmAction') ?? 0
+      serve([planned(to)], [plan])
+      expect(kept(m, 'p')).toEqual([['p'], 'Split it', [], []])
+      expect(m.renderCounts.get('ConfirmAction')).toBeGreaterThan(before)
+    })
+  }
+
+  test('its Workstream leaves the served page, then comes back: the form and its text go along, in its labelled group', () => {
+    const newer = ws('newer', [unit('n1')])
+    const m = typing([ws('alpha', [unit('u1')])])
+    serve([newer, ws('alpha', [unit('u1')])], [ask('a')])
+    expect([kept(m, 'a'), outside(m.render())]).toEqual([[['a'], 'Split it', [], []], []])
+    serve([newer], [ask('a')])
+    expect([kept(m, 'a'), outside(m.render())]).toEqual([[['a'], 'Split it', [], []], [['Workstream: alpha', ['a']]]])
+    serve([ws('alpha', [unit('u1')])], [ask('a')])
+    expect([kept(m, 'a'), outside(m.render())]).toEqual([[['a'], 'Split it', [], []], []])
+  })
+
+  test('its Unit leaves the list, or finishes: the text stays; once closed, the question is shown inside Done', async () => {
+    const m = typing([ws('alpha', [unit('u1'), unit('u2')])])
+    serve([ws('alpha', [unit('u2')])], [ask('a')])
+    expect(kept(m, 'a')).toEqual([['a'], 'Split it', [], []])
+    serve([ws('alpha', [unit('u1', 'merged'), unit('u2')])], [ask('a')])
+    expect([kept(m, 'a'), find(m.render(), byAttr('data-section', 'done'))]).toEqual([[['a'], 'Split it', [], []], null])
+    toggleAsk(m, 'a')
+    m.render()
+    expect([askIds(get(m.render(), byAttr('data-section', 'done'))), m.focusLog]).toEqual([['a'], ['fc2-q-a']])
+  })
+
+  test('a typed SHA goes along; closing the review, or other terms, forget what was typed', () => {
+    const SIGN = (summary: string) => ({ ...LAND('a'), kind: 'countersign', label: 'Countersign', consequence_label: summary, confirmation: 'hold_or_sha', accepts_idempotency_key: true, endpoint: '/countersign',
+      pins: { repo: 'acme', change_id: 7, expected_head_sha: 'abcdef0'.padEnd(40, '1'), verify_card_ids: ['t_1'], workstream: 'alpha' } })
+    const sign = (summary = 'One failed.') => ask('a', { actions: [SIGN(summary)] })
+    const SHA: [string, string] = ['data-action', 'sha']
+    const m = typing([ws('alpha', [unit('u1')])], sign())
+    press(m, 'a', 'type-sha')
+    type(m, 'a', 'abcd', SHA)
+    serve([], [sign()])
+    expect([kept(m, 'a'), typedIn(m, 'a', SHA)]).toEqual([[['a'], 'Split it', [], []], 'abcd'])
+    toggleAsk(m, 'a')
+    m.render()
+    toggleAsk(m, 'a')
+    expect(typedIn(m, 'a')).toBeNull()
+    press(m, 'a', 'open-confirm')
+    expect(typedIn(m, 'a')).toBe('')
+    type(m, 'a', 'Mine')
+    for (const summary of ['Two failed.', 'One failed.']) {
+      serve([], [sign(summary)])
+      m.render()
+      expect([summary, typedIn(m, 'a')]).toEqual([summary, null])
+    }
+  })
+})
+
+describe('closing a review', () => {
+  for (const open of [true, false]) {
+    test(`in a Workstream stored ${open ? 'open' : 'folded'} that arrived late: its question shows and takes the focus; a later fold keeps its own`, async () => {
+      serve(LOADING, [ask('q')])
+      const m = mount(makeStorage({ 'rail.disclosure': [{ id: 'alpha', open }] }))
+      toggleAsk(m, 'q')
+      serve([ws('alpha', [unit('u1')])], [ask('q')])
+      m.render()
+      m.focusLog.length = 0
+      toggleAsk(m, 'q')
+      m.render()
+      expect([askIds(m.render()), m.focusLog]).toEqual([['q'], ['fc2-q-q']])
+      for (let i = 0; i < 2; i++) fire(find(section(m, 'alpha'), byAttr('data-action', 'toggle-ws')))
+      m.render()
+      await tick()
+      expect([askIds(m.render()), m.focusLog]).toEqual([['q'], ['fc2-q-q']])
+    })
+  }
+
+  test('a focus request no row took is dropped: unfolding later moves nothing', async () => {
+    serve([ws('alpha', [unit('u1')])], [ask('q')])
+    const m = mount()
+    toggleAsk(m, 'q')
+    m.render()
+    m.focusLog.length = 0
+    env.scrolls.length = 0
+    // Closed and folded before either is drawn.
+    const fold = find(section(m, 'alpha'), byAttr('data-action', 'toggle-ws'))
+    toggleAsk(m, 'q')
+    fire(fold)
+    expect(askIds(m.render())).toEqual([])
+    await tick()
+    fire(find(section(m, 'alpha'), byAttr('data-action', 'toggle-ws')))
+    m.render()
+    expect([askIds(m.render()), m.focusLog, env.scrolls]).toEqual([['q'], [], []])
+  })
+})
+
+test('Next goes on from where a decided question stood, once a fresh list no longer holds it', async () => {
+  const U = [ws('alpha', [unit('u1')])]
+  serve(U, ['a', 'b', 'c', 'd'].map(id => ask(id)))
+  const m = mount(makeStorage(), () => ({ ok: true }))
+  toggleAsk(m, 'c')
+  press(m, 'c', 'open-confirm')
+  type(m, 'c', 'Ready')
+  press(m, 'c', 'confirm')
+  for (let i = 0; i < 5; i++) await tick()
+  m.render()
+  serve(U, ['a', 'b', 'd'].map(id => ask(id)))
+  m.render()
+  m.render()
+  expect([1, 2, 3].map(() => { next(m); return opened(m)[0] })).toEqual(['d', 'a', 'b'])
 })

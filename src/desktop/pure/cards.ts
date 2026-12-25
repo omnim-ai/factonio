@@ -19,8 +19,8 @@ export function placeAsks<T extends Ask>(asks: readonly T[], places: readonly Pl
   const bySlot = groupBy(new Map(asks.map(a => [a.id, a])).values(), a => (kept !== null && kept[0] === a.id ? kept[1] : slotOf(a, places.find(p => p.workstream === a.workstream))))
   return new Map([...fixed.map(s => [s, bySlot.get(s) ?? []] as const), ...bySlot])
 }
-/** The first question of `order` after `at` not yet `visited`, else (all visited) simply the next one, wrapping. */
-export function nextAsk(order: readonly string[], visited: ReadonlySet<string>, at: string | null): string | null {
-  const from = order.indexOf(at ?? '') + 1
+/** The first question of `order` after `at` not yet `visited`, else (all visited) simply the next one, wrapping. An `at` that no longer asks stands before what followed it in `trail`, the last display that held it. */
+export function nextAsk(order: readonly string[], visited: ReadonlySet<string>, at: string | null, trail: readonly string[] = []): string | null {
+  const from = order.includes(at ?? '') ? order.indexOf(at ?? '') + 1 : Math.max(0, order.indexOf(trail.slice(trail.indexOf(at ?? '') + 1).find(id => order.includes(id)) ?? ''))
   return [...order.slice(from), ...order.slice(0, from)].find(id => !visited.has(id)) ?? order[from] ?? order[0] ?? null
 }

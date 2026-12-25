@@ -106,6 +106,92 @@ class TestLateWorkInChromium(unittest.TestCase):
                 self.assertEqual({k: after[k] for k in ("focus", "scroll", "open")}, {k: before[k] for k in ("focus", "scroll", "open")})
 
 
+# An open review with its form open, its text half selected and focused, then what each poll of `__serve(change)` leaves of
+# it. `change` edits the served list; `form` is the control that opens the form.
+MOVED_REVIEW_JS = r"""(async (item, form) => {
+  const wait = () => new Promise(r => setTimeout(r, 150));
+  const row = () => document.querySelector(`.fc2-asks > [data-id="${item}"]`);
+  const base = window.__fcV2Scene;
+  let change = w => w;
+  window.__fcV2Scene = (route, query) => {
+    const served = base(route, query);
+    return route === '/v2/workstreams' ? { ...served, workstreams: served.workstreams.flatMap(w => change(w)) } : served;
+  };
+  window.__serve = async next => {
+    change = next;
+    window.__fcMock.__version++;
+    (await import('react')).__rerender();
+    await wait();
+    const at = document.activeElement, field = row()?.querySelector('textarea[name="why"]');
+    return { text: field?.value ?? null, focus: at === field ? 'field' : at?.dataset?.action ?? at?.tagName, selection: [field?.selectionStart, field?.selectionEnd],
+      unit: row()?.closest('.fc2-u')?.dataset.activity ?? null, place: row()?.parentElement.getAttribute('aria-label') ?? null, scroll: document.querySelector('.fc2-rail').scrollTop };
+  };
+  window.__step = (ws, design) => w => (w.workstream !== ws ? w : { ...w, framing_steps: ['define', 'design'].map(phase => ({ phase, label: phase === 'define' ? 'Define' : 'Design',
+    status: phase === 'define' ? 'pass' : design, card_count: 1, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0 })) });
+  window.__without = ws => w => (w.workstream === ws ? [] : [w]);
+  window.__done = ws => w => (w.workstream !== ws ? w : { ...w, units: w.units.map(u => ({ ...u, state: 'merged' })) });
+  window.__open = async (first) => {
+    await window.__serve(first);
+    row().querySelector('[data-action="toggle-item"]').click();
+    await wait();
+    [...row().querySelectorAll('[data-action="open-confirm"]')].find(b => b.textContent === form).click();
+    await wait();
+    const field = row().querySelector('textarea[name="why"]');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Split it in two');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    await wait();
+    field.focus();
+    field.setSelectionRange(2, 5);
+  };
+})"""
+PLAN = ("direct-gates", "plan_decision-5c19ab20d4e1f307", "Request changes")
+SIGN = ("sign", "review_rejection-acme-accounts-418", "Countersign")
+PLAN_WS = "omnim-ai-factonio-export-ledger"
+
+
+class TestMovedReviewInChromium(unittest.TestCase):
+    """A refresh that changes where an open review belongs keeps its form, text, selection and focus."""
+
+    def _after(self, target: tuple[str, str, str], first: str, then: str, leave: bool = False) -> dict[str, Any]:
+        scene, item, form = target
+
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            page.goto(f"{base}/__harness/sidebar.html?scene={scene}&pane=320")
+            page.evaluate(f"{MOVED_REVIEW_JS}({item!r}, {form!r})")
+            page.evaluate(f"window.__open({first})")
+            if leave:
+                page.evaluate("document.querySelector('[data-action=\"next-pending\"]').focus()")
+            return dict(page.evaluate(f"window.__serve({then})"))
+
+        return _probe("real", run)
+
+    def _kept(self, r: dict[str, Any]) -> None:
+        self.assertEqual((r["text"], r["focus"], r["selection"]), ("Split it in two", "field", [2, 5]))
+
+    def test_every_design_status_change_keeps_the_open_plan_form(self):
+        for old, new in (("running", "pass"), ("awaiting", "pass"), ("pending", "skipped"), ("pass", "running"), ("running", "awaiting")):
+            with self.subTest(old=old, new=new):
+                r = self._after(PLAN, f"window.__step({PLAN_WS!r}, {old!r})", f"window.__step({PLAN_WS!r}, {new!r})")
+                self._kept(r)
+                self.assertEqual(r["place"], "Pending: Define")
+
+    def test_a_workstream_off_the_served_page_keeps_the_form_in_its_labelled_group(self):
+        for target, ws in ((PLAN, PLAN_WS), (SIGN, "ws-sign")):
+            with self.subTest(ws=ws):
+                r = self._after(target, "w => w", f"window.__without({ws!r})")
+                self._kept(r)
+                self.assertEqual(r["place"], f"Pending: {ws}")
+
+    def test_a_unit_that_finishes_keeps_the_form(self):
+        r = self._after(SIGN, "w => w", "window.__done('ws-sign')")
+        self._kept(r)
+        self.assertEqual(r["unit"], "merged")
+
+    def test_a_moved_form_never_takes_back_focus_the_owner_moved_elsewhere(self):
+        r = self._after(PLAN, "w => w", f"window.__without({PLAN_WS!r})", leave=True)
+        self.assertEqual((r["text"], r["focus"]), ("Split it in two", "next-pending"))
+
+
 class TestRailTabOrderInChromium(unittest.TestCase):
     def test_every_control_is_reached_in_view_under_the_bar_with_a_visible_outline(self):
         for react in ("shim", "real"):

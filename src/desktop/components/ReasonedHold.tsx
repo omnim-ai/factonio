@@ -1,8 +1,9 @@
 // A held confirmation that needs a reason (every owner countersign): its full target, what it accepts and why, then a
 // continuous 1 s hold or, without any timing, the head SHA typed beside its own Confirm. Both send the same request.
+import { useCarried } from '../api/carried'
 import { useState } from '../api/runtime'
 import type { ActionV2 } from '../types/api.generated'
-import { ErrorLine, HOLD_HINT, InputField, ProgressLine, btn, density, domId, useHold } from './actionParts'
+import { ErrorLine, HOLD_HINT, InputField, ProgressLine, btn, carryKey, density, domId, useHold } from './actionParts'
 import type { Shared } from './actionParts'
 import { CHEVRON } from './Disclosure'
 import { marked } from './Marked'
@@ -21,12 +22,13 @@ function Target({ pins }: { pins: ActionV2['pins'] }) {
   </dl>
 }
 
-interface TypedProps { action: ActionV2; compact: boolean; busy: boolean; onConfirm: () => Promise<boolean> }
+interface TypedProps { p: Shared; busy: boolean; onConfirm: () => Promise<boolean> }
 
 /** `Confirm without holding`: a labeled SHA and its own Confirm; typing never submits. */
-function TypedConfirm({ action, compact, busy, onConfirm }: TypedProps) {
-  const [open, setOpen] = useState(false)
-  const [sha, setSha] = useState('')
+function TypedConfirm({ p, busy, onConfirm }: TypedProps) {
+  const { action, compact } = p
+  const [open, setOpen] = useCarried<boolean>(p.ctx, carryKey(p, 'typing'), false)
+  const [sha, setSha] = useCarried<string>(p.ctx, carryKey(p, 'sha'), '')
   const [tried, setTried] = useState(false)
   const head = pin(action.pins, 'expected_head_sha')
   const short = head.slice(0, SHA_PREFIX_LEN).toLowerCase()
@@ -89,7 +91,7 @@ export function ReasonedHold(p: Shared) {
       <button key="no" type="button" className={btn(compact)} data-action="cancel" onClick={() => { hold.cancel(); f.close() }}>{'Cancel'}</button>
     </div>
     <p key="g" id={hint} className="fc2-help" role="status" data-part="hold-hint">{HOLD_HINT[hold.hint]}</p>
-    <TypedConfirm key="s" action={action} compact={compact} busy={f.busy} onConfirm={sendTyped} />
+    <TypedConfirm key="s" p={p} busy={f.busy} onConfirm={sendTyped} />
     <ProgressLine key="p" text={f.progress} />
     <ErrorLine key="e" error={f.error} />
   </div>

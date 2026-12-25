@@ -32,6 +32,10 @@ export interface Shared {
   handoffRef: { current: boolean }
 }
 
+/** Names a `part` of a sidebar control under its exact terms, for `useCarried`; null on the page, where nothing moves. */
+export const carryKey = ({ action, compact }: Pick<Shared, 'action' | 'compact'>, part: string): string | null =>
+  (compact ? JSON.stringify([actionId(action), action.consequence_label, part]) : null)
+
 /** One ref fits whichever control takes focus: an opener, a Confirm button, or a form's first field. */
 export type Focusable = HTMLButtonElement & HTMLInputElement & HTMLTextAreaElement
 export type FocusRef = RefObject<Focusable | null>
@@ -51,7 +55,7 @@ export const focusIsFree = (): boolean => {
 }
 
 /** What is outstanding on the action's decision, in words; null when nothing is. */
-const progressOf = (busy: boolean, refreshing: boolean, waits: boolean): string | null =>
+export const progressOf = (busy: boolean, refreshing: boolean, waits: boolean): string | null =>
   (refreshing ? 'Recorded; refreshing\u2026' : busy ? 'Sending\u2026' : waits ? 'Another choice on this decision is being sent\u2026' : null)
 
 export function useActionRun({ ctx, action, onDone, rootRef, handoffRef }: Pick<Shared, 'ctx' | 'action' | 'onDone' | 'rootRef' | 'handoffRef'>) {

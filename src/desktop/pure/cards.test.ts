@@ -87,6 +87,16 @@ describe('nextAsk', () => {
     expect(walk(['new', 'a', 'b', 'c'], 3, new Set(['a', 'b']), 'b')).toEqual(['c', 'new', 'a'])
   })
 
+  test('a decided question leaves its place to what followed it in the last display that held it; the last one leaves the top', () => {
+    const trail = ['a', 'b', 'c', 'd']
+    const after = (order: string[], at: string) => { const id = nextAsk(order, new Set(), at, trail); return [id, ...walk(order, order.length - 1, new Set([id ?? '']), id)] }
+    expect(after(['a', 'b', 'd'], 'c')).toEqual(['d', 'a', 'b'])
+    expect(after(['a', 'c'], 'b')).toEqual(['c', 'a'])
+    expect(after(['a', 'b', 'c'], 'd')).toEqual(['a', 'b', 'c'])
+    // Still asking, its own place holds whatever the trail says.
+    expect(nextAsk(['b', 'a', 'd'], new Set(), 'a', trail)).toBe('d')
+  })
+
   test('property: one full round visits every question exactly once, from any anchor', () => {
     fc.assert(fc.property(fc.uniqueArray(fc.string({ minLength: 1, maxLength: 3 }), { minLength: 1, maxLength: 8 }), fc.nat(), (order, k) => {
       const at = order[k % order.length] ?? null

@@ -154,6 +154,8 @@ type Revealable = { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOpti
  * later (a moved row, a reopened group) never takes the focus for it. `block`: where it lands in view. */
 export interface Go { readonly block?: ScrollLogicalPosition }
 const spentGoes = new WeakSet<object>()
+/** Drop a request nothing on show took, so it never moves the focus later. */
+export const spendGo = (go: Go): void => { spentGoes.add(go) }
 
 /** Where `on` lands in view; null for a `Go` already honoured, which this call spends. */
 const landing = (on: unknown): ScrollLogicalPosition | null => {

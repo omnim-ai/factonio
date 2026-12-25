@@ -2,11 +2,11 @@
 // row one line (glyph, label, state word, ticking or final time); once both are passed or skipped, one compact line of
 // two controls (a served Quick workstream with both skipped shows none). Either opens one step at a time in place to its
 // cards with their models (from the workstream detail, one row from `latest` until it arrives), its Arenas and its `<Step> in dashboard ↗`
-// link. A pending question sits under its step (Define's inside the live list, Design's right after it), else a framing
+// link. The pending questions of both sit right after the steps, Define's first, else a framing
 // need the inbox does not hold links to its gate. An older gateway without `framing_steps` keeps the stage line and the
 // running framing card. Served fields only.
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { KeyboardEvent, ReactNode, RefObject } from 'react'
+import type { KeyboardEvent, RefObject } from 'react'
 import { useActionExecutor } from '../../api/actions'
 import { gateHref, inspectorHref } from '../../api/routes'
 import { useRef } from '../../api/runtime'
@@ -80,7 +80,7 @@ function PeekBody({ ws, step, detail, taxonomy }: PeekProps) {
   ]
 }
 
-interface RowProps extends PeekProps { open: boolean; id: string; onToggle: () => void; asks: ReactNode }
+interface RowProps extends PeekProps { open: boolean; id: string; onToggle: () => void }
 
 /** Escape inside an opened step closes it and returns focus to its row. */
 function closeOnEscape(e: KeyboardEvent, row: RefObject<HTMLButtonElement | null>, onToggle: () => void) {
@@ -98,8 +98,8 @@ const Peek = ({ id, onKeyDown, ...p }: PeekProps & { id: string; onKeyDown: (e: 
   </div>
 
 /** One live Define / Design row on one line: glyph, label, state word, time and chevron; opened, its detail in place
- * (the model lives there, not on the row). `asks`: the step's pending questions, right under its row. */
-function StepRow({ open, id, onToggle, asks, ...p }: RowProps) {
+ * (the model lives there, not on the row). */
+function StepRow({ open, id, onToggle, ...p }: RowProps) {
   const row = useRef<HTMLButtonElement | null>(null)
   const s = p.step
   const onKeyDown = (e: KeyboardEvent) => closeOnEscape(e, row, onToggle)
@@ -114,7 +114,6 @@ function StepRow({ open, id, onToggle, asks, ...p }: RowProps) {
       <span key="t" className="fc2-sp-time"><StepTime step={s} /></span>
       {CHEVRON}
     </button>
-    {asks}
     {open ? <Peek key="p" {...p} id={id} onKeyDown={onKeyDown} /> : null}
   </li>
 }
@@ -193,8 +192,8 @@ export interface FramingProps {
 export function FramingRows({ ctx, ws, asks, taxonomy, detail, open, onOpen }: FramingProps) {
   const steps = framingStepsOf(ws)
   const active = ws.framing_active ?? null
+  // After the steps in every state: a step's new status never remounts an open review (what is typed in it, its focus).
   const define = <PendingRows key="ask-define" asks={asks} at={slot('define', ws.workstream)} label="Define" />
-  // After the steps in every state, so an open Design review stays mounted while they settle.
   const design = <PendingRows key="ask-design" asks={asks} at={slot('design', ws.workstream)} label="Design" />
   const needs = needsOf(ws, steps ?? []).map(n => <NeedRow key={`n/${n.item_id}`} ctx={ctx} need={n} asked={asks.pending.slots.has(n.item_id)} taxonomy={taxonomy} />)
   if (steps === null) return [<FramingLine key="f" ws={ws} />, active === null ? null : <ActiveRow key="c" active={active} />, define, design, ...needs]
@@ -205,8 +204,9 @@ export function FramingRows({ ctx, ws, asks, taxonomy, detail, open, onOpen }: F
   return [
     <ol key="sp" className="fc2-sp fc2-sp--framing" aria-label="Define and Design, oldest to newest">
       {steps.map(s => <StepRow key={s.phase} ws={ws.workstream} step={s} detail={detail} taxonomy={taxonomy} open={open === s.phase}
-        id={domId('fs', ws.workstream, s.phase)} onToggle={() => onOpen(open === s.phase ? null : s.phase)} asks={s.phase === 'define' ? define : null} />)}
+        id={domId('fs', ws.workstream, s.phase)} onToggle={() => onOpen(open === s.phase ? null : s.phase)} />)}
     </ol>,
+    define,
     design,
     ...needs,
   ]

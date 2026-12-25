@@ -232,6 +232,9 @@ function revealItem(ctx, itemId, scope) {
   return "revealed";
 }
 var spentGoes = new WeakSet;
+var spendGo = (go) => {
+  spentGoes.add(go);
+};
 var landing = (on) => {
   if (typeof on !== "object" || on === null)
     return "nearest";
@@ -3608,10 +3611,27 @@ function Spine(view) {
   });
 }
 
+// src/desktop/api/carried.ts
+var carried = new WeakMap;
+function useCarried(ctx, key, init) {
+  const kept = getOrCreate(carried, scopeOf(ctx), () => new Map);
+  const [value, setValue] = useState(() => key !== null && kept.has(key) ? kept.get(key) : init);
+  useEffect(() => {
+    if (key === null)
+      return;
+    kept.set(key, value);
+    return () => {
+      kept.delete(key);
+    };
+  }, [kept, key, value]);
+  return [value, setValue];
+}
+
 // src/desktop/components/actionParts.tsx
 import { jsx as jsx6, jsxs as jsxs3 } from "react/jsx-runtime";
 var HOLD_MS = 1000;
 var domId = (action, part) => `fc2-act-${actionId(action).replace(/[^A-Za-z0-9_-]+/g, "-")}-${part}`;
+var carryKey = ({ action, compact }, part) => compact ? JSON.stringify([actionId(action), action.consequence_label, part]) : null;
 var btn = (compact, extra = "") => `fc2-btn${compact ? " fc2-btn--sm" : ""}${extra}`;
 var density = (compact) => compact ? "compact" : undefined;
 var holdsFocus = (el) => {
@@ -4008,8 +4028,8 @@ function namesHead(typed, head) {
 // src/desktop/components/useActionForm.ts
 var initialValues = (action) => Object.fromEntries(action.inputs.flatMap((i) => typeof i.initial === "string" ? [[i.name, i.initial]] : []));
 function useActionForm(p) {
-  const [open, setOpen] = useState(false);
-  const [edits, setEdits] = useState({});
+  const [open, setOpen] = useCarried(p.ctx, carryKey(p, "open"), false);
+  const [edits, setEdits] = useCarried(p.ctx, carryKey(p, "edits"), {});
   const [fieldFocus, setFieldFocus] = useState(0);
   const run = useActionRun(p);
   const inputRef = useFocusWhen(p.focus, fieldFocus);
@@ -4054,9 +4074,10 @@ function Target({ pins }) {
     }, term))
   });
 }
-function TypedConfirm({ action, compact, busy, onConfirm }) {
-  const [open, setOpen] = useState(false);
-  const [sha, setSha] = useState("");
+function TypedConfirm({ p, busy, onConfirm }) {
+  const { action, compact } = p;
+  const [open, setOpen] = useCarried(p.ctx, carryKey(p, "typing"), false);
+  const [sha, setSha] = useCarried(p.ctx, carryKey(p, "sha"), "");
   const [tried, setTried] = useState(false);
   const head = pin2(action.pins, "expected_head_sha");
   const short = head.slice(0, SHA_PREFIX_LEN).toLowerCase();
@@ -4237,8 +4258,7 @@ function ReasonedHold(p) {
         children: HOLD_HINT[hold.hint]
       }, "g"),
       /* @__PURE__ */ jsx10(TypedConfirm, {
-        action,
-        compact,
+        p,
         busy: f.busy,
         onConfirm: sendTyped
       }, "s"),
@@ -4412,8 +4432,9 @@ function ConfirmAction(p) {
     ]
   });
 }
-function ShaField({ action, what, onMatch, inputRef }) {
-  const [sha, setSha] = useState("");
+function ShaField({ p, what, onMatch, inputRef }) {
+  const { action } = p;
+  const [sha, setSha] = useCarried(p.ctx, carryKey(p, "sha"), "");
   const prefix = shaPrefix(action.pins);
   const matches = (typed) => prefix !== null && typed.trim().length >= SHA_PREFIX_LEN && typedPrefix(typed) === prefix;
   const onSha = (typed) => {
@@ -4467,10 +4488,11 @@ function HoldAction(p) {
   const hold = useHold(() => {
     r.run({});
   }, r);
-  const [typing, setTyping] = useState(false);
+  const [typing, setTyping] = useCarried(p.ctx, carryKey(p, "typing"), null);
   const typed = shaPrefix(action.pins) !== null;
-  const fieldOpen = typed && typing;
-  const ref = useFocusWhen(focus, fieldOpen);
+  const field = typed ? typing : null;
+  const fieldOpen = field !== null;
+  const ref = useFocusWhen(focus, field);
   const help = domId(action, "help");
   const what = pinWhat(action.pins);
   const holdButton = /* @__PURE__ */ jsx11("button", {
@@ -4497,9 +4519,9 @@ function HoldAction(p) {
         className: "fc2-act-row",
         children: [
           holdButton,
-          typed && !typing ? /* @__PURE__ */ jsx11(TypeInstead, {
+          typed && typing === null ? /* @__PURE__ */ jsx11(TypeInstead, {
             what,
-            onOpen: () => setTyping(true)
+            onOpen: () => setTyping({})
           }, "alt") : null
         ]
       }, "row"),
@@ -4515,7 +4537,7 @@ function HoldAction(p) {
         ]
       }, "h"),
       fieldOpen ? /* @__PURE__ */ jsx11(ShaField, {
-        action,
+        p,
         what,
         onMatch: () => {
           r.run({});
@@ -5123,9 +5145,9 @@ var COPY_STATUS = {
   failed: "Could not copy. Select the path and copy it manually.",
   none: "Paste this path after your Dashboard address."
 };
-function Handoff({ ctx, id, choice, effect, blocked, compact, onClose }) {
+function Handoff({ ctx, id, choice, effect, blocked, compact, focus, onClose }) {
   const [copied, setCopied] = useState(null);
-  const heading = useFocusWhen(true);
+  const heading = useFocusWhen(focus);
   const pathRef = useRef(null);
   const onKeyDown = (e) => {
     if (e.key !== "Escape")
@@ -5250,18 +5272,21 @@ function useTaken(ctx, item) {
   return signs.some((a) => executor.busy(a)) ? "Countersign is being sent for this round." : null;
 }
 var lineOf = (item, choice) => isDismissed(item) ? [item.lane_reason, item.sentence].filter(Boolean).join(" ") : choice.action.consequence_label;
+function useHandoff(ctx, itemId, rail, version) {
+  const [openFor, setOpenFor] = useCarried(ctx, rail ? `handoff ${itemId}` : null, null);
+  return [openFor?.version === version ? openFor.go : null, (open) => setOpenFor(open ? { version, go: {} } : null)];
+}
 function Choice({ ctx, item, choice, status, compact, children }) {
-  const version = String(choice.action.pins["version"]);
-  const [openFor, setOpenFor] = useState(null);
+  const [go, setOpen] = useHandoff(ctx, item.id, compact, String(choice.action.pins["version"]));
   const [cancelled, setCancelled] = useState(false);
   const triggerRef = useRef(null);
   const focus = useFocusHandover(item.id, compact);
   const taken = useTaken(ctx, item);
-  const open = openFor === version && taken === null;
+  const open = go !== null && taken === null;
   const id = regionId(item.id, compact);
   const toggle = () => {
     setCancelled(open);
-    setOpenFor(open ? null : version);
+    setOpen(!open);
   };
   const close = () => {
     toggle();
@@ -5314,6 +5339,7 @@ function Choice({ ctx, item, choice, status, compact, children }) {
         effect: isDismissed(item) ? choice.action.consequence_label : null,
         blocked: ownerInput(status),
         compact,
+        focus: go,
         onClose: close
       }, "h") : null
     ]
@@ -14702,7 +14728,7 @@ var servedReason = (item) => {
   return laneOf(item) === "needs_you" && typeof r === "string" && r.trim() !== "" ? r : null;
 };
 function Reason({ item, recorded }) {
-  const reason = recorded === null ? servedReason(item) : null;
+  const reason = recorded ? null : servedReason(item);
   return reason === null ? null : /* @__PURE__ */ jsx50("p", {
     className: "fc2-item-reason",
     "data-part": "reason",
@@ -14780,7 +14806,7 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, go, headRef, reco
     children: [
       /* @__PURE__ */ jsx50(LaneGlyph, {
         item,
-        recorded: recorded !== null
+        recorded
       }, "g"),
       /* @__PURE__ */ jsxs43("span", {
         className: "fc2-item-text",
@@ -14790,7 +14816,7 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, go, headRef, reco
             children: rail ? marked(railTitle(item)) : item.title
           }, "title"),
           /* @__PURE__ */ jsx50(HeadSub, {
-            text: recorded ?? headSub(item, rail, open, taxonomy),
+            text: recorded ? null : headSub(item, rail, open, taxonomy),
             rail
           }, "s"),
           ctx ? /* @__PURE__ */ jsx50("span", {
@@ -14881,17 +14907,39 @@ function RowFoot({ ctx, item, rail, open, focus }) {
     })
   });
 }
-function useRecorded(ctx, item, closed) {
+var QUIET = { recorded: false, line: null, error: null };
+function useFeedback(ctx, item, closed) {
   const executor = useActionExecutor(ctx);
-  if (!closed || laneOf(item) !== "needs_you" || !executor.handled(item))
-    return null;
-  const settled = item.actions.map((a) => executor.settled(a)).find((s) => s?.mine === true);
-  return settled == null ? null : receiptLine(settled);
+  const failed = useFailedPosts(ctx);
+  if (!closed || laneOf(item) !== "needs_you")
+    return QUIET;
+  const actions = rowActions(item.actions);
+  const recorded = executor.handled(item);
+  const settled = actions.map((a) => executor.settled(a)).find((s) => s?.mine === true && (recorded || s.phase !== "reconciled"));
+  const progress = actions.map((a) => progressOf(executor.busy(a), executor.refreshing(a), false)).find((p) => p !== null);
+  const line = progress ?? (settled == null ? null : receiptLine(settled));
+  return { recorded, line, error: line === null ? actions.map((a) => failed.get(actionId(a))).find((e) => e !== null) ?? null : null };
 }
+var Feedback = ({ line, error }) => /* @__PURE__ */ jsxs43(Fragment6, {
+  children: [
+    line === null ? null : /* @__PURE__ */ jsx50("p", {
+      className: "fc2-item-reason",
+      role: "status",
+      "data-part": "progress",
+      children: marked(line)
+    }, "s"),
+    error === null ? null : /* @__PURE__ */ jsx50("div", {
+      className: "fc2-item-reason",
+      children: /* @__PURE__ */ jsx50(ErrorLine, {
+        error
+      })
+    }, "e")
+  ]
+});
 function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focus, go, rowRef, headRef, onShowUnit }) {
   const bodyId = `fc2-ib-${domSafe(item.id)}`;
   const rail = variant === "rail";
-  const recorded = useRecorded(ctx, item, rail && !open);
+  const said = useFeedback(ctx, item, rail && !open);
   return /* @__PURE__ */ jsxs43("li", {
     ref: rowRef,
     className: "fc2-item",
@@ -14917,7 +14965,7 @@ function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focu
                 focus: headTakesReveal(item, rail, open) ? focus : undefined,
                 go,
                 headRef,
-                recorded,
+                recorded: said.recorded,
                 taxonomy
               }, "head"),
               rail ? null : /* @__PURE__ */ jsx50(Chips, {
@@ -14928,8 +14976,11 @@ function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focu
           }, "lead"),
           rail ? /* @__PURE__ */ jsx50(Reason, {
             item,
-            recorded
+            recorded: said.recorded
           }, "reason") : null,
+          /* @__PURE__ */ jsx50(Feedback, {
+            ...said
+          }, "said"),
           /* @__PURE__ */ jsx50(RowFoot, {
             ctx,
             item,
@@ -15468,8 +15519,8 @@ function placeAsks(asks, places, held) {
   const bySlot = groupBy(new Map(asks.map((a) => [a.id, a])).values(), (a) => kept !== null && kept[0] === a.id ? kept[1] : slotOf(a, places.find((p) => p.workstream === a.workstream)));
   return new Map([...fixed.map((s) => [s, bySlot.get(s) ?? []]), ...bySlot]);
 }
-function nextAsk(order, visited, at) {
-  const from = order.indexOf(at ?? "") + 1;
+function nextAsk(order, visited, at, trail = []) {
+  const from = order.includes(at ?? "") ? order.indexOf(at ?? "") + 1 : Math.max(0, order.indexOf(trail.slice(trail.indexOf(at ?? "") + 1).find((id) => order.includes(id)) ?? ""));
   return [...order.slice(from), ...order.slice(0, from)].find((id) => !visited.has(id)) ?? order[from] ?? order[0] ?? null;
 }
 
@@ -15846,8 +15897,8 @@ function PendingRows({ asks, at, label }) {
   if (rows.length === 0)
     return null;
   const onFocus = (e) => {
-    const row = e.target.closest(".fc2-item");
-    asks.pending.keepFocus(row?.dataset["id"] ?? null, row);
+    const el = e.target;
+    asks.pending.keepFocus(el.closest(".fc2-item")?.dataset["id"] ?? null, el);
   };
   return /* @__PURE__ */ jsx57("ul", {
     className: "fc2-items fc2-asks",
@@ -16360,12 +16411,12 @@ function servedRetryDetail(unit) {
   const amendment = isObj2(r["amendment"]) ? r["amendment"] : null;
   return { ...base, assessment: assessmentOf(r["assessment"]), decision, amendment };
 }
-var QUIET = { glyph: "ring", glyphTone: "muted", tone: "idle" };
+var QUIET2 = { glyph: "ring", glyphTone: "muted", tone: "idle" };
 var ASKS = { glyph: "dia", glyphTone: "warn", tone: "warn" };
 var STOPPED2 = { glyph: "x", glyphTone: "bad", tone: "fail" };
 var BY_STATE = {
-  verify: QUIET,
-  not_started: QUIET,
+  verify: QUIET2,
+  not_started: QUIET2,
   owner_decision: ASKS,
   build_allowed: { glyph: "check", glyphTone: "ok", tone: "said" },
   stopped: { glyph: "dash", glyphTone: "muted", tone: "said" }
@@ -16377,7 +16428,7 @@ var BY_CARD = {
 function retryView(r) {
   const views = Object.hasOwn(BY_CARD, r.state) ? BY_CARD[r.state] : undefined;
   const [from, code] = views === undefined ? [BY_STATE, r.state] : [views, r.status];
-  return Object.hasOwn(from, code) ? from[code] ?? QUIET : QUIET;
+  return Object.hasOwn(from, code) ? from[code] ?? QUIET2 : QUIET2;
 }
 function RetryMark({ r, label }) {
   const v = retryView(r);
@@ -17615,7 +17666,7 @@ var Peek = ({ id, onKeyDown, ...p }) => /* @__PURE__ */ jsx64("div", {
     ...p
   })
 });
-function StepRow({ open, id, onToggle, asks, ...p }) {
+function StepRow({ open, id, onToggle, ...p }) {
   const row = useRef(null);
   const s = p.step;
   const onKeyDown = (e) => closeOnEscape3(e, row, onToggle);
@@ -17660,7 +17711,6 @@ function StepRow({ open, id, onToggle, asks, ...p }) {
           CHEVRON3
         ]
       }, "r"),
-      asks,
       open ? /* @__PURE__ */ jsx64(Peek, {
         ...p,
         id,
@@ -17828,10 +17878,10 @@ function FramingRows({ ctx, ws, asks, taxonomy, detail, open, onOpen }) {
         taxonomy,
         open: open === s.phase,
         id: domId2("fs", ws.workstream, s.phase),
-        onToggle: () => onOpen(open === s.phase ? null : s.phase),
-        asks: s.phase === "define" ? define : null
+        onToggle: () => onOpen(open === s.phase ? null : s.phase)
       }, s.phase))
     }, "sp"),
+    define,
     design,
     ...needs
   ];
@@ -20082,7 +20132,7 @@ function UnitsSection({ ctx, detail, go, taxonomy }) {
 
 // src/desktop/views/workstreams/Inspector.tsx
 import { jsx as jsx75, jsxs as jsxs68, Fragment as Fragment18 } from "react/jsx-runtime";
-var QUIET2 = new Set(["pending", "skipped"]);
+var QUIET3 = new Set(["pending", "skipped"]);
 var PHASES = [["define", "Define"], ["design", "Design"]];
 function framingOf(detail) {
   const served = framingStepsOf(detail);
@@ -20112,7 +20162,7 @@ function retryStep(unit) {
   const r = unit === null ? null : servedRetryDetail(unit);
   if (r === null)
     return [];
-  return [{ stage: RETRY_STAGE, label: RETRY_NAME, reached: !QUIET2.has(r.status), sub: /* @__PURE__ */ jsx75(RetryStepSub, {
+  return [{ stage: RETRY_STAGE, label: RETRY_NAME, reached: !QUIET3.has(r.status), sub: /* @__PURE__ */ jsx75(RetryStepSub, {
     r
   }), glyph: /* @__PURE__ */ jsx75(RetryStepGlyph, {
     r
@@ -20125,7 +20175,7 @@ function stepsOf(framing, unit, ci, taxonomy) {
     ...framing.map((s) => ({
       stage: s.phase,
       label: s.label,
-      reached: !QUIET2.has(s.status),
+      reached: !QUIET3.has(s.status),
       sub: /* @__PURE__ */ jsx75(FramingSub, {
         step: s
       }),
@@ -20141,7 +20191,7 @@ function stepsOf(framing, unit, ci, taxonomy) {
       {
         stage: s.stage,
         label: s.label,
-        reached: !QUIET2.has(s.status),
+        reached: !QUIET3.has(s.status),
         sub: old(s) ? "Unconfirmed" : stageSub(s, hintOf(unit ?? {}, s.stage), gate(s)),
         glyph: /* @__PURE__ */ jsx75("span", {
           className: "fc2-spine",
@@ -21692,7 +21742,7 @@ function RetryLine({ unit, detail }) {
 }
 
 // src/desktop/views/rail/usePending.ts
-var START = { open: null, at: null, visited: new Set };
+var START = { open: null, early: false, at: null, visited: new Set, trail: [] };
 var cycles = new WeakMap;
 function useCycle(ctx, scope) {
   const [, bump] = useState(0);
@@ -21701,7 +21751,12 @@ function useCycle(ctx, scope) {
     kept.set(scope, next);
     bump((n) => n + 1);
   };
-  return [kept.get(scope) ?? START, set];
+  const follow = (ids) => {
+    const now = kept.get(scope);
+    if (now?.at != null && ids.includes(now.at))
+      kept.set(scope, { ...now, trail: ids });
+  };
+  return [kept.get(scope) ?? START, set, follow];
 }
 function focusInside(row, head, active) {
   if (typeof row?.contains !== "function" || row.contains(active ?? null))
@@ -21729,6 +21784,16 @@ function useConsumeReveal(at, found, absent, onRevealed) {
   }, [at, found, absent]);
   return { row, head };
 }
+var nameOf2 = (el) => JSON.stringify([el.tagName, el.id, ...["data-action", "name", "aria-label", "href"].map((a) => el.getAttribute(a))]);
+function refocusAs(row, was) {
+  const now = [...row?.getElementsByTagName(was.tagName) ?? []].find((el) => nameOf2(el) === nameOf2(was));
+  now?.focus({ preventScroll: true });
+  if (now instanceof HTMLTextAreaElement || now instanceof HTMLInputElement) {
+    const { selectionStart, selectionEnd, selectionDirection } = was;
+    now.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+  }
+  return now !== undefined;
+}
 function useKeptFocus() {
   const heldRef = useRef(null);
   useEffect(() => {
@@ -21737,28 +21802,35 @@ function useKeptFocus() {
     if (held === null || held.row.isConnected || doc.activeElement !== null && doc.activeElement !== doc.body)
       return;
     heldRef.current = null;
-    doc.getElementById(headId(held.id))?.focus({ preventScroll: true });
+    const head = doc.getElementById(headId(held.id));
+    if (!refocusAs(head?.closest(".fc2-item"), held.el))
+      head?.focus({ preventScroll: true });
   });
-  return (id, row) => {
-    heldRef.current = id === null || row === null ? null : { id, row };
+  return (id, el) => {
+    const row = el?.closest(".fc2-item");
+    heldRef.current = id === null || el === null || row == null ? null : { id, row, el };
   };
 }
-var placeOf = (ws) => ({
-  workstream: ws.workstream,
-  units: [...ws.units.filter((u) => !isDone(u)), ...ws.units.filter(isDone)].map((u) => u.key),
-  stages: new Map((framingStepsOf(ws) ?? []).flatMap((s) => s.need == null ? [] : [[s.need.item_id, s.phase]]))
-});
 var insideOf = (slot) => {
   const [at, ws, unit] = slot === undefined ? [] : JSON.parse(slot);
   return ws === undefined || at === "away" || at === "repo" ? null : { ws, unit: unit ?? null };
 };
-function layoutOf({ box, shown }, open, executor) {
-  const keptIn = insideOf(open?.[1])?.ws ?? null;
+var inDone = (held, workstream) => (u) => isDone(u) && !(held?.ws === workstream && held.unit === u.key);
+var placeOf = (held) => (ws) => ({
+  workstream: ws.workstream,
+  units: [false, true].flatMap((done) => ws.units.filter((u) => inDone(held, ws.workstream)(u) === done)).map((u) => u.key),
+  stages: new Map((framingStepsOf(ws) ?? []).flatMap((s) => s.need == null ? [] : [[s.need.item_id, s.phase]]))
+});
+function layoutOf({ box, shown }, { open, early }, executor) {
+  const inside = insideOf(open?.[1]);
+  const held = early ? inside : null;
+  const keptIn = inside?.ws ?? null;
   const places = shown(keptIn);
   const items = executor.listed(box?.items ?? []);
-  const placed = placeAsks(items, places.map(placeOf), open);
+  const placed = placeAsks(items, places.map(placeOf(held)), open);
   return {
     keptIn,
+    held,
     places,
     items,
     placed,
@@ -21766,41 +21838,67 @@ function layoutOf({ box, shown }, open, executor) {
     order: executor.pending([...placed.values()].flat())
   };
 }
+function seatOf({ slots, places, held }, id) {
+  const inside = insideOf(slots.get(id));
+  const unit = places.find((w) => w.workstream === inside?.ws)?.units.find((u) => u.key === inside?.unit);
+  return { inside, done: inside !== null && unit !== undefined && inDone(held, inside.ws)(unit) };
+}
+function uncover(layout, id, disclosure) {
+  const { inside, done } = seatOf(layout, id);
+  if (inside !== null)
+    disclosure.set(inside.ws, true);
+  if (inside !== null && done)
+    disclosure.set(doneId(inside.ws), true);
+}
+function useGoing() {
+  const [going, setGoing] = useState(null);
+  useEffect(() => {
+    if (going === null)
+      return;
+    const t = setTimeout(() => {
+      spendGo(going);
+    }, 0);
+    return () => {
+      clearTimeout(t);
+    };
+  }, [going]);
+  return [going, setGoing];
+}
 function usePending(input) {
   const { ctx, disclosure, reveal } = input;
   const executor = useActionExecutor(ctx);
-  const [cycle, setCycle] = useCycle(ctx, input.scope);
-  const [going, setGoing] = useState(null);
-  const layout = layoutOf(input, cycle.open, executor);
-  const { slots, places, order } = layout;
+  const [cycle, setCycle, follow] = useCycle(ctx, input.scope);
+  const [going, setGoing] = useGoing();
+  const layout = layoutOf(input, cycle, executor);
+  const { slots, order } = layout;
   const revealed = reveal !== null && slots.has(reveal.itemId) ? reveal : null;
   const openId = revealed === null ? cycle.open?.[0] ?? null : revealed.itemId;
   const refs = useConsumeReveal(reveal === null ? null : reveal.at, revealed !== null, input.absent, input.onRevealed);
   const visit = (id, visited = cycle.visited) => {
-    const inside = insideOf(slots.get(id));
-    if (inside !== null)
-      disclosure.set(inside.ws, true);
-    if (inside !== null && places.some((w) => w.workstream === inside.ws && w.units.some((u) => u.key === inside.unit && isDone(u))))
-      disclosure.set(doneId(inside.ws), true);
-    setCycle({ open: [id, slots.get(id) ?? ""], at: id, visited: new Set([...visited, id]) });
+    uncover(layout, id, disclosure);
+    setCycle({ ...cycle, open: [id, slots.get(id) ?? ""], early: !seatOf(layout, id).done, at: id, visited: new Set([...visited, id]) });
   };
   const go = (id, visited) => {
     visit(id, visited);
     setGoing({ id, block: "start" });
   };
   const next = () => {
-    const id = nextAsk(order.map((i) => i.id), cycle.visited, cycle.at);
+    const id = nextAsk(order.map((i) => i.id), cycle.visited, cycle.at, cycle.trail);
     if (id !== null)
       go(id, cycle.visited.has(id) ? new Set : cycle.visited);
   };
   const toggle = (id) => {
     if (openId !== id)
       return visit(id);
+    uncover(layoutOf(input, START, executor), id, disclosure);
     setCycle({ ...cycle, open: null });
     return setGoing({ id });
   };
   useForgotten(input.box, layout.items, cycle, setCycle);
   useRevealVisit(revealed, visit);
+  useEffect(() => {
+    follow([...slots.keys()]);
+  });
   return { ...layout, openId, going, revealed, uncovered: revealed === null ? null : insideOf(slots.get(revealed.itemId)), refs, toggle, next, go, keepFocus: useKeptFocus() };
 }
 function useForgotten(box, items, cycle, set) {
@@ -22103,9 +22201,10 @@ var CHEVRON5 = /* @__PURE__ */ jsx84("svg", {
   })
 });
 var unitOpen = (open, workstream, u) => open.isOpen(unitId(workstream, u.key), false);
+var doneIn = (p) => inDone(p.asks.pending.held, p.ws.workstream);
 var doneOpen = (p) => {
   const within = p.asks.pending.uncovered;
-  return p.open.isOpen(doneId(p.ws.workstream), false) || within?.ws === p.ws.workstream && p.ws.units.some((u) => u.key === within.unit && isDone(u));
+  return p.open.isOpen(doneId(p.ws.workstream), false) || within?.ws === p.ws.workstream && p.ws.units.some((u) => u.key === within.unit && doneIn(p)(u));
 };
 var isRunning = (ws) => ws.running_count > 0 || ws.units.some((u) => u.state === "running") || framingRunning(ws);
 var statusGlyph = (ws, open) => pausedGlyph(ws.paused) ?? TONE_GLYPH[ws.tone] ?? (!open && isRunning(ws) ? "running" : null);
@@ -22187,7 +22286,8 @@ function Units({ ctx, ws, units, asks, taxonomy, open, detail, paused, shown, de
   });
 }
 function UnitGroups(p) {
-  const { rest, done } = splitDone(p.ws.units);
+  const done = p.ws.units.filter(doneIn(p));
+  const rest = p.ws.units.filter((u) => !done.includes(u));
   const open = doneOpen(p);
   return [
     rest.length > 0 ? /* @__PURE__ */ jsx84(Units, {
@@ -22236,15 +22336,15 @@ function useDeps(ws, reveal) {
   };
 }
 function openDoneAt(p, key) {
-  if (p.ws.units.some((u) => u.key === key && isDone(u)))
+  if (p.ws.units.some((u) => u.key === key && doneIn(p)(u)))
     p.open.set(doneId(p.ws.workstream), true);
 }
-var depsControls = (visible, ids, plannedId) => [visible.some((u) => !isDone(u)) ? ids.rest : "", visible.some(isDone) ? ids.done : "", plannedId].filter(Boolean).join(" ");
+var depsControls = (visible, done, ids, plannedId) => [visible.some((u) => !done(u)) ? ids.rest : "", visible.some(done) ? ids.done : "", plannedId].filter(Boolean).join(" ");
 var namedNeeds = (ws) => [...ws.needs ?? [], ws.framing_need, ...ws.units.map((u) => u.need)].flatMap((n) => n ? [n.item_id] : []);
 function Body2(p) {
   const [framing, setFraming] = useState(null);
   const doneShown = doneOpen(p);
-  const visible = doneShown ? p.ws.units : p.ws.units.filter((u) => !isDone(u));
+  const visible = doneShown ? p.ws.units : p.ws.units.filter((u) => !doneIn(p)(u));
   const anyOpen = framing !== null || visible.some((u) => unitOpen(p.open, p.ws.workstream, u));
   const { query, paused } = useWorkstreamDetail2(p.ctx, p.ws.workstream, anyOpen);
   useServedGates(p.ctx, p.ws.workstream, query.data?.units);
@@ -22279,7 +22379,7 @@ function Body2(p) {
         plan: deps.plan,
         open: deps.open,
         onToggle: deps.toggle,
-        controls: depsControls(visible, listIds, plannedNodes(deps.plan).length > 0 ? plannedId : "")
+        controls: depsControls(visible, doneIn(p), listIds, plannedNodes(deps.plan).length > 0 ? plannedId : "")
       }, "dr"),
       p.ws.units.length > 0 ? /* @__PURE__ */ jsx84(UnitGroups, {
         ...p,
@@ -22764,7 +22864,7 @@ function isHeld(ctx, id) {
   const known = knownOf(ctx, id);
   return known !== undefined && (known.pending || known.reserved);
 }
-function carried(ctx, scope, id) {
+function carried2(ctx, scope, id) {
   const known = knownOf(ctx, id);
   return known?.scope === scope && isHeld(ctx, id) && known.attempt?.refused === false ? known.attempt : null;
 }
@@ -22822,7 +22922,7 @@ async function readTest(ctx, scope, id, shown, own) {
   const got = await fetchReview(ctx, id);
   if (got?.reserved)
     learn(ctx, scope, got.id, { reserved: true });
-  const attempt = own ?? carried(ctx, scope, id);
+  const attempt = own ?? carried2(ctx, scope, id);
   if (got !== null)
     return judge(ctx, shown, attempt, expectedOf(id, shown, attempt), got);
   if (attempt !== null && !shown?.receipt)
@@ -22832,7 +22932,7 @@ async function readTest(ctx, scope, id, shown, own) {
 function heldOutcome(ctx, scope, review) {
   if (!isHeld(ctx, review.id))
     return null;
-  const attempt = carried(ctx, scope, review.id);
+  const attempt = carried2(ctx, scope, review.id);
   return attempt === null ? { phase: "uncertain", review, attempt, reason: heldReason2(ctx, review.id) } : unresolved(attempt, review, "An earlier attempt is unresolved.");
 }
 var REFUSALS = new Set([401, 403, 404, 409, 422]);

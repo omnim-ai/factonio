@@ -4,11 +4,12 @@ import { useFocusWhen } from '../../api/host'
 import type { Go } from '../../api/host'
 import { RETRY_KIND, inboxItemHref, itemHref, pageHref } from '../../api/routes'
 import { host } from '../../api/runtime'
-import { actionId, rowActions, useActionExecutor } from '../../api/actions'
+import { actionId, rowActions, useActionExecutor, useFailedPosts } from '../../api/actions'
 import { laneOf } from '../../api/lanes'
 import type { Lane } from '../../api/lanes'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
+import { ErrorLine, progressOf } from '../../components/actionParts'
 import { CHEVRON } from '../../components/Disclosure'
 import { Glyph } from '../../components/Glyph'
 import type { GlyphKind } from '../../components/Glyph'
@@ -56,7 +57,7 @@ export function ItemLinks({ ctx, item }: { ctx: PluginContext; item: InboxItemV2
 
 const domSafe = (id: string) => id.replace(/[^A-Za-z0-9_-]+/g, '-')
 
-interface HeadProps { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void; rail: boolean; focus: unknown; go: Go | undefined; headRef: RefObject<HTMLButtonElement | null> | undefined; recorded: string | null; taxonomy: TaxonomyResponse | undefined }
+interface HeadProps { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void; rail: boolean; focus: unknown; go: Go | undefined; headRef: RefObject<HTMLButtonElement | null> | undefined; recorded: boolean; taxonomy: TaxonomyResponse | undefined }
 
 const LANE_GLYPH: Readonly<Record<Lane, { tone: string; kind: GlyphKind; label: string }>> = {
   needs_you: { tone: 'warn', kind: 'dia', label: 'Needs you' },
@@ -87,9 +88,9 @@ const servedReason = (item: InboxItemV2): string | null => {
   return laneOf(item) === 'needs_you' && typeof r === 'string' && r.trim() !== '' ? r : null
 }
 
-/** The rail needs-you row's served reason, under its question (closed or open); a recorded decision says that instead. */
-function Reason({ item, recorded }: { item: InboxItemV2; recorded: string | null }) {
-  const reason = recorded === null ? servedReason(item) : null
+/** The rail needs-you row's served reason, under its question (closed or open); once recorded, its receipt stands there instead. */
+function Reason({ item, recorded }: { item: InboxItemV2; recorded: boolean }) {
+  const reason = recorded ? null : servedReason(item)
   return reason === null ? null : <p className="fc2-item-reason" data-part="reason">{reason}</p>
 }
 
@@ -154,10 +155,10 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, go, headRef, reco
   }
   const ctx = headCtx(item, open, rail)
   return <button ref={attach} id={rail ? headId(item.id) : undefined} type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
-    <LaneGlyph key="g" item={item} recorded={recorded !== null} />
+    <LaneGlyph key="g" item={item} recorded={recorded} />
     <span key="t" className="fc2-item-text">
       <span key="title" className="fc2-item-title">{rail ? marked(railTitle(item)) : item.title}</span>
-      <HeadSub key="s" text={recorded ?? headSub(item, rail, open, taxonomy)} rail={rail} />
+      <HeadSub key="s" text={recorded ? null : headSub(item, rail, open, taxonomy)} rail={rail} />
       {ctx ? <span key="c" className="fc2-item-ctx">{ctx}</span> : null}
     </span>
     {CHEVRON}
@@ -244,27 +245,42 @@ export interface InboxItemProps {
   onShowUnit?: ShowUnit
 }
 
-/** A closed pending row whose decision was recorded (here or on another surface): its receipt until fresh reads retire
- * it; null while it still asks. */
-function useRecorded(ctx: PluginContext, item: InboxItemV2, closed: boolean): string | null {
+interface Said { readonly recorded: boolean; readonly line: string | null; readonly error: string | null }
+const QUIET: Said = { recorded: false, line: null, error: null }
+
+/** What a closed pending row says of the decision its hidden controls share, wherever it was sent from: what is outstanding, else its
+ * receipt until fresh reads retire it (`recorded`: it no longer asks), else why the last post failed. */
+function useFeedback(ctx: PluginContext, item: InboxItemV2, closed: boolean): Said {
   const executor = useActionExecutor(ctx)
-  if (!closed || laneOf(item) !== 'needs_you' || !executor.handled(item)) return null
-  const settled = item.actions.map(a => executor.settled(a)).find(s => s?.mine === true)
-  return settled == null ? null : receiptLine(settled)
+  const failed = useFailedPosts(ctx)
+  if (!closed || laneOf(item) !== 'needs_you') return QUIET
+  const actions = rowActions(item.actions)
+  const recorded = executor.handled(item)
+  const settled = actions.map(a => executor.settled(a)).find(s => s?.mine === true && (recorded || s.phase !== 'reconciled'))
+  const progress = actions.map(a => progressOf(executor.busy(a), executor.refreshing(a), false)).find(p => p !== null)
+  const line = progress ?? (settled == null ? null : receiptLine(settled))
+  return { recorded, line, error: line === null ? actions.map(a => failed.get(actionId(a))).find(e => e !== null) ?? null : null }
 }
+
+/** One polite region from sending to receipt, so each change is announced. */
+const Feedback = ({ line, error }: Said) => <>
+  {line === null ? null : <p key="s" className="fc2-item-reason" role="status" data-part="progress">{marked(line)}</p>}
+  {error === null ? null : <div key="e" className="fc2-item-reason"><ErrorLine error={error} /></div>}
+</>
 
 /** One inbox row: title, sentence, context, chips and its served `actions[]`; expanding shows the detail and its link. */
 export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus, go, rowRef, headRef, onShowUnit }: InboxItemProps) {
   const bodyId = `fc2-ib-${domSafe(item.id)}`
   const rail = variant === 'rail'
-  const recorded = useRecorded(ctx, item, rail && !open)
+  const said = useFeedback(ctx, item, rail && !open)
   return <li ref={rowRef} className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-lane={laneOf(item)} data-open={open ? 'true' : 'false'}>
     <div key="main" className="fc2-item-main">
       <div key="lead" className="fc2-item-lead">
-        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} focus={headTakesReveal(item, rail, open) ? focus : undefined} go={go} headRef={headRef} recorded={recorded} taxonomy={taxonomy} />
+        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} focus={headTakesReveal(item, rail, open) ? focus : undefined} go={go} headRef={headRef} recorded={said.recorded} taxonomy={taxonomy} />
         {rail ? null : <Chips key="chips" item={item} taxonomy={taxonomy} />}
       </div>
-      {rail ? <Reason key="reason" item={item} recorded={recorded} /> : null}
+      {rail ? <Reason key="reason" item={item} recorded={said.recorded} /> : null}
+      <Feedback key="said" {...said} />
       <RowFoot key="foot" ctx={ctx} item={item} rail={rail} open={open} focus={focus} />
     </div>
     {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail ctx={ctx} item={item} onShowUnit={onShowUnit} focus={focus} /> : <><InterventionCard key="card" ctx={ctx} item={item} actions={onRow} actionsElsewhere /><ItemLinks key="links" ctx={ctx} item={item} /></>}</div> : null}
