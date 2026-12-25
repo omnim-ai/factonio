@@ -127,9 +127,15 @@ function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help 
   </div>
 }
 
+/** What a form starts with: the served `initial` of each input that has one. */
+const initialValues = (action: ActionV2): Readonly<Record<string, string>> =>
+  Object.fromEntries(action.inputs.flatMap(i => (typeof i.initial === 'string' ? [[i.name, i.initial]] : [])))
+
 function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
   const [open, setOpen] = useState(false)
-  const [values, setValues] = useState<Readonly<Record<string, string>>>({})
+  // Only what the owner typed: a field they left alone follows the served `initial`, which a refresh can change.
+  const [edits, setEdits] = useState<Readonly<Record<string, string>>>({})
+  const values = { ...initialValues(action), ...edits }
   // Bumped when the form opens or a Confirm is refused by validation: the first field takes focus.
   const [fieldFocus, setFieldFocus] = useState(0)
   const r = useActionRun(ctx, action, onDone)
@@ -144,7 +150,7 @@ function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
   const confirm = async () => {
     if (await r.run(values)) {
       setOpen(false)
-      setValues({})
+      setEdits({})
     } else {
       setFieldFocus(n => n + 1)
     }
@@ -152,7 +158,7 @@ function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
   return <div className="fc2-act fc2-confirm" data-kind={action.kind} data-confirmation="confirm" data-density={density(compact)} role="group" aria-label={name ?? action.label}>
     <p key="c" className="fc2-act-consequence">{marked(action.consequence_label)}</p>
     {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={values[input.name] ?? ''} error={r.fields[input.name]} inputRef={i === 0 ? ref : undefined}
-      onChange={v => setValues(prev => ({ ...prev, [input.name]: v }))} />)}
+      onChange={v => setEdits(prev => ({ ...prev, [input.name]: v }))} />)}
     <div key="row" className="fc2-act-row">
       <button key="ok" ref={first ? undefined : ref} type="button" className={btn(compact, ' fc2-btn--pri')} data-action="confirm" disabled={r.busy} onClick={() => { void confirm() }}>{'Confirm'}</button>
       <button key="no" type="button" className={btn(compact)} data-action="cancel" onClick={() => setOpen(false)}>{'Cancel'}</button>

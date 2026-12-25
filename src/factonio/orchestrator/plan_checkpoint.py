@@ -23,8 +23,8 @@ from ..foundation.store_kanban import create_workstream_task, query_workstream_c
 from ..foundation.validators import safe_workstream_dirname
 from ..harness.checked_directory import publish_new_file
 from ..verification.plan_review import (
-    ASK, AUTO, DESIGNS_DIR, SPEC_NAME, Plan, PlanRefused, build_refusal, plan_line, policy_command, review_command,
-    standing_choice,
+    ASK, AUTO, DESIGNS_DIR, SPEC_NAME, Plan, PlanRefused, PlanUnavailable, build_refusal, plan_line, policy_command,
+    review_command, standing_choice,
 )
 from .common import facade
 from .run_documents import DOCUMENT_MAX_BYTES
@@ -32,6 +32,15 @@ from .run_documents import DOCUMENT_MAX_BYTES
 
 class PlanApprovalRequired(ValueError):
     """A Design or Build refused because its plan, or the plan's Design, waits; nothing was created."""
+
+
+class PlanStateUnknown(PlanApprovalRequired):
+    """That refusal when a store, setting or file the plan or its Design rests on could not be read."""
+
+
+def admission_refusal(exc: PlanRefused) -> type[PlanApprovalRequired]:
+    """The admission's refusal for ``exc``, which keeps an unreadable state apart from a plan that waits."""
+    return PlanStateUnknown if isinstance(exc, PlanUnavailable) else PlanApprovalRequired
 
 
 @dataclass(frozen=True)
@@ -59,13 +68,14 @@ def approved_plan(repo: Mapping[str, Any], workstream: str, work: str) -> Option
     before the first side effect."""
     if live_plan_approval(str(repo["slug"])).policy == AUTO:
         return None
+    refused: type[PlanApprovalRequired] = PlanApprovalRequired
     try:
         plan = facade().current_plan(str(repo["repo"]), workstream)
         refusal: Optional[str] = build_refusal(plan)
     except PlanRefused as exc:
-        refusal = str(exc)
+        refusal, refused = str(exc), admission_refusal(exc)
     if refusal is not None:
-        raise PlanApprovalRequired(
+        raise refused(
             f"No {work} was created: plan approval is required for {repo['repo']}. {refusal} Review command: "
             f"`{review_command(str(repo['repo']), workstream)}`.")
     standing, spec = standing_choice(plan), plan.documents[0].text

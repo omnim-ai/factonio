@@ -10,9 +10,9 @@ import stat
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text
 from ..harness.checked_directory import publish_new_file
 
-DOCUMENT_MAX_BYTES = 1 << 20
 DIGEST_MAX_BYTES = 1 << 26  # per file; a larger review input has no digest, so nothing can prove it unchanged
 DIGEST_MAX_FILES = 1000
 
@@ -33,20 +33,6 @@ def _read_regular_prefix(path: Path, byte_count: int) -> Optional[bytes]:
             return fh.read(byte_count) if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else None
     except OSError:
         return None
-
-
-def document_text(raw: bytes) -> str:
-    """The text of a public document read up to one byte past `DOCUMENT_MAX_BYTES`; ``ValueError`` with a fixed public
-    predicate when it is oversized, not UTF-8 or blank."""
-    if len(raw) > DOCUMENT_MAX_BYTES:
-        raise ValueError("is larger than 1 MiB")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError("is not valid UTF-8") from None
-    if not text.strip():
-        raise ValueError("is blank")
-    return text
 
 
 def read_run_document(path: Path) -> Optional[str]:
